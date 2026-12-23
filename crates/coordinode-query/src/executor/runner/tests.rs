@@ -481,6 +481,7 @@ fn make_ctx<'a>(
         shard_id: 1,
         scan_paging: None,
         scan_row_cap: None,
+        bound_scans: Vec::new(),
         operations: None,
         transactions: None,
         adaptive: AdaptiveConfig::default(),
@@ -4179,6 +4180,50 @@ fn versions_of_one_pair_join_without_comparing_all() {
     assert_eq!(joined, versions);
     let work = ctx.budget.work_done() - before;
     assert!(work <= 8 * VERSIONS as u64, "{work} for {VERSIONS} rows");
+}
+
+/// The rows a pattern is joined to give each node of its scan once, with the
+/// far nodes all rows of that node agree on. A row that binds one of them to
+/// no node asks for none: it joins nothing the pattern gives.
+#[test]
+fn bound_scans_hold_each_node_once_with_what_its_rows_agree_on() {
+    let row = |a: Value, h: Value| Row::from([("a".to_string(), a), ("h".to_string(), h)]);
+    let rows = [
+        row(Value::Int(1), Value::Int(5)),
+        row(Value::Int(1), Value::Int(6)),
+        row(Value::Int(2), Value::Null),
+        row(Value::Null, Value::Int(5)),
+        row(Value::Int(3), Value::Int(5)),
+        row(Value::Int(3), Value::Int(5)),
+        Row::from([("a".to_string(), Value::Int(4))]),
+    ];
+    let (variable, far) = ("a".to_string(), "h".to_string());
+    let scans = |reached| {
+        [crate::planner::builder::BoundStart {
+            variable: &variable,
+            reached,
+        }]
+    };
+    let budget = coordinode_core::budget::QueryBudget::new(1 << 20);
+    let mut held = budget.empty_charge();
+
+    let bound = bind_scans(&scans(vec![&far]), &rows, &mut held, &budget).expect("bind");
+    let far_node = Row::from([("h".to_string(), Value::Int(5))]);
+    assert_eq!(bound[0].starts, vec![(1, Row::new()), (3, far_node)]);
+    assert!(held.bytes() > 0);
+
+    let bound = bind_scans(&scans(vec![]), &rows, &mut held, &budget).expect("bind");
+    let nodes: Vec<i64> = bound[0].starts.iter().map(|(id, _)| *id).collect();
+    assert_eq!(nodes, [1, 2, 3, 4]);
+
+    let small = coordinode_core::budget::QueryBudget::new(16);
+    let refused = bind_scans(&scans(vec![]), &rows, &mut small.empty_charge(), &small);
+    assert!(matches!(
+        refused.err(),
+        Some(ExecutionError::Budget(
+            coordinode_core::budget::BudgetStop::Memory { .. }
+        ))
+    ));
 }
 
 // ── Correlated OPTIONAL MATCH detection ────────────────────────────

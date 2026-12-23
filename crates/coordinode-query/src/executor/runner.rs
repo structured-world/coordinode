@@ -1418,6 +1418,9 @@ pub struct ExecutionContext<'a> {
     /// The rows the next node scan has to emit for a LIMIT above it, taken
     /// by the scan (see [`ScanRowCap`]). `None`: every row.
     pub scan_row_cap: Option<ScanRowCap>,
+    /// Of the joins being run, the scans of their right sides that need find
+    /// only nodes the left rows bind, the innermost join last.
+    pub bound_scans: Vec<BoundScan>,
     /// Live session registry for operational introspection, injected by the
     /// server. `SHOW SESSIONS` reads a snapshot through it, and `SHOW
     /// TRANSACTIONS` the sessions attached to each transaction; `None`
@@ -7633,7 +7636,7 @@ fn join_product(
     }
     if !right_has_correlated_filter(right) {
         let mut shared = SharedNames::of(&left_rows, right);
-        let right_rows = execute_op(right, ctx)?;
+        let right_rows = execute_from_bound(right, &left_rows, &shared.names, ctx)?;
         if shared.names.is_empty() {
             return cross_product(&left_rows, &right_rows, ctx);
         }
@@ -7682,18 +7685,21 @@ impl<'p> SharedNames<'p> {
         }
     }
 
-    /// A hash alike for rows [`Self::agree`] accepts.
-    fn hash(&self, row: &Row) -> u64 {
-        use crate::executor::row::{property, values_hash};
-        values_hash(self.names.iter().flat_map(|name| {
+    /// A hash alike for rows [`Self::agree`] accepts, of all that tells their
+    /// relationships apart: those of one pair do not share it.
+    fn hash(&mut self, row: &Row, ctx: &mut ExecutionContext<'_>) -> Result<u64, ExecutionError> {
+        let mut parts = smallvec::SmallVec::<[&Value; 8]>::new();
+        for name in &self.names {
             let value = row.get(*name).unwrap_or(&ABSENT);
+            parts.push(value);
             // The column of a relationship holds the name of its type only.
-            let end = |end| match value {
-                Value::String(_) => property(row, name, end).unwrap_or(&ABSENT),
-                _ => &ABSENT,
-            };
-            [value, end("__src__"), end("__tgt__")]
-        }))
+            if matches!(value, Value::String(_))
+                && let Some(edge) = self.edges.identify(name, row, ctx)?
+            {
+                parts.extend(edge);
+            }
+        }
+        Ok(crate::executor::row::values_hash(parts))
     }
 
     /// Whether `left` and `right` bind each shared variable to the same
@@ -7722,6 +7728,152 @@ impl<'p> SharedNames<'p> {
     }
 }
 
+/// The nodes that the rows a pattern is joined to bind for one of its scans:
+/// of the others no row would join.
+pub struct BoundScan {
+    /// Where the plan keeps the variable of the scan. A subquery that scans
+    /// under the same name is another scan.
+    place: usize,
+    /// Each node once, with the far nodes of the walk out of it that every
+    /// row binding the node binds alike.
+    starts: Vec<(i64, Row)>,
+}
+
+/// What `rows` bind for each of `scans`, charged to `held`. A row that binds a
+/// node of the scan's walk to none, NULL from an OPTIONAL MATCH among others,
+/// joins nothing the walk gives.
+fn bind_scans(
+    scans: &[crate::planner::builder::BoundStart<'_>],
+    rows: &[Row],
+    held: &mut coordinode_core::budget::MemoryCharge<'_>,
+    budget: &coordinode_core::budget::QueryBudget,
+) -> Result<Vec<BoundScan>, ExecutionError> {
+    use crate::executor::row::{DistinctIndex, push_charged, values_hash};
+    let mut bound = Vec::with_capacity(scans.len());
+    let mut work = BatchedWork::new(budget);
+    for scan in scans {
+        let mut slots = budget.empty_charge();
+        let mut index = DistinctIndex::default();
+        index.reserve(rows.len(), &mut slots)?;
+        let mut starts: Vec<(i64, Row)> = Vec::new();
+        for row in rows {
+            work.add(1)?;
+            let node = |name: &str| match row.get(name) {
+                Some(id @ Value::Int(raw)) => Some((id, *raw)),
+                _ => None,
+            };
+            let Some((value, id)) = node(scan.variable) else {
+                continue;
+            };
+            if scan.reached.iter().any(|name| node(name).is_none()) {
+                continue;
+            }
+            let hash = values_hash([value]);
+            let (found, asked) = index.find(hash, |at| starts[at].0 == id);
+            work.add(asked)?;
+            if let Some(at) = found {
+                starts[at]
+                    .1
+                    .retain(|name, far| row.get(name) == Some(&*far));
+                continue;
+            }
+            index.keep(hash);
+            let mut reached = Row::new();
+            for name in &scan.reached {
+                if let Some((far, _)) = node(name) {
+                    held.grow(coordinode_core::graph::types::map_entry_bytes(name))?;
+                    reached.insert((*name).clone(), far.clone());
+                }
+            }
+            push_charged(&mut starts, (id, reached), held)?;
+        }
+        bound.push(BoundScan {
+            place: scan.variable.as_ptr().addr(),
+            starts,
+        });
+    }
+    work.finish()?;
+    Ok(bound)
+}
+
+/// Run `run` with its scans held to what `bound` says.
+fn with_bound_scans<T>(
+    ctx: &mut ExecutionContext<'_>,
+    bound: Vec<BoundScan>,
+    run: impl FnOnce(&mut ExecutionContext<'_>) -> T,
+) -> T {
+    let enclosing = ctx.bound_scans.len();
+    ctx.bound_scans.extend(bound);
+    let result = run(ctx);
+    ctx.bound_scans.truncate(enclosing);
+    result
+}
+
+/// Run `right` once for all of `rows`, to be joined to them by the `shared`
+/// variables. Its scans of nodes the rows bind read those alone, so it gives
+/// every row that joins one of `rows`, and not every one it matches.
+fn execute_from_bound(
+    right: &LogicalOp,
+    rows: &[Row],
+    shared: &[&str],
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    let scans = crate::planner::builder::bound_starts(right, shared);
+    if scans.is_empty() {
+        return execute_op(right, ctx);
+    }
+    let budget = Arc::clone(&ctx.budget);
+    let mut held = budget.empty_charge();
+    let bound = bind_scans(&scans, rows, &mut held, &budget)?;
+    with_bound_scans(ctx, bound, |ctx| execute_op(right, ctx))
+}
+
+/// The nodes a scan finds among those the rows it is joined to bind, read by
+/// their ids as the statement sees them now; `None` when no row binds them,
+/// or they are kept where an id does not lead: in a COLUMNAR table, in the
+/// retained history, or in the pages of a cursor.
+fn scan_bound_nodes(
+    variable: &str,
+    labels: &[String],
+    property_filters: &[(String, crate::plan::expr::Expr)],
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Option<Vec<Row>>, ExecutionError> {
+    let place = variable.as_ptr().addr();
+    let Some(at) = ctx.bound_scans.iter().rposition(|b| b.place == place) else {
+        return Ok(None);
+    };
+    if ctx.scan_paging.is_some() || ctx.history_at.is_some() {
+        return Ok(None);
+    }
+    if let Some(label) = labels.first()
+        && ctx
+            .load_current_label_schema(label)?
+            .is_some_and(|schema| schema.is_columnar())
+    {
+        return Ok(None);
+    }
+    let budget = Arc::clone(&ctx.budget);
+    let mut kept = budget.empty_charge();
+    let mut work = BatchedWork::new(&budget);
+    let mut rows = Vec::new();
+    // Handed back below: an enclosing join runs its right side per row.
+    let starts = core::mem::take(&mut ctx.bound_scans[at].starts);
+    for (id, reached) in &starts {
+        work.add(1)?;
+        for mut row in scan_by_node_id(variable, labels, *id, property_filters, ctx)? {
+            for (name, far) in reached {
+                kept.grow(coordinode_core::graph::types::map_entry_bytes(name))?;
+                row.insert(name.clone(), far.clone());
+            }
+            crate::executor::row::push_charged(&mut rows, row, &mut kept)?;
+        }
+    }
+    ctx.bound_scans[at].starts = starts;
+    work.finish()?;
+    kept.keep_until_query_ends();
+    Ok(Some(rows))
+}
+
 /// Join each of `left_rows` to the `right_rows` that bind the `shared`
 /// variables alike, in the order of `right_rows`. With `sought`, a left row
 /// nothing joins is kept, as [`join_to_row`] says.
@@ -7741,13 +7893,13 @@ fn join_by_shared_names(
     // from the latest placed, so in their own order.
     for right in right_rows.iter().rev() {
         work.add(1)?;
-        places.keep(shared.hash(right));
+        places.keep(shared.hash(right, ctx)?);
     }
     let mut result = Vec::new();
     for left in left_rows {
         work.add(1)?;
         let candidates = places
-            .sharing(shared.hash(&left))
+            .sharing(shared.hash(&left, ctx)?)
             .map(|place| std::borrow::Cow::Borrowed(&right_rows[right_rows.len() - 1 - place]));
         join_to_row(
             left,
@@ -7816,6 +7968,7 @@ fn join_per_left_row(
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
     let mut shared = SharedNames::of(&left_rows, right);
+    let scans = crate::planner::builder::bound_starts(right, &shared.names);
     let budget = Arc::clone(&ctx.budget);
     let mut work = BatchedWork::new(&budget);
     let enclosing = ctx.correlated_row.take();
@@ -7824,6 +7977,14 @@ fn join_per_left_row(
     // the joined rows are the statement's.
     let mut joined = Ok(());
     for lr in left_rows {
+        let mut held = budget.empty_charge();
+        let bound = match bind_scans(&scans, std::slice::from_ref(&lr), &mut held, &budget) {
+            Ok(bound) => bound,
+            Err(stopped) => {
+                joined = Err(stopped);
+                break;
+            }
+        };
         // The left row is lent to the right side and taken back: only a right
         // side yielding several rows copies it. Under an enclosing
         // correlation the right side sees that row too, and the left row
@@ -7838,7 +7999,7 @@ fn join_per_left_row(
             }
         });
         joined = ctx.in_budget_part(
-            |ctx| execute_op(right, ctx),
+            |ctx| with_bound_scans(ctx, bound, |ctx| execute_op(right, ctx)),
             |ctx, right_rows| {
                 // Every operator that replaces the correlated row restores
                 // it, so the right side hands back this one.
@@ -8586,6 +8747,9 @@ fn execute_node_scan(
     let cap = ctx.scan_row_cap.take();
     if let Some(known_at) = ctx.history_at {
         return scan_history(variable, labels, property_filters, known_at, cap, ctx);
+    }
+    if let Some(rows) = scan_bound_nodes(variable, labels, property_filters, ctx)? {
+        return Ok(rows);
     }
     // The pattern's labels by identity: a label without one is carried by
     // no node, and the pattern matches none.
@@ -16046,7 +16210,7 @@ fn execute_left_outer_join(
         return join_per_left_row(left_rows, right_op, Some(&sought), ctx);
     }
     let mut shared = SharedNames::of(&left_rows, right_op);
-    let right_rows = execute_op(right_op, ctx)?;
+    let right_rows = execute_from_bound(right_op, &left_rows, &shared.names, ctx)?;
     join_by_shared_names(left_rows, &right_rows, &mut shared, Some(&sought), ctx)
 }
 

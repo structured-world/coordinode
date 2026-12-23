@@ -9,6 +9,7 @@
 //! - VectorWithoutPreFilter: vector scan without graph narrowing
 
 use crate::index::{IndexRegistry, IndexType};
+use crate::planner::builder::shared_variables;
 use crate::planner::logical::{LogicalOp, LogicalPlan};
 
 use super::suggest::{Severity, Suggestion, SuggestionKind};
@@ -139,11 +140,14 @@ fn detect_unbounded_traversal(op: &LogicalOp, suggestions: &mut Vec<Suggestion>)
 }
 
 // --- Detector 3: CartesianProduct ---
-// Detects: CartesianProduct operator (unconnected MATCH patterns).
-// This produces O(left × right) rows, usually a mistake.
+// Detects: CartesianProduct operator over sides that bind no variable in
+// common (unconnected MATCH patterns). This produces O(left × right) rows,
+// usually a mistake. Sides that share a variable are joined on it.
 
 fn detect_cartesian_product(op: &LogicalOp, suggestions: &mut Vec<Suggestion>) {
-    if let LogicalOp::CartesianProduct { left, right } = op {
+    if let LogicalOp::CartesianProduct { left, right } = op
+        && shared_variables(left, right).is_empty()
+    {
         let left_vars = collect_variables(left);
         let right_vars = collect_variables(right);
 

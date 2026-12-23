@@ -413,90 +413,79 @@ pub(crate) fn op_children(op: &LogicalOp) -> Vec<&LogicalOp> {
     }
 }
 
-/// True when a MATCH clause is a linear traversal whose first node reuses a
-/// bare variable already bound by a prior clause: `MATCH (v) ... MATCH
-/// (v)-[:R]->(x)`. Such a MATCH continues the traversal out of the bound `v`
-/// rather than opening a fresh scan, so the prior clause's filter on `v` is
-/// preserved. Restricted to a single relationship-bearing pattern with no
-/// re-stated labels / properties on the anchor, no named/shortest path and no
-/// relationship already bound (a traversal binds the ones it crosses anew);
-/// every other shape is scanned by itself and joined to the prior rows by the
-/// variables both bind.
-fn pattern_is_bound_continuation(pattern: &Pattern, prior_vars: &[String]) -> bool {
-    if pattern.shortest_path || pattern.path_variable.is_some() || pattern.elements.len() < 3 {
-        return false;
+/// The node of `pattern` its walk starts from: the first one that is in
+/// `bound`, if there is one and the pattern can be walked from it to the same
+/// rows.
+///
+/// A labelled first node with a filter of its own, inline or among
+/// `conditions`, keeps the start: an index may find it, where the bound node
+/// may have any number of neighbours.
+fn bound_start(pattern: &Pattern, bound: &[String], conditions: &[Expr]) -> Option<usize> {
+    let is_bound = |name: &String| bound.contains(name);
+    let at = pattern.elements.iter().position(|element| {
+        matches!(element, PatternElement::Node(np) if np.variable.as_ref().is_some_and(is_bound))
+    })?;
+    if at == 0 {
+        return Some(0);
     }
-    let rebinds = |element: &PatternElement| match element {
-        PatternElement::Relationship(rp) => {
-            rp.variable.as_ref().is_some_and(|v| prior_vars.contains(v))
-        }
-        PatternElement::Node(_) => false,
-    };
-    if pattern.elements.iter().any(rebinds) {
-        return false;
+    // A named path is given from the end it is written from.
+    if pattern.path_variable.is_some() {
+        return None;
     }
-    match pattern.elements.first() {
-        Some(PatternElement::Node(np)) => {
-            np.labels.is_empty()
-                && np.properties.is_empty()
-                && np.variable.as_ref().is_some_and(|v| prior_vars.contains(v))
-        }
-        _ => false,
-    }
-}
-
-/// A single-pattern MATCH continues a prior binding when its lone pattern does.
-fn match_is_bound_continuation(mc: &MatchClause, prior_vars: &[String]) -> bool {
-    matches!(mc.patterns.as_slice(), [p] if pattern_is_bound_continuation(p, prior_vars))
-}
-
-/// Add a MATCH to the current plan.
-fn apply_match(current: Option<LogicalOp>, mc: &MatchClause) -> Result<LogicalOp, PlanError> {
-    let Some(existing) = current else {
-        return build_match_op(mc);
-    };
-    let prior_vars = collect_op_variables(&existing);
-
-    // Continuation: this MATCH traverses out of a node already bound by a
-    // prior clause. Build the traversal on top of `existing` (preserving its
-    // filters) instead of re-scanning, then apply this MATCH's own WHERE on
-    // top.
-    if match_is_bound_continuation(mc, &prior_vars) {
-        let chain = build_pattern_chain(&mc.patterns[0].elements, Some(existing))?;
-        return match &mc.where_clause {
-            Some(pred) => apply_compound_where(pred, chain),
-            None => Ok(chain),
+    if let Some(PatternElement::Node(first)) = pattern.elements.first()
+        && !first.labels.is_empty()
+    {
+        let filters_first = |condition: &Expr| {
+            let read = collect_expr_variables(condition);
+            read.iter().any(|v| first.variable.as_ref() == Some(v)) && !read.iter().any(is_bound)
         };
+        if !first.properties.is_empty() || conditions.iter().any(filters_first) {
+            return None;
+        }
     }
-
-    let Some(predicate) = &mc.where_clause else {
-        return Ok(beside(Some(existing), build_match_op(mc)?));
-    };
-
-    // The WHERE may reference variables from both the prior plan (existing)
-    // and this MATCH's patterns. A predicate is "cross-scope" if it
-    // references any variable introduced by the prior plan that is NOT also
-    // introduced by this branch's patterns; such predicates must be lifted
-    // ABOVE the CartesianProduct.
-    let branch_vars = collect_pattern_variables(&mc.patterns);
-    let (lifted, local): (Vec<Expr>, Vec<Expr>) =
-        flatten_and(predicate).into_iter().partition(|conj| {
-            collect_expr_variables(conj)
+    let mut before: Vec<&String> = Vec::new();
+    for element in &pattern.elements[..at] {
+        match element {
+            PatternElement::Node(np) => before.extend(&np.variable),
+            PatternElement::Relationship(rp) => {
+                // The relationships of a walk are given in its order, and a
+                // walk of none does not look at the node it starts from.
+                if let Some(length) = rp.length
+                    && (rp.variable.is_some() || length.min == Some(0))
+                {
+                    return None;
+                }
+                before.extend(&rp.variable);
+            }
+        }
+    }
+    // An inline property may read what the pattern binds before it.
+    let reads_before = pattern.elements.iter().any(|element| {
+        let properties = match element {
+            PatternElement::Node(np) => &np.properties,
+            PatternElement::Relationship(rp) => &rp.properties,
+        };
+        properties.iter().any(|(_, value)| {
+            collect_expr_variables(value)
                 .iter()
-                .any(|v| prior_vars.contains(v) && !branch_vars.contains(v))
-        });
+                .any(|v| before.contains(&v))
+        })
+    });
+    (!reads_before).then_some(at)
+}
 
-    // Build match op with only local predicates.
-    let local_mc = MatchClause {
-        patterns: mc.patterns.clone(),
-        where_clause: (!local.is_empty()).then(|| conjoin_predicates(local)),
-    };
-    let joined = beside(Some(existing), build_match_op(&local_mc)?);
-    if lifted.is_empty() {
-        return Ok(joined);
-    }
-    // All variables are in scope above the CartesianProduct.
-    apply_compound_where(&conjoin_predicates(lifted), joined)
+/// Whether `pattern` can be walked on from rows that bind `bound`: a walk
+/// binds the relationships and the path it gives anew, so none of them may be
+/// bound. What cannot is found by itself and joined to the rows by name.
+fn walks_on_from(pattern: &Pattern, bound: &[String]) -> bool {
+    let crossed = pattern.elements.iter().filter_map(|element| match element {
+        PatternElement::Relationship(rp) => rp.variable.as_ref(),
+        PatternElement::Node(_) => None,
+    });
+    pattern.elements.len() >= 3
+        && !crossed
+            .chain(&pattern.path_variable)
+            .any(|name| bound.contains(name))
 }
 
 /// `op` joined to every row of the plan before it, or alone when it is the
@@ -572,17 +561,16 @@ fn create_vector_index_op(
 /// Apply a single clause to the current plan, producing a new operator.
 fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp, PlanError> {
     match clause {
-        Clause::Match(mc) => apply_match(current, mc),
-        Clause::OptionalMatch(mc) => {
-            let scan = build_match_op(mc)?;
-            match current {
-                Some(existing) => Ok(LogicalOp::LeftOuterJoin {
-                    left: Box::new(existing),
-                    right: Box::new(scan),
-                }),
-                None => Ok(scan),
-            }
-        }
+        Clause::Match(mc) => build_match_op(current, &[], mc),
+        Clause::OptionalMatch(mc) => match current {
+            // Found apart from the rows it is optional to, and joined to them
+            // by the names it shares with them.
+            Some(existing) => Ok(LogicalOp::LeftOuterJoin {
+                right: Box::new(build_match_op(None, &collect_op_variables(&existing), mc)?),
+                left: Box::new(existing),
+            }),
+            None => build_match_op(None, &[], mc),
+        },
         Clause::Where(expr) => {
             let input = current.unwrap_or(LogicalOp::Empty);
             apply_compound_where(expr, input)
@@ -637,7 +625,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
         }
         Clause::Create(cc) => build_create_op(current, cc),
         Clause::Merge(mc) => {
-            let scan = build_pattern_scan(&mc.pattern)?;
+            let scan = build_pattern_scan(&mc.pattern, 0)?;
             let merge_op = LogicalOp::Merge {
                 pattern: Box::new(scan),
                 on_match: lower_set_items(&mc.on_match)?,
@@ -647,7 +635,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
             Ok(beside(current, merge_op))
         }
         Clause::MergeMany(mc) => {
-            let scan = build_pattern_scan(&mc.pattern)?;
+            let scan = build_pattern_scan(&mc.pattern, 0)?;
             let merge_op = LogicalOp::Merge {
                 pattern: Box::new(scan),
                 on_match: lower_set_items(&mc.on_match)?,
@@ -657,7 +645,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
             Ok(beside(current, merge_op))
         }
         Clause::Upsert(uc) => {
-            let scan = build_pattern_scan(&uc.pattern)?;
+            let scan = build_pattern_scan(&uc.pattern, 0)?;
             let upsert_op = LogicalOp::Upsert {
                 pattern: Box::new(scan),
                 on_match: lower_set_items(&uc.on_match)?,
@@ -992,7 +980,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
                 patterns: vec![pattern],
                 where_clause: None,
             };
-            let scan = build_match_op(&match_clause)?;
+            let scan = build_match_op(None, &[], &match_clause)?;
             // Compose with the prior plan if present (e.g. user wrote
             // `MATCH ... ATTACH ...`), otherwise use the synthesized scan alone.
             let input = beside(current, scan);
@@ -3449,44 +3437,84 @@ fn extract_variable_property(expr: &crate::plan::expr::Expr, variable: &str) -> 
     None
 }
 
-/// Build a logical operator tree from a MATCH clause.
-fn build_match_op(mc: &MatchClause) -> Result<LogicalOp, PlanError> {
-    if mc.patterns.is_empty() {
-        return Err(PlanError::EmptyPattern);
-    }
-
-    // Build each pattern independently, then join with CartesianProduct
-    let mut ops: Vec<LogicalOp> = Vec::new();
+/// Add the patterns of a MATCH and its WHERE to `current`, the plan of the
+/// clauses before it. `around` names what the rows it is later joined to bind.
+///
+/// Each pattern is walked on from the plan so far when that binds a node of
+/// it, and found by itself, from a node bound here or `around` if it names
+/// one, when not.
+fn build_match_op(
+    mut current: Option<LogicalOp>,
+    around: &[String],
+    mc: &MatchClause,
+) -> Result<LogicalOp, PlanError> {
+    let mut conditions = mc.where_clause.as_ref().map_or_else(Vec::new, flatten_and);
+    let follows = current.is_some();
     for pattern in &mc.patterns {
-        ops.push(build_pattern_scan(pattern)?);
+        let here = current.as_ref().map_or_else(Vec::new, collect_op_variables);
+        if walks_on_from(pattern, &here) {
+            let names_bound = |element: &PatternElement| {
+                matches!(element, PatternElement::Node(np)
+                    if np.variable.as_ref().is_some_and(|v| here.contains(v)))
+            };
+            if pattern.shortest_path {
+                if pattern.elements.iter().any(names_bound) {
+                    current = Some(build_shortest_path(pattern, current, &here)?);
+                    continue;
+                }
+            } else if let Some(at) = bound_start(pattern, &here, &conditions) {
+                current = Some(build_pattern_chain(pattern, at, current)?);
+                continue;
+            }
+        }
+        let bound = [around, &here].concat();
+        let start = bound_start(pattern, &bound, &conditions).unwrap_or(0);
+        let mut found = build_pattern_scan(pattern, start)?;
+        // What a condition asks of this pattern alone is asked before its
+        // rows join the others.
+        if follows {
+            let named = collect_pattern_variables(std::slice::from_ref(pattern));
+            let (own, others) = conditions.into_iter().partition::<Vec<_>, _>(|condition| {
+                let read = collect_expr_variables(condition);
+                !read.is_empty() && read.iter().all(|v| named.contains(v))
+            });
+            conditions = others;
+            if !own.is_empty() {
+                found = apply_compound_where(&conjoin_predicates(own), found)?;
+            }
+        }
+        current = Some(beside(current, found));
     }
-
-    let mut result = ops.remove(0);
-    for op in ops {
-        result = LogicalOp::CartesianProduct {
-            left: Box::new(result),
-            right: Box::new(op),
-        };
+    let plan = current.filter(|_| !mc.patterns.is_empty());
+    let plan = plan.ok_or(PlanError::EmptyPattern)?;
+    // Decomposed into a VectorFilter, TextFilter, Filter pipeline.
+    if conditions.is_empty() {
+        return Ok(plan);
     }
+    apply_compound_where(&conjoin_predicates(conditions), plan)
+}
 
-    // Apply WHERE filter if present.
-    // Compound predicate splitting: decomposes AND predicates into
-    // VectorFilter → TextFilter → generic Filter pipeline.
-    if let Some(ref pred) = mc.where_clause {
-        result = apply_compound_where(pred, result)?;
-    }
-
-    Ok(result)
+/// The scan that finds the nodes `np` describes.
+fn build_node_scan(np: &NodePattern) -> Result<LogicalOp, PlanError> {
+    Ok(LogicalOp::NodeScan {
+        variable: np.variable.clone().unwrap_or_default(),
+        labels: np.labels.clone(),
+        property_filters: lower_property_filters(&np.properties)?,
+    })
 }
 
 /// Build a single-pair shortest-path plan from `p = shortestPath((a)-[*]->(b))`.
 ///
-/// Both endpoints are scanned (carrying their inline label / property filters)
-/// and joined, so the BFS runs between each matching `(a, b)` pair. The path is
-/// bound to the named-path variable. v1 supports the self-contained form where
-/// the endpoint filters live inside the `shortestPath(...)` pattern; endpoints
-/// pre-bound by an earlier clause are not yet reused.
-fn build_shortest_path(pattern: &Pattern) -> Result<LogicalOp, PlanError> {
+/// The search runs between the endpoints of each row of `current`. One its
+/// rows bind already, by a name in `bound` the pattern says nothing more of,
+/// is taken from them; any other is scanned, carrying its inline label and
+/// property filters, and joined to them. The path is bound to the named-path
+/// variable.
+fn build_shortest_path(
+    pattern: &Pattern,
+    current: Option<LogicalOp>,
+    bound: &[String],
+) -> Result<LogicalOp, PlanError> {
     // Capped at the engine's hop ceiling; the executor clamps again to be safe.
     const SHORTEST_PATH_DEFAULT_MAX_HOPS: u64 = 10;
 
@@ -3519,20 +3547,14 @@ fn build_shortest_path(pattern: &Pattern) -> Result<LogicalOp, PlanError> {
         )
     })?;
 
-    let scan_source = LogicalOp::NodeScan {
-        variable: source.clone(),
-        labels: src_np.labels.clone(),
-        property_filters: lower_property_filters(&src_np.properties)?,
+    let endpoint = |plan: Option<LogicalOp>, np: &NodePattern| match plan {
+        Some(plan) if is_bare(np) && np.variable.as_ref().is_some_and(|v| bound.contains(v)) => {
+            Ok(plan)
+        }
+        plan => Ok::<_, PlanError>(beside(plan, build_node_scan(np)?)),
     };
-    let scan_target = LogicalOp::NodeScan {
-        variable: target.clone(),
-        labels: tgt_np.labels.clone(),
-        property_filters: lower_property_filters(&tgt_np.properties)?,
-    };
-    let input = LogicalOp::CartesianProduct {
-        left: Box::new(scan_source),
-        right: Box::new(scan_target),
-    };
+    let from_source = endpoint(current, src_np)?;
+    let input = endpoint(Some(from_source), tgt_np)?;
 
     let max_depth = rel
         .length
@@ -3550,67 +3572,77 @@ fn build_shortest_path(pattern: &Pattern) -> Result<LogicalOp, PlanError> {
     })
 }
 
-/// Build a scan + traversal chain from a single pattern.
-fn build_pattern_scan(pattern: &Pattern) -> Result<LogicalOp, PlanError> {
+/// Build the plan that finds `pattern` by itself, walked from its element
+/// `at`, a node.
+fn build_pattern_scan(pattern: &Pattern, at: usize) -> Result<LogicalOp, PlanError> {
     if pattern.elements.is_empty() {
         return Err(PlanError::EmptyPattern);
     }
-
     if pattern.shortest_path {
-        return build_shortest_path(pattern);
+        return build_shortest_path(pattern, None, &[]);
     }
+    build_pattern_chain(pattern, at, None)
+}
 
-    let mut current: Option<LogicalOp> = None;
+/// Whether `np` says no more of a node than its name.
+fn is_bare(np: &NodePattern) -> bool {
+    np.labels.is_empty() && np.properties.is_empty()
+}
 
-    for element in &pattern.elements {
-        match element {
-            PatternElement::Node(np) => {
-                if current.is_none() {
-                    // First node in pattern: NodeScan
-                    current = Some(LogicalOp::NodeScan {
-                        variable: np.variable.clone().unwrap_or_default(),
-                        labels: np.labels.clone(),
-                        property_filters: lower_property_filters(&np.properties)?,
-                    });
-                }
-                // Subsequent nodes are handled as part of Traverse
-            }
-            PatternElement::Relationship(rp) => {
-                let source = current.ok_or(PlanError::UnsupportedPattern)?;
+/// Build the walk of `pattern` from its element `at`, a node: a Traverse for
+/// each relationship after it, then for each before it, crossed the other way.
+///
+/// The rows of `base` bind the node already. One the pattern says more of is
+/// read again and joined to them by its name.
+fn build_pattern_chain(
+    pattern: &Pattern,
+    at: usize,
+    base: Option<LogicalOp>,
+) -> Result<LogicalOp, PlanError> {
+    let (before, rest) = pattern.elements.split_at(at);
+    let Some((PatternElement::Node(start), after)) = rest.split_first() else {
+        return Err(PlanError::UnsupportedPattern);
+    };
+    let mut current = match base {
+        Some(input) if is_bare(start) => input,
+        base => beside(base, build_node_scan(start)?),
+    };
 
-                // Find the source variable from the previous node
-                let source_var = find_last_variable(&source);
-
-                // The next element should be a Node — find it
-                // (In our AST, pattern_element alternates Node-Rel-Node)
-                // The target node info will be in the NEXT iteration.
-                // But we can't look ahead here, so we store the relationship
-                // and the next Node iteration will complete the Traverse.
-                // Actually, let me restructure: process pairs of (Rel, Node).
-
-                // For now, create a Traverse with empty target (will be filled)
-                current = Some(LogicalOp::Traverse {
-                    input: Box::new(source),
-                    source: source_var,
-                    edge_types: rp.rel_types.clone(),
-                    direction: lower_direction(rp.direction),
-                    target_variable: String::new(), // filled by next Node
-                    target_labels: Vec::new(),
-                    length: rp.length.map(lower_length_bound),
-                    edge_variable: rp.variable.clone(),
-                    target_filters: Vec::new(),
-                    edge_filters: lower_property_filters(&rp.properties)?,
-                    temporal_filter: None,
-                    path_variable: None,
-                });
-            }
-        }
+    let mut source = start.variable.as_ref();
+    for step in after.chunks(2) {
+        let [
+            PatternElement::Relationship(rel),
+            PatternElement::Node(target),
+        ] = step
+        else {
+            return Err(PlanError::UnsupportedPattern);
+        };
+        current = build_step(
+            current,
+            source,
+            (rel, lower_direction(rel.direction)),
+            target,
+        )?;
+        source = target.variable.as_ref();
     }
-
-    // Post-process: fill in target info from the pattern structure.
-    // Walk the elements in pairs: (Node, Rel, Node, Rel, Node, ...)
-    // The first Node is the scan, each (Rel, Node) pair is a Traverse.
-    let mut result = build_pattern_chain(&pattern.elements, None)?;
+    source = start.variable.as_ref();
+    for step in before.rchunks(2) {
+        let [
+            PatternElement::Node(target),
+            PatternElement::Relationship(rel),
+        ] = step
+        else {
+            return Err(PlanError::UnsupportedPattern);
+        };
+        let backward = match rel.direction {
+            Direction::Outgoing => Direction::Incoming,
+            Direction::Incoming => Direction::Outgoing,
+            Direction::Both => Direction::Both,
+        };
+        let step = (rel, lower_direction(backward));
+        current = build_step(current, source, step, target)?;
+        source = target.variable.as_ref();
+    }
 
     // Named path on a single-relationship pattern (`p = (a)-[:R*]->(b)` or a
     // one-hop `p = (a)-[:R]->(b)`): bind the route on the lone Traverse so the
@@ -3618,90 +3650,35 @@ fn build_pattern_scan(pattern: &Pattern) -> Result<LogicalOp, PlanError> {
     // yet projected (the path would have to span multiple Traverse ops).
     if let Some(pv) = &pattern.path_variable
         && pattern.elements.len() == 3
-        && let LogicalOp::Traverse { path_variable, .. } = &mut result
+        && let LogicalOp::Traverse { path_variable, .. } = &mut current
     {
         *path_variable = Some(pv.clone());
     }
-
-    Ok(result)
+    Ok(current)
 }
 
-/// Build a chain of NodeScan → Traverse → Traverse from pattern elements.
-///
-/// When `base` is `Some`, the pattern's first node is already bound by a prior
-/// clause: the chain traverses out of that binding instead of opening a fresh
-/// `NodeScan`, so `MATCH (p) ... MATCH (p)-[:R]->(f)` continues from the bound
-/// `p` rather than re-scanning every node (which would drop the prior filter).
-fn build_pattern_chain(
-    elements: &[PatternElement],
-    base: Option<LogicalOp>,
+/// One step of a walk: from the node `source` names across `rel`, in the
+/// direction given, to `target`.
+fn build_step(
+    input: LogicalOp,
+    source: Option<&String>,
+    (rel, direction): (&RelationshipPattern, crate::plan::Direction),
+    target: &NodePattern,
 ) -> Result<LogicalOp, PlanError> {
-    if elements.is_empty() {
-        return Err(PlanError::EmptyPattern);
-    }
-
-    // First element must be a Node
-    let first_node = match &elements[0] {
-        PatternElement::Node(np) => np,
-        _ => return Err(PlanError::UnsupportedPattern),
-    };
-
-    let mut current = match base {
-        Some(input) => input,
-        None => LogicalOp::NodeScan {
-            variable: first_node.variable.clone().unwrap_or_default(),
-            labels: first_node.labels.clone(),
-            property_filters: lower_property_filters(&first_node.properties)?,
-        },
-    };
-
-    let source_var = first_node.variable.clone().unwrap_or_default();
-    let mut last_var = source_var;
-
-    // Process remaining elements in (Relationship, Node) pairs
-    let mut i = 1;
-    while i < elements.len() {
-        let rel = match &elements[i] {
-            PatternElement::Relationship(rp) => rp,
-            PatternElement::Node(_) => {
-                // Two nodes in a row without a relationship — skip
-                i += 1;
-                continue;
-            }
-        };
-
-        let target_node = if i + 1 < elements.len() {
-            match &elements[i + 1] {
-                PatternElement::Node(np) => np,
-                _ => return Err(PlanError::UnsupportedPattern),
-            }
-        } else {
-            // Relationship without target node
-            return Err(PlanError::UnsupportedPattern);
-        };
-
-        let target_var = target_node.variable.clone().unwrap_or_default();
-
-        current = LogicalOp::Traverse {
-            input: Box::new(current),
-            source: last_var.clone(),
-            edge_types: rel.rel_types.clone(),
-            direction: lower_direction(rel.direction),
-            target_variable: target_var.clone(),
-            target_labels: target_node.labels.clone(),
-            length: rel.length.map(lower_length_bound),
-            edge_variable: rel.variable.clone(),
-            target_filters: lower_property_filters(&target_node.properties)?,
-            edge_filters: lower_property_filters(&rel.properties)?,
-            temporal_filter: None,
-            path_variable: None,
-        };
-
-        last_var = target_var;
-        i += 2;
-    }
-
-    Ok(current)
+    Ok(LogicalOp::Traverse {
+        input: Box::new(input),
+        source: source.cloned().unwrap_or_default(),
+        edge_types: rel.rel_types.clone(),
+        direction,
+        target_variable: target.variable.clone().unwrap_or_default(),
+        target_labels: target.labels.clone(),
+        length: rel.length.map(lower_length_bound),
+        edge_variable: rel.variable.clone(),
+        target_filters: lower_property_filters(&target.properties)?,
+        edge_filters: lower_property_filters(&rel.properties)?,
+        temporal_filter: None,
+        path_variable: None,
+    })
 }
 
 /// Build a RETURN clause into Project (or Aggregate + Project).
@@ -4670,8 +4647,34 @@ fn collect_pattern_variables(patterns: &[Pattern]) -> Vec<String> {
 /// LogicalOp, not during execution).
 fn collect_op_variables(op: &LogicalOp) -> Vec<String> {
     match op {
-        LogicalOp::NodeScan { variable, .. } => vec![variable.clone()],
+        LogicalOp::NodeScan { variable, .. } | LogicalOp::IndexScan { variable, .. } => {
+            vec![variable.clone()]
+        }
+        LogicalOp::HnswScan { binding, .. } | LogicalOp::TextIndexScan { binding, .. } => {
+            vec![binding.clone()]
+        }
         LogicalOp::Traverse {
+            input,
+            target_variable,
+            edge_variable,
+            path_variable,
+            ..
+        } => {
+            let mut vars = collect_op_variables(input);
+            vars.push(target_variable.clone());
+            vars.extend(edge_variable.iter().chain(path_variable).cloned());
+            vars
+        }
+        LogicalOp::ShortestPath {
+            input,
+            path_variable,
+            ..
+        } => {
+            let mut vars = collect_op_variables(input);
+            vars.push(path_variable.clone());
+            vars
+        }
+        LogicalOp::EdgeVectorSearch {
             input,
             target_variable,
             edge_variable,
@@ -4679,8 +4682,37 @@ fn collect_op_variables(op: &LogicalOp) -> Vec<String> {
         } => {
             let mut vars = collect_op_variables(input);
             vars.push(target_variable.clone());
-            if let Some(ev) = edge_variable {
-                vars.push(ev.clone());
+            vars.extend(edge_variable.clone());
+            vars
+        }
+        LogicalOp::CreateNode {
+            input, variable, ..
+        } => {
+            let mut vars = input.as_deref().map_or_else(Vec::new, collect_op_variables);
+            vars.extend(variable.clone());
+            vars
+        }
+        LogicalOp::CreateEdge {
+            input, variable, ..
+        } => {
+            let mut vars = collect_op_variables(input);
+            vars.extend(variable.clone());
+            vars
+        }
+        LogicalOp::Merge { pattern, .. } => collect_op_variables(pattern),
+        // What the body returns joins the row it ran for; a body that returns
+        // nothing leaves the row as it was.
+        LogicalOp::CallSubquery { input, body, .. } => {
+            let mut vars = collect_op_variables(input);
+            let mut returned = &**body;
+            while let LogicalOp::Sort { input, .. }
+            | LogicalOp::Limit { input, .. }
+            | LogicalOp::Skip { input, .. } = returned
+            {
+                returned = input;
+            }
+            if matches!(returned, LogicalOp::Project { .. }) {
+                vars.extend(collect_op_variables(returned));
             }
             vars
         }
@@ -4711,7 +4743,15 @@ fn collect_op_variables(op: &LogicalOp) -> Vec<String> {
         | LogicalOp::Aggregate { input, .. }
         | LogicalOp::Sort { input, .. }
         | LogicalOp::Limit { input, .. }
-        | LogicalOp::Skip { input, .. } => collect_op_variables(input),
+        | LogicalOp::Skip { input, .. }
+        | LogicalOp::VectorTopK { input, .. }
+        | LogicalOp::MaxSimTopK { input, .. }
+        | LogicalOp::RankFuse { input, .. }
+        | LogicalOp::DocScore { input, .. }
+        | LogicalOp::Update { input, .. }
+        | LogicalOp::RemoveOp { input, .. }
+        | LogicalOp::Delete { input, .. }
+        | LogicalOp::Foreach { input, .. } => collect_op_variables(input),
         LogicalOp::CartesianProduct { left, right } | LogicalOp::LeftOuterJoin { left, right } => {
             let mut vars = collect_op_variables(left);
             vars.extend(collect_op_variables(right));
@@ -4731,6 +4771,75 @@ fn collect_op_variables(op: &LogicalOp) -> Vec<String> {
         }
         _ => Vec::new(),
     }
+}
+
+/// The variables both sides of a join bind, each once, in the order `right`
+/// binds them: what their rows are joined on. None makes it a product.
+pub(crate) fn shared_variables(left: &LogicalOp, right: &LogicalOp) -> Vec<String> {
+    let bound = collect_op_variables(left);
+    let mut shared: Vec<String> = Vec::new();
+    for name in collect_op_variables(right) {
+        // Nodes without a name share the empty one and nothing else.
+        if !name.is_empty() && bound.contains(&name) && !shared.contains(&name) {
+            shared.push(name);
+        }
+    }
+    shared
+}
+
+/// A scan the right side of a join starts with, of a node its left side binds
+/// too: it need read only the nodes the left rows bind.
+pub(crate) struct BoundStart<'p> {
+    /// The variable of the scan, where the plan keeps it.
+    pub(crate) variable: &'p String,
+    /// The shared nodes the walk out of the scan reaches.
+    pub(crate) reached: Vec<&'p String>,
+}
+
+/// The scans of `right` that find a variable in `shared`. A scan under an
+/// operator that keeps some of its rows by the others, a LIMIT or a top K, is
+/// not one: with fewer rows it would keep different ones.
+pub(crate) fn bound_starts<'p>(
+    right: &'p LogicalOp,
+    shared: &[impl AsRef<str>],
+) -> Vec<BoundStart<'p>> {
+    fn visit<'p, S: AsRef<str>>(
+        op: &'p LogicalOp,
+        shared: &[S],
+        mut reached: Vec<&'p String>,
+        out: &mut Vec<BoundStart<'p>>,
+    ) {
+        let is_shared = |name: &String| shared.iter().any(|s| s.as_ref() == name);
+        match op {
+            LogicalOp::NodeScan { variable, .. } if is_shared(variable) => {
+                reached.retain(|name| *name != variable);
+                out.push(BoundStart { variable, reached });
+            }
+            LogicalOp::Traverse {
+                input,
+                target_variable,
+                ..
+            } => {
+                if is_shared(target_variable) && !reached.contains(&target_variable) {
+                    reached.push(target_variable);
+                }
+                visit(input, shared, reached, out);
+            }
+            LogicalOp::Filter { input, .. }
+            | LogicalOp::VectorFilter { input, .. }
+            | LogicalOp::TextFilter { input, .. }
+            | LogicalOp::EncryptedFilter { input, .. }
+            | LogicalOp::ShortestPath { input, .. } => visit(input, shared, reached, out),
+            LogicalOp::CartesianProduct { left, right } => {
+                visit(left, shared, Vec::new(), out);
+                visit(right, shared, Vec::new(), out);
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    visit(right, shared, Vec::new(), &mut out);
+    out
 }
 
 /// Collect all variable names referenced in an expression.
@@ -4947,22 +5056,6 @@ fn try_extract_encrypted_filter(expr: &Expr, input: LogicalOp) -> Option<Logical
         });
     }
     None
-}
-
-fn find_last_variable(op: &LogicalOp) -> String {
-    match op {
-        LogicalOp::NodeScan { variable, .. } => variable.clone(),
-        LogicalOp::Traverse {
-            target_variable, ..
-        } => target_variable.clone(),
-        LogicalOp::CartesianProduct { right, .. } => find_last_variable(right),
-        LogicalOp::Filter { input, .. }
-        | LogicalOp::Project { input, .. }
-        | LogicalOp::Sort { input, .. }
-        | LogicalOp::Limit { input, .. }
-        | LogicalOp::Skip { input, .. } => find_last_variable(input),
-        _ => String::new(),
-    }
 }
 
 // =============================================================================

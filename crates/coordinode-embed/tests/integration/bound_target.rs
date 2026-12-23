@@ -976,6 +976,50 @@ fn a_later_pattern_reads_only_the_bound_node() {
     assert_eq!(table(&rows, &["n"]), ints(&[1]));
 }
 
+/// A later pattern finds a bound node wherever it is kept: in a table's
+/// columns, and in the stored state of an earlier moment, which the node has
+/// left since.
+#[test]
+fn a_bound_node_is_found_where_it_is_kept() {
+    let mut db = Database::open_in_memory().expect("open");
+    let table_of = "CREATE TABLE Trade (id BIGINT PRIMARY KEY, qty INT) STORAGE COLUMNAR";
+    run(&mut db, table_of, &[]);
+    for (id, qty) in [(1, 10), (2, 20)] {
+        let row = format!("CREATE (:Trade {{id: {id}, qty: {qty}}})");
+        run(&mut db, &row, &[]);
+    }
+    for (later, expected) in [
+        ("MATCH (t:Trade) MATCH (t:Trade {qty: 20})", &[2][..]),
+        ("MATCH (t:Trade {id: 1}) MATCH (t:Trade)", &[1]),
+        ("MATCH (t:Trade {id: 1}) MATCH (t:Trade {qty: 20})", &[]),
+    ] {
+        let rows = run(&mut db, &format!("{later} RETURN t.id AS id"), &[]);
+        assert_eq!(table(&rows, &["id"]), ints(expected), "{later}");
+    }
+
+    let a = node(&mut db, "(n:A {k: 1})");
+    let b = node(&mut db, "(n:B)");
+    relate(&mut db, &a, "R {n: 1}", &b);
+    let tx = db.begin_transaction().expect("begin");
+    db.execute_in_transaction(tx, "CREATE (:Mark)", None)
+        .expect("mark");
+    let committed = db.commit_transaction(tx).expect("commit");
+    let before = committed.commit_ts.as_raw();
+    run(&mut db, "MATCH (a:A) SET a.k = 2", &[]);
+    let then = format!(" AS OF TIMESTAMP {before}");
+    for (k, moment, expected) in [
+        (1, then.as_str(), &[1][..]),
+        (2, &then, &[]),
+        (1, "", &[]),
+        (2, "", &[1]),
+    ] {
+        let statement =
+            format!("MATCH (a:A) MATCH (a:A {{k: {k}}})-[r:R]->(b) RETURN r.n AS n{moment}");
+        let rows = run(&mut db, &statement, &[]);
+        assert_eq!(table(&rows, &["n"]), ints(expected), "{statement}");
+    }
+}
+
 /// One pattern crosses a relationship once, so a name given to two of its
 /// relationships is an error, found before anything is written: taken for the
 /// last of them it would delete a relationship the statement does not single

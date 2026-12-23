@@ -4731,6 +4731,7 @@ impl Database {
             shard_id: self.shard_id,
             scan_paging: scan_paging.clone(),
             scan_row_cap: None,
+            bound_scans: Vec::new(),
             operations: self.operations.as_deref(),
             transactions: Some(&self.interactive),
             adaptive: self.adaptive_config.clone(),

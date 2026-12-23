@@ -694,6 +694,50 @@ fn a_pattern_is_walked_from_its_bound_node() {
     }
 }
 
+/// A pattern keeps the start it is written with where walking it from the
+/// bound node would lose an index on that start, or give other rows: a named
+/// walk or path turned round, a walk of no relationships whose node is not
+/// looked at, a property read before the node that has it is bound.
+#[test]
+fn a_pattern_keeps_its_start_where_the_bound_node_is_a_worse_one() {
+    for later in [
+        "(b:B {k: 1})-[:R]->(a)",
+        "(b:B)-[:R]->(a) WHERE b.k = 1",
+        "(b)-[r:R*1..2]->(a)",
+        "(b)-[:R*0..2]->(a)",
+        "p = (b)-[:R]->(a)",
+        "(b)-[:R]->(a)-[:S {n: b.n}]->(c)",
+    ] {
+        let explain = plan(&format!("MATCH (a:A) MATCH {later} RETURN b")).explain();
+        assert_eq!(explain.matches("NodeScan").count(), 2, "{later}: {explain}");
+        assert!(explain.contains("Join(on: a)"), "{later}: {explain}");
+        assert!(!explain.contains("starting from"), "{later}: {explain}");
+    }
+}
+
+/// EXPLAIN says which bound nodes the right side of a join starts from. A
+/// subquery's LIMIT keeps its rows by all of them, so a scan under one still
+/// reads all.
+#[test]
+fn explain_names_the_nodes_a_join_starts_from() {
+    let again = "MATCH (a:A) MATCH (a:Hub {k: 1}) RETURN a";
+    let explain = plan(again).explain();
+    assert!(explain.contains("Join(on: a) starting from a"), "{explain}");
+
+    let scan = || LogicalOp::NodeScan {
+        variable: "a".into(),
+        labels: vec![],
+        property_filters: vec![],
+    };
+    let limited = LogicalOp::Limit {
+        input: Box::new(scan()),
+        count: crate::plan::expr::Expr::Literal(Value::Int(1)),
+    };
+    assert_eq!(bound_starts(&scan(), &["a"]).len(), 1);
+    assert!(bound_starts(&scan(), &["b"]).is_empty());
+    assert!(bound_starts(&limited, &["a"]).is_empty());
+}
+
 /// MATCH (a) MATCH (b) WHERE b.x = 5 (local only — no lifting needed).
 #[test]
 fn multi_match_local_where_stays_in_branch() {

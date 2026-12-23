@@ -37,6 +37,7 @@ fn make_test_ctx<'a>(
         shard_id: 1,
         scan_paging: None,
         scan_row_cap: None,
+        bound_scans: Vec::new(),
         operations: None,
         transactions: None,
         adaptive: AdaptiveConfig::default(),

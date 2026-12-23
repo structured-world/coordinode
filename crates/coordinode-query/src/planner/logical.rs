@@ -2014,8 +2014,15 @@ fn estimate_op_cost(
         LogicalOp::CartesianProduct { left, right } => {
             let (left_cost, left_rows) = estimate_op_cost(left, defaults, stats, hints);
             let (right_cost, right_rows) = estimate_op_cost(right, defaults, stats, hints);
-            let rows = left_rows * right_rows;
-            if rows > 10000.0 {
+            let shared = !super::builder::shared_variables(left, right).is_empty();
+            // Sides that share a variable meet where it is the same, about
+            // once for each row of the larger one.
+            let rows = if shared {
+                left_rows.max(right_rows)
+            } else {
+                left_rows * right_rows
+            };
+            if !shared && rows > 10000.0 {
                 hints.push(format!(
                     "CartesianProduct produces ~{} rows — consider adding a join predicate",
                     rows as u64,
@@ -2028,7 +2035,11 @@ fn estimate_op_cost(
             let (left_cost, left_rows) = estimate_op_cost(left, defaults, stats, hints);
             let (right_cost, right_rows) = estimate_op_cost(right, defaults, stats, hints);
             // OPTIONAL MATCH: at least left_rows (NULLs for unmatched)
-            let rows = left_rows.max(left_rows * right_rows * 0.1);
+            let rows = if super::builder::shared_variables(left, right).is_empty() {
+                left_rows.max(left_rows * right_rows * 0.1)
+            } else {
+                left_rows.max(right_rows)
+            };
             (left_cost + right_cost + rows * 0.01, rows)
         }
 
@@ -2424,6 +2435,23 @@ fn after_colon(names: &[String], separator: &str) -> String {
     format!(":{}", names.join(separator))
 }
 
+/// What a join of `left` and `right` is on, the variables both bind, and the
+/// nodes the right side starts from because the left side binds them; `None`
+/// when they share no variable.
+fn joined_on(left: &LogicalOp, right: &LogicalOp) -> Option<String> {
+    use super::builder::{bound_starts, shared_variables};
+    let shared = shared_variables(left, right);
+    if shared.is_empty() {
+        return None;
+    }
+    let mut on = format!("(on: {})", shared.join(", "));
+    for (i, start) in bound_starts(right, &shared).iter().enumerate() {
+        on.push_str(if i == 0 { " starting from " } else { ", " });
+        on.push_str(start.variable);
+    }
+    Some(on)
+}
+
 /// The side of its threshold a vector predicate keeps.
 fn threshold_side(less_than: bool) -> &'static str {
     if less_than { "<" } else { ">" }
@@ -2644,7 +2672,11 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             explain_op(input, indent + 1, output);
         }
         LogicalOp::CartesianProduct { left, right } => {
-            output.push_str(&format!("{prefix}CartesianProduct\n"));
+            let line = match joined_on(left, right) {
+                Some(on) => format!("Join{on}"),
+                None => "CartesianProduct".to_string(),
+            };
+            output.push_str(&format!("{prefix}{line}\n"));
             explain_op(left, indent + 1, output);
             explain_op(right, indent + 1, output);
         }
@@ -2884,7 +2916,8 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             explain_op(input, indent + 1, output);
         }
         LogicalOp::LeftOuterJoin { left, right } => {
-            output.push_str(&format!("{prefix}LeftOuterJoin\n"));
+            let on = joined_on(left, right).unwrap_or_default();
+            output.push_str(&format!("{prefix}LeftOuterJoin{on}\n"));
             explain_op(left, indent + 1, output);
             explain_op(right, indent + 1, output);
         }

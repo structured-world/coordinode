@@ -193,6 +193,7 @@ fn attempt(
         shard_id: env.shard_id(),
         scan_paging: None,
         scan_row_cap: None,
+        bound_scans: Vec::new(),
         operations: None,
         transactions: None,
         adaptive: AdaptiveConfig::default(),

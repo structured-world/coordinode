@@ -28,6 +28,12 @@ pub enum SemanticError {
     #[error("variable `{name}` already defined")]
     DuplicateVariable { name: String },
 
+    /// Two relationships of one pattern share a name. A pattern crosses a
+    /// relationship once, so the name can stand for neither. Naming in a
+    /// later clause a relationship already bound is not this error.
+    #[error("relationship variable `{name}` names two relationships of one pattern")]
+    RepeatedRelationship { name: String },
+
     /// Label referenced in pattern but not found in schema.
     #[error("unknown label `{name}`")]
     UnknownLabel { name: String },
@@ -545,6 +551,7 @@ impl<'a> Analyzer<'a> {
         if let Some(ref pv) = pattern.path_variable {
             self.scope.insert(pv.clone(), Vec::new());
         }
+        self.check_relationship_names(pattern);
         for element in &pattern.elements {
             match element {
                 PatternElement::Node(np) => {
@@ -569,6 +576,25 @@ impl<'a> Analyzer<'a> {
                         self.check_expr(expr);
                     }
                 }
+            }
+        }
+    }
+
+    /// Report each name given to more than one relationship of `pattern`.
+    fn check_relationship_names(&mut self, pattern: &Pattern) {
+        let mut names: Vec<&str> = Vec::new();
+        for element in &pattern.elements {
+            let PatternElement::Relationship(rp) = element else {
+                continue;
+            };
+            let Some(name) = &rp.variable else {
+                continue;
+            };
+            if names.contains(&name.as_str()) {
+                self.errors
+                    .push(SemanticError::RepeatedRelationship { name: name.clone() });
+            } else {
+                names.push(name);
             }
         }
     }
@@ -708,6 +734,7 @@ impl<'a> Analyzer<'a> {
     /// A pattern used as a predicate binds nothing: its nodes must be known
     /// already.
     fn check_pattern_predicate(&mut self, pattern: &Pattern) {
+        self.check_relationship_names(pattern);
         for element in &pattern.elements {
             let properties = match element {
                 PatternElement::Node(node) => {

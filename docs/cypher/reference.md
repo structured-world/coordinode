@@ -32,6 +32,10 @@ MATCH (a:User)-[r:LIKES]->(b)             -- only relationships from this a to t
 DELETE r
 ```
 
+Such a pattern starts from the nodes already bound, wherever in it they stand, instead of scanning for them again. It is still walked from its first node where that one has a label and a filter of its own, which an index may answer, where the pattern gives a named path, or where a variable-length relationship before the bound node has a name or may cross nothing.
+
+Within one pattern a relationship is crossed once, so one name for two of its relationships, as in `(a)-[r]->(b)-[r]->(c)`, is an error.
+
 #### OPTIONAL MATCH ✅
 
 Like MATCH but produces `null` for unmatched parts instead of dropping the row. A variable it left `null` stays bound: a later MATCH that names it matches nothing.
@@ -1184,7 +1188,7 @@ RETURN u
 |----------|----------|---------|
 | `MissingIndex` | CRITICAL | Full label scan on a filtered property with no index |
 | `UnboundedTraversal` | WARNING | Variable-length path `*..` without upper bound |
-| `CartesianProduct` | WARNING | Two disconnected MATCH patterns (cross-join) |
+| `CartesianProduct` | WARNING | Two MATCH patterns with no variable in common (cross-join) |
 | `KnnWithoutIndex` | WARNING | `ORDER BY vector_distance(...) LIMIT n` without a vector index |
 | `VectorWithoutPreFilter` | INFO | Vector scan without graph narrowing — suggest pre-filtering with MATCH |
 
@@ -1201,6 +1205,8 @@ ddl:         CREATE INDEX user_email ON User(email)
 #### EXPLAIN (logical plan) ✅
 
 Returns the logical plan for a query without executing it. Available via the `CypherService.Explain` RPC.
+
+Patterns that share variables are shown as `Join(on: h)`, naming what they are joined on, and an OPTIONAL MATCH as `LeftOuterJoin(on: a)`. `starting from a` after it means that the right side reads the nodes `a` the left side has bound, not all that the `NodeScan` below it would match; a columnar label and a read of retained history are still scanned whole and then joined. `CartesianProduct` is shown only for patterns that share no variable.
 
 #### Counting the nodes of one label ✅
 
