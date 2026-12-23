@@ -535,11 +535,12 @@ impl Answers {
 /// `concern` as a request states it.
 fn on_the_wire(concern: WriteConcern) -> replication::WriteConcern {
     use replication::write_concern::W;
-    let WriteAck::Acks(acks) = concern.w else {
-        unreachable!("only counted concerns are compared")
-    };
     replication::WriteConcern {
-        w: Some(W::Acks(acks)),
+        w: Some(match concern.w {
+            WriteAck::Acks(acks) => W::Acks(acks),
+            // The declaring write of a run waits for a majority.
+            WriteAck::Majority => W::Mode(replication::WriteConcernMode::Majority as i32),
+        }),
         journal: match concern.journal {
             Journal::Memory => replication::Journal::Memory,
             Journal::Cache => replication::Journal::Cache,
