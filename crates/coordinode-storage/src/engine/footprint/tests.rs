@@ -270,7 +270,13 @@ fn a_refused_write_tells_the_squeeze_listener() {
         Err(StorageError::CapacityExhausted { .. })
     ));
     assert_eq!(told.load(Ordering::SeqCst), 2, "a client without any room");
+    assert!(matches!(
+        footprints.look_for_room(Admit::Client),
+        Err(StorageError::CapacityExhausted { .. })
+    ));
+    assert_eq!(told.load(Ordering::SeqCst), 2, "a look refuses no write");
     drop(held);
+    footprints.look_for_room(Admit::Client).unwrap();
     footprints.has_room(Admit::Client).unwrap();
     assert_eq!(told.load(Ordering::SeqCst), 2, "room again");
 }

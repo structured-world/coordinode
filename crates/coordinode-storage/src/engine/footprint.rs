@@ -1607,11 +1607,22 @@ impl Footprints {
     /// [`StorageError::CapacityExhausted`] for the first endpoint without
     /// room.
     pub fn has_room(&self, class: Admit) -> Result<(), StorageError> {
+        let room = self.look_for_room(class);
+        if room.is_err() {
+            self.squeeze();
+        }
+        room
+    }
+
+    /// The answer of [`Self::has_room`] without asking for anything: for
+    /// whoever refused no write now and only waits for room.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::has_room`].
+    pub fn look_for_room(&self, class: Admit) -> Result<(), StorageError> {
         match self.endpoints.iter().find(|f| !f.has_room(class)) {
-            Some(full) => {
-                self.squeeze();
-                Err(full.refusal())
-            }
+            Some(full) => Err(full.refusal()),
             None => Ok(()),
         }
     }

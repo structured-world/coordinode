@@ -140,6 +140,12 @@ async fn leader(engine: &Arc<StorageEngine>) -> RaftNode {
         .metrics(|m| m.current_leader == Some(1), "it leads")
         .await
         .expect("leader");
+    // The one entry a new leader appends on its own, at any moment after it
+    // leads: recorded here, it takes no index between a test's own writes.
+    until("the leader records its version", || {
+        node.version.pair_to_record().is_none()
+    })
+    .await;
     node
 }
 
@@ -178,6 +184,48 @@ fn assert_written(engine: &StorageEngine, writes: std::ops::RangeInclusive<u64>)
             "write {n} is in the tables"
         );
     }
+}
+
+/// A leader's record a hard limit refuses asks the store for room once,
+/// however often it looks, and finds room once there is some; the next
+/// refusal asks again. A wait for free space alone asks for nothing and does
+/// not count as asking. Bug prevented: every report of the Raft instance
+/// counted as a refused write, and a full leader compacted its log over and
+/// over.
+#[test]
+fn a_record_waiting_for_room_asks_for_it_once() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    let (dir, engine) = limited_engine(1);
+    let scratch = dir.path().join("scratch");
+    let taken = take_all_room(&engine, &scratch);
+    let asked = Arc::new(AtomicUsize::new(0));
+    engine.footprints().on_squeeze({
+        let asked = Arc::clone(&asked);
+        move || {
+            asked.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let mut room = crate::cluster::RoomForRecord::default();
+
+    let asked = || asked.load(Ordering::SeqCst);
+    let space = engine.space();
+
+    space.set_reserve(u64::MAX, u64::MAX);
+    assert!(!room.found(space), "the disk is below its reserve");
+    assert_eq!(asked(), 0, "making room under the limit frees no disk");
+    space.set_reserve(0, 0);
+    assert!(!room.found(space), "the limit alone refuses it now");
+    assert_eq!(asked(), 1, "the first refusal by the limit");
+    assert!(!room.found(space), "it still does");
+    assert_eq!(asked(), 1, "a look asks for nothing");
+
+    give_room_back(&engine, &scratch, taken);
+    assert!(room.found(space), "there is room again");
+    let _taken = take_all_room(&engine, &scratch);
+    let before = asked();
+    assert!(!room.found(space), "full once more");
+    assert_eq!(asked(), before + 1, "another refusal");
 }
 
 /// A write a hard limit refuses makes the member compact its log and drop
@@ -272,19 +320,20 @@ async fn a_refused_write_finishes_a_purge_put_off_for_lack_of_room() {
     node.shutdown().await.expect("shutdown");
 }
 
-/// Have openraft hold a snapshot at what `node` applied; its index.
+/// Have openraft hold a snapshot at what `node` applied; the index it covers.
 async fn snapshot(node: &RaftNode) -> u64 {
-    let covered = node.applied_index();
+    let applied = node.applied_index();
     node.raft().trigger().snapshot().await.expect("snapshot");
-    node.raft()
+    let metrics = node
+        .raft()
         .wait(Some(Duration::from_secs(10)))
         .metrics(
-            |m| m.snapshot.is_some_and(|id| id.index >= covered),
+            |m| m.snapshot.is_some_and(|id| id.index >= applied),
             "the snapshot covers the writes",
         )
         .await
         .expect("snapshot");
-    covered
+    metrics.snapshot.expect("a snapshot").index
 }
 
 /// Wait until openraft reports the entries through `through` purged, which it

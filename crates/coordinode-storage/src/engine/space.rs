@@ -235,6 +235,20 @@ impl SpaceGuard {
         self.has_room(Admit::Client)
     }
 
+    /// The answer of [`Self::admit`] with none of its effects: no refusal is
+    /// counted and the store is not asked to make room. For a write that was
+    /// refused before and waits.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::admit`].
+    pub fn look(&self) -> StorageResult<()> {
+        if self.is_paused_by_free_space() {
+            return Err(self.refusal());
+        }
+        self.footprints.look_for_room(Admit::Client)
+    }
+
     /// [`Self::admit`] by free space alone, for a write the engine then
     /// admits on the footprint itself (reclaiming before it refuses). By the
     /// monitor's last reading: never reads the filesystem.

@@ -299,6 +299,7 @@ fn spawn_version_watch(
         // The term this node last recorded its pair in, so a refused or
         // lost attempt is retried once per change, not in a loop.
         let mut recorded_in: Option<u64> = None;
+        let mut room_for_record = RoomForRecord::default();
         // The membership the book holds, so it is rewritten once per change.
         let mut booked: Option<Option<u64>> = None;
         loop {
@@ -327,14 +328,16 @@ fn spawn_version_watch(
             // Whether a record this leader owes waits for disk space: then
             // the task wakes on its own to look again, not only on a change.
             let mut waits_for_space = false;
-            if let Some(term) = leading_term {
-                // A log append on a full disk fails its fsync and stops the
-                // node; the record waits for space like any write. A refused
-                // or lost attempt is retried on the next change.
-                let room = space.admit().is_ok();
-                waits_for_space = recorded_in != Some(term) && !room;
-                if recorded_in != Some(term) && room {
-                    if let Some(pair) = gate.pair_to_record() {
+            if let Some(term) = leading_term
+                && recorded_in != Some(term)
+            {
+                match gate.pair_to_record() {
+                    None => recorded_in = Some(term),
+                    // A log append on a full disk fails its fsync and stops
+                    // the node; the record waits for space like any write. A
+                    // refused or lost attempt is retried on the next change.
+                    Some(_) if !room_for_record.found(&space) => waits_for_space = true,
+                    Some(pair) => {
                         let written = commands
                             .write(MetadataCommand::RecordGroupPair { pair })
                             .await;
@@ -347,10 +350,11 @@ fn spawn_version_watch(
                                 tracing::warn!(%e, %pair, "recording the group's version pair");
                             }
                         }
-                    } else {
-                        recorded_in = Some(term);
                     }
                 }
+            }
+            if !waits_for_space {
+                room_for_record = RoomForRecord::default();
             }
             if waits_for_space {
                 tokio::select! {
@@ -368,6 +372,45 @@ fn spawn_version_watch(
     });
     BackgroundTasks {
         running: parking_lot::Mutex::new(vec![watch, closer]),
+    }
+}
+
+/// Whether the record a leader owes finds room. Refused by a hard limit, it
+/// asks the store to make room once, as any refused write, and while it waits
+/// on it only looks. The version watch looks on every report of the Raft
+/// instance, and making room causes reports: asking each time would have the
+/// store compact its log over and over.
+#[derive(Debug, Default)]
+struct RoomForRecord {
+    /// The full endpoint room was asked for on, while the record waits for it.
+    asked_on: Option<String>,
+}
+
+impl RoomForRecord {
+    fn found(&mut self, space: &coordinode_storage::engine::space::SpaceGuard) -> bool {
+        use coordinode_storage::error::StorageError;
+
+        let room = match &self.asked_on {
+            None => space.admit(),
+            Some(asked) => match space.look() {
+                Err(StorageError::CapacityExhausted { endpoint_id, .. })
+                    if endpoint_id == *asked =>
+                {
+                    return false;
+                }
+                // Another endpoint is full, which nothing was asked on.
+                Err(StorageError::CapacityExhausted { .. }) => space.admit(),
+                other => other,
+            },
+        };
+        // Only an admission a limit refused asked for room. The reserve of
+        // free space asks for nothing: a limit met once it is back is a new
+        // refusal.
+        self.asked_on = match &room {
+            Err(StorageError::CapacityExhausted { endpoint_id, .. }) => Some(endpoint_id.clone()),
+            _ => None,
+        };
+        room.is_ok()
     }
 }
 
