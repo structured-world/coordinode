@@ -23,14 +23,18 @@ fn run(db: &mut Database, statement: &str, given: &[(&str, Value)]) -> Vec<Row> 
         .unwrap_or_else(|e| panic!("{statement}: {e}"))
 }
 
-/// The values of `columns` in each row, in the order of the rows' values.
+/// The values of `columns` in each row, in the order of the rows' values. A
+/// column a row does not have is a failure, not a NULL.
 fn table(rows: &[Row], columns: &[&str]) -> Vec<Vec<Value>> {
     let mut table: Vec<Vec<Value>> = rows
         .iter()
         .map(|row| {
             columns
                 .iter()
-                .map(|c| row.get(*c).cloned().unwrap_or(Value::Null))
+                .map(|c| match row.get(*c) {
+                    Some(value) => value.clone(),
+                    None => panic!("no column {c}: {row:?}"),
+                })
                 .collect()
         })
         .collect();
@@ -497,4 +501,310 @@ fn an_unbound_far_node_matches_every_relationship() {
     assert_eq!(graph.matched(&again, &first), ints(&[1, 2, 3]));
     let unnamed = format!("{BOTH} MATCH (a)-[r:R]->()<-[:S]-() RETURN r.n AS n");
     assert_eq!(graph.matched(&unnamed, &first), ints(&[2]));
+}
+
+/// A relationship from `a` to `b`, by 1, and one that shares a single end
+/// with it on either side: from another source to `b`, by 2, and from `a` to
+/// another target, by 3. Nothing leads to `apart`.
+struct Crossed {
+    db: Database,
+    a: Value,
+    b: Value,
+    apart: Value,
+    /// The ends and the number of each relationship, by its number from 1.
+    edges: [Vec<Value>; 3],
+}
+
+fn crossed() -> Crossed {
+    let mut db = Database::open_in_memory().expect("open");
+    let [a, other_a] = ["(n:A)", "(n:A)"].map(|pattern| node(&mut db, pattern));
+    let [b, other_b, apart] = ["(n:B)", "(n:B)", "(n:B)"].map(|pattern| node(&mut db, pattern));
+    let edges = [(1, &a, &b), (2, &other_a, &b), (3, &a, &other_b)].map(|(n, from, to)| {
+        relate(&mut db, from, &format!("R {{n: {n}}}"), to);
+        vec![from.clone(), to.clone(), Value::Int(n)]
+    });
+    Crossed {
+        db,
+        a,
+        b,
+        apart,
+        edges,
+    }
+}
+
+impl Crossed {
+    fn run(&mut self, statement: &str, to: &Value) -> Vec<Row> {
+        let given = [("a", self.a.clone()), ("b", to.clone())];
+        run(&mut self.db, statement, &given)
+    }
+
+    /// The ends and the number of every relationship, read by a statement of
+    /// its own from either end.
+    fn stored(&mut self) -> Vec<Vec<Value>> {
+        let columns = ["source", "target", "n"];
+        let [forward, backward] = ["(x:A)-[r:R]->(y)", "(y:B)<-[r:R]-(x)"].map(|pattern| {
+            let read = format!("MATCH {pattern} RETURN id(x) AS source, id(y) AS target, r.n AS n");
+            table(&run(&mut self.db, &read, &[]), &columns)
+        });
+        assert_eq!(forward, backward, "both ends name the same relationships");
+        forward
+    }
+
+    /// What [`Self::stored`] gives for the relationships numbered `kept`.
+    fn expected(&self, kept: &[usize]) -> Vec<Vec<Value>> {
+        let mut rows: Vec<Vec<Value>> = kept.iter().map(|n| self.edges[n - 1].clone()).collect();
+        rows.sort_by_key(|row| format!("{row:?}"));
+        rows
+    }
+}
+
+const PAIR: &str = "MATCH (a:A), (b:B) WHERE id(a) = $a AND id(b) = $b";
+
+/// The ways a later MATCH can name the bound pair again: with their labels, as
+/// a named path, from the other end, as a pattern among others, and as a WITH
+/// passed the pair on.
+const NAMED_AGAIN: [&str; 7] = [
+    "MATCH (a:A)-[r:R]->(b)",
+    "MATCH (a:A)-[r:R]->(b:B)",
+    "MATCH p = (a)-[r:R]->(b)",
+    "MATCH p = (b)<-[r:R]-(a)",
+    "MATCH (b:B)<-[r:R]-(a)",
+    "MATCH (a), (a)-[r:R]->(b)",
+    "WITH a, b MATCH (a:A)-[r:R]->(b)",
+];
+
+/// A name bound by an earlier MATCH keeps its node however a later one spells
+/// the pattern: both ends of the relationship are the bound ones, neither
+/// another source of the chosen target nor another target of the chosen
+/// source.
+#[test]
+fn naming_the_bound_pair_again_matches_only_between_them() {
+    let mut graph = crossed();
+    let (b, apart) = (graph.b.clone(), graph.apart.clone());
+    let columns = ["source", "target", "n"];
+    let returned = "RETURN id(a) AS source, id(b) AS target, r.n AS n";
+    for again in NAMED_AGAIN {
+        let statement = format!("{PAIR} {again} {returned}");
+        let found = graph.run(&statement, &b);
+        assert_eq!(table(&found, &columns), graph.expected(&[1]), "{again}");
+        assert!(graph.run(&statement, &apart).is_empty(), "{again}");
+    }
+}
+
+/// The relationships of other pairs survive a DELETE that names the bound pair
+/// again, and a pair without a relationship loses none.
+#[test]
+fn deleting_between_a_pair_named_again_leaves_the_others() {
+    for again in NAMED_AGAIN {
+        let mut graph = crossed();
+        assert_eq!(graph.stored(), graph.expected(&[1, 2, 3]), "before");
+        let (b, apart) = (graph.b.clone(), graph.apart.clone());
+        let delete = format!("{PAIR} {again} DELETE r");
+
+        graph.run(&delete, &apart);
+        assert_eq!(graph.stored(), graph.expected(&[1, 2, 3]), "apart: {again}");
+        graph.run(&delete, &b);
+        assert_eq!(graph.stored(), graph.expected(&[2, 3]), "{again}");
+    }
+}
+
+/// Every row is held to its own binding: with no node chosen, each
+/// relationship finds itself and not one that shares an end with it.
+#[test]
+fn each_row_is_held_to_the_nodes_it_binds() {
+    let mut graph = crossed();
+    let both_ends: &[(i64, i64)] = &[(1, 1), (2, 2), (3, 3)];
+    let the_source: &[(i64, i64)] = &[(1, 1), (1, 3), (2, 2), (3, 1), (3, 3)];
+    for (again, pairs) in [
+        ("(a:A)-[s:R]->(b)", both_ends),
+        ("(a:A)-[s:R]->(x)", the_source),
+    ] {
+        let statement = format!("MATCH (a:A)-[r:R]->(b) MATCH {again} RETURN r.n AS n, s.n AS m");
+        let found = run(&mut graph.db, &statement, &[]);
+        let expected: Vec<Vec<Value>> = pairs
+            .iter()
+            .map(|(n, m)| vec![Value::Int(*n), Value::Int(*m)])
+            .collect();
+        assert_eq!(table(&found, &["n", "m"]), expected, "{again}");
+    }
+}
+
+/// The patterns of one MATCH meet at the node they both name, and patterns
+/// that name none in common give every pair.
+#[test]
+fn patterns_of_one_match_meet_at_the_node_they_name() {
+    let mut graph = hubs();
+    let joined = "MATCH (h:Hub)-[r:R]->(m), (x:Spoke)-[:S]->(m) RETURN r.n AS n";
+    let found = run(&mut graph.db, joined, &[]);
+    assert_eq!(table(&found, &["n"]), ints(&[2]));
+
+    let apart = "MATCH (h:Hub)-[r:R]->(m), (x:Spoke)-[:S]->(y) RETURN r.n AS n";
+    let found = run(&mut graph.db, apart, &[]);
+    assert_eq!(table(&found, &["n"]), ints(&[1, 2, 3, 4]));
+}
+
+/// Nodes without a name are never taken for one another, whichever way two
+/// patterns are joined.
+#[test]
+fn patterns_with_nameless_nodes_join_freely() {
+    let mut graph = hubs();
+    let first = graph.to[0].clone();
+    for join in ["MATCH", "OPTIONAL MATCH"] {
+        let statement = format!(
+            "MATCH (a:Hub)-[:R]->() WHERE id(a) = $a {join} (:Spoke)-[s:S]->() RETURN s.n AS n"
+        );
+        assert_eq!(graph.matched(&statement, &first), ints(&[5; 3]), "{join}");
+    }
+}
+
+/// A node looked up by a key of the row, through an index or a scan, is still
+/// the node the row already binds, not another one with the same key.
+#[test]
+fn a_lookup_by_key_keeps_the_bound_node() {
+    for indexed in [true, false] {
+        let mut db = Database::open_in_memory().expect("open");
+        if indexed {
+            run(&mut db, "CREATE INDEX keyed_k ON :Keyed(k)", &[]);
+        }
+        let by = node(&mut db, "(n:By {k: 7})");
+        let [same, twin, other] =
+            [7, 7, 8].map(|k| node(&mut db, &format!("(n:Keyed {{k: {k}}})")));
+        for lookup in ["(b:Keyed) WHERE b.k = e.k", "(b:Keyed {k: e.k})"] {
+            let bound = "MATCH (e:By), (b:Keyed) WHERE id(e) = $e AND id(b) = $b MATCH";
+            let statement = format!("{bound} {lookup} RETURN id(b) AS id");
+            let plan = db.explain_cypher(&statement).expect("explain");
+            assert_eq!(plan.contains("IndexScan"), indexed, "{plan}");
+            for (to, found) in [(&same, true), (&twin, true), (&other, false)] {
+                let given = [("e", by.clone()), ("b", to.clone())];
+                let rows = run(&mut db, &statement, &given);
+                let expected = vec![vec![to.clone()]; usize::from(found)];
+                assert_eq!(table(&rows, &["id"]), expected, "{lookup}, {indexed}");
+            }
+        }
+
+        let delete = "MATCH (e:By), (b:Keyed) WHERE id(e) = $e AND id(b) = $b \
+                      MATCH (b:Keyed) WHERE b.k = e.k DETACH DELETE b";
+        for (to, left) in [
+            (&other, vec![&same, &twin, &other]),
+            (&same, vec![&twin, &other]),
+        ] {
+            run(&mut db, delete, &[("e", by.clone()), ("b", to.clone())]);
+            let rows = run(&mut db, "MATCH (n:Keyed) RETURN id(n) AS id", &[]);
+            let mut expected: Vec<Vec<Value>> = left.into_iter().map(|v| vec![v.clone()]).collect();
+            expected.sort_by_key(|row| format!("{row:?}"));
+            assert_eq!(table(&rows, &["id"]), expected, "{indexed}");
+        }
+    }
+}
+
+/// A node an OPTIONAL MATCH did not find is NULL, however it was looked for,
+/// and NULL is no node: a later pattern that names it matches nothing, and a
+/// later OPTIONAL MATCH keeps the row.
+#[test]
+fn a_node_not_found_matches_no_later_pattern() {
+    for indexed in [true, false] {
+        let mut graph = hubs();
+        if indexed {
+            run(&mut graph.db, "CREATE INDEX spoke_k ON :Spoke(k)", &[]);
+        }
+        let apart = graph.apart.clone();
+        let missing = "MATCH (a:Hub) WHERE id(a) = $a OPTIONAL MATCH (b:Spoke {k: 99})";
+        let plan = graph.db.explain_cypher(&format!("{missing} RETURN b"));
+        let plan = plan.expect("explain");
+        assert_eq!(plan.contains("IndexScan"), indexed, "{plan}");
+
+        for again in [
+            "(a)-[r:R]->(b)",
+            "(a:Hub)-[r:R]->(b)",
+            "(b:Spoke)<-[r:R]-(a)",
+        ] {
+            let read = format!("{missing} MATCH {again} RETURN r.n AS n");
+            assert!(
+                graph.matched(&read, &apart).is_empty(),
+                "{again}, {indexed}"
+            );
+            let optional = format!("{missing} OPTIONAL MATCH {again} RETURN r.n AS n");
+            let kept = graph.matched(&optional, &apart);
+            assert_eq!(kept, [[Value::Null]], "{again}, {indexed}");
+            let delete = format!("{missing} MATCH {again} DELETE r");
+            graph.matched(&delete, &apart);
+            let stored = run(&mut graph.db, "MATCH ()-[r:R]->() RETURN r.n AS n", &[]);
+            assert_eq!(
+                table(&stored, &["n"]),
+                ints(&[1, 2, 3, 4]),
+                "{again}, {indexed}"
+            );
+        }
+    }
+}
+
+/// A relationship named again is that relationship, not another one between
+/// the same two nodes.
+#[test]
+fn a_relationship_named_again_is_not_a_parallel_one() {
+    let declared = [
+        (
+            "CREATE EDGE TYPE CITES WITH (n: INT NOT NULL) DISCRIMINATED BY (n)",
+            "CITES {n:",
+            "n",
+        ),
+        (
+            "CREATE EDGE TYPE HOLDS TEMPORAL WITH (valid_from: INT, valid_to: INT)",
+            "HOLDS {valid_from:",
+            "valid_from",
+        ),
+    ];
+    for (ddl, edge, column) in declared {
+        let mut db = Database::open_in_memory().expect("open");
+        run(&mut db, ddl, &[]);
+        let [a, other] = ["(n:Hub)", "(n:Hub)"].map(|pattern| node(&mut db, pattern));
+        let [b, c] = ["(n:Spoke)", "(n:Spoke)"].map(|pattern| node(&mut db, pattern));
+        // What tells the relationships of a pair apart is the same for a
+        // relationship of another pair, on either side.
+        for (from, n, to) in [(&a, 1, &b), (&a, 3, &b), (&a, 1, &c), (&other, 1, &b)] {
+            relate(&mut db, from, &format!("{edge} {n}}}"), to);
+        }
+        let given = [("a", a.clone()), ("b", b.clone())];
+        let chosen =
+            format!("MATCH (a:Hub)-[r]->(b) WHERE id(a) = $a AND id(b) = $b AND r.{column} = 1");
+        for (again, source, target) in [
+            ("MATCH (a)-[r]->(b)", "a", "b"),
+            ("MATCH (a:Hub)-[r]->(b)", "a", "b"),
+            ("MATCH (a:Hub)-[r]->(x)", "a", "x"),
+            ("MATCH (x:Hub)-[r]->(y)", "x", "y"),
+            ("OPTIONAL MATCH (a)-[r]->(b)", "a", "b"),
+            ("OPTIONAL MATCH (x:Hub)-[r]->(y)", "x", "y"),
+        ] {
+            let statement = format!(
+                "{chosen} {again} \
+                 RETURN id({source}) AS source, id({target}) AS target, r.{column} AS n"
+            );
+            let found = run(&mut db, &statement, &given);
+            assert_eq!(
+                table(&found, &["source", "target", "n"]),
+                [[a.clone(), b.clone(), Value::Int(1)]],
+                "{edge} {again}"
+            );
+        }
+    }
+}
+
+/// Rows that do not meet take no memory: a node set joined to itself by name
+/// is as large as the set, though its product would not fit the statement's
+/// limit.
+#[test]
+fn a_join_by_name_does_not_reserve_the_product() {
+    // The product's list alone, at 24 bytes a row, is over 6 MB; the rows of
+    // both sides and of the join are a kilobyte or so each.
+    const NODES: i64 = 512;
+    let mut db = Database::open_in_memory().expect("open");
+    run(
+        &mut db,
+        "UNWIND range(1, 512) AS i CREATE (:Many {i: i})",
+        &[],
+    );
+    db.set_query_memory_limit(4 << 20).expect("limit");
+    let joined = "MATCH (x:Many) MATCH (x:Many) RETURN count(x) AS n";
+    let rows = run(&mut db, joined, &[]);
+    assert_eq!(table(&rows, &["n"]), ints(&[NODES]));
 }
