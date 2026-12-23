@@ -1206,7 +1206,7 @@ ddl:         CREATE INDEX user_email ON User(email)
 
 Returns the logical plan for a query without executing it. Available via the `CypherService.Explain` RPC.
 
-Patterns that share variables are shown as `Join(on: h)`, naming what they are joined on, and an OPTIONAL MATCH as `LeftOuterJoin(on: a)`. `starting from a` after it means that the right side reads the nodes `a` the left side has bound, not all that the `NodeScan` below it would match; a columnar label and a read of retained history are still scanned whole and then joined. `CartesianProduct` is shown only for patterns that share no variable.
+Patterns that share variables are shown as `Join(on: h)`, naming what they are joined on, and an OPTIONAL MATCH as `LeftOuterJoin(on: a)`. `starting from a` after it means that the right side can read just the nodes `a` the left side has bound, instead of all that the `NodeScan` below it would match. Whether it does is settled when the query runs: a columnar label, a read of retained history and a query read page by page are still scanned whole and then joined. A pattern written with the bound node further on is walked from that node only when this gives the same rows; an inline property value that reads a variable the pattern binds before it, as in `MATCH (x)-[r]->(a {k: x.k})`, keeps the written order. `CartesianProduct` is shown only for patterns that share no variable.
 
 #### Counting the nodes of one label ✅
 

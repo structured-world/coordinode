@@ -7748,7 +7748,7 @@ fn bind_scans(
     held: &mut coordinode_core::budget::MemoryCharge<'_>,
     budget: &coordinode_core::budget::QueryBudget,
 ) -> Result<Vec<BoundScan>, ExecutionError> {
-    use crate::executor::row::{DistinctIndex, push_charged, values_hash};
+    use crate::executor::row::{DistinctIndex, key_entry_bytes, push_charged, values_hash};
     let mut bound = Vec::with_capacity(scans.len());
     let mut work = BatchedWork::new(budget);
     for scan in scans {
@@ -7772,16 +7772,20 @@ fn bind_scans(
             let (found, asked) = index.find(hash, |at| starts[at].0 == id);
             work.add(asked)?;
             if let Some(at) = found {
-                starts[at]
-                    .1
-                    .retain(|name, far| row.get(name) == Some(&*far));
+                starts[at].1.retain(|name, far| {
+                    let agrees = row.get(name) == Some(&*far);
+                    if !agrees {
+                        held.shrink(key_entry_bytes(name.len()) + far.held_bytes());
+                    }
+                    agrees
+                });
                 continue;
             }
             index.keep(hash);
             let mut reached = Row::new();
             for name in &scan.reached {
                 if let Some((far, _)) = node(name) {
-                    held.grow(coordinode_core::graph::types::map_entry_bytes(name))?;
+                    held.grow(key_entry_bytes(name.len()) + far.held_bytes())?;
                     reached.insert((*name).clone(), far.clone());
                 }
             }
@@ -7838,6 +7842,7 @@ fn scan_bound_nodes(
     property_filters: &[(String, crate::plan::expr::Expr)],
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Option<Vec<Row>>, ExecutionError> {
+    use crate::executor::row::{key_entry_bytes, push_charged};
     let place = variable.as_ptr().addr();
     let Some(at) = ctx.bound_scans.iter().rposition(|b| b.place == place) else {
         return Ok(None);
@@ -7852,6 +7857,10 @@ fn scan_bound_nodes(
     {
         return Ok(None);
     }
+    // A label without an identity is carried by no node.
+    let Some(ids) = ctx.pattern_label_ids(labels)? else {
+        return Ok(Some(Vec::new()));
+    };
     let budget = Arc::clone(&ctx.budget);
     let mut kept = budget.empty_charge();
     let mut work = BatchedWork::new(&budget);
@@ -7860,13 +7869,23 @@ fn scan_bound_nodes(
     let starts = core::mem::take(&mut ctx.bound_scans[at].starts);
     for (id, reached) in &starts {
         work.add(1)?;
-        for mut row in scan_by_node_id(variable, labels, *id, property_filters, ctx)? {
-            for (name, far) in reached {
-                kept.grow(coordinode_core::graph::types::map_entry_bytes(name))?;
-                row.insert(name.clone(), far.clone());
-            }
-            crate::executor::row::push_charged(&mut rows, row, &mut kept)?;
+        let found = node_row_by_id(
+            variable,
+            &ids,
+            *id,
+            property_filters,
+            ctx,
+            &budget,
+            &mut kept,
+        )?;
+        let Some(mut row) = found else {
+            continue;
+        };
+        for (name, far) in reached {
+            kept.grow(key_entry_bytes(name.len()) + far.held_bytes())?;
+            row.insert(name.clone(), far.clone());
         }
+        push_charged(&mut rows, row, &mut kept)?;
     }
     ctx.bound_scans[at].starts = starts;
     work.finish()?;
@@ -10613,9 +10632,7 @@ fn node_id_filter(predicate: &crate::plan::expr::Expr, variable: &str) -> Option
     }
 }
 
-/// Serve a node scan pinned to one node id with a point read: the node's
-/// record, or for a temporal node its state at the instant `variable` reads
-/// at, when it carries `labels` and passes `property_filters`.
+/// Serve a node scan pinned to one node id with a point read.
 fn scan_by_node_id(
     variable: &str,
     labels: &[String],
@@ -10623,38 +10640,22 @@ fn scan_by_node_id(
     property_filters: &[(String, crate::plan::expr::Expr)],
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
-    // A negative value names no node.
-    let Ok(raw) = u64::try_from(id) else {
-        return Ok(Vec::new());
-    };
-    let node_id = NodeId::from_raw(raw);
-    let budget = Arc::clone(&ctx.budget);
-    // A temporal node's state stays charged while its row is built from it.
-    let (record, _state) = match ctx.mvcc_get_node(ctx.shard_id, node_id)? {
-        Some(record) => (Some(record), None),
-        None => {
-            let at = ctx.instant_for(variable);
-            let (state, charge) = ctx.temporal_node_state_charged(node_id, at, &budget)?;
-            (state.positive().map(|(_, record)| record), Some(charge))
-        }
-    };
-    let Some(record) = record else {
-        return Ok(Vec::new());
-    };
+    // A label without an identity is carried by no node.
     let Some(ids) = ctx.pattern_label_ids(labels)? else {
         return Ok(Vec::new());
     };
+    let budget = Arc::clone(&ctx.budget);
     let mut kept = budget.empty_charge();
-    let Some(row) = node_row_if_matching(
+    let found = node_row_by_id(
         variable,
         &ids,
-        raw,
-        &record,
+        id,
         property_filters,
         ctx,
+        &budget,
         &mut kept,
-    )?
-    else {
+    )?;
+    let Some(row) = found else {
         return Ok(Vec::new());
     };
     kept.grow(list_bytes::<Row>(1))?;
@@ -10662,6 +10663,40 @@ fn scan_by_node_id(
     // The row goes on to the plan's later stages, held for the statement.
     kept.keep_until_query_ends();
     Ok(rows)
+}
+
+/// The row of the node `id`, from its record, or for a temporal node from its
+/// state at the instant `variable` reads at; `None` when there is no such
+/// node, it does not carry `labels`, or it does not pass `property_filters`.
+/// What the row holds is charged to `kept`, the slot it is put in aside; a
+/// temporal state is charged to `budget`, the statement's, while it is read.
+fn node_row_by_id(
+    variable: &str,
+    labels: &[LabelId],
+    id: i64,
+    property_filters: &[(String, crate::plan::expr::Expr)],
+    ctx: &mut ExecutionContext<'_>,
+    budget: &coordinode_core::budget::QueryBudget,
+    kept: &mut coordinode_core::budget::MemoryCharge<'_>,
+) -> Result<Option<Row>, ExecutionError> {
+    // A negative value names no node.
+    let Ok(raw) = u64::try_from(id) else {
+        return Ok(None);
+    };
+    let node_id = NodeId::from_raw(raw);
+    // A temporal node's state stays charged while its row is built from it.
+    let (record, _state) = match ctx.mvcc_get_node(ctx.shard_id, node_id)? {
+        Some(record) => (Some(record), None),
+        None => {
+            let at = ctx.instant_for(variable);
+            let (state, charge) = ctx.temporal_node_state_charged(node_id, at, budget)?;
+            (state.positive().map(|(_, record)| record), Some(charge))
+        }
+    };
+    let Some(record) = record else {
+        return Ok(None);
+    };
+    node_row_if_matching(variable, labels, raw, &record, property_filters, ctx, kept)
 }
 
 /// The `variable.column = value` conjuncts of `predicate`, as scan filters.
