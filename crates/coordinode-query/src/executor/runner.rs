@@ -12745,6 +12745,41 @@ fn snapshot_reads<'p>(pctx: &ParallelCtx<'p>) -> Result<SnapshotReads<'p>, Execu
     })
 }
 
+/// What an input row lets the far node of a traversal be. A variable is bound
+/// once per row: a relationship matches only when it ends at the node the row
+/// already binds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FarNode {
+    /// The row does not bind it, or the pattern gives it no name.
+    Any,
+    /// The node the row binds.
+    Only(u64),
+}
+
+impl FarNode {
+    /// The far node `variable` may be for `row`; `None` when the row binds it
+    /// to no node, NULL from an OPTIONAL MATCH among others, and so no
+    /// relationship ends at it.
+    fn of(row: &Row, variable: &str) -> Option<Self> {
+        // Nodes without a name share the empty one and nothing else.
+        if variable.is_empty() {
+            return Some(Self::Any);
+        }
+        match row.get(variable) {
+            None => Some(Self::Any),
+            Some(Value::Int(id)) => Some(Self::Only(*id as u64)),
+            Some(_) => None,
+        }
+    }
+
+    fn admits(self, node: u64) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Only(bound) => bound == node,
+        }
+    }
+}
+
 /// Single-hop traversal: the original behavior for patterns without `*`.
 fn execute_single_hop_traverse(
     input_rows: &[Row],
@@ -12766,6 +12801,9 @@ fn execute_single_hop_traverse(
             Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
             _ => continue,
         };
+        let Some(far) = FarNode::of(row, params.target_variable) else {
+            continue;
+        };
 
         // The neighbours of this source, held while its rows are built.
         let mut held = budget.empty_charge();
@@ -12776,6 +12814,9 @@ fn execute_single_hop_traverse(
             ctx,
             &mut held,
         )?;
+        if far != FarNode::Any {
+            neighbors.retain(|hop| far.admits(hop.target));
+        }
 
         let src = source_id.as_raw();
         if several_per_pair {
@@ -12819,7 +12860,7 @@ fn execute_single_hop_traverse(
                 })
             };
             let hops = neighbors.iter().map(|&hop| (src, hop));
-            keep_rows_in_sequence(hops, row, route, rows, &mut out, ctx)?;
+            keep_rows_in_sequence(hops.enumerate(), row, route, rows, &mut out, ctx)?;
         }
         drop(held);
     }
@@ -12882,16 +12923,16 @@ fn keep_rows_in_parallel(
 }
 
 /// Keep the rows of `neighbors`, built one target at a time, each with the
-/// `route` of its place in `neighbors` bound when the pattern names its path.
+/// `route` of the place given with it bound when the pattern names its path.
 fn keep_rows_in_sequence(
-    neighbors: impl IntoIterator<Item = (u64, Hop)>,
+    neighbors: impl IntoIterator<Item = (usize, SourcedHop)>,
     input_row: &Row,
     route: impl Fn(usize) -> Value,
     source: RowSource<'_>,
     out: &mut KeptRows<'_>,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<(), ExecutionError> {
-    for (at, hop) in neighbors.into_iter().enumerate() {
+    for (at, hop) in neighbors {
         let mut rows = rows_of_hop(hop, input_row, source, ctx)?;
         if let (Some(path_variable), false) = (source.params.path_variable, rows.is_empty()) {
             let path = route(at);
@@ -13050,7 +13091,14 @@ fn execute_varlen_traverse(
         let Some(Value::Int(source)) = row.get(params.source) else {
             continue;
         };
-        let origin = (*source as u64, row);
+        let Some(far) = FarNode::of(row, params.target_variable) else {
+            continue;
+        };
+        let origin = Origin {
+            node: *source as u64,
+            row,
+            far,
+        };
         if shortest_suffices {
             traversal.keep_targets(origin, &mut out, ctx)?;
         } else {
@@ -13073,18 +13121,26 @@ struct VarlenTraversal<'a> {
     minimal_emit: bool,
 }
 
+/// Where the paths of one input row start, and where they may end. They run
+/// over any node on the way: only their last hop is held to `far`.
+#[derive(Clone, Copy)]
+struct Origin<'a> {
+    node: u64,
+    row: &'a Row,
+    far: FarNode,
+}
+
 impl VarlenTraversal<'_> {
-    /// Keep the rows of each target some path from `origin` reaches: the
-    /// input row after the node it binds the source to. Only for a traversal
-    /// whose shortest path to a target is long enough.
+    /// Keep the rows of each target some path from `origin` reaches. Only for
+    /// a traversal whose shortest path to a target is long enough.
     fn keep_targets(
         &self,
-        origin: (u64, &Row),
+        origin: Origin<'_>,
         out: &mut KeptRows<'_>,
         ctx: &mut ExecutionContext<'_>,
     ) -> Result<(), ExecutionError> {
         let direction = self.params.direction;
-        let mut walk = TargetWalk::from_source(origin.0, direction, self.max_hops, out.budget);
+        let mut walk = TargetWalk::from_source(origin.node, direction, self.max_hops, out.budget);
         let mut diverged = false;
         for depth in 1..=self.max_hops {
             let frontier = walk.frontier.len();
@@ -13098,7 +13154,7 @@ impl VarlenTraversal<'_> {
             let depth_edges = walk.edges - edges_before;
             diverged =
                 diverged || warn_on_divergence(depth, walk.edges, depth_edges, frontier, ctx);
-            self.keep_rows(&reached, origin.1, &[], |_| Value::Null, out, ctx)?;
+            self.keep_rows(&reached, origin, &[], |_| Value::Null, out, ctx)?;
         }
         Ok(())
     }
@@ -13107,14 +13163,14 @@ impl VarlenTraversal<'_> {
     /// reach when targets are emitted once.
     fn keep_paths(
         &self,
-        origin: (u64, &Row),
+        origin: Origin<'_>,
         out: &mut KeptRows<'_>,
         ctx: &mut ExecutionContext<'_>,
     ) -> Result<(), ExecutionError> {
         let params = self.params;
         let mut held = out.budget.empty_charge();
-        let conditions = EdgeConditions::of(params, &self.filters, origin.1, &mut held)?;
-        let mut walk = PathWalk::from_source(origin.0, conditions, held, out.budget);
+        let conditions = EdgeConditions::of(params, &self.filters, origin.row, &mut held)?;
+        let mut walk = PathWalk::from_source(origin.node, conditions, held, out.budget);
         let judged_at_end = self.filters.has_edge_stage(EdgeFilterStage::PathEnd);
         let mut emitted = self
             .dedup_targets
@@ -13148,10 +13204,10 @@ impl VarlenTraversal<'_> {
             let first = walk.frontier.start;
             let route = |at: usize| Value::Path(walk.route(first + at, params.edge_types));
             if judged_at_end {
-                self.keep_rows_judged_at_end(&walk, &reached, origin.1, out, ctx)?;
+                self.keep_rows_judged_at_end(&walk, &reached, origin, out, ctx)?;
                 continue;
             }
-            self.keep_rows(&reached, origin.1, &walk.crossed.edges, route, out, ctx)?;
+            self.keep_rows(&reached, origin, &walk.crossed.edges, route, out, ctx)?;
         }
         Ok(())
     }
@@ -13164,7 +13220,7 @@ impl VarlenTraversal<'_> {
         &self,
         walk: &PathWalk<'_>,
         reached: &[SourcedHop],
-        input_row: &Row,
+        origin: Origin<'_>,
         out: &mut KeptRows<'_>,
         ctx: &mut ExecutionContext<'_>,
     ) -> Result<(), ExecutionError> {
@@ -13174,8 +13230,11 @@ impl VarlenTraversal<'_> {
             crossed: &walk.crossed.edges,
         };
         for (place, &hop) in walk.frontier.clone().zip(reached) {
+            if !origin.far.admits(hop.1.target) {
+                continue;
+            }
             let mut kept = Vec::new();
-            for row in rows_of_hop(hop, input_row, source, ctx)? {
+            for row in rows_of_hop(hop, origin.row, source, ctx)? {
                 if walk.earlier_hops_hold(place, &row, ctx)? {
                     kept.push(row);
                 }
@@ -13191,23 +13250,28 @@ impl VarlenTraversal<'_> {
         Ok(())
     }
 
-    /// Keep the rows of the hops in `reached`, in parallel if there are
-    /// enough of them. `crossed` are the edges they name, and `route` is the
-    /// path that ends with the hop at a place in `reached`.
+    /// Keep the rows of the hops in `reached` that end where `origin` lets
+    /// them, in parallel if there are enough of them. `crossed` are the edges
+    /// they name, and `route` is the path that ends with the hop at a place
+    /// in `reached`.
     fn keep_rows(
         &self,
         reached: &[SourcedHop],
-        row: &Row,
+        origin: Origin<'_>,
         crossed: &[CrossedEdge],
         route: impl Fn(usize) -> Value,
         out: &mut KeptRows<'_>,
         ctx: &mut ExecutionContext<'_>,
     ) -> Result<(), ExecutionError> {
         let params = self.params;
+        let Origin { row, far, .. } = origin;
+        // A hop keeps its place in `reached`, which its route is found by.
+        let ends = |(_, (_, hop)): &(usize, SourcedHop)| far.admits(hop.target);
+        let hops = reached.iter().copied().enumerate().filter(ends);
         if self.minimal_emit {
             // Bare target binding only: count(DISTINCT target) reads nothing
             // else. `reached` is already deduped to distinct targets.
-            for (_, hop) in reached {
+            for (_, (_, hop)) in hops {
                 let mut bare = row.clone();
                 bare.insert(
                     params.target_variable.to_string(),
@@ -13222,11 +13286,23 @@ impl VarlenTraversal<'_> {
             filters: &self.filters,
             crossed,
         };
-        if builds_in_parallel(reached.len(), params, ctx) {
-            keep_rows_in_parallel(reached, row, source, out, ctx)
-        } else {
-            keep_rows_in_sequence(reached.iter().copied(), row, route, source, out, ctx)
+        let kept = match far {
+            FarNode::Any => reached.len(),
+            FarNode::Only(_) => hops.clone().count(),
+        };
+        if !builds_in_parallel(kept, params, ctx) {
+            return keep_rows_in_sequence(hops, row, route, source, out, ctx);
         }
+        if kept == reached.len() {
+            return keep_rows_in_parallel(reached, row, source, out, ctx);
+        }
+        // No route is bound here, so the places are not needed.
+        let _ending = out
+            .budget
+            .reserve((kept * core::mem::size_of::<SourcedHop>()) as u64)?;
+        let mut ending = Vec::with_capacity(kept);
+        ending.extend(hops.map(|(_, hop)| hop));
+        keep_rows_in_parallel(&ending, row, source, out, ctx)
     }
 }
 
