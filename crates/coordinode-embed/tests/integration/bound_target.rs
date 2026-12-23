@@ -423,19 +423,19 @@ fn a_bound_far_node_is_honoured_at_any_fan_out() {
     const FAN_OUT: usize = 30;
     let mut db = Database::open_in_memory().expect("open");
     let a = node(&mut db, "(n:Hub)");
-    let b = node(&mut db, "(n:End)");
-    let other = node(&mut db, "(n:End)");
+    let b = node(&mut db, "(n:Far)");
+    let other = node(&mut db, "(n:Far)");
     for statement in [
         "UNWIND range(1, 30) AS i CREATE (:Mid {i: i})",
         "MATCH (h:Hub), (m:Mid) CREATE (h)-[:R]->(m)",
-        "MATCH (m:Mid), (e:End) CREATE (m)-[:R]->(e)",
+        "MATCH (m:Mid), (f:Far) CREATE (m)-[:R]->(f)",
     ] {
         run(&mut db, statement, &[]);
     }
     relate(&mut db, &a, "R", &b);
     relate(&mut db, &a, "R", &other);
 
-    let bound = "MATCH (a:Hub), (b:End) WHERE id(a) = $a AND id(b) = $b MATCH (a)";
+    let bound = "MATCH (a:Hub), (b:Far) WHERE id(a) = $a AND id(b) = $b MATCH (a)";
     let given = [("a", a), ("b", b.clone())];
     for threshold in [4, usize::MAX] {
         db.set_adaptive_parallel_threshold(threshold);
