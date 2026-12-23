@@ -11,6 +11,7 @@ mod integration {
     mod background_workers;
     mod backup_restore;
     mod backup_tables;
+    mod bound_target;
     mod btree_index;
     mod capacity_tracking;
     mod change_feed;
