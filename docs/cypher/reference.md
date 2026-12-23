@@ -28,7 +28,7 @@ A variable is bound once per row. A pattern that names a node or a relationship 
 
 ```cypher
 MATCH (a:User), (b:Post) WHERE id(a) = $a AND id(b) = $b
-MATCH (a:User)-[r:LIKES]->(b)             -- only relationships from this a to this b
+MATCH (a:User)-[r:LIKES]->(b)             // only relationships from this a to this b
 DELETE r
 ```
 
