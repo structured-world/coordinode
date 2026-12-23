@@ -539,7 +539,8 @@ pub trait NodeStore {
     ) -> StoreResult<Vec<(NodeId, NodeRecord)>>;
 
     /// Streaming shard walk. Invokes `visit(node_id, record)` for
-    /// every non-temporal entry; bails on the first visitor error.
+    /// every non-temporal entry as `txn` sees them, its own writes
+    /// included; bails on the first visitor error.
     /// Constant memory regardless of shard size — unlike
     /// [`Self::scan_shard`] which collects into a `Vec`.
     fn for_each_in_shard(
@@ -839,39 +840,36 @@ impl LocalNodeStore {
         })
     }
 
-    /// Visit every node record of shard `shard_id` at the latest committed
-    /// state, handing `visit` its id and its stored bytes where the store
-    /// holds them, never copied: a reader under a budget charges a record
-    /// before it decodes it with [`Self::decode_record_charged`].
+    /// Visit every node record of shard `shard_id` as `txn` sees them, its own
+    /// writes included, handing `visit` its id and its stored bytes where
+    /// they are held, never copied: a reader under a budget charges them
+    /// first, and the record before it decodes it with
+    /// [`Self::decode_record_charged`]. `work` is told of each row read, and
+    /// stops the scan with what it fails with.
     ///
     /// # Errors
     ///
-    /// A storage failure, or what `visit` returns.
-    pub fn for_each_stored_in_shard<E: From<StoreError>>(
+    /// A storage failure, or the first error of `work` or `visit`.
+    pub fn for_each_stored_in_shard<E>(
         txn: &Transaction,
         shard_id: u16,
+        work: impl FnMut(u64) -> Result<(), coordinode_core::budget::BudgetStop>,
         mut visit: impl FnMut(NodeId, &[u8]) -> Result<(), E>,
-    ) -> Result<(), E> {
-        let mut prefix = Vec::with_capacity(8);
-        prefix.extend_from_slice(b"node:");
-        prefix.extend_from_slice(&shard_id.to_be_bytes());
-        prefix.push(b':');
-        let iter = txn
-            .base_prefix_iter(Partition::Node, &prefix)
-            .map_err(StoreError::from)?;
-        for guard in iter {
-            let (key, value) = guard.into_inner().map_err(StoreError::from)?;
-            // A copy of a temporal node's state is no node record.
-            if key.len() != 16 || is_node_copy(&value) {
-                continue;
+    ) -> Result<(), E>
+    where
+        E: From<coordinode_storage::error::StorageError>
+            + From<coordinode_core::budget::BudgetStop>,
+    {
+        let prefix = Self.shard_scan_prefix(shard_id);
+        // The versions of temporal nodes are kept apart, and not walked.
+        let parts = &[Partition::Node];
+        txn.prefix_for_each_merged_uncharged(parts, &prefix, work, |key, value| {
+            match coordinode_core::graph::node::decode_node_key(key) {
+                // A copy of a temporal node's state is no node record.
+                Some((_, id)) if !is_node_copy(value) => visit(id, value),
+                _ => Ok(()),
             }
-            let id_bytes: [u8; 8] = match key[8..16].try_into() {
-                Ok(b) => b,
-                Err(_) => continue,
-            };
-            visit(NodeId::from_raw(u64::from_be_bytes(id_bytes)), &value)?;
-        }
-        Ok(())
+        })
     }
 
     /// Read the records of `node_ids` in one batch, handing `each` the index
@@ -1979,7 +1977,9 @@ impl NodeStore for LocalNodeStore {
         shard_id: u16,
         visit: &mut dyn FnMut(NodeId, NodeRecord) -> StoreResult<()>,
     ) -> StoreResult<()> {
-        Self::for_each_stored_in_shard(txn, shard_id, |node_id, bytes| {
+        // No budget to count to.
+        let work = |_| Ok(());
+        Self::for_each_stored_in_shard(txn, shard_id, work, |node_id, bytes| {
             visit(node_id, Self::decode_record(bytes)?)
         })
     }

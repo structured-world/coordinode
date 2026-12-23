@@ -53,7 +53,6 @@ const TEST_ENCODER_NEEDLES: &[&str] = &[
 /// gate cannot accidentally start covering crates outside our scope.
 const SCAN_FILES: &[&str] = &[
     "src/executor/runner.rs",
-    "src/executor/vector_predicate.rs",
     "src/index/ops.rs",
     "src/index/build.rs",
     "src/index/ttl_reaper.rs",
@@ -77,12 +76,6 @@ const ALLOWED: &[(&str, usize)] = &[
     // temporal-node / edgeprop keys, and one white-box flush test poking
     // a dummy key into `mvcc_write_buffer`.
     ("src/executor/runner.rs", 34),
-    // vector_predicate.rs: one raw encode_node_key on the ACORN-filtered
-    // hot path (predicate evaluator point-get, production) + one
-    // cfg(test) corrupt-record test that plants invalid bytes at a raw
-    // node key. The valid-fixture seed goes through LocalNodeStore.
-    // Total = 2.
-    ("src/executor/vector_predicate.rs", 2),
     // ops.rs — fully routed through LocalIndexStore.
     ("src/index/ops.rs", 0),
     // build.rs: cfg(test) `insert_node` helper routes through

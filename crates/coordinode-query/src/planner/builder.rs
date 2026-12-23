@@ -1882,16 +1882,11 @@ pub(crate) fn extract_index_property(
     }
 }
 
-/// Annotation pass: walk the plan tree and annotate each `VectorTopK` node with
 /// Annotates `VectorTopK` nodes with `hnsw_index = Some("name, metric")` when
-/// a matching HNSW index exists in the registry for the (label, property) pair.
-///
-/// This serves two purposes:
-/// 1. **EXPLAIN output** — drives the `strategy: HnswScan(idx, metric) | BruteForce` line.
-/// 2. **Executor optimization**: the executor's `VectorRanking` uses the
-///    annotation to resolve (label, property) by index name instead of scanning
-///    `rows[0].__label__`. Falls back to row detection when annotation is absent
-///    or the index was dropped between planning and execution.
+/// the registry has an index of the (label, property) pair whose metric ranks
+/// by the node's function. EXPLAIN shows it as the node's strategy; the
+/// executor resolves the index for itself, as it is by then. The filter found
+/// beside it is pushed down to the search.
 ///
 /// An `exact` plan is returned unchanged: it evaluates every vector, so there
 /// is no index strategy to show or to feed a pushdown predicate to.
@@ -1933,19 +1928,16 @@ fn annotate_top_k_index(op: LogicalOp, registry: &crate::index::VectorIndexRegis
             // Look up the HNSW index definition when (label, property) are known.
             // Store "name, metric" so EXPLAIN can show HnswScan(idx, cosine).
             let hnsw_index = match (label, property) {
-                (Some(lbl), Some(prop)) => registry.get_definition(lbl, &prop).map(|def| {
-                    let metric = match def
+                (Some(lbl), Some(prop)) => registry.get_definition(lbl, &prop).and_then(|def| {
+                    let metric = def
                         .vector_config
                         .as_ref()
                         .map(|c| c.metric)
-                        .unwrap_or(coordinode_core::graph::types::VectorMetric::Cosine)
-                    {
-                        coordinode_core::graph::types::VectorMetric::Cosine => "cosine",
-                        coordinode_core::graph::types::VectorMetric::L2 => "l2",
-                        coordinode_core::graph::types::VectorMetric::L1 => "l1",
-                        coordinode_core::graph::types::VectorMetric::DotProduct => "dot",
-                    };
-                    format!("{def}, {metric}")
+                        .unwrap_or(coordinode_core::graph::types::VectorMetric::Cosine);
+                    // An index of another metric does not rank by the
+                    // function: the rows are, one by one.
+                    crate::index::vector_registry::metric_ranks_by(metric, &function)
+                        .then(|| format!("{def}, {}", metric.as_str()))
                 }),
                 _ => None,
             };
@@ -2300,15 +2292,7 @@ fn hnsw_scan_target(
         .as_ref()
         .map(|c| c.metric)
         .unwrap_or(coordinode_core::graph::types::VectorMetric::Cosine);
-    use coordinode_core::graph::types::VectorMetric;
-    let compatible = matches!(
-        (function, metric),
-        ("vector_distance", VectorMetric::L2)
-            | ("vector_similarity", VectorMetric::Cosine)
-            | ("vector_dot", VectorMetric::DotProduct)
-            | ("vector_manhattan", VectorMetric::L1)
-    );
-    if !compatible {
+    if !crate::index::vector_registry::metric_ranks_by(metric, function) {
         return None;
     }
     // A node without a vector orders with a NULL key, before every score

@@ -101,6 +101,15 @@ impl VectorIndexRegistry {
             .map(|s| (s.held.clone(), s.revision))
     }
 
+    /// The revision of the record of what the index of `key` holds.
+    pub(super) fn filled_at(&self, key: &VectorIndexKey) -> Option<u64> {
+        self.selections
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .map(|s| s.revision)
+    }
+
     /// Record that the index of `(label, property)` was filled with the
     /// members `carriers` carry, and with nothing else.
     pub fn record_built(&self, label: &str, property: &str, carriers: Option<LabelCarriers>) {

@@ -35,10 +35,16 @@ impl AppliedPosition {
     /// before this call is in every read made after it; whatever a read made
     /// after it can see besides is reported by [`AppliedWatch::landed`].
     pub fn watch(&self, below: u64) -> AppliedWatch {
+        // Under the queue's lock with the place read: an entry released
+        // before is whole and before it, one released after is compared with
+        // this view.
+        let mut queue = self.0.queue.lock();
+        queue.watches += 1;
+        queue.watched_below = queue.watched_below.max(below);
         AppliedWatch {
             // The unbroken published prefix: an entry still landing is after
             // it, and so is reported.
-            seen: self.delivered(),
+            seen: queue.published(),
             subscriber: Arc::clone(&self.0),
             below,
             landing: Vec::new(),
@@ -54,7 +60,8 @@ impl AppliedWatch {
     ///
     /// [`PendingKeys::Unknown`] when the events since cannot all be read any
     /// more: one was dropped for lack of room, the partition was replaced, or
-    /// the consumer released keys before this call.
+    /// the consumer released, before this call, the keys of an entry stamped
+    /// below an open watch's view.
     pub fn landed(&mut self) -> PendingKeys {
         let queue = self.subscriber.queue.lock();
         let since = self.seen;
@@ -120,6 +127,17 @@ impl AppliedWatch {
             }
         }
         Ok(())
+    }
+}
+
+impl Drop for AppliedWatch {
+    fn drop(&mut self) {
+        let mut queue = self.subscriber.queue.lock();
+        // Counted up as this watch opened.
+        queue.watches -= 1;
+        if queue.watches == 0 {
+            queue.watched_below = 0;
+        }
     }
 }
 

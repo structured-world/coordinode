@@ -157,9 +157,16 @@ struct Queue {
     /// count their keys as pending; the consumer is handed none of them, nor
     /// any event after the first of them.
     applying: std::collections::BTreeSet<u64>,
-    /// The last event with keys taken out of `events`: a reader whose place
-    /// is before it can no longer learn those keys.
+    /// The last event taken out of `events` with keys some open watch may
+    /// need, one stamped below `watched_below`: a reader whose place is
+    /// before it can no longer learn those keys.
     keys_gone_through: u64,
+    /// How many watches are open.
+    watches: usize,
+    /// No open watch follows an entry stamped at or above it. Raised as a
+    /// watch opens and let go with the last one, so the consumer compares one
+    /// stamp per event it releases and looks at no watch.
+    watched_below: u64,
     /// Whom to wake once an applying event is published, by the event and
     /// the wait's own number: a publication reaches its own waits without
     /// looking at any other.
@@ -178,7 +185,10 @@ impl Queue {
     /// Take the oldest event out.
     fn pop(&mut self) -> Option<AppliedEvent> {
         let (seq, event) = self.events.pop_front()?;
-        if matches!(&event, AppliedEvent::Keys { keys, .. } if !keys.is_empty()) {
+        // A watch opened later starts past every event released before it.
+        if matches!(&event, AppliedEvent::Keys { commit_ts, keys, .. }
+            if *commit_ts < self.watched_below && !keys.is_empty())
+        {
             self.keys_gone_through = seq;
         }
         Some(event)

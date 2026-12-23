@@ -153,6 +153,40 @@ fn keys_released_before_they_were_read_are_unknown_not_absent() {
     assert_eq!(keys(watch.landed()), None);
 }
 
+/// The consumer releasing entries at or above the view, which the watch never
+/// reports, leaves what landed known; a wider view opened beside it makes them
+/// unknown to both, and only until every watch is gone. Bug prevented: any
+/// write folded while a search ran sent the search to the store.
+#[test]
+fn entries_above_the_view_released_meanwhile_are_not_missed() {
+    let dir = TempDir::new().expect("tempdir");
+    let engine = engine(&dir);
+    let sub = followed(&engine, 16);
+    let position = sub.position();
+    let release = || {
+        while sub.try_next().is_some() {}
+        position.release(position.delivered());
+    };
+
+    let mut watch = position.watch(20);
+    apply(&engine, 1, 20, b"at the view");
+    release();
+    apply(&engine, 2, 19, b"below");
+    assert_eq!(keys(watch.landed()), Some(vec![b"below".to_vec()]));
+
+    let mut wider = position.watch(40);
+    apply(&engine, 3, 30, b"in the wider view");
+    release();
+    assert_eq!(keys(wider.landed()), None);
+    assert_eq!(keys(watch.landed()), None, "at worst a read of the store");
+
+    drop((watch, wider));
+    let mut watch = position.watch(20);
+    apply(&engine, 4, 31, b"above");
+    release();
+    assert_eq!(keys(watch.landed()), Some(vec![]));
+}
+
 /// A partition replaced under a watch leaves what changed unknown, once.
 #[test]
 fn a_replacement_makes_a_watch_report_unknown() {

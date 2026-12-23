@@ -16,6 +16,18 @@ pub enum VectorMetric {
     L1,
 }
 
+impl VectorMetric {
+    /// The name an index's options give the metric.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cosine => "cosine",
+            Self::L2 => "l2",
+            Self::DotProduct => "dot",
+            Self::L1 => "l1",
+        }
+    }
+}
+
 /// Vector MVCC consistency mode.
 ///
 /// Controls how vector search interacts with snapshot isolation.

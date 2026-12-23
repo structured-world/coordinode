@@ -15,7 +15,6 @@ pub mod row;
 pub mod runner;
 pub(crate) mod temporal_read;
 pub mod text_searches;
-pub mod vector_predicate;
 
 pub use row::Row;
 pub use runner::{

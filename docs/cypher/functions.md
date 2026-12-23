@@ -251,6 +251,7 @@ ORDER BY score DESC LIMIT 10
 **Signature rules:**
 
 - First argument is a non-empty list of property expressions. Each expression must resolve to either a vector property (HNSW index on `(Label, property)`, or an edge vector property) or a text property (full-text index on `(Label, property)`).
+- A method ranks all its rows by one metric, in that metric's direction: cosine similarity and dot product highest first, L2 and L1 distance lowest first. The metric is the one the vector index of the matched label is created with. When the pattern does not name an indexed label, it is the metric shared by the indexes of the labels whose nodes hold a vector here; vectors without an index are ranked by cosine similarity. Nodes without a vector do not take part in the choice. Different methods of one call may use different metrics.
 - Second argument is a map literal with the keys the methods need: `vector` when any method is a vector expression, `text` when any method is a text expression. Map parameters (`$q`) are accepted and shape-checked at execution time.
 - Any third argument (including attempts to override `k`) is rejected at plan time.
 
@@ -262,6 +263,7 @@ ORDER BY score DESC LIMIT 10
 - `rrf_score(..., {unknown: ...})` — map keys other than `vector` / `text` rejected.
 - `rrf_score` inside a `WHERE` clause — rejected (rank is not defined pre-materialisation).
 - Method `var.prop` with no HNSW vector index and no full-text index and no vector values — rejected at execute time with a message naming the offending method.
+- Method `var.prop` whose vectors belong to labels with different metrics (`:A(emb)` indexed by cosine and `:B(emb)` by L2, matched together): rejected at execute time with a message naming the method and each label with its metric. Match one of the labels, or index the property by one metric. This holds for `cc_score` and `dbsf_score` too.
 
 ### Encrypted Search Function ✅ 🔷
 

@@ -723,6 +723,58 @@ fn four_nearest_of_the_source(
     all
 }
 
+/// Five nodes, `[1, y, 0]` at distance y from the query vector; every
+/// distance is exact in f32.
+fn create_at_distances(db: &mut Database) {
+    for (name, y) in [
+        ("first", "1.0"),
+        ("second", "2.0"),
+        ("third", "3.0"),
+        ("still", "4.0"),
+        ("last", "6.0"),
+    ] {
+        db.execute_cypher(&format!(
+            "CREATE (:Embed {{name: '{name}', vec: [1.0, {y}, 0.0]}})"
+        ))
+        .expect("create");
+    }
+}
+
+/// Commits over [`create_at_distances`]: a new winner, the former one moved
+/// away, a near hit deleted.
+const COMMITTED: [&str; 3] = [
+    "CREATE (:Embed {name: 'committed', vec: [1.0, 0.5, 0.0]})",
+    "MATCH (n:Embed {name: 'first'}) SET n.vec = [1.0, 5.0, 0.0]",
+    "MATCH (n:Embed {name: 'second'}) DELETE n",
+];
+
+/// The same three changes over [`COMMITTED`], for one transaction to keep.
+const PRIVATE: [&str; 3] = [
+    "CREATE (:Embed {name: 'private', vec: [1.0, 0.25, 0.0]})",
+    "MATCH (n:Embed {name: 'committed'}) SET n.vec = [1.0, 7.0, 0.0]",
+    "MATCH (n:Embed {name: 'third'}) DELETE n",
+];
+
+/// The view of `tx`, or the committed one, has the four nearest `expected`,
+/// by name and distance with whether the graph gives the node to it, and the
+/// store gives it the same.
+fn assert_view(
+    db: &mut Database,
+    tx: Option<coordinode_embed::db::TransactionId>,
+    expected: [(&str, f64, bool); 4],
+    view: &str,
+) {
+    let found = four_nearest_in(db, tx);
+    let expected = expected.map(|(name, d, graph)| (name.to_owned(), d, graph));
+    assert_eq!(found, expected, "{view}");
+    let ranked: Vec<(String, f64)> = found.into_iter().map(|(name, d, _)| (name, d)).collect();
+    assert_eq!(
+        ranked,
+        four_nearest_of_the_source(db, tx),
+        "{view}: the index against the store"
+    );
+}
+
 /// One graph, unchanged, answers three views at once: a transaction begun
 /// before other commits, the committed state after them, and a transaction
 /// with changes of its own on top. Commits and private changes alike put in a
@@ -736,19 +788,7 @@ fn one_graph_ranks_each_view_by_its_own_rows() {
     let (mut db, _dir) = open_db();
     db.execute_cypher(r#"CREATE VECTOR INDEX l2_idx ON :Embed(vec) OPTIONS {metric: "l2"}"#)
         .expect("create l2 index");
-    // `[1, y, 0]` lies at distance y; every distance here is exact in f32.
-    for (name, y) in [
-        ("first", "1.0"),
-        ("second", "2.0"),
-        ("third", "3.0"),
-        ("still", "4.0"),
-        ("last", "6.0"),
-    ] {
-        db.execute_cypher(&format!(
-            "CREATE (:Embed {{name: '{name}', vec: [1.0, {y}, 0.0]}})"
-        ))
-        .expect("create");
-    }
+    create_at_distances(&mut db);
     await_folded(&db);
     let graph_ids = |db: &Database| {
         let graph = db
@@ -772,37 +812,14 @@ fn one_graph_ranks_each_view_by_its_own_rows() {
     // is ever sent, so the wait ends with the sender.
     let (release, released) = std::sync::mpsc::channel::<()>();
     *BEFORE_FOLD.lock() = Some(Box::new(move || assert!(released.recv().is_err())));
-    for change in [
-        "CREATE (:Embed {name: 'committed', vec: [1.0, 0.5, 0.0]})",
-        "MATCH (n:Embed {name: 'first'}) SET n.vec = [1.0, 5.0, 0.0]",
-        "MATCH (n:Embed {name: 'second'}) DELETE n",
-    ] {
+    for change in COMMITTED {
         db.execute_cypher(change).expect("commit");
     }
     let own = db.begin_transaction().expect("begin after the commits");
-    for change in [
-        "CREATE (:Embed {name: 'private', vec: [1.0, 0.25, 0.0]})",
-        "MATCH (n:Embed {name: 'committed'}) SET n.vec = [1.0, 7.0, 0.0]",
-        "MATCH (n:Embed {name: 'third'}) DELETE n",
-    ] {
+    for change in PRIVATE {
         db.execute_in_transaction(own, change, None)
             .expect("change privately");
     }
-
-    // A view's four nearest by name and distance, and whether the graph gives
-    // the node to that view.
-    type Ranked = [(&'static str, f64, bool); 4];
-    let assert_view = |db: &mut Database, tx, expected: Ranked, view: &str| {
-        let found = four_nearest_in(db, tx);
-        let expected = expected.map(|(name, d, graph)| (name.to_owned(), d, graph));
-        assert_eq!(found, expected, "{view}");
-        let ranked: Vec<(String, f64)> = found.into_iter().map(|(name, d, _)| (name, d)).collect();
-        assert_eq!(
-            ranked,
-            four_nearest_of_the_source(db, tx),
-            "{view}: the index against the store"
-        );
-    };
 
     // The nodes changed since `before` began stay with the store for it, the
     // graph holding them as they were or as they are now.
@@ -899,6 +916,447 @@ fn an_unknown_delta_ranks_from_the_store_alone() {
         .unwrap();
 
     assert_eq!(names(&nearest(&mut db, 3)), ["fresh", "stay", "moved"]);
+}
+
+/// With the writes the graph lacks unknown, each view still ranks what the
+/// store holds for it: a transaction begun before the commits its former
+/// winners, one with changes of its own those changes, and the committed view
+/// is as it was after they are rolled back. Bug prevented: the store was read
+/// as it is now, by every view and without a transaction's own writes.
+#[test]
+fn an_unknown_delta_ranks_each_view_by_its_own_rows() {
+    let (mut db, _dir) = open_db();
+    db.execute_cypher(r#"CREATE VECTOR INDEX l2_idx ON :Embed(vec) OPTIONS {metric: "l2"}"#)
+        .expect("create l2 index");
+    create_at_distances(&mut db);
+    await_folded(&db);
+
+    let before = db.begin_transaction().expect("begin before the commits");
+    // A queue of one: the later commits are dropped from it.
+    let held = HeldCoverage::hold(&db, 1);
+    for change in COMMITTED {
+        db.execute_cypher(change).expect("commit");
+    }
+    held.await_worker();
+    let unknown = coordinode_query::index::IndexDelta::Unknown;
+    assert_eq!(db.vector_index_registry().delta(1), unknown);
+    let own = db.begin_transaction().expect("begin after the commits");
+    for change in PRIVATE {
+        db.execute_in_transaction(own, change, None)
+            .expect("change privately");
+    }
+
+    // None of them from the graph.
+    let begun_before = [
+        ("first", 1.0, false),
+        ("second", 2.0, false),
+        ("third", 3.0, false),
+        ("still", 4.0, false),
+    ];
+    let committed = [
+        ("committed", 0.5, false),
+        ("third", 3.0, false),
+        ("still", 4.0, false),
+        ("first", 5.0, false),
+    ];
+    let with_own = [
+        ("private", 0.25, false),
+        ("still", 4.0, false),
+        ("first", 5.0, false),
+        ("last", 6.0, false),
+    ];
+    assert_view(&mut db, Some(before), begun_before, "before");
+    assert_view(&mut db, None, committed, "committed");
+    assert_view(&mut db, Some(own), with_own, "own changes");
+    db.rollback_transaction(own).expect("rollback");
+    assert_view(&mut db, None, committed, "after the rollback");
+    assert_view(&mut db, Some(before), begun_before, "before, still");
+    db.rollback_transaction(before).expect("end the reader");
+}
+
+// ── Commits between a statement's view and its search ────────────────
+
+/// The three nearest `Embed` nodes to `[1, 0, 0]`, through an index scan.
+const NEAREST: &str = "MATCH (n:Embed) WITH n, vector_distance(n.vec, [1.0, 0.0, 0.0]) AS d \
+                       ORDER BY d LIMIT 3 RETURN n.name AS name";
+
+/// The same among the nodes of kind `k`: over a thousand of them, so the
+/// ranking goes through the index and pushes the filter down to its search.
+const NEAREST_OF_KIND: &str = "MATCH (n:Embed) WHERE n.kind = 'k' \
+                               WITH n, vector_distance(n.vec, [1.0, 0.0, 0.0]) AS d \
+                               ORDER BY d LIMIT 3 RETURN n.name AS name";
+
+/// An index over `near` at the query vector and a thousand nodes far from it,
+/// `far1` the nearest of those, all folded.
+fn near_among_far() -> (std::sync::Arc<Database>, tempfile::TempDir) {
+    seeded(&[
+        r#"CREATE VECTOR INDEX l2_idx ON :Embed(vec) OPTIONS {metric: "l2"}"#,
+        "UNWIND range(1, 1000) AS i \
+         CREATE (:Embed {name: 'far' + toString(i), kind: 'k', vec: [0.0, 5.0 + i * 0.001, 0.0]})",
+        "CREATE (:Embed {name: 'near', kind: 'k', vec: [1.0, 0.0, 0.0]})",
+    ])
+}
+
+/// A store after `statements`, all they wrote folded into its indexes.
+fn seeded(statements: &[&str]) -> (std::sync::Arc<Database>, tempfile::TempDir) {
+    let (mut db, dir) = open_db();
+    for statement in statements {
+        db.execute_cypher(statement).expect("seed");
+    }
+    await_folded(&db);
+    (std::sync::Arc::new(db), dir)
+}
+
+fn names_of(db: &Database, query: &str) -> Vec<String> {
+    db.execute_cypher_shared(query, None, None, None, None)
+        .expect("search")
+        .rows
+        .iter()
+        .map(|row| match row.get("name") {
+            Some(Value::String(name)) => name.clone(),
+            other => panic!("a name: {other:?}"),
+        })
+        .collect()
+}
+
+/// `query`, with `changes` committed and folded into the index once the
+/// statement has its view and before it searches the index; then the same
+/// query again, in a view that holds them.
+fn names_around(
+    db: &std::sync::Arc<Database>,
+    query: &str,
+    changes: &'static [&'static str],
+) -> (Vec<String>, Vec<String>) {
+    use coordinode_query::index::vector_registry::BEFORE_SEARCH;
+
+    let writer = std::sync::Arc::clone(db);
+    *BEFORE_SEARCH.lock() = Some((
+        "vec".to_owned(),
+        Box::new(move || {
+            // On a thread of its own, as another client's statements run.
+            std::thread::spawn(move || {
+                for change in changes {
+                    writer
+                        .execute_cypher_shared(change, None, None, None, None)
+                        .expect("commit after the view");
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while !writer.vector_index_registry().running_builds().is_empty() {
+                    assert!(std::time::Instant::now() < deadline, "the index is built");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                await_folded(&writer);
+            })
+            .join()
+            .expect("the later commits");
+        }),
+    ));
+    let earlier = names_of(db, query);
+    assert!(
+        BEFORE_SEARCH.lock().is_none(),
+        "the query searched the index, after the later commits"
+    );
+    (earlier, names_of(db, query))
+}
+
+/// A vector moved, and a nearer node created, between a statement's view and
+/// its search leave its answer as the view holds it. Bug prevented: the nodes
+/// the index holds past the view were listed before the index was searched,
+/// so a commit folded in between took a node's old place out of the graph
+/// with nothing to answer for it.
+#[test]
+fn a_vector_moved_while_a_search_begins_ranks_where_the_view_has_it() {
+    let (db, _dir) = near_among_far();
+    let (earlier, later) = names_around(
+        &db,
+        NEAREST,
+        &[
+            "MATCH (n:Embed {name: 'near'}) SET n.vec = [0.0, 0.0, 9.0]",
+            "CREATE (:Embed {name: 'late', kind: 'k', vec: [1.0, 0.0, 0.0]})",
+        ],
+    );
+    assert_eq!(earlier, ["near", "far1", "far2"], "the earlier view");
+    assert_eq!(later, ["late", "far1", "far2"], "a later view");
+}
+
+/// A node deleted between a statement's view and its search is still in the
+/// statement's answer.
+#[test]
+fn a_node_deleted_while_a_search_begins_stays_in_its_view() {
+    let (db, _dir) = near_among_far();
+    let (earlier, later) = names_around(
+        &db,
+        NEAREST,
+        &["MATCH (n:Embed {name: 'near'}) DETACH DELETE n"],
+    );
+    assert_eq!(earlier, ["near", "far1", "far2"], "the earlier view");
+    assert_eq!(later, ["far1", "far2", "far3"], "a later view");
+}
+
+/// An index dropped and built again between a statement's view and its search
+/// holds the vectors as they are after the view: what the statement listed
+/// against the index before says nothing of this one, and its answer is its
+/// view's all the same.
+#[test]
+fn an_index_rebuilt_while_a_search_begins_answers_for_the_view() {
+    // The second lets a read take a graph still being filled, which says
+    // nothing of whose graph it is.
+    const AS_BEFORE: &[&str] = &[
+        "MATCH (n:Embed {name: 'near'}) SET n.vec = [0.0, 0.0, 9.0]",
+        "DROP VECTOR INDEX l2_idx",
+        r#"CREATE VECTOR INDEX l2_idx ON :Embed(vec) OPTIONS {metric: "l2"}"#,
+    ];
+    const PARTIAL: &[&str] = &[
+        "MATCH (n:Embed {name: 'near'}) SET n.vec = [0.0, 0.0, 9.0]",
+        "DROP VECTOR INDEX l2_idx",
+        r#"CREATE VECTOR INDEX l2_idx ON :Embed(vec)
+           OPTIONS {metric: "l2", online_during_build: "partial-recall"}"#,
+    ];
+    for changes in [AS_BEFORE, PARTIAL] {
+        let (db, _dir) = near_among_far();
+        let (earlier, later) = names_around(&db, NEAREST, changes);
+        assert_eq!(earlier, ["near", "far1", "far2"], "the earlier view");
+        assert_eq!(later, ["far1", "far2", "far3"], "a later view");
+    }
+}
+
+/// An index dropped and built again by another metric between a statement's
+/// plan and its search does not answer it. By angle every `far` node, on the
+/// line of the query vector, comes before `close`, the nearest by distance.
+/// Bug prevented: the first by angle were ranked by distance, `close` not
+/// among them. The later statement finds the index of the other metric as it
+/// is planned.
+#[test]
+fn an_index_rebuilt_by_another_metric_leaves_the_ranking_to_the_rows() {
+    const BY_ANGLE: &[&str] = &[
+        "DROP VECTOR INDEX l2_idx",
+        r#"CREATE VECTOR INDEX l2_idx ON :Embed(vec) OPTIONS {metric: "cosine"}"#,
+    ];
+    const BY_ANGLE_PARTIAL: &[&str] = &[
+        "DROP VECTOR INDEX l2_idx",
+        r#"CREATE VECTOR INDEX l2_idx ON :Embed(vec)
+           OPTIONS {metric: "cosine", online_during_build: "partial-recall"}"#,
+    ];
+    // The zero vector has a distance to every node and no angle to any: the
+    // failure of the index in place of the one judged is not the statement's.
+    let to_zero = |query: &str| query.replace("[1.0, 0.0, 0.0]", "[0.0, 0.0, 0.0]");
+    let (scan, filtered) = (to_zero(NEAREST), to_zero(NEAREST_OF_KIND));
+    for (query, changes) in [
+        (NEAREST, BY_ANGLE),
+        (NEAREST_OF_KIND, BY_ANGLE_PARTIAL),
+        (&scan, BY_ANGLE),
+        (&filtered, BY_ANGLE_PARTIAL),
+    ] {
+        let (db, _dir) = seeded(&[
+            r#"CREATE VECTOR INDEX l2_idx ON :Embed(vec) OPTIONS {metric: "l2"}"#,
+            "UNWIND range(1, 1000) AS i \
+             CREATE (:Embed {name: 'far' + toString(i), kind: 'k', vec: [10.0 + i, 0.0, 0.0]})",
+            "CREATE (:Embed {name: 'close', kind: 'k', vec: [1.0, 0.1, 0.0]})",
+        ]);
+        let (earlier, later) = names_around(&db, query, changes);
+        assert_eq!(earlier, ["close", "far1", "far2"], "{query}: replaced");
+        assert_eq!(later, ["close", "far1", "far2"], "{query}: planned after");
+    }
+}
+
+/// The rows of `query`, which ranks the rows of an input the index alone is
+/// not the source of, as their columns `name` and `from`.
+fn ranked_rows(db: &Database, query: &str) -> Vec<(String, Option<String>)> {
+    let plan = db.explain_cypher(query).expect("explain");
+    assert!(
+        plan.contains("VectorTopK("),
+        "not a ranking of rows:\n{plan}"
+    );
+    let text = |value: Option<&Value>| match value {
+        Some(Value::String(text)) => Some(text.clone()),
+        _ => None,
+    };
+    db.execute_cypher_shared(query, None, None, None, None)
+        .expect("search")
+        .rows
+        .iter()
+        .map(|row| {
+            (
+                text(row.get("name")).expect("a name"),
+                text(row.get("from")),
+            )
+        })
+        .collect()
+}
+
+/// A node the rows bind twice takes both places it is due. Bug prevented: one
+/// row was kept for each node, and the next nearest node took the place of
+/// the other path to the nearest.
+#[test]
+fn a_node_reached_by_two_paths_is_ranked_once_for_each() {
+    let (db, _dir) = near_among_far();
+    for change in [
+        "CREATE (:Hub {name: 'all'})",
+        "CREATE (:Hub {name: 'one'})",
+        "MATCH (h:Hub {name: 'all'}), (n:Embed) CREATE (h)-[:TO]->(n)",
+        "MATCH (h:Hub {name: 'one'}), (n:Embed {name: 'near'}) CREATE (h)-[:TO]->(n)",
+    ] {
+        db.execute_cypher_shared(change, None, None, None, None)
+            .expect("paths");
+    }
+    let mut ranked = ranked_rows(
+        &db,
+        "MATCH (h:Hub)-[:TO]->(n:Embed) \
+         WITH h, n, vector_distance(n.vec, [1.0, 0.0, 0.0]) AS d \
+         ORDER BY d LIMIT 2 RETURN n.name AS name, h.name AS from",
+    );
+    ranked.sort();
+    let path = |hub: &str| ("near".to_owned(), Some(hub.to_owned()));
+    assert_eq!(ranked, [path("all"), path("one")]);
+}
+
+/// Rows of two labels are ranked together, the nearest of the label few rows
+/// have included. Bug prevented: the label of the first row chose the index,
+/// which holds none of the other's nodes.
+#[test]
+fn the_nearest_of_another_label_than_the_first_row_is_ranked() {
+    let (db, _dir) = seeded(&[
+        r#"CREATE VECTOR INDEX l2_idx ON :Embed(vec) OPTIONS {metric: "l2"}"#,
+        r#"CREATE VECTOR INDEX other_idx ON :Other(vec) OPTIONS {metric: "l2"}"#,
+        "UNWIND range(1, 1000) AS i \
+         CREATE (:Embed {name: 'far' + toString(i), vec: [0.0, 5.0 + i * 0.001, 0.0]})",
+        "CREATE (:Other {name: 'near', vec: [1.0, 0.0, 0.0]})",
+    ]);
+    let ranked = ranked_rows(
+        &db,
+        "MATCH (n) WITH n, vector_distance(n.vec, [1.0, 0.0, 0.0]) AS d \
+         ORDER BY d LIMIT 3 RETURN n.name AS name",
+    );
+    let names: Vec<&str> = ranked.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["near", "far1", "far2"]);
+}
+
+/// A filtered top-k keeps a node its rows hold and a commit deleted before
+/// the search. Bug prevented: the ranking took only the rows among the
+/// index's hits, and enough of the others were hits for the missing one to go
+/// unnoticed.
+#[test]
+fn a_filtered_top_k_keeps_a_node_deleted_while_its_search_begins() {
+    let (db, _dir) = near_among_far();
+    let (earlier, later) = names_around(
+        &db,
+        NEAREST_OF_KIND,
+        &["MATCH (n:Embed {name: 'near'}) DETACH DELETE n"],
+    );
+    assert_eq!(earlier, ["near", "far1", "far2"], "the earlier view");
+    assert_eq!(later, ["far1", "far2", "far3"], "a later view");
+}
+
+/// The filter a top-k pushes down to the index is judged on the statement's
+/// view, not on the node as it is when the search meets it: a node that left
+/// the kind after the view is ranked, its vector unchanged.
+#[test]
+fn a_filter_pushed_to_the_index_reads_the_view_of_its_statement() {
+    let (db, _dir) = near_among_far();
+    let (earlier, later) = names_around(
+        &db,
+        NEAREST_OF_KIND,
+        &["MATCH (n:Embed {name: 'near'}) SET n.kind = 'other'"],
+    );
+    assert_eq!(earlier, ["near", "far1", "far2"], "the earlier view");
+    assert_eq!(later, ["far1", "far2", "far3"], "a later view");
+}
+
+/// The three ways to fuse one vector method. By angle from the query the
+/// `long` vector of [`two_labels`] is the nearer, by distance the `short` one.
+const FUSED: [&str; 3] = [
+    "rrf_score([n.emb], {vector: [1.0, 0.0]})",
+    "cc_score([n.emb], {vector: [1.0, 0.0]}, {vector: 1.0, text: 0.0})",
+    "dbsf_score([n.emb], {vector: [1.0, 0.0]}, {vector: 1.0, text: 0.0})",
+];
+
+/// Two stores of a node per label, `emb` indexed by the metric of each label,
+/// the nodes created in either order. A third label holds no vector and is
+/// indexed by a metric of its own.
+fn two_labels(angled: &str, distant: &str) -> [(Database, tempfile::TempDir); 2] {
+    const SHORT: &str = "CREATE (:Angled {name: 'short', emb: [1.0, 0.1]})";
+    const LONG: &str = "CREATE (:Distant {name: 'long', emb: [10.0, 0.1]})";
+    [[SHORT, LONG], [LONG, SHORT]].map(|nodes| {
+        let (mut db, dir) = open_db();
+        for (name, label, metric) in [
+            ("angled", "Angled", angled),
+            ("distant", "Distant", distant),
+            ("bare", "Bare", "dot"),
+        ] {
+            db.execute_cypher(&format!(
+                r#"CREATE VECTOR INDEX {name} ON :{label}(emb) OPTIONS {{metric: "{metric}"}}"#
+            ))
+            .expect("index");
+        }
+        for node in ["CREATE (:Bare {name: 'none'})"].into_iter().chain(nodes) {
+            db.execute_cypher(node).expect("node");
+        }
+        await_folded(&db);
+        (db, dir)
+    })
+}
+
+/// A method whose vectors are indexed by two metrics is refused, with the same
+/// words whichever node comes first: no one order of its rows is both.
+/// Bug prevented: the first row's label chose the metric for every row.
+#[test]
+fn a_fused_method_of_two_metrics_is_refused_in_any_order_of_the_rows() {
+    let stores = two_labels("cosine", "l2");
+    for fused in FUSED {
+        let [short_first, long_first] = stores.each_ref().map(|(db, _)| {
+            let query = format!("MATCH (n) RETURN n.name AS name, {fused} AS s");
+            db.execute_cypher_shared(&query, None, None, None, None)
+                .expect_err(fused)
+                .to_string()
+        });
+        assert_eq!(short_first, long_first, "{fused}");
+        assert!(
+            short_first.contains("method n.emb")
+                && short_first.contains(":Angled by cosine and :Distant by l2"),
+            "{fused}: {short_first}"
+        );
+        // A label of its own leaves the method one metric.
+        let query = format!("MATCH (n:Distant) RETURN n.name AS name, {fused} AS s");
+        let rows = stores[0]
+            .0
+            .execute_cypher_shared(&query, None, None, None, None)
+            .expect(fused)
+            .rows;
+        assert_eq!(rows.len(), 1, "{fused}");
+    }
+}
+
+/// Two labels indexed by one metric are ranked together by it, in its own
+/// direction: by angle the long vector first, by distance the short one. A
+/// node without a vector, whatever its label is indexed by, comes last.
+#[test]
+fn a_fused_method_ranks_two_labels_by_the_metric_they_share() {
+    for (metric, order) in [("cosine", ["long", "short"]), ("l2", ["short", "long"])] {
+        for (db, _dir) in &two_labels(metric, metric) {
+            for fused in FUSED {
+                let query = format!("MATCH (n) RETURN n.name AS name, {fused} AS s");
+                let rows = db
+                    .execute_cypher_shared(&query, None, None, None, None)
+                    .expect(fused)
+                    .rows;
+                let score = |name: &str| {
+                    let row = rows
+                        .iter()
+                        .find(|row| row.get("name") == Some(&Value::String(name.into())));
+                    match row.and_then(|row| row.get("s")) {
+                        Some(Value::Float(score)) => *score,
+                        other => panic!("a score of {name}: {other:?}"),
+                    }
+                };
+                let [first, second] = order.map(score);
+                assert!(first > second, "{metric}, {fused}: {first} > {second}");
+                if fused.starts_with("rrf") {
+                    let expected = [1.0 / 61.0, 1.0 / 62.0, 1.0 / 63.0];
+                    assert_eq!([first, second, score("none")], expected, "{metric}");
+                }
+            }
+        }
+    }
 }
 
 // ── Transactional maintenance ─────────────────────────────────────────
@@ -1623,44 +2081,39 @@ fn explain_shows_non_default_metric_in_hnsw_scan() {
     );
 }
 
-/// EXPLAIN with dot_product metric shows "dot" in HnswScan.
+/// EXPLAIN names an index for the function its metric ranks by, and none for
+/// another: the nearest by dot product or L1 are not those by L2, and the
+/// index does not answer for them.
 #[test]
-fn explain_shows_dot_metric_in_hnsw_scan() {
+fn explain_names_an_index_for_the_function_of_its_metric_alone() {
     let (mut db, _dir) = open_db();
-
-    db.execute_cypher(r#"CREATE VECTOR INDEX dot_idx ON :Dot(vec) OPTIONS {metric: "dot"}"#)
-        .expect("create dot index");
-
-    let plan = db
-        .explain_cypher(
-            "MATCH (n:Dot) WITH n, vector_distance(n.vec, [1.0, 0.0]) AS d ORDER BY d LIMIT 5 RETURN n, d",
-        )
-        .expect("explain");
-
-    assert!(
-        plan.contains("HnswScan(dot_idx, dot)"),
-        "expected HnswScan(dot_idx, dot) for dot_product metric, got:\n{plan}"
-    );
-}
-
-/// EXPLAIN with l1 metric shows "l1" in HnswScan.
-#[test]
-fn explain_shows_l1_metric_in_hnsw_scan() {
-    let (mut db, _dir) = open_db();
-
-    db.execute_cypher(r#"CREATE VECTOR INDEX l1_idx ON :L1Vec(vec) OPTIONS {metric: "l1"}"#)
-        .expect("create l1 index");
-
-    let plan = db
-        .explain_cypher(
-            "MATCH (n:L1Vec) WITH n, vector_distance(n.vec, [1.0, 0.0]) AS d ORDER BY d LIMIT 5 RETURN n, d",
-        )
-        .expect("explain");
-
-    assert!(
-        plan.contains("HnswScan(l1_idx, l1)"),
-        "expected HnswScan(l1_idx, l1) for l1 metric, got:\n{plan}"
-    );
+    for (metric, order_by, shown) in [
+        (
+            "dot",
+            "vector_dot(n.vec, [1.0, 0.0]) AS s ORDER BY s DESC",
+            "strategy: HnswScan(of_metric, dot)",
+        ),
+        (
+            "l1",
+            "vector_manhattan(n.vec, [1.0, 0.0]) AS s ORDER BY s",
+            "HnswScan(n:Embed ON of_metric(vec), vector_manhattan",
+        ),
+    ] {
+        db.execute_cypher(&format!(
+            r#"CREATE VECTOR INDEX of_metric ON :Embed(vec) OPTIONS {{metric: "{metric}"}}"#
+        ))
+        .expect("create index");
+        let explain = |order_by: &str| {
+            let query = format!("MATCH (n:Embed) WITH n, {order_by} LIMIT 5 RETURN n, s");
+            db.explain_cypher(&query).expect("explain")
+        };
+        let plan = explain(order_by);
+        assert!(plan.contains(shown), "{metric}:\n{plan}");
+        let plan = explain("vector_distance(n.vec, [1.0, 0.0]) AS s ORDER BY s");
+        assert!(plan.contains("strategy: BruteForce"), "{metric}:\n{plan}");
+        db.execute_cypher("DROP VECTOR INDEX of_metric")
+            .expect("drop index");
+    }
 }
 
 // ── Vector search after reopen ────────────────────────────────────────

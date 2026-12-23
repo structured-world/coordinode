@@ -129,13 +129,12 @@ impl Default for FusionStrategy {
     }
 }
 
-/// Cheap-to-evaluate predicate over a single node, pushed into the HNSW
-/// search path so the traversal can skip non-matching branches.
+/// The part of a top-k's filter that is told of a single node, by its label
+/// and stored properties alone: with it the HNSW search looks among the
+/// filtered rows only.
 ///
-/// Restricted on purpose: every variant must be evaluable from a node id
-/// alone (after one point-get on `Partition::Node`), without joins or
-/// secondary scans. Anything more expensive belongs in a regular
-/// post-filter and not in this descriptor.
+/// Restricted on purpose: anything that takes joins or secondary scans to
+/// evaluate belongs in a regular post-filter and not in this descriptor.
 #[derive(Debug, Clone, PartialEq)]
 pub enum VectorPredicate {
     /// Node carries this primary label.
@@ -822,23 +821,21 @@ pub enum LogicalOp {
         /// Optional distance alias (e.g., `AS d` in `WITH n, vector_distance(n.emb, $q) AS d`).
         /// When present, the resulting rows include a column with the computed distance.
         distance_alias: Option<String>,
-        /// Planner annotation: `Some("name, metric")` when an HNSW index exists for
-        /// (label, property), e.g. `"item_emb, cosine"`. Set by `annotate_vector_top_k`.
-        ///
-        /// Used in two places:
-        /// - EXPLAIN: `HnswScan(item_emb, cosine)` vs `BruteForce`
-        /// - Executor: resolves (label, property) by index name for `search_with_loader`
-        ///
-        /// `None` → "BruteForce" in EXPLAIN; executor falls back to `__label__` detection.
+        /// Planner annotation: `Some("name, metric")` when an HNSW index of
+        /// (label, property) ranks by the function, e.g. `"item_emb, cosine"`.
+        /// Set by `annotate_vector_top_k` and shown by EXPLAIN,
+        /// `HnswScan(item_emb, cosine)` vs `BruteForce`. The executor resolves
+        /// the index from the label the plan proves or the rows carry.
         hnsw_index: Option<String>,
         /// Pushed-down graph predicate for ACORN-style filtered search.
         ///
         /// Set by the planner when a sibling MATCH / WHERE clause restricts the
         /// candidate set to a label or a small property predicate that can be
         /// evaluated cheaply from a node id. When set, the executor routes
-        /// through `HnswIndex::search_with_visibility` with a closure built
-        /// from this descriptor, so the HNSW traversal can prune branches that
-        /// can't pass the predicate. None falls back to the unfiltered search.
+        /// through `HnswIndex::search_with_visibility` and admits the nodes
+        /// of the input rows, which the statement's view already passed
+        /// through that clause; the descriptor itself is never judged on a
+        /// node as it is by then. None falls back to the unfiltered search.
         predicate: Option<VectorPredicate>,
     },
 

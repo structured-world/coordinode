@@ -13,7 +13,7 @@ use coordinode_core::graph::edge::{AdjDirection, AdjKeyParts, PostingList, decod
 use coordinode_core::graph::intern::{DictionaryError, FieldInterner};
 use coordinode_core::graph::node::NodeIdAllocator;
 use coordinode_core::graph::node::{NodeId, NodeRecord, decode_temporal_node_key};
-use coordinode_core::graph::types::{Value, VectorConsistencyMode, VectorMvccStats};
+use coordinode_core::graph::types::{Value, VectorConsistencyMode, VectorMetric, VectorMvccStats};
 use coordinode_core::schema::definition::{
     EdgeDiscriminator, EdgeTypeSchema, LabelSchema, PropertyDef, PropertyType, SchemaMode,
 };
@@ -2857,57 +2857,6 @@ impl<'a> ExecutionContext<'a> {
             .membership(stored)
             .filter(|m| m.len() > stored.len())
             .map(|m| m.iter().collect()))
-    }
-
-    /// The declared types that imply `label`, under the statement's view of
-    /// the catalog: a node of one of them carries `label` without storing
-    /// it. Read once per use, never per node; each type's schema read binds
-    /// the statement's commit to it.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::compile_implied`], or a catalog listing failure.
-    pub fn types_implying(&mut self, label: LabelId) -> Result<Vec<LabelId>, ExecutionError> {
-        use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
-        let declared = LocalSchemaStore::new(self.engine).list_labels()?;
-        let mut implying = Vec::new();
-        for schema in declared {
-            if schema.is_auxiliary() || schema.implies().is_empty() {
-                continue;
-            }
-            let Some(id) = self.label_id(&schema.name)? else {
-                continue;
-            };
-            self.compile_implied(id)?;
-            if self
-                .labels
-                .implied()
-                .implied(id)
-                .is_some_and(|implied| implied.contains(label))
-            {
-                implying.push(id);
-            }
-        }
-        Ok(implying)
-    }
-
-    /// The nodes that carry the label named `label` under the statement's
-    /// view; `None` while it has no identity, and no node carries it.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::types_implying`].
-    pub fn label_carriers(
-        &mut self,
-        label: &str,
-    ) -> Result<Option<crate::index::membership::LabelCarriers>, ExecutionError> {
-        let Some(id) = self.label_id(label)? else {
-            return Ok(None);
-        };
-        Ok(Some(crate::index::membership::LabelCarriers {
-            label: id,
-            implying: self.types_implying(id)?,
-        }))
     }
 
     /// Whether a node storing `stored` carries `label`.
@@ -6903,9 +6852,16 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             function,
             k,
             distance_alias,
-            hnsw_index,
+            // For EXPLAIN: which index answers is asked at the search.
+            hnsw_index: _,
             predicate,
         } => {
+            // Before the rows are read: the index is searched after them, and
+            // may hold by then what they do not. Not followed for a ranking
+            // that never searches it.
+            let searches = *k > 0 && ctx.vector_consistency != VectorConsistencyMode::Exact;
+            let followed = ctx.vector_index_registry().filter(|_| searches);
+            let view = IndexView::open(followed, ctx)?;
             let rows = execute_op(input, ctx)?;
             // Every row is scored or looked up and takes part in the ranking,
             // whose slots are held while it runs.
@@ -6914,20 +6870,16 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             let _ranking =
                 budget.reserve((rows.len() * core::mem::size_of::<(f64, Row)>()) as u64)?;
 
-            // The planner's annotation is "name, metric" (e.g. "item_emb, cosine").
-            let index_name = hnsw_index
-                .as_deref()
-                .map(|s| s.split(", ").next().unwrap_or(s));
             let ranking = VectorRanking {
                 vector_expr,
                 query_vector,
                 function,
                 k: *k,
                 distance_alias: distance_alias.as_deref(),
-                index_name,
-                predicate: predicate.as_ref(),
+                label: crate::planner::text_searches::proven_label(input, vector_expr),
+                filtered: predicate.is_some(),
             };
-            let ranked = ranking.top_rows(rows, ctx)?;
+            let ranked = ranking.top_rows(rows, view, ctx)?;
             charge_returned(ctx, 0, ranked)
         }
 
@@ -7913,14 +7865,17 @@ struct VectorRanking<'a> {
     function: &'a str,
     k: usize,
     distance_alias: Option<&'a str>,
-    /// The index the planner found for the label and property. With it the
-    /// index is resolved by name rather than by the label of the rows.
-    index_name: Option<&'a str>,
-    predicate: Option<&'a crate::planner::logical::VectorPredicate>,
+    /// The label the plan proves for every node the vectors are of; without
+    /// one the rows tell whether they are of one label.
+    label: Option<&'a str>,
+    /// Whether the planner found a filter to push down to the search: the
+    /// index then looks among the rows alone.
+    filtered: bool,
 }
 
 impl VectorRanking<'_> {
-    /// The first `k` of `rows` in score order.
+    /// The first `k` of `rows` in score order; `view` was opened before they
+    /// were read.
     ///
     /// The ordering key of a row is NULL when the row or the query holds no
     /// vector, as the scalar function gives it, and a NULL key orders after
@@ -7929,10 +7884,11 @@ impl VectorRanking<'_> {
     fn top_rows(
         &self,
         rows: Vec<Row>,
+        view: IndexView,
         ctx: &mut ExecutionContext<'_>,
     ) -> Result<Vec<Row>, ExecutionError> {
         let query_is_vector = match rows.first() {
-            Some(first) => coerce_value_to_vec(&eval_neutral(self.query_vector, first)?).is_some(),
+            Some(first) => is_vector_value(&eval_neutral(self.query_vector, first)?),
             None => true,
         };
         if !query_is_vector {
@@ -7948,7 +7904,7 @@ impl VectorRanking<'_> {
         };
         if vector_function_ascending(self.function) {
             // Ascending, the rows without a vector follow every score.
-            let mut result = self.scored(&rows, self.k, ctx)?;
+            let mut result = self.scored(&rows, self.k, view, ctx)?;
             let short = self.k - result.len();
             if short > 0 {
                 let trailing = rows_without_vector(&rows, self.vector_expr, short)?;
@@ -7959,7 +7915,7 @@ impl VectorRanking<'_> {
             // Descending, they come first: only as many scored rows as they
             // leave room for are ranked.
             let leading = rows_without_vector(&rows, self.vector_expr, self.k)?;
-            let ranked = self.scored(&rows, self.k - leading.len(), ctx)?;
+            let ranked = self.scored(&rows, self.k - leading.len(), view, ctx)?;
             let mut result: Vec<Row> = leading.into_iter().map(unscored).collect();
             result.extend(ranked);
             Ok(result)
@@ -7972,12 +7928,13 @@ impl VectorRanking<'_> {
         &self,
         rows: &[Row],
         k: usize,
+        view: IndexView,
         ctx: &mut ExecutionContext<'_>,
     ) -> Result<Vec<Row>, ExecutionError> {
         if k == 0 {
             return Ok(Vec::new());
         }
-        match self.through_index(rows, k, ctx)? {
+        match self.through_index(rows, k, view, ctx)? {
             Some(ranked) => Ok(ranked),
             None => execute_vector_top_k_brute_force(
                 rows,
@@ -9259,23 +9216,21 @@ fn instant_value(at: &crate::plan::expr::Expr) -> Option<i64> {
 /// Keep `record` of node `id`, read under `read`, in `list` under `kept`:
 /// the list's growth is charged before it grows, by as many slots as it
 /// holds and at least four, which pays for the record's struct, and the
-/// record's heap moves from `read`, paid once.
+/// `heap` bytes the record holds past it move from `read`, paid once.
 fn keep_record<'b>(
     list: &mut Vec<(u64, NodeRecord)>,
     kept: &mut coordinode_core::budget::MemoryCharge<'b>,
     read: &mut coordinode_core::budget::MemoryCharge<'b>,
     id: u64,
     record: NodeRecord,
+    heap: u64,
 ) -> Result<(), ExecutionError> {
     if list.len() == list.capacity() {
         let more = list.len().max(4);
         kept.grow(list_bytes::<(u64, NodeRecord)>(more))?;
         list.reserve_exact(more);
     }
-    read.transfer(
-        record.held_bytes() - core::mem::size_of::<NodeRecord>() as u64,
-        kept,
-    )?;
+    read.transfer(heap, kept)?;
     list.push((id, record));
     Ok(())
 }
@@ -10659,44 +10614,136 @@ fn read_delta(
     pending: IndexDelta,
     ctx: &ExecutionContext<'_>,
 ) -> Result<IndexDelta, ExecutionError> {
-    if ctx.snapshot_ts.is_none()
-        && let Some(view) = ctx.txn.snapshot()
-    {
-        return Ok(pending
-            .union(IndexDelta::written_since(ctx.engine, ctx.shard_id, view)?)
-            .with_nodes(own_written_nodes(ctx)));
+    let pending = match view_end(ctx)? {
+        Some(end) => pending.union(IndexDelta::written_since(ctx.engine, ctx.shard_id, end)?),
+        None => pending,
+    };
+    Ok(match ctx.snapshot_ts {
+        // A read at a named timestamp does not see the transaction's writes.
+        Some(_) => pending,
+        None => pending.with_nodes(own_written_nodes(ctx)),
+    })
+}
+
+/// The storage seqno this statement's view ends before: it holds what is
+/// stamped below. `None` when it reads whatever is there.
+fn view_end(ctx: &ExecutionContext<'_>) -> Result<Option<u64>, ExecutionError> {
+    let Some(at) = ctx.snapshot_ts else {
+        return Ok(ctx.txn.snapshot());
+    };
+    // A read at T sees the commits at or below T.
+    u64::try_from(at)
+        .ok()
+        .and_then(|at| at.checked_add(1))
+        .map(Some)
+        .ok_or_else(|| ExecutionError::Unsupported("AS OF TIMESTAMP value out of range".into()))
+}
+
+/// What one operation answers from its own view in place of a vector index,
+/// which holds the nodes as they are when it is searched: gathered around the
+/// search, since the index follows commits while it runs.
+struct IndexView {
+    /// The commits landing under the view; `None` when nothing maintains the
+    /// indexes from the applied commits.
+    watch: Option<crate::index::coverage::ViewWatch>,
+    /// The nodes the index's hits do not count for.
+    delta: IndexDelta,
+    /// The nodes of commits that landed under the view since the last search
+    /// and are not in `delta`.
+    left_out: rustc_hash::FxHashSet<NodeId>,
+}
+
+impl IndexView {
+    /// Follow the commits that land under this statement's view from now on.
+    /// Taken before the operation's first read of the store: what is whole by
+    /// now is in every read after it.
+    fn open(
+        registry: Option<&crate::index::VectorIndexRegistry>,
+        ctx: &ExecutionContext<'_>,
+    ) -> Result<Self, ExecutionError> {
+        let below = view_end(ctx)?.unwrap_or(u64::MAX);
+        Ok(Self {
+            watch: registry
+                .and_then(crate::index::VectorIndexRegistry::coverage)
+                .map(|coverage| coverage.watch(ctx.shard_id, below)),
+            delta: IndexDelta::Nodes(Default::default()),
+            left_out: Default::default(),
+        })
     }
-    match ctx.snapshot_ts {
-        Some(at) => {
-            // A read at T sees the commits at or below T: the nodes changed
-            // since are those written from seqno T + 1 on.
-            let since = u64::try_from(at)
-                .ok()
-                .and_then(|at| at.checked_add(1))
-                .ok_or_else(|| {
-                    ExecutionError::Unsupported("AS OF TIMESTAMP value out of range".into())
-                })?;
-            Ok(pending.union(IndexDelta::written_since(ctx.engine, ctx.shard_id, since)?))
+
+    fn add(&mut self, more: IndexDelta) {
+        let so_far = core::mem::replace(&mut self.delta, IndexDelta::Unknown);
+        self.delta = so_far.union(more);
+    }
+
+    /// Before a search: what the index has not folded yet, and what it may
+    /// hold already as it became past the view.
+    fn before_search(
+        &mut self,
+        registry: &crate::index::VectorIndexRegistry,
+        ctx: &ExecutionContext<'_>,
+    ) -> Result<(), ExecutionError> {
+        self.add(read_delta(registry.delta(ctx.shard_id), ctx)?);
+        Ok(())
+    }
+
+    /// After a search: what it may have met besides. An entry the index
+    /// folded meanwhile is whole in the store when it is above the view, and
+    /// among those the watch reports when it is below.
+    fn after_search(&mut self, ctx: &ExecutionContext<'_>) -> Result<(), ExecutionError> {
+        let landed = self.landed();
+        self.add(landed);
+        let left_out = core::mem::take(&mut self.left_out);
+        self.add(read_delta(IndexDelta::Nodes(left_out), ctx)?);
+        Ok(())
+    }
+
+    fn landed(&mut self) -> IndexDelta {
+        match &mut self.watch {
+            Some(watch) => watch.landed(),
+            None => IndexDelta::Nodes(Default::default()),
         }
-        None => Ok(pending.with_nodes(own_written_nodes(ctx))),
+    }
+
+    /// Wait until every commit seen to land so far is there whole, before the
+    /// nodes it wrote are read.
+    fn settle(
+        &mut self,
+        budget: &coordinode_core::budget::QueryBudget,
+    ) -> Result<(), ExecutionError> {
+        if let Some(watch) = &mut self.watch {
+            watch.settle(budget)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the nodes `read`, besides those of the delta, were read as one
+    /// state of the store has them. When a commit that landed meanwhile wrote
+    /// one of them they were not, and the nodes of all such commits are in
+    /// the delta now, to be read again. A commit that touched none of them is
+    /// left out as a whole.
+    fn read_whole(&mut self, read: impl IntoIterator<Item = NodeId>) -> bool {
+        let mixed = match self.landed() {
+            IndexDelta::Nodes(nodes) => {
+                self.left_out.extend(nodes);
+                let left_out = &self.left_out;
+                !left_out.is_empty()
+                    && (left_out.iter().any(|id| self.delta.contains(*id))
+                        || read.into_iter().any(|id| left_out.contains(&id)))
+            }
+            IndexDelta::Unknown => {
+                self.add(IndexDelta::Unknown);
+                true
+            }
+        };
+        if mixed {
+            let left_out = core::mem::take(&mut self.left_out);
+            self.add(IndexDelta::Nodes(left_out));
+        }
+        !mixed
     }
 }
 
-/// Execute the `HnswScan` index access path: ask the HNSW index for the
-/// top-k candidates, then point-fetch ONLY those k node records into
-/// rows. O(k) storage reads — the whole point of the access path versus
-/// the scan-then-rank pipeline that materialises every node of the
-/// label before ranking.
-///
-/// Row shape matches `execute_node_scan` / `execute_btree_index_scan`
-/// (binding -> node_id, binding.prop -> value, binding.__label__,
-/// computed properties injected) so every downstream operator works
-/// unchanged. When `distance_alias` is set, the column carries the
-/// SAME scalar the brute-force path would have computed for the
-/// original ORDER BY function — recomputed exactly per candidate (k is
-/// tiny) instead of trusting the index's internal score, whose units
-/// differ per metric (e.g. squared L2 inside the engine vs sqrt L2
-/// from the Cypher scalar).
 /// The carriers of `label` as this statement's view of the catalog has
 /// them, in the form an index records the interpretation it holds, so the
 /// two compare equal when they are one.
@@ -10712,6 +10759,21 @@ fn view_carriers(
     Ok(label_carriers_in(ctx.engine, label, &mut catalog)?)
 }
 
+/// Execute the `HnswScan` index access path: ask the HNSW index for the
+/// top-k candidates, then point-fetch ONLY those k node records into
+/// rows. O(k) storage reads: the whole point of the access path versus
+/// the scan-then-rank pipeline that materialises every node of the
+/// label before ranking.
+///
+/// Row shape matches `execute_node_scan` / `execute_btree_index_scan`
+/// (binding -> node_id, binding.prop -> value, binding.__label__,
+/// computed properties injected) so every downstream operator works
+/// unchanged. When `distance_alias` is set, the column carries the
+/// SAME scalar the brute-force path would have computed for the
+/// original ORDER BY function: recomputed exactly per candidate (k is
+/// tiny) instead of trusting the index's internal score, whose units
+/// differ per metric (e.g. squared L2 inside the engine vs sqrt L2
+/// from the Cypher scalar).
 #[allow(clippy::too_many_arguments)]
 fn execute_hnsw_scan(
     label: &str,
@@ -10732,13 +10794,15 @@ fn execute_hnsw_scan(
             "HnswScan({index_name}) requires vector indexes in ExecutionContext"
         )));
     };
-    let registry = indexes.registry;
     // The index answers with this statement's interpretation of the label.
     let carriers = view_carriers(ctx, label)?;
     let reader = crate::index::vector_registry::Reader::Of(carriers.as_ref());
     // Honour the online-during-build policy exactly like the
     // scan-then-rank path does.
-    gate_vector_index_read(indexes, label, property, reader)?;
+    let Some(judged) = judge_index(indexes, (label, property), reader, function)? else {
+        // Built anew by another metric since the statement was planned.
+        return Ok(None);
+    };
     if k == 0 {
         return Ok(Some(Vec::new()));
     }
@@ -10756,24 +10820,26 @@ fn execute_hnsw_scan(
     // from the store as this statement reads it; the index answers for every
     // other node.
     materialize_own_node_writes(ctx)?;
-    let delta = read_delta(registry.delta(ctx.shard_id), ctx)?;
     // The search runs against the statement's budget, and the records of its
     // hits are held, by `held`, until the rows built from them are.
     let budget = Arc::clone(&ctx.budget);
     let search = IndexSearch {
-        registry,
+        indexes,
         label,
         property,
         reader,
         query: &qv,
+        function,
         k,
         index_name,
     };
-    let Some((mut candidates, mut held)) = indexed_candidates(&search, &delta, &budget, ctx)?
+    let field = ctx.interner.lookup(property);
+    let Some((mut candidates, written, mut held)) =
+        view_candidates(&search, field, judged, &budget, ctx)?
     else {
         // Index disappeared between planning and execution (concurrent
-        // DROP), or it does not hold this statement's interpretation:
-        // the scan answers.
+        // DROP), was replaced by one of another metric, or does not hold
+        // this statement's interpretation: the scan answers.
         return Ok(None);
     };
     #[cfg(any(test, feature = "test-hooks"))]
@@ -10781,10 +10847,8 @@ fn execute_hnsw_scan(
         .iter()
         .map(|(id, _)| NodeId::from_raw(*id))
         .collect();
-    let field = ctx.interner.lookup(property);
-    if !delta.is_empty() {
-        candidates.extend(written_vector_nodes(&delta, label, field, ctx)?);
-    }
+    held.grow(list_bytes::<(u64, NodeRecord)>(written.len()))?;
+    candidates.extend(written);
     // One scale for the index's hits and the written nodes: the function the
     // query orders by, computed exactly on each vector, equal scores by id.
     held.grow(list_bytes::<(u64, NodeRecord, f64)>(candidates.len()))?;
@@ -10856,21 +10920,83 @@ pub fn take_index_answer() -> Option<Vec<NodeId>> {
     INDEX_ANSWER.take()
 }
 
-/// Node records by id, and the charge paying for them.
-type ChargedRecords<'b> = (
-    Vec<(u64, NodeRecord)>,
-    coordinode_core::budget::MemoryCharge<'b>,
-);
+/// Node records by id.
+type NodeRecords = Vec<(u64, NodeRecord)>;
 
 /// A top-k search of one vector index.
 struct IndexSearch<'a> {
-    registry: &'a crate::index::VectorIndexRegistry,
+    indexes: VectorIndexes<'a>,
     label: &'a str,
     property: &'a str,
     reader: crate::index::vector_registry::Reader<'a>,
     query: &'a [f32],
+    /// What the statement ranks by.
+    function: &'a str,
     k: usize,
     index_name: &'a str,
+}
+
+/// The index of `(label, property)` as it answers a ranking by `function`
+/// from now on, once `reader` may read it; `None` when it ranks by another
+/// metric. To be compared after a search by
+/// [`still_serves`](crate::index::VectorIndexRegistry::still_serves).
+fn judge_index(
+    indexes: VectorIndexes<'_>,
+    (label, property): (&str, &str),
+    reader: crate::index::vector_registry::Reader<'_>,
+    function: &str,
+) -> Result<Option<crate::index::vector_registry::Serving>, ExecutionError> {
+    let judged = indexes.registry.serving(label, property);
+    // Before its readiness: one that cannot answer is not waited for.
+    if judged.ranks_by(function) == Some(false) {
+        return Ok(None);
+    }
+    gate_vector_index_read(indexes, label, property, reader)?;
+    Ok(Some(judged))
+}
+
+/// What a search of an index found, as the index is once it is over.
+enum Searched {
+    /// The nearest, by the index that was judged.
+    Hits(Vec<coordinode_vector::hnsw::SearchResult>),
+    /// There is no such index, or it does not answer the reader.
+    Absent,
+    /// The index was filled again, or replaced, since it was judged: what was
+    /// found may be of a part of the nodes, or the nearest by another metric.
+    Replaced,
+}
+
+impl Searched {
+    /// The outcome of a search of `index`, `judged` before it and metered by
+    /// `work`. What the search failed with is the statement's failure only
+    /// while the index is the one judged: another metric may refuse a query
+    /// this one takes. A stop of the budget is the statement's in any case.
+    ///
+    /// # Errors
+    ///
+    /// The budget's stop, or the failure of the index judged.
+    fn of(
+        registry: &crate::index::VectorIndexRegistry,
+        index: (&str, &str),
+        judged: &crate::index::vector_registry::Serving,
+        found: Result<
+            Option<Vec<coordinode_vector::hnsw::SearchResult>>,
+            coordinode_vector::hnsw::SearchError<coordinode_core::budget::BudgetStop>,
+        >,
+        work: coordinode_core::budget::BatchedWork<'_>,
+    ) -> Result<Self, ExecutionError> {
+        use coordinode_vector::hnsw::SearchError;
+        if matches!(found, Ok(None)) {
+            return Ok(Self::Absent);
+        }
+        if !matches!(found, Err(SearchError::Stopped(_))) {
+            work.finish()?;
+            if !registry.still_serves(index, judged) {
+                return Ok(Self::Replaced);
+            }
+        }
+        Ok(found?.map_or(Self::Absent, Self::Hits))
+    }
 }
 
 impl IndexSearch<'_> {
@@ -10882,21 +11008,40 @@ impl IndexSearch<'_> {
     }
 }
 
-/// The nodes the index finds nearest that `delta` leaves to it, at least `k`
-/// of them while it holds as many, with every one as near as the k-th; none
-/// when the delta is unknown. `None` when the index cannot answer this
-/// statement.
-fn indexed_candidates<'b>(
+/// The nodes the search ranks, as one state of this statement's view has
+/// them: those the index finds nearest that the view leaves to it, at least
+/// `k` of them while it holds as many, with every one as near as the k-th;
+/// then those carrying the label and a vector in `field` that the view
+/// answers for itself, every such node of the shard when which those are is
+/// not known; and the charge paying for all of them. `None` when the index
+/// cannot answer this statement.
+///
+/// The index was found ready after `judged` was taken. It follows commits
+/// while it is searched, so the nodes its hits do not count for are gathered
+/// again after each search; and a commit stamped below the view may land
+/// while the records are read, so they are read until none that did wrote
+/// one of them. The commits stamped below a view are finite in number.
+fn view_candidates<'b>(
     search: &IndexSearch<'_>,
-    delta: &IndexDelta,
+    field: Option<u32>,
+    mut judged: crate::index::vector_registry::Serving,
     budget: &'b coordinode_core::budget::QueryBudget,
     ctx: &mut ExecutionContext<'_>,
-) -> Result<Option<ChargedRecords<'b>>, ExecutionError> {
-    let superseded = match delta {
-        IndexDelta::Nodes(nodes) => nodes.len(),
-        IndexDelta::Unknown => return Ok(Some((Vec::new(), budget.empty_charge()))),
-    };
+) -> Result<
+    Option<(
+        NodeRecords,
+        NodeRecords,
+        coordinode_core::budget::MemoryCharge<'b>,
+    )>,
+    ExecutionError,
+> {
+    let registry = search.indexes.registry;
+    let index = (search.label, search.property);
     let k = search.k;
+    // A label without an identity is carried by no node.
+    let label_id = ctx.label_id(search.label)?;
+    let mut view = IndexView::open(Some(registry), ctx)?;
+    view.before_search(registry, ctx)?;
     // A deleted node stays in the graph until a rebuild and a hit of a node
     // the delta names is answered from the store, so some hits do not count.
     // Ask for more until k of them do or the index runs out, instead of
@@ -10904,25 +11049,39 @@ fn indexed_candidates<'b>(
     // One hit past the k-th shows whether a hit as near as the k-th was left
     // out; asking for k alone would never settle on the first search and
     // always search twice.
-    let mut want = k
-        .checked_add(superseded)
-        .and_then(|want| want.checked_add(1))
-        .ok_or_else(|| search.too_large())?;
-    // A label without an identity is carried by no node.
-    let label_id = ctx.label_id(search.label)?;
+    let mut want = 0;
     loop {
-        let mut work = coordinode_core::budget::BatchedWork::new(budget);
-        let Some(hits) = search.registry.search(
-            (search.label, search.property),
-            search.reader,
-            search.query,
-            want,
-            &mut work,
-        )?
-        else {
-            return Ok(None);
+        // With every node read from the store, the index is not asked.
+        let least = match &view.delta {
+            IndexDelta::Nodes(superseded) => k
+                .checked_add(superseded.len())
+                .and_then(|least| least.checked_add(1))
+                .ok_or_else(|| search.too_large())?,
+            IndexDelta::Unknown => 0,
         };
-        work.finish()?;
+        want = least.max(want);
+        let hits = if view.delta == IndexDelta::Unknown {
+            Vec::new()
+        } else {
+            let mut work = coordinode_core::budget::BatchedWork::new(budget);
+            let found = registry.search(index, search.reader, search.query, want, &mut work);
+            match Searched::of(registry, index, &judged, found, work)? {
+                Searched::Hits(hits) => {
+                    view.after_search(ctx)?;
+                    hits
+                }
+                Searched::Absent => return Ok(None),
+                Searched::Replaced => {
+                    let again = judge_index(search.indexes, index, search.reader, search.function)?;
+                    let Some(again) = again else {
+                        return Ok(None);
+                    };
+                    judged = again;
+                    view.before_search(registry, ctx)?;
+                    continue;
+                }
+            }
+        };
         // The lists this pass builds over the hits, reserved before any of
         // them exists: the kept hits, their ids and what is found. A sum past
         // u64 asks for more than any limit, and is refused.
@@ -10932,26 +11091,38 @@ fn indexed_candidates<'b>(
                 .and_then(|b| b.checked_add(list_bytes::<(u64, f64, NodeRecord)>(hits.len())))
                 .unwrap_or(u64::MAX),
         )?;
-        let kept: Vec<_> = hits
-            .iter()
-            .filter(|h| !delta.contains(NodeId::from_raw(h.id)))
-            .collect();
-        let mut held = budget.empty_charge();
-        let found = carried_hits(&kept, label_id, budget, &mut held, ctx)?;
-        // The function orders as the index distance does, but rounding can
-        // give distinct scores one distance (cosine's 1 - s): every hit as
-        // near as the k-th kept one is fetched, so the exact function decides
-        // between them.
-        let settled =
-            found.len() >= k && hits.last().is_some_and(|last| last.score > found[k - 1].1);
-        if settled || hits.len() < want {
+        // Until the records read of these hits, and of the delta, are of one
+        // state of the store.
+        let whole = loop {
+            view.settle(budget)?;
+            let mut kept = hits.iter().collect::<Vec<_>>();
+            kept.retain(|h| !view.delta.contains(NodeId::from_raw(h.id)));
+            let mut held = budget.empty_charge();
+            let found = carried_hits(&kept, label_id, budget, &mut held, ctx)?;
+            // The function orders as the index distance does, but rounding can
+            // give distinct scores one distance (cosine's 1 - s): every hit as
+            // near as the k-th kept one is fetched, so the exact function
+            // decides between them.
+            let enough =
+                found.len() >= k && hits.last().is_some_and(|last| last.score > found[k - 1].1);
+            if !enough && hits.len() >= want && view.delta != IndexDelta::Unknown {
+                break None;
+            }
+            let written = if view.delta.is_empty() {
+                Vec::new()
+            } else {
+                written_vector_nodes(&view.delta, label_id, field, budget, &mut held, ctx)?
+            };
+            if view.read_whole(kept.iter().map(|h| NodeId::from_raw(h.id))) {
+                break Some((found, written, held));
+            }
+        };
+        if let Some((found, written, mut held)) = whole {
             // The found records are the candidates now.
             held.grow(list_bytes::<(u64, NodeRecord)>(found.len()))?;
-            let candidates = found
-                .into_iter()
-                .map(|(id, _, record)| (id, record))
-                .collect();
-            return Ok(Some((candidates, held)));
+            let found = found.into_iter();
+            let candidates = found.map(|(id, _, record)| (id, record)).collect();
+            return Ok(Some((candidates, written, held)));
         }
         want = want.checked_mul(2).ok_or_else(|| search.too_large())?;
     }
@@ -11167,29 +11338,67 @@ fn record_vector(record: &NodeRecord, field: u32) -> Option<Vec<f32>> {
     coerce_value_to_vec(record.props.get(&field)?)
 }
 
-/// The nodes `delta` names that carry `label` (what a vector index of
-/// `label` holds) and a vector in `field`, as this statement reads them;
-/// every such node of the shard when the delta is unknown. A vector of
-/// another width than the query's is kept: scoring it is a domain error,
-/// not a reason to leave the node out.
-fn written_vector_nodes(
+/// Whether `record` holds a vector in `field`, without copying it.
+fn holds_vector(record: &NodeRecord, field: u32) -> bool {
+    record.props.get(&field).is_some_and(is_vector_value)
+}
+
+/// How far ahead a scan raises the charge of what it reads, when the limit
+/// allows it, and the most it keeps of it from one record to the next.
+const READ_AHEAD: u64 = 64 << 10;
+
+/// Have `bytes` in `charge` besides the `used` ones. Only when the limit
+/// refuses the block ahead is exactly what is missing asked for.
+///
+/// # Errors
+///
+/// The budget's refusal; the charge keeps what it held.
+fn have_unused(
+    charge: &mut coordinode_core::budget::MemoryCharge<'_>,
+    used: u64,
+    bytes: u64,
+) -> Result<(), coordinode_core::budget::BudgetStop> {
+    let unused = charge.bytes() - used;
+    if bytes <= unused {
+        return Ok(());
+    }
+    let short = bytes - unused;
+    if let Some(block) = short.checked_add(READ_AHEAD)
+        && charge.grow(block).is_ok()
+    {
+        return Ok(());
+    }
+    charge.grow(short)
+}
+
+/// The nodes `delta` names that carry `label_id` (what a vector index of
+/// the label holds) and a vector in `field`, as this statement reads them,
+/// charged to `held`; every such node of the shard when the delta is unknown.
+/// A vector of another width than the query's is kept: scoring it is a domain
+/// error, not a reason to leave the node out.
+fn written_vector_nodes<'b>(
     delta: &IndexDelta,
-    label: &str,
+    label_id: Option<LabelId>,
     field: Option<u32>,
+    budget: &'b coordinode_core::budget::QueryBudget,
+    held: &mut coordinode_core::budget::MemoryCharge<'b>,
     ctx: &mut ExecutionContext<'_>,
-) -> Result<Vec<(u64, NodeRecord)>, ExecutionError> {
+) -> Result<NodeRecords, ExecutionError> {
     use coordinode_modality::NodeStore as _;
+    // A label without an identity is carried by no node.
+    let Some(label_id) = label_id else {
+        return Ok(Vec::new());
+    };
     let Some(field) = field else {
         // No node has ever carried the property.
         return Ok(Vec::new());
     };
     let nodes = coordinode_modality::LocalNodeStore;
     let mut with_vector = Vec::new();
-    // Every record read is a unit of work; the ones kept are held for the
-    // rest of the statement, which ranks and builds rows from them.
+    // Every record read is a unit of work; the ones kept are held while the
+    // statement ranks and builds rows from them.
     match delta {
         IndexDelta::Nodes(ids) => {
-            let budget = &ctx.budget;
             // The ids, reserved before the list holding exactly them exists.
             let _ids = budget.reserve(list_bytes::<NodeId>(ids.len()))?;
             let mut ids_sorted: Vec<NodeId> = Vec::with_capacity(ids.len());
@@ -11199,52 +11408,62 @@ fn written_vector_nodes(
             // Read a batch at a time: one batch's records are held, and
             // charged before each is decoded, before the next is read; those
             // kept take their share along and stay charged.
-            let mut kept = budget.empty_charge();
             for batch in ids_sorted.chunks(CANDIDATE_BATCH) {
                 let (records, mut read) =
                     nodes.get_many_charged(&ctx.txn, ctx.shard_id, batch, budget)?;
                 for (id, record) in batch.iter().zip(records) {
-                    if let Some(record) = record.filter(|r| record_vector(r, field).is_some()) {
-                        keep_record(&mut with_vector, &mut kept, &mut read, id.as_raw(), record)?;
+                    if let Some(record) = record.filter(|r| holds_vector(r, field)) {
+                        let heap = record.held_bytes() - core::mem::size_of::<NodeRecord>() as u64;
+                        let id = id.as_raw();
+                        keep_record(&mut with_vector, held, &mut read, id, record, heap)?;
                     }
                 }
             }
-            kept.keep_until_query_ends();
         }
         IndexDelta::Unknown => {
-            let budget = &ctx.budget;
-            let mut kept = budget.empty_charge();
+            let mut work = coordinode_core::budget::BatchedWork::new(budget);
+            // One charge for the record being read, as stored and as decoded,
+            // and spent again by the next; one that is kept takes its share
+            // along.
+            let mut read = budget.empty_charge();
             coordinode_modality::LocalNodeStore::for_each_stored_in_shard(
                 &ctx.txn,
                 ctx.shard_id,
+                |rows| work.add(rows),
                 |id, bytes| {
-                    budget.work(1)?;
-                    // Each record charged before it is decoded; one without
-                    // the vector goes with its charge, one with it is held
-                    // from the scan on.
-                    let mut read = budget.empty_charge();
-                    let record = coordinode_modality::LocalNodeStore::decode_record_charged(
-                        bytes, &mut read,
-                    )?;
-                    if record_vector(&record, field).is_some() {
-                        keep_record(&mut with_vector, &mut kept, &mut read, id.as_raw(), record)?;
+                    let stored = bytes.len() as u64;
+                    have_unused(&mut read, 0, stored)?;
+                    let (record, decoded) =
+                        coordinode_modality::LocalNodeStore::decode_record_reserving(
+                            bytes,
+                            |bound| have_unused(&mut read, stored, bound),
+                        )?;
+                    if holds_vector(&record, field) {
+                        if with_vector.len() == with_vector.capacity() {
+                            // The list asks for its room with nothing kept
+                            // from it unused.
+                            read.shrink(read.bytes() - stored - decoded);
+                        }
+                        let id = id.as_raw();
+                        keep_record(&mut with_vector, held, &mut read, id, record, decoded)?;
+                    } else {
+                        drop(record);
+                    }
+                    // One large record does not keep the limit from the rest
+                    // of the query.
+                    if read.bytes() > READ_AHEAD {
+                        read.shrink(read.bytes() - READ_AHEAD);
                     }
                     Ok::<(), ExecutionError>(())
                 },
             )?;
-            kept.keep_until_query_ends();
+            work.finish()?;
         }
     }
-    // A label without an identity is carried by no node.
-    let Some(label_id) = ctx.label_id(label)? else {
-        return Ok(Vec::new());
-    };
     // The label is judged once the scan is done: what a node's type
     // implies is compiled from the statement's catalog view. The records
     // were charged as they were kept; the list is reserved before it exists.
-    ctx.budget
-        .reserve(list_bytes::<(u64, NodeRecord)>(with_vector.len()))?
-        .keep_until_query_ends();
+    held.grow(list_bytes::<(u64, NodeRecord)>(with_vector.len()))?;
     let mut written = Vec::with_capacity(with_vector.len());
     for (id, record) in with_vector {
         if ctx.carries(&record.labels, label_id)? {
@@ -13510,59 +13729,11 @@ struct VectorScoreParams<'a> {
 /// gives exact results without any intersection bookkeeping.
 const VECTOR_TOP_K_BRUTE_FORCE_THRESHOLD: usize = 1000;
 
-/// Walk a [`VectorPredicate`] tree and collect every property name into the
-/// supplied map, with its resolved field id (or skipped when the interner
-/// doesn't know the name — predicate evaluation will then reject the leaf).
-///
-/// Called once per query, outside the HNSW hot loop, so the closure built
-/// from the resulting map can answer field lookups without ever touching
-/// the shared interner lock again.
-fn collect_predicate_property_ids(
-    predicate: &crate::planner::logical::VectorPredicate,
-    interner: &FieldInterner,
-    out: &mut std::collections::HashMap<String, u32>,
-) {
-    use crate::planner::logical::VectorPredicate as VP;
-    match predicate {
-        VP::LabelEq(_) => {}
-        VP::PropertyEq { property, .. } | VP::PropertyCmp { property, .. } => {
-            if let Some(fid) = interner.lookup(property) {
-                out.insert(property.clone(), fid);
-            }
-        }
-        VP::And(left, right) => {
-            collect_predicate_property_ids(left, interner, out);
-            collect_predicate_property_ids(right, interner, out);
-        }
-    }
-}
+/// One input row of each node the rows bind.
+type RowsById<'r> = rustc_hash::FxHashMap<u64, &'r Row>;
 
-/// The carriers of each label of a `LabelEq` leaf of `predicate`, resolved
-/// once per query, outside the HNSW hot loop, so the visibility test reads
-/// no catalog per candidate. A label without an identity is left out: no
-/// node carries it.
-fn collect_predicate_implying(
-    predicate: &crate::planner::logical::VectorPredicate,
-    ctx: &mut ExecutionContext<'_>,
-    out: &mut crate::executor::vector_predicate::Implying,
-) -> Result<(), ExecutionError> {
-    use crate::planner::logical::VectorPredicate as VP;
-    match predicate {
-        VP::LabelEq(label) => {
-            if !out.contains_key(label)
-                && let Some(carriers) = ctx.label_carriers(label)?
-            {
-                out.insert(label.clone(), carriers);
-            }
-            Ok(())
-        }
-        VP::PropertyEq { .. } | VP::PropertyCmp { .. } => Ok(()),
-        VP::And(left, right) => {
-            collect_predicate_implying(left, ctx, out)?;
-            collect_predicate_implying(right, ctx, out)
-        }
-    }
-}
+/// Rows, each with the node it binds.
+type NodeRows<'r> = Vec<(u64, &'r Row)>;
 
 /// The variable and the property `expr` reads, when it is `variable.property`.
 fn variable_property(expr: &crate::plan::expr::Expr) -> Option<(&str, &str)> {
@@ -13578,13 +13749,19 @@ fn variable_property(expr: &crate::plan::expr::Expr) -> Option<(&str, &str)> {
 
 impl VectorRanking<'_> {
     /// The best `k` of `rows` through the vector index; `None` when the rows
-    /// have to be ranked one by one: there is no index for them, there are too
-    /// few of them for the index to pay off, or too few of the index's hits
-    /// are among them.
+    /// have to be ranked one by one: there is no index for them, it ranks by
+    /// another function, they are not one row for each node of one label,
+    /// there are too few of them for the index to pay off, or too few of the
+    /// index's hits are among them.
+    ///
+    /// The rows are what the statement's view holds, whatever the index holds
+    /// by the time it is searched: a node that changed since `view` was opened
+    /// is ranked by its row.
     fn through_index(
         &self,
         rows: &[Row],
         k: usize,
+        mut view: IndexView,
         ctx: &mut ExecutionContext<'_>,
     ) -> Result<Option<Vec<Row>>, ExecutionError> {
         // `exact` asks for every vector to be evaluated, never the index.
@@ -13602,11 +13779,23 @@ impl VectorRanking<'_> {
         let Some((variable, property)) = variable_property(self.vector_expr) else {
             return Ok(None);
         };
-        let Some((label, property)) =
-            self.indexed_property(&rows[0], (variable, property), indexes.registry)
-        else {
-            return Ok(None);
+        // The label the plan proves for every row, or that of the first one,
+        // to be found on all the others.
+        let (label, of_first) = match self.label {
+            Some(label) => (label, None),
+            None => {
+                let column = format!("{variable}.__label__");
+                let Some(first) = rows[0].get(&column).and_then(Value::as_str) else {
+                    return Ok(None);
+                };
+                (first, Some((column, first)))
+            }
         };
+        // Before anything is built for the search.
+        let mut judged = indexes.registry.serving(label, property);
+        if judged.ranks_by(self.function) != Some(true) {
+            return Ok(None);
+        }
         // The query vector is constant across the rows.
         let Some(query) = coerce_value_to_vec(&eval_neutral(self.query_vector, &rows[0])?) else {
             return Ok(None);
@@ -13617,34 +13806,64 @@ impl VectorRanking<'_> {
         // answered from the rows, which hold this statement's view of every
         // node; with no record of which nodes the commits touched, the rows
         // are ranked exactly.
-        let carriers = view_carriers(ctx, &label)?;
+        let carriers = view_carriers(ctx, label)?;
         let reader = crate::index::vector_registry::Reader::Of(carriers.as_ref());
-        gate_vector_index_read(indexes, &label, &property, reader)?;
-        let delta = read_delta(indexes.registry.delta(ctx.shard_id), ctx)?;
-        if delta == IndexDelta::Unknown {
+        let index = (label, property);
+        let of_first = of_first.as_ref();
+        let of_first = of_first.map(|(column, label)| (column.as_str(), *label));
+        let Some(row_by_id) = Self::rows_by_node(rows, variable, of_first) else {
+            return Ok(None);
+        };
+        gate_vector_index_read(indexes, label, property, reader)?;
+        let hits = loop {
+            view.before_search(indexes.registry, ctx)?;
+            let IndexDelta::Nodes(superseded) = &view.delta else {
+                return Ok(None);
+            };
+            // Enough candidates to cover a baseline margin for ordering
+            // stability (k * 4, with a floor for very small k) and:
+            // - among the rows alone, those ranked by their rows;
+            // - over the whole index, double the rows, so the intersection
+            //   likely contains at least k of them even when the globally
+            //   nearest are not among them.
+            // Capped at 10_000 to prevent excessive memory for massive result
+            // sets.
+            const CAP: usize = 10_000;
+            let margin = (k.min(CAP) * 4).max(100);
+            let overfetch = if self.filtered {
+                (margin + superseded.len()).min(row_by_id.len())
+            } else {
+                margin.max(rows.len() * 2)
+            }
+            .min(CAP);
+            let among = self.filtered.then_some(&row_by_id);
+            let search = (index, reader, &judged);
+            match index_hits(indexes.registry, search, &query, overfetch, among, ctx)? {
+                Searched::Hits(hits) => break hits,
+                Searched::Absent => return Ok(None),
+                Searched::Replaced => {
+                    let again = judge_index(indexes, index, reader, self.function)?;
+                    let Some(again) = again else {
+                        return Ok(None);
+                    };
+                    judged = again;
+                }
+            }
+        };
+        view.after_search(ctx)?;
+        if view.delta == IndexDelta::Unknown {
             return Ok(None);
         }
 
-        // Enough candidates to cover:
-        // - k * 4: baseline margin for ordering stability
-        // - rows.len() * 2: double the filter-reduced subset size, so the
-        //   intersection likely contains at least k actual rows even when the
-        //   globally nearest are not in the filtered subset
-        // - 100: floor for very small k
-        // Capped at 10_000 to prevent excessive memory for massive result sets.
-        let overfetch = (k * 4).max(rows.len() * 2).clamp(100, 10_000);
-        let index = (label.as_str(), property.as_str());
-        let Some(hits) = self.index_hits(index, reader, &query, overfetch, ctx)? else {
-            return Ok(None);
-        };
-
-        // Fewer than k rows among the hits: the filter before the ranking was
-        // very restrictive, and the index missed rows it kept.
+        // Fewer than k rows among the hits that count: the filter before the
+        // ranking was very restrictive, or many of the nearest changed, and
+        // the index left out rows nearer than those it does not answer for.
         let needed = k.min(rows.len());
-        let candidates = rows_among_hits(rows, variable, &hits, &delta);
+        let (mut candidates, written) = rows_among_hits(&row_by_id, &hits, &view.delta);
         if candidates.len() < needed {
             return Ok(None);
         }
+        candidates.extend(written);
         // Ranked by the function the query orders by, computed exactly on each
         // row: the index's own scores are its metric's ranking distance, and
         // the written nodes have none.
@@ -13669,113 +13888,87 @@ impl VectorRanking<'_> {
         )))
     }
 
-    /// The label and property of the index that ranks `variable.property`: the
-    /// one the planner named, or the one of the label `first` binds the
-    /// variable with when there is no such name or its index has been dropped
-    /// since planning.
-    fn indexed_property(
-        &self,
-        first: &Row,
-        (variable, property): (&str, &str),
-        registry: &crate::index::VectorIndexRegistry,
-    ) -> Option<(String, String)> {
-        if let Some(def) = self
-            .index_name
-            .and_then(|name| registry.get_definition_by_name(name))
-        {
-            return Some((def.label.clone(), def.property().to_string()));
-        }
-        let label = first.get(&format!("{variable}.__label__"))?.as_str()?;
-        registry
-            .has_index(label, property)
-            .then(|| (label.to_string(), property.to_string()))
-    }
-
-    /// The `count` nearest members of the index of `(label, property)` that
-    /// pass the predicate pushed down to the ranking, if any, found against
-    /// the statement's budget; `None` when the index does not answer `reader`.
-    fn index_hits(
-        &self,
-        index: (&str, &str),
-        reader: crate::index::vector_registry::Reader<'_>,
-        query: &[f32],
-        count: usize,
-        ctx: &mut ExecutionContext<'_>,
-    ) -> Result<Option<Vec<coordinode_vector::hnsw::SearchResult>>, ExecutionError> {
-        let Some(registry) = ctx.vector_index_registry() else {
-            return Ok(None);
-        };
-        let budget = Arc::clone(&ctx.budget);
-        let mut search = coordinode_core::budget::BatchedWork::new(&budget);
-        let hits = if let Some(predicate) = self.predicate {
-            // The names and labels the predicate refers to are resolved once,
-            // so the search never re-enters the interner lock or the catalog.
-            let mut field_ids = std::collections::HashMap::new();
-            collect_predicate_property_ids(predicate, ctx.interner, &mut field_ids);
-            let mut implying = crate::executor::vector_predicate::Implying::new();
-            collect_predicate_implying(predicate, ctx, &mut implying)?;
-            let (engine, shard_id) = (ctx.engine, ctx.shard_id);
-            let lookup = |name: &str| field_ids.get(name).copied();
-            let is_visible = |node_id: u64| {
-                crate::executor::vector_predicate::evaluate_predicate(
-                    engine,
-                    shard_id,
-                    NodeId::from_raw(node_id),
-                    predicate,
-                    &lookup,
-                    &implying,
-                )
+    /// The rows by the node each binds; `None` when an index of one label
+    /// cannot stand for them: a node is bound by more than one, which all
+    /// take part in the ranking, one binds something else than a node, or,
+    /// with `label` the column and the label of the first row, one is of
+    /// another label. A row whose node is NULL has no vector to rank.
+    fn rows_by_node<'r>(
+        rows: &'r [Row],
+        variable: &str,
+        label: Option<(&str, &str)>,
+    ) -> Option<RowsById<'r>> {
+        let mut by_node = RowsById::with_capacity_and_hasher(rows.len(), Default::default());
+        for row in rows {
+            let id = match row.get(variable) {
+                Some(Value::Int(id)) => *id as u64,
+                Some(Value::Null) => continue,
+                _ => return None,
             };
-            // A node the predicate refuses leads the traversal on but is never
-            // a hit, so the search ends with as many visible hits as it asked
-            // for whenever the index holds them.
-            registry.search_with_visibility(index, reader, query, count, is_visible, &mut search)?
-        } else {
-            registry.search_with_loader(
-                index,
-                reader,
-                query,
-                count,
-                ctx.vector_loader,
-                &mut search,
-            )?
-        };
-        if hits.is_some() {
-            search.finish()?;
+            if let Some((column, label)) = label
+                && row.get(column).and_then(Value::as_str) != Some(label)
+            {
+                return None;
+            }
+            if by_node.insert(id, row).is_some() {
+                return None;
+            }
         }
-        Ok(hits)
+        Some(by_node)
     }
 }
 
-/// The rows whose `variable` is one of the index's `hits`, each with its node.
-/// The nodes of `delta` come with their rows whether or not they are hits: the
-/// index does not hold their current state.
+/// The `count` nearest members of `index`, those of the rows `among` alone
+/// when there are any, found against the statement's budget by the index as it
+/// was judged for `reader`.
+fn index_hits(
+    registry: &crate::index::VectorIndexRegistry,
+    (index, reader, judged): (
+        (&str, &str),
+        crate::index::vector_registry::Reader<'_>,
+        &crate::index::vector_registry::Serving,
+    ),
+    query: &[f32],
+    count: usize,
+    among: Option<&RowsById<'_>>,
+    ctx: &ExecutionContext<'_>,
+) -> Result<Searched, ExecutionError> {
+    let mut search = coordinode_core::budget::BatchedWork::new(&ctx.budget);
+    let found = match among {
+        // Any other node leads the traversal on but is never a hit, so the
+        // search ends with as many hits as it asked for whenever the index
+        // holds them. The rows passed the filter in the statement's view; the
+        // store may hold the node past it.
+        Some(rows) => {
+            let is_visible = |node: u64| rows.contains_key(&node);
+            registry.search_with_visibility(index, reader, query, count, is_visible, &mut search)
+        }
+        None => {
+            registry.search_with_loader(index, reader, query, count, ctx.vector_loader, &mut search)
+        }
+    };
+    Searched::of(registry, index, judged, found, search)
+}
+
+/// The rows of the index's `hits`, each with its node, and those of the nodes
+/// of `delta`, whether or not they are hits: the index does not hold them as
+/// the statement sees them.
 fn rows_among_hits<'r>(
-    rows: &'r [Row],
-    variable: &str,
+    rows: &RowsById<'r>,
     hits: &[coordinode_vector::hnsw::SearchResult],
     delta: &IndexDelta,
-) -> Vec<(u64, &'r Row)> {
-    let row_by_id: HashMap<u64, &'r Row> = rows
+) -> (NodeRows<'r>, NodeRows<'r>) {
+    let row = |id: u64| Some((id, *rows.get(&id)?));
+    let counted = hits
         .iter()
-        .filter_map(|row| Some((row_node_id(row, variable)?, row)))
+        .filter(|hit| !delta.contains(NodeId::from_raw(hit.id)))
+        .filter_map(|hit| row(hit.id))
         .collect();
-    let mut found = Vec::new();
-    for hit in hits {
-        if !delta.contains(NodeId::from_raw(hit.id))
-            && let Some(row) = row_by_id.get(&hit.id)
-        {
-            found.push((hit.id, *row));
-        }
-    }
-    if let IndexDelta::Nodes(written) = delta {
-        for id in written {
-            if let Some(row) = row_by_id.get(&id.as_raw()) {
-                found.push((id.as_raw(), *row));
-            }
-        }
-    }
-    found
+    let written = match delta {
+        IndexDelta::Nodes(written) => written.iter().filter_map(|id| row(id.as_raw())).collect(),
+        IndexDelta::Unknown => Vec::new(),
+    };
+    (counted, written)
 }
 
 /// The first `k` of the `scored` rows, each with its score under `alias`.
@@ -13989,14 +14182,10 @@ const RRF_K: f64 = 60.0;
 /// carries a label for the referenced variable and the available registries.
 #[derive(Debug, Clone)]
 enum RankFuseMethodKind {
-    /// Node vector property backed by HNSW index (metric from index config).
+    /// Node vector property backed by HNSW index: the one metric of every
+    /// index the scored nodes are under.
     /// Direction: `desc = true` for similarity/dot, `false` for distance metrics.
     VectorHnsw {
-        // Kept for future EXPLAIN annotations / HNSW-accelerated scoring.
-        #[allow(dead_code)]
-        label: String,
-        #[allow(dead_code)]
-        property: String,
         metric: coordinode_core::graph::types::VectorMetric,
     },
     /// Vector property without an HNSW index (e.g. edge vector property).
@@ -14047,20 +14236,6 @@ fn extract_method_ident(expr: &crate::plan::expr::Expr) -> Option<(String, Strin
     }
 }
 
-/// Resolve `(label, property)` for a variable by consulting `row[{var}.__label__]`.
-/// Returns the first non-empty label found across the given rows.
-fn resolve_label_for_var(rows: &[Row], variable: &str) -> Option<String> {
-    let key = format!("{variable}.__label__");
-    for row in rows {
-        if let Some(Value::String(s)) = row.get(&key)
-            && !s.is_empty()
-        {
-            return Some(s.clone());
-        }
-    }
-    None
-}
-
 /// Extract the `NodeId` bound to a variable from a row. Rows produced by
 /// `execute_node_scan` bind the raw id under `row[variable]` as `Value::Int`.
 fn row_node_id(row: &Row, variable: &str) -> Option<u64> {
@@ -14090,28 +14265,30 @@ fn resolve_rank_fuse_method(
         )
     })?;
 
-    let label_opt = resolve_label_for_var(rows, &variable);
-
-    // Prefer typed registry hits keyed by the variable's label.
-    if let Some(label) = label_opt.as_deref()
-        && let Some(reg) = ctx.vector_index_registry()
-        && let Some(def) = reg.get_definition(label, &property)
-        && let Some(cfg) = def.vector_config.as_ref()
-    {
-        return Ok(RankFuseMethodKind::VectorHnsw {
-            label: label.to_string(),
-            property,
-            metric: cfg.metric,
-        });
+    // Prefer the vector indexes: that of the label the plan proves, or those
+    // of the labels whose nodes hold a vector here.
+    let indexed_by = |label: &str| {
+        let definition = ctx
+            .vector_index_registry()?
+            .get_definition(label, &property)?;
+        Some(definition.vector_config.as_ref()?.metric)
+    };
+    if let Some(metric) = proven.and_then(indexed_by) {
+        return Ok(RankFuseMethodKind::VectorHnsw { metric });
+    }
+    let labels = labels_bound(rows, &variable, method_expr, is_vector_value)?;
+    let holding = labels.iter().filter(|(_, holds)| *holds);
+    let metrics: Vec<(&str, Option<VectorMetric>)> = holding
+        .map(|(label, _)| (*label, indexed_by(label)))
+        .collect();
+    if metrics.iter().any(|(_, metric)| metric.is_some()) {
+        return one_metric((&variable, &property), metrics)
+            .map(|metric| RankFuseMethodKind::VectorHnsw { metric });
     }
     if let Some(reg) = ctx.text_index_registry {
         let proven = proven.filter(|label| reg.has_index(label, &property));
         let indexed = |(label, _): &(&str, bool)| reg.has_index(label, &property);
-        if proven.is_some()
-            || labels_bound(rows, &variable, method_expr)?
-                .iter()
-                .any(indexed)
-        {
+        if proven.is_some() || labels.iter().any(indexed) {
             return Ok(RankFuseMethodKind::TextBm25 {
                 label: proven.map(str::to_owned),
                 property,
@@ -14134,14 +14311,61 @@ fn resolve_rank_fuse_method(
     if any_vector {
         return Ok(RankFuseMethodKind::VectorBruteForce);
     }
+    // An index, and no node here holding a vector for it: nothing is ranked.
+    if let Some(metric) = labels.iter().find_map(|(label, _)| indexed_by(label)) {
+        return Ok(RankFuseMethodKind::VectorHnsw { metric });
+    }
 
     // Unscorable.
-    let label_part = label_opt.map(|l| format!(":{l}")).unwrap_or_default();
+    let label_part = labels
+        .iter()
+        .find(|(label, _)| !label.is_empty())
+        .map(|(label, _)| format!(":{label}"))
+        .unwrap_or_default();
     Err(ExecutionError::Unsupported(format!(
         "rrf_score(): method {variable}.{property} on ({variable}{label_part}) \
          cannot be scored — no HNSW vector index, no full-text index, and no \
          vector values observed in input. Create a CREATE VECTOR INDEX or \
          CREATE TEXT INDEX on the property, or remove this method from the list."
+    )))
+}
+
+/// The metric the vectors of one scoring method are ranked by, from those of
+/// the indexes of the labels whose nodes hold them; a label without an index
+/// is ranked by cosine. A method gives one list of ranks in one direction, so
+/// labels under different metrics have none in common.
+///
+/// # Errors
+///
+/// [`ExecutionError::Unsupported`] naming the method and every label with its
+/// metric, in label order, when the metrics differ.
+fn one_metric(
+    (variable, property): (&str, &str),
+    mut labels: Vec<(&str, Option<VectorMetric>)>,
+) -> Result<VectorMetric, ExecutionError> {
+    let of = |metric: Option<VectorMetric>| metric.unwrap_or(VectorMetric::Cosine);
+    let first = labels.first().map_or(VectorMetric::Cosine, |(_, m)| of(*m));
+    if labels.iter().all(|(_, metric)| of(*metric) == first) {
+        return Ok(first);
+    }
+    labels.sort_unstable_by_key(|(label, _)| *label);
+    let named: Vec<String> = labels
+        .iter()
+        .map(|(label, metric)| {
+            let node = match *label {
+                "" => "nodes without a label".to_owned(),
+                label => format!(":{label}"),
+            };
+            match metric {
+                Some(metric) => format!("{node} by {}", metric.as_str()),
+                None => format!("{node}, not indexed, by cosine"),
+            }
+        })
+        .collect();
+    Err(ExecutionError::Unsupported(format!(
+        "fused score: method {variable}.{property} has no one metric: it ranks {}. \
+         Restrict {variable} to one of these labels, or index {property} by one metric",
+        named.join(" and ")
     )))
 }
 
@@ -15165,12 +15389,13 @@ fn take_text_indexes(
 }
 
 /// The labels of the nodes `variable` is bound to in `rows`, each once, with
-/// whether `text` is a string in some row of it. A node without a label is
-/// under the empty one.
+/// whether `value` is as `wanted` in some row of it. A node without a label
+/// is under the empty one.
 fn labels_bound<'r>(
     rows: &'r [Row],
     variable: &str,
-    text: &crate::plan::expr::Expr,
+    value: &crate::plan::expr::Expr,
+    wanted: impl Fn(&Value) -> bool,
 ) -> Result<Vec<(&'r str, bool)>, ExecutionError> {
     let key = format!("{variable}.__label__");
     let mut labels: Vec<(&'r str, bool)> = Vec::new();
@@ -15187,7 +15412,7 @@ fn labels_bound<'r>(
             }
         };
         if !labels[on].1 {
-            labels[on].1 = matches!(eval_neutral(text, row)?, Value::String(_));
+            labels[on].1 = wanted(&eval_neutral(value, row)?);
         }
     }
     Ok(labels)
@@ -15238,7 +15463,7 @@ fn text_matches_of_rows<'r>(
     let proven = proven.filter(|label| registry.has_index(label, property));
     let bound = match proven {
         Some(label) => vec![(label, true)],
-        None => labels_bound(rows, variable, text)?,
+        None => labels_bound(rows, variable, text, |v| matches!(v, Value::String(_)))?,
     };
     let mut labels = Vec::with_capacity(bound.len());
     for (label, holds_text) in &bound {

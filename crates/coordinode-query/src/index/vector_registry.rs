@@ -23,7 +23,7 @@ use coordinode_vector::storage::lsm_backed::LsmVectorTier;
 use coordinode_vector::storage::{VectorTierHandle, VectorTierStorage};
 
 use super::coverage::{IndexCoverage, IndexDelta};
-use super::definition::{GenerationId, IndexDefinition};
+use super::definition::{GenerationId, IndexDefinition, OnlineDuringBuild};
 
 mod selection;
 
@@ -61,6 +61,24 @@ fn before_cancel_wait() {
     }
 }
 
+/// The property whose index a search is about to take, and the step a test
+/// runs there once: the caller has chosen its view, and what lands now is
+/// after it.
+#[cfg(any(test, feature = "test-hooks"))]
+pub type SearchHook = (String, Box<dyn FnOnce() + Send>);
+
+/// The step [`SearchHook`] names, taken by the next search of its property.
+#[cfg(any(test, feature = "test-hooks"))]
+pub static BEFORE_SEARCH: parking_lot::Mutex<Option<SearchHook>> = parking_lot::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn before_search(property: &str) {
+    let hook = BEFORE_SEARCH.lock().take_if(|(of, _)| of == property);
+    if let Some((_, step)) = hook {
+        step();
+    }
+}
+
 /// What a search goes by beside its query: the loader reranking from disk,
 /// and which members it may return (all of them without one).
 type SearchWith<'a> = (
@@ -72,6 +90,53 @@ type SearchWith<'a> = (
 /// the exclusive side is for the transitions that rewrite every node at once
 /// (codec calibration, reorder, wholesale replacement).
 pub type HnswHandle = Arc<RwLock<HnswIndex>>;
+
+/// The graph an index answers from, and which filling of it.
+pub(crate) struct Serving {
+    /// `None` when there is no index.
+    graph: Option<HnswHandle>,
+    /// The revision of the record of what the graph was filled with; `None`
+    /// when the index's policy lets a read take whatever the graph holds, so
+    /// a filling under way is no reason to judge it again.
+    filled: Option<Option<u64>>,
+}
+
+impl Serving {
+    /// Whether the graph's order is that of `function`, so the first hits of
+    /// a search are the first of a ranking by it. Asked of the graph itself:
+    /// the definition under its name may be a later one's. `None` without a
+    /// graph.
+    pub(crate) fn ranks_by(&self, function: &str) -> Option<bool> {
+        let graph = self.graph.as_ref()?;
+        let graph = graph.read().unwrap_or_else(PoisonError::into_inner);
+        Some(metric_ranks_by(graph.config().metric, function))
+    }
+}
+
+/// Whether an index of `metric` orders vectors as `function` scores them.
+/// Another metric's nearest are other nodes: scoring them again by
+/// `function` does not bring back those it left out.
+pub(crate) fn metric_ranks_by(metric: VectorMetric, function: &str) -> bool {
+    matches!(
+        (function, metric),
+        ("vector_distance", VectorMetric::L2)
+            | ("vector_similarity", VectorMetric::Cosine)
+            | ("vector_dot", VectorMetric::DotProduct)
+            | ("vector_manhattan", VectorMetric::L1)
+    )
+}
+
+impl PartialEq for Serving {
+    fn eq(&self, other: &Self) -> bool {
+        let one_graph = match (&self.graph, &other.graph) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        // A changed policy differs in `filled` as well.
+        one_graph && self.filled == other.filled
+    }
+}
 
 /// Insert one vector under the shared lock, concurrently with searches and
 /// other inserts. The exclusive lock is taken only for the calibration the
@@ -629,14 +694,16 @@ impl VectorIndexRegistry {
         let health = HealthSignal::new_ready();
         health.report_rebuild_progress(0.0, 0);
         self.forget_selection(&key);
-        self.indexes
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.clone(), hnsw);
+        // The signal before the graph: whoever finds the empty graph finds it
+        // rebuilding.
         self.health
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key.clone(), health);
+        self.indexes
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), hnsw);
         definitions.insert(key, def);
         Some(claim)
     }
@@ -718,14 +785,15 @@ impl VectorIndexRegistry {
         };
         let key = (def.label.clone(), def.property().to_string());
         self.forget_selection(&key);
-        self.indexes
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.clone(), hnsw);
+        // The signal first, as in `register_for_build`.
         self.health
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key.clone(), health);
+        self.indexes
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), hnsw);
         self.definitions
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -999,6 +1067,51 @@ impl VectorIndexRegistry {
             .cloned()
     }
 
+    /// What the index of `(label, property)` answers from now, taken before
+    /// its readiness is judged and compared after a search by
+    /// [`Self::still_serves`].
+    pub(crate) fn serving(&self, label: &str, property: &str) -> Serving {
+        let key = (label.to_string(), property.to_string());
+        let partial = self
+            .definitions
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .is_some_and(|def| def.online_during_build == OnlineDuringBuild::PartialRecall);
+        let whole = self
+            .indexes
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned();
+        // The partitions of one layout are registered together: the first
+        // names them all.
+        let graph = whole.or_else(|| {
+            self.sharded
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&key)
+                .and_then(|layout| layout.shards.first().cloned())
+        });
+        Serving {
+            graph,
+            filled: (!partial).then(|| self.filled_at(&key)),
+        }
+    }
+
+    /// Whether a search made since `judged` was taken, and found ready, met
+    /// the graph that was judged: not one registered in its place under any
+    /// policy, nor, unless the policy lets a read take a graph being filled,
+    /// the same one being filled again. Says nothing of the commits the graph
+    /// followed meanwhile.
+    pub(crate) fn still_serves(&self, (label, property): (&str, &str), judged: &Serving) -> bool {
+        self.serving(label, property) == *judged
+            && (judged.filled.is_none()
+                || self
+                    .health_snapshot(label, property)
+                    .is_none_or(|health| health.is_ready()))
+    }
+
     /// Lock-free handle to a (label, property) index's lifecycle + freshness
     /// signal. `None` when no such index exists. Cloning the
     /// `Arc` lets the serving path read state without the `indexes` lock.
@@ -1255,19 +1368,6 @@ impl VectorIndexRegistry {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&(label.to_string(), property.to_string()))
-            .cloned()
-    }
-
-    /// Get the index definition by index name.
-    ///
-    /// Used by the executor to resolve a planner-annotated index name (e.g. `"item_emb"`)
-    /// back to its (label, property) key for `search_with_loader`.
-    pub fn get_definition_by_name(&self, name: &str) -> Option<IndexDefinition> {
-        self.definitions
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .find(|def| def.name.as_deref() == Some(name))
             .cloned()
     }
 
@@ -1605,6 +1705,8 @@ impl VectorIndexRegistry {
         loader: Option<&dyn VectorLoader>,
         meter: &mut M,
     ) -> Result<Option<Vec<SearchResult>>, SearchError<M::Stop>> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        before_search(property);
         self.with_admission((label, property), reader, |admits| {
             self.search_admitted((label, property), query, k, (loader, admits), meter)
         })
@@ -1664,6 +1766,8 @@ impl VectorIndexRegistry {
     where
         F: Fn(u64) -> bool,
     {
+        #[cfg(any(test, feature = "test-hooks"))]
+        before_search(property);
         self.with_admission((label, property), reader, |admits| {
             let both = |id: u64| admits.is_none_or(|admits| admits(id)) && is_visible(id);
             self.search_admitted((label, property), query, k, (None, Some(&both)), meter)
