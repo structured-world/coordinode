@@ -951,6 +951,162 @@ async fn a_member_with_a_stopped_journal_keeps_answering_and_catches_up() {
     assert!(result.is_ok(), "test timed out");
 }
 
+/// A member at its hard limit is sent a snapshot it has no room to install.
+/// Its consensus keeps running and it serves the state it has; once room is
+/// back the same process catches up, at the leader's position and with the
+/// leader's rows, never past its limit. Bug prevented: openraft took the
+/// snapshot, the install met the limit, and the member's state machine
+/// stopped for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_without_room_for_a_snapshot_waits_and_catches_up() {
+    const LIMIT: u64 = 64 << 20;
+    // Less than the client reserve, so the member takes no entry, and less
+    // than the snapshot's rows.
+    const LEFT: u64 = 512 << 10;
+    const ROWS: u64 = 64;
+    let row = |n: u64| -> Vec<u8> {
+        let mut state = (n + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let words = (0..8 << 10).flat_map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()
+        });
+        words.collect()
+    };
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("coordinode_raft=info,coordinode_storage=info,openraft=info")
+        .with_test_writer()
+        .try_init();
+    let result = tokio::time::timeout(Duration::from_secs(120), async {
+        let (n1, n2, n3, _, _, _) = bootstrap_3_node_limited(LIMIT).await;
+        // Where a member stands, for a failure to name.
+        let stands = |member: &TestNode| {
+            let footprint = member.engine.footprints().get("default").expect("a limit");
+            format!(
+                "applied {}, charged {}, room for growth {}, {}",
+                member.node.applied_index(),
+                footprint.charged(),
+                footprint.growth_room(),
+                *member.node.raft().metrics().borrow_watched()
+            )
+        };
+        let pipeline = Arc::new(n1.node.pipeline());
+        let ids = ProposalIdGenerator::with_base(19u64 << 48);
+        let write = |key: String, value: Vec<u8>| {
+            let pipeline = Arc::clone(&pipeline);
+            let proposal = RaftProposal {
+                id: ids.next(),
+                mutations: unit![Mutation::Put {
+                    partition: PartitionId::Node,
+                    key: key.into_bytes(),
+                    value,
+                }],
+                commit_ts: Timestamp::from_raw(0),
+                start_ts: Timestamp::from_raw(0),
+                bypass_rate_limiter: false,
+            };
+            async move {
+                tokio::task::spawn_blocking(move || pipeline.propose_and_wait(&proposal))
+                    .await
+                    .expect("join")
+                    .expect("committed through the other members")
+            }
+        };
+        write("node:1:before".to_owned(), b"v".to_vec()).await;
+        assert!(await_replicated(&n2.engine, b"node:1:before", b"v").await);
+
+        // Member 2 is left without room: the group goes on without it.
+        let scratch = n2._dir.path().join("scratch");
+        let taken = n2.engine.footprints().file(&scratch).expect("a limit");
+        let mut ask = LIMIT;
+        while ask >= 4096 {
+            if taken.grow_to(taken.bytes() + ask).is_err() {
+                ask /= 2;
+            }
+        }
+        taken.truncate_to(taken.bytes() - LEFT);
+        eprintln!("member 2 left without room: {}", stands(&n2));
+        for n in 0..ROWS {
+            write(format!("node:1:row:{n}"), row(n)).await;
+        }
+        eprintln!("member 2 after the rows: {}", stands(&n2));
+
+        // The leader lets its log go, so only a snapshot brings member 2 on.
+        let last = n1.node.applied_index();
+        n1.node
+            .raft()
+            .trigger()
+            .snapshot()
+            .await
+            .expect("trigger snapshot");
+        await_snapshot_covering(&n1.node, last).await;
+        n1.node
+            .raft()
+            .trigger()
+            .purge_log(last)
+            .await
+            .expect("trigger purge");
+        // Member 2 has the whole snapshot and found no room for it: only it
+        // is under a shortage in this process.
+        let waits = &coordinode_raft::snapshot::ROOM_WAITS;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while waits.load(core::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "member 2 waits for room to install the snapshot it received\n\
+                 member 2: {}\nleader: {}",
+                stands(&n2),
+                stands(&n1)
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let running = n2
+            .node
+            .raft()
+            .metrics()
+            .borrow_watched()
+            .running_state
+            .clone();
+        assert!(running.is_ok(), "member 2 stopped: {running:?}");
+        let held = |key: &[u8]| n2.engine.get(Partition::Node, key).expect("get");
+        assert_eq!(held(b"node:1:before").as_deref(), Some(b"v".as_slice()));
+        assert_eq!(held(b"node:1:row:0"), None, "nothing installed in part");
+
+        n2.engine.footprints().removed(&scratch);
+        drop(taken);
+        let last = n1.node.applied_index();
+        await_condition(
+            Duration::from_secs(60),
+            "member 2 reaches the leader's position",
+            || n2.node.applied_index() >= last,
+        )
+        .await;
+        for n in 0..ROWS {
+            let key = format!("node:1:row:{n}");
+            assert_eq!(
+                n2.engine
+                    .get(Partition::Node, key.as_bytes())
+                    .expect("get")
+                    .as_deref(),
+                Some(row(n).as_slice()),
+                "{key}"
+            );
+        }
+        let footprint = n2.engine.footprints().get("default").expect("a limit");
+        assert!(footprint.charged() <= LIMIT, "{}", footprint.charged());
+        // The same process takes the entries that follow.
+        write("node:1:after".to_owned(), b"v".to_vec()).await;
+        assert!(await_replicated(&n2.engine, b"node:1:after", b"v").await);
+
+        n1.node.shutdown().await.expect("shutdown 1");
+        n2.node.shutdown().await.expect("shutdown 2");
+        n3.node.shutdown().await.expect("shutdown 3");
+    })
+    .await;
+    assert!(result.is_ok(), "test timed out");
+}
+
 /// Propose on follower returns NotLeader error (not panic, not hang).
 #[tokio::test(flavor = "multi_thread")]
 async fn cluster_propose_on_follower_returns_error() {

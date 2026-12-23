@@ -602,16 +602,44 @@ impl StorageEngine {
     ///
     /// A read failure.
     pub fn replicated_rows(&self, partition: Partition) -> StorageResult<Rows> {
-        let snapshot = self.snapshot();
-        let mut rows: Rows = self
-            .snapshot_prefix_scan_stored(&snapshot, partition, &[])?
-            .into_iter()
-            .filter(|(key, _)| !is_node_local(partition, key))
-            .collect();
-        if partition == Partition::Deployment {
-            rows.extend(self.closure_rows_at(snapshot)?);
-        }
+        let mut rows = Rows::new();
+        self.visit_replicated_rows(partition, |key, value| rows.push((key, value.to_vec())))?;
         Ok(rows)
+    }
+
+    /// The bytes [`Self::replicated_rows`] would hold, keys and values, with
+    /// one row at a time in memory.
+    ///
+    /// # Errors
+    ///
+    /// A read failure.
+    pub(crate) fn replicated_bytes(&self, partition: Partition) -> StorageResult<u64> {
+        // Bounded by the bytes of one tree on disk: no overflow.
+        let mut bytes = 0u64;
+        self.visit_replicated_rows(partition, |key, value| {
+            bytes += (key.len() + value.len()) as u64;
+        })?;
+        Ok(bytes)
+    }
+
+    /// Hand `visit` each of the rows [`Self::replicated_rows`] names, all
+    /// read at one cut.
+    fn visit_replicated_rows(
+        &self,
+        partition: Partition,
+        mut visit: impl FnMut(Vec<u8>, lsm_tree::UserValue),
+    ) -> StorageResult<()> {
+        let snapshot = self.snapshot();
+        for guard in self.snapshot_prefix_iter(&snapshot, partition, &[])? {
+            let (key, value) = guard.into_stored()?;
+            if !is_node_local(partition, &key) {
+                visit(key, value);
+            }
+        }
+        if partition == Partition::Deployment {
+            self.visit_closure_rows_at(snapshot, visit)?;
+        }
+        Ok(())
     }
 
     /// The replicated rows of `partition`, of this engine's namespace or the
@@ -677,8 +705,10 @@ impl StorageEngine {
         // moves them meanwhile, and a failure leaves the tree as it was. Only
         // their prefixes are read: a partition repaired because a table of it
         // is corrupt would otherwise fail on that table before the repair
-        // could drop it.
-        let snapshot = self.snapshot();
+        // could drop it. As they are now, not at a view: they belong to this
+        // node and to no commit, and a tree an unfinished install replaced
+        // answers no view from before it ([`Deployment::begin_install`]).
+        let snapshot = self.coordinator.current_seqno();
         // As stored, revisions included: written back as they were.
         let mut keep: Rows = Vec::new();
         for prefix in node_local_prefixes(partition) {

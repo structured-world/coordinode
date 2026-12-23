@@ -427,6 +427,7 @@ impl SpaceGuard {
             .store(i64::try_from(above).unwrap_or(i64::MAX), Ordering::Relaxed);
         metrics::gauge!("coordinode_storage_free_bytes").set(available as f64);
         metrics::gauge!("coordinode_storage_writes_paused").set(if paused { 1.0 } else { 0.0 });
+        self.footprints.free_space_read();
     }
 
     fn refusal(&self) -> StorageError {

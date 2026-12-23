@@ -1569,6 +1569,26 @@ impl PendingCommits {
     /// is never refused: the table counts it, but its caller writes one key
     /// at a time and holds it only across that write.
     pub fn admit_direct(&self, allocate: impl FnOnce() -> u64) -> (u64, DirectWrite<'_>) {
+        let (commit_ts, id) = self.admit_unkeyed(allocate);
+        (commit_ts, DirectWrite { pending: self, id })
+    }
+
+    /// Keep every view bound from now on below a timestamp `allocate` takes,
+    /// until [`Self::release_views`] is given the id returned: for a
+    /// replacement of the trees that outlives one call, whose steps a view
+    /// must see all of or none.
+    pub(crate) fn hold_views(&self, allocate: impl FnOnce() -> u64) -> u64 {
+        self.admit_unkeyed(allocate).1
+    }
+
+    /// End what [`Self::hold_views`] began as `id`.
+    pub(crate) fn release_views(&self, id: u64) {
+        self.withdraw_direct(id);
+    }
+
+    /// Register a change naming no key under a timestamp `allocate` takes,
+    /// and return that timestamp with the registration's id.
+    fn admit_unkeyed(&self, allocate: impl FnOnce() -> u64) -> (u64, u64) {
         let mut table = self.inner.lock();
         // A direct write names no keys and no namespace: every view waits
         // for it.
@@ -1586,7 +1606,7 @@ impl PendingCommits {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         table.index(id, &candidate);
         table.admitted.insert(id, candidate);
-        (commit_ts, DirectWrite { pending: self, id })
+        (commit_ts, id)
     }
 
     /// Release a direct write: it stops holding snapshots, and makes no

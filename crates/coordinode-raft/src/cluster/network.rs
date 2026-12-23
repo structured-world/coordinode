@@ -108,7 +108,7 @@ impl Closing {
     }
 
     /// Resolves once the node shuts down, or once the node is gone.
-    async fn closed(mut self) {
+    pub(crate) async fn closed(mut self) {
         // An error means the sender, and with it the node, is gone.
         let _ = self.0.wait_for(|closing| *closing).await;
     }
@@ -118,7 +118,7 @@ impl Closing {
     }
 }
 
-fn shutting_down() -> std::io::Error {
+pub(crate) fn shutting_down() -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::Interrupted,
         "this node is shutting down",

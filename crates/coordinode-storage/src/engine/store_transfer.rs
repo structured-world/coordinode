@@ -850,9 +850,54 @@ pub struct ReceivedStore {
     dir: PathBuf,
     inventory: Option<Vec<u8>>,
     positions: Vec<(TreeId, RaftPosition)>,
+    /// The bytes installing each partition's tree is taken to write at most:
+    /// what was received of it, until [`Self::measure_rows`] finds less.
+    sizes: Vec<(TreeId, u64)>,
+    /// Whether [`Self::measure_rows`] ran.
+    measured: bool,
+    /// The bytes received of the columnar tables.
+    tables: u64,
 }
 
 impl ReceivedStore {
+    /// The bytes installing each partition's tree is taken to write.
+    #[must_use]
+    pub fn sizes(&self) -> &[(TreeId, u64)] {
+        &self.sizes
+    }
+
+    /// The bytes received of the columnar tables.
+    #[must_use]
+    pub fn table_bytes(&self) -> u64 {
+        self.tables
+    }
+
+    /// Lower [`Self::sizes`] to the rows an install writes: a tree received
+    /// also holds the versions they replaced, which it does not. Reads every
+    /// row, once however often it is called, so it is asked only when what
+    /// was received does not fit.
+    ///
+    /// Blocks; call it off the async runtime.
+    ///
+    /// # Errors
+    ///
+    /// The received store cannot be opened or read.
+    pub fn measure_rows(&mut self) -> StorageResult<()> {
+        if self.measured {
+            return Ok(());
+        }
+        let source = Deployment::open_checkpoint(&self.dir)?;
+        for (tree, size) in &mut self.sizes {
+            let engine = match tree.scope {
+                Scope::System => source.member_engine(),
+                Scope::Namespace(namespace) => source.engine(namespace)?,
+            };
+            *size = (*size).min(engine.replicated_bytes(tree.part)?);
+        }
+        self.measured = true;
+        Ok(())
+    }
+
     /// The directory holding the received trees.
     #[must_use]
     pub fn dir(&self) -> &Path {
@@ -886,6 +931,8 @@ struct ReceivedTree {
     layout: Vec<u8>,
     entries: Vec<PinnedEntry>,
     tombstones: Vec<PinnedRangeTombstone>,
+    /// The bytes of its files and entries.
+    bytes: u64,
 }
 
 /// Read a [`StoreTransfer`] stream from `reader` into `dir`, which must not
@@ -905,6 +952,9 @@ pub fn receive_store(reader: &mut impl Read, dir: &Path) -> StorageResult<Receiv
         dir: dir.to_path_buf(),
         inventory: None,
         positions: Vec::new(),
+        sizes: Vec::new(),
+        measured: false,
+        tables: 0,
     };
     let mut hashing = HashingReader {
         inner: reader,
@@ -932,6 +982,11 @@ pub fn receive_store(reader: &mut impl Read, dir: &Path) -> StorageResult<Receiv
     for tree in trees {
         if let (TreeName::Partition(id), Some(position)) = (&tree.name, &tree.position) {
             received.positions.push((*id, position.clone()));
+        }
+        match &tree.name {
+            TreeName::Partition(id) => received.sizes.push((*id, tree.bytes)),
+            // Bounded by the bytes on this disk: no overflow.
+            TreeName::Table(..) => received.tables += tree.bytes,
         }
         restore_tree(dir, tree)?;
     }
@@ -978,6 +1033,8 @@ fn read_trees(reader: &mut impl Read, dir: &Path) -> StorageResult<Vec<ReceivedT
         };
         let layout = read_bytes(reader)?;
         let root = name.dir(dir);
+        // Bounded by what the disk and the memory took: no overflow.
+        let mut bytes = 0u64;
         for _ in 0..read_u32(reader)? {
             let kind = FileKind::from_tag(read_u8(reader)?)?;
             let id = read_u64(reader)?;
@@ -997,8 +1054,10 @@ fn read_trees(reader: &mut impl Read, dir: &Path) -> StorageResult<Vec<ReceivedT
             }
             let len = read_u64(reader)?;
             write_new(&path, reader, Some(len))?;
+            bytes += len;
         }
-        let entries = read_entries(reader)?;
+        let (entries, entry_bytes) = read_entries(reader)?;
+        bytes += entry_bytes;
         let mut tombstones = Vec::new();
         for _ in 0..read_u32(reader)? {
             tombstones.push(PinnedRangeTombstone {
@@ -1013,17 +1072,22 @@ fn read_trees(reader: &mut impl Read, dir: &Path) -> StorageResult<Vec<ReceivedT
             layout,
             entries,
             tombstones,
+            bytes,
         });
     }
     Ok(trees)
 }
 
-fn read_entries(reader: &mut impl Read) -> StorageResult<Vec<PinnedEntry>> {
+/// The entries of one tree, with the bytes of their keys and values.
+fn read_entries(reader: &mut impl Read) -> StorageResult<(Vec<PinnedEntry>, u64)> {
     let count = read_u64(reader)?;
     let mut entries = Vec::new();
+    // Bounded by what the memory took: no overflow.
+    let mut bytes = 0u64;
     for _ in 0..count {
         let key = read_bytes(reader)?;
         let value = read_bytes(reader)?;
+        bytes += (key.len() + value.len()) as u64;
         let seqno = read_u64(reader)?;
         let value_type = lsm_tree::ValueType::try_from(read_u8(reader)?)
             .map_err(|_| malformed("an entry's value type".into()))?;
@@ -1034,7 +1098,7 @@ fn read_entries(reader: &mut impl Read) -> StorageResult<Vec<PinnedEntry>> {
             value_type,
         });
     }
-    Ok(entries)
+    Ok((entries, bytes))
 }
 
 /// Rebuild `tree` in its folder under `root`, configured as the engine opens

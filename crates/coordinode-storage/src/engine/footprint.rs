@@ -566,6 +566,17 @@ impl Footprint {
         }
     }
 
+    /// The bytes files may still grow by before the limit refuses them, what
+    /// admitted writes hold not counted: the room of growth outside a
+    /// [`MaintenanceScope`]. `u64::MAX` without a limit.
+    pub fn growth_room(&self) -> u64 {
+        match self.enforced_limit() {
+            0 => u64::MAX,
+            // A footprint past its limit has no room: none, not an error.
+            limit => limit.saturating_sub(self.charged()),
+        }
+    }
+
     /// Publish the room the store's next open needs here, from the manifests
     /// `files` names now; every change of those is published before the lock
     /// is released. An open writes the manifest of every tree anew, one tree
@@ -721,6 +732,8 @@ impl Footprint {
                     continue;
                 }
                 metrics::counter!("coordinode_footprint_growth_refusals_total").increment(1);
+                // Bounded by the bytes the endpoint can hold.
+                self.note_refused(bytes + promised + left_to_open);
                 return Err(io::Error::new(
                     io::ErrorKind::StorageFull,
                     format!(
@@ -782,7 +795,33 @@ impl Footprint {
         );
         self.follow_pending();
         if bytes > 0 {
+            self.note_given_back(bytes);
             self.room_changed();
+        }
+    }
+
+    /// Tell this thread's [`LackProbe`], if it runs one, that growth here was
+    /// refused which `room` more bytes would have let through.
+    fn note_refused(&self, room: u64) {
+        if !matches!(PROBED.get(), Probed::Off) {
+            PROBED.set(Probed::Refused {
+                endpoint: self.this.as_ptr().addr(),
+                room,
+            });
+        }
+    }
+
+    /// Tell this thread's [`LackProbe`], if one was refused here, that the
+    /// work it follows gave `bytes` back since: its next run takes them anew.
+    fn note_given_back(&self, bytes: u64) {
+        if let Probed::Refused { endpoint, room } = PROBED.get()
+            && endpoint == self.this.as_ptr().addr()
+        {
+            PROBED.set(Probed::Refused {
+                endpoint,
+                // Bounded by the bytes the endpoint can hold.
+                room: room + bytes,
+            });
         }
     }
 
@@ -1359,8 +1398,11 @@ struct Squeeze {
     /// back on an endpoint or a limit changes, not before.
     stalled: AtomicBool,
     /// Flushes running now, whose failure must see a change of room that
-    /// happened while they ran ([`FlushAttempt`]).
+    /// happened while they ran ([`FlushAttempt`]), and the [`RoomWatch`]es.
     attempts: AtomicU32,
+    /// Told of every change of room while they are held: see
+    /// [`Footprints::watch_room`].
+    watches: parking_lot::Mutex<Vec<Weak<ToldOfRoom>>>,
     /// Counts the changes of room seen while a flush ran or one was stalled.
     epoch: AtomicU64,
     /// Run when a flush failed, before it is registered as stalled.
@@ -1380,6 +1422,77 @@ std::thread_local! {
     /// Whether this thread runs a flush attempt ([`FlushAttempt`]): room its
     /// own output gives back is no reason to try it again.
     static ATTEMPTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What the [`LackProbe`] of this thread saw.
+    static PROBED: std::cell::Cell<Probed> = const { std::cell::Cell::new(Probed::Off) };
+}
+
+/// What a [`LackProbe`] has seen on its thread.
+#[derive(Clone, Copy)]
+enum Probed {
+    /// No probe runs.
+    Off,
+    /// No growth was refused.
+    Clear,
+    /// The endpoint at this address refused growth last, and its room has to
+    /// be this large for the same work to get past that point.
+    Refused { endpoint: usize, room: u64 },
+}
+
+/// Follows the work of one thread to learn what room it lacked, if a lack of
+/// room stops it ([`Footprints::probe_lack`]).
+#[must_use = "a probe ends when it drops"]
+pub struct LackProbe<'f> {
+    footprints: &'f Footprints,
+    /// The probe belongs to the thread it follows.
+    _here: std::marker::PhantomData<*const ()>,
+}
+
+/// The room work that ran out of it lacked.
+#[derive(Debug, Clone)]
+pub enum Lack {
+    /// An endpoint's limit: the same work gets past the growth it was refused
+    /// once the endpoint may grow by `need` bytes. What the work held when it
+    /// was refused and gave back since is counted in, so its own cleanup
+    /// never looks like room coming back.
+    Endpoint {
+        /// The endpoint that refused it.
+        footprint: Arc<Footprint>,
+        /// The bytes it needs to grow by.
+        need: u64,
+    },
+    /// The disk itself, which does not say how much was missing.
+    Disk,
+}
+
+impl LackProbe<'_> {
+    /// What the work lacked. Called once it failed and has cleaned up.
+    pub fn found(self) -> Lack {
+        let Probed::Refused { endpoint, room } = PROBED.get() else {
+            return Lack::Disk;
+        };
+        self.footprints
+            .iter()
+            .find(|footprint| Arc::as_ptr(footprint).addr() == endpoint)
+            .map_or(Lack::Disk, |footprint| Lack::Endpoint {
+                footprint: Arc::clone(footprint),
+                need: room,
+            })
+    }
+}
+
+impl Drop for LackProbe<'_> {
+    fn drop(&mut self) {
+        PROBED.set(Probed::Off);
+    }
+}
+
+/// What a [`RoomWatch`] is told of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoomChange {
+    /// A file gave bytes back or a limit changed.
+    Endpoint,
+    /// The disk's free space was read anew.
+    DiskRead,
 }
 
 impl Squeeze {
@@ -1397,6 +1510,14 @@ impl Squeeze {
         if self.stalled.swap(false, Ordering::SeqCst) {
             self.wake();
         }
+        self.tell_watches(RoomChange::Endpoint);
+    }
+
+    /// Tell every [`RoomWatch`] held now to look at the room again.
+    fn tell_watches(&self, change: RoomChange) {
+        for changed in self.watches.lock().iter().filter_map(Weak::upgrade) {
+            changed(change);
+        }
     }
 
     /// Wake whatever failed for room: the flush monitor and the journal
@@ -1408,6 +1529,27 @@ impl Squeeze {
         if let Some(wake) = self.reclaim_wake.read().as_ref() {
             wake.notify();
         }
+    }
+}
+
+/// Word of every change of room while it is held ([`Footprints::watch_room`]).
+#[must_use = "a watch is told of nothing once it drops"]
+pub struct RoomWatch {
+    squeeze: Arc<Squeeze>,
+    changed: Arc<ToldOfRoom>,
+}
+
+/// What a [`RoomWatch`] runs on every change of room.
+type ToldOfRoom = dyn Fn(RoomChange) + Send + Sync;
+
+impl Drop for RoomWatch {
+    fn drop(&mut self) {
+        let own = Arc::downgrade(&self.changed);
+        self.squeeze
+            .watches
+            .lock()
+            .retain(|watch| !watch.ptr_eq(&own));
+        self.squeeze.attempts.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1505,6 +1647,38 @@ impl Footprints {
             squeeze: Some(Arc::clone(&self.squeeze)),
             started_at: self.squeeze.epoch.load(Ordering::SeqCst),
             was: ATTEMPTING.replace(true),
+        }
+    }
+
+    /// Call `changed` whenever a file gives bytes back, a limit changes or
+    /// the disk's free space was read, until the returned watch drops: for
+    /// work that waits for more room than a flush does. It only passes the
+    /// word on: it runs on the thread that gave the room back, and says
+    /// nothing of how much there is. While no watch is held it costs the
+    /// writes nothing.
+    pub fn watch_room(&self, changed: impl Fn(RoomChange) + Send + Sync + 'static) -> RoomWatch {
+        let changed: Arc<ToldOfRoom> = Arc::new(changed);
+        self.squeeze.watches.lock().push(Arc::downgrade(&changed));
+        // Listed before it is counted: a change that sees the count finds it.
+        self.squeeze.attempts.fetch_add(1, Ordering::SeqCst);
+        RoomWatch {
+            squeeze: Arc::clone(&self.squeeze),
+            changed,
+        }
+    }
+
+    /// The disk's free space was read anew: whoever watches the room looks.
+    pub(crate) fn free_space_read(&self) {
+        self.squeeze.tell_watches(RoomChange::DiskRead);
+    }
+
+    /// Follow the work this thread does until the probe is asked or drops,
+    /// to learn what room it lacks if it runs out. One at a time on a thread.
+    pub fn probe_lack(&self) -> LackProbe<'_> {
+        PROBED.set(Probed::Clear);
+        LackProbe {
+            footprints: self,
+            _here: std::marker::PhantomData,
         }
     }
 

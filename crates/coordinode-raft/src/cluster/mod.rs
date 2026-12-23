@@ -1243,12 +1243,14 @@ impl RaftNode {
         // Whether the membership the state machine installs seats this
         // member, which routed client commands are admitted by.
         let seat = crate::storage::MembershipSeat::new(node_id, MemberIdentity::from(&own));
+        let (closing, closing_rx) = tokio::sync::watch::channel(false);
         let state_machine =
             CoordinodeStateMachine::with_oracle(Arc::clone(&engine), engine.oracle())
                 .map_err(|e| RaftNodeError::Init(e.to_string()))?
                 .with_engine_work(log_store.engine_work())
                 .with_log(&oplog)
-                .with_seat(Arc::clone(&seat));
+                .with_seat(Arc::clone(&seat))
+                .with_closing(network::Closing::new(closing_rx.clone()));
         if let Founding::Join = founding {
             refuse_join_with_local_data(node_id, &engine, &log_store, &state_machine)?;
         }
@@ -1285,11 +1287,10 @@ impl RaftNode {
         let snapshots_put_off = state_machine.subscribe_snapshots_put_off();
         let engine_work = state_machine.engine_work_handle();
 
-        let (closing, closing_rx) = tokio::sync::watch::channel(false);
         let book = Arc::new(network::MemberBook::default());
         let network = GrpcNetworkFactory {
             local_node_id: node_id,
-            closing: network::Closing::new(closing_rx),
+            closing: network::Closing::new(closing_rx.clone()),
             gate: Arc::clone(&version),
             deployment: deployment_view.clone(),
             connections: Arc::clone(&connections),
@@ -1408,8 +1409,13 @@ impl RaftNode {
             crate::snapshot::snapshot_dir(&engine),
             Arc::clone(&version),
             Arc::clone(&admission),
-            Arc::clone(&engine),
+            Arc::clone(engine.space()),
             catch_up.clone(),
+            crate::snapshot::InstallWait::new(
+                &engine,
+                engine_work.clone(),
+                Some(network::Closing::new(closing_rx)),
+            ),
         );
 
         // A listener of the node's own, when it has one. It is bound EAGERLY:
@@ -3234,8 +3240,10 @@ impl RaftNode {
         // already past it (a snapshot installed meanwhile) keeps its base.
         // Work still running could change the trees after the read, so then
         // nothing is folded: the bases stay where the last snapshot left
-        // them, and an offline copy is refused until a stop that drains.
-        let applied = if drained {
+        // them, and an offline copy is refused until a stop that drains. Nor
+        // is anything folded over a snapshot install the stop cut short: its
+        // trees hold no one prefix, and the snapshot is installed again.
+        let applied = if drained && !self.engine.deployment().install_unfinished() {
             self.applied.lock().ok().and_then(|applied| *applied)
         } else {
             None

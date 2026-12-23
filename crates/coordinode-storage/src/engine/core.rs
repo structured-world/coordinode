@@ -230,6 +230,9 @@ pub struct Deployment {
     /// this open): the closure ledger in memory is not the tree's, so no
     /// commit ceiling is answered until the rebuild installs one.
     ledger_owed: std::sync::atomic::AtomicBool,
+    /// What keeps new views below a snapshot install under way
+    /// ([`Self::begin_install`]).
+    pub(super) install_hold: crate::engine::install_room::InstallHold,
     /// The budget every compaction of every tree and the scrub read and
     /// write under, retuned live (see [`Self::set_maintenance_rate`]).
     maintenance: Arc<lsm_tree::rate_limiter::RateLimiter>,
@@ -1786,6 +1789,7 @@ impl Deployment {
             tree_sync: config.oplog_sync_method.tree_sync_mode(),
             deployment_verified,
             ledger_owed: std::sync::atomic::AtomicBool::new(schema_owed),
+            install_hold: Default::default(),
             maintenance,
             write_slowdown,
             compaction_wake,
@@ -10712,23 +10716,26 @@ impl Deployment {
         )
     }
 
-    /// The ledger's records as the deployment tree holds them at `seqno`:
-    /// what a copy of the partition carries beside its rows, from the same
-    /// cut. Only these of the reserved records: coverage and installation
-    /// records keep their own rules.
-    pub(crate) fn closure_rows_at(&self, seqno: lsm_tree::SeqNo) -> StorageResult<Rows> {
+    /// Hand `visit` the ledger's records as the deployment tree holds them at
+    /// `seqno`: what a copy of the partition carries beside its rows, from
+    /// the same cut. Only these of the reserved records: coverage and
+    /// installation records keep their own rules.
+    pub(crate) fn visit_closure_rows_at(
+        &self,
+        seqno: lsm_tree::SeqNo,
+        mut visit: impl FnMut(Vec<u8>, lsm_tree::UserValue),
+    ) -> StorageResult<()> {
         use crate::engine::closure_ledger::{BREAKPOINT_PREFIX, HEAD_KEY};
         use lsm_tree::{AbstractTree, Guard as _};
         let tree = self.system_tree(Partition::Deployment)?;
-        let mut rows = Vec::new();
         if let Some(head) = tree.get(HEAD_KEY, seqno)? {
-            rows.push((HEAD_KEY.to_vec(), head.to_vec()));
+            visit(HEAD_KEY.to_vec(), head);
         }
         for guard in tree.prefix(BREAKPOINT_PREFIX, seqno, None) {
             let (key, value) = guard.into_inner()?;
-            rows.push((key.to_vec(), value.to_vec()));
+            visit(key.to_vec(), value);
         }
-        Ok(rows)
+        Ok(())
     }
 }
 
@@ -13429,8 +13436,10 @@ fn put_rebuild_intent(
     use std::io::Write as _;
     let dir = data_dir.join(REBUILD_INTENT_DIR);
     let name = target.file_name();
-    let io = |what: &str, e: std::io::Error| {
-        StorageError::Io(format!("rebuild intent for {name}: {what}: {e}"))
+    let io = |what: &str, e: std::io::Error| match e.kind() {
+        // Kept typed: a full disk is waited out, not failed on.
+        std::io::ErrorKind::StorageFull => StorageError::Engine(e.into()),
+        _ => StorageError::Io(format!("rebuild intent for {name}: {what}: {e}")),
     };
     // no-std: StoragePort trait, caller-injected
     std::fs::create_dir_all(&dir).map_err(|e| io("create dir", e))?;

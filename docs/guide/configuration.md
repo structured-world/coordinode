@@ -1258,7 +1258,20 @@ choose, whatever else is on the disk. Use both when the database shares a disk.
 What the limit does not cover: files outside the endpoint's path (a backup
 written to another directory, logs), and the store a member of a replicated
 group receives from its leader, which is written beside its own store and
-counted once opened.
+counted as it is installed.
+
+A member of a replicated group that fell too far behind receives the leader's
+whole store. Installing it replaces the member's trees one at a time, each new
+tree written before the old one goes, so the endpoint needs free room of about
+its largest tree while it runs. A member without that room keeps the received
+copy, goes on serving the data it has, and installs it as soon as room comes
+back, without a restart; the log names the endpoint, the bytes needed and the
+bytes free. While an install runs, the member refuses reads as not ready
+(retryable). If other work takes the room in the middle of it, the install waits
+and the reads stay refused until there is room to finish. Free space on
+the endpoint or raise its limit to let it catch up. Where members hold a limit,
+leave room for one more copy of the largest tree beside the data, or a member
+that falls behind cannot catch up under it.
 
 `coordinode_footprint_charged_bytes`, `coordinode_footprint_admitted_bytes`,
 `coordinode_footprint_reserve_bytes` and `coordinode_footprint_limit_bytes`

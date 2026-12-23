@@ -200,13 +200,25 @@ fn file_bytes(path: &Path) -> u64 {
 /// in the log, its room and what takes it.
 async fn standing(member: &ReplicatedDatabase, dir: &Path) -> String {
     let node = member.member().node();
-    // What the member has now: any state satisfies the wait.
-    let committed = node
+    // What the member has now: any state satisfies the wait. `running` tells
+    // a stopped consensus from one that lags or installs a snapshot.
+    let raft = node
         .raft()
         .wait(Some(Duration::from_secs(1)))
         .metrics(|_| true, "the member's metrics")
         .await
-        .map(|metrics| metrics.local_committed);
+        .map(|m| {
+            format!(
+                "running={:?} log through={:?} committed={:?} applied={:?} snapshot={:?} \
+                 purged={:?}",
+                m.running_state,
+                m.last_log_index,
+                m.local_committed.map(|id| id.index),
+                m.last_applied.map(|id| id.index),
+                m.snapshot.map(|id| id.index),
+                m.purged.map(|id| id.index),
+            )
+        });
     let engine = member.member().engine();
     let footprint = engine.footprints().get("default").expect("a limit");
     let mut files: Vec<(String, u64)> = std::fs::read_dir(dir)
@@ -220,7 +232,7 @@ async fn standing(member: &ReplicatedDatabase, dir: &Path) -> String {
         .collect();
     files.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
     format!(
-        "count={} committed={committed:?} applied={} snapshots={} room: charged={} admitted={} \
+        "count={} raft: {raft:?} applied={} snapshots built={} room: charged={} admitted={} \
          client ceiling={} limit={} enforced={}; files: {files:?}",
         label_count(member, "Full"),
         node.applied_index(),
@@ -271,6 +283,29 @@ async fn holds_accepted(
     }
 }
 
+/// What the smallest supported limit leaves client writes.
+const MIN_LEAVES_CLIENTS: u64 = coordinode_storage::engine::config::MIN_HARD_LIMIT_BYTES
+    - coordinode_storage::engine::footprint::OVER_LIMIT_ALLOWANCE;
+
+/// Charge a file of `bytes` at `scratch` to the endpoint, as other work on it
+/// would: the store gives back what its log and memtables hold for it. The
+/// file stays charged as long as the result is held.
+async fn hold_room(
+    engine: &coordinode_storage::engine::core::StorageEngine,
+    scratch: &Path,
+    bytes: u64,
+) -> std::sync::Arc<coordinode_storage::engine::footprint::FileCharge> {
+    let footprints = engine.footprints();
+    let kept = footprints.file(scratch).expect("a limit");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while let Err(full) = kept.grow_to(bytes) {
+        assert!(Instant::now() < deadline, "no room for the file: {full}");
+        footprints.squeeze();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    kept
+}
+
 /// A group whose members' files are held to a hard limit refuses writes
 /// once the limit is reached, typed, with its consensus running; under a
 /// limit lowered below what the members hold, every write is refused
@@ -318,10 +353,15 @@ async fn a_full_group_refuses_writes_and_keeps_serving_reads() {
             holds_accepted(&members, &dirs, follower, accepted as u64, phase).await;
         }
 
-        // Room comes back as the group reclaims its log, so a limit lowered
-        // below what every member holds is what keeps the group full: it
-        // deletes nothing and refuses every write, through the leader and
-        // through a follower alike.
+        // A refusal starts the reclaim of the log, so a limit lowered below
+        // what a member holds with its log keeps nothing full: the next write
+        // may find the room the first one's refusal gave back. The leader
+        // decides both writes below, so a file nothing reclaims stands on
+        // its endpoint through both: larger alone than what the lowered
+        // limit leaves client writes.
+        let leader = members[0].member().engine();
+        let scratch = dirs[0].path().join("scratch");
+        let kept = hold_room(leader, &scratch, MIN_LEAVES_CLIENTS + 4096).await;
         for member in &members {
             member
                 .database()
@@ -333,6 +373,16 @@ async fn a_full_group_refuses_writes_and_keeps_serving_reads() {
                 )
                 .expect("lower the limit");
         }
+        let ceiling = leader
+            .footprints()
+            .get("default")
+            .expect("a limit")
+            .client_ceiling();
+        assert!(
+            kept.bytes() > ceiling,
+            "the scenario needs a lasting shortage: kept {}, client ceiling {ceiling}",
+            kept.bytes()
+        );
         for (member, path) in [(&members[0], "the leader"), (&members[1], "a follower")] {
             let refused = member
                 .execute(Statement::new("CREATE (:Full {key: -1})"))
@@ -374,7 +424,8 @@ async fn a_full_group_refuses_writes_and_keeps_serving_reads() {
             assert_eq!(rows(answer), accepted);
         }
 
-        // A raised limit admits writes again, at once, with nothing lost.
+        // A raised limit admits writes again, at once, with nothing lost and
+        // with the file still there.
         for member in &members {
             member
                 .database()

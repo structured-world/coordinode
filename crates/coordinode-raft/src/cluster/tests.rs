@@ -236,6 +236,71 @@ async fn a_checkpoint_without_room_answers_its_caller() {
     node.shutdown().await.expect("shutdown");
 }
 
+/// While a snapshot install is under way no read passes the fence, and a
+/// stop records no applied prefix over the trees it left; once it is
+/// finished both are as ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unfinished_install_serves_no_read_and_folds_nothing_at_stop() {
+    use crate::read_fence::{ReadConcern, ReadFenceError, ReadPreference};
+
+    let base = |engine: &StorageEngine| {
+        engine
+            .raft_coverage()
+            .expect("coverage")
+            .base_of(engine.tree_id(Partition::Node))
+    };
+    for unfinished in [true, false] {
+        let (_dir, engine) = test_engine();
+        let node = RaftNode::single_node(Arc::clone(&engine))
+            .await
+            .expect("bootstrap");
+        node.pipeline()
+            .propose_and_wait(&RaftProposal {
+                id: ProposalIdGenerator::with_base(5 << 32).next(),
+                mutations: unit![Mutation::Put {
+                    partition: PartitionId::Node,
+                    key: b"node:1:a".to_vec(),
+                    value: b"v".to_vec(),
+                }],
+                commit_ts: Timestamp::from_raw(100),
+                start_ts: Timestamp::from_raw(99),
+                bypass_rate_limiter: false,
+            })
+            .expect("a write");
+        let before = base(&engine);
+        engine.deployment().begin_install();
+        if !unfinished {
+            engine.deployment().finish_install();
+        }
+        for preference in [ReadPreference::Primary, ReadPreference::Nearest] {
+            let mut fence = node.read_fence();
+            let served = fence
+                .apply(preference, ReadConcern::Local, None, None)
+                .await;
+            if unfinished {
+                assert!(
+                    matches!(
+                        &served,
+                        Err(ReadFenceError::NotReady { missing, waited: false })
+                            if missing.contains("installing a snapshot")
+                    ),
+                    "{preference:?}: {served:?}"
+                );
+            } else {
+                served.expect("a finished install serves reads");
+            }
+        }
+        let applied = node.applied_index();
+        node.shutdown().await.expect("shutdown");
+        let after = base(&engine);
+        if unfinished {
+            assert_eq!(after, before, "nothing is claimed for the trees");
+        } else {
+            assert_eq!(after, Some(applied + 1), "the applied prefix is recorded");
+        }
+    }
+}
+
 /// A group formed around a store that already holds data publishes it as the
 /// group's base through a snapshot, however long that snapshot takes to
 /// build: a slow disk or a loaded host makes forming the group slower, never

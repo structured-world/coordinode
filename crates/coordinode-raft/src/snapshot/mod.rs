@@ -57,16 +57,20 @@ use std::path::PathBuf;
 
 use coordinode_core::budget::{MemoryCharge, QueryBudget};
 use coordinode_storage::engine::batch::WriteBatch;
-use coordinode_storage::engine::core::{ColumnarTable, StorageEngine};
+use coordinode_storage::engine::core::{ColumnarTable, Deployment, StorageEngine};
 use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::store_transfer::ReceivedStore;
 
 use crate::storage::{SnapshotMeta, Vote};
 
 mod data;
+mod room;
 
 pub(crate) use data::ChunkReader;
 pub use data::SnapshotData;
+#[cfg(any(test, feature = "test-faults"))]
+pub use room::ROOM_WAITS;
+pub(crate) use room::{InstallWait, install_error};
 
 /// The directory under `engine`'s data directory where snapshots received
 /// from a leader are rebuilt before they install. Nothing in it outlives the
@@ -806,7 +810,7 @@ fn install_tables(engine: &StorageEngine, tables: Option<Vec<ColumnarTable>>) ->
     let count = tables.len();
     engine
         .replace_columnar_tables(tables)
-        .map_err(|e| io::Error::other(format!("snapshot columnar tables: {e}")))?;
+        .map_err(|e| install_error("snapshot columnar tables", &e))?;
     Ok(count)
 }
 
@@ -1547,24 +1551,51 @@ impl<'b> ImageVisit<'b> for Installing<'_, 'b> {
 /// engine bound to none yet ([`Deployment::member_engine`]) receives its
 /// namespace with the catalog.
 ///
-/// [`Deployment::member_engine`]: coordinode_storage::engine::core::Deployment::member_engine
-///
 /// # Errors
 ///
 /// The received store cannot be opened or read, a check fails, or the
-/// install fails.
+/// install fails. [`io::ErrorKind::StorageFull`] is a lack of room: trees
+/// replaced before it stay replaced, and installing the same snapshot again
+/// once there is room completes it. Until then every new view stands below
+/// the install, so none shows a part of it.
 pub fn install_received(
     engine: &StorageEngine,
     received: &ReceivedStore,
     next: u64,
     payload: &[u8],
 ) -> io::Result<()> {
-    let storage = |what: &str, e: coordinode_storage::error::StorageError| {
-        io::Error::other(format!("{what}: {e}"))
-    };
-    let source_deployment =
-        coordinode_storage::engine::core::Deployment::open_checkpoint(received.dir())
-            .map_err(|e| storage("open the received snapshot", e))?;
+    replace_with_received(engine, received, next, payload, Deployment::finish_install)
+}
+
+/// [`install_received`] with new views still held below the install when it
+/// succeeds: for a caller with more to publish before a view may show the
+/// snapshot, who then calls [`Deployment::publish_install`].
+///
+/// # Errors
+///
+/// As [`install_received`].
+pub(crate) fn install_received_unpublished(
+    engine: &StorageEngine,
+    received: &ReceivedStore,
+    next: u64,
+    payload: &[u8],
+) -> io::Result<()> {
+    let finish = Deployment::finish_install_unpublished;
+    replace_with_received(engine, received, next, payload, finish)
+}
+
+/// Replace the store's contents with `received` and, once every tree holds
+/// it, `finish` the install before another one can begin.
+pub(crate) fn replace_with_received(
+    engine: &StorageEngine,
+    received: &ReceivedStore,
+    next: u64,
+    payload: &[u8],
+    finish: impl FnOnce(&Deployment),
+) -> io::Result<()> {
+    let storage = |what: &str, e: coordinode_storage::error::StorageError| install_error(what, &e);
+    let source_deployment = Deployment::open_checkpoint(received.dir())
+        .map_err(|e| storage("open the received snapshot", e))?;
     let namespaces = source_deployment
         .live_namespaces()
         .map_err(|e| storage("read the snapshot's catalog", e))?;
@@ -1614,6 +1645,8 @@ pub fn install_received(
     let adopt = check_history_domain(engine, source_domain, carries_history)?;
     let deployment = engine.deployment();
     engine.with_metadata_exclusive(|| {
+        // Before the first write: a view sees all of the install or none.
+        deployment.begin_install();
         // Bound before the history lands, so it never stands unbound.
         if let Some(domain) = adopt {
             engine
@@ -1702,6 +1735,7 @@ pub fn install_received(
             .bind_raft_log_tree(next, payload)
             .map_err(|e| storage("bind the consensus log's tree to the snapshot", e))?;
         engine.note_field_dictionary_change();
+        finish(deployment);
         tracing::info!(
             total_written,
             tables,

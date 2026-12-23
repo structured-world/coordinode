@@ -95,6 +95,53 @@ fn a_received_store_reads_as_the_source_at_the_pin() {
     assert!(!dir.exists(), "the received store goes when dropped");
 }
 
+/// The bytes counted of a partition are those of the rows an install writes,
+/// the closure ledger's among them and the node's own records not; measuring
+/// a received store lowers a tree's size to them and never raises it.
+#[test]
+fn a_received_store_measures_the_rows_an_install_writes() {
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let source = open(source_dir.path());
+    populated(&source);
+    // Versions the last one replaces: received, not installed.
+    for round in 0..20u32 {
+        let value = vec![round as u8; 4096];
+        source
+            .put(Partition::Node, b"node:1:00000", &value)
+            .expect("put");
+    }
+    for (partition, rows) in rows(&source) {
+        let bytes: usize = rows.iter().map(|(k, v)| k.len() + v.len()).sum();
+        let counted = source.replicated_bytes(partition).expect("bytes");
+        assert_eq!(counted, bytes as u64, "{partition:?}");
+    }
+
+    let sent = stream(&mut source.pin_store().expect("pin"));
+    let target = tempfile::tempdir().expect("tempdir");
+    let dir = target.path().join("received");
+    let mut received = receive_store(&mut sent.as_slice(), &dir).expect("receive");
+    let before = received.sizes().to_vec();
+    received.measure_rows().expect("measure");
+    let node = source.tree_id(Partition::Node);
+    let of = |sizes: &[(TreeId, u64)]| {
+        let found = sizes.iter().find(|(tree, _)| *tree == node);
+        found.expect("the node tree").1
+    };
+    assert!(
+        received
+            .sizes()
+            .iter()
+            .zip(&before)
+            .all(|(now, was)| now.0 == was.0 && now.1 <= was.1),
+        "never more than was received"
+    );
+    assert_eq!(
+        of(received.sizes()),
+        source.replicated_bytes(Partition::Node).expect("bytes")
+    );
+    assert!(of(received.sizes()) < of(&before), "the old versions go");
+}
+
 /// A `STORAGE COLUMNAR` table travels as it stood at the pin, the rows its
 /// memtable still held included, with no flush taken to pin it.
 #[cfg(feature = "columnar")]

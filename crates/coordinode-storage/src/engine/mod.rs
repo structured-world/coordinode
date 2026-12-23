@@ -26,6 +26,7 @@ pub mod fixed_cut;
 pub(crate) mod flush;
 pub mod footprint;
 pub mod index_copies;
+pub mod install_room;
 pub mod installation;
 pub mod journal_reclaim;
 pub(crate) mod local_journal;

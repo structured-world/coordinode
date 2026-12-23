@@ -242,6 +242,108 @@ fn a_failed_flush_waits_for_room_others_give_back() {
     assert!(!footprints.flush_stalled(), "room given back woke it");
 }
 
+/// Work that ran out of room needs what it asked for when it was refused and
+/// what it gave back cleaning up, to the byte: that much room and no more
+/// lets the same work through, however much others took and returned
+/// meanwhile. Bug prevented: a retry waiting for room it does not need.
+#[test]
+fn work_that_ran_out_needs_what_it_held_and_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let footprints = Footprints::open(&[endpoint(dir.path(), client_limit(100))]).unwrap();
+    let footprint = Arc::clone(footprints.get("ep").unwrap());
+    let others = footprint.file(&dir.path().join("others"));
+    // What it takes to get the work through: 3 units, one after another.
+    let work = || {
+        let file = footprint.file(&dir.path().join("work"));
+        let done = (1..=3).try_for_each(|n| file.grow_to(n * UNIT));
+        file.truncate_to(0);
+        done
+    };
+    let room = footprint.growth_room();
+    others.grow_to(room - 2 * UNIT).unwrap();
+
+    let probe = footprints.probe_lack();
+    assert_eq!(work().unwrap_err().kind(), io::ErrorKind::StorageFull);
+    assert_eq!(footprint.growth_room(), 2 * UNIT, "it cleaned up");
+    // What others give back meanwhile is not the work's.
+    std::thread::scope(|scope| {
+        scope.spawn(|| others.truncate_to(others.bytes() - UNIT));
+    });
+    let Lack::Endpoint {
+        footprint: full,
+        need,
+    } = probe.found()
+    else {
+        panic!("a limit refused it");
+    };
+    assert!(Arc::ptr_eq(&full, &footprint));
+    assert_eq!(need, 3 * UNIT);
+
+    assert_eq!(footprint.growth_room(), need, "exactly enough is back");
+    work().unwrap();
+}
+
+/// Work no limit refused ran out of the disk itself, and a probe that is
+/// over leaves nothing for the next one.
+#[test]
+fn work_no_limit_refused_lacks_the_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let footprints = Footprints::open(&[endpoint(dir.path(), client_limit(100))]).unwrap();
+    let footprint = Arc::clone(footprints.get("ep").unwrap());
+    let file = footprint.file(&dir.path().join("work"));
+    let probe = footprints.probe_lack();
+    file.grow_to(footprint.growth_room() + UNIT).unwrap_err();
+    drop(probe);
+    file.grow_to(footprint.growth_room() + UNIT).unwrap_err();
+    assert!(matches!(footprints.probe_lack().found(), Lack::Disk));
+}
+
+/// Whoever watches the room is told when a file gives bytes back and when a
+/// limit changes, by every watch held, and of nothing once its watch drops;
+/// growth and an admission given back tell nobody.
+#[test]
+fn a_room_watch_is_told_of_every_change_until_it_drops() {
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = tempfile::tempdir().unwrap();
+    let footprints = Footprints::open(&[endpoint(dir.path(), client_limit(100))]).unwrap();
+    let footprint = Arc::clone(footprints.get("ep").unwrap());
+    let watch = || {
+        let told = Arc::new(AtomicUsize::new(0));
+        let tell = Arc::clone(&told);
+        let watch = footprints.watch_room(move |change| {
+            assert_eq!(change, RoomChange::Endpoint);
+            tell.fetch_add(1, Ordering::SeqCst);
+        });
+        (watch, told)
+    };
+    let (first, first_told) = watch();
+    let (second, second_told) = watch();
+    let told = || {
+        (
+            first_told.load(Ordering::SeqCst),
+            second_told.load(Ordering::SeqCst),
+        )
+    };
+
+    let file = footprint.file(&dir.path().join("a"));
+    file.grow_to(2 * UNIT).unwrap();
+    drop(footprints.admit(UNIT, Admit::Client).unwrap());
+    assert_eq!(told(), (0, 0), "nothing gave room back");
+    file.truncate_to(UNIT);
+    assert_eq!(told(), (1, 1), "a file gave bytes back");
+    footprint.set_limit(client_limit(200), 0);
+    assert_eq!(told(), (2, 2), "the limit was raised");
+
+    drop(first);
+    file.truncate_to(0);
+    assert_eq!(told(), (2, 3), "only the watch still held");
+    drop(second);
+    file.grow_to(UNIT).unwrap();
+    file.truncate_to(0);
+    assert_eq!(told(), (2, 3), "no watch is held");
+}
+
 /// Whoever listens for a squeeze is told of every write a limit refused, by
 /// either way of asking, and of none it admitted.
 #[test]

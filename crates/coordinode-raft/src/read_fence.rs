@@ -520,6 +520,19 @@ impl ReadFence {
         timeout: impl Into<Option<Duration>>,
         apply_until: Option<std::time::Instant>,
     ) -> Result<(), ReadFenceError> {
+        // Part of the trees may hold a snapshot and part what it replaces: no
+        // state any read may see, whatever it asks for. A read past this
+        // check binds a view below the install, never one of both.
+        if self
+            .engine
+            .as_ref()
+            .is_some_and(|engine| engine.deployment().install_unfinished())
+        {
+            return Err(ReadFenceError::NotReady {
+                missing: "this member is installing a snapshot".to_owned(),
+                waited: false,
+            });
+        }
         // A read-only member's consensus is a frozen view: what it believes
         // about leadership and lag says nothing current. It serves what it
         // holds, labelled as of (`as_of`), and refuses every read that needs

@@ -5,6 +5,7 @@ use crate::limited_store::{give_room_back, limited_config, limited_engine, take_
 use coordinode_core::txn::proposal::PartitionId;
 use coordinode_core::txn::timestamp::Timestamp;
 use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
+use coordinode_storage::engine::footprint::FileCharge;
 
 /// A unit of the store's namespace: its marker, then the operations listed.
 macro_rules! unit {
@@ -1422,6 +1423,497 @@ async fn a_power_cut_inside_a_snapshot_install_is_repaired_by_installing_again()
             skip += 1;
         }
     }
+}
+
+/// `len` bytes no codec shrinks.
+fn noise(len: usize) -> Vec<u8> {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut out = Vec::with_capacity(len + 8);
+    while out.len() < len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.extend_from_slice(&state.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+/// A member under a hard limit holding one row of its own (`node:1:stale`),
+/// and a snapshot of another store to install over it: entry 2 of
+/// `node:1:a` = [`noise`] of 2 MiB.
+struct FullMember {
+    dir: tempfile::TempDir,
+    engine: Arc<StorageEngine>,
+    sm: CoordinodeStateMachine,
+    meta: SnapshotMeta,
+    bytes: Vec<u8>,
+}
+
+async fn full_member() -> FullMember {
+    let theirs = vec![
+        node_key_entry(1, 1000, b"node:1:b", b"b1"),
+        node_key_entry(2, 2000, b"node:1:a", &noise(2 << 20)),
+    ];
+    let own = vec![node_key_entry(1, 1000, b"node:1:stale", b"x")];
+    limited_member(own, theirs).await
+}
+
+/// A member under a hard limit that applied `own`, and a snapshot of a store
+/// that applied `theirs`.
+async fn limited_member(own: Vec<Entry>, theirs: Vec<Entry>) -> FullMember {
+    let (_source, sender) = test_engine();
+    let mut sending = CoordinodeStateMachine::new(sender).expect("open");
+    apply_entries(&mut sending, theirs).await;
+    let (meta, bytes) = sent(pinned(&mut sending).await);
+
+    let (dir, engine) = limited_engine(10_000);
+    let mut sm = CoordinodeStateMachine::new(Arc::clone(&engine)).expect("open");
+    apply_entries(&mut sm, own).await;
+    engine.persist().expect("persist");
+    FullMember {
+        dir,
+        engine,
+        sm,
+        meta,
+        bytes,
+    }
+}
+
+/// What a member holds of the rows of [`full_member`]: its own, and whether
+/// the snapshot's stand whole.
+fn holds(engine: &StorageEngine) -> (bool, bool) {
+    let read = |key: &[u8]| engine.get(Partition::Node, key).expect("get");
+    (
+        read(b"node:1:stale").as_deref() == Some(b"x".as_slice()),
+        read(b"node:1:a").as_deref() == Some(noise(2 << 20).as_slice())
+            && read(b"node:1:b").as_deref() == Some(b"b1".as_slice()),
+    )
+}
+
+/// What the store's files take, which must never pass its limit.
+fn charged(engine: &StorageEngine) -> u64 {
+    let footprint = engine.footprints().get("default").expect("a limit");
+    footprint.charged()
+}
+
+/// Drive `work` until a received snapshot has begun to wait for room more
+/// than `before` times.
+async fn until_it_waits<T: core::fmt::Debug>(
+    before: u64,
+    mut work: core::pin::Pin<&mut impl Future<Output = T>>,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while room_waits() <= before {
+        assert!(Instant::now() < deadline, "nothing waits for room");
+        let step = tokio::time::timeout(Duration::from_millis(10), work.as_mut()).await;
+        assert!(step.is_err(), "it did not wait: {step:?}");
+    }
+}
+
+fn room_waits() -> u64 {
+    crate::snapshot::ROOM_WAITS.load(core::sync::atomic::Ordering::SeqCst)
+}
+
+/// Have the first attempt of `member` to install find only `left` bytes of
+/// room, everything else taken by the file `scratch` as it starts. The
+/// result holds that file's charge once it is taken.
+fn leave_room_once(member: &mut FullMember, left: u64) -> Arc<Mutex<Option<Arc<FileCharge>>>> {
+    let taken = Arc::new(Mutex::new(None));
+    let once = Arc::new(core::sync::atomic::AtomicBool::new(false));
+    member.sm.before_install = Some(Arc::new({
+        let engine = Arc::clone(&member.engine);
+        let scratch = member.dir.path().join("scratch");
+        let taken = Arc::clone(&taken);
+        move || {
+            if once.swap(true, core::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let charge = take_all_room(&engine, &scratch);
+            charge.truncate_to(charge.bytes() - left);
+            *taken.lock().expect("taken") = Some(charge);
+        }
+    }));
+    taken
+}
+
+/// A snapshot for which the store has no room is waited out before the
+/// member takes it: it keeps the state it had, whole and readable, and
+/// installs the snapshot once room comes back, inside its limit. Bug
+/// prevented: the install failed on the limit, which ends openraft's state
+/// machine for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_without_room_is_installed_once_room_comes_back() {
+    let mut member = full_member().await;
+    let engine = Arc::clone(&member.engine);
+    let SnapshotData::Received(snapshot) = received(&engine, &member.bytes) else {
+        unreachable!("received");
+    };
+    let scratch = member.dir.path().join("scratch");
+    let taken = take_all_room(&engine, &scratch);
+    let wait = crate::snapshot::InstallWait::new(&engine, member.sm.engine_work_handle(), None);
+    let snapshot = {
+        let mut fits = core::pin::pin!(wait.until_it_fits(snapshot));
+        until_it_waits(0, fits.as_mut()).await;
+        assert_eq!(holds(&engine), (true, false), "the old state stands whole");
+        assert!(!engine.deployment().install_unfinished());
+
+        give_room_back(&engine, &scratch, taken);
+        tokio::time::timeout(Duration::from_secs(20), fits)
+            .await
+            .expect("room coming back ends the wait")
+            .expect("the store is there")
+    };
+    member
+        .sm
+        .install_snapshot(&member.meta, SnapshotData::Received(snapshot))
+        .await
+        .expect("the snapshot installs");
+    assert_eq!(holds(&engine), (false, true), "exactly the snapshot");
+    assert!(charged(&engine) <= crate::limited_store::LIMIT);
+    let applied = *member.sm.applied().lock().expect("applied");
+    assert_eq!(applied, member.meta.last_log_id);
+}
+
+/// The one command openraft gives to install a snapshot stands without room
+/// and completes once there is some. Bug prevented: it returned the refusal,
+/// which ends openraft's state machine for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_install_command_without_room_completes_once_there_is_some() {
+    let mut member = full_member().await;
+    let engine = Arc::clone(&member.engine);
+    let snapshot = received(&engine, &member.bytes);
+    let scratch = member.dir.path().join("scratch");
+    let taken = take_all_room(&engine, &scratch);
+    {
+        let mut install = core::pin::pin!(member.sm.install_snapshot(&member.meta, snapshot));
+        let early = tokio::time::timeout(Duration::from_secs(2), install.as_mut()).await;
+        assert!(early.is_err(), "it ended with no room: {early:?}");
+
+        give_room_back(&engine, &scratch, taken);
+        tokio::time::timeout(Duration::from_secs(20), install)
+            .await
+            .expect("room coming back ends the wait")
+            .expect("the snapshot installs");
+    }
+    assert_eq!(holds(&engine), (false, true), "exactly the snapshot");
+    let applied = *member.sm.applied().lock().expect("applied");
+    assert_eq!(applied, member.meta.last_log_id);
+}
+
+/// Room found before the install and taken by other work before the install
+/// got to it: whatever part of the install it stops, the member is marked
+/// unfinished, and the same install completes once room is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_install_that_runs_out_of_room_partway_is_finished_later() {
+    let mut stopped_after = 0;
+    // From none to less than the snapshot's 2 MiB row.
+    for left in [0, 64 << 10, 256 << 10, 1 << 20, 3 << 19] {
+        let mut member = full_member().await;
+        let engine = Arc::clone(&member.engine);
+        let snapshot = received(&engine, &member.bytes);
+        let scratch = member.dir.path().join("scratch");
+        let taken = leave_room_once(&mut member, left);
+        let before = room_waits();
+        let mut install = core::pin::pin!(member.sm.install_snapshot(&member.meta, snapshot));
+        until_it_waits(before, install.as_mut()).await;
+        assert!(engine.deployment().install_unfinished(), "{left}");
+        stopped_after += usize::from(!engine.pending_rebuilds().expect("intents").is_empty());
+        assert!(charged(&engine) <= crate::limited_store::LIMIT, "{left}");
+
+        let charge = taken.lock().expect("taken").take().expect("taken once");
+        give_room_back(&engine, &scratch, charge);
+        tokio::time::timeout(Duration::from_secs(20), install)
+            .await
+            .expect("room coming back wakes the install")
+            .expect("the snapshot installs");
+        assert_eq!(
+            holds(&engine),
+            (false, true),
+            "{left}: exactly the snapshot"
+        );
+        assert!(!engine.deployment().install_unfinished(), "{left}");
+        assert!(engine.pending_rebuilds().expect("intents").is_empty());
+        assert!(charged(&engine) <= crate::limited_store::LIMIT, "{left}");
+    }
+    assert!(stopped_after > 0, "no install stopped inside a tree");
+}
+
+/// An install that ran out of room at its second tree leaves the first
+/// replaced and the second as it was. A read that passed its fence before
+/// the install began and binds its view now sees neither together: the
+/// replaced tree refuses the view, the other answers what stood before. What
+/// needs every tree at one position is refused meanwhile, the log keeps what
+/// the old trees still need, and once room is back the install finishes and
+/// a view sees all of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_install_stopped_between_two_trees_shows_no_view_of_both() {
+    const EDGE: &[u8] = b"edgeprop:1:a";
+    let node = |value| capture_entry(1, 1000, PartitionId::Node, b"node:1:a", value, 0);
+    let edge = |value| capture_entry(2, 2000, PartitionId::EdgeProp, EDGE, value, 0);
+    let big = noise(2 << 20);
+    let own = vec![node(b"old"), edge(b"old")];
+    let theirs = vec![
+        node(b"new"),
+        edge(&big),
+        capture_entry(3, 3000, PartitionId::Node, b"node:1:b", b"new", 0),
+    ];
+    let mut member = limited_member(own, theirs).await;
+    let engine = Arc::clone(&member.engine);
+    let needed = engine.raft_log_needed_from().expect("the log's need");
+    let snapshot = received(&engine, &member.bytes);
+    let scratch = member.dir.path().join("scratch");
+    // Enough for the small trees, not for the big one.
+    let taken = leave_room_once(&mut member, 3 << 19);
+    let before = room_waits();
+    let mut install = core::pin::pin!(member.sm.install_snapshot(&member.meta, snapshot));
+    until_it_waits(before, install.as_mut()).await;
+
+    let now = |part, key: &[u8]| engine.get(part, key).expect("get").map(|v| v.to_vec());
+    assert_eq!(
+        now(Partition::Node, b"node:1:a").as_deref(),
+        Some(b"new".as_slice()),
+        "the scenario needs the first tree replaced"
+    );
+    assert_eq!(
+        now(Partition::EdgeProp, EDGE).as_deref(),
+        Some(b"old".as_slice()),
+        "and the second not"
+    );
+    let view = engine.snapshot();
+    let replaced = engine.snapshot_get(&view, Partition::Node, b"node:1:a");
+    assert!(
+        matches!(replaced, Err(StorageError::SnapshotOutsideRetention { .. })),
+        "{replaced:?}"
+    );
+    let kept = engine
+        .snapshot_get(&view, Partition::EdgeProp, EDGE)
+        .expect("a tree not replaced yet answers");
+    assert_eq!(kept.as_deref(), Some(b"old".as_slice()));
+
+    let cut = tokio::task::spawn_blocking({
+        let engine = Arc::clone(&engine);
+        move || {
+            let fence = engine.raft_fence().expect("a state machine runs");
+            fence.with_applies_paused(&mut |_, _| Ok(()))
+        }
+    })
+    .await
+    .expect("join");
+    assert!(
+        matches!(cut, Err(StorageError::CutNotReady { .. })),
+        "{cut:?}"
+    );
+    assert_eq!(
+        engine.raft_log_needed_from().expect("the log's need"),
+        needed,
+        "no tree still at the old state loses its log"
+    );
+
+    let charge = taken.lock().expect("taken").take().expect("taken once");
+    give_room_back(&engine, &scratch, charge);
+    tokio::time::timeout(Duration::from_secs(20), install)
+        .await
+        .expect("room coming back wakes the install")
+        .expect("the snapshot installs");
+    let view = engine.snapshot();
+    let at = |part, key: &[u8]| {
+        let value = engine.snapshot_get(&view, part, key).expect("a view");
+        value.map(|v| v.to_vec())
+    };
+    assert_eq!(
+        at(Partition::Node, b"node:1:a").as_deref(),
+        Some(b"new".as_slice())
+    );
+    assert_eq!(at(Partition::EdgeProp, EDGE), Some(big));
+}
+
+/// Installing a received store by a direct call is whole by itself: once it
+/// succeeds new views show the snapshot and the writes after it. One that
+/// ran out of room keeps new views below what it replaced until the same
+/// call succeeds. Bug prevented: the call returned success with every later
+/// view held below it until the store was opened again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direct_install_lets_views_stand_above_it_once_it_succeeds() {
+    for short in [false, true] {
+        let member = full_member().await;
+        let engine = Arc::clone(&member.engine);
+        let SnapshotData::Received(snapshot) = received(&engine, &member.bytes) else {
+            unreachable!("received");
+        };
+        let last = member.meta.last_log_id.expect("the snapshot has entries");
+        let payload = rmp_serde::to_vec(&last).expect("encode");
+        let install = || {
+            tokio::task::block_in_place(|| {
+                crate::snapshot::install_received(&engine, &snapshot, last.index + 1, &payload)
+            })
+        };
+        if short {
+            let scratch = member.dir.path().join("scratch");
+            let taken = take_all_room(&engine, &scratch);
+            // Less than the snapshot's 2 MiB row.
+            taken.truncate_to(taken.bytes() - (1 << 20));
+            let refused = install().expect_err("no room for the big row");
+            assert_eq!(refused.kind(), io::ErrorKind::StorageFull, "{refused}");
+            assert!(engine.deployment().install_unfinished());
+            give_room_back(&engine, &scratch, taken);
+        }
+        install().expect("the snapshot installs");
+        assert!(!engine.deployment().install_unfinished(), "short: {short}");
+
+        let at_view = |key: &[u8]| {
+            let value = engine.snapshot_get(&engine.snapshot(), Partition::Node, key);
+            value.expect("a view").map(|v| v.to_vec())
+        };
+        assert_eq!(at_view(b"node:1:b").as_deref(), Some(b"b1".as_slice()));
+        assert_eq!(at_view(b"node:1:stale"), None, "short: {short}");
+        engine
+            .put(Partition::Node, b"node:1:after", b"v")
+            .expect("write");
+        assert_eq!(at_view(b"node:1:after").as_deref(), Some(b"v".as_slice()));
+    }
+}
+
+/// Two installs of one store, the second begun before the first let views
+/// stand above it: the first one's end never lets go of what the second
+/// holds, nor the second's end of what the first does. Bug prevented: the
+/// second install found the first one's hold and counted on it, the first
+/// then released it, and views stood above a half-replaced store.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_install_never_releases_the_views_another_one_holds() {
+    for second_fails in [true, false] {
+        let member = full_member().await;
+        let engine = Arc::clone(&member.engine);
+        let deployment = engine.deployment();
+        let last = member.meta.last_log_id.expect("the snapshot has entries");
+        let payload = rmp_serde::to_vec(&last).expect("encode");
+        let copy = || match received(&engine, &member.bytes) {
+            SnapshotData::Received(copy) => copy,
+            _ => unreachable!("received"),
+        };
+        let (first, second) = (copy(), copy());
+        let direct = || {
+            tokio::task::block_in_place(|| {
+                crate::snapshot::install_received(&engine, &second, last.index + 1, &payload)
+            })
+        };
+
+        // The first is the state machine's: whole, its position to publish.
+        tokio::task::block_in_place(|| {
+            crate::snapshot::install_received_unpublished(&engine, &first, last.index + 1, &payload)
+        })
+        .expect("the first installs");
+        let held = engine.snapshot();
+
+        if second_fails {
+            let scratch = member.dir.path().join("scratch");
+            let taken = take_all_room(&engine, &scratch);
+            // Less than the snapshot's 2 MiB row.
+            taken.truncate_to(taken.bytes() - (1 << 20));
+            let refused = direct().expect_err("no room for the big row");
+            assert_eq!(refused.kind(), io::ErrorKind::StorageFull, "{refused}");
+            deployment.publish_install();
+            assert!(
+                deployment.install_unfinished(),
+                "the second install stopped partway"
+            );
+            assert_eq!(engine.snapshot(), held, "views stay below it");
+            give_room_back(&engine, &scratch, taken);
+            direct().expect("the second installs");
+        } else {
+            direct().expect("the second installs");
+            assert!(
+                deployment.install_unfinished(),
+                "the first one's position is not published"
+            );
+            assert_eq!(engine.snapshot(), held, "views stay below it");
+            deployment.publish_install();
+        }
+        assert!(!deployment.install_unfinished(), "both are over");
+        let view = engine.snapshot();
+        let row = engine.snapshot_get(&view, Partition::Node, b"node:1:b");
+        assert_eq!(
+            row.expect("a view").as_deref(),
+            Some(b"b1".as_slice()),
+            "second_fails: {second_fails}"
+        );
+    }
+}
+
+/// A direct install is over before the next one can begin: one started while
+/// the first still replaces trees, which then runs out of room, leaves the
+/// store unfinished. Bug prevented: the first install released views after
+/// the second had begun, and the second's failure went unnoticed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direct_install_is_over_before_the_next_one_begins() {
+    let member = full_member().await;
+    let engine = Arc::clone(&member.engine);
+    let last = member.meta.last_log_id.expect("the snapshot has entries");
+    let payload = rmp_serde::to_vec(&last).expect("encode");
+    let copy = || match received(&engine, &member.bytes) {
+        SnapshotData::Received(copy) => copy,
+        _ => unreachable!("received"),
+    };
+    let (first, second) = (copy(), copy());
+    let next = last.index + 1;
+    let scratch = member.dir.path().join("scratch");
+
+    let taken = tokio::task::block_in_place(|| {
+        std::thread::scope(|scope| {
+            let mut started = None;
+            crate::snapshot::replace_with_received(&engine, &first, next, &payload, |deployment| {
+                let taken = take_all_room(&engine, &scratch);
+                // Less than the snapshot's 2 MiB row.
+                taken.truncate_to(taken.bytes() - (1 << 20));
+                let other = scope
+                    .spawn(|| crate::snapshot::install_received(&engine, &second, next, &payload));
+                started = Some((other, taken));
+                deployment.finish_install();
+            })
+            .expect("the first installs");
+            let (other, taken) = started.expect("the first install finished");
+            let refused = other.join().expect("join").expect_err("no room");
+            assert_eq!(refused.kind(), io::ErrorKind::StorageFull, "{refused}");
+            taken
+        })
+    });
+    assert!(engine.deployment().install_unfinished());
+
+    give_room_back(&engine, &scratch, taken);
+    tokio::task::block_in_place(|| {
+        crate::snapshot::install_received(&engine, &second, next, &payload)
+    })
+    .expect("the second installs");
+    assert!(!engine.deployment().install_unfinished());
+    assert_eq!(holds(&engine), (false, true), "exactly the snapshot");
+}
+
+/// A member that shuts down while a snapshot waits for room ends the wait,
+/// lets go of the store, and leaves what it held whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_ends_the_wait_for_room() {
+    let mut member = full_member().await;
+    let engine = Arc::clone(&member.engine);
+    let (closing, closed) = tokio::sync::watch::channel(false);
+    member.sm = member
+        .sm
+        .with_closing(crate::cluster::network::Closing::new(closed));
+    let snapshot = received(&engine, &member.bytes);
+    let _taken = take_all_room(&engine, &member.dir.path().join("scratch"));
+    let refused = {
+        let mut install = core::pin::pin!(member.sm.install_snapshot(&member.meta, snapshot));
+        until_it_waits(0, install.as_mut()).await;
+        closing.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), install)
+            .await
+            .expect("the shutdown ends the wait")
+            .expect_err("the install did not finish")
+    };
+    assert_eq!(refused.kind(), io::ErrorKind::Interrupted, "{refused}");
+    assert_eq!(holds(&engine), (true, false), "the old state stands whole");
+    let work = member.sm.engine_work_handle();
+    drop(member.sm);
+    assert!(work.wait_idle(Duration::from_secs(10)).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]

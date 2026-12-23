@@ -31,6 +31,7 @@ use super::version::{
 };
 use crate::proto::replication::raft_service_server::RaftService;
 use crate::proto::replication::{RaftEmpty, RaftPayload};
+use crate::snapshot::InstallWait;
 use crate::storage::{CoordinodeStateMachine, TypeConfig};
 
 type RaftInstance = openraft::Raft<TypeConfig, CoordinodeStateMachine>;
@@ -58,6 +59,8 @@ pub struct GroupReplica {
     /// While this member lacks committed entries its disk lost, every vote
     /// is withheld: its shorter log could elect a leader without them.
     catch_up: super::catch_up::CatchUp,
+    /// Where a received snapshot waits for the room it takes.
+    install_wait: InstallWait,
 }
 
 impl GroupReplica {
@@ -65,12 +68,14 @@ impl GroupReplica {
         self.gate.group()
     }
 
-    /// Refuse a call that would write the log or install a snapshot while
-    /// the disk is below its reserve. UNAVAILABLE: the leader backs off and
-    /// sends again once space is freed.
-    fn admit_write(&self) -> Result<(), Status> {
+    /// Refuse a snapshot while the disk is below its free-space reserve: the
+    /// received copy is written there. UNAVAILABLE: the leader backs off and
+    /// sends again once space is freed. The hard limits are not asked here:
+    /// what is left for client writes says nothing of whether the snapshot
+    /// fits, which [`InstallWait::until_it_fits`] answers by its size.
+    fn admit_snapshot(&self) -> Result<(), Status> {
         self.space
-            .admit()
+            .admit_free_space()
             .map_err(|e| Status::unavailable(e.to_string()))
     }
 
@@ -369,15 +374,16 @@ impl RaftGrpcHandler {
     /// staging received snapshots in `snapshot_dir` (see
     /// [`crate::snapshot::snapshot_dir`]), admitting peers through
     /// `admission` and calls through `gate`, taking writes only while
-    /// `engine`'s store has room and withholding votes while `catch_up` is
-    /// pending.
+    /// `space` has room and withholding votes while `catch_up` is pending. A
+    /// received snapshot waits for the room it takes in `install_wait`.
     pub(crate) fn new(
         raft: Arc<RaftInstance>,
         snapshot_dir: PathBuf,
         gate: Arc<VersionGate>,
         admission: Arc<Admission>,
-        engine: Arc<coordinode_storage::engine::core::StorageEngine>,
+        space: Arc<coordinode_storage::engine::space::SpaceGuard>,
         catch_up: super::catch_up::CatchUp,
+        install_wait: InstallWait,
     ) -> Self {
         let groups = HostedGroups::default();
         let mut replicas = groups.replicas.write();
@@ -386,8 +392,9 @@ impl RaftGrpcHandler {
             snapshot_dir,
             gate,
             admission,
-            space: Arc::clone(engine.space()),
+            space,
             catch_up,
+            install_wait,
         };
         replicas.insert(replica.group(), Arc::new(replica));
         drop(replicas);
@@ -758,7 +765,7 @@ impl RaftService for RaftGrpcHandler {
             .map_err(|e| Status::internal(format!("snapshot stream error: {e}")))?;
         let replica = self.groups.replica(GroupId(first.group))?;
         let caller = replica.admit(&metadata, &extensions, Operation::Snapshot)?;
-        replica.admit_write()?;
+        replica.admit_snapshot()?;
         let group = replica.group();
 
         let first_msg: crate::snapshot::SnapshotChunkMessage = rmp_serde::from_slice(&first.data)
@@ -845,6 +852,19 @@ impl RaftService for RaftGrpcHandler {
                 "snapshot data size mismatch: expected {expected_data_size}, got {received_bytes}"
             )));
         }
+
+        // Taken by openraft, the snapshot is this member's state whether or
+        // not it is installed yet. Until there is room for it the member
+        // keeps serving the state it has; a leader that gives the transfer
+        // up drops this call, and the received copy with it.
+        let received = replica
+            .install_wait
+            .until_it_fits(received)
+            .await
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::Interrupted => Status::unavailable(e.to_string()),
+                _ => Status::internal(format!("room for the snapshot: {e}")),
+            })?;
 
         // The transfer took a while: the caller is admitted once more
         // before what it sent replaces this member's state.

@@ -43,6 +43,7 @@ use coordinode_storage::engine::core::{
     ConsensusBinding, LocalSync, LocalWrite, RaftApplyFence, RaftApplyState, RaftCoverage,
     StorageEngine,
 };
+use coordinode_storage::engine::footprint::Lack;
 use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::promise::{Incarnation, PromiseCopy};
 use coordinode_storage::error::{StorageError, StorageResult};
@@ -2198,6 +2199,12 @@ struct DedupEntry {
 /// of a group: one per version move.
 pub type GroupPairs = Arc<[coordinode_core::version::RecordedPair]>;
 
+/// The trees a snapshot holds past its own position, each with its own.
+type Positions = Vec<(
+    coordinode_storage::engine::scope::TreeId,
+    coordinode_storage::engine::core::RaftPosition,
+)>;
+
 /// Storage-backed Raft state machine.
 ///
 /// Applies committed Raft entries (mutations) to the database via StorageEngine.
@@ -2268,6 +2275,10 @@ pub struct CoordinodeStateMachine {
     /// closure record: what a capture taken between them holds.
     #[cfg(test)]
     after_proposals: Option<Box<dyn FnMut(u64) + Send + Sync>>,
+    /// Run as each attempt to install a snapshot starts, its room already
+    /// found: what takes the room meanwhile.
+    #[cfg(test)]
+    before_install: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Test builds only: where an entry's apply stops once its proposals
     /// landed.
     #[cfg(feature = "test-faults")]
@@ -2283,6 +2294,8 @@ pub struct CoordinodeStateMachine {
     /// streams, a partition rebuild) holds every applied entry: a commit can
     /// reach this member before its own log writer has written the entry.
     log_written: Option<tokio::sync::watch::Receiver<Option<u64>>>,
+    /// Ends a wait for room when the node running this shuts down.
+    closing: Option<crate::cluster::network::Closing>,
     /// This state machine's own share of `engine_work`: it holds the engine
     /// for as long as openraft keeps it. Declared last, so it is dropped after
     /// every field holding the engine: a shutdown waiting on it would
@@ -2430,6 +2443,9 @@ struct GateState {
     applies: RaftApplyState,
     /// The last applied entry, whose log id a coverage base carries.
     last: Option<openraft::type_config::alias::LogIdOf<TypeConfig>>,
+    /// A snapshot install began and is not over. The gate is let go while it
+    /// waits for room, and the trees then stand at no one position.
+    installing: bool,
 }
 
 /// `input`, with the apply gate in `held` let go while it is not ready: an
@@ -2457,6 +2473,11 @@ impl RaftApplyFence for RaftApplyGate {
         work: &mut dyn FnMut(&mut RaftApplyState, &[u8]) -> StorageResult<()>,
     ) -> StorageResult<()> {
         let mut state = self.state.blocking_lock();
+        if state.installing {
+            return Err(StorageError::CutNotReady {
+                reason: "a snapshot install is not finished on this member".to_owned(),
+            });
+        }
         let payload = match &state.last {
             Some(id) => {
                 rmp_serde::to_vec(id).map_err(|e| StorageError::Serialization(e.to_string()))?
@@ -2652,6 +2673,7 @@ impl CoordinodeStateMachine {
             state: tokio::sync::Mutex::new(GateState {
                 applies: RaftApplyState::new(last_applied.map_or(0, |id| id.index + 1)),
                 last: last_applied,
+                installing: false,
             }),
         });
         engine.register_raft_fence(Arc::clone(&gate) as Arc<dyn RaftApplyFence>);
@@ -2692,12 +2714,15 @@ impl CoordinodeStateMachine {
             folded,
             #[cfg(test)]
             after_proposals: None,
+            #[cfg(test)]
+            before_install: None,
             #[cfg(feature = "test-faults")]
             apply_pause: ApplyPause::default(),
             gate,
             _hold: engine_work.start(),
             engine_work,
             log_written: None,
+            closing: None,
             seat: None,
         })
     }
@@ -2756,6 +2781,76 @@ impl CoordinodeStateMachine {
         self._hold = work.start();
         self.engine_work = work;
         self
+    }
+
+    /// Give up waiting for room to install a snapshot once `closing` says the
+    /// node shuts down.
+    pub(crate) fn with_closing(mut self, closing: crate::cluster::network::Closing) -> Self {
+        self.closing = Some(closing);
+        self
+    }
+
+    /// Install `snapshot`, standing below log position `next`, off the async
+    /// runtime, once: it is handed back beside the outcome, which is the
+    /// trees it holds past `next`, or the error with the room the attempt
+    /// lacked when that is what stopped it. A snapshot without data carries
+    /// metadata only and leaves the data as it is.
+    ///
+    /// # Errors
+    ///
+    /// The install's task itself did not finish.
+    async fn try_install(
+        &self,
+        snapshot: SnapshotData,
+        last_log_index: Option<u64>,
+        next: u64,
+        payload: Vec<u8>,
+    ) -> io::Result<(SnapshotData, Result<Positions, (io::Error, Option<Lack>)>)> {
+        let engine = self.engine.share("snapshot install");
+        let work = self.engine_work.start();
+        #[cfg(test)]
+        let before_install = self.before_install.clone();
+        tokio::task::spawn_blocking(move || {
+            // Locals drop in reverse: the engine before the guard.
+            let _work = work;
+            let engine = engine;
+            #[cfg(test)]
+            if let Some(hook) = before_install {
+                hook();
+            }
+            tracing::info!(last_log_index, "installing snapshot");
+            // On the thread that installs: it writes the trees and removes
+            // what a failure leaves of them.
+            let probe = engine.footprints().probe_lack();
+            let installed = match &snapshot {
+                SnapshotData::Received(received) => {
+                    crate::snapshot::install_received_unpublished(&engine, received, next, &payload)
+                        .map(|()| received.positions().to_vec())
+                }
+                SnapshotData::Empty => engine
+                    .reset_raft_coverage(next, &payload)
+                    .map(|()| Vec::new())
+                    .map_err(|e| {
+                        io::Error::other(format!("rebind raft coverage to snapshot: {e}"))
+                    }),
+                // openraft installs what a leader sent or this node kept; a
+                // pinned store is what this node sends.
+                SnapshotData::Pinned { .. } => Err(io::Error::other(
+                    "a snapshot pinned for sending cannot be installed over its own store",
+                )),
+            };
+            let installed = installed.map_err(|e| {
+                let lack = (e.kind() == io::ErrorKind::StorageFull).then(|| probe.found());
+                if matches!(lack, Some(Lack::Disk)) {
+                    // Writes stop at once if it is as full as it looked.
+                    engine.space().refresh();
+                }
+                (e, lack)
+            });
+            (snapshot, installed)
+        })
+        .await
+        .map_err(|e| io::Error::other(format!("snapshot install task: {e}")))
     }
 
     /// Handle to the snapshot-build counter (increments on every full
@@ -3427,11 +3522,7 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
         snapshot: SnapshotData,
     ) -> Result<(), io::Error> {
         let last_log_index = meta.last_log_id.map(|id| id.index);
-
-        // No partition copy or replacement runs across the install; after
-        // it, every partition stands at the snapshot.
         let gate = Arc::clone(&self.gate);
-        let mut gate = gate.state.lock().await;
 
         // Every tree is left holding exactly the snapshot: the entries up to
         // its last log id, nothing above. That position is recorded durably
@@ -3445,36 +3536,38 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
             None => (0, Vec::new()),
         };
 
-        // A snapshot without data carries metadata only and leaves the data
-        // as it is. The install reads the received trees, off the async
-        // runtime, and the received copy goes once it is in.
-        let engine = self.engine.share("snapshot install");
-        let work = self.engine_work.start();
-        let positions = tokio::task::spawn_blocking(move || {
-            // Locals drop in reverse: the engine before the guard.
-            let _work = work;
-            let engine = engine;
-            tracing::info!(last_log_index, "installing snapshot");
-            match snapshot {
-                SnapshotData::Received(received) => {
-                    crate::snapshot::install_received(&engine, &received, next, &payload)?;
-                    Ok(received.positions().to_vec())
+        // openraft already counts the snapshot as this member's state, so an
+        // install that lacks room is waited out and taken again from its
+        // start: an error here would end the state machine for good.
+        let wait = crate::snapshot::InstallWait::new(
+            self.engine.arc(),
+            self.engine_work.clone(),
+            self.closing.clone(),
+        );
+        let mut snapshot = snapshot;
+        let mut failed = 0u32;
+        let (mut gate, positions) = loop {
+            // No partition copy or replacement runs across the install;
+            // after it, every partition stands at the snapshot.
+            let mut held = gate.state.lock().await;
+            held.installing = true;
+            let (tried, installed) = self
+                .try_install(snapshot, last_log_index, next, payload.clone())
+                .await?;
+            match installed {
+                Ok(positions) => break (held, positions),
+                Err((e, Some(lack))) if matches!(tried, SnapshotData::Received(_)) => {
+                    failed += 1;
+                    tracing::warn!(%e, failed, "a snapshot install ran out of room");
+                    snapshot = tried;
+                    // Waited for without the gate, which refuses whoever
+                    // takes it meanwhile rather than holding them up.
+                    drop(held);
+                    wait.until_over(&lack).await?;
                 }
-                SnapshotData::Empty => {
-                    engine.reset_raft_coverage(next, &payload).map_err(|e| {
-                        io::Error::other(format!("rebind raft coverage to snapshot: {e}"))
-                    })?;
-                    Ok(Vec::new())
-                }
-                // openraft installs what a leader sent or this node kept; a
-                // pinned store is what this node sends.
-                SnapshotData::Pinned { .. } => Err(io::Error::other(
-                    "a snapshot pinned for sending cannot be installed over its own store",
-                )),
+                Err((e, _)) => return Err(e),
             }
-        })
-        .await
-        .map_err(|e| io::Error::other(format!("snapshot install task: {e}")))??;
+        };
 
         // The proposals seen so far were applied to the store the snapshot
         // replaced; the entries after it apply again, as on a fresh node.
@@ -3492,6 +3585,7 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
             gate.applies.raise_floor(*partition, position.next);
         }
         gate.last = meta.last_log_id;
+        gate.installing = false;
         self.refresh_group_pair()?;
         self.refresh_deployment()?;
         // The snapshot carries the bound of the entries it holds.
@@ -3513,6 +3607,8 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
             .last_applied
             .lock()
             .map_err(|e| io::Error::other(format!("mutex poisoned: {e}")))? = meta.last_log_id;
+        // Views may show the snapshot only now that its position is published.
+        self.engine.deployment().publish_install();
         // The snapshot's entries are applied now; waiters on the watermark
         // must not have to wait for a later entry that an idle cluster never
         // sends.
