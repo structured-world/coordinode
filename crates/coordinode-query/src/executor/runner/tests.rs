@@ -4210,7 +4210,14 @@ fn bound_scans_hold_each_node_once_with_what_its_rows_agree_on() {
     let bound = bind_scans(&scans(vec![&far]), &rows, &mut held, &budget).expect("bind");
     let far_node = Row::from([("h".to_string(), Value::Int(5))]);
     assert_eq!(bound[0].starts, vec![(1, Row::new()), (3, far_node)]);
-    assert!(held.bytes() > 0);
+    // Four slots of the list and the far node kept, its name and its value:
+    // the one the rows of node 1 do not agree on is paid for no longer.
+    let slots = 4 * core::mem::size_of::<(i64, Row)>() as u64;
+    let kept = bound[0].starts.iter().flat_map(|(_, reached)| reached);
+    let entries: u64 = kept
+        .map(|(name, far)| coordinode_core::graph::types::map_entry_bytes(name) + far.held_bytes())
+        .sum();
+    assert_eq!(held.bytes(), slots + entries);
 
     let bound = bind_scans(&scans(vec![]), &rows, &mut held, &budget).expect("bind");
     let nodes: Vec<i64> = bound[0].starts.iter().map(|(id, _)| *id).collect();
@@ -4224,6 +4231,62 @@ fn bound_scans_hold_each_node_once_with_what_its_rows_agree_on() {
             coordinode_core::budget::BudgetStop::Memory { .. }
         ))
     ));
+}
+
+/// A scan of the nodes other rows bind pays for the rows it gives and for the
+/// one list they are in. Bug prevented: every node was read into a list of
+/// its own, whose slot stayed charged for the statement after the list was
+/// gone, and a far node put in a row was paid for without its value. The two
+/// errors offset each other, so rows without a far node are checked as well.
+#[test]
+fn a_scan_of_bound_nodes_pays_for_one_list() {
+    use coordinode_core::budget::QueryBudget;
+    const NODES: u64 = 1000;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = test_engine(dir.path());
+    let mut interner = FieldInterner::new();
+    let allocator = NodeIdAllocator::new(0);
+    for id in 1..=NODES {
+        let props = [("k", Value::Int(id as i64))];
+        insert_node(&engine, 1, id, "P", &props, &mut interner);
+    }
+    let mut ctx = make_ctx(&engine, &mut interner, &allocator);
+    let (variable, labels) = ("a".to_string(), ["P".to_string()]);
+    let far_node = Row::from([("h".to_string(), Value::Int(5))]);
+    let scanned = [Row::new(), far_node].map(|far| {
+        // One of them is not there: it gives no row.
+        ctx.bound_scans = vec![BoundScan {
+            place: variable.as_ptr().addr(),
+            starts: (1..=NODES as i64 + 1).map(|id| (id, far.clone())).collect(),
+        }];
+        ctx.budget = Arc::new(QueryBudget::new(64 << 20));
+        let rows = scan_bound_nodes(&variable, &labels, &[], &mut ctx)
+            .expect("scan")
+            .expect("bound");
+        assert_eq!(rows.len(), NODES as usize);
+        assert!(rows.iter().all(|row| row.get("h") == far.get("h")));
+        let held = rows
+            .iter()
+            .map(crate::executor::row::row_held_bytes)
+            .sum::<u64>()
+            + list_bytes::<Row>(rows.capacity());
+        (ctx.budget.memory_used(), held, far, rows)
+    });
+    let [charged, held] = [
+        scanned.each_ref().map(|(charged, ..)| *charged),
+        scanned.each_ref().map(|(_, held, ..)| *held),
+    ];
+    assert_eq!(charged, held, "without a far node and with one");
+
+    // Room for that and for building one row, not for a slot more a node.
+    let spare = 4096;
+    for (_, held, far, rows) in scanned {
+        assert!(spare < list_bytes::<Row>(rows.len()));
+        ctx.bound_scans[0].starts = (1..=NODES as i64 + 1).map(|id| (id, far.clone())).collect();
+        ctx.budget = Arc::new(QueryBudget::new(held + spare));
+        let again = scan_bound_nodes(&variable, &labels, &[], &mut ctx).expect("fits");
+        assert_eq!(again, Some(rows));
+    }
 }
 
 // ── Correlated OPTIONAL MATCH detection ────────────────────────────
