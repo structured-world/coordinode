@@ -18,7 +18,7 @@ use coordinode_query::executor::runner::{CatalogObject, ExecutionError};
 use coordinode_query::index::GenerationId;
 use coordinode_query::planner::logical::{LogicalOp, LogicalPlan};
 
-use super::package::Existing;
+use super::package::{Declarations, Existing};
 use super::{AdmittedRun, Database, DatabaseError, HandBack, QuerySession, Statement, TxnMode};
 
 /// A constraint to create, as `CREATE CONSTRAINT` declares one.
@@ -138,16 +138,24 @@ impl Database {
     ) -> Result<u64, DatabaseError> {
         check_label_declaration(&schema)?;
         let name = schema.name.clone();
-        let published =
-            self.publish_declarations(principal, vec![(schema, existing)], Vec::new(), Vec::new())?;
+        // One end for all the call waits for: the fold of an earlier change
+        // it overlaps, then its own proof.
+        let until = self.index_builds.statement_deadline()?;
+        let published = self.publish_declarations(
+            Declarations {
+                principal,
+                labels: vec![(schema, existing)],
+                ..Declarations::default()
+            },
+            Some(until),
+        )?;
         let Some(operation) = published.objects.first().and_then(|o| o.operation) else {
             return Ok(only_revision(&published));
         };
         // Facts that could refuse a stored node are put in force by their
         // proof; the call waits for it as a statement waits for a build.
-        let wait = self.index_builds.config().statement_wait;
         use coordinode_query::index::{BuildError, IndexBuildOutcome};
-        match self.index_builds.wait(operation, Some(wait))? {
+        match self.index_builds.wait_until(operation, Some(until))? {
             Some(IndexBuildOutcome::Published { .. }) => {
                 if self.write_concern.journal
                     == coordinode_core::txn::write_concern::Journal::Journal
@@ -227,10 +235,12 @@ impl Database {
     ) -> Result<u64, DatabaseError> {
         let principal = self.statement_principal(options.actor.as_ref())?;
         let published = self.publish_declarations(
-            principal,
-            Vec::new(),
-            vec![(schema, Existing::Refuse)],
-            Vec::new(),
+            Declarations {
+                principal,
+                edge_types: vec![(schema, Existing::Refuse)],
+                ..Declarations::default()
+            },
+            None,
         )?;
         Ok(only_revision(&published))
     }
@@ -248,10 +258,11 @@ impl Database {
     /// catalog could not be written.
     pub fn create_edge_type_schema(&self, schema: EdgeTypeSchema) -> Result<u64, DatabaseError> {
         let published = self.publish_declarations(
+            Declarations {
+                edge_types: vec![(schema, Existing::Replace)],
+                ..Declarations::default()
+            },
             None,
-            Vec::new(),
-            vec![(schema, Existing::Replace)],
-            Vec::new(),
         )?;
         Ok(only_revision(&published))
     }

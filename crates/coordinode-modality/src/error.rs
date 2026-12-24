@@ -42,6 +42,17 @@ pub enum StoreError {
     #[error("invariant violation: {0}")]
     Invariant(String),
 
+    /// An earlier change of what a type implies moved the carriers of this
+    /// label and is concluded, and what it kept apart in the indexes is not
+    /// folded back yet: a change moving them again waits for that.
+    #[error("an earlier change moving the carriers of :{name} is not folded yet; retry once it is")]
+    PartsNotFolded {
+        /// The label.
+        label: coordinode_core::schema::label_id::LabelId,
+        /// Its name.
+        name: String,
+    },
+
     /// A value that cannot be a table key was given as one.
     #[error(
         "{0} cannot be a table key: a key is a boolean, integer, float, string, \

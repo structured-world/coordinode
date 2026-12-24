@@ -275,7 +275,7 @@ impl Reconcile<'_> {
         deadline: &mut Option<std::time::Instant>,
     ) -> Result<(), BackfillError> {
         let until = *deadline.get_or_insert_with(|| std::time::Instant::now() + self.lag_wait);
-        await_landed(self.engine, view, scan, Some(until), self.stop)
+        await_landed(self.engine, view, scan, Some(until), self.stop).map(|_| ())
     }
 
     /// Place the postings and entries of every stored node of the shard
@@ -526,14 +526,15 @@ impl Reconcile<'_> {
 
 /// Wait until every commit of the engine's namespace at or below `at` that
 /// could change what `scan` reads has landed: until `until` (`None`: however
-/// long that takes), ending when the process closes.
+/// long that takes), ending when the process closes. Returns whether there
+/// was one to wait for.
 fn await_landed(
     engine: &StorageEngine,
     at: u64,
     scan: NodeScan<'_>,
     until: Option<std::time::Instant>,
     stop: Option<&core::sync::atomic::AtomicBool>,
-) -> Result<(), BackfillError> {
+) -> Result<bool, BackfillError> {
     use coordinode_storage::engine::pending::AwaitEnd;
     match engine.pending_commits().await_scan_complete_at(
         at,
@@ -542,7 +543,7 @@ fn await_landed(
         until,
         stop.unwrap_or(&super::build::NEVER_STOPPED),
     ) {
-        Ok(()) => Ok(()),
+        Ok(waited) => Ok(waited),
         Err(AwaitEnd::Stopped) => Err(BackfillError::Stopped),
         Err(AwaitEnd::TimedOut(_)) => Err(BackfillError::Contended),
     }
@@ -565,6 +566,9 @@ pub(crate) struct Fold<'a> {
     /// as it commits: a writer still bound to the definition before the
     /// step is refused at its commit.
     pub registry: Option<&'a super::IndexRegistry>,
+    /// Told of each part dropped, once the writers know the definition
+    /// without it: those waiting for that part need not wait for the rest.
+    pub dropped: Option<&'a dyn Fn()>,
     /// Entries one fold transaction moves (at least one).
     pub page: usize,
     /// Bytes one fold transaction may stage, scratch included.
@@ -578,6 +582,8 @@ impl Fold<'_> {
     /// A step refused for a write its view does not hold is taken again once
     /// the commits in flight that hold the view below that write have
     /// landed, however long they take: until then it would be refused again.
+    /// Such a refusal is no conflict lost to a writer, and does not count as
+    /// one.
     ///
     /// # Errors
     ///
@@ -664,14 +670,20 @@ impl Fold<'_> {
             let committed = commit(&mut txn);
             let refused_for_a_write = matches!(committed, Err(CommitError::Conflict(_)));
             if !landed(committed)? {
-                pace.conflicted()?;
-                if refused_for_a_write && let Some(view) = view {
-                    // The step's view is not held through the wait.
-                    drop(txn);
-                    // The definition's write may be above several commits in
-                    // flight, any other only shows that the view is held.
-                    // Nothing below either in flight: no wait.
-                    await_landed(self.engine, view.max(version), scan, None, self.stop)?;
+                // The step's view is not held through the wait.
+                drop(txn);
+                // The definition's write may be above several commits in
+                // flight, any other only shows that the view is held. Nothing
+                // in flight below either: another writer won, or the leader
+                // changed.
+                let waited = match view {
+                    Some(view) if refused_for_a_write => {
+                        await_landed(self.engine, view.max(version), scan, None, self.stop)?
+                    }
+                    _ => false,
+                };
+                if !waited {
+                    pace.conflicted()?;
                 }
                 continue;
             }
@@ -681,6 +693,9 @@ impl Fold<'_> {
                 registry
                     .register_published(self.engine, folded)
                     .map_err(StoreError::from)?;
+            }
+            if empty && let Some(dropped) = self.dropped {
+                dropped();
             }
             #[cfg(any(test, feature = "test-hooks"))]
             if super::lifecycle::fold_stops_after(empty) {
@@ -750,6 +765,9 @@ fn stored_owner(key: &[u8]) -> Option<EntryOwner> {
 ///
 /// # Errors
 ///
+/// [`StoreError::PartsNotFolded`] for a label whose earlier change is
+/// concluded and its parts not folded yet, which
+/// [`super::IndexBuildService::outwait_fold`] waits for;
 /// [`StoreError::Invariant`] for a label another change is certified for,
 /// for an index on an affected label of a kind that does not take moved
 /// carriers, or for an index record that moved meanwhile; a storage
@@ -838,12 +856,21 @@ pub fn propose_parts_txn(
         for &(label, ref name) in labels {
             // An earlier change keeps parts until its fold brings them back
             // to the index's own entries, whether it is still certified or
-            // already concluded: a change intersecting it waits for that.
-            if def.has_parts_for(label) {
-                return Err(StoreError::Invariant(format!(
-                    "an earlier change moving the carriers of :{name} is not folded yet; retry \
-                     once it is"
-                )));
+            // already concluded. Only the second is a matter of waiting for
+            // the fold; how long a proof takes nobody can say.
+            let mut kept = def.selection.iter().filter(|p| p.label == label).peekable();
+            if kept.peek().is_some() {
+                return Err(if kept.any(|p| p.state == PartState::Proposed) {
+                    StoreError::Invariant(format!(
+                        "an earlier change moving the carriers of :{name} is still being \
+                         certified; wait for it or cancel it"
+                    ))
+                } else {
+                    StoreError::PartsNotFolded {
+                        label,
+                        name: name.clone(),
+                    }
+                });
             }
             let gained = indexes.allocate_generation_txn(txn)?;
             let retired = indexes.allocate_generation_txn(txn)?;

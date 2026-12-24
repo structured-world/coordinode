@@ -8,16 +8,20 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use coordinode_core::budget::QueryBudget;
+use coordinode_modality::{LocalIndexStore, PartState, SelectionPart, StoreError};
+
 use super::{Shared, panic_message};
 use crate::index::build::BackfillError;
 use crate::index::reconcile::Fold;
 
-/// The folds asked for and the ones done.
+/// Whether a fold is asked for and how far the folding is.
 #[derive(Default)]
 pub(super) struct FoldRequests {
     state: parking_lot::Mutex<State>,
-    /// Signalled, under `state`, when a pass ends and when the executor does.
-    ended: parking_lot::Condvar,
+    /// Signalled, under `state`, when a part is dropped, when a pass ends
+    /// and when the executor does.
+    moved: parking_lot::Condvar,
 }
 
 #[derive(Default)]
@@ -25,10 +29,11 @@ struct State {
     /// Whether an executor runs. It ends under the lock, having found
     /// nothing asked for since its last pass began, so no request is lost.
     running: bool,
-    /// The requests made, numbered from one.
-    asked: u64,
-    /// The requests answered: a pass begun after them has ended.
-    answered: u64,
+    /// Whether a pass was asked for since the last one began.
+    asked: bool,
+    /// Moves with every signal: a waiter that read the parts left before it
+    /// moved reads them again instead of parking.
+    progress: u64,
     /// Why the last pass left parts, when it did.
     left: Option<String>,
 }
@@ -38,22 +43,29 @@ impl FoldRequests {
     /// executor starts after this returns.
     pub(super) fn stop(&self) {
         let _state = self.state.lock();
-        self.ended.notify_all();
+        self.moved.notify_all();
+    }
+
+    /// Have every waiter look again at the parts left.
+    fn signal(&self, state: &mut State) {
+        state.progress += 1;
+        self.moved.notify_all();
     }
 }
 
+const STOPPING: &str = "the index build service is shutting down";
+
 impl Shared {
     /// Ask for every part a concluded change left to be folded, starting the
-    /// executor when none runs. Waits for nothing; the number returned is
-    /// what [`Self::await_folded`] waits for.
+    /// executor when none runs. Waits for nothing.
     ///
     /// # Errors
     ///
     /// The service is stopping, or the executor could not be started.
-    pub(super) fn request_fold(self: &Arc<Self>) -> Result<u64, String> {
+    pub(super) fn request_fold(self: &Arc<Self>) -> Result<(), String> {
         let mut state = self.folding.state.lock();
         if self.stopping.load(core::sync::atomic::Ordering::Acquire) {
-            return Err("the index build service is shutting down".into());
+            return Err(STOPPING.into());
         }
         if !state.running {
             let shared = Arc::clone(self);
@@ -64,32 +76,68 @@ impl Shared {
             state.running = true;
             self.keep_executor(executor);
         }
-        state.asked += 1;
-        Ok(state.asked)
+        state.asked = true;
+        Ok(())
     }
 
-    /// Wait until `until` for a pass begun after `request` was made to end.
+    /// Wait until `until` for the concluded parts `awaited` names to be
+    /// folded, asking for a pass when some are left: what the indexes keep
+    /// answers, never how a pass ended, which may have gone on to parts
+    /// nobody here waits for or failed on one.
+    ///
+    /// Returns `None` once none is left, otherwise why some may still be:
+    /// the last pass failed, the service is stopping, or `until` came first,
+    /// the fold then going on.
     ///
     /// # Errors
     ///
-    /// Why parts may still be left: the pass failed, the service is
-    /// stopping, or `until` came first, the fold then going on.
-    pub(super) fn await_folded(&self, request: u64, until: Instant) -> Result<(), String> {
-        let mut state = self.folding.state.lock();
+    /// The index catalog could not be read.
+    pub(super) fn await_parts_folded(
+        self: &Arc<Self>,
+        awaited: &dyn Fn(&SelectionPart) -> bool,
+        until: Instant,
+    ) -> Result<Option<String>, StoreError> {
+        let store = LocalIndexStore::new(self.env.engine());
+        let page_bytes = self.config.read().maintenance_page_bytes;
+        let mut requested = false;
         loop {
-            if state.answered >= request {
-                return state.left.clone().map_or(Ok(()), Err);
+            // Both before the parts are read: a part dropped after the read
+            // has moved the progress, and one dropped by the deadline is seen.
+            let seen = self.folding.state.lock().progress;
+            let late = Instant::now() >= until;
+            let left = store.definitions_with_part(
+                |p| p.state != PartState::Proposed && awaited(p),
+                &Arc::new(QueryBudget::new(page_bytes)),
+            )?;
+            if left.is_empty() {
+                return Ok(None);
             }
-            if !state.running || self.stopping.load(core::sync::atomic::Ordering::Acquire) {
-                return Err("the index build service is shutting down".into());
+            if !requested {
+                // Also takes up what a pass that ended with an error left.
+                if let Err(why) = self.request_fold() {
+                    return Ok(Some(why));
+                }
+                requested = true;
             }
-            let timed_out = coordinode_core::blocking::may_block(|| {
-                self.folding.ended.wait_until(&mut state, until)
-            })
-            .timed_out();
-            if timed_out && state.answered < request {
-                return Err("the fold goes on in the background".into());
+            let mut state = self.folding.state.lock();
+            if self.stopping.load(core::sync::atomic::Ordering::Acquire) {
+                return Ok(Some(STOPPING.into()));
             }
+            if late {
+                return Ok(Some("the fold goes on in the background".into()));
+            }
+            if state.progress != seen {
+                continue;
+            }
+            if !state.running {
+                // The pass asked for is over, and the parts were read after it.
+                return Ok(Some(state.left.clone().unwrap_or_else(|| {
+                    "the fold ended with parts concluded since".into()
+                })));
+            }
+            coordinode_core::blocking::may_block(|| {
+                self.folding.moved.wait_until(&mut state, until)
+            });
         }
     }
 
@@ -97,20 +145,17 @@ impl Shared {
     /// left or the service stops.
     fn fold_as_asked(&self) {
         let mut state = self.folding.state.lock();
-        while state.answered < state.asked
-            && !self.stopping.load(core::sync::atomic::Ordering::Acquire)
-        {
-            let asked = state.asked;
+        while state.asked && !self.stopping.load(core::sync::atomic::Ordering::Acquire) {
+            state.asked = false;
             let left = parking_lot::MutexGuard::unlocked(&mut state, || {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.fold_parts()))
                     .unwrap_or_else(|panic| Some(panic_message(&*panic)))
             });
-            state.answered = asked;
             state.left = left;
-            self.folding.ended.notify_all();
+            self.folding.signal(&mut state);
         }
         state.running = false;
-        self.folding.ended.notify_all();
+        self.folding.signal(&mut state);
     }
 
     /// Fold every part a concluded change left. Returns what stopped it,
@@ -126,6 +171,7 @@ impl Shared {
             oracle: env.oracle(),
             stop: Some(&self.stopping),
             registry: Some(env.registry()),
+            dropped: Some(&|| self.folding.signal(&mut self.folding.state.lock())),
             page: config.fold_page,
             page_bytes: config.maintenance_page_bytes,
         }

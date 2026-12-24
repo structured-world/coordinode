@@ -110,18 +110,18 @@ impl IndexBuildService {
                     refresh_lookup(env, generation, page_bytes).map_err(text)?;
                     let wait = self.shared.config.read().older_transactions_wait;
                     let until = std::time::Instant::now() + wait;
-                    return self
+                    let left = self
                         .shared
-                        .request_fold()
-                        .and_then(|request| self.shared.await_folded(request, until))
-                        .map(|()| true)
-                        .map_err(|why| {
-                            format!(
-                                "the certification {} is cancelled, and what it kept apart in \
-                                 the indexes is not folded back yet: {why}",
-                                generation.as_raw()
-                            )
-                        });
+                        .await_parts_folded(&|p| p.operation == generation, until)
+                        .map_err(text)?;
+                    return match left {
+                        None => Ok(true),
+                        Some(why) => Err(format!(
+                            "the certification {} is cancelled, and what it kept apart in the \
+                             indexes is not folded back yet: {why}",
+                            generation.as_raw()
+                        )),
+                    };
                 }
                 Err(e) if is_contention(&e) => continue,
                 Err(e) => return Err(e.to_string()),

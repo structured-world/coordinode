@@ -24680,7 +24680,7 @@ fn execute_alter_node_type_implies(
     use coordinode_core::schema::definition::LabelCandidate;
     use coordinode_modality::{
         IndexStore as _, LabelCertificationRecord, LocalIndexStore, LocalSchemaStore,
-        SchemaStore as _, StoreError,
+        SchemaStore as _,
     };
     let builds = ctx.index_builds.ok_or_else(|| {
         ExecutionError::Unsupported(
@@ -24693,95 +24693,102 @@ fn execute_alter_node_type_implies(
             wanted.push(implied.clone());
         }
     }
+    // One end for all the statement waits for: the fold of an earlier change
+    // it overlaps, then its own proof.
+    let until = builds.statement_deadline()?;
     // The labels it comes to imply are bound before the admission reads them.
     for implied in &wanted {
         ctx.bind_label(implied)?;
     }
-    // Read, not held: the catalog commit below checks the revision read is
-    // still the one in force.
-    let Some(current) = ctx.load_current_label_schema(label)? else {
-        return Err(ExecutionError::CatalogRefused(format!(
-            "label :{label} is not declared; CREATE NODE TYPE declares what it implies"
-        )));
-    };
-    if current.is_auxiliary() {
-        return Err(ExecutionError::CatalogRefused(format!(
-            ":{label} is an auxiliary label, which implies nothing"
-        )));
-    }
-    if current.candidate().is_some() {
-        return Err(ExecutionError::CatalogRefused(format!(
-            "the definition of :{label} is still being certified; wait for it or cancel it \
-             before changing what it implies"
-        )));
-    }
     let implies_row =
         |labels: &[String]| Value::Array(labels.iter().cloned().map(Value::String).collect());
-    if current.implies() == wanted.as_slice() {
-        let mut row = Row::new();
-        row.insert("label".to_string(), Value::String(label.to_string()));
-        row.insert("implies".to_string(), implies_row(current.implies()));
-        row.insert("changed".to_string(), Value::Bool(false));
-        row.insert("operation".to_string(), Value::Null);
-        ctx.sync_for_answer()?;
-        return Ok(vec![row]);
-    }
-    // What the type would declare once in force: its properties must still
-    // cover every label it implies, and the implication may reach neither
-    // itself nor an auxiliary label.
-    let mut proposed = current.clone();
-    proposed.set_implies(wanted.clone());
-    ctx.sync_txn_state();
-    crate::executor::label_kinds::admit_label_kind(
-        ctx.engine,
-        &mut ctx.txn,
-        &proposed,
-        false,
-        &|_| None,
-    )?;
-
-    // The labels whose carriers the change moves: those the type comes to
-    // carry and those it stops carrying. Its descendants move with it, by
-    // the same labels. Every other label's postings and entries stay put.
-    let affected = implication_delta(label, current.implies(), &wanted, ctx)?;
-    let read_revision = current.schema_revision;
-    let mut next = current;
-    next.schema_revision = next_revision(&next)?;
     let engine = ctx.engine;
-    let mut operation = None;
-    let committed = ctx.commit_catalog_change_at(CatalogSync::AtAnswer, |txn| {
-        let store = LocalSchemaStore::new(engine);
-        let in_force = store.load_label_for_update_txn(txn, label)?;
-        if in_force.map(|s| s.schema_revision) != Some(read_revision) {
-            return Err(StoreError::Invariant(format!(
-                "the schema of :{label} changed while its implication was being changed; retry \
-                 the statement"
-            )));
-        }
-        let indexes = LocalIndexStore::new(engine);
-        let op = indexes.allocate_generation_txn(txn)?;
-        crate::index::reconcile::propose_parts_txn(engine, txn, op, &affected)?;
-        // The facts stay in force; the candidate is the implication.
-        next.set_candidate(LabelCandidate {
-            properties: next.properties.clone(),
-            mode: next.mode,
-            implies: Some(wanted.clone()),
-            operation: op,
+    // Everything the change rests on is read in the catalog transaction that
+    // makes it, never at the statement's own view: that one may stand below
+    // an earlier change this one follows, and inside an interactive
+    // transaction it does not move.
+    let (next, affected, operation) = loop {
+        let mut unchanged = None;
+        let mut staged = None;
+        let committed = ctx.commit_catalog_change_at(CatalogSync::AtAnswer, |txn| {
+            let store = LocalSchemaStore::new(engine);
+            let Some(mut next) = store.load_label_for_update_txn(txn, label)? else {
+                return Err(ExecutionError::CatalogRefused(format!(
+                    "label :{label} is not declared; CREATE NODE TYPE declares what it implies"
+                )));
+            };
+            if next.is_auxiliary() {
+                return Err(ExecutionError::CatalogRefused(format!(
+                    ":{label} is an auxiliary label, which implies nothing"
+                )));
+            }
+            if next.candidate().is_some() {
+                return Err(ExecutionError::CatalogRefused(format!(
+                    "the definition of :{label} is still being certified; wait for it or cancel \
+                     it before changing what it implies"
+                )));
+            }
+            if next.implies() == wanted.as_slice() {
+                unchanged = Some(next);
+                return Err(ExecutionError::CatalogRefused(format!(
+                    ":{label} already implies this"
+                )));
+            }
+            // What the type would declare once in force: its properties must
+            // still cover every label it implies, and the implication may
+            // reach neither itself nor an auxiliary label.
+            let mut proposed = next.clone();
+            proposed.set_implies(wanted.clone());
+            crate::executor::label_kinds::admit_label_kind(engine, txn, &proposed, false, &|_| {
+                None
+            })?;
+            // The labels whose carriers the change moves: those the type
+            // comes to carry and those it stops carrying. Its descendants
+            // move with it, by the same labels. Every other label's postings
+            // and entries stay put.
+            let affected = implication_delta(&store, txn, label, next.implies(), &wanted)?;
+            let indexes = LocalIndexStore::new(engine);
+            let op = indexes.allocate_generation_txn(txn)?;
+            crate::index::reconcile::propose_parts_txn(engine, txn, op, &affected)?;
+            // The facts stay in force; the candidate is the implication.
+            next.schema_revision = next_revision(&next)?;
+            next.set_candidate(LabelCandidate {
+                properties: next.properties.clone(),
+                mode: next.mode,
+                implies: Some(wanted.clone()),
+                operation: op,
+            });
+            store.publish_candidate_txn(txn, &next)?;
+            indexes.put_certification_txn(
+                txn,
+                &LabelCertificationRecord::accepted(op, vec![label.to_string()]),
+                None,
+            )?;
+            staged = Some((next, affected, op));
+            Ok(())
         });
-        store.publish_candidate_txn(txn, &next)?;
-        indexes.put_certification_txn(
-            txn,
-            &LabelCertificationRecord::accepted(op, vec![label.to_string()]),
-            None,
-        )?;
-        operation = Some(op);
-        Ok::<(), StoreError>(())
-    });
-    ctx.forget_label_schema(label);
-    committed?;
-    let operation = operation.ok_or_else(|| {
-        ExecutionError::Unsupported("the implication change staged no certification".into())
-    })?;
+        ctx.forget_label_schema(label);
+        if let Some(current) = unchanged {
+            let mut row = Row::new();
+            row.insert("label".to_string(), Value::String(label.to_string()));
+            row.insert("implies".to_string(), implies_row(current.implies()));
+            row.insert("changed".to_string(), Value::Bool(false));
+            row.insert("operation".to_string(), Value::Null);
+            ctx.sync_for_answer()?;
+            return Ok(vec![row]);
+        }
+        match (committed, staged) {
+            (Ok(()), Some(staged)) => break staged,
+            (Ok(()), None) => {
+                return Err(ExecutionError::Unsupported(
+                    "the implication change staged no certification".into(),
+                ));
+            }
+            // Nothing of the attempt is left: its transaction ended with the
+            // refusal, and the next one reads the catalog anew.
+            (Err(refused), _) => builds.outwait_fold(refused, until)?,
+        }
+    };
     // This member's writers maintain the lookup and the indexes as they now
     // stand, with the parts proposed; others pick them up as they apply the
     // commit.
@@ -24796,7 +24803,7 @@ fn execute_alter_node_type_implies(
     builds
         .submit_certification(operation)
         .map_err(ExecutionError::Unsupported)?;
-    let outcome = builds.wait(operation, Some(builds.config().statement_wait))?;
+    let outcome = builds.wait_until(operation, Some(until))?;
     ctx.forget_label_schema(label);
     let mut row = Row::new();
     row.insert("label".to_string(), Value::String(label.to_string()));
@@ -24839,42 +24846,43 @@ fn execute_alter_node_type_implies(
 /// The labels type `label` carries through one of `before` (what it implies
 /// now) and `after` (what it is to imply) but not the other, with their
 /// names, in identity order: the labels whose carriers a change of its
-/// implication moves. Each implied label brings its own closure.
+/// implication moves. Each implied label brings its own closure, read in
+/// `txn`, so a change of any of them committed meanwhile refuses the commit.
 fn implication_delta(
+    store: &coordinode_modality::LocalSchemaStore<'_>,
+    txn: &mut coordinode_storage::engine::transaction::Transaction<'_>,
     label: &str,
     before: &[String],
     after: &[String],
-    ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<(LabelId, String)>, ExecutionError> {
-    let mut closure = |implies: &[String]| -> Result<Vec<LabelId>, ExecutionError> {
-        let mut carried = Vec::new();
-        for name in implies {
-            let Some(id) = ctx.label_id(name)? else {
-                return Err(ExecutionError::CatalogRefused(format!(
-                    ":{label} would imply :{name}, which has no identity"
-                )));
-            };
-            for implied in ctx.carried_labels(&[id])? {
-                if !carried.contains(&implied) {
-                    carried.push(implied);
-                }
+    use coordinode_modality::SchemaStore as _;
+    use std::collections::BTreeSet;
+    let mut closure = |implies: &[String]| -> Result<BTreeSet<String>, ExecutionError> {
+        let mut reached = BTreeSet::new();
+        let mut pending = implies.to_vec();
+        while let Some(name) = pending.pop() {
+            if reached.contains(&name) {
+                continue;
             }
+            if let Some(schema) = store.load_label_txn(txn, &name)? {
+                pending.extend_from_slice(schema.implies());
+            }
+            reached.insert(name);
         }
-        Ok(carried)
+        Ok(reached)
     };
     let before = closure(before)?;
     let after = closure(after)?;
-    let mut moved: Vec<LabelId> = before
-        .iter()
-        .filter(|l| !after.contains(l))
-        .chain(after.iter().filter(|l| !before.contains(l)))
-        .copied()
-        .collect();
-    moved.sort_unstable();
-    let mut named = Vec::with_capacity(moved.len());
-    for id in moved {
-        named.push((id, ctx.label_name(id)?.to_string()));
+    let mut named = Vec::new();
+    for name in before.symmetric_difference(&after) {
+        let Some(id) = store.label_id_txn(txn, name)? else {
+            return Err(ExecutionError::CatalogRefused(format!(
+                ":{label} would imply :{name}, which has no identity"
+            )));
+        };
+        named.push((id, name.clone()));
     }
+    named.sort_unstable_by_key(|(id, _)| *id);
     Ok(named)
 }
 

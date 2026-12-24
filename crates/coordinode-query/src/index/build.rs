@@ -423,7 +423,7 @@ impl<'a> Backfill<'a> {
             Some(until),
             self.stop.unwrap_or(&NEVER_STOPPED),
         ) {
-            Ok(()) => Ok(()),
+            Ok(_) => Ok(()),
             Err(AwaitEnd::Stopped) => Err(BackfillError::Stopped),
             Err(AwaitEnd::TimedOut(_)) => Err(BackfillError::Contended),
         }
@@ -448,7 +448,7 @@ impl<'a> Backfill<'a> {
             Some(deadline),
             self.stop.unwrap_or(&NEVER_STOPPED),
         ) {
-            Ok(()) => Ok(()),
+            Ok(_) => Ok(()),
             Err(AwaitEnd::Stopped) => Err(BackfillError::Stopped),
             Err(AwaitEnd::TimedOut(_)) => Err(BackfillError::EarlierCommitInFlight),
         }

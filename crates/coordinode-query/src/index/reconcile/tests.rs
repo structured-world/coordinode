@@ -85,7 +85,9 @@ fn a_change_waits_for_the_previous_one_to_be_folded() {
     );
 
     match refused {
-        Err(StoreError::Invariant(why)) => assert!(why.contains("not folded"), "{why}"),
+        Err(StoreError::PartsNotFolded { label, name }) => {
+            assert_eq!((label, name.as_str()), (thing, "Thing"));
+        }
         other => panic!("the second change was admitted beside unfolded parts: {other:?}"),
     }
 }
@@ -215,6 +217,7 @@ impl Unfolded {
             oracle: Some(&self.oracle),
             stop,
             registry: None,
+            dropped: None,
             page: 16,
             page_bytes: 1 << 20,
         }

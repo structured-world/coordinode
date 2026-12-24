@@ -625,7 +625,7 @@ impl PendingCommits {
     /// one proven to change nothing the scan reads ([`NodeScan`]). `stop` is
     /// read under the lock the waiter parks on, before it parks and each
     /// time it wakes, so a [`Self::wake_waiters`] after setting it is never
-    /// missed.
+    /// missed. Returns whether there was a commit to wait for.
     pub fn await_scan_complete_at(
         &self,
         ts: u64,
@@ -633,15 +633,17 @@ impl PendingCommits {
         scan: NodeScan<'_>,
         deadline: Option<Instant>,
         stop: &core::sync::atomic::AtomicBool,
-    ) -> Result<(), AwaitEnd> {
+    ) -> Result<bool, AwaitEnd> {
+        let mut waited = false;
         let mut table = self.inner.lock();
         loop {
             if stop.load(core::sync::atomic::Ordering::Acquire) {
                 return Err(AwaitEnd::Stopped);
             }
             let Some(blocking) = Self::first_for_scan(&table, ts, scope, scan) else {
-                return Ok(());
+                return Ok(waited);
             };
+            waited = true;
             let Some(deadline) = deadline else {
                 self.finished.wait(&mut table);
                 continue;

@@ -668,6 +668,15 @@ pub struct IndexBuildService {
     shared: Arc<Shared>,
 }
 
+/// The end of a wait of `wait` starting now.
+fn end_of_wait(wait: Duration) -> Result<Instant, StoreError> {
+    Instant::now().checked_add(wait).ok_or_else(|| {
+        StoreError::Invariant(format!(
+            "a wait of {wait:?} ends past what the clock can represent"
+        ))
+    })
+}
+
 impl IndexBuildService {
     /// A service running builds over `env` as `config` says.
     pub fn new(env: Arc<dyn BuildEnvironment>, config: IndexBuildConfig) -> Self {
@@ -874,16 +883,66 @@ impl IndexBuildService {
         generation: GenerationId,
         timeout: Option<Duration>,
     ) -> Result<Option<IndexBuildOutcome>, StoreError> {
-        let deadline = timeout
-            .map(|t| {
-                Instant::now().checked_add(t).ok_or_else(|| {
-                    StoreError::Invariant(format!(
-                        "a wait of {t:?} ends past what the clock can represent"
-                    ))
-                })
-            })
-            .transpose()?;
+        let deadline = timeout.map(end_of_wait).transpose()?;
         self.wait_until(generation, deadline)
+    }
+
+    /// When the wait of a statement starting now ends
+    /// ([`IndexBuildConfig::statement_wait`]): one end for everything the
+    /// statement waits for.
+    ///
+    /// # Errors
+    ///
+    /// A configured wait whose end the clock cannot represent.
+    pub fn statement_deadline(&self) -> Result<Instant, StoreError> {
+        end_of_wait(self.config().statement_wait)
+    }
+
+    /// What a change of the catalog does when `refused`: overlapping an
+    /// earlier change whose parts are not folded back yet, it waits for them
+    /// until `until` and is made again (`Ok`) on a new transaction, the
+    /// refused one ended before this call.
+    ///
+    /// # Errors
+    ///
+    /// `refused` itself, when it is any other refusal or the parts were not
+    /// folded back by `until`; the index catalog could not be read.
+    pub fn outwait_fold(
+        &self,
+        refused: crate::executor::runner::ExecutionError,
+        until: Instant,
+    ) -> Result<(), crate::executor::runner::ExecutionError> {
+        use crate::executor::runner::ExecutionError;
+        let ExecutionError::Modality(StoreError::PartsNotFolded { label, .. }) = &refused else {
+            return Err(refused);
+        };
+        match self.await_label_folded(*label, until)? {
+            None => Ok(()),
+            Some(why) => {
+                tracing::info!(%refused, %why, "a change stopped waiting for an earlier one");
+                Err(refused)
+            }
+        }
+    }
+
+    /// Wait until `until` for the parts concluded changes keep for `label`
+    /// in any index to be folded back, asking for the fold when none is
+    /// under way. Parts of other labels are not waited for.
+    ///
+    /// Returns `None` once none is left, otherwise why some may still be:
+    /// the fold failed, the service is stopping, or `until` came first, the
+    /// fold then going on.
+    ///
+    /// # Errors
+    ///
+    /// The index catalog could not be read.
+    fn await_label_folded(
+        &self,
+        label: coordinode_core::schema::label_id::LabelId,
+        until: Instant,
+    ) -> Result<Option<String>, StoreError> {
+        self.shared
+            .await_parts_folded(&|part| part.label == label, until)
     }
 
     /// [`Self::wait`] up to `deadline` (`None`: until it has an outcome), a
