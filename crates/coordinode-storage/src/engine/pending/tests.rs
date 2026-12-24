@@ -387,7 +387,7 @@ fn a_landed_commit_holds_nothing_back_while_its_caller_waits() {
     // A task waiting for the unrelated commit, registered now.
     let woken = Arc::new(WakeCount::default());
     let waker = std::task::Waker::from(Arc::clone(&woken));
-    let mut waiting = Box::pin(pending.complete_at(30, ViewScope::Deployment));
+    let mut waiting = std::pin::pin!(pending.complete_at(30, ViewScope::Deployment));
     let polled = waiting
         .as_mut()
         .poll(&mut std::task::Context::from_waker(&waker));
@@ -998,7 +998,7 @@ fn a_commit_left_to_the_log_holds_until_its_entry_applies() {
 
     let woken = Arc::new(WakeCount::default());
     let waker = std::task::Waker::from(Arc::clone(&woken));
-    let mut waiting = Box::pin(pending.complete_at(10, ViewScope::Deployment));
+    let mut waiting = std::pin::pin!(pending.complete_at(10, ViewScope::Deployment));
     let polled = waiting
         .as_mut()
         .poll(&mut std::task::Context::from_waker(&waker));
