@@ -311,6 +311,182 @@ fn a_change_follows_one_whose_fold_was_held_back() {
     assert_eq!(count(&mut db, "MATCH (n:Thing) RETURN n"), 1);
 }
 
+/// A commit in flight, admitted between the proof of the next change and the
+/// write that puts it in force: it holds the fold of that change back.
+struct Held {
+    end: std::sync::mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Held {
+    /// Run `change` with the commit admitted under its conclusion.
+    fn under(db: &Database, change: &str) -> Self {
+        use std::sync::mpsc::channel;
+
+        let engine = db.engine_shared();
+        let (hold, held) = channel();
+        *coordinode_query::index::lifecycle::AFTER_PROOF.lock() = Some(Box::new(move || {
+            let (admitted, admission) = channel();
+            let (end, ended) = channel::<()>();
+            let thread = std::thread::spawn(move || {
+                let oracle = engine.oracle().expect("oracle");
+                let (_, held) = engine
+                    .pending_commits()
+                    .admit_allocated(|| oracle.next().as_raw(), Vec::new(), Vec::new(), None)
+                    .expect("hold a commit in flight");
+                admitted.send(()).expect("the test waits for it");
+                // A test that failed ends it too.
+                ended.recv().unwrap_or_default();
+                drop(held);
+            });
+            admission.recv().expect("the commit is admitted");
+            hold.send(Self { end, thread }).expect("the test takes it");
+        }));
+        let rows = run(db, change).expect(change);
+        assert_eq!(rows[0].get("operation"), Some(&Value::Null), "{rows:?}");
+        let held = held.recv().expect("the commit in flight");
+        assert!(!folded(db), "the commit in flight holds the fold back");
+        held
+    }
+
+    fn end(self) {
+        self.end.send(()).expect("the holder waits");
+        self.thread.join().expect("the commit ends");
+    }
+}
+
+/// Run `query` on a handle other statements use at the same time.
+fn run(
+    db: &Database,
+    query: &str,
+) -> Result<Vec<coordinode_query::executor::row::Row>, coordinode_embed::DatabaseError> {
+    db.execute_cypher_shared(query, None, None, None, None)
+        .map(|answered| answered.rows)
+}
+
+/// A change of the same label made while the fold of the one before is held
+/// back waits for it and is made at its one run, by the same type or by
+/// another; a change that shares nothing with it is made meanwhile.
+/// Bug prevented: two changes in a row failed or not by whether a commit was
+/// in flight between them, and the client had to repeat the second.
+#[test]
+fn a_change_waits_for_the_fold_it_overlaps() {
+    for second in [
+        "ALTER NODE TYPE Task SET IMPLIES ()",
+        "ALTER NODE TYPE Chore SET IMPLIES (Thing)",
+    ] {
+        let mut db = things();
+        for setup in [
+            "CREATE NODE TYPE Chore WITH (title: STRING)",
+            "CREATE (:Task {title: 'x'}), (:Thing {title: 'y'}), (:Chore {title: 'z'})",
+        ] {
+            db.execute_cypher(setup).expect(setup);
+        }
+        let held = Held::under(&db, "ALTER NODE TYPE Task SET IMPLIES (Thing)");
+
+        let changed = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| run(&db, second));
+            run(&db, "CREATE NODE TYPE Unrelated IMPLIES (Activity)")
+                .expect("a change that shares nothing");
+            run(&db, "CREATE (:Unrelated)").expect("its node");
+            assert!(!folded(&db), "the fold is still held back");
+            held.end();
+            waiting.join().expect("the statement ends")
+        });
+
+        let rows = changed.unwrap_or_else(|e| panic!("{second}: {e}"));
+        assert_eq!(rows[0].get("changed"), Some(&Value::Bool(true)), "{rows:?}");
+        assert_eq!(rows[0].get("operation"), Some(&Value::Null), "{rows:?}");
+        await_folded_after(&db, second);
+        let things = if second.contains("Chore") { 3 } else { 1 };
+        assert_eq!(count(&mut db, "MATCH (n:Thing) RETURN n"), things);
+    }
+}
+
+/// A change whose wait ends before the fold it overlaps answers the refusal,
+/// with nothing of it in the catalog; the same statement is made once the
+/// fold has gone through.
+#[test]
+fn a_change_outwaiting_the_fold_it_overlaps_is_refused() {
+    let wait = std::time::Duration::from_millis(200);
+    let mut db = things();
+    db.execute_cypher("CREATE NODE TYPE Chore WITH (title: STRING)")
+        .expect("type");
+    let held = Held::under(&db, "ALTER NODE TYPE Task SET IMPLIES (Thing)");
+    let config = db.index_build_config();
+    db.set_index_build_config(coordinode_query::index::IndexBuildConfig {
+        statement_wait: wait,
+        ..config
+    });
+
+    let begun = std::time::Instant::now();
+    let why = refused(&mut db, "ALTER NODE TYPE Chore SET IMPLIES (Thing)");
+    assert!(why.contains(":Thing is not folded yet"), "{why}");
+    assert!(begun.elapsed() >= wait, "it did not wait");
+    let chore = db.label_schemas().expect("schemas");
+    let chore = chore.iter().find(|s| s.name == "Chore").expect("Chore");
+    assert!(chore.implies().is_empty() && chore.candidate().is_none());
+
+    held.end();
+    db.set_index_build_config(config);
+    db.execute_cypher("ALTER NODE TYPE Chore SET IMPLIES (Thing)")
+        .expect("made once the fold went through");
+}
+
+/// A change overlapping one that is still being proved is refused at once:
+/// how long a proof takes is not bounded by the statement.
+#[test]
+fn a_change_overlapping_one_being_proved_is_refused_at_once() {
+    let mut db = things();
+    db.execute_cypher("CREATE NODE TYPE Chore WITH (title: STRING)")
+        .expect("type");
+    let config = db.index_build_config();
+    db.set_index_build_config(coordinode_query::index::IndexBuildConfig {
+        statement_wait: std::time::Duration::from_millis(50),
+        ..config
+    });
+    let (proved, go_on) = std::sync::mpsc::channel::<()>();
+    *coordinode_query::index::lifecycle::AFTER_PROOF.lock() = Some(Box::new(move || {
+        go_on.recv().unwrap_or_default();
+    }));
+    db.execute_cypher("ALTER NODE TYPE Task SET IMPLIES (Thing)")
+        .expect("outwaited");
+    db.set_index_build_config(config);
+
+    let begun = std::time::Instant::now();
+    refused(&mut db, "ALTER NODE TYPE Chore SET IMPLIES (Thing)");
+    assert!(
+        begun.elapsed() < config.statement_wait / 2,
+        "waited for the proof: {:?}",
+        begun.elapsed()
+    );
+    proved.send(()).expect("the proof stands");
+}
+
+/// A fold that ended without folding everything, with no later change or open
+/// to ask for it, is taken up by the change it stands in the way of.
+/// Bug prevented: the parts were left and every overlapping change refused.
+#[test]
+fn a_change_resumes_the_fold_it_overlaps() {
+    let mut db = things();
+    db.execute_cypher("CREATE NODE TYPE Chore WITH (title: STRING)")
+        .expect("type");
+    let (stopped, at_stop) = std::sync::mpsc::channel();
+    *coordinode_query::index::lifecycle::AFTER_FOLD_STEP.lock() = Some(Box::new(move |_| {
+        stopped.send(()).unwrap_or_default();
+        true
+    }));
+    db.execute_cypher("ALTER NODE TYPE Task SET IMPLIES (Thing)")
+        .expect("alter");
+    at_stop.recv().expect("the fold stopped");
+    *coordinode_query::index::lifecycle::AFTER_FOLD_STEP.lock() = None;
+    assert!(!folded(&db), "a part is left");
+
+    db.execute_cypher("ALTER NODE TYPE Chore SET IMPLIES (Thing)")
+        .expect("the overlapping change");
+    await_folded(&db);
+}
+
 /// The label counters answer every count exactly, as a scan of the label
 /// does, at each transition a label's carriers go through: a type coming to
 /// imply a label (checked while its parts are still kept apart, then after

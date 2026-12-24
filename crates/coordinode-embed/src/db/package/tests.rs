@@ -1895,6 +1895,75 @@ fn a_publication_retried_under_its_operation_answers_with_its_outcome() {
     );
 }
 
+/// A publication overlapping a change whose fold a commit in flight holds
+/// back waits for it and commits once, under its one operation; what it
+/// proves is not waited for.
+/// Bug prevented: it was refused, or not, by whether a commit was in flight.
+#[test]
+fn a_publication_waits_for_the_fold_it_overlaps() {
+    use crate::operation::{IssuerId, OperationOutcome};
+    use std::sync::mpsc::channel;
+
+    let (mut db, _dir) = open();
+    for ddl in [
+        "CREATE NODE TYPE Thing WITH (title: STRING)",
+        "CREATE NODE TYPE Task WITH (title: STRING)",
+        "CREATE NODE TYPE Chore WITH (title: STRING)",
+    ] {
+        db.execute_cypher(ddl).expect(ddl);
+    }
+    let engine = db.engine_shared();
+    let (admitted, admission) = channel();
+    let (end, ended) = channel::<()>();
+    *coordinode_query::index::lifecycle::AFTER_PROOF.lock() = Some(Box::new(move || {
+        std::thread::spawn(move || {
+            let oracle = engine.oracle().expect("oracle");
+            let (_, held) = engine
+                .pending_commits()
+                .admit_allocated(|| oracle.next().as_raw(), Vec::new(), Vec::new(), None)
+                .expect("hold a commit in flight");
+            admitted.send(()).expect("the proof waits for it");
+            ended.recv().unwrap_or_default();
+            drop(held);
+        });
+        admission.recv().expect("the commit is admitted");
+    }));
+    db.execute_cypher("ALTER NODE TYPE Task SET IMPLIES (Thing)")
+        .expect("alter");
+
+    let issuer = db.enroll_issuer(IssuerId([0x42; 16])).expect("enroll");
+    let descriptor = issuer.next().expect("descriptor");
+    let mut chore = user_named(&db, "Chore");
+    let expected_revision = chore.schema_revision;
+    chore.set_implies(vec!["Thing".into()]);
+    let change = SchemaPackage {
+        labels: vec![LabelDeclaration {
+            schema: chore,
+            intent: Intent::Change { expected_revision },
+        }],
+        ..SchemaPackage::default()
+    };
+    let published = std::thread::scope(|scope| {
+        let publishing = scope.spawn(|| db.publish_schema_as(change.clone(), &descriptor));
+        db.publish_schema(package()).expect("shares nothing");
+        end.send(()).expect("the commit is in flight");
+        publishing.join().expect("the publication ends")
+    })
+    .expect("publish");
+    assert!(published.committed);
+    db.await_schema(&published, WAIT).expect("await");
+    assert_eq!(user_named(&db, "Chore").implies(), ["Thing"]);
+
+    match db.publish_schema_as(change, &descriptor) {
+        Err(DatabaseError::OperationSettled {
+            outcome: OperationOutcome::Committed { .. },
+            intent_differs: false,
+            ..
+        }) => {}
+        other => panic!("published again: {other:?}"),
+    }
+}
+
 /// Equal packages published at once converge on one set of objects: each
 /// call either publishes, keeps what the other published, or meets a
 /// retriable conflict; the catalog ends with one label, one constraint

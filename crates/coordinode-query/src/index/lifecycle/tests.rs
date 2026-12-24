@@ -1609,6 +1609,60 @@ fn a_cancellation_does_not_claim_a_fold_it_outwaited() {
     builds.shutdown();
 }
 
+/// A cancellation answers for its own parts: they are folded, and the pass
+/// that folded them ends with an error of what it went on to.
+/// Bug prevented: the answer was the whole pass's, so a cancellation done in
+/// full was reported as not folded.
+#[test]
+fn a_cancellation_answers_for_its_own_parts_only() {
+    let env = env();
+    let change = Concluding::over(&env);
+    let builds = env.service_with(IndexBuildConfig::default());
+    let mut own = 2;
+    *AFTER_FOLD_STEP.lock() = Some(Box::new(move |emptied| {
+        own -= u32::from(emptied);
+        own == 0
+    }));
+
+    let answered = builds.cancel(change.operation);
+    *AFTER_FOLD_STEP.lock() = None;
+
+    assert_eq!(answered, Ok(true));
+    assert_eq!(change.parts(), []);
+    builds.shutdown();
+}
+
+/// A cancellation answers once its own parts are folded, the pass that folded
+/// them still going on.
+/// Bug prevented: it waited for the end of the pass over every index, or
+/// said its parts were not folded when that took longer than its wait.
+#[test]
+fn a_cancellation_does_not_wait_for_the_rest_of_the_pass() {
+    let env = env();
+    let change = Concluding::over(&env);
+    let builds = env.service_with(IndexBuildConfig {
+        older_transactions_wait: Duration::from_secs(2),
+        ..IndexBuildConfig::default()
+    });
+    let (end, ended) = std::sync::mpsc::channel::<()>();
+    let mut own = 2;
+    *AFTER_FOLD_STEP.lock() = Some(Box::new(move |emptied| {
+        own -= u32::from(emptied);
+        if own == 0 {
+            // The pass stands here until the test lets it go on, or ends.
+            ended.recv().unwrap_or_default();
+        }
+        own == 0
+    }));
+
+    let answered = builds.cancel(change.operation);
+    end.send(()).expect("the pass still stands");
+
+    assert_eq!(answered, Ok(true));
+    assert_eq!(change.parts(), []);
+    builds.shutdown();
+}
+
 /// An open does not wait for the commit that holds back the parts a change
 /// left before the last close: they are folded once it ends. A close
 /// meanwhile ends the fold and leaves them whole for the next open.

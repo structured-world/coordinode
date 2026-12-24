@@ -176,11 +176,39 @@ impl Unfolded {
             .selection
     }
 
+    /// Write the definition again as it stands, above every commit admitted
+    /// so far.
+    fn rewrite(&self) {
+        let indexes = LocalIndexStore::new(&self.engine);
+        let mut txn = Transaction::begin(&self.engine, Some(&self.oracle), self.oracle.next());
+        let (lookup, version) = indexes
+            .definition_versioned(self.lookup.id)
+            .expect("read")
+            .expect("the lookup");
+        indexes
+            .build_on_definition_txn(&mut txn, lookup.id, version)
+            .expect("build on it");
+        indexes
+            .put_definition_txn(&mut txn, &lookup)
+            .expect("write it again");
+        commit(&mut txn).expect("commit the definition");
+    }
+
     /// Fold every part, telling `refused` of each commit that did not land.
     fn fold(
         &self,
         stop: Option<&core::sync::atomic::AtomicBool>,
         refused: &parking_lot::Mutex<Vec<Refused>>,
+    ) -> Result<u64, BackfillError> {
+        self.fold_meeting(stop, refused, &|| ())
+    }
+
+    /// [`Self::fold`] with `meanwhile` run before each commit of a step.
+    fn fold_meeting(
+        &self,
+        stop: Option<&core::sync::atomic::AtomicBool>,
+        refused: &parking_lot::Mutex<Vec<Refused>>,
+        meanwhile: &dyn Fn(),
     ) -> Result<u64, BackfillError> {
         Fold {
             engine: &self.engine,
@@ -192,6 +220,7 @@ impl Unfolded {
         }
         .run(&mut |txn| {
             let view = txn.snapshot();
+            meanwhile();
             commit(txn).inspect_err(|error| {
                 refused.lock().push(Refused {
                     view,
@@ -249,11 +278,13 @@ impl Holder {
         let (admitted, admission) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
             let [node_tree, _] = LocalNodeStore::row_trees(&engine);
+            // A key of its own: several may be in flight at once.
+            let key = oracle.next().as_raw().to_be_bytes().to_vec();
             let (at, held) = engine
                 .pending_commits()
                 .admit(
                     || oracle.next().as_raw(),
-                    vec![(node_tree, b"in flight".to_vec())],
+                    vec![(node_tree, key)],
                     Vec::new(),
                     effects,
                     AdmissionWait::Refuse,
@@ -312,6 +343,68 @@ fn a_fold_waits_for_the_commit_its_view_stays_below() {
     assert_eq!(folded.expect("folded"), 2);
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert_eq!(unfolded.parts(), []);
+}
+
+/// A fold refused more often than a step may meet conflicts, each time by a
+/// definition its view stays below for a commit in flight, waits each of them
+/// out and ends its work: what it waited for is no conflict it lost.
+/// Bug prevented: the refusals were counted before the wait, so the fold gave
+/// up on the sixty-fifth and the parts stayed.
+#[test]
+fn a_fold_outlasts_any_number_of_commits_its_view_stays_below() {
+    const ROUNDS: usize = 66;
+
+    let (unfolded, mut holder) = Unfolded::above(unknown);
+    let refused = parking_lot::Mutex::new(Vec::new());
+
+    let folded = std::thread::scope(|scope| {
+        let fold = scope.spawn(|| unfolded.fold(None, &refused));
+        for _ in 1..ROUNDS {
+            if !unfolded.waits(|| fold.is_finished()) {
+                break;
+            }
+            // The next one is in flight below the definition written again
+            // before the one waited for ends.
+            let next = Holder::start(
+                &unfolded.engine,
+                &unfolded.oracle,
+                unknown(&unfolded.engine),
+            );
+            unfolded.rewrite();
+            std::mem::replace(&mut holder, next).end();
+        }
+        unfolded.waits(|| fold.is_finished());
+        holder.end();
+        fold.join().expect("the fold ends")
+    });
+
+    let refused = refused.into_inner();
+    assert!(
+        folded.is_ok(),
+        "gave up after {} refusals: {folded:?}, parts {:?}",
+        refused.len(),
+        unfolded.parts()
+    );
+    assert_eq!(refused.len(), ROUNDS);
+    assert_eq!(unfolded.parts(), []);
+}
+
+/// A fold whose definition another writer keeps changing, with no commit in
+/// flight to wait for, gives up after a bounded number of refusals.
+#[test]
+fn a_fold_losing_to_a_writer_gives_up() {
+    let (unfolded, holder) = Unfolded::above(unknown);
+    holder.end();
+    let refused = parking_lot::Mutex::new(Vec::new());
+
+    let folded = unfolded.fold_meeting(None, &refused, &|| unfolded.rewrite());
+
+    assert!(
+        matches!(folded, Err(BackfillError::Contended)),
+        "{folded:?}"
+    );
+    assert_eq!(refused.into_inner().len(), 65);
+    assert_eq!(unfolded.parts().len(), 2);
 }
 
 /// A fold waiting for a commit in flight ends when the process closes, the
