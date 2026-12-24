@@ -680,10 +680,10 @@ impl PendingCommits {
     /// Wake every thread waiting for commits to finish, under the lock they
     /// park on: one that set a flag its waiters read
     /// ([`Self::await_scan_complete_at`]) before calling this is seen by each
-    /// of them.
-    pub fn wake_waiters(&self) {
+    /// of them. Returns how many were parked.
+    pub fn wake_waiters(&self) -> usize {
         let _table = self.inner.lock();
-        self.finished.notify_all();
+        self.finished.notify_all()
     }
 
     /// [`Self::await_complete_at`] for a task and a view of `scope`, holding

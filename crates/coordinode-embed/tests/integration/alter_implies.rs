@@ -255,6 +255,73 @@ fn a_concluded_change_is_folded_into_one_scope() {
     }
 }
 
+/// A change whose fold gave up below a commit in flight does not hold back a
+/// later change of the same label for good: once the commit has ended, the
+/// later change goes through without the database being opened again.
+/// Bug prevented: the parts left are folded only after some other change
+/// concludes, and a change of this label is refused before it could.
+#[test]
+fn a_change_follows_one_whose_fold_gave_up() {
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    let mut db = things();
+    db.execute_cypher("CREATE (:Task {title: 'x'}), (:Thing {title: 'y'})")
+        .expect("nodes");
+    db.set_index_build_config(coordinode_query::index::IndexBuildConfig {
+        older_transactions_wait: Duration::from_millis(50),
+        ..db.index_build_config()
+    });
+    // The commit is admitted before the change concludes, so below the write
+    // that puts its parts in force.
+    let engine = db.engine_shared();
+    let (admitted, admission) = channel();
+    let (end, ended) = channel::<()>();
+    let (concluded, conclusion) = channel();
+    *coordinode_query::index::lifecycle::AFTER_PROOF.lock() = Some(Box::new(move || {
+        let holder = std::thread::spawn(move || {
+            let oracle = engine.oracle().expect("oracle");
+            let (_, held) = engine
+                .pending_commits()
+                .admit_allocated(|| oracle.next().as_raw(), Vec::new(), Vec::new(), None)
+                .expect("hold a commit in flight");
+            admitted.send(()).expect("the test waits for it");
+            // A test that failed ends it too.
+            ended.recv().unwrap_or_default();
+            drop(held);
+        });
+        admission.recv().expect("the commit is admitted");
+        concluded.send(holder).expect("the test takes the holder");
+    }));
+    let (stopped, fold) = channel();
+    *coordinode_query::index::lifecycle::AFTER_CERTIFICATION.lock() = Some(Box::new(move || {
+        stopped.send(()).expect("the test waits for the fold");
+    }));
+
+    db.execute_cypher("ALTER NODE TYPE Task SET IMPLIES (Thing)")
+        .expect("the change is put in force");
+    let holder = conclusion.recv().expect("the holder");
+    fold.recv_timeout(PATIENCE).expect("the fold ends");
+    assert!(!folded(&db), "the commit in flight held the fold back");
+    end.send(()).expect("the holder waits");
+    holder.join().expect("the commit ends");
+
+    let deadline = Instant::now() + PATIENCE;
+    while let Err(error) = db.execute_cypher("ALTER NODE TYPE Task SET IMPLIES ()") {
+        let error = error.to_string();
+        assert!(error.contains("not folded"), "{error}");
+        assert!(
+            Instant::now() < deadline,
+            "still refused with no commit in flight: {error}; left {:?}",
+            unfolded(&db)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    await_folded(&db);
+    assert_eq!(count(&mut db, "MATCH (n:Thing) RETURN n"), 1);
+}
+
 /// The label counters answer every count exactly, as a scan of the label
 /// does, at each transition a label's carriers go through: a type coming to
 /// imply a label (checked while its parts are still kept apart, then after

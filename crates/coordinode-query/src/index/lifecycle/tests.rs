@@ -1411,6 +1411,56 @@ fn a_build_outwaited_by_an_older_transaction_fails() {
     );
 }
 
+/// A fold that outwaits the configured wait for a commit in flight leaves the
+/// parts of the change as they are, and the next call folds them once the
+/// commit has ended.
+#[test]
+fn a_fold_that_ran_out_of_time_goes_on_at_the_next_call() {
+    let env = env();
+    let store = LocalIndexStore::new(&env.engine);
+    let mut txn = env.begin();
+    let mut lookup = store
+        .publish_label_lookup_txn(&mut txn, IndexDescriptor::label_lookup())
+        .expect("publish the lookup")
+        .expect("a lookup");
+    commit(&mut txn).expect("commit the lookup");
+    drop(txn);
+    let label = env.label_id("Probe");
+    let (_, unknown) = env
+        .engine
+        .pending_commits()
+        .admit_allocated(
+            || env.oracle.as_ref().expect("an oracle").next().as_raw(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .expect("hold a commit of unknown effects");
+    let [change, gained, retired] = [1_000, 1_001, 1_002].map(GenerationId::from_raw);
+    lookup.propose_parts(label, change, gained, retired);
+    lookup.conclude_parts(change, coordinode_modality::PartState::InForce);
+    let mut txn = env.begin();
+    store
+        .put_definition_txn(&mut txn, &lookup)
+        .expect("record the parts");
+    commit(&mut txn).expect("commit the parts");
+    drop(txn);
+    let builds = env.service_with(IndexBuildConfig {
+        older_transactions_wait: Duration::from_millis(50),
+        ..IndexBuildConfig::default()
+    });
+    let parts = || {
+        let stored = store.load_definition(lookup.id).expect("load");
+        stored.expect("the lookup").selection
+    };
+
+    builds.resume().expect("the open does not fail");
+    assert_eq!(parts(), lookup.selection, "nothing is lost");
+    drop(unknown);
+    builds.resume().expect("the next call");
+    assert_eq!(parts(), []);
+}
+
 /// Raising the number of builds that run at once seats a waiting build
 /// without waiting for a running one to finish.
 #[test]
