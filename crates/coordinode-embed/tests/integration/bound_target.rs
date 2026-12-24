@@ -941,15 +941,16 @@ fn a_bound_node_is_checked_as_the_clause_finds_it() {
 #[test]
 fn a_later_pattern_reads_only_the_bound_node() {
     let mut db = Database::open_in_memory().expect("open");
+    // Related while they are alone: relating them reads every node there is.
+    let a = node(&mut db, "(n:Hub {k: 1})");
+    let b = node(&mut db, "(n:Spoke {k: 2})");
+    relate(&mut db, &a, "R {n: 7}", &b);
     let filler = ("fill", Value::String("x".repeat(8 << 10)));
     // 2 MB of nodes of each label under a limit of 1 MB.
     for label in ["Hub", "Spoke"] {
         let fill = format!("UNWIND range(1, 256) AS i CREATE (:{label} {{fill: $fill}})");
         run(&mut db, &fill, std::slice::from_ref(&filler));
     }
-    let a = node(&mut db, "(n:Hub {k: 1})");
-    let b = node(&mut db, "(n:Spoke {k: 2})");
-    relate(&mut db, &a, "R {n: 7}", &b);
     db.set_query_memory_limit(1 << 20).expect("limit");
 
     let given = [("a", a), ("b", b)];
