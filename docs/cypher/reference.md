@@ -1011,6 +1011,10 @@ CREATE TEXT INDEX article_idx ON :Article {
 DROP TEXT INDEX doc_body
 ```
 
+`LANGUAGE OVERRIDE` declares the property a node names the language of its
+`auto_detect` texts by, `_language` by default. See
+[which language a text is read in](./extensions#supported-languages).
+
 Supported language values: `english`, `russian`, `french`, `german`, `spanish`, `chinese_jieba`, `japanese_lindera`, `none`, and [30+ more](./extensions#supported-languages).
 
 #### CREATE ENCRYPTED INDEX / DROP ENCRYPTED INDEX ✅

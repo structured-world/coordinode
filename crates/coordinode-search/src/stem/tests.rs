@@ -28,6 +28,38 @@ fn unknown_language_returns_original() {
     assert_eq!(stem_word("hello", "klingon"), "hello");
 }
 
+/// A name is one whatever its letter case, and nothing else is: neither a
+/// longer name that begins with one, nor one with a letter outside ASCII,
+/// save the sign whose lower case is a plain letter.
+#[test]
+fn a_language_is_named_in_any_letter_case_and_whole() {
+    for (given, known) in [
+        ("ENGLISH", "english"),
+        ("Portuguese", "portuguese"),
+        ("U\u{212A}", "uk"),
+    ] {
+        assert_eq!(
+            algorithm_for_language(given),
+            algorithm_for_language(known),
+            "{given}"
+        );
+        assert!(algorithm_for_language(given).is_some(), "{given}");
+    }
+    let long = "english".repeat(1 << 10);
+    for unknown in [
+        "",
+        "englishx",
+        "portuguesex",
+        "englis",
+        " english",
+        "englısh",
+        "İt",
+        &long,
+    ] {
+        assert!(algorithm_for_language(unknown).is_none(), "{unknown}");
+    }
+}
+
 #[test]
 fn supported_languages_count() {
     assert_eq!(supported_languages().len(), 20);

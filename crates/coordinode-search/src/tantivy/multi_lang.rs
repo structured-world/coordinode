@@ -125,6 +125,16 @@ impl MultiLangConfig {
         self.language_override_property = property.into();
         self
     }
+
+    /// The node property that may name the language of `field`'s text;
+    /// `None` when an analyzer named for the field settles it.
+    pub fn language_property(&self, field: &str) -> Option<&str> {
+        let detected = |analyzer: &String| analyzer == "auto_detect";
+        self.field_analyzers
+            .get(field)
+            .is_none_or(detected)
+            .then_some(self.language_override_property.as_str())
+    }
 }
 
 /// A multi-language text index supporting per-document and per-field
@@ -633,9 +643,16 @@ impl std::fmt::Debug for TextIndexView {
 }
 
 impl TextIndexView {
-    /// The nodes' `texts` of `property`, tokenized as the index would, for a
-    /// search to read in place of the index's own documents of them
-    /// ([`PendingDocuments`]). They are taken one at a time, each only read.
+    /// The node property that may name the language of the texts of
+    /// `property` (see [`MultiLangConfig::language_property`]).
+    pub fn language_property(&self, property: &str) -> Option<&str> {
+        self.config.language_property(property)
+    }
+
+    /// The nodes' `texts` of `property`, each with the language its node
+    /// names for it, tokenized as the index would, for a search to read in
+    /// place of the index's own documents of them ([`PendingDocuments`]).
+    /// They are taken one at a time, each only read.
     /// `charge`, which holds nothing yet, is raised before each growth of
     /// what the documents and the making of them take, and keeps what they
     /// hold for as long as any clone of them is there.
@@ -647,18 +664,22 @@ impl TextIndexView {
     pub fn documents<T: AsRef<str>>(
         &self,
         property: &str,
-        texts: impl Iterator<Item = (u64, T)>,
+        texts: impl Iterator<Item = (u64, T, Option<T>)>,
         charge: QueryCharge,
     ) -> Result<ReadDocuments, TextSearchError> {
         if !self.config.indexes(property) {
             return Ok(ReadDocuments::default());
         }
         // An empty text makes no document.
-        let texts = texts.filter(|(_, text)| !text.as_ref().is_empty());
-        self.index.documents(texts, charge, |text, memory| {
-            let field = core::iter::once((property, text.as_ref()));
-            self.config.body_of(field, None, memory)
-        })
+        let texts = texts
+            .filter(|(_, text, _)| !text.as_ref().is_empty())
+            .map(|(id, text, language)| (id, (text, language)));
+        self.index
+            .documents(texts, charge, |(text, language), memory| {
+                let field = core::iter::once((property, text.as_ref()));
+                let language = language.as_ref().map(AsRef::as_ref);
+                self.config.body_of(field, language, memory)
+            })
     }
 
     /// Run `request` over this view and `pending`, best score first,
@@ -769,7 +790,7 @@ impl MultiLangConfig {
 
             let earlier = all_tokens.len();
             let mut tokens = tokenize::Tokens::over(all_tokens, meter);
-            tokens.add(field_value, &language)?;
+            tokens.add(field_value, language)?;
             all_tokens = tokens.list;
             // Adjust offsets and positions for concatenated text
             for tok in &mut all_tokens[earlier..] {
@@ -788,12 +809,15 @@ impl MultiLangConfig {
         }))
     }
 
-    /// Whether the property `name` is text of the document: not the one that
-    /// overrides its language, nor one the analyzers, when any are set, leave
-    /// out.
+    /// Whether the property `name` is text of the document: one the
+    /// analyzers name, or, when none are set, any but the one that overrides
+    /// the language.
     fn indexes(&self, name: &str) -> bool {
-        name != self.language_override_property
-            && (self.field_analyzers.is_empty() || self.field_analyzers.contains_key(name))
+        if self.field_analyzers.is_empty() {
+            name != self.language_override_property
+        } else {
+            self.field_analyzers.contains_key(name)
+        }
     }
 
     /// Resolve language for a field value using the 4-level cascade.
@@ -803,19 +827,21 @@ impl MultiLangConfig {
     /// 2. Per-node `_language` property override
     /// 3. Auto-detection via whatlang-rs (when field or override is "auto_detect")
     /// 4. Index-level default language
-    fn resolve_language<M: Meter>(
-        &self,
+    ///
+    /// The name is lent, not copied: a node may give one of any length.
+    fn resolve_language<'a, M: Meter>(
+        &'a self,
         field_name: &str,
         field_value: &str,
-        node_language_override: Option<&str>,
+        node_language_override: Option<&'a str>,
         meter: &mut M,
-    ) -> Result<String, M::Stop> {
+    ) -> Result<&'a str, M::Stop> {
         // Level 1: Explicit per-field analyzer; a field set to "auto_detect"
         // falls through to level 2.
         if let Some(field_lang) = self.field_analyzers.get(field_name)
             && field_lang != "auto_detect"
         {
-            return Ok(field_lang.clone());
+            return Ok(field_lang);
         }
 
         // Level 2: Per-node language override; an override of "auto_detect"
@@ -823,7 +849,7 @@ impl MultiLangConfig {
         if let Some(override_lang) = node_language_override
             && override_lang != "auto_detect"
         {
-            return Ok(override_lang.to_string());
+            return Ok(override_lang);
         }
 
         // Level 3: Auto-detection (whatlang)
@@ -838,12 +864,12 @@ impl MultiLangConfig {
         if should_auto_detect {
             tokenize::reserve_detection(field_value.len(), meter)?;
             if let Some(detected) = crate::lang::detect_language(field_value) {
-                return Ok(detected.name.to_string());
+                return Ok(detected.name);
             }
         }
 
         // Level 4: Index-level default
-        Ok(self.default_language.clone())
+        Ok(&self.default_language)
     }
 }
 

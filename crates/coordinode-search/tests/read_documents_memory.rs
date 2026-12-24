@@ -22,16 +22,25 @@ static ALLOCATOR: tracking_allocator::Allocator<std::alloc::System> =
 /// before its first charge and freed after its last.
 const HANDLES: u64 = 16 << 10;
 
+/// A text and the language its node names.
+type Read<'a> = (&'a str, Option<&'a str>);
+
 /// [`try_make`] of texts whose language is detected. Whether they were made.
 fn make(what: &str, texts: &[String], limit: u64) -> bool {
     let detected = MultiLangConfig::with_default_language("english");
-    try_make(what, detected, texts, limit).is_ok()
+    let texts: Vec<Read<'_>> = texts.iter().map(|text| (text.as_str(), None)).collect();
+    try_make(what, detected, &texts, limit).is_ok()
 }
 
 /// Make documents of `texts` within `limit`, drop them, and check that at no
 /// allocation the work held more than was charged. The error is what the
 /// refused reservation asked for, which tells where it was made.
-fn try_make(what: &str, config: MultiLangConfig, texts: &[String], limit: u64) -> Result<(), u64> {
+fn try_make(
+    what: &str,
+    config: MultiLangConfig,
+    texts: &[Read<'_>],
+    limit: u64,
+) -> Result<(), u64> {
     let dir = tempfile::tempdir().unwrap();
     let index =
         MultiLanguageTextIndex::create_scratch(dir.path(), 15_000_000, config, Default::default())
@@ -42,7 +51,10 @@ fn try_make(what: &str, config: MultiLangConfig, texts: &[String], limit: u64) -
     let read = Arc::clone(&budget);
     let reserved = Arc::new(move || read.memory_used());
     let (made, held) = held_against(reserved, || {
-        let texts = texts.iter().zip(1..).map(|(text, id)| (id, text));
+        let texts = texts
+            .iter()
+            .zip(1..)
+            .map(|(&(text, language), id)| (id, text, language));
         // Dropped in here, so all of it counts.
         view.documents("body", texts, charge).map(drop)
     });
@@ -85,8 +97,9 @@ fn short_distinct_words_are_charged_before_they_are_held() {
 /// anything was charged for it.
 #[test]
 fn a_long_text_is_charged_while_it_is_tokenized() {
-    let text = [words("", 20_000)];
-    let len = text[0].len() as u64;
+    let text = words("", 20_000);
+    let len = text.len() as u64;
+    let text = [(text.as_str(), None)];
     let english =
         || MultiLangConfig::with_default_language("english").with_field_analyzer("body", "english");
     assert_eq!(try_make("a long text", english(), &text, 1 << 30), Ok(()));
@@ -104,8 +117,9 @@ fn a_long_text_is_charged_while_it_is_tokenized() {
 /// at once before it begins.
 #[test]
 fn detecting_the_language_of_a_long_text_is_charged_before_it_is_done() {
-    let text = [words("", 20_000)];
-    let len = text[0].len() as u64;
+    let text = words("", 20_000);
+    let len = text.len() as u64;
+    let text = [(text.as_str(), None)];
     let detected = || MultiLangConfig::with_default_language("english");
     assert_eq!(try_make("detected", detected(), &text, 1 << 30), Ok(()));
     let refused = try_make("detected", detected(), &text, 10 << 20);
@@ -114,6 +128,21 @@ fn detecting_the_language_of_a_long_text_is_charged_before_it_is_done() {
         matches!(refused, Err(requested) if (32 * len..=64 * len).contains(&requested)),
         "a text of {len} bytes: {refused:?}"
     );
+}
+
+/// The language a node names is whatever its property holds: a long one is
+/// read where the caller keeps it, known or not. Bug prevented: the name was
+/// copied, and once more in lower case, with nothing charged for either.
+#[test]
+fn a_long_name_of_a_language_is_not_copied() {
+    let config = || MultiLangConfig::with_default_language("english");
+    // Past what is charged for the writer ahead of its use.
+    let long = "english".repeat(1 << 22);
+    for name in ["ENGLISH", &long] {
+        let what = format!("a name of {} bytes", name.len());
+        let read = [("running late", Some(name))];
+        assert_eq!(try_make(&what, config(), &read, 1 << 30), Ok(()));
+    }
 }
 
 /// One word as long as its text: every buffer of a token is one of the text.

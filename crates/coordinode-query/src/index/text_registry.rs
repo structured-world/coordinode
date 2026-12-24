@@ -208,11 +208,21 @@ pub struct NodeText {
     pub node_id: NodeId,
     /// The indexed text, when the node has it at the instant.
     pub text: Option<String>,
+    /// The language the node names for that text, when it names one and the
+    /// index leaves it to the node.
+    pub language: Option<String>,
     /// The valid time over which the node keeps that text, or its lack.
     pub validity: Validity,
     /// Which interpretations of the index's label hold the node's document
     /// while a change of what a type implies is followed.
     pub scope: Scope,
+}
+
+/// The text of one state of a node, and the language that state names for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StateText<'r> {
+    text: &'r str,
+    language: Option<&'r str>,
 }
 
 /// How a text index reads one property of one label off a node's rows.
@@ -223,6 +233,9 @@ pub struct TextSource<'a> {
     /// either interpretation holds has a document, in its scope.
     candidate: Option<Option<&'a crate::index::membership::LabelCarriers>>,
     field_id: Option<u32>,
+    /// The property a node names the language of the text by, with its field
+    /// id; `None` when the index does not leave the language to the node.
+    language: Option<(&'a str, Option<u32>)>,
     timeline: TimelineFields,
 }
 
@@ -230,16 +243,18 @@ impl<'a> TextSource<'a> {
     /// The text of `property` on the nodes `carriers` names (the carriers of
     /// the index's label, [`crate::index::membership::label_carriers`];
     /// `None` while the label has no identity), by the field ids of
-    /// `interner`.
+    /// `interner`; with the language each node names for it by `language`,
+    /// the index's [`MultiLangConfig::language_property`].
     pub fn new(
         interner: &FieldInterner,
         carriers: Option<&'a crate::index::membership::LabelCarriers>,
-        property: &str,
+        (property, language): (&str, Option<&'a str>),
     ) -> Self {
         Self {
             carriers,
             candidate: None,
             field_id: interner.lookup(property),
+            language: language.map(|name| (name, interner.lookup(name))),
             timeline: TimelineFields {
                 valid_to: interner.lookup("valid_to"),
                 deleted: interner.lookup("__deleted__"),
@@ -277,7 +292,7 @@ impl<'a> TextSource<'a> {
     }
 
     /// `record`'s text and its scope, when an interpretation holds it.
-    fn text<'r>(&self, record: &'r NodeRecord) -> (Option<&'r str>, Scope) {
+    fn text<'r>(&self, record: &'r NodeRecord) -> (Option<StateText<'r>>, Scope) {
         // The index covers every node carrying its label.
         let Some(scope) = self.scope(record) else {
             return (None, Scope::Shared);
@@ -285,13 +300,27 @@ impl<'a> TextSource<'a> {
         let text = self
             .field_id
             .and_then(|field| record.props.get(&field))
-            .and_then(|value| value.as_str());
+            .and_then(|value| value.as_str())
+            .map(|text| StateText {
+                text,
+                language: self.language_of(record),
+            });
         (text, scope)
+    }
+
+    /// The language `record` names for its text. A label that keeps the
+    /// properties it does not declare apart has the name among those.
+    fn language_of<'r>(&self, record: &'r NodeRecord) -> Option<&'r str> {
+        let (name, field) = self.language?;
+        field
+            .and_then(|field| record.get(field))
+            .or_else(|| record.get_extra(name))?
+            .as_str()
     }
 
     /// The text of the node stored as `rows` at valid-time instant `at`, as
     /// [`Self::at`] has it, where the rows hold it.
-    fn text_at<'r>(&self, rows: &'r NodeRows, at: i64) -> Option<&'r str> {
+    fn text_at<'r>(&self, rows: &'r NodeRows, at: i64) -> Option<StateText<'r>> {
         let record = match rows {
             NodeRows::Plain(record) => record.as_ref(),
             NodeRows::Timeline(versions) => {
@@ -307,17 +336,19 @@ impl<'a> TextSource<'a> {
     /// instant `at`: a temporal node's state valid then, held over the
     /// interval its timeline keeps that state.
     pub fn at(&self, node_id: NodeId, rows: &NodeRows, at: i64) -> NodeText {
+        let held = |(state, scope): (Option<StateText<'_>>, Scope), validity| NodeText {
+            node_id,
+            text: state.map(|state| state.text.to_owned()),
+            language: state.and_then(|state| state.language).map(str::to_owned),
+            validity,
+            scope,
+        };
         match rows {
             NodeRows::Plain(record) => {
-                let (text, scope) = record
+                let text = record
                     .as_ref()
                     .map_or((None, Scope::Shared), |r| self.text(r));
-                NodeText {
-                    node_id,
-                    text: text.map(str::to_string),
-                    validity: Validity::ALWAYS,
-                    scope,
-                }
+                held(text, Validity::ALWAYS)
             }
             NodeRows::Timeline(versions) => {
                 let span = state_span(
@@ -330,23 +361,19 @@ impl<'a> TextSource<'a> {
                 let ours = versions
                     .iter()
                     .any(|(_, record)| self.scope(record).is_some());
-                let (text, scope) = span
+                let text = span
                     .state
                     .positive()
                     .map_or((None, Scope::Shared), |(_, r)| self.text(r));
-                NodeText {
-                    node_id,
-                    text: text.map(str::to_string),
-                    validity: if ours {
-                        Validity {
-                            from: span.from,
-                            until: span.until,
-                        }
-                    } else {
-                        Validity::ALWAYS
-                    },
-                    scope,
-                }
+                let validity = if ours {
+                    Validity {
+                        from: span.from,
+                        until: span.until,
+                    }
+                } else {
+                    Validity::ALWAYS
+                };
+                held(text, validity)
             }
         }
     }
@@ -685,8 +712,9 @@ impl TextIndexRegistry {
         property: &str,
         changes: &[NodeText],
     ) -> Result<(), String> {
-        let (upserts, removals) = split_changes(property, changes);
         self.change_index((label, property), (None, false), |index, _, validities| {
+            let language = index.config().language_property(property);
+            let (upserts, removals) = split_changes((property, language), changes);
             index.apply_scoped_changes(&upserts, &removals)?;
             for change in changes {
                 validities.set(change.node_id.as_raw(), change.validity);
@@ -723,7 +751,8 @@ impl TextIndexRegistry {
             let Some((carriers, candidate)) = choose(held) else {
                 return Ok(false);
             };
-            let mut source = TextSource::new(interner, carriers.as_ref(), property);
+            let fields = (property, index.config().language_property(property));
+            let mut source = TextSource::new(interner, carriers.as_ref(), fields);
             if let Some(candidate) = candidate.as_ref() {
                 source = source.following(candidate.as_ref());
             }
@@ -731,7 +760,7 @@ impl TextIndexRegistry {
                 .iter()
                 .map(|(id, rows)| source.at(*id, rows, at))
                 .collect();
-            let (upserts, removals) = split_changes(property, &changes);
+            let (upserts, removals) = split_changes(fields, &changes);
             index.apply_scoped_changes(&upserts, &removals)?;
             for change in &changes {
                 validities.set(change.node_id.as_raw(), change.validity);
@@ -865,7 +894,9 @@ impl TextIndexRegistry {
 
     /// Rebuild the index of `(label, property)` from `scan`, the nodes'
     /// texts as the store holds them under the interpretations it returns
-    /// with them; how many documents it then holds.
+    /// with them; how many documents it then holds. `scan` is given the
+    /// property a node names the language of its text by, when the index
+    /// leaves that to the node.
     ///
     /// Changes of the index wait from before the scan until the rebuilt
     /// contents are committed, so one folded in meanwhile lands after the
@@ -883,7 +914,7 @@ impl TextIndexRegistry {
         &self,
         label: &str,
         property: &str,
-        scan: impl FnOnce() -> Result<(Vec<NodeText>, Held), String>,
+        scan: impl FnOnce(Option<&str>) -> Result<(Vec<NodeText>, Held), String>,
     ) -> Result<usize, String> {
         let of = (label, property);
         let Some(handle) = self.get(label, property) else {
@@ -892,18 +923,18 @@ impl TextIndexRegistry {
         let _changing = handle.changing.lock().map_err(|_| poisoned(of))?;
         let installed = || handle.installed.write().map_err(|_| poisoned(of));
         let mut index = installed()?.take_out(of).ok_or_else(|| poisoned(of))?;
-        let rebuilt =
-            scan()
-                .map_err(TextSearchError::IndexCorrupted)
-                .and_then(|(scanned, held)| {
-                    let (documents, _) = split_changes(property, &scanned);
-                    index.replace_all_scoped(&documents)?;
-                    let mut validities = Validities::default();
-                    for node in &scanned {
-                        validities.set(node.node_id.as_raw(), node.validity);
-                    }
-                    Ok((documents.len(), validities, held))
-                });
+        let rebuilt = scan(index.config().language_property(property))
+            .map_err(TextSearchError::IndexCorrupted)
+            .and_then(|(scanned, held)| {
+                let language = index.config().language_property(property);
+                let (documents, _) = split_changes((property, language), &scanned);
+                index.replace_all_scoped(&documents)?;
+                let mut validities = Validities::default();
+                for node in &scanned {
+                    validities.set(node.node_id.as_raw(), node.validity);
+                }
+                Ok((documents.len(), validities, held))
+            });
         let mut installed = installed()?;
         // What is replaced is dropped once searches can go on.
         let _last = core::mem::replace(&mut installed.documents, Documents::Index(index));
@@ -917,15 +948,19 @@ impl TextIndexRegistry {
         Ok(documents)
     }
 
-    /// Convert a `TextIndexConfig` to `MultiLangConfig`.
-    fn to_multi_lang_config(config: &TextIndexConfig) -> MultiLangConfig {
-        let mut field_analyzers = HashMap::new();
-        for (field, fc) in &config.fields {
-            field_analyzers.insert(field.clone(), fc.analyzer.clone());
-        }
+    /// How the index of `property` alone reads its text under `config`. The
+    /// property is always named, so it is indexed even when it is the one
+    /// that names the language of others. An analyzer named for it reads
+    /// queries too; otherwise the declared default does, and texts of no
+    /// language detected.
+    fn config_of(config: &TextIndexConfig, property: &str) -> MultiLangConfig {
+        const DETECTED: &str = "auto_detect";
+        let named = config.fields.get(property).map(|field| &field.analyzer);
+        let named = named.filter(|analyzer| *analyzer != DETECTED);
+        let analyzer = named.map_or(DETECTED, String::as_str);
         MultiLangConfig {
-            default_language: config.default_language.clone(),
-            field_analyzers,
+            default_language: named.unwrap_or(&config.default_language).clone(),
+            field_analyzers: HashMap::from([(property.to_owned(), analyzer.to_owned())]),
             language_override_property: config.language_override_property.clone(),
         }
     }
@@ -978,16 +1013,7 @@ impl TextIndexRegistry {
                 return Err(format!("failed to create text index directory: {e}"));
             }
 
-            // Build per-property MultiLangConfig using the field's specific analyzer.
-            let per_field_config = if let Some(fc) = config.fields.get(prop) {
-                MultiLangConfig {
-                    default_language: fc.analyzer.clone(),
-                    field_analyzers: HashMap::new(),
-                    language_override_property: config.language_override_property.clone(),
-                }
-            } else {
-                Self::to_multi_lang_config(config)
-            };
+            let per_field_config = Self::config_of(config, prop);
 
             // Every registration is followed by a rebuild from the store (on
             // open, on CREATE TEXT INDEX, after a restore), so the index starts
@@ -1188,7 +1214,9 @@ impl TextIndexRegistry {
 /// as it stands now, at valid-time instant `at`: every node of `label` on
 /// `shard_id` with its text, and every temporal node of `label` with the
 /// interval its state at `at` holds over, text or not; with the
-/// interpretation those texts hold, the label's carriers in force.
+/// interpretation those texts hold, the label's carriers in force. `language`
+/// is the property a node names the language of its text by, as
+/// [`TextIndexRegistry::rebuild_index`] gives it.
 ///
 /// # Errors
 ///
@@ -1198,7 +1226,7 @@ pub fn stored_texts(
     shard_id: u16,
     interner: &FieldInterner,
     label: &str,
-    property: &str,
+    (property, language): (&str, Option<&str>),
     at: i64,
 ) -> Result<(Vec<NodeText>, Held), String> {
     let carriers =
@@ -1206,7 +1234,7 @@ pub fn stored_texts(
     let texts = stored_texts_with(
         engine,
         shard_id,
-        TextSource::new(interner, carriers.as_ref(), property),
+        TextSource::new(interner, carriers.as_ref(), (property, language)),
         at,
     )?;
     Ok((texts, Held::built(carriers)))
@@ -1241,15 +1269,22 @@ type DocumentChanges = (
     Vec<u64>,
 );
 
-/// `changes` as the documents the index takes for the nodes with text and
-/// the nodes to take out.
-fn split_changes(property: &str, changes: &[NodeText]) -> DocumentChanges {
+/// `changes` as the documents the index takes for the nodes with text, each
+/// with the language its node names by `language`, and the nodes to take out.
+fn split_changes(
+    (property, language): (&str, Option<&str>),
+    changes: &[NodeText],
+) -> DocumentChanges {
     let mut upserts = Vec::new();
     let mut removals = Vec::new();
     for change in changes {
         match &change.text {
             Some(text) => {
-                let mut props = HashMap::with_capacity(1);
+                let named = language.zip(change.language.as_ref());
+                let mut props = HashMap::with_capacity(1 + usize::from(named.is_some()));
+                if let Some((name, language)) = named {
+                    props.insert(name.to_string(), language.clone());
+                }
                 props.insert(property.to_string(), text.clone());
                 upserts.push((change.node_id.as_raw(), props, change.scope));
             }

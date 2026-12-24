@@ -4195,9 +4195,9 @@ fn search_during_a_rebuild(
     let (begun, begins) = std::sync::mpsc::channel();
     let (answered, answer) = std::sync::mpsc::channel::<()>();
     let build = std::thread::spawn(move || {
-        registry.rebuild_index("Page", "body", || {
+        registry.rebuild_index("Page", "body", |language| {
             let now = coordinode_query::executor::runner::wall_clock_us();
-            let scanned = stored_texts(&engine, shard, &names, "Page", "body", now)?;
+            let scanned = stored_texts(&engine, shard, &names, "Page", ("body", language), now)?;
             begun.send(()).map_err(|e| e.to_string())?;
             answer.recv().map_err(|e| e.to_string())?;
             Ok(scanned)

@@ -169,6 +169,7 @@ fn page_text(id: u64, text: &str, validity: Validity) -> NodeText {
     NodeText {
         node_id: NodeId::from_raw(id),
         text: Some(text.to_owned()),
+        language: None,
         validity,
         scope: Scope::Shared,
     }
@@ -193,7 +194,7 @@ fn an_index_being_rebuilt_answers_from_its_last_commit() {
 
     let mut before = None;
     std::thread::scope(|threads| {
-        let rebuilt = reg.rebuild_index("Page", "body", || {
+        let rebuilt = reg.rebuild_index("Page", "body", |_| {
             // It ends only once this returned, so a wait for it never ends.
             let mut view = view_of_both(&engine, &reg, 0);
             assert_eq!(found_in(&mut view, ("Post", 0), "fox"), Ok(Some(vec![1])));
@@ -252,7 +253,7 @@ fn a_rebuild_that_fails_leaves_the_index_answering() {
     let (engine, reg) = posts_and_pages(&dir);
     let pages = |word: &str| found_in(&mut view_of_both(&engine, &reg, 0), ("Page", 0), word);
 
-    let failed = reg.rebuild_index("Page", "body", || Err("no scan".to_owned()));
+    let failed = reg.rebuild_index("Page", "body", |_| Err("no scan".to_owned()));
     let reason = failed.expect_err("the scan failed");
     assert!(reason.contains("no scan"), "{reason}");
     assert_eq!(pages("fox"), Ok(Some(vec![2])));
@@ -261,7 +262,7 @@ fn a_rebuild_that_fails_leaves_the_index_answering() {
     assert_eq!(pages("fox"), Ok(Some(vec![2, 3])));
 
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        reg.rebuild_index("Page", "body", || panic!("the scan panics"))
+        reg.rebuild_index("Page", "body", |_| panic!("the scan panics"))
     }));
     assert!(panicked.is_err());
     let refused = write(5).expect_err("no index to write to");
@@ -347,7 +348,7 @@ fn an_index_being_built_first_is_read_from_the_store() {
             &mut BatchedWork::new(&budget),
         )
     };
-    let built = reg.rebuild_index("Post", "body", || {
+    let built = reg.rebuild_index("Post", "body", |_| {
         let mut view = take(false).unwrap();
         assert_eq!(found_in(&mut view, ("Post", 0), "fox"), Ok(Some(vec![5])));
         assert_eq!(

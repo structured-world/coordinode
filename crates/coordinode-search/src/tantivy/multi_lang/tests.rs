@@ -15,8 +15,12 @@ impl MultiLanguageTextIndex {
         superseded: Option<&[u64]>,
         documents: &[(u64, HashMap<String, String>)],
     ) -> Result<PendingDocuments, TextSearchError> {
-        let texts = documents.iter().map(|(id, props)| (*id, &props["body"]));
-        let read = self.view()?.documents("body", texts, ample())?;
+        let view = self.view()?;
+        let language = view.language_property("body");
+        let texts = documents
+            .iter()
+            .map(|(id, props)| (*id, &props["body"], language.and_then(|l| props.get(l))));
+        let read = view.documents("body", texts, ample())?;
         Ok(PendingDocuments::reading(superseded.map(Arc::from), read))
     }
 
@@ -818,8 +822,8 @@ fn replacing_documents_score_as_the_final_corpus() {
     );
     let documents = |docs: &[(u64, &str)]| {
         let view = behind.view().unwrap();
-        view.documents("body", docs.iter().copied(), ample())
-            .unwrap()
+        let texts = docs.iter().map(|(id, text)| (*id, *text, None));
+        view.documents("body", texts, ample()).unwrap()
     };
     let own: Arc<[u64]> = [1, 2, 3, 5].into();
     let replacement = [(1, "python graph"), (2, "graph graph"), (5, "rust")];
@@ -850,7 +854,7 @@ fn read_documents_charge_the_memory_they_hold() {
     let idx = fresh(dir.path(), &[]);
     let budget = Arc::new(QueryBudget::new(1 << 30));
     let held = |body: &str| {
-        let doc = core::iter::once((1, body));
+        let doc = core::iter::once((1, body, None));
         let charge = budget.hold_for_query(0).unwrap();
         let made = idx.view().unwrap().documents("body", doc, charge);
         let made = made.unwrap();
@@ -875,13 +879,36 @@ fn read_documents_charge_the_memory_they_hold() {
     let empty: [&[(u64, &str)]; 2] = [&[], &[(1, ""), (2, "")]];
     for texts in empty {
         let charge = nothing.hold_for_query(0).unwrap();
-        let made = view.documents("body", texts.iter().copied(), charge);
+        let texts = texts.iter().map(|(id, text)| (*id, *text, None));
+        let made = view.documents("body", texts, charge);
         made.unwrap();
     }
     let charge = nothing.hold_for_query(0).unwrap();
-    let language = core::iter::once((1, "english"));
+    let language = core::iter::once((1, "english", None));
     let made = view.documents("_language", language, charge);
     made.unwrap();
+}
+
+/// Which property may name the language of a field's text, and which
+/// properties are text: an analyzer named for the field leaves nothing to the
+/// node, and the naming property is text only where an analyzer names it.
+#[test]
+fn an_analyzer_named_for_a_field_leaves_no_language_to_the_node() {
+    let mut config = MultiLangConfig::with_default_language("english");
+    config.language_override_property = "lang".into();
+    assert_eq!(config.language_property("body"), Some("lang"));
+    assert!(config.indexes("body") && !config.indexes("lang"));
+
+    let analyzers = [
+        ("body", "auto_detect"),
+        ("title", "german"),
+        ("lang", "none"),
+    ];
+    config.field_analyzers = props(&analyzers);
+    assert_eq!(config.language_property("body"), Some("lang"));
+    assert_eq!(config.language_property("title"), None);
+    assert_eq!(config.language_property("lang"), None);
+    assert!(config.indexes("lang") && !config.indexes("note"));
 }
 
 /// Documents that do not fit the query's memory are refused as such,
@@ -901,7 +928,7 @@ fn read_documents_are_refused_before_they_pass_the_limit() {
         let budget = Arc::new(QueryBudget::new(limit));
         let charge = budget.hold_for_query(0).unwrap();
         let view = idx.view().unwrap();
-        let texts = docs.iter().map(|(id, text)| (*id, text));
+        let texts = docs.iter().map(|(id, text)| (*id, text, None));
         let made = view.documents("body", texts, charge);
         let held = budget.memory_used();
         assert!(held <= limit);

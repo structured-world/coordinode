@@ -556,13 +556,13 @@ pub fn text_build(label: String, properties: Vec<String>) -> LocalBuild {
         let mut nodes = rustc_hash::FxHashSet::default();
         for property in &properties {
             registry
-                .rebuild_index(&label, property, || {
+                .rebuild_index(&label, property, |language| {
                     let (texts, held) = super::text_registry::stored_texts(
                         env.engine(),
                         env.shard_id(),
                         &fields,
                         &label,
-                        property,
+                        (property, language),
                         crate::executor::runner::wall_clock_us(),
                     )?;
                     nodes.extend(texts.iter().filter(|t| t.text.is_some()).map(|t| t.node_id));

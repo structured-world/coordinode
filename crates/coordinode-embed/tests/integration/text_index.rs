@@ -12,7 +12,7 @@
 use coordinode_core::graph::types::Value;
 use coordinode_embed::{Database, TransactionId};
 
-fn open_db() -> (Database, tempfile::TempDir) {
+pub(super) fn open_db() -> (Database, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = Database::open(dir.path()).expect("open db");
     (db, dir)
@@ -20,7 +20,7 @@ fn open_db() -> (Database, tempfile::TempDir) {
 
 /// Write one more version of temporal node `id` (label `Emp`) straight into
 /// storage, as a restore or a correction would.
-fn seed_version(
+pub(super) fn seed_version(
     db: &Database,
     id: u64,
     props: &[(&str, &str)],
@@ -81,6 +81,7 @@ fn planted(texts: &[(u64, Option<&str>)]) -> Vec<coordinode_query::index::text_r
             |(id, text)| coordinode_query::index::text_registry::NodeText {
                 node_id: coordinode_core::graph::node::NodeId::from_raw(*id),
                 text: text.map(str::to_string),
+                language: None,
                 validity: coordinode_search::tantivy::validity::Validity::ALWAYS,
                 scope: coordinode_search::tantivy::Scope::Shared,
             },
@@ -384,13 +385,13 @@ fn titles(db: &mut Database, words: &str) -> Vec<String> {
 /// released, as a worker that has folded nothing since this call would; the
 /// worker's own folds go on, and are waited out so they cannot overwrite what
 /// the test plants in the index afterwards.
-struct HeldCoverage {
+pub(super) struct HeldCoverage {
     _held: coordinode_storage::engine::applied::AppliedSubscription,
-    worker: std::sync::Arc<coordinode_query::index::IndexCoverage>,
+    pub(super) worker: std::sync::Arc<coordinode_query::index::IndexCoverage>,
 }
 
 impl HeldCoverage {
-    fn hold(db: &Database, capacity: usize) -> Self {
+    pub(super) fn hold(db: &Database, capacity: usize) -> Self {
         let registry = db.text_index_registry();
         let worker = registry.coverage().expect("the worker's coverage");
         let held = db.engine().subscribe_applied_retained(
@@ -406,7 +407,7 @@ impl HeldCoverage {
         }
     }
 
-    fn await_worker(&self) {
+    pub(super) fn await_worker(&self) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !self.worker.delta(1).is_empty() {
             assert!(
@@ -579,7 +580,7 @@ fn assert_article_body_not_ready(refused: &coordinode_embed::DatabaseError) {
 }
 
 /// Wait until the worker folded every write it was given.
-fn await_folded(db: &Database) {
+pub(super) fn await_folded(db: &Database) {
     let coverage = db
         .text_index_registry()
         .coverage()

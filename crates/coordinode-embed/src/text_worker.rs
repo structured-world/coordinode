@@ -489,13 +489,13 @@ impl Worker {
         interner: &coordinode_core::graph::intern::FieldInterner,
     ) -> Result<(), String> {
         self.registry
-            .rebuild_index(&def.label, property, || {
+            .rebuild_index(&def.label, property, |language| {
                 stored_texts(
                     &self.engine,
                     self.shard_id,
                     interner,
                     &def.label,
-                    property,
+                    (property, language),
                     wall_clock_us(),
                 )
             })
@@ -624,16 +624,18 @@ impl Worker {
         let mut failed = false;
         for def in &definitions {
             for property in &def.properties {
-                let rebuilt = self.registry.rebuild_index(&def.label, property, || {
-                    stored_texts(
-                        &self.engine,
-                        self.shard_id,
-                        &interner,
-                        &def.label,
-                        property,
-                        wall_clock_us(),
-                    )
-                });
+                let rebuilt = self
+                    .registry
+                    .rebuild_index(&def.label, property, |language| {
+                        stored_texts(
+                            &self.engine,
+                            self.shard_id,
+                            &interner,
+                            &def.label,
+                            (property, language),
+                            wall_clock_us(),
+                        )
+                    });
                 if let Err(e) = rebuilt {
                     tracing::warn!(error = %e, label = %def.label, property, "text index rebuild failed");
                     failed = true;

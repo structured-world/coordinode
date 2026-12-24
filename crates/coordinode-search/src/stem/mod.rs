@@ -12,8 +12,20 @@ use std::borrow::Cow;
 ///
 /// Maps string names (as used in analyzer config) to a Snowball algorithm.
 /// Returns `None` for unknown languages or CJK (which need tokenizers, not stemmers).
+/// Letter case does not matter. A name comes from a node's property as well,
+/// of any length: no more of it is read or kept than the longest known one.
 pub fn algorithm_for_language(lang: &str) -> Option<Algorithm> {
-    match lang.to_lowercase().as_str() {
+    const LONGEST: usize = "portuguese".len();
+    let mut name = [0; LONGEST];
+    let mut len = 0;
+    for letter in lang.chars().flat_map(char::to_lowercase) {
+        if !letter.is_ascii() || len == LONGEST {
+            return None;
+        }
+        name[len] = letter as u8;
+        len += 1;
+    }
+    match core::str::from_utf8(&name[..len]).ok()? {
         "arabic" | "ar" => Some(Algorithm::Arabic),
         "armenian" | "hy" => Some(Algorithm::Armenian),
         "danish" | "da" => Some(Algorithm::Danish),

@@ -325,9 +325,14 @@ fn a_late_fold_writes_under_the_interpretation_the_index_holds() {
     apply_titled(&engine, 2, 7, ("Task", title, "rust tools"));
     let before = label_carriers(&engine, "Thing").expect("carriers");
     registry
-        .rebuild_index("Thing", "title", || {
+        .rebuild_index("Thing", "title", |language| {
             coordinode_query::index::text_registry::stored_texts(
-                &engine, 1, &interner, "Thing", "title", 0,
+                &engine,
+                1,
+                &interner,
+                "Thing",
+                ("title", language),
+                0,
             )
         })
         .expect("build");
@@ -435,9 +440,14 @@ impl Rig {
             ..c
         });
         registry
-            .rebuild_index("Thing", "title", || {
+            .rebuild_index("Thing", "title", |language| {
                 coordinode_query::index::text_registry::stored_texts(
-                    &engine, 1, &interner, "Thing", "title", 0,
+                    &engine,
+                    1,
+                    &interner,
+                    "Thing",
+                    ("title", language),
+                    0,
                 )
             })
             .expect("build");
@@ -469,13 +479,13 @@ impl Rig {
     fn rebuild_elsewhere(&self) {
         let interner = self.worker.fields.view().expect("fields");
         self.registry
-            .rebuild_index("Thing", "title", || {
+            .rebuild_index("Thing", "title", |language| {
                 coordinode_query::index::text_registry::stored_texts(
                     &self.engine,
                     1,
                     &interner,
                     "Thing",
-                    "title",
+                    ("title", language),
                     0,
                 )
             })
@@ -602,9 +612,14 @@ fn a_settle_raced_by_a_rebuild_keeps_the_rebuilt_documents() {
             .save_label(&task(Some(vec!["Thing".into()]), None, 4))
             .expect("put in force elsewhere");
         registry
-            .rebuild_index("Thing", "title", || {
+            .rebuild_index("Thing", "title", |language| {
                 coordinode_query::index::text_registry::stored_texts(
-                    &engine, 1, &interner, "Thing", "title", 0,
+                    &engine,
+                    1,
+                    &interner,
+                    "Thing",
+                    ("title", language),
+                    0,
                 )
             })
             .expect("rebuild");

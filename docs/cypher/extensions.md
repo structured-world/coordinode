@@ -338,7 +338,29 @@ Words side by side are alternatives (`raft paxos` is `raft OR paxos`); `AND` bin
 
 **CJK (tokenizer feature flags):** Chinese (jieba-rs), Japanese (lindera), Korean (lindera).
 
-**Special:** `auto_detect` — detects language per node from the LANGUAGE OVERRIDE field; `none` — whitespace tokenization only.
+**Special:** `auto_detect` detects the language of each text, or of the query when `text_match` names it; `none` splits and lower-cases words without stemming.
+
+**Which language a text is read in**, the first that applies:
+
+1. The analyzer named for its field, other than `auto_detect`.
+2. The language the node itself names in the property `LANGUAGE OVERRIDE` declares (`_language` when the index declares none). A value that is not a string names nothing.
+3. The language detected in the text.
+4. The default language of the index.
+
+```cypher
+CREATE TEXT INDEX note_text ON :Note(body) LANGUAGE OVERRIDE "lang"
+CREATE (:Note {body: "running late", lang: "english"})
+```
+
+Changing or removing that property alone re-reads the node's text: the writing transaction finds it by the new words at once, others once it commits. The property is not searched as text unless it is an indexed field itself.
+
+**Which language a query is read in**, the first that applies:
+
+1. The language named by the third argument of `text_match`, a string literal: `text_match(n.body, "Kindern", "german")`. With `"auto_detect"` it is detected in each word outside quotes, and in each quoted phrase as a whole, on its own: more words beside it do not help, and the language of one word is a guess. What is of no language detected is not stemmed. Name the language instead where it is known.
+2. The analyzer named for the field, other than `auto_detect`.
+3. The default language of the index: `DEFAULT LANGUAGE`, or `LANGUAGE` after a single property; `english` when the index declares none.
+
+The language of a query does not follow that of the texts. A query read in English finds a German text only by the words both analyzers make the same, so search texts of several languages with the language of the query named.
 
 ### Graph + Vector + Full-Text ✅
 

@@ -2301,13 +2301,13 @@ impl Database {
                 }
             }
             for property in &def.properties {
-                let rebuilt = registry.rebuild_index(&def.label, property, || {
+                let rebuilt = registry.rebuild_index(&def.label, property, |language| {
                     coordinode_query::index::text_registry::stored_texts(
                         engine,
                         shard_id,
                         interner,
                         &def.label,
-                        property,
+                        (property, language),
                         coordinode_query::executor::runner::wall_clock_us(),
                     )
                 });

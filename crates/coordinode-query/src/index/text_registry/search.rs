@@ -15,7 +15,9 @@ use coordinode_search::tantivy::{HighlightedResult, Scope, TextSearchError};
 use coordinode_storage::engine::transaction::Transaction;
 
 use super::read_memory::ReadMemory;
-use super::{FindError, NodeGrouper, NodeRows, TextHandle, TextIndexRegistry, TextSource};
+use super::{
+    FindError, NodeGrouper, NodeRows, StateText, TextHandle, TextIndexRegistry, TextSource,
+};
 use crate::index::coverage::{IndexDelta, ViewWatch};
 use crate::index::membership::LabelCarriers;
 use crate::index::selection::{Answer, answer};
@@ -99,7 +101,16 @@ type ReadAt<'r, 't> = (&'r Transaction<'t>, u16, &'r [i64]);
 struct ReadText {
     id: NodeId,
     text: String,
+    /// The language the node names for it at those instants.
+    language: Option<String>,
     at: Range<usize>,
+}
+
+impl ReadText {
+    /// Bytes it owns besides its place.
+    fn owned(&self) -> u64 {
+        (self.text.len() + self.language.as_ref().map_or(0, String::len)) as u64
+    }
 }
 
 /// The texts read for one index, until the documents of every instant are
@@ -109,7 +120,8 @@ struct ReadTexts {
     /// Grown by [`ReadMemory::room_for`], so its room is charged whether it
     /// is in use or not.
     texts: Vec<ReadText>,
-    /// Bytes of the texts in it, charged apart from its room.
+    /// Bytes of the texts in it and of their languages' names, charged apart
+    /// from its room.
     text_bytes: u64,
     /// One for each instant once the first is asked for.
     documents: Vec<Option<ReadDocuments>>,
@@ -124,23 +136,25 @@ impl ReadTexts {
     fn push(
         &mut self,
         id: NodeId,
-        text: &str,
+        StateText { text, language }: StateText<'_>,
         at: Range<usize>,
         memory: &mut ReadMemory,
     ) -> Result<(), BudgetStop> {
-        let bytes = text.len() as u64;
+        let bytes = (text.len() + language.map_or(0, str::len)) as u64;
         memory.room_for_owning(&mut self.texts, bytes)?;
         self.text_bytes += bytes;
         self.texts.push(ReadText {
             id,
             text: text.to_owned(),
+            language: language.map(str::to_owned),
             at,
         });
         Ok(())
     }
 
     /// Keep the text `source` takes from node `id`, stored as `rows`, at each
-    /// of `instants`: once for neighbouring instants it is the same at.
+    /// of `instants`: once for neighbouring instants it is the same at, in the
+    /// same language.
     fn keep(
         &mut self,
         source: &TextSource<'_>,
@@ -172,7 +186,7 @@ impl ReadTexts {
         self.texts.retain(|read| {
             let kept = nodes.binary_search(&read.id).is_err();
             if !kept {
-                freed += read.text.len() as u64;
+                freed += read.owned();
             }
             kept
         });
@@ -223,7 +237,7 @@ impl ReadTexts {
                 self.texts
                     .drain(..)
                     .filter(|read| read.at.contains(&on))
-                    .map(|read| (read.id.as_raw(), read.text)),
+                    .map(|read| (read.id.as_raw(), read.text, read.language)),
                 memory.apart(),
             );
             self.drop_texts(memory);
@@ -236,7 +250,7 @@ impl ReadTexts {
                 self.texts
                     .iter()
                     .filter(|read| read.at.contains(&on))
-                    .map(|read| (read.id.as_raw(), &read.text)),
+                    .map(|read| (read.id.as_raw(), &read.text, read.language.as_ref())),
                 memory.apart(),
             )?
         };
@@ -362,11 +376,19 @@ pub(super) fn index_error((label, property): (&str, &str), e: TextSearchError) -
     }
 }
 
-/// Where each part of `parts` reads its text, by the field ids of `names`.
-fn sources<'a>(parts: &[Part<'a>], names: &FieldInterner) -> Vec<TextSource<'a>> {
+/// Where each of `parts` reads its text, by the field ids of `names`, and the
+/// texts it read so far.
+fn reading<'p, 'a: 'p>(
+    parts: impl Iterator<Item = &'p mut Part<'a>>,
+    names: &FieldInterner,
+) -> Vec<(TextSource<'p>, &'p mut ReadTexts)> {
     parts
-        .iter()
-        .map(|part| TextSource::new(names, part.target.carriers, part.target.property))
+        .map(|part| {
+            let (target, view) = (part.target, &part.view);
+            let fields = (target.property, view.language_property(target.property));
+            let source = TextSource::new(names, target.carriers, fields);
+            (source, &mut part.read)
+        })
         .collect()
 }
 
@@ -485,7 +507,9 @@ impl TextView {
                 continue;
             };
             index.own.clear(memory);
-            let source = TextSource::new(names, index.carriers.as_ref(), &taken.property);
+            let language = index.view.language_property(&taken.property);
+            let fields = (taken.property.as_str(), language);
+            let source = TextSource::new(names, index.carriers.as_ref(), fields);
             reading.push((source, &mut index.own));
         }
         // The rows read: a node's own, or a version of a temporal node.
@@ -717,12 +741,11 @@ impl TextIndexRegistry {
             meter,
         )?;
         if walked {
-            let sources = sources(&parts, names()?.borrow());
+            let every = parts.iter_mut().filter(|part| part.every);
+            let mut reading = reading(every, names()?.borrow());
             for_each_node((txn, shard_id), &mut memory, meter, |memory, id, rows| {
-                for (part, source) in parts.iter_mut().zip(&sources) {
-                    if part.every {
-                        part.read.keep(source, (id, rows, instants), memory)?;
-                    }
+                for (source, texts) in &mut reading {
+                    texts.keep(source, (id, rows, instants), memory)?;
                 }
                 Ok(())
             })?;
@@ -786,16 +809,7 @@ fn read_texts<'p, 'a: 'p, N: Borrow<FieldInterner>>(
         return Ok(());
     }
     meter.add(ids.len() as u64).map_err(FindError::Budget)?;
-    let mut reading: Vec<(TextSource<'_>, &mut ReadTexts)> = {
-        let names = names()?;
-        parts
-            .map(|part| {
-                let target = part.target;
-                let source = TextSource::new(names.borrow(), target.carriers, target.property);
-                (source, &mut part.read)
-            })
-            .collect()
-    };
+    let mut reading = reading(parts, names()?.borrow());
     for_each_node_of((txn, shard_id), ids, memory, meter, |memory, id, rows| {
         for (source, texts) in &mut reading {
             texts.keep(source, (id, rows, instants), memory)?;

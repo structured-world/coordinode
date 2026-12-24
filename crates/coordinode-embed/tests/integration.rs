@@ -72,6 +72,7 @@ mod integration {
     mod temporal_strict_schema;
     mod temporal_traversal;
     mod text_index;
+    mod text_language;
     mod tiered_cache;
     mod unique_admission;
     mod unordered_members;
