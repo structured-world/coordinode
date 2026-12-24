@@ -290,8 +290,12 @@ async fn an_unfinished_install_serves_no_read_and_folds_nothing_at_stop() {
                 served.expect("a finished install serves reads");
             }
         }
-        let applied = node.applied_index();
         node.shutdown().await.expect("shutdown");
+        // Read once nothing applies any more: the group's own entries may
+        // still have applied while the reads above were served.
+        let applied = node.applied_index();
+        let last = node.applied.lock().expect("lock").map(|id| id.index);
+        assert_eq!(last, Some(applied), "the published index is the last");
         let after = base(&engine);
         if unfinished {
             assert_eq!(after, before, "nothing is claimed for the trees");
