@@ -527,31 +527,55 @@ fn commit_node_write(
 
 /// A table written and flushed statement by statement, as one without a
 /// journal is, piles up an L0 run per statement; the compaction scheduler
-/// keeps it from reaching the slowdown threshold under the sustained load and
-/// brings it back to the urgent threshold once the load stops, every row
-/// still reading.
+/// keeps taking them away while the load goes on, and brings L0 back to the
+/// urgent threshold once it stops, every row still reading.
+///
+/// How tall L0 grows meanwhile is the disk's to say: no threshold is a bound
+/// on it. So the writer goes on only once the scheduler, on its own, has
+/// taken runs away since the last series and is behind by one series at most.
+/// Bug prevented: the tables were compacted by nobody, or only once the
+/// writes had stopped.
 #[test]
-fn a_table_written_statement_by_statement_keeps_its_l0_low() {
+fn a_table_written_statement_by_statement_is_compacted_under_the_load() {
     use lsm_tree::AbstractTree;
+
+    const FLUSHES: u32 = 200;
+    const SERIES: u32 = 20;
 
     let dir = tempfile::tempdir().unwrap();
     let config = persistent_config(dir.path());
     let engine = StorageEngine::open(&config).unwrap();
-    let mut highest = 0;
-    for i in 0..200 {
-        flushed_row(&engine, "trades", i);
+    // Runs flushed and no longer in L0: only a compaction takes one away.
+    let mut taken = 0;
+    for flushed in 1..=FLUSHES {
+        flushed_row(&engine, "trades", flushed - 1);
+        if flushed % SERIES != 0 {
+            continue;
+        }
         let tree = engine.columnar_table_tree("trades").unwrap();
-        highest = highest.max(tree.l0_run_count());
+        let flushed = flushed as usize;
+        let before = taken;
+        eventually(
+            &format!("after {flushed} flushes no run left L0 beyond the {before} before"),
+            || {
+                let l0 = tree.l0_run_count();
+                taken = flushed.checked_sub(l0).expect("a run per flush at most");
+                taken > before && l0 <= SERIES as usize
+            },
+        );
     }
-    assert!(
-        highest < config.backpressure.l0_slowdown,
-        "the table's L0 reached {highest} runs under the load"
-    );
     let tree = engine.columnar_table_tree("trades").unwrap();
     eventually("the table's L0 stayed above the urgent threshold", || {
         tree.l0_run_count() <= config.compaction_l0_urgent_threshold
     });
-    assert_eq!(engine.columnar_scan("trades", u64::MAX).unwrap().len(), 201);
+
+    let value = |i: u32| i.to_le_bytes().to_vec();
+    let mut expected = vec![(b"row:anchor".to_vec(), value(FLUSHES - 1))];
+    expected.extend((0..FLUSHES).map(|i| (format!("row:{i:06}").into_bytes(), value(i))));
+    expected.sort_unstable();
+    let mut rows = engine.columnar_scan("trades", u64::MAX).unwrap();
+    rows.sort_unstable();
+    assert_eq!(rows, expected);
 }
 
 /// Dropping a table whose flushes and compactions are queued and running
