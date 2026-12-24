@@ -76,63 +76,122 @@ fn a_group_of_several_is_not_waited_for() {
     }
 }
 
-/// A member with peers that forms its group is held to the same one time and
-/// tells the same causes as one without: it leads, and its log is not applied.
-/// The next open of its store finds it whole and founds the deployment.
+/// Members with peers, which form their own groups on real stores.
 #[cfg(feature = "test-faults")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_forming_member_out_of_time_tells_what_it_lacked() {
+mod forming {
+    use coordinode_storage::engine::core::StorageEngine;
     use coordinode_test_fixtures::{TestPki, alloc_port, member_engine_at};
 
-    let dir = tempfile::tempdir().expect("tempdir");
-    let pki = TestPki::new();
-    let address = format!("http://127.0.0.1:{}", alloc_port());
-    let form = async |engine, ready_within| {
-        let options = super::super::NodeOptions {
+    use openraft::rt::watch::WatchReceiver;
+
+    use super::super::super::{NodeOptions, RaftNode};
+    use super::*;
+    use crate::storage::ApplyPause;
+
+    /// Opens member 1 on `engine` as the one its group forms around.
+    async fn form(
+        engine: Arc<StorageEngine>,
+        pki: &TestPki,
+        ready_within: Duration,
+    ) -> Result<RaftNode, RaftNodeError> {
+        let options = NodeOptions {
             connections: Some(pki.connections(1)),
             sole_voter_ready_timeout: ready_within,
             ..Default::default()
         };
-        super::super::RaftNode::open_cluster_embedded_with_options(
-            1,
-            engine,
-            address.clone(),
-            options,
-        )
-        .await
-    };
+        let address = format!("http://127.0.0.1:{}", alloc_port());
+        RaftNode::open_cluster_embedded_with_options(1, engine, address, options)
+            .await
+            .map(|(node, _handler)| node)
+    }
 
-    let engine = member_engine_at(dir.path());
-    let (reached, release) = crate::storage::ApplyPause::at_term_of_next_opened();
-    let given = Duration::from_millis(300);
-    let refused = form(Arc::clone(&engine), given).await.map(|_| ());
-    reached.await.expect("the entry that opens its term");
-    assert!(
-        matches!(
-            refused,
-            Err(RaftNodeError::NotReady {
-                waited,
-                cause: NotReady::LogUnapplied { .. }
-            }) if waited == given
-        ),
-        "{refused:?}"
-    );
+    /// Drops `engine` once the node that ran on it holds it no more, so its
+    /// directory opens again.
+    async fn close(engine: Arc<StorageEngine>) {
+        let alone = async {
+            while Arc::strong_count(&engine) > 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), alone)
+            .await
+            .expect("the node lets go of the store");
+    }
 
-    release.send(()).expect("the apply still waits");
-    let alone = async {
-        while Arc::strong_count(&engine) > 1 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    /// A member with peers that forms its group is held to the same one time
+    /// and tells the same causes as one without: it leads, and its log is not
+    /// applied. The next open of its store finds it whole and founds the
+    /// deployment.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_out_of_time_tells_what_it_lacked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pki = TestPki::new();
+        let engine = member_engine_at(dir.path());
+        let (reached, release) = ApplyPause::at_term_of_next_opened();
+        let given = Duration::from_millis(300);
+        let refused = form(Arc::clone(&engine), &pki, given).await.map(|_| ());
+        reached.await.expect("the entry that opens its term");
+        assert!(
+            matches!(
+                refused,
+                Err(RaftNodeError::NotReady {
+                    waited,
+                    cause: NotReady::LogUnapplied { .. }
+                }) if waited == given
+            ),
+            "{refused:?}"
+        );
+
+        release.send(()).expect("the apply still waits");
+        close(engine).await;
+        let engine = member_engine_at(dir.path());
+        let node = form(engine, &pki, DEFAULT_SOLE_VOTER_READY_TIMEOUT)
+            .await
+            .expect("the store opens again");
+        assert!(node.is_leader().await);
+        assert!(node.deployment().is_some(), "the deployment is founded");
+        node.shutdown().await.expect("shutdown");
+    }
+
+    /// The only voter of a group whose deployment is recorded is waited for
+    /// when it opens again just as when it formed the group: the open stays
+    /// pending while the member is behind its log, and returns it leading, in
+    /// the same deployment.
+    /// Bug prevented: only an open that had the deployment still to record
+    /// waited, and the others returned a member that refused its first writes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_in_a_recorded_deployment_is_waited_for_too() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pki = TestPki::new();
+        let engine = member_engine_at(dir.path());
+        let node = form(Arc::clone(&engine), &pki, DEFAULT_SOLE_VOTER_READY_TIMEOUT)
+            .await
+            .expect("the group forms");
+        let deployment = node.deployment();
+        assert!(deployment.is_some(), "the deployment is founded");
+        node.shutdown().await.expect("shutdown");
+        drop(node);
+        close(engine).await;
+
+        let engine = member_engine_at(dir.path());
+        let (reached, release) = ApplyPause::at_term_of_next_opened();
+        let opening = form(engine, &pki, Duration::from_secs(60));
+        tokio::pin!(opening);
+        let held = async {
+            reached.await.expect("the entry that opens its term");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        };
+        tokio::select! {
+            ended = &mut opening => {
+                let of = |node: RaftNode| node.raft().metrics().borrow_watched().to_string();
+                panic!("the open ended before the member was ready: {:?}", ended.map(of));
+            }
+            () = held => {}
         }
-    };
-    tokio::time::timeout(Duration::from_secs(30), alone)
-        .await
-        .expect("the node that ran out of time lets go of the store");
-    drop(engine);
-    let engine = member_engine_at(dir.path());
-    let (node, _handler) = form(engine, DEFAULT_SOLE_VOTER_READY_TIMEOUT)
-        .await
-        .expect("the store opens again");
-    assert!(node.is_leader().await);
-    assert!(node.deployment().is_some(), "the deployment is founded");
-    node.shutdown().await.expect("shutdown");
+        release.send(()).expect("the apply still waits");
+        let node = opening.await.expect("the member is ready");
+        assert!(node.is_leader().await);
+        assert_eq!(node.deployment(), deployment);
+        node.shutdown().await.expect("shutdown");
+    }
 }
