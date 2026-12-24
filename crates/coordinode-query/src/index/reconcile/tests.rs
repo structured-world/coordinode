@@ -7,15 +7,18 @@ use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, Stor
 use coordinode_storage::engine::pending::{AdmissionWait, EffectOwner, Footprint};
 use coordinode_storage::engine::transaction::CommitContext;
 
-fn test_engine(dir: &std::path::Path) -> StorageEngine {
-    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+fn config(dir: &std::path::Path) -> StorageConfig {
+    StorageConfig::with_endpoints(vec![EndpointConfig::new(
         "default",
         dir,
         Media::Hdd,
         Durability::Durable,
         Tier::Warm,
-    )]);
-    StorageEngine::open(&config).expect("open engine")
+    )])
+}
+
+fn test_engine(dir: &std::path::Path) -> StorageEngine {
+    StorageEngine::open(&config(dir)).expect("open engine")
 }
 
 fn direct(engine: &StorageEngine) -> Transaction<'_> {
@@ -110,8 +113,11 @@ impl Unfolded {
     /// then the parts are recorded in force.
     fn above(effects: impl FnOnce(&StorageEngine) -> (EffectOwner, Footprint)) -> (Self, Holder) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let engine = std::sync::Arc::new(test_engine(dir.path()));
+        // One clock for the engine and its transactions: the commit held and
+        // the write of the parts are ordered by it.
         let oracle = std::sync::Arc::new(TimestampOracle::resume_from(Timestamp::from_raw(1)));
+        let engine = StorageEngine::open_with_oracle(&config(dir.path()), oracle.clone());
+        let engine = std::sync::Arc::new(engine.expect("open engine"));
         let indexes = LocalIndexStore::new(&engine);
         let mut txn = Transaction::begin(&engine, Some(&oracle), oracle.next());
         let mut lookup = indexes
@@ -145,7 +151,11 @@ impl Unfolded {
             _dir: dir,
         };
         assert_eq!(unfolded.engine.pending_commits().in_flight(), 1);
-        assert!(holder.at < unfolded.written_at());
+        let (held_at, written_at) = (holder.at, unfolded.written_at());
+        assert!(
+            held_at < written_at,
+            "held at {held_at}, written at {written_at}"
+        );
         (unfolded, holder)
     }
 

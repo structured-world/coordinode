@@ -1411,54 +1411,212 @@ fn a_build_outwaited_by_an_older_transaction_fails() {
     );
 }
 
-/// A fold that outwaits the configured wait for a commit in flight leaves the
-/// parts of the change as they are, and the next call folds them once the
-/// commit has ended.
-#[test]
-fn a_fold_that_ran_out_of_time_goes_on_at_the_next_call() {
-    let env = env();
-    let store = LocalIndexStore::new(&env.engine);
-    let mut txn = env.begin();
-    let mut lookup = store
-        .publish_label_lookup_txn(&mut txn, IndexDescriptor::label_lookup())
-        .expect("publish the lookup")
-        .expect("a lookup");
-    commit(&mut txn).expect("commit the lookup");
-    drop(txn);
-    let label = env.label_id("Probe");
-    let (_, unknown) = env
-        .engine
-        .pending_commits()
-        .admit_allocated(
-            || env.oracle.as_ref().expect("an oracle").next().as_raw(),
-            Vec::new(),
-            Vec::new(),
-            None,
+/// A change of what a type implies with its parts proposed in the label
+/// lookup and its certification accepted, and above both a commit of unknown
+/// effects still in flight: the write that concludes the change lands above
+/// it, so no view a fold takes holds that write until the commit ends.
+struct Concluding<'e> {
+    operation: GenerationId,
+    lookup: coordinode_modality::IndexId,
+    env: &'e TestEnv,
+    held: Option<coordinode_storage::engine::pending::Admission<'e>>,
+}
+
+impl<'e> Concluding<'e> {
+    fn over(env: &'e TestEnv) -> Self {
+        use coordinode_modality::LabelCertificationRecord;
+
+        let store = LocalIndexStore::new(&env.engine);
+        let label = env.label_id("Probe");
+        let mut txn = env.begin();
+        let lookup = store
+            .publish_label_lookup_txn(&mut txn, IndexDescriptor::label_lookup())
+            .expect("publish the lookup")
+            .expect("a lookup");
+        commit(&mut txn).expect("commit the lookup");
+        drop(txn);
+        let mut txn = env.begin();
+        let operation = store.allocate_generation_txn(&mut txn).expect("operation");
+        crate::index::reconcile::propose_parts_txn(
+            &env.engine,
+            &mut txn,
+            operation,
+            &[(label, "Probe".to_string())],
         )
-        .expect("hold a commit of unknown effects");
-    let [change, gained, retired] = [1_000, 1_001, 1_002].map(GenerationId::from_raw);
-    lookup.propose_parts(label, change, gained, retired);
-    lookup.conclude_parts(change, coordinode_modality::PartState::InForce);
-    let mut txn = env.begin();
-    store
-        .put_definition_txn(&mut txn, &lookup)
-        .expect("record the parts");
-    commit(&mut txn).expect("commit the parts");
-    drop(txn);
+        .expect("propose the parts");
+        store
+            .put_certification_txn(
+                &mut txn,
+                &LabelCertificationRecord::accepted(operation, vec!["Probe".to_string()]),
+                None,
+            )
+            .expect("accept the certification");
+        commit(&mut txn).expect("commit the change");
+        drop(txn);
+        let (_, held) = env
+            .engine
+            .pending_commits()
+            .admit_allocated(
+                || env.oracle.as_ref().expect("an oracle").next().as_raw(),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .expect("hold a commit of unknown effects");
+        Self {
+            operation,
+            lookup: lookup.id,
+            env,
+            held: Some(held),
+        }
+    }
+
+    fn parts(&self) -> Vec<coordinode_modality::SelectionPart> {
+        LocalIndexStore::new(&self.env.engine)
+            .load_definition(self.lookup)
+            .expect("load")
+            .expect("the lookup")
+            .selection
+    }
+
+    /// Both parts are there, withdrawn: concluded and not folded.
+    fn assert_unfolded(&self) {
+        let parts = self.parts();
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert!(
+            parts
+                .iter()
+                .all(|p| p.state == coordinode_modality::PartState::Withdrawn),
+            "{parts:?}"
+        );
+    }
+
+    /// End the commit in flight; the parts go with nothing else asked.
+    fn assert_folds_once_the_commit_ends(&mut self) {
+        drop(self.held.take());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !self.parts().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "left with no commit in flight: {:?}",
+                self.parts()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// A certification answers and gives its seat back as soon as it concluded:
+/// with one build running at once and the fold of its parts held back by a
+/// commit in flight, its outcome is there and an unrelated build runs. The
+/// parts are folded once the commit ends, with nothing else asked.
+/// Bug prevented: the parts were left for a call nobody makes.
+#[test]
+fn a_certification_leaves_its_seat_before_its_parts_are_folded() {
+    const PATIENCE: Option<Duration> = Some(Duration::from_secs(20));
+
+    let env = env();
+    let mut change = Concluding::over(&env);
+    let builds = env.service_with(IndexBuildConfig {
+        max_running: 1,
+        ..IndexBuildConfig::default()
+    });
+
+    builds
+        .submit_certification(change.operation)
+        .expect("submit");
+    let concluded = builds.wait(change.operation, PATIENCE).expect("wait");
+    assert!(
+        matches!(concluded, Some(IndexBuildOutcome::Failed(_))),
+        "no candidate is published for it: {concluded:?}"
+    );
+    change.assert_unfolded();
+    let unrelated = GenerationId::from_raw(9_000);
+    builds
+        .run_local(unrelated, Box::new(|_| Ok(0)))
+        .expect("submit an unrelated build");
+    let ran = builds.wait(unrelated, PATIENCE).expect("wait");
+    assert!(
+        matches!(ran, Some(IndexBuildOutcome::Published { .. })),
+        "{ran:?}"
+    );
+    change.assert_unfolded();
+
+    change.assert_folds_once_the_commit_ends();
+    builds.shutdown();
+}
+
+/// A cancellation whose parts a commit in flight holds back past the
+/// configured wait says they are not folded, with the change cancelled and
+/// its parts whole; they are folded once the commit ends.
+/// Bug prevented: it answered as if they were folded.
+#[test]
+fn a_cancellation_does_not_claim_a_fold_it_outwaited() {
+    let env = env();
+    let mut change = Concluding::over(&env);
     let builds = env.service_with(IndexBuildConfig {
         older_transactions_wait: Duration::from_millis(50),
         ..IndexBuildConfig::default()
     });
-    let parts = || {
-        let stored = store.load_definition(lookup.id).expect("load");
-        stored.expect("the lookup").selection
-    };
 
-    builds.resume().expect("the open does not fail");
-    assert_eq!(parts(), lookup.selection, "nothing is lost");
-    drop(unknown);
-    builds.resume().expect("the next call");
-    assert_eq!(parts(), []);
+    let answered = builds.cancel(change.operation);
+    assert!(
+        matches!(&answered, Err(why) if why.contains("not folded")),
+        "{answered:?}"
+    );
+    let (record, _) = LocalIndexStore::new(&env.engine)
+        .load_certification(change.operation)
+        .expect("load")
+        .expect("the certification");
+    assert_eq!(record.state, BuildState::Cancelled);
+    change.assert_unfolded();
+
+    change.assert_folds_once_the_commit_ends();
+    builds.shutdown();
+}
+
+/// An open does not wait for the commit that holds back the parts a change
+/// left before the last close: they are folded once it ends. A close
+/// meanwhile ends the fold and leaves them whole for the next open.
+#[test]
+fn an_open_leaves_parts_held_back_to_the_background() {
+    let env = env();
+    let mut change = Concluding::over(&env);
+    let store = LocalIndexStore::new(&env.engine);
+    let mut txn = env.begin();
+    let (mut lookup, version) = store
+        .definition_versioned(change.lookup)
+        .expect("load")
+        .expect("the lookup");
+    lookup.conclude_parts(change.operation, coordinode_modality::PartState::Withdrawn);
+    store
+        .expect_definition_txn(&mut txn, lookup.id, Some(version))
+        .expect("condition");
+    store
+        .put_definition_txn(&mut txn, &lookup)
+        .expect("conclude the parts");
+    let (mut record, version) = store
+        .load_certification(change.operation)
+        .expect("load")
+        .expect("the certification");
+    record.state = BuildState::Cancelled;
+    store
+        .put_certification_txn(&mut txn, &record, Some(version))
+        .expect("end the certification");
+    commit(&mut txn).expect("commit the conclusion");
+    drop(txn);
+
+    let closed = service(&env);
+    closed.resume().expect("open");
+    change.assert_unfolded();
+    closed.shutdown();
+    change.assert_unfolded();
+
+    let opened = service(&env);
+    opened.resume().expect("open again");
+    change.assert_unfolded();
+    change.assert_folds_once_the_commit_ends();
+    opened.shutdown();
 }
 
 /// Raising the number of builds that run at once seats a waiting build

@@ -255,24 +255,19 @@ fn a_concluded_change_is_folded_into_one_scope() {
     }
 }
 
-/// A change whose fold gave up below a commit in flight does not hold back a
-/// later change of the same label for good: once the commit has ended, the
-/// later change goes through without the database being opened again.
-/// Bug prevented: the parts left are folded only after some other change
-/// concludes, and a change of this label is refused before it could.
+/// A change put in force while a commit in flight holds back the fold of its
+/// parts answers as in force, and once that commit has ended the parts are
+/// folded with nothing else asked: the next change of the same label goes
+/// through at its first run, the database never opened again.
+/// Bug prevented: the parts were left for some other change to fold, and a
+/// change of this label was refused before it could.
 #[test]
-fn a_change_follows_one_whose_fold_gave_up() {
+fn a_change_follows_one_whose_fold_was_held_back() {
     use std::sync::mpsc::channel;
-    use std::time::{Duration, Instant};
-    const PATIENCE: Duration = Duration::from_secs(20);
 
     let mut db = things();
     db.execute_cypher("CREATE (:Task {title: 'x'}), (:Thing {title: 'y'})")
         .expect("nodes");
-    db.set_index_build_config(coordinode_query::index::IndexBuildConfig {
-        older_transactions_wait: Duration::from_millis(50),
-        ..db.index_build_config()
-    });
     // The commit is admitted before the change concludes, so below the write
     // that puts its parts in force.
     let engine = db.engine_shared();
@@ -294,30 +289,24 @@ fn a_change_follows_one_whose_fold_gave_up() {
         admission.recv().expect("the commit is admitted");
         concluded.send(holder).expect("the test takes the holder");
     }));
-    let (stopped, fold) = channel();
-    *coordinode_query::index::lifecycle::AFTER_CERTIFICATION.lock() = Some(Box::new(move || {
-        stopped.send(()).expect("the test waits for the fold");
-    }));
 
-    db.execute_cypher("ALTER NODE TYPE Task SET IMPLIES (Thing)")
-        .expect("the change is put in force");
+    let rows = db
+        .execute_cypher("ALTER NODE TYPE Task SET IMPLIES (Thing)")
+        .expect("alter");
+    assert_eq!(
+        rows[0].get("operation"),
+        Some(&Value::Null),
+        "in force, not still being proved: {rows:?}"
+    );
     let holder = conclusion.recv().expect("the holder");
-    fold.recv_timeout(PATIENCE).expect("the fold ends");
-    assert!(!folded(&db), "the commit in flight held the fold back");
+    assert!(!folded(&db), "the commit in flight holds the fold back");
     end.send(()).expect("the holder waits");
     holder.join().expect("the commit ends");
+    assert_eq!(count(&mut db, "MATCH (n:Thing) RETURN n"), 2, "in force");
 
-    let deadline = Instant::now() + PATIENCE;
-    while let Err(error) = db.execute_cypher("ALTER NODE TYPE Task SET IMPLIES ()") {
-        let error = error.to_string();
-        assert!(error.contains("not folded"), "{error}");
-        assert!(
-            Instant::now() < deadline,
-            "still refused with no commit in flight: {error}; left {:?}",
-            unfolded(&db)
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    await_folded(&db);
+    db.execute_cypher("ALTER NODE TYPE Task SET IMPLIES ()")
+        .expect("the next change of the label");
     await_folded(&db);
     assert_eq!(count(&mut db, "MATCH (n:Thing) RETURN n"), 1);
 }
