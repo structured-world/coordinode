@@ -1,3 +1,4 @@
+use coordinode_core::graph::types::Value;
 use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, Tier};
 
 use super::*;
@@ -311,14 +312,15 @@ async fn filled(dir: &std::path::Path) {
 /// `db` holds what [`filled`] wrote and takes a write at once.
 fn assert_serves(db: &ReplicatedDatabase) {
     assert_eq!(db.leader(), Some(1));
-    let run = |query| db.database().write().execute_cypher(query).unwrap().len();
-    assert_eq!(
-        run("MATCH (n:Kept) RETURN n.k"),
-        3,
-        "what was stored before"
-    );
+    let run = |query| db.database().write().execute_cypher(query).unwrap();
+    let kept = || {
+        let rows = run("MATCH (n:Kept) RETURN n.k AS k ORDER BY k");
+        rows.iter().map(|row| row["k"].clone()).collect::<Vec<_>>()
+    };
+    let numbers = |to| (1..=to).map(Value::Int).collect::<Vec<_>>();
+    assert_eq!(kept(), numbers(3), "what was stored before");
     run("CREATE (:Kept {k: 4})");
-    assert_eq!(run("MATCH (n:Kept) RETURN n.k"), 4, "with the write after");
+    assert_eq!(kept(), numbers(4), "with the write after");
 }
 
 /// Opens the store of [`filled`] again, its member leading by a committed vote
