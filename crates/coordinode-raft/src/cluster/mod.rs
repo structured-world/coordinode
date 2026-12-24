@@ -33,6 +33,7 @@ pub mod grpc_server;
 mod log_release;
 pub mod nemesis;
 pub(crate) mod network;
+mod readiness;
 pub mod timing;
 pub mod version;
 
@@ -57,6 +58,7 @@ use catch_up::CatchUp;
 pub use admission::{Admission, DEPLOYMENT_METADATA_KEY, Enrollment};
 pub use grpc_server::RaftGrpcHandler;
 use network::{GrpcNetworkFactory, StubNetworkFactory};
+pub use readiness::{DEFAULT_SOLE_VOTER_READY_TIMEOUT, NotReady};
 use version::VersionGate;
 
 use crate::proto::replication::raft_service_server::RaftServiceServer;
@@ -135,7 +137,6 @@ impl SnapshotTriggerConfig {
 }
 
 /// How a node is opened beyond its identity, storage and address.
-#[derive(Default)]
 pub struct NodeOptions {
     /// When the node snapshots its state.
     pub snapshots: SnapshotTriggerConfig,
@@ -143,6 +144,13 @@ pub struct NodeOptions {
     pub timing: ElectionTiming,
     /// When this member stands for election relative to the others.
     pub preference: ElectionPreference,
+    /// How long opening a node that is its group's only voter waits for it to
+    /// be ready, from when its consensus runs: its membership shows, it leads
+    /// by a confirmed vote and has applied its log. One time for all three.
+    /// The open fails with [`RaftNodeError::NotReady`] past it. No part of
+    /// the group's election timing, and not a bound on a join or on a group
+    /// with other voters, which the open does not wait for.
+    pub sole_voter_ready_timeout: std::time::Duration,
     /// The embedding application's format epoch, half of the version pair
     /// members are matched on. A server runs zero.
     pub host_epoch: u64,
@@ -165,6 +173,22 @@ pub struct NodeOptions {
     /// deployment's first: another group of the same deployment. `None`
     /// identifies a new deployment.
     pub deployment: Option<DeploymentId>,
+}
+
+impl Default for NodeOptions {
+    fn default() -> Self {
+        Self {
+            snapshots: SnapshotTriggerConfig::default(),
+            timing: ElectionTiming::default(),
+            preference: ElectionPreference::default(),
+            sole_voter_ready_timeout: DEFAULT_SOLE_VOTER_READY_TIMEOUT,
+            host_epoch: 0,
+            group: GroupId::default(),
+            connections: None,
+            enrollment: None,
+            deployment: None,
+        }
+    }
 }
 
 /// Writes the metadata commands a node proposes on its own behalf: the
@@ -475,10 +499,6 @@ fn command_request(
     })
 }
 
-/// How long opening a node that is its group's only voter waits for it to
-/// elect itself: one vote made durable, so seconds only on a stalled disk.
-const SINGLE_NODE_ELECTION_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// Whether a member being opened forms (or resumes) its group, or joins one.
 enum Founding {
     /// The group forms around this node, reached at `advertise`.
@@ -490,52 +510,13 @@ enum Founding {
 /// Whether `node_id` is the only voter of the membership in effect.
 fn only_voter(raft: &RaftInstance, node_id: u64) -> bool {
     use openraft::rt::watch::WatchReceiver;
-    let metrics = raft.metrics();
-    let metrics = metrics.borrow_watched();
-    let joint = metrics.membership_config.membership().get_joint_config();
-    matches!(joint.as_slice(), [voters] if voters.len() == 1 && voters.contains(&node_id))
-}
-
-/// Wait until the metrics show the membership just initialized or
-/// restored; whether there is one.
-async fn await_membership(raft: &RaftInstance) -> Result<bool, RaftNodeError> {
-    raft.wait(Some(SINGLE_NODE_ELECTION_WAIT))
-        .metrics(
-            |m| {
-                m.membership_config
-                    .membership()
-                    .get_joint_config()
-                    .first()
-                    .is_some_and(|voters| !voters.is_empty())
-            },
-            "the membership shows in the metrics",
-        )
-        .await
-        .map(|_| true)
-        .map_err(|e| RaftNodeError::Init(format!("the membership did not show: {e}")))
+    readiness::is_sole_voter(&raft.metrics().borrow_watched(), node_id)
 }
 
 /// Whether `node_id` leads a group whose only voter it is.
 fn leads_alone(raft: &RaftInstance, node_id: u64) -> bool {
     use openraft::rt::watch::WatchReceiver;
     only_voter(raft, node_id) && raft.metrics().borrow_watched().state.is_leader()
-}
-
-/// Wait for a group's only voter to elect itself and apply the entry that
-/// opens its term, so it takes writes.
-async fn await_self_election(raft: &RaftInstance) -> Result<(), RaftNodeError> {
-    raft.wait(Some(SINGLE_NODE_ELECTION_WAIT))
-        .metrics(
-            |m| {
-                m.state.is_leader()
-                    && m.vote.is_committed()
-                    && m.last_applied.map(|id| id.index) >= m.last_log_index
-            },
-            "the only voter elects itself",
-        )
-        .await
-        .map(|_| ())
-        .map_err(|e| RaftNodeError::Init(format!("the node did not become leader: {e}")))
 }
 
 /// Schema-partition key recording the deployment a joining store is bound
@@ -909,6 +890,7 @@ impl RaftNode {
             snapshots: snap_config,
             timing,
             preference,
+            sole_voter_ready_timeout,
             host_epoch,
             group,
             connections: _,
@@ -1008,27 +990,8 @@ impl RaftNode {
         // writes once its vote is durable and the entry opening its term is
         // applied. Returned before that, it would refuse its first writes as
         // not the leader, so the election is waited for here.
-        // The metrics catch up with the membership just initialized or
-        // restored, so the wait starts once they name the voters: a group of
-        // others is left to elect its own leader.
-        raft.wait(Some(SINGLE_NODE_ELECTION_WAIT))
-            .metrics(
-                |m| {
-                    let joint = m.membership_config.membership().get_joint_config();
-                    let Some(voters) = joint.first().filter(|v| !v.is_empty()) else {
-                        return false;
-                    };
-                    if voters.iter().any(|&id| id != node_id) {
-                        return true;
-                    }
-                    m.state.is_leader()
-                        && m.vote.is_committed()
-                        && m.last_applied.map(|id| id.index) >= m.last_log_index
-                },
-                "the only voter elects itself",
-            )
-            .await
-            .map_err(|e| RaftNodeError::Init(format!("the node did not become leader: {e}")))?;
+        // A group of others is left to elect its own leader.
+        readiness::await_sole_voter(&raft, node_id, sole_voter_ready_timeout).await?;
 
         let raft = Arc::new(raft);
         let commands = Commands::new(Arc::clone(&raft), Arc::clone(&engine), oracle);
@@ -1178,6 +1141,7 @@ impl RaftNode {
             snapshots: snap_config,
             timing,
             preference,
+            sole_voter_ready_timeout,
             host_epoch,
             group,
             connections,
@@ -1381,8 +1345,9 @@ impl RaftNode {
                 // A group of one identifies its deployment as it forms: a
                 // node joining it is provisioned with the identity.
                 let unrecorded = deployment.borrow().is_none();
-                if unrecorded && await_membership(&raft).await? && only_voter(&raft, node_id) {
-                    await_self_election(&raft).await?;
+                if unrecorded
+                    && readiness::await_sole_voter(&raft, node_id, sole_voter_ready_timeout).await?
+                {
                     found_deployment(&commands, &mut deployment, forming_in).await?;
                 }
                 Some(advertise.clone())
@@ -4273,6 +4238,17 @@ fn snapshot_due(
 pub enum RaftNodeError {
     #[error("failed to initialize raft node: {0}")]
     Init(String),
+
+    /// The node was opened as its group's only voter and was not ready within
+    /// [`NodeOptions::sole_voter_ready_timeout`]. Its store is left whole: it
+    /// opens again once what the delayed node still runs has let go of it.
+    #[error("the node was not ready to serve within {waited:?}: {cause}")]
+    NotReady {
+        /// The time it was given.
+        waited: std::time::Duration,
+        /// What it had not reached.
+        cause: NotReady,
+    },
 
     #[error("failed to shut down raft node: {0}")]
     Shutdown(String),

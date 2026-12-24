@@ -218,6 +218,7 @@ pub(crate) async fn serve(
         // Applied by `member::options`.
         advertise_addr: _,
         election_preference: _,
+        sole_voter_ready_timeout_secs: _,
         registry_heartbeat_ms: _,
         raft_snapshot_entries: _,
         raft_snapshot_log_bytes: _,

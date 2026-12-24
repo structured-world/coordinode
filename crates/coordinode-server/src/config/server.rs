@@ -412,6 +412,9 @@ pub struct ServerConfig {
     /// How long a join may take to catch the new member up before it fails,
     /// in seconds (`None` = 1800).
     pub join_timeout_secs: Option<NonZeroU64>,
+    /// How long the start waits for a node that is its group's only voter to
+    /// lead and apply its log, in seconds (`None` = 10).
+    pub sole_voter_ready_timeout_secs: Option<NonZeroU64>,
     /// Entries applied since the last Raft snapshot that trigger the next
     /// (`None` = 10000).
     pub raft_snapshot_entries: Option<NonZeroU64>,
@@ -798,6 +801,7 @@ impl Default for ServerConfig {
             membership_change_timeout_secs: None,
             join_readiness_lag_entries: None,
             join_timeout_secs: None,
+            sole_voter_ready_timeout_secs: None,
             raft_snapshot_entries: None,
             raft_snapshot_log_bytes: None,
             raft_snapshot_min_interval_secs: None,

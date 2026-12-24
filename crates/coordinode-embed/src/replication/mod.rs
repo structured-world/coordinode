@@ -33,7 +33,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use coordinode_core::txn::timestamp::TimestampOracle;
-use coordinode_raft::cluster::{GroupId, NodeOptions, RaftGrpcHandler, RaftNodeError};
+use coordinode_raft::cluster::{
+    DEFAULT_SOLE_VOTER_READY_TIMEOUT, GroupId, NodeOptions, RaftGrpcHandler,
+};
 use coordinode_replicate::SegmentInstaller;
 use coordinode_storage::engine::config::StorageConfig;
 use coordinode_storage::engine::core::StorageEngine;
@@ -44,8 +46,8 @@ use crate::{Database, DatabaseError};
 
 pub use coordinode_raft::cluster::version::VersionReport;
 pub use coordinode_raft::cluster::{
-    DeploymentId, ElectionPreference, ElectionTiming, Enrollment, RaftNode, SnapshotTriggerConfig,
-    TimingError,
+    DeploymentId, ElectionPreference, ElectionTiming, Enrollment, NotReady, RaftNode,
+    RaftNodeError, SnapshotTriggerConfig, TimingError,
 };
 pub use coordinode_wire::peer::{PeerIdentity, PeerTarget, PeerTimeouts, SecurityContext};
 pub use index_copy::segment_peers;
@@ -122,6 +124,14 @@ pub struct MemberOptions {
     pub timing: ElectionTiming,
     /// When this member stands for election relative to the others.
     pub preference: ElectionPreference,
+    /// How long opening a member that is its group's only voter waits for it
+    /// to be ready to serve: its membership shows, it leads by a confirmed
+    /// vote and has applied its log, all within this one time (10 s unless
+    /// set). Past it the open fails with [`RaftNodeError::NotReady`], which
+    /// names the one it had not reached. A joining member and a group with
+    /// other voters are not waited for under it, nor does it change when a
+    /// member stands for election.
+    pub sole_voter_ready_timeout: Duration,
     /// The host's format epoch: members are matched on the engine's format
     /// version and on this, and a member that matches neither is read-only.
     /// Raise it when the format of what the host stores changes.
@@ -144,6 +154,7 @@ impl MemberOptions {
             peering: None,
             timing: ElectionTiming::default(),
             preference: ElectionPreference::default(),
+            sole_voter_ready_timeout: DEFAULT_SOLE_VOTER_READY_TIMEOUT,
             host_epoch: 0,
             snapshots: SnapshotTriggerConfig::default(),
             routing: routing::RoutingLimits::default(),
@@ -722,6 +733,7 @@ impl Member {
             peering,
             timing,
             preference,
+            sole_voter_ready_timeout,
             host_epoch,
             snapshots,
             routing: _,
@@ -731,6 +743,7 @@ impl Member {
             snapshots,
             timing,
             preference,
+            sole_voter_ready_timeout,
             host_epoch,
             group: GroupId::FORMING,
             ..NodeOptions::default()

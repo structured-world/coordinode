@@ -83,6 +83,9 @@ pub(super) fn options(
     };
     options.timing = timing;
     options.preference = cfg.election_preference();
+    if let Some(secs) = cfg.sole_voter_ready_timeout_secs {
+        options.sole_voter_ready_timeout = Duration::from_secs(secs.get());
+    }
     // The member's database opens the one consumer registry over the group's
     // log; the operator's cadence reaches its background service.
     options.consumers = registry::background_config(registry::RegistryTuning {

@@ -151,6 +151,23 @@ fn join_settings_parse_from_the_config_file() {
     assert!(ServerConfig::load(Some(path.to_str().unwrap())).is_err());
 }
 
+/// How long a node alone is waited for at its start is a config-file setting:
+/// unset it leaves the member's default, set it reaches the member's options,
+/// and zero is refused.
+#[test]
+fn sole_voter_ready_timeout_parses_from_the_config_file() {
+    let d = ServerConfig::default();
+    assert!(d.sole_voter_ready_timeout_secs.is_none());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("c.yaml");
+    std::fs::write(&path, "sole_voter_ready_timeout_secs: 45\n").unwrap();
+    let c = ServerConfig::load(Some(path.to_str().unwrap())).unwrap();
+    assert_eq!(c.sole_voter_ready_timeout_secs.map(|v| v.get()), Some(45));
+
+    std::fs::write(&path, "sole_voter_ready_timeout_secs: 0\n").unwrap();
+    assert!(ServerConfig::load(Some(path.to_str().unwrap())).is_err());
+}
+
 /// The election settings: unset they give the rack profile and an ordinary
 /// member; a profile and a single replaced value combine; timing that would
 /// let a healthy group keep electing is refused when it is resolved.

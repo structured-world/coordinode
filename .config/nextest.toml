@@ -84,7 +84,10 @@ default-filter = '''not (
       + test(=index::vector_build::tests::a_write_during_a_long_scan_is_in_the_graph_before_the_index_is_ready)
       + test(=index::vector_build::tests::every_node_written_across_a_large_build_is_a_member)
     ))
-  + (binary_id(coordinode-embed) & test(=repair::tests::database_open_finishes_an_interrupted_rebuild))
+  + (binary_id(coordinode-embed) & (
+      test(=repair::tests::database_open_finishes_an_interrupted_rebuild)
+      + test(=replication::tests::a_reopen_outlasts_the_default_wait_when_given_more)
+    ))
   + (binary_id(coordinode-embed::integration) & (
       test(/^integration::kill_fuzz::/)
       + test(=integration::crash::crash_child_writes_then_aborts)

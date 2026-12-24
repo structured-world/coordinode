@@ -323,19 +323,22 @@ fn assert_serves(db: &ReplicatedDatabase) {
     assert_eq!(kept(), numbers(4), "with the write after");
 }
 
-/// Opens the store of [`filled`] again, its member leading by a committed vote
-/// and one entry behind its log until the sender lets it go on.
+/// Opens the store of [`filled`] again, giving the member `ready_within`. It
+/// leads by a committed vote and is one entry behind its log until the sender
+/// lets it go on.
 async fn reopening(
     dir: &std::path::Path,
+    ready_within: Duration,
 ) -> (
     tokio::task::JoinHandle<Result<ReplicatedDatabase, ReplicationError>>,
     tokio::sync::oneshot::Sender<()>,
 ) {
     let (reached, release) = coordinode_raft::storage::ApplyPause::at_term_of_next_opened();
     let storage = storage(dir);
-    let opening = tokio::spawn(async move {
-        ReplicatedDatabase::open(&storage, MemberOptions::new(1), None).await
-    });
+    let mut options = MemberOptions::new(1);
+    options.sole_voter_ready_timeout = ready_within;
+    let opening =
+        tokio::spawn(async move { ReplicatedDatabase::open(&storage, options, None).await });
     tokio::time::timeout(Duration::from_secs(60), reached)
         .await
         .expect("the member comes to the entry that opens its term")
@@ -343,18 +346,15 @@ async fn reopening(
     (opening, release)
 }
 
-/// A member alone that leads again but has not applied its log yet is waited
-/// for: the open stays pending, and returns a member that has the data and
-/// takes a write once the apply has caught up.
-/// Bug prevented: the open gave up after 10 s of its own, whatever time the
-/// host had for it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_reopen_waits_for_a_slow_apply() {
+/// Reopens the store of [`filled`] with a minute to get ready, holds the
+/// apply back for `delay` and checks that the one open stays pending through
+/// it and then returns a member that serves.
+async fn assert_waits_through(delay: Duration) {
     let dir = tempfile::tempdir().unwrap();
     filled(dir.path()).await;
-    let (mut opening, release) = reopening(dir.path()).await;
+    let (mut opening, release) = reopening(dir.path(), Duration::from_secs(60)).await;
 
-    let ended = tokio::time::timeout(Duration::from_secs(11), &mut opening).await;
+    let ended = tokio::time::timeout(delay, &mut opening).await;
     if let Ok(ended) = ended {
         let failure = ended.unwrap().err().map(|e| e.to_string());
         panic!("the open ended before the apply went on: {failure:?}");
@@ -365,6 +365,24 @@ async fn a_reopen_waits_for_a_slow_apply() {
     db.shutdown().await.unwrap();
 }
 
+/// A member alone that leads again but has not applied its log yet is waited
+/// for: the open stays pending, and returns a member that has the data and
+/// takes a write once the apply has caught up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reopen_waits_for_a_slow_apply() {
+    assert_waits_through(Duration::from_millis(300)).await;
+}
+
+/// The time a host gives the open is the only bound on it.
+/// Bug prevented: the open gave up after 10 s of its own, whatever time the
+/// host had for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reopen_outlasts_the_default_wait_when_given_more() {
+    let default = MemberOptions::new(1).sole_voter_ready_timeout;
+    assert_eq!(default, Duration::from_secs(10));
+    assert_waits_through(default + Duration::from_secs(1)).await;
+}
+
 /// An open that runs out of time tells what it was waiting for, and leaves a
 /// store that opens whole once the delay is over.
 /// Bug prevented: a member that led and only lagged behind its log was
@@ -373,20 +391,48 @@ async fn a_reopen_waits_for_a_slow_apply() {
 async fn a_reopen_out_of_time_tells_the_apply_from_the_election() {
     let dir = tempfile::tempdir().unwrap();
     filled(dir.path()).await;
-    let (opening, release) = reopening(dir.path()).await;
+    let given = Duration::from_millis(300);
+    let (opening, release) = reopening(dir.path(), given).await;
 
-    let failure = match opening.await.unwrap() {
-        Ok(_) => panic!("the open returned a member behind its log"),
-        Err(failure) => failure.to_string(),
-    };
+    match opening.await.unwrap() {
+        Err(ReplicationError::Consensus(RaftNodeError::NotReady {
+            waited,
+            cause: NotReady::LogUnapplied { applied, last_log },
+        })) => {
+            assert_eq!(waited, given);
+            assert!(applied < Some(last_log), "{applied:?} of {last_log}");
+        }
+        other => panic!("not a member behind its log: {:?}", other.err()),
+    }
+    // The apply under way still holds the store, which is not taken from it.
+    let options = || MemberOptions::new(1);
+    let refused = ReplicatedDatabase::open(&storage(dir.path()), options(), None).await;
+    assert!(
+        matches!(
+            refused,
+            Err(ReplicationError::Storage(
+                coordinode_storage::error::StorageError::StoreInUse { .. }
+            ))
+        ),
+        "{:?}",
+        refused.err()
+    );
+
     release.send(()).unwrap();
-    let db = ReplicatedDatabase::open(&storage(dir.path()), MemberOptions::new(1), None)
+    let reopened = async {
+        loop {
+            match ReplicatedDatabase::open(&storage(dir.path()), options(), None).await {
+                // Let go of by the member that ran out of time in a moment.
+                Err(ReplicationError::Storage(
+                    coordinode_storage::error::StorageError::StoreInUse { .. },
+                )) => tokio::time::sleep(Duration::from_millis(5)).await,
+                opened => return opened.unwrap(),
+            }
+        }
+    };
+    let db = tokio::time::timeout(Duration::from_secs(30), reopened)
         .await
-        .unwrap_or_else(|e| panic!("the store does not open again: {e}, after: {failure}"));
+        .expect("the store is let go of once the apply ends");
     assert_serves(&db);
     db.shutdown().await.unwrap();
-    assert!(
-        !failure.contains("did not become leader"),
-        "it led and lagged behind its log: {failure}"
-    );
 }

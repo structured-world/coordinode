@@ -1,0 +1,138 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use super::*;
+use crate::member::MemberNode;
+use crate::storage::{CommittedLeaderId, LogId, Vote};
+
+/// Node 1 leading by a committed vote in a group of `configs`, its log ending
+/// at 51 and applied through `applied`.
+fn leading(configs: &[&[u64]], applied: Option<u64>) -> openraft::RaftMetrics<TypeConfig> {
+    let term = CommittedLeaderId {
+        term: 3,
+        node_id: 1,
+    };
+    let voters: Vec<BTreeSet<u64>> = configs
+        .iter()
+        .map(|ids| ids.iter().copied().collect())
+        .collect();
+    let nodes: BTreeMap<u64, MemberNode> = voters
+        .iter()
+        .flatten()
+        .map(|id| (*id, MemberNode::default()))
+        .collect();
+    let membership = openraft::Membership::new(voters, nodes).expect("a valid membership");
+    let mut metrics = openraft::RaftMetrics::new_initial(1);
+    metrics.membership_config = Arc::new(openraft::StoredMembership::new(
+        Some(LogId::new(term, 1)),
+        membership,
+    ));
+    metrics.state = openraft::ServerState::Leader;
+    metrics.vote = Vote::new_committed(term.term, term.node_id);
+    metrics.last_log_index = Some(51);
+    metrics.last_applied = applied.map(|index| LogId::new(term, index));
+    metrics
+}
+
+/// Each thing a group's only voter can lack is told from the others, and it is
+/// ready with the last entry applied, not one before.
+#[test]
+fn what_the_only_voter_lacks_is_told_apart() {
+    let missing = openraft::RaftMetrics::new_initial(1);
+    assert_eq!(lacks(&missing, 1), Some(NotReady::MembershipMissing));
+
+    let mut follower = leading(&[&[1]], Some(51));
+    follower.state = openraft::ServerState::Candidate;
+    assert_eq!(lacks(&follower, 1), Some(NotReady::LeadershipUnconfirmed));
+
+    let mut uncommitted = leading(&[&[1]], Some(51));
+    uncommitted.vote = Vote::new(3, 1);
+    assert_eq!(
+        lacks(&uncommitted, 1),
+        Some(NotReady::LeadershipUnconfirmed)
+    );
+
+    for applied in [None, Some(50)] {
+        assert_eq!(
+            lacks(&leading(&[&[1]], applied), 1),
+            Some(NotReady::LogUnapplied {
+                applied,
+                last_log: 51
+            })
+        );
+    }
+    assert_eq!(lacks(&leading(&[&[1]], Some(51)), 1), None);
+}
+
+/// A group with other voters is not waited for, whatever this node has reached
+/// in it: its leader is elected without the open.
+#[test]
+fn a_group_of_several_is_not_waited_for() {
+    for configs in [&[&[1, 2, 3][..]][..], &[&[2]], &[&[1, 2], &[1, 2, 3]]] {
+        let mut metrics = leading(configs, None);
+        metrics.state = openraft::ServerState::Follower;
+        assert_eq!(lacks(&metrics, 1), None, "{configs:?}");
+        assert!(!is_sole_voter(&metrics, 1), "{configs:?}");
+    }
+}
+
+/// A member with peers that forms its group is held to the same one time and
+/// tells the same causes as one without: it leads, and its log is not applied.
+/// The next open of its store finds it whole and founds the deployment.
+#[cfg(feature = "test-faults")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forming_member_out_of_time_tells_what_it_lacked() {
+    use coordinode_test_fixtures::{TestPki, alloc_port, member_engine_at};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pki = TestPki::new();
+    let address = format!("http://127.0.0.1:{}", alloc_port());
+    let form = async |engine, ready_within| {
+        let options = super::super::NodeOptions {
+            connections: Some(pki.connections(1)),
+            sole_voter_ready_timeout: ready_within,
+            ..Default::default()
+        };
+        super::super::RaftNode::open_cluster_embedded_with_options(
+            1,
+            engine,
+            address.clone(),
+            options,
+        )
+        .await
+    };
+
+    let engine = member_engine_at(dir.path());
+    let (reached, release) = crate::storage::ApplyPause::at_term_of_next_opened();
+    let given = Duration::from_millis(300);
+    let refused = form(Arc::clone(&engine), given).await.map(|_| ());
+    reached.await.expect("the entry that opens its term");
+    assert!(
+        matches!(
+            refused,
+            Err(RaftNodeError::NotReady {
+                waited,
+                cause: NotReady::LogUnapplied { .. }
+            }) if waited == given
+        ),
+        "{refused:?}"
+    );
+
+    release.send(()).expect("the apply still waits");
+    let alone = async {
+        while Arc::strong_count(&engine) > 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), alone)
+        .await
+        .expect("the node that ran out of time lets go of the store");
+    drop(engine);
+    let engine = member_engine_at(dir.path());
+    let (node, _handler) = form(engine, DEFAULT_SOLE_VOTER_READY_TIMEOUT)
+        .await
+        .expect("the store opens again");
+    assert!(node.is_leader().await);
+    assert!(node.deployment().is_some(), "the deployment is founded");
+    node.shutdown().await.expect("shutdown");
+}
