@@ -1411,19 +1411,55 @@ fn a_build_outwaited_by_an_older_transaction_fails() {
     );
 }
 
-/// A change of what a type implies with its parts proposed in the label
-/// lookup and its certification accepted, and above both a commit of unknown
-/// effects still in flight: the write that concludes the change lands above
-/// it, so no view a fold takes holds that write until the commit ends.
-struct Concluding<'e> {
-    operation: GenerationId,
-    lookup: coordinode_modality::IndexId,
-    env: &'e TestEnv,
-    held: Option<coordinode_storage::engine::pending::Admission<'e>>,
+/// A commit of unknown effects in flight, held by a thread of its own until
+/// told to end: a write after it lands above it, so no view a fold takes
+/// holds that write until the commit ends.
+struct Held {
+    end: std::sync::mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<()>,
 }
 
-impl<'e> Concluding<'e> {
-    fn over(env: &'e TestEnv) -> Self {
+impl Held {
+    fn start(env: &Arc<TestEnv>) -> Self {
+        let env = Arc::clone(env);
+        let (end, ended) = std::sync::mpsc::channel();
+        let (admitted, admission) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let (_, held) = env
+                .engine
+                .pending_commits()
+                .admit_allocated(
+                    || env.oracle.as_ref().expect("an oracle").next().as_raw(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+                .expect("hold a commit of unknown effects");
+            admitted.send(()).expect("the test waits for it");
+            // A test that failed ends it too.
+            ended.recv().unwrap_or_default();
+            drop(held);
+        });
+        admission.recv().expect("the commit is admitted");
+        Self { end, thread }
+    }
+
+    fn end(self) {
+        self.end.send(()).expect("the holder waits");
+        self.thread.join().expect("the holder ends");
+    }
+}
+
+/// A change of what a type implies with its parts proposed in the label
+/// lookup and its certification accepted.
+struct Concluding {
+    operation: GenerationId,
+    lookup: coordinode_modality::IndexId,
+    env: Arc<TestEnv>,
+}
+
+impl Concluding {
+    fn over(env: &Arc<TestEnv>) -> Self {
         use coordinode_modality::LabelCertificationRecord;
 
         let store = LocalIndexStore::new(&env.engine);
@@ -1452,22 +1488,10 @@ impl<'e> Concluding<'e> {
             )
             .expect("accept the certification");
         commit(&mut txn).expect("commit the change");
-        drop(txn);
-        let (_, held) = env
-            .engine
-            .pending_commits()
-            .admit_allocated(
-                || env.oracle.as_ref().expect("an oracle").next().as_raw(),
-                Vec::new(),
-                Vec::new(),
-                None,
-            )
-            .expect("hold a commit of unknown effects");
         Self {
             operation,
             lookup: lookup.id,
-            env,
-            held: Some(held),
+            env: Arc::clone(env),
         }
     }
 
@@ -1492,8 +1516,8 @@ impl<'e> Concluding<'e> {
     }
 
     /// End the commit in flight; the parts go with nothing else asked.
-    fn assert_folds_once_the_commit_ends(&mut self) {
-        drop(self.held.take());
+    fn assert_folds_once_ended(&self, held: Held) {
+        held.end();
         let deadline = Instant::now() + Duration::from_secs(10);
         while !self.parts().is_empty() {
             assert!(
@@ -1516,20 +1540,29 @@ fn a_certification_leaves_its_seat_before_its_parts_are_folded() {
     const PATIENCE: Option<Duration> = Some(Duration::from_secs(20));
 
     let env = env();
-    let mut change = Concluding::over(&env);
+    let change = Concluding::over(&env);
     let builds = env.service_with(IndexBuildConfig {
         max_running: 1,
         ..IndexBuildConfig::default()
     });
+    // Above the record the executor took and below the write concluding it.
+    let (hold, held) = std::sync::mpsc::channel();
+    let holding = Arc::clone(&env);
+    *AFTER_PROOF.lock() = Some(Box::new(move || {
+        hold.send(Held::start(&holding)).expect("the test takes it");
+    }));
 
     builds
         .submit_certification(change.operation)
         .expect("submit");
     let concluded = builds.wait(change.operation, PATIENCE).expect("wait");
+    // No candidate is published for it, so it withdraws the parts.
     assert!(
-        matches!(concluded, Some(IndexBuildOutcome::Failed(_))),
-        "no candidate is published for it: {concluded:?}"
+        matches!(&concluded, Some(IndexBuildOutcome::Failed(BuildError::Other(why)))
+            if why.contains("no longer published")),
+        "{concluded:?}"
     );
+    let held = held.recv().expect("the commit in flight");
     change.assert_unfolded();
     let unrelated = GenerationId::from_raw(9_000);
     builds
@@ -1542,7 +1575,7 @@ fn a_certification_leaves_its_seat_before_its_parts_are_folded() {
     );
     change.assert_unfolded();
 
-    change.assert_folds_once_the_commit_ends();
+    change.assert_folds_once_ended(held);
     builds.shutdown();
 }
 
@@ -1553,7 +1586,8 @@ fn a_certification_leaves_its_seat_before_its_parts_are_folded() {
 #[test]
 fn a_cancellation_does_not_claim_a_fold_it_outwaited() {
     let env = env();
-    let mut change = Concluding::over(&env);
+    let change = Concluding::over(&env);
+    let held = Held::start(&env);
     let builds = env.service_with(IndexBuildConfig {
         older_transactions_wait: Duration::from_millis(50),
         ..IndexBuildConfig::default()
@@ -1571,7 +1605,7 @@ fn a_cancellation_does_not_claim_a_fold_it_outwaited() {
     assert_eq!(record.state, BuildState::Cancelled);
     change.assert_unfolded();
 
-    change.assert_folds_once_the_commit_ends();
+    change.assert_folds_once_ended(held);
     builds.shutdown();
 }
 
@@ -1581,7 +1615,8 @@ fn a_cancellation_does_not_claim_a_fold_it_outwaited() {
 #[test]
 fn an_open_leaves_parts_held_back_to_the_background() {
     let env = env();
-    let mut change = Concluding::over(&env);
+    let change = Concluding::over(&env);
+    let held = Held::start(&env);
     let store = LocalIndexStore::new(&env.engine);
     let mut txn = env.begin();
     let (mut lookup, version) = store
@@ -1615,7 +1650,7 @@ fn an_open_leaves_parts_held_back_to_the_background() {
     let opened = service(&env);
     opened.resume().expect("open again");
     change.assert_unfolded();
-    change.assert_folds_once_the_commit_ends();
+    change.assert_folds_once_ended(held);
     opened.shutdown();
 }
 
