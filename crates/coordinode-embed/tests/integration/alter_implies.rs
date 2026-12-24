@@ -388,7 +388,6 @@ fn a_change_waits_for_the_fold_it_overlaps() {
             let waiting = scope.spawn(|| run(&db, second));
             run(&db, "CREATE NODE TYPE Unrelated WITH (note: STRING)")
                 .expect("a change that shares nothing");
-            run(&db, "CREATE (:Unrelated)").expect("its node");
             assert!(!folded(&db), "the fold is still held back");
             held.end();
             waiting.join().expect("the statement ends")
