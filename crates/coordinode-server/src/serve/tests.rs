@@ -53,3 +53,20 @@ async fn only_a_reported_fatal_error_starts_the_shutdown() {
         "a watcher gone without an error is not one"
     );
 }
+
+/// The time a node alone is given to get ready reaches the member it opens;
+/// unset, the member keeps its own.
+#[test]
+fn the_ready_timeout_reaches_the_member() {
+    let options = |secs| {
+        let cfg = crate::config::ServerConfig {
+            sole_voter_ready_timeout_secs: core::num::NonZeroU64::new(secs),
+            ..Default::default()
+        };
+        let timing = cfg.election_timing().unwrap();
+        let options = super::member::options(&cfg, timing, cfg.peer_timeouts(), None).unwrap();
+        options.sole_voter_ready_timeout.as_secs()
+    };
+    assert_eq!(options(0), 10, "unset");
+    assert_eq!(options(45), 45);
+}

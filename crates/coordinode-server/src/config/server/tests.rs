@@ -152,8 +152,8 @@ fn join_settings_parse_from_the_config_file() {
 }
 
 /// How long a node alone is waited for at its start is a config-file setting:
-/// unset it leaves the member's default, set it reaches the member's options,
-/// and zero is refused.
+/// unset it leaves the member's default, set it carries the seconds given, and
+/// zero is refused.
 #[test]
 fn sole_voter_ready_timeout_parses_from_the_config_file() {
     let d = ServerConfig::default();
