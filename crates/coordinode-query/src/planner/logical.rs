@@ -1893,6 +1893,28 @@ fn transfer_cost(transfers: bool) -> f64 {
     if transfers { 5.0 } else { 0.0 }
 }
 
+/// The rows a combination of two inputs gives, each input with the rows it
+/// has. Every pair of them, with a hint when that is over 10000 rows; inputs
+/// that share a variable meet where it is the same, about once for each row
+/// of the larger one.
+fn combined_rows(
+    (left, left_rows): (&LogicalOp, f64),
+    (right, right_rows): (&LogicalOp, f64),
+    hints: &mut Vec<String>,
+) -> f64 {
+    if !super::builder::shared_variables(left, right).is_empty() {
+        return left_rows.max(right_rows);
+    }
+    let rows = left_rows * right_rows;
+    if rows > 10000.0 {
+        hints.push(format!(
+            "CartesianProduct produces ~{} rows. Consider adding a join predicate",
+            rows as u64,
+        ));
+    }
+    rows
+}
+
 /// Recursive cost estimation for a single operator.
 /// Returns (cost_units, estimated_output_rows).
 fn estimate_op_cost(
@@ -2014,20 +2036,7 @@ fn estimate_op_cost(
         LogicalOp::CartesianProduct { left, right } => {
             let (left_cost, left_rows) = estimate_op_cost(left, defaults, stats, hints);
             let (right_cost, right_rows) = estimate_op_cost(right, defaults, stats, hints);
-            let shared = !super::builder::shared_variables(left, right).is_empty();
-            // Sides that share a variable meet where it is the same, about
-            // once for each row of the larger one.
-            let rows = if shared {
-                left_rows.max(right_rows)
-            } else {
-                left_rows * right_rows
-            };
-            if !shared && rows > 10000.0 {
-                hints.push(format!(
-                    "CartesianProduct produces ~{} rows — consider adding a join predicate",
-                    rows as u64,
-                ));
-            }
+            let rows = combined_rows((left, left_rows), (right, right_rows), hints);
             (left_cost + right_cost + rows * 0.01, rows)
         }
 

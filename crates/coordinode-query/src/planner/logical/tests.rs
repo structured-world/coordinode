@@ -169,3 +169,37 @@ fn vector_top_k_predicate_defaults_to_none() {
         panic!("expected VectorTopK");
     }
 }
+
+/// Inputs without a common variable give every pair of their rows, hinted at
+/// once there are more than 10000. Inputs that share one give the larger of
+/// the two, and no hint however many rows that is.
+#[test]
+fn combined_rows_are_a_product_only_without_a_shared_variable() {
+    let side = |query: &str| {
+        let ast = crate::cypher::parse(query).unwrap();
+        crate::planner::build_logical_plan(&ast).unwrap().root
+    };
+    let a = side("MATCH (a:Person) RETURN a");
+    let b = side("MATCH (b:Person) RETURN b");
+
+    let mut hints = Vec::new();
+    assert_eq!(
+        combined_rows((&a, 100.0), (&b, 100.0), &mut hints),
+        10_000.0
+    );
+    assert_eq!(
+        combined_rows((&a, 20_000.0), (&a, 3.0), &mut hints),
+        20_000.0
+    );
+    assert_eq!(
+        combined_rows((&a, 3.0), (&a, 20_000.0), &mut hints),
+        20_000.0
+    );
+    assert_eq!(hints, Vec::<String>::new());
+
+    assert_eq!(combined_rows((&a, 137.0), (&b, 73.0), &mut hints), 10_001.0);
+    assert!(
+        matches!(hints.as_slice(), [hint] if hint.contains("CartesianProduct produces ~10001 rows")),
+        "{hints:?}"
+    );
+}
