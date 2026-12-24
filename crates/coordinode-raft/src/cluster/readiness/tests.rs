@@ -84,23 +84,24 @@ mod forming {
 
     use openraft::rt::watch::WatchReceiver;
 
-    use super::super::super::{NodeOptions, RaftNode};
+    use super::super::super::{DeploymentId, Enrollment, NodeOptions, RaftNode};
     use super::*;
     use crate::storage::ApplyPause;
 
-    /// Opens member 1 on `engine` as the one its group forms around.
+    /// Opens member `id` on `engine` as the one its group forms around, or as
+    /// what the store already records it to be.
     async fn form(
-        engine: Arc<StorageEngine>,
+        (id, engine): (u64, Arc<StorageEngine>),
         pki: &TestPki,
         ready_within: Duration,
     ) -> Result<RaftNode, RaftNodeError> {
         let options = NodeOptions {
-            connections: Some(pki.connections(1)),
+            connections: Some(pki.connections(id)),
             sole_voter_ready_timeout: ready_within,
             ..Default::default()
         };
         let address = format!("http://127.0.0.1:{}", alloc_port());
-        RaftNode::open_cluster_embedded_with_options(1, engine, address, options)
+        RaftNode::open_cluster_embedded_with_options(id, engine, address, options)
             .await
             .map(|(node, _handler)| node)
     }
@@ -129,7 +130,9 @@ mod forming {
         let engine = member_engine_at(dir.path());
         let (reached, release) = ApplyPause::at_term_of_next_opened();
         let given = Duration::from_millis(300);
-        let refused = form(Arc::clone(&engine), &pki, given).await.map(|_| ());
+        let refused = form((1, Arc::clone(&engine)), &pki, given)
+            .await
+            .map(|_| ());
         reached.await.expect("the entry that opens its term");
         assert!(
             matches!(
@@ -145,7 +148,7 @@ mod forming {
         release.send(()).expect("the apply still waits");
         close(engine).await;
         let engine = member_engine_at(dir.path());
-        let node = form(engine, &pki, DEFAULT_SOLE_VOTER_READY_TIMEOUT)
+        let node = form((1, engine), &pki, DEFAULT_SOLE_VOTER_READY_TIMEOUT)
             .await
             .expect("the store opens again");
         assert!(node.is_leader().await);
@@ -164,18 +167,86 @@ mod forming {
         let dir = tempfile::tempdir().expect("tempdir");
         let pki = TestPki::new();
         let engine = member_engine_at(dir.path());
-        let node = form(Arc::clone(&engine), &pki, DEFAULT_SOLE_VOTER_READY_TIMEOUT)
-            .await
-            .expect("the group forms");
+        let node = form(
+            (1, Arc::clone(&engine)),
+            &pki,
+            DEFAULT_SOLE_VOTER_READY_TIMEOUT,
+        )
+        .await
+        .expect("the group forms");
         let deployment = node.deployment();
         assert!(deployment.is_some(), "the deployment is founded");
         node.shutdown().await.expect("shutdown");
         drop(node);
         close(engine).await;
 
-        let engine = member_engine_at(dir.path());
+        assert_waited_for(1, dir.path(), &pki, deployment).await;
+    }
+
+    /// A member that joined a group and was left its only voter, the others
+    /// removed, is waited for as one that formed it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_left_alone_in_the_group_it_joined_is_waited_for_too() {
+        let (first, second) = (
+            tempfile::tempdir().expect("tempdir"),
+            tempfile::tempdir().expect("tempdir"),
+        );
+        let pki = TestPki::new();
+        let (port, joined_port) = (alloc_port(), alloc_port());
+        let founder = RaftNode::open_cluster(
+            1,
+            member_engine_at(first.path()),
+            format!("127.0.0.1:{port}").parse().expect("addr"),
+            format!("http://127.0.0.1:{port}"),
+            pki.connections(1),
+        )
+        .await
+        .expect("the group forms");
+        let deployment = founder.deployment();
+        let engine = member_engine_at(second.path());
+        let member = RaftNode::open_joining(
+            2,
+            Arc::clone(&engine),
+            format!("127.0.0.1:{joined_port}").parse().expect("addr"),
+            pki.connections(2),
+            Enrollment {
+                deployment: deployment.expect("the deployment is founded"),
+                authorities: vec![pki.target(1, format!("127.0.0.1:{port}"))],
+            },
+        )
+        .await
+        .expect("open the new member");
+        let address = format!("http://127.0.0.1:{joined_port}");
+        founder
+            .add_node(2, address, pki.identity(2))
+            .await
+            .expect("add it");
+        founder.promote_to_voter(2).await.expect("it votes");
+        founder.transfer_leadership_to(2).await.expect("it leads");
+        member
+            .decommission_node(1, false, true)
+            .await
+            .expect("remove the founder");
+        founder.shutdown().await.expect("shutdown the founder");
+        member.shutdown().await.expect("shutdown the member");
+        drop(member);
+        close(engine).await;
+
+        assert_waited_for(2, second.path(), &pki, deployment).await;
+    }
+
+    /// Opens member `id` again on the store in `dir`, holds it one entry behind
+    /// its log and checks that the open stays pending until it catches up,
+    /// then returns it leading in `deployment`.
+    async fn assert_waited_for(
+        id: u64,
+        dir: &std::path::Path,
+        pki: &TestPki,
+        deployment: Option<DeploymentId>,
+    ) {
+        let engine = member_engine_at(dir);
         let (reached, release) = ApplyPause::at_term_of_next_opened();
-        let opening = form(engine, &pki, Duration::from_secs(60));
+        let opening = form((id, engine), pki, Duration::from_secs(60));
         tokio::pin!(opening);
         let held = async {
             reached.await.expect("the entry that opens its term");
