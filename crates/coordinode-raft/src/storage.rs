@@ -2352,22 +2352,53 @@ impl EngineWork {
     }
 }
 
-/// Test builds only: stops the apply of one entry once its proposals have
-/// landed in the trees and before the entry counts as applied, until the
+/// Test builds only: stops the apply of one entry, once the proposals it may
+/// carry have landed in the trees and before it counts as applied, until the
 /// test releases it.
 #[cfg(feature = "test-faults")]
 #[derive(Clone, Default)]
 pub struct ApplyPause(Arc<Mutex<Option<PausedEntry>>>);
 
+/// The entry an [`ApplyPause`] stops at.
+#[cfg(feature = "test-faults")]
+enum PausedAt {
+    /// The first at or after this index that carries proposals.
+    Proposals(u64),
+    /// The one that opens the term of a new leader.
+    TermOpening,
+}
+
+/// The stop the next state machine this process opens begins with. A node
+/// applies while it is being opened, before a test has a handle to stop it by.
+#[cfg(feature = "test-faults")]
+static NEXT_OPENED: Mutex<Option<PausedEntry>> = Mutex::new(None);
+
 #[cfg(feature = "test-faults")]
 struct PausedEntry {
-    index: u64,
+    at: PausedAt,
     reached: tokio::sync::oneshot::Sender<()>,
     release: tokio::sync::oneshot::Receiver<()>,
 }
 
 #[cfg(feature = "test-faults")]
 impl ApplyPause {
+    /// Have the node this process opens next stop before the entry that opens
+    /// its term counts as applied: it leads by a committed vote, and its
+    /// applied state is one entry behind its log. The channels are those of
+    /// [`Self::at`].
+    pub fn at_term_of_next_opened() -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        Self::arm(&NEXT_OPENED, PausedAt::TermOpening)
+    }
+
+    /// That of a state machine being opened.
+    fn of_opened() -> Self {
+        let armed = NEXT_OPENED.lock().ok().and_then(|mut next| next.take());
+        Self(Arc::new(Mutex::new(armed)))
+    }
+
     /// Stop the apply of the first entry at or after `index` that carries
     /// proposals: a change of the members or the start of a leadership may
     /// take `index` itself. The first receiver fires once the apply stopped
@@ -2379,11 +2410,21 @@ impl ApplyPause {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
+        Self::arm(&self.0, PausedAt::Proposals(index))
+    }
+
+    fn arm(
+        slot: &Mutex<Option<PausedEntry>>,
+        at: PausedAt,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
         let (reached, reached_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release) = tokio::sync::oneshot::channel();
-        if let Ok(mut slot) = self.0.lock() {
+        if let Ok(mut slot) = slot.lock() {
             *slot = Some(PausedEntry {
-                index,
+                at,
                 reached,
                 release,
             });
@@ -2391,12 +2432,23 @@ impl ApplyPause {
         (reached_rx, release_tx)
     }
 
+    /// Stops at the entry at `index`, which carries proposals.
     async fn stop_at(&self, index: u64) {
+        self.stop_if(|at| matches!(at, PausedAt::Proposals(from) if *from <= index))
+            .await;
+    }
+
+    /// Stops at an entry that opens a term.
+    async fn stop_at_term_opening(&self) {
+        self.stop_if(|at| matches!(at, PausedAt::TermOpening)).await;
+    }
+
+    async fn stop_if(&self, is_there: impl Fn(&PausedAt) -> bool) {
         let paused = self
             .0
             .lock()
             .ok()
-            .and_then(|mut slot| slot.take_if(|paused| paused.index <= index));
+            .and_then(|mut slot| slot.take_if(|paused| is_there(&paused.at)));
         if let Some(paused) = paused {
             // A test that stopped waiting still releases on drop.
             let _ = paused.reached.send(());
@@ -2717,7 +2769,7 @@ impl CoordinodeStateMachine {
             #[cfg(test)]
             before_install: None,
             #[cfg(feature = "test-faults")]
-            apply_pause: ApplyPause::default(),
+            apply_pause: ApplyPause::of_opened(),
             gate,
             _hold: engine_work.start(),
             engine_work,
@@ -3451,6 +3503,11 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
                         self.apply_closure(request.closed_below, index, sub, &gate.applies)
                     })?;
                     response
+                }
+                #[cfg(feature = "test-faults")]
+                openraft::entry::EntryPayload::Blank => {
+                    self.apply_pause.stop_at_term_opening().await;
+                    Response::applied(0)
                 }
                 _ => Response::applied(0),
             };

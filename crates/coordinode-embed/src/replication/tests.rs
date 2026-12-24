@@ -295,3 +295,96 @@ async fn the_timing_profile_is_visible_on_the_handle() {
     assert_eq!(db.timing(), ElectionTiming::PERSONAL_FLEET);
     db.shutdown().await.unwrap();
 }
+
+/// A store that a member alone filled and closed, to be opened again.
+async fn filled(dir: &std::path::Path) {
+    let db = ReplicatedDatabase::open(&storage(dir), MemberOptions::new(1), None)
+        .await
+        .unwrap();
+    db.database()
+        .write()
+        .execute_cypher("CREATE (:Kept {k: 1}), (:Kept {k: 2}), (:Kept {k: 3})")
+        .unwrap();
+    db.shutdown().await.unwrap();
+}
+
+/// `db` holds what [`filled`] wrote and takes a write at once.
+fn assert_serves(db: &ReplicatedDatabase) {
+    assert_eq!(db.leader(), Some(1));
+    let run = |query| db.database().write().execute_cypher(query).unwrap().len();
+    assert_eq!(
+        run("MATCH (n:Kept) RETURN n.k"),
+        3,
+        "what was stored before"
+    );
+    run("CREATE (:Kept {k: 4})");
+    assert_eq!(run("MATCH (n:Kept) RETURN n.k"), 4, "with the write after");
+}
+
+/// Opens the store of [`filled`] again, its member leading by a committed vote
+/// and one entry behind its log until the sender lets it go on.
+async fn reopening(
+    dir: &std::path::Path,
+) -> (
+    tokio::task::JoinHandle<Result<ReplicatedDatabase, ReplicationError>>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (reached, release) = coordinode_raft::storage::ApplyPause::at_term_of_next_opened();
+    let storage = storage(dir);
+    let opening = tokio::spawn(async move {
+        ReplicatedDatabase::open(&storage, MemberOptions::new(1), None).await
+    });
+    tokio::time::timeout(Duration::from_secs(60), reached)
+        .await
+        .expect("the member comes to the entry that opens its term")
+        .unwrap();
+    (opening, release)
+}
+
+/// A member alone that leads again but has not applied its log yet is waited
+/// for: the open stays pending, and returns a member that has the data and
+/// takes a write once the apply has caught up.
+/// Bug prevented: the open gave up after 10 s of its own, whatever time the
+/// host had for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reopen_waits_for_a_slow_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    filled(dir.path()).await;
+    let (mut opening, release) = reopening(dir.path()).await;
+
+    let ended = tokio::time::timeout(Duration::from_secs(11), &mut opening).await;
+    if let Ok(ended) = ended {
+        let failure = ended.unwrap().err().map(|e| e.to_string());
+        panic!("the open ended before the apply went on: {failure:?}");
+    }
+    release.send(()).unwrap();
+    let db = opening.await.unwrap().unwrap();
+    assert_serves(&db);
+    db.shutdown().await.unwrap();
+}
+
+/// An open that runs out of time tells what it was waiting for, and leaves a
+/// store that opens whole once the delay is over.
+/// Bug prevented: a member that led and only lagged behind its log was
+/// reported as one that did not become the leader.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reopen_out_of_time_tells_the_apply_from_the_election() {
+    let dir = tempfile::tempdir().unwrap();
+    filled(dir.path()).await;
+    let (opening, release) = reopening(dir.path()).await;
+
+    let failure = match opening.await.unwrap() {
+        Ok(_) => panic!("the open returned a member behind its log"),
+        Err(failure) => failure.to_string(),
+    };
+    release.send(()).unwrap();
+    let db = ReplicatedDatabase::open(&storage(dir.path()), MemberOptions::new(1), None)
+        .await
+        .unwrap_or_else(|e| panic!("the store does not open again: {e}, after: {failure}"));
+    assert_serves(&db);
+    db.shutdown().await.unwrap();
+    assert!(
+        !failure.contains("did not become leader"),
+        "it led and lagged behind its log: {failure}"
+    );
+}
