@@ -145,8 +145,10 @@ pub struct NodeOptions {
     /// When this member stands for election relative to the others.
     pub preference: ElectionPreference,
     /// How long opening a node that is its group's only voter waits for it to
-    /// be ready, from when its consensus runs: its membership shows, it leads
-    /// by a confirmed vote and has applied its log. One time for all three.
+    /// be ready: its membership shows, it leads by a confirmed vote and has
+    /// applied its log. One time for all three, counted from when its
+    /// consensus runs and, where the open forms the group, what the store held
+    /// before is published as the group's base; that takes the time it needs.
     /// The open fails with [`RaftNodeError::NotReady`] past it. No part of
     /// the group's election timing, and not a bound on a join or on a group
     /// with other voters, which the open does not wait for.
@@ -1305,8 +1307,19 @@ impl RaftNode {
 
         let advertise_addr = match &founding {
             // An enrolled member resumes in its group: nothing to initialize
-            // or found, the group's leader brings it the log.
-            Founding::Form { advertise } if enrolled_in.is_some() => Some(advertise.clone()),
+            // or found, the group's leader brings it the log. The others may
+            // all have been removed since: then it has only itself to wait for.
+            // Any call answered means the restored membership shows, and one
+            // the group has not reached yet has none.
+            Founding::Form { advertise } if enrolled_in.is_some() => {
+                raft.is_initialized()
+                    .await
+                    .map_err(|e| RaftNodeError::Init(e.to_string()))?;
+                if only_voter(&raft, node_id) {
+                    readiness::await_sole_voter(&raft, node_id, sole_voter_ready_timeout).await?;
+                }
+                Some(advertise.clone())
+            }
             Founding::Form { advertise } => {
                 // Try initialize — succeeds on fresh, NotAllowed on restart.
                 // The member is bound to the identity it proves from the
@@ -1342,12 +1355,12 @@ impl RaftNode {
                         return Err(RaftNodeError::Init(format!("initialize failed: {e}")));
                     }
                 }
+                let alone =
+                    readiness::await_sole_voter(&raft, node_id, sole_voter_ready_timeout).await?;
                 // A group of one identifies its deployment as it forms: a
                 // node joining it is provisioned with the identity.
                 let unrecorded = deployment.borrow().is_none();
-                if unrecorded
-                    && readiness::await_sole_voter(&raft, node_id, sole_voter_ready_timeout).await?
-                {
+                if alone && unrecorded {
                     found_deployment(&commands, &mut deployment, forming_in).await?;
                 }
                 Some(advertise.clone())

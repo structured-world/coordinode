@@ -127,7 +127,9 @@ pub struct MemberOptions {
     /// How long opening a member that is its group's only voter waits for it
     /// to be ready to serve: its membership shows, it leads by a confirmed
     /// vote and has applied its log, all within this one time (10 s unless
-    /// set). Past it the open fails with [`RaftNodeError::NotReady`], which
+    /// set). It is counted from when the member's consensus runs and, where
+    /// the open forms the group, what the store held before is published as
+    /// the group's base. Past it the open fails with [`RaftNodeError::NotReady`], which
     /// names the one it had not reached. A joining member and a group with
     /// other voters are not waited for under it, nor does it change when a
     /// member stands for election.
