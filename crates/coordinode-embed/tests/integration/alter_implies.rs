@@ -386,7 +386,7 @@ fn a_change_waits_for_the_fold_it_overlaps() {
 
         let changed = std::thread::scope(|scope| {
             let waiting = scope.spawn(|| run(&db, second));
-            run(&db, "CREATE NODE TYPE Unrelated IMPLIES (Activity)")
+            run(&db, "CREATE NODE TYPE Unrelated WITH (note: STRING)")
                 .expect("a change that shares nothing");
             run(&db, "CREATE (:Unrelated)").expect("its node");
             assert!(!folded(&db), "the fold is still held back");
