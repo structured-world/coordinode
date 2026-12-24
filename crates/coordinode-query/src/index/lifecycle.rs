@@ -236,6 +236,8 @@ struct Shared {
     /// The executor threads started here, joined at shutdown so none
     /// outlives the storage it holds.
     executors: parking_lot::Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// The folds of the parts concluded changes left, asked for and done.
+    folding: folding::FoldRequests,
     /// Where an executor of this process stands with each check it holds.
     checks: parking_lot::Mutex<FxHashMap<GenerationId, integrity::CheckSlot>>,
     /// Signalled, under `checks`, when a check here reaches its outcome.
@@ -255,6 +257,7 @@ struct Shared {
 }
 
 mod certify;
+mod folding;
 mod integrity;
 pub use integrity::{CheckOutcome, CheckRequestError, CheckStatus};
 
@@ -354,7 +357,9 @@ pub struct IndexBuildConfig {
     /// seat with their builds accepted.
     pub max_running: usize,
     /// How long a key-shaped backfill waits for the transactions opened
-    /// before its index existed to end; a build that outwaits it fails.
+    /// before its index existed to end; a build that outwaits it fails. Also
+    /// how long the cancellation of a change of what a type implies waits for
+    /// what it kept apart in the indexes to be folded back.
     pub older_transactions_wait: Duration,
     /// The most stored node rows a write reads to prove a value it takes in
     /// a unique index still being built free; past it the write is refused
@@ -678,6 +683,7 @@ impl IndexBuildService {
                 covered: parking_lot::Mutex::new(FxHashMap::default()),
                 stopping: core::sync::atomic::AtomicBool::new(false),
                 executors: parking_lot::Mutex::new(Vec::new()),
+                folding: folding::FoldRequests::default(),
                 checks: parking_lot::Mutex::new(FxHashMap::default()),
                 check_done: parking_lot::Condvar::new(),
                 last_sweep: parking_lot::Mutex::new(None),
@@ -715,6 +721,7 @@ impl IndexBuildService {
             let _running = self.shared.running.lock();
             self.shared.vacancy.notify_all();
         }
+        self.shared.folding.stop();
         let executors = std::mem::take(&mut *self.shared.executors.lock());
         for executor in executors {
             // The build itself runs under `catch_unwind`; a join error is a
@@ -844,11 +851,7 @@ impl IndexBuildService {
             });
         match spawned {
             Ok(executor) => {
-                let mut executors = self.shared.executors.lock();
-                // Ended executors leave the list here, so it holds only the
-                // ones a shutdown may have to wait for.
-                executors.retain(|e| !e.is_finished());
-                executors.push(executor);
+                self.shared.keep_executor(executor);
                 Ok(())
             }
             Err(e) => {
@@ -1731,6 +1734,15 @@ impl Shared {
             "the build of generation {} kept moving after its index was dropped",
             generation.as_raw()
         ))
+    }
+
+    /// Keep the handle of an executor just started, for the shutdown to join.
+    fn keep_executor(&self, executor: std::thread::JoinHandle<()>) {
+        let mut executors = self.executors.lock();
+        // Ended executors leave the list here, so it holds only the ones a
+        // shutdown may have to wait for.
+        executors.retain(|e| !e.is_finished());
+        executors.push(executor);
     }
 
     /// A seat for the build of `generation` among the builds filling

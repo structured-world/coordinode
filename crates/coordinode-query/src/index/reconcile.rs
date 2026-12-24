@@ -274,21 +274,8 @@ impl Reconcile<'_> {
         scan: NodeScan<'_>,
         deadline: &mut Option<std::time::Instant>,
     ) -> Result<(), BackfillError> {
-        use coordinode_storage::engine::pending::AwaitEnd;
-        static NEVER_STOPPED: core::sync::atomic::AtomicBool =
-            core::sync::atomic::AtomicBool::new(false);
         let until = *deadline.get_or_insert_with(|| std::time::Instant::now() + self.lag_wait);
-        match self.engine.pending_commits().await_scan_complete_at(
-            view,
-            self.engine.view_scope(),
-            scan,
-            until,
-            self.stop.unwrap_or(&NEVER_STOPPED),
-        ) {
-            Ok(()) => Ok(()),
-            Err(AwaitEnd::Stopped) => Err(BackfillError::Stopped),
-            Err(AwaitEnd::TimedOut(_)) => Err(BackfillError::Contended),
-        }
+        await_landed(self.engine, view, scan, Some(until), self.stop)
     }
 
     /// Place the postings and entries of every stored node of the shard
@@ -537,6 +524,30 @@ impl Reconcile<'_> {
     }
 }
 
+/// Wait until every commit of the engine's namespace at or below `at` that
+/// could change what `scan` reads has landed: until `until` (`None`: however
+/// long that takes), ending when the process closes.
+fn await_landed(
+    engine: &StorageEngine,
+    at: u64,
+    scan: NodeScan<'_>,
+    until: Option<std::time::Instant>,
+    stop: Option<&core::sync::atomic::AtomicBool>,
+) -> Result<(), BackfillError> {
+    use coordinode_storage::engine::pending::AwaitEnd;
+    match engine.pending_commits().await_scan_complete_at(
+        at,
+        engine.view_scope(),
+        scan,
+        until,
+        stop.unwrap_or(&super::build::NEVER_STOPPED),
+    ) {
+        Ok(()) => Ok(()),
+        Err(AwaitEnd::Stopped) => Err(BackfillError::Stopped),
+        Err(AwaitEnd::TimedOut(_)) => Err(BackfillError::Contended),
+    }
+}
+
 /// Folding of the parts a concluded change left: put in force, the gained
 /// entries move into the index's own and the retired ones are removed;
 /// withdrawn, the retired entries move back and the gained ones are
@@ -564,6 +575,10 @@ impl Fold<'_> {
     /// Fold every concluded part of every index, committing each step
     /// through `commit`. Returns the parts dropped.
     ///
+    /// A step refused for a write its view does not hold is taken again once
+    /// the commits in flight that hold the view below that write have
+    /// landed, however long they take: until then it would be refused again.
+    ///
     /// # Errors
     ///
     /// [`BackfillError::Stopped`] once the process is closing; a storage or
@@ -574,6 +589,15 @@ impl Fold<'_> {
         commit: &mut dyn FnMut(&mut Transaction<'_>) -> Result<(), CommitError>,
     ) -> Result<u64, BackfillError> {
         let store = LocalIndexStore::new(self.engine);
+        let row_trees = LocalNodeStore::row_trees(self.engine);
+        // A step reads the index's entries and its definition, no node row: a
+        // commit in flight whose one effect is a node row of this namespace
+        // holds back neither its view nor its validation. Any other commit, an
+        // index entry or one of unknown effects among them, does.
+        let scan = NodeScan {
+            trees: &row_trees,
+            prefix: None,
+        };
         let mut dropped = 0u64;
         // A step's page is the entries it moves.
         let mut pace = PagePace::new(self.page);
@@ -608,7 +632,7 @@ impl Fold<'_> {
             let Some(version) = store.definition_version_as(&def)? else {
                 continue;
             };
-            let mut txn = self.begin();
+            let mut txn = self.begin(scan);
             txn.bind_index_condition(&def.schema_key(), Some(version))
                 .map_err(StoreError::from)?;
             // What the step stages is charged to the same bytes, each write
@@ -636,8 +660,19 @@ impl Fold<'_> {
                 store.put_definition_txn(&mut txn, &folded)?;
                 next_def = Some(folded);
             }
-            if !landed(commit(&mut txn))? {
+            let view = txn.snapshot();
+            let committed = commit(&mut txn);
+            let refused_for_a_write = matches!(committed, Err(CommitError::Conflict(_)));
+            if !landed(committed)? {
                 pace.conflicted()?;
+                if refused_for_a_write && let Some(view) = view {
+                    // The step's view is not held through the wait.
+                    drop(txn);
+                    // The definition's write may be above several commits in
+                    // flight, any other only shows that the view is held.
+                    // Nothing below either in flight: no wait.
+                    await_landed(self.engine, view.max(version), scan, None, self.stop)?;
+                }
                 continue;
             }
             pace.committed();
@@ -654,24 +689,12 @@ impl Fold<'_> {
         }
     }
 
-    /// The transaction of one step. A step reads the index's entries and its
-    /// definition, no node row: a commit in flight whose one effect is a node
-    /// row of this namespace holds back neither its view nor its validation.
-    /// Any other commit, an index entry or one of unknown effects among
-    /// them, does.
-    fn begin(&self) -> Transaction<'_> {
+    /// The transaction of one step, reading `scan`.
+    fn begin(&self, scan: NodeScan<'_>) -> Transaction<'_> {
         let Some(oracle) = self.oracle else {
             return Transaction::new(self.engine, None, Timestamp::ZERO, None);
         };
-        Transaction::begin_for_scan(
-            self.engine,
-            Some(oracle),
-            oracle.next(),
-            NodeScan {
-                trees: &LocalNodeStore::row_trees(self.engine),
-                prefix: None,
-            },
-        )
+        Transaction::begin_for_scan(self.engine, Some(oracle), oracle.next(), scan)
     }
 }
 

@@ -3132,7 +3132,10 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// The cancellation could not be committed.
+    /// The cancellation could not be committed; or a change of what a type
+    /// implies is cancelled, and what it kept apart in the indexes was not
+    /// folded back within the wait for older transactions: the error says so,
+    /// and the fold goes on in the background.
     pub fn cancel_index_build(
         &self,
         operation: coordinode_query::index::GenerationId,

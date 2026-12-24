@@ -59,7 +59,10 @@ impl IndexBuildService {
     /// # Errors
     ///
     /// A storage failure, a commit failure other than a conflict, or moves
-    /// kept winning for [`super::MOVE_PATIENCE`].
+    /// kept winning for [`super::MOVE_PATIENCE`]. Also when it is cancelled
+    /// and what it kept apart was not folded back within
+    /// [`super::IndexBuildConfig::older_transactions_wait`]: the error says
+    /// so, and the fold goes on without the caller.
     pub fn cancel_certification(&self, generation: GenerationId) -> Result<bool, String> {
         let env = self.shared.env.as_ref();
         let store = LocalIndexStore::new(env.engine());
@@ -105,11 +108,20 @@ impl IndexBuildService {
             match committed {
                 Ok(()) => {
                     refresh_lookup(env, generation, page_bytes).map_err(text)?;
-                    // The withdrawn parts are folded back now, as a
-                    // concluded certification's are; the next open folds
-                    // what this leaves if it stops first.
-                    self.shared.fold_parts();
-                    return Ok(true);
+                    let wait = self.shared.config.read().older_transactions_wait;
+                    let until = std::time::Instant::now() + wait;
+                    return self
+                        .shared
+                        .request_fold()
+                        .and_then(|request| self.shared.await_folded(request, until))
+                        .map(|()| true)
+                        .map_err(|why| {
+                            format!(
+                                "the certification {} is cancelled, and what it kept apart in \
+                                 the indexes is not folded back yet: {why}",
+                                generation.as_raw()
+                            )
+                        });
                 }
                 Err(e) if is_contention(&e) => continue,
                 Err(e) => return Err(e.to_string()),
@@ -132,8 +144,9 @@ impl IndexBuildService {
                 resumed.push(record.generation);
             }
         }
-        // Parts a concluded change left before the last close.
-        self.shared.fold_parts();
+        // Parts a concluded change left before the last close: an open waits
+        // for none of them.
+        self.shared.request_fold()?;
         Ok(resumed)
     }
 }
@@ -161,7 +174,10 @@ impl Shared {
             .unwrap_or_else(|e| Executed::Outcome(IndexBuildOutcome::Failed(BuildError::Other(e))))
     }
 
-    fn try_certify(&self, generation: GenerationId) -> Result<Executed, String> {
+    fn try_certify(
+        self: &std::sync::Arc<Self>,
+        generation: GenerationId,
+    ) -> Result<Executed, String> {
         let (token, labels) = match self.take_certification(generation)? {
             Ok(taken) => taken,
             Err(executed) => return Ok(executed),
@@ -190,38 +206,14 @@ impl Shared {
             }
         }
         let concluded = self.conclude_certification(generation, token, &labels, refused)?;
-        // The outcome is recorded; what the change left apart is folded now,
-        // and again where the storage is opened if this stops first.
-        self.fold_parts();
+        // The outcome is recorded and the seat free without the fold of what
+        // the change left apart; a closing process leaves it to the next open.
+        if let Err(why) = self.request_fold() {
+            tracing::info!(%why, "the parts of a concluded change are left to the next open");
+        }
         #[cfg(any(test, feature = "test-hooks"))]
         super::after_certification();
         Ok(concluded)
-    }
-
-    /// Fold every part a concluded change left, logging what stops it:
-    /// readers stay correct over unfolded parts, and the next open folds
-    /// them.
-    pub(super) fn fold_parts(&self) {
-        let env = self.env.as_ref();
-        // Copied before the fold runs: a guard held through it would hold up
-        // a retune of the configuration for as long as the fold takes.
-        let config = *self.config.read();
-        let folded = crate::index::reconcile::Fold {
-            engine: env.engine(),
-            oracle: env.oracle(),
-            stop: Some(&self.stopping),
-            registry: Some(env.registry()),
-            page: config.fold_page,
-            page_bytes: config.maintenance_page_bytes,
-        }
-        .run(&mut |txn| env.commit_page(txn));
-        match folded {
-            Ok(_) | Err(crate::index::build::BackfillError::Stopped) => {}
-            Err(error) => tracing::warn!(
-                %error,
-                "parts an implication change left are not folded yet; the next open folds them"
-            ),
-        }
     }
 
     /// Place the label lookup postings of the stored nodes whose labels a

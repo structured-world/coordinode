@@ -79,7 +79,8 @@ pub(crate) fn await_older_transactions(
 }
 
 /// The stop a backfill run without one waits on: never set.
-static NEVER_STOPPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub(crate) static NEVER_STOPPED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 /// [`BackfillError::Stopped`] once `stop` is set: the process is closing.
 pub(crate) fn check_stop(
@@ -419,7 +420,7 @@ impl<'a> Backfill<'a> {
             snapshot,
             self.engine.view_scope(),
             scan,
-            until,
+            Some(until),
             self.stop.unwrap_or(&NEVER_STOPPED),
         ) {
             Ok(()) => Ok(()),
@@ -444,7 +445,7 @@ impl<'a> Backfill<'a> {
             boundary,
             self.engine.view_scope(),
             scan,
-            deadline,
+            Some(deadline),
             self.stop.unwrap_or(&NEVER_STOPPED),
         ) {
             Ok(()) => Ok(()),

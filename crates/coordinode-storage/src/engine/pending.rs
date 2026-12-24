@@ -619,7 +619,8 @@ impl PendingCommits {
     }
 
     /// [`Self::await_complete_at`] for `scan` in a view of `scope`, up to
-    /// `deadline`, ending early once `stop` is set: it waits for every commit
+    /// `deadline` (`None`: for as long as such a commit is in flight), ending
+    /// early once `stop` is set: it waits for every commit
     /// that view can see at or below `ts`, never another namespace's, except
     /// one proven to change nothing the scan reads ([`NodeScan`]). `stop` is
     /// read under the lock the waiter parks on, before it parks and each
@@ -630,7 +631,7 @@ impl PendingCommits {
         ts: u64,
         scope: ViewScope,
         scan: NodeScan<'_>,
-        deadline: Instant,
+        deadline: Option<Instant>,
         stop: &core::sync::atomic::AtomicBool,
     ) -> Result<(), AwaitEnd> {
         let mut table = self.inner.lock();
@@ -640,6 +641,10 @@ impl PendingCommits {
             }
             let Some(blocking) = Self::first_for_scan(&table, ts, scope, scan) else {
                 return Ok(());
+            };
+            let Some(deadline) = deadline else {
+                self.finished.wait(&mut table);
+                continue;
             };
             if self.finished.wait_until(&mut table, deadline).timed_out()
                 && !stop.load(core::sync::atomic::Ordering::Acquire)
