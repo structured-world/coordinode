@@ -190,3 +190,29 @@ async fn a_stream_left_by_its_call_holds_each_request_until_its_answer() {
     drop(answers);
     assert!(heartbeat.is_closed(), "nothing waits for it");
 }
+
+/// Requests left unanswered are answered in any order, and each lets go at
+/// its own answer; one that holds nothing is waited for by nobody.
+/// Bug prevented: a refused request kept its room until the ones before it
+/// were answered.
+#[tokio::test]
+async fn requests_left_by_their_stream_let_go_in_the_order_of_their_answers() {
+    let (requests, mut answers) = stream();
+    let (first, first_waits) = append();
+    let (second, second_waits) = append();
+    let (heartbeat, heartbeat_waits) = append();
+    let (first_held, first_watched) = kept();
+    let (second_held, second_watched) = kept();
+    requests.send((first_waits, Some(first_held))).unwrap();
+    requests.send((second_waits, Some(second_held))).unwrap();
+    requests.send((heartbeat_waits, None)).unwrap();
+    assert!(futures_util::poll!(answers.next()).is_pending());
+    drop(answers);
+
+    second.send(2).unwrap();
+    let_go(&second_watched).await;
+    assert_eq!(first_watched.strong_count(), 1, "not answered");
+    assert!(heartbeat.is_closed(), "nothing waits for it");
+    first.send(1).unwrap();
+    let_go(&first_watched).await;
+}
