@@ -327,6 +327,9 @@ fn an_upsert_is_kept_apart_by_the_node_its_row_binds() {
         (links(1), to_known.to_owned(), true),
     ] {
         let (mut db, _dir) = open_db();
+        // A node of a type takes another label beside it only as auxiliary.
+        db.execute_cypher("CREATE LABEL Vip AUXILIARY")
+            .expect("the label");
         db.execute_cypher("CREATE (:U {k: 1}), (:U {k: 2}), (:Known)")
             .expect("the nodes");
         let one = db.begin_transaction().expect("begin");
