@@ -812,7 +812,24 @@ async fn a_cut_of_nodes_is_lost_once_the_tree_of_their_versions_is_replaced() {
             matches!(lost, Err(StorageError::CutLost { .. })),
             "no page of a replaced view: {lost:?}"
         );
-        assert_eq!(page(&cut_of()).expect("a new cut is served"), 0);
+        let retaken = cut_of();
+        assert_eq!(page(&retaken).expect("a new cut is served"), 0);
+
+        // Not finished yet: the copy a page would read is not there.
+        let repair = engine
+            .begin_partition_rebuild(Partition::NodeHistory, &Vec::new())
+            .expect("begin");
+        let refused = CutScope::rows(Partition::Node, b"node:".to_vec())
+            .and_then(|scope| engine.fixed_cut(scope, Duration::from_secs(10)))
+            .map(|cut| cut.bound());
+        assert!(
+            matches!(refused, Err(StorageError::CutNotReady { .. })),
+            "no cut over a tree being replaced: {refused:?}"
+        );
+        drop(repair);
+        replace();
+        let last = cut_of();
+        assert_eq!(page(&last).expect("served once replaced"), 0);
     })
     .await
     .expect("join");

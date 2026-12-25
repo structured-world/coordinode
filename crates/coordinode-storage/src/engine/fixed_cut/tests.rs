@@ -121,6 +121,35 @@ fn units_of_one_entry_on_both_sides_of_the_cut_are_decided_apart() {
     assert_eq!(units[1].position.sub, 1, "its place in the entry is kept");
 }
 
+/// No cut is taken while a tree of its scope is being replaced: the repair
+/// may end before the first page, which would then read the installed copy
+/// under a bound and a join end fixed over the one before it. For node rows
+/// the tree of temporal versions counts as the node tree does.
+#[test]
+fn a_cut_is_refused_while_a_tree_of_its_scope_is_being_replaced() {
+    use crate::error::StorageError;
+    let nodes = || super::CutScope::rows(Partition::Node, b"node:".to_vec()).expect("scope");
+    for (replaced, scope) in [
+        (Partition::Counter, counters()),
+        (Partition::Node, nodes()),
+        (Partition::NodeHistory, nodes()),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = open(&dir);
+        let repair = engine
+            .begin_partition_rebuild(replaced, &Vec::new())
+            .expect("begin");
+        let refused = engine
+            .fixed_cut(scope, Duration::from_secs(10))
+            .map(|cut| cut.bound());
+        assert!(
+            matches!(refused, Err(StorageError::CutNotReady { .. })),
+            "{replaced:?} is under repair: {refused:?}"
+        );
+        drop(repair);
+    }
+}
+
 /// A commit below the cut journalled without a sync is made durable before
 /// the cut is handed off: the view holds no effect a crash can take back.
 #[test]
