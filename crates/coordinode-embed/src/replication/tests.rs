@@ -17,6 +17,41 @@ fn storage(dir: &std::path::Path) -> StorageConfig {
     )])
 }
 
+/// Runs the write `query`; the receipt of its commit.
+fn written(db: &ReplicatedDatabase, query: &str) -> u64 {
+    let written = db
+        .database()
+        .write()
+        .execute_cypher_full(query, None, None, None, None)
+        .unwrap();
+    written.commit_ts().expect("the write committed")
+}
+
+/// The rows of `query` in the view a read takes that names no time, or in one
+/// holding the commit at `after_ts`.
+///
+/// A write is read back by its receipt. The first node created after an open
+/// makes the member take its next range of node ids in the background, and
+/// that write, stamped earlier, can still be on its way through the log: a
+/// read that names no time may then answer from below both.
+fn read(
+    db: &ReplicatedDatabase,
+    query: &str,
+    after_ts: Option<u64>,
+) -> Vec<coordinode_query::executor::Row> {
+    use coordinode_core::txn::read_concern::{ReadConcern, ReadConcernLevel};
+    let bounded = after_ts.map(|after_ts| ReadConcern {
+        level: ReadConcernLevel::Majority,
+        after_ts: Some(after_ts),
+        ..ReadConcern::default()
+    });
+    let read = db
+        .database()
+        .write()
+        .execute_cypher_full(query, None, None, bounded, None);
+    read.unwrap().rows
+}
+
 /// A member alone needs no node certificate: it is its group's only voter
 /// from its first open, leads, takes writes through its replicated pipeline,
 /// and serves no network surface.
@@ -30,15 +65,8 @@ async fn a_member_alone_leads_and_takes_writes() {
     assert!(db.local_addr().is_none(), "no listener without peers");
     assert!(db.identity().is_none(), "no node identity without peers");
 
-    db.database()
-        .write()
-        .execute_cypher("CREATE (:Thing {k: 1})")
-        .unwrap();
-    let rows = db
-        .database()
-        .write()
-        .execute_cypher("MATCH (t:Thing) RETURN t.k")
-        .unwrap();
+    let receipt = written(&db, "CREATE (:Thing {k: 1})");
+    let rows = read(&db, "MATCH (t:Thing) RETURN t.k", Some(receipt));
     assert_eq!(rows.len(), 1);
     assert!(db.version_report().read_only.is_none(), "it serves writes");
     db.shutdown().await.unwrap();
@@ -354,18 +382,19 @@ async fn filled(dir: &std::path::Path) {
     db.shutdown().await.unwrap();
 }
 
+/// The `k` of every `:Kept` node, in order, as [`read`] finds them.
+fn kept(db: &ReplicatedDatabase, after_ts: Option<u64>) -> Vec<Value> {
+    let rows = read(db, "MATCH (n:Kept) RETURN n.k AS k ORDER BY k", after_ts);
+    rows.iter().map(|row| row["k"].clone()).collect()
+}
+
 /// `db` holds what [`filled`] wrote and takes a write at once.
 fn assert_serves(db: &ReplicatedDatabase) {
     assert_eq!(db.leader(), Some(1));
-    let run = |query| db.database().write().execute_cypher(query).unwrap();
-    let kept = || {
-        let rows = run("MATCH (n:Kept) RETURN n.k AS k ORDER BY k");
-        rows.iter().map(|row| row["k"].clone()).collect::<Vec<_>>()
-    };
     let numbers = |to| (1..=to).map(Value::Int).collect::<Vec<_>>();
-    assert_eq!(kept(), numbers(3), "what was stored before");
-    run("CREATE (:Kept {k: 4})");
-    assert_eq!(kept(), numbers(4), "with the write after");
+    assert_eq!(kept(db, None), numbers(3), "what was stored before");
+    let receipt = written(db, "CREATE (:Kept {k: 4})");
+    assert_eq!(kept(db, Some(receipt)), numbers(4), "with the write after");
 }
 
 /// Opens the store of [`filled`] again, giving the member `ready_within`. It
