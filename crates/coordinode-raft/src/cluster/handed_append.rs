@@ -12,7 +12,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use futures_util::Stream;
 
@@ -77,21 +77,26 @@ where
         }
     }
 
-    /// Nobody asks for the answers any more: a task waits for those of the
-    /// requests that hold something, if there are any.
+    /// Nobody asks for the answers any more: one task waits for those of the
+    /// requests that hold something, if there are any. Each lets go at its
+    /// own answer, whichever comes first.
     fn leave(&mut self) {
-        let requests = std::mem::take(&mut self.requests);
-        if !requests.iter().any(Handed::holds) {
+        let mut requests = std::mem::take(&mut self.requests);
+        requests.retain(Handed::holds);
+        if requests.is_empty() {
             return;
         }
-        self.runtime.spawn(async move {
-            for request in requests {
-                if let Handed::Waiting(append, held) = request {
-                    append.await;
-                    drop(held);
-                }
+        self.runtime.spawn(std::future::poll_fn(move |cx| {
+            requests.retain_mut(|request| {
+                request.poll(cx);
+                request.holds()
+            });
+            if requests.is_empty() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
             }
-        });
+        }));
     }
 }
 
@@ -105,6 +110,31 @@ where
     }
 }
 
+/// The one request of a call, until its answer.
+struct Unary<F, K>
+where
+    F: Future<Output: Send> + Send + 'static,
+    K: Send + 'static,
+{
+    waiting: Option<(Pin<Box<F>>, K)>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl<F, K> Drop for Unary<F, K>
+where
+    F: Future<Output: Send> + Send + 'static,
+    K: Send + 'static,
+{
+    fn drop(&mut self) {
+        if let Some((append, held)) = self.waiting.take() {
+            self.runtime.spawn(async move {
+                append.await;
+                drop(held);
+            });
+        }
+    }
+}
+
 /// Hand `append` over and wait for its answer. It holds `held` until then,
 /// whether or not this is still awaited. Called on a runtime.
 pub(super) async fn answered<F, K>(append: F, held: K) -> F::Output
@@ -112,15 +142,19 @@ where
     F: Future<Output: Send> + Send + 'static,
     K: Send + 'static,
 {
-    let mut unanswered = Unanswered::new();
-    unanswered
-        .requests
-        .push_back(Handed::Waiting(Box::pin(append), Some(held)));
+    let mut call = Unary {
+        waiting: Some((Box::pin(append), held)),
+        runtime: tokio::runtime::Handle::current(),
+    };
     std::future::poll_fn(move |cx| {
-        if let Some(request) = unanswered.requests.front_mut() {
-            request.poll(cx);
-        }
-        unanswered.next_answer().map_or(Poll::Pending, Poll::Ready)
+        let Some((append, _)) = &mut call.waiting else {
+            // Answered: nothing asks again.
+            return Poll::Pending;
+        };
+        let answer = ready!(append.as_mut().poll(cx));
+        // Lets go of what it held.
+        call.waiting = None;
+        Poll::Ready(answer)
     })
     .await
 }
