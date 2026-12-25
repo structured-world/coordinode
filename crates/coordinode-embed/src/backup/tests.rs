@@ -2605,9 +2605,9 @@ fn a_binary_dump_lists_current_revisions_last() {
 }
 
 /// A dump whose current revision names nothing, or a body the dump does not
-/// hold or holds unreadable, is refused before anything is written, and the target takes the
-/// corrected dump: also a target that has the definition, whose body is none
-/// of the dump's.
+/// hold or holds unreadable, is refused before anything is written, and the
+/// target takes the corrected dump: also a target that has the definition,
+/// whose body is none of the dump's.
 /// Bug prevented: a missing body was found once the nodes were in, and the
 /// target then took neither that input again nor another.
 #[test]
@@ -2643,20 +2643,29 @@ fn a_dump_missing_the_body_of_a_current_revision_leaves_the_target_as_it_was() {
         encode_label_schema_key(city_id, city.schema_revision),
         city.to_msgpack().unwrap(),
     );
+    /// What the dump is refused for, by the text its error holds.
+    #[derive(Debug, Clone, Copy)]
+    enum Refusal {
+        /// The dump says what no dump does.
+        Format(&'static str),
+        /// The body of this kind is unreadable.
+        Body(&'static str),
+    }
     let malformed = |key: &[u8]| (key.to_vec(), vec![1, 2]);
     let mut nameless = knows_body.clone();
     nameless.1.clear();
-    let holds_none = "names a revision the dump does not hold";
+    let names_none = Refusal::Format("names no revision");
+    let holds_none = Refusal::Format("names a revision the dump does not hold");
     for (records, why, corrected, defined_in_target) in [
         (
             vec![malformed(&knows_pointer.0)],
-            "names no revision",
+            names_none,
             [&knows_body, &knows_pointer],
             false,
         ),
         (
             vec![malformed(&city_pointer.0)],
-            "names no revision",
+            names_none,
             [&city_body, &city_pointer],
             false,
         ),
@@ -2687,13 +2696,13 @@ fn a_dump_missing_the_body_of_a_current_revision_leaves_the_target_as_it_was() {
         ),
         (
             vec![malformed(&knows_body.0), knows_pointer.clone()],
-            "deserialization error: edge type",
+            Refusal::Body("edge type"),
             [&knows_body, &knows_pointer],
             false,
         ),
         (
             vec![malformed(&city_body.0), city_pointer.clone()],
-            "deserialization error: label",
+            Refusal::Body("label"),
             [&city_body, &city_pointer],
             false,
         ),
@@ -2724,13 +2733,19 @@ fn a_dump_missing_the_body_of_a_current_revision_leaves_the_target_as_it_was() {
         let before = db.edge_type_schemas().unwrap();
 
         let refused = db.restore(BackupFormat::Binary, &with(&records), &forced());
-        assert!(
-            matches!(&refused, Err(e) if e.to_string().contains(why)),
-            "{why}: {refused:?}"
-        );
+        let as_expected = match (&refused, why) {
+            (Err(restore::RestoreError::InvalidFormat(m)), Refusal::Format(text)) => {
+                m.contains(text)
+            }
+            (Err(restore::RestoreError::Deserialization(m)), Refusal::Body(kind)) => {
+                m.starts_with(&format!("{kind}: "))
+            }
+            _ => false,
+        };
+        assert!(as_expected, "{why:?}: {refused:?}");
         assert_eq!(db.edge_type_schemas().unwrap(), before);
-        assert_eq!(node_rows(&db), 0, "{why}");
-        assert!(!load_recorded(&db), "{why}");
+        assert_eq!(node_rows(&db), 0, "{why:?}");
+        assert!(!load_recorded(&db), "{why:?}");
 
         let corrected = with(&corrected.map(Clone::clone));
         db.restore(BackupFormat::Binary, &corrected, &forced())
