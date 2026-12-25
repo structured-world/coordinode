@@ -339,8 +339,16 @@ pub struct Footprint {
     unit: u64,
     /// The bytes the endpoint's files hold, as charged.
     charged: AtomicU64,
-    /// What admitted client writes hold until they land.
+    /// What admitted client writes hold until they land. Raised only under
+    /// [`Self::promising`].
     admitted: AtomicU64,
+    /// Held while an admission, or growth inside a [`MaintenanceScope`], is
+    /// judged and taken under a limit. Each is judged by the bytes the other
+    /// raises, so neither may be let in between the other's check and its
+    /// hold. Growth outside maintenance and an endpoint without a limit never
+    /// take it; nothing under it does I/O or takes another lock.
+    // no-std: spin::Mutex
+    promising: parking_lot::Mutex<()>,
     /// The room an open needs, kept to the manifests as they change
     /// ([`Self::publish_room_to_open`]).
     room_to_open: AtomicU64,
@@ -398,6 +406,7 @@ impl Footprint {
             unit,
             charged: AtomicU64::new(0),
             admitted: AtomicU64::new(0),
+            promising: parking_lot::Mutex::new(()),
             room_to_open: AtomicU64::new(0),
             files: parking_lot::Mutex::new(Files::default()),
             this: this.clone(),
@@ -638,43 +647,50 @@ impl Footprint {
             Admit::Client => self.client_ceiling(),
             Admit::Recovery => self.enforced_limit(),
         };
-        let mut admitted = self.admitted.load(Ordering::Acquire);
-        loop {
-            // Each term is bounded by the bytes the endpoint can hold.
-            let charged = self.charged();
-            let need = charged + admitted + bytes;
-            if need > ceiling {
-                metrics::counter!("coordinode_footprint_refusals_total").increment(1);
-                // What the refusal was judged on, at the moment it was taken:
-                // a later reading has moved with flushes and admissions.
-                tracing::debug!(
-                    endpoint = %self.id,
-                    class = ?class,
-                    bytes,
-                    charged,
-                    admitted,
-                    ceiling,
-                    limit,
-                    "footprint refused a write"
-                );
-                return Err(StorageError::CapacityExhausted {
-                    endpoint_id: self.id.clone(),
-                    used_bytes: need - bytes,
-                    hard_limit_bytes: limit,
-                });
-            }
-            #[cfg(test)]
-            Self::run_hook(&self.on_admitting);
-            match self.admitted.compare_exchange_weak(
+        let promising = self.promising();
+        // Read before the charged bytes: a write landing between the two
+        // counts twice, never not at all.
+        let admitted = self.admitted();
+        let charged = self.charged();
+        // Each term is bounded by the bytes the endpoint can hold.
+        let need = charged + admitted + bytes;
+        if need > ceiling {
+            drop(promising);
+            metrics::counter!("coordinode_footprint_refusals_total").increment(1);
+            // What the refusal was judged on, at the moment it was taken:
+            // a later reading has moved with flushes and admissions.
+            tracing::debug!(
+                endpoint = %self.id,
+                class = ?class,
+                bytes,
+                charged,
                 admitted,
-                admitted + bytes,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Ok(self.admission(bytes)),
-                Err(now) => admitted = now,
-            }
+                ceiling,
+                limit,
+                "footprint refused a write"
+            );
+            return Err(StorageError::CapacityExhausted {
+                endpoint_id: self.id.clone(),
+                used_bytes: need - bytes,
+                hard_limit_bytes: limit,
+            });
         }
+        #[cfg(test)]
+        Self::run_hook(&self.on_admitting);
+        self.admitted.fetch_add(bytes, Ordering::AcqRel);
+        Ok(self.admission(bytes))
+    }
+
+    /// See the field: what is held while a promise is judged against growth
+    /// or growth against the promises.
+    fn promising(&self) -> parking_lot::MutexGuard<'_, ()> {
+        #[cfg(test)]
+        if let Some(held) = self.promising.try_lock() {
+            return held;
+        }
+        #[cfg(test)]
+        Self::run_hook(&self.on_waiting);
+        self.promising.lock()
     }
 
     /// Whether a write of `class` would find any room now: what is charged
@@ -724,13 +740,13 @@ impl Footprint {
             self.charged.fetch_add(bytes, Ordering::AcqRel);
             return Ok(());
         }
-        let promised = if MAINTENANCE.get() {
-            self.admitted()
-        } else {
-            0
-        };
+        let maintenance = MAINTENANCE.get();
         let mut charged = self.charged.load(Ordering::Acquire);
         loop {
+            // Held from here to the charge: a write admitted in between would
+            // be let into the room this growth takes.
+            let promising = maintenance.then(|| self.promising());
+            let promised = promising.as_ref().map_or(0, |_| self.admitted());
             // Read after the charged bytes: a manifest that grew publishes
             // the larger room before it gives back what it was charged ahead,
             // so bytes seen given back come with the room they leave.
@@ -744,6 +760,7 @@ impl Footprint {
                     charged = now;
                     continue;
                 }
+                drop(promising);
                 metrics::counter!("coordinode_footprint_growth_refusals_total").increment(1);
                 // Bounded by the bytes the endpoint can hold.
                 self.note_refused(bytes + promised + left_to_open);
@@ -768,6 +785,8 @@ impl Footprint {
                 // The total may have come back to the bytes it was judged at
                 // with a larger manifest among them: judged again then.
                 Ok(_) if self.left_to_open() > left_to_open => {
+                    // Giving back tells whoever watches the room.
+                    drop(promising);
                     self.give(bytes);
                     charged = self.charged.load(Ordering::Acquire);
                 }
