@@ -97,15 +97,26 @@ fn all_descriptors() -> Vec<CardinalityDescriptor> {
     all
 }
 
-/// Publish `OWNS`, discriminated by a string `context` when
-/// `discriminated`, declaring `descriptors`, with its profile as the schema
-/// store writes it.
+/// Publish `OWNS` declaring `descriptors`. A string `context` identifies its
+/// instances when `discriminated` and is required then; else it is optional,
+/// since the edges [`add`] stages without an identity have no properties.
 fn declare(f: &Fixture, discriminated: bool, descriptors: &[CardinalityDescriptor]) {
+    let context = PropertyDef::new("context", PropertyType::String);
     let mut schema = EdgeTypeSchema::new(OWNS);
-    schema.add_property(PropertyDef::new("context", PropertyType::String).not_null());
+    schema.add_property(if discriminated {
+        context.not_null()
+    } else {
+        context
+    });
     schema
         .resolve_identity(discriminated.then_some("context"))
         .unwrap();
+    publish(f, schema, descriptors);
+}
+
+/// Publish `schema` declaring `descriptors`, with its profile as the schema
+/// store writes it.
+fn publish(f: &Fixture, mut schema: EdgeTypeSchema, descriptors: &[CardinalityDescriptor]) {
     for d in descriptors {
         schema.declare_cardinality(d.clone()).unwrap();
     }
@@ -325,6 +336,62 @@ fn counts_are_evidence_only_after_the_rebuild_covers_them() {
         "the coverage marker is written once, so a second rebuild is refused"
     );
     assert_eq!(kept(&f, &d), BTreeMap::from([(node(1), 2)]));
+}
+
+/// A commit refused for a property its definition requires changes no count,
+/// whatever else it wrote, and holds nothing back: the same edges with the
+/// property are counted by the next one.
+#[test]
+fn a_commit_refused_for_a_missing_property_counts_nothing() {
+    use coordinode_core::graph::edge::{encode_edge_props, encode_edgeprop_key};
+    use coordinode_core::graph::intern::{encode_field_id, field_name_key};
+    use coordinode_core::graph::types::Value;
+
+    const W: u32 = 7;
+    let f = fixture();
+    f.engine
+        .put(Partition::Schema, &field_name_key("w"), &encode_field_id(W))
+        .unwrap();
+    let mut schema = EdgeTypeSchema::new(OWNS);
+    schema.add_property(PropertyDef::new("w", PropertyType::Int).not_null());
+    schema.resolve_identity(None).unwrap();
+    let ds = all_descriptors();
+    publish(&f, schema, &ds);
+    cover(&f, &ds);
+    let add_with_w = |t: &mut Transaction<'_>, source, target| {
+        add(t, source, target, None);
+        t.put(
+            Partition::EdgeProp,
+            &encode_edgeprop_key(OWNS, node(source), node(target)),
+            &encode_edge_props(&[(W, Value::Int(1))]).unwrap(),
+        )
+        .unwrap();
+    };
+    let counts = || ds.iter().map(|d| kept(&f, d)).collect::<Vec<_>>();
+
+    let mut t = txn(&f);
+    add_with_w(&mut t, 1, 2);
+    commit(&mut t).unwrap();
+    let before = counts();
+    assert_eq!(before[0], BTreeMap::from([(node(1), 1)]));
+
+    // One edge has it and one does not.
+    let mut t = txn(&f);
+    add_with_w(&mut t, 1, 3);
+    add(&mut t, 1, 4, None);
+    let refused = commit(&mut t);
+    assert!(
+        matches!(&refused, Err(CommitError::RelationshipViolation { edge_type, .. })
+            if edge_type == OWNS),
+        "{refused:?}"
+    );
+    assert_eq!(counts(), before);
+
+    let mut t = txn(&f);
+    add_with_w(&mut t, 1, 3);
+    add_with_w(&mut t, 1, 4);
+    commit(&mut t).unwrap();
+    assert_eq!(kept(&f, &ds[0]), BTreeMap::from([(node(1), 3)]));
 }
 
 /// Commits landing between the declaration and the rebuild keep their own
