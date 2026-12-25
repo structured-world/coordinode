@@ -27647,6 +27647,9 @@ pub fn commit_err_to_execution(
         e @ CommitError::IndexFanOut { .. } => ExecutionError::Serialization(e.to_string()),
         CommitError::Budget(stop) => ExecutionError::Budget(stop),
         CommitError::InvariantRefused { reason } => ExecutionError::InvariantRefused(reason),
+        e @ CommitError::DefinitionChanged { .. } => {
+            ExecutionError::InvariantRefused(e.to_string())
+        }
         // Named by generation here; an executor that holds the claim names
         // the index and the value before this is reached.
         e @ CommitError::UniqueValueHeld { .. } => ExecutionError::InvariantRefused(e.to_string()),

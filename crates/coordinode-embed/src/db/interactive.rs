@@ -1357,6 +1357,10 @@ impl Database {
                 transaction: Some(id),
                 reason,
             },
+            e @ CommitError::DefinitionChanged { .. } => DatabaseError::InvariantRefused {
+                transaction: Some(id),
+                reason: e.to_string(),
+            },
             // Not retryable: the value is held, by the node named. The
             // statements that claimed it are gone, so the index is found by
             // the generation the refusal names.

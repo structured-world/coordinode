@@ -22,8 +22,11 @@ use coordinode_core::graph::node::{
 };
 use coordinode_core::graph::types::Value;
 use coordinode_core::schema::definition::{
-    CURRENT_REVISION_KEY_PREFIX, LabelSchema, SchemaMode, TEMPORAL_ENGINE_FIELDS,
+    CURRENT_REVISION_KEY_PREFIX, EDGE_TYPE_CURRENT_REVISION_KEY_PREFIX,
+    EDGE_TYPE_SCHEMA_KEY_PREFIX, LabelSchema, SchemaMode, TEMPORAL_ENGINE_FIELDS,
+    decode_edge_type_record_name, encode_edge_type_schema_key, encode_label_schema_key,
 };
+use coordinode_core::schema::label_id::LabelBinding;
 use coordinode_core::txn::timestamp::TimestampOracle;
 use coordinode_modality::edge::{EdgeStore, LocalEdgeStore};
 use coordinode_modality::{LocalSchemaStore, SchemaStore};
@@ -103,6 +106,17 @@ pub enum RestoreError {
     /// The format has no logical restore through this path.
     #[error("{0:?} is not restored record by record; install it as a snapshot")]
     Unsupported(BackupFormat),
+}
+
+impl RestoreError {
+    /// The definition of `edge_type` is not the one the input was checked
+    /// against. The load stays recorded: its rerun checks the input again.
+    pub(crate) fn definition_changed(edge_type: &str) -> Self {
+        Self::SchemaMismatch(format!(
+            "edge type '{edge_type}': its definition changed after the input was checked \
+             against it; restore the same input again"
+        ))
+    }
 }
 
 /// Statistics from a restore operation.
@@ -404,6 +418,9 @@ pub(crate) fn run(
     // Pass two: write.
     let mut write = Load::write(target, judged_by);
     read_input(format, source, options, &mut write, None)?;
+    if write.owes_revisions {
+        publish_owed_revisions(&mut write, source)?;
+    }
     write.flush()?;
     let stats = write.stats;
 
@@ -561,6 +578,9 @@ struct Load<'t, 'a> {
     judged_by: JudgedBy,
     /// The edge types whose definition the batch read as the judged one.
     confirmed: HashSet<String>,
+    /// Whether the write pass met a current revision ahead of its body and
+    /// left it out: the input is then read again for those alone.
+    owes_revisions: bool,
 }
 
 /// The revision of every edge type definition of the target, by name.
@@ -592,6 +612,7 @@ impl<'t, 'a> Load<'t, 'a> {
             definitions: Definitions::new(),
             judged_by: JudgedBy::new(),
             confirmed: HashSet::new(),
+            owes_revisions: false,
         }
     }
 
@@ -606,6 +627,7 @@ impl<'t, 'a> Load<'t, 'a> {
             definitions: Definitions::new(),
             judged_by,
             confirmed: HashSet::new(),
+            owes_revisions: false,
         }
     }
 
@@ -721,28 +743,64 @@ impl<'t, 'a> Load<'t, 'a> {
         Ok(())
     }
 
+    /// Have the batch read the definition of `edge_type`, once, and refuse one
+    /// the input was not judged by.
+    fn confirm(&mut self, edge_type: &str) -> Result<(), RestoreError> {
+        if self.confirmed.contains(edge_type) {
+            return Ok(());
+        }
+        let target = self.target;
+        let txn = self.staged.get_or_insert_with(|| target.begin());
+        let now = LocalSchemaStore::new(target.engine)
+            .load_edge_type_txn(txn, edge_type)
+            .map_err(|e| RestoreError::Storage(e.to_string()))?
+            .map(|schema| schema.schema_revision);
+        if now != self.judged_by.get(edge_type).copied() {
+            return Err(RestoreError::definition_changed(edge_type));
+        }
+        self.confirmed.insert(edge_type.to_owned());
+        Ok(())
+    }
+
     /// Stage the whole posting `value` of `edge_type` at `key`, which
     /// replaces what the key held. The commit that writes it judges no edge of
-    /// it, so it is written only under the definition the input was judged by:
-    /// the batch reads that before the first posting of the type, and its
-    /// commit refuses one published since.
+    /// it, so it is written only under the definition the input was judged by.
+    /// One published past the batch's view refuses the commit: by the
+    /// dependence of every relationship on its definition or, when the batch
+    /// makes the dump's own current, as a conflict over the pointer.
     fn posting(&mut self, edge_type: &str, key: &[u8], value: &[u8]) -> Result<(), RestoreError> {
-        if !self.confirmed.contains(edge_type) {
-            let target = self.target;
-            let txn = self.staged.get_or_insert_with(|| target.begin());
-            let now = LocalSchemaStore::new(target.engine)
-                .load_edge_type_txn(txn, edge_type)
-                .map_err(|e| RestoreError::Storage(e.to_string()))?
-                .map(|schema| schema.schema_revision);
-            if now != self.judged_by.get(edge_type).copied() {
-                return Err(RestoreError::SchemaMismatch(format!(
-                    "edge type '{edge_type}': its definition changed after the input was \
-                     checked against it; restore the same input again"
-                )));
-            }
-            self.confirmed.insert(edge_type.to_owned());
-        }
+        self.confirm(edge_type)?;
         self.stage(|_, txn| txn.put(Partition::Adj, key, value).map_err(storage_error))
+    }
+
+    /// Make a revision of a dump's definition the current one, by its record
+    /// `value` at `key` (write pass). Only once its body is in: a load cut
+    /// between the two would leave a definition nobody can read. `false` when
+    /// the body is not there yet.
+    fn current_revision(&mut self, key: &[u8], value: &[u8]) -> Result<bool, RestoreError> {
+        let CurrentRevision { edge_type, body } = CurrentRevision::decode(key, value)?;
+        let target = self.target;
+        let txn = self.staged.get_or_insert_with(|| target.begin());
+        let mut stored = |key: &[u8]| txn.get(Partition::Schema, key).map_err(storage_error);
+        // Current already: by an earlier batch, or an earlier run of the load.
+        if stored(key)?.as_deref() == Some(value) {
+            return Ok(true);
+        }
+        if let Some(body) = body
+            && stored(&body)?.is_none()
+        {
+            return Ok(false);
+        }
+        if let Some(edge_type) = edge_type {
+            self.confirm(edge_type)?;
+        }
+        self.stage(|_, txn| {
+            txn.put(Partition::Schema, key, value)
+                .map_err(storage_error)?;
+            txn.note_schema_change();
+            Ok(())
+        })?;
+        Ok(true)
     }
 
     /// A node of a text format: checked in the survey, written in the write
@@ -815,10 +873,6 @@ fn restore_binary<R: Read>(
     let storage = storage_error;
     let mut adopted = false;
     let mut entries = 0u64;
-    // What names the current revision of a definition, written after all its
-    // bodies: they are listed after it, and a load cut between the two would
-    // leave a definition nobody can read.
-    let mut current: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
 
     while let Some(entry) = read_binary_entry(reader)? {
         // The manifest must lead the dump. Any other first entry means a
@@ -883,13 +937,17 @@ fn restore_binary<R: Read>(
                 }
             }
             BackupEntry::Schema { key, value } if key.starts_with(CURRENT_REVISION_KEY_PREFIX) => {
-                current.push((key, value));
+                if load.writes() {
+                    let published = load.current_revision(&key, &value)?;
+                    load.owes_revisions |= !published;
+                    load.stats.schema_entries += 1;
+                } else {
+                    // Read in the survey too, as a posting is.
+                    CurrentRevision::decode(&key, &value)?;
+                }
             }
             BackupEntry::Schema { key, value } => restore_schema_entry(load, &key, &value)?,
         }
-    }
-    for (key, value) in current {
-        restore_schema_entry(load, &key, &value)?;
     }
     // Even an empty database exports its manifest and its dictionary: an
     // input with no entry is no dump. Forcing admits whole entries without a
@@ -902,6 +960,61 @@ fn restore_binary<R: Read>(
                 "the input is empty: a binary dump leads with its manifest".into(),
             )
         });
+    }
+    Ok(())
+}
+
+/// What a dump's record of a current revision names.
+struct CurrentRevision<'k> {
+    /// The edge type it is of; `None` for a label.
+    edge_type: Option<&'k str>,
+    /// The key of the body it makes current; `None` for a label without a
+    /// definition.
+    body: Option<Vec<u8>>,
+}
+
+impl<'k> CurrentRevision<'k> {
+    fn decode(key: &'k [u8], value: &[u8]) -> Result<Self, RestoreError> {
+        let malformed = || {
+            RestoreError::InvalidFormat(format!(
+                "the dump's record {} names no revision",
+                coordinode_storage::error::printable_key(key)
+            ))
+        };
+        if let Some(name) = key.strip_prefix(EDGE_TYPE_CURRENT_REVISION_KEY_PREFIX) {
+            let name = std::str::from_utf8(name).map_err(|_| malformed())?;
+            let revision = u64::from_be_bytes(value.try_into().map_err(|_| malformed())?);
+            return Ok(Self {
+                edge_type: Some(name),
+                body: Some(encode_edge_type_schema_key(name, revision)),
+            });
+        }
+        let binding = LabelBinding::decode(value).ok_or_else(malformed)?;
+        let revision = binding.declared_revision();
+        Ok(Self {
+            edge_type: None,
+            body: (revision != 0).then(|| encode_label_schema_key(binding.id, revision)),
+        })
+    }
+}
+
+/// Make the revisions current that the binary dump in `source` lists ahead of
+/// their bodies, all of which are in by now.
+fn publish_owed_revisions(
+    load: &mut Load<'_, '_>,
+    source: &dyn RestoreSource,
+) -> Result<(), RestoreError> {
+    let mut reader = source.open()?;
+    while let Some(entry) = read_binary_entry(&mut reader)? {
+        if let BackupEntry::Schema { key, value } = entry
+            && key.starts_with(CURRENT_REVISION_KEY_PREFIX)
+            && !load.current_revision(&key, &value)?
+        {
+            return Err(RestoreError::InvalidFormat(format!(
+                "the dump's record {} names a revision the dump does not hold",
+                coordinode_storage::error::printable_key(&key)
+            )));
+        }
     }
     Ok(())
 }
@@ -1041,7 +1154,7 @@ fn restore_schema_entry(
     key: &[u8],
     value: &[u8],
 ) -> Result<(), RestoreError> {
-    use coordinode_core::schema::definition::{EDGE_TYPE_SCHEMA_KEY_PREFIX, EdgeTypeSchema};
+    use coordinode_core::schema::definition::EdgeTypeSchema;
     use coordinode_modality::{
         DuplicateRepairRecord, IndexBuildRecord, IndexDefinition, IndexIntegrityRecord, IndexType,
     };
@@ -1077,6 +1190,21 @@ fn restore_schema_entry(
         load.check_stored(&schema, false)?;
     }
     if load.writes() {
+        // A body takes the place of the one at its revision: not of one
+        // published after the input was checked. The same body is in already
+        // when a load is run again, which may have made it current itself.
+        if key.starts_with(EDGE_TYPE_SCHEMA_KEY_PREFIX)
+            && let Some(edge_type) = decode_edge_type_record_name(key)
+        {
+            let target = load.target;
+            let txn = load.staged.get_or_insert_with(|| target.begin());
+            let stored = txn.get(Partition::Schema, key).map_err(storage_error)?;
+            if stored.as_deref() == Some(value) {
+                load.stats.schema_entries += 1;
+                return Ok(());
+            }
+            load.confirm(edge_type)?;
+        }
         load.stage(|_, txn| {
             txn.put(Partition::Schema, key, value)
                 .map_err(storage_error)?;

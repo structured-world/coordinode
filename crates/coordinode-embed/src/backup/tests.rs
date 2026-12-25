@@ -2322,9 +2322,12 @@ fn a_binary_load_writes_no_posting_under_a_definition_it_was_not_checked_against
             &RestoreOptions::default(),
         );
         assert!(written_before.get(), "{nodes}: defined during the write");
-        assert!(
-            matches!(&refused, Err(restore::RestoreError::SchemaMismatch(m)) if m.contains("KNOWS")),
-            "{nodes}: {refused:?}"
+        // For the definition that changed, whichever of the two met it: the
+        // batch that read it, or the commit of the one begun before.
+        assert_eq!(
+            refused.expect_err("refused").to_string(),
+            restore::RestoreError::definition_changed("KNOWS").to_string(),
+            "{nodes}"
         );
         assert_eq!(edges_of(&mut db, "KNOWS"), [], "{nodes}");
         assert_eq!(
@@ -2418,6 +2421,146 @@ fn a_binary_load_interrupted_among_its_definitions_completes() {
     db.restore(BackupFormat::Binary, &input, &forced()).unwrap();
     assert!(!load_recorded(&db));
     assert_eq!(db.edge_type_schemas().unwrap(), [schema]);
+}
+
+/// A batch refused for a reservation of another commit in flight is no
+/// mismatch of the input and the schema: no definition changed. The load
+/// completes once the reservation is gone.
+/// Bug prevented: every condition a commit was refused by was reported as a
+/// definition the input does not fit.
+#[test]
+fn a_binary_load_refused_beside_a_commit_in_flight_names_no_schema_mismatch() {
+    use coordinode_core::txn::invariant::{Claim, ClaimPredicate, ClaimSet};
+    use coordinode_storage::engine::transaction::Transaction;
+    let input = undefined_edges_dump("KNOWS", r#"{"w":1}"#);
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    let held = {
+        let oracle = db.engine().oracle().expect("a clock");
+        let publisher = Transaction::begin(db.engine(), Some(&oracle), oracle.next());
+        let mut publication = ClaimSet::new();
+        publication.insert(Claim::new(
+            publisher.edge_type_schema_scope("KNOWS"),
+            ClaimPredicate::SchemaActivated { revision: 1 },
+            publisher.schema_generation(),
+        ));
+        db.engine()
+            .claim_registry()
+            .reserve_attempt(&publication)
+            .unwrap()
+    };
+    let refused = db.restore(BackupFormat::Binary, &input, &RestoreOptions::default());
+    assert!(
+        matches!(&refused, Err(restore::RestoreError::Storage(_))),
+        "{refused:?}"
+    );
+    assert_eq!(edges_of(&mut db, "KNOWS"), []);
+    assert!(load_recorded(&db));
+
+    drop(held);
+    db.restore(BackupFormat::Binary, &input, &RestoreOptions::default())
+        .unwrap();
+    assert!(!load_recorded(&db));
+    assert_eq!(
+        edges_of(&mut db, "KNOWS"),
+        [(1, 2, Some(1)), (1, 200, None)]
+    );
+}
+
+/// A binary dump lists what makes the revisions of its definitions current
+/// after every other record of the catalog, and the catalog as it stood at
+/// its snapshot.
+/// Bug prevented: listed by key, a current revision led its body, and a
+/// definition made after the snapshot was in the dump.
+#[test]
+fn a_binary_dump_lists_current_revisions_last_and_at_its_snapshot() {
+    use coordinode_core::schema::definition::{
+        CURRENT_REVISION_KEY_PREFIX, EdgeTypeSchema, encode_edge_type_current_revision_key,
+        encode_edge_type_schema_key, encode_label_current_revision_key,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.execute_cypher("CREATE NODE TYPE City WITH (name: STRING)")
+        .unwrap();
+    db.define_edge_type(EdgeTypeSchema::new("KNOWS")).unwrap();
+    let snapshot = db.engine().snapshot();
+    db.define_edge_type(EdgeTypeSchema::new("LATER")).unwrap();
+    let mut input = Vec::new();
+    export::export_binary(
+        db.engine(),
+        &db.interner().unwrap(),
+        1,
+        &snapshot,
+        &mut input,
+    )
+    .unwrap();
+
+    let mut rest = input.as_slice();
+    let mut keys = Vec::new();
+    while let Some(entry) = restore::read_binary_entry(&mut rest).unwrap() {
+        if let export::BackupEntry::Schema { key, .. } = entry {
+            keys.push(key);
+        }
+    }
+    let is_current = |key: &Vec<u8>| key.starts_with(CURRENT_REVISION_KEY_PREFIX);
+    let first = keys.iter().position(is_current).unwrap();
+    assert!(keys[first..].iter().all(is_current), "{keys:?}");
+    for name in [
+        encode_edge_type_current_revision_key("KNOWS"),
+        encode_label_current_revision_key("City"),
+    ] {
+        assert_eq!(keys.iter().filter(|key| **key == name).count(), 1);
+    }
+    let revision = db.edge_type_schemas().unwrap()[0].schema_revision;
+    for later in [
+        encode_edge_type_current_revision_key("LATER"),
+        encode_edge_type_schema_key("LATER", revision),
+    ] {
+        assert!(!keys.contains(&later), "made after the snapshot");
+    }
+}
+
+/// A dump whose current revision names nothing is refused: a record that is
+/// none before anything is written, one without a body without being made
+/// current.
+#[test]
+fn a_current_revision_of_nothing_is_never_made_current() {
+    use coordinode_core::schema::definition::{
+        encode_edge_type_current_revision_key, encode_label_current_revision_key,
+    };
+    let revision = 7u64.to_be_bytes().to_vec();
+    for (key, value, why, nodes) in [
+        (
+            encode_edge_type_current_revision_key("KNOWS"),
+            vec![1, 2],
+            "names no revision",
+            0,
+        ),
+        (
+            encode_label_current_revision_key("City"),
+            vec![1, 2],
+            "names no revision",
+            0,
+        ),
+        (
+            encode_edge_type_current_revision_key("KNOWS"),
+            revision,
+            "names a revision the dump does not hold",
+            1,
+        ),
+    ] {
+        let mut input = one_node_dump();
+        input.extend(encode_dump(&[export::BackupEntry::Schema { key, value }]));
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(dir.path()).unwrap();
+        let refused = db.restore(BackupFormat::Binary, &input, &RestoreOptions::default());
+        assert!(
+            matches!(&refused, Err(restore::RestoreError::InvalidFormat(m)) if m.contains(why)),
+            "{refused:?}"
+        );
+        assert_eq!(db.edge_type_schemas().unwrap(), []);
+        assert!(node_count(&mut db) <= nodes, "{why}");
+    }
 }
 
 /// A node of a VALIDATED label keeps its properties, the declared and those

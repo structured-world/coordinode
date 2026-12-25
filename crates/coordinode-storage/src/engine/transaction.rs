@@ -277,6 +277,17 @@ pub enum CommitError {
         /// The identity or rule that does not fit, and where.
         reason: String,
     },
+    /// The definition of a relationship type this attempt writes relationships
+    /// of was published past its view. Nothing was applied; a new attempt
+    /// writes them under the definition it reads.
+    #[error(
+        "the definition of relationship type '{edge_type}' changed past the view its \
+         relationships were written under"
+    )]
+    DefinitionChanged {
+        /// The relationship type.
+        edge_type: String,
+    },
     /// A relationship this attempt leaves breaks the definition of its type.
     /// Nothing was applied; the same writes are refused the same way.
     #[error("a relationship of type '{edge_type}' breaks its definition: {reason}")]
@@ -2270,11 +2281,17 @@ impl<'a> Transaction<'a> {
             match verdict {
                 Verdict::Holds => {}
                 Verdict::Broken => {
-                    return Err(CommitError::InvariantRefused {
-                        reason: format!(
-                            "{:?} no longer holds on {:?}",
-                            claim.predicate, claim.scope
-                        ),
+                    use coordinode_core::txn::invariant::{ClaimPredicate, ClaimScope};
+                    return Err(match (&claim.scope, &claim.predicate) {
+                        (
+                            ClaimScope::EdgeTypeSchema { edge_type, .. },
+                            ClaimPredicate::WrittenUnderDefinition,
+                        ) => CommitError::DefinitionChanged {
+                            edge_type: edge_type.clone(),
+                        },
+                        (scope, predicate) => CommitError::InvariantRefused {
+                            reason: format!("{predicate:?} no longer holds on {scope:?}"),
+                        },
                     });
                 }
                 Verdict::Undecidable => {

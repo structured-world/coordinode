@@ -1549,6 +1549,9 @@ pub fn encode_label_schema_key(id: crate::schema::label_id::LabelId, revision: u
 /// a label's name binding and an edge type's pointer.
 pub const CURRENT_REVISION_KEY_PREFIX: &[u8] = b"schema:current_revision:";
 
+/// Key prefix of the pointer of an edge type to its current revision.
+pub const EDGE_TYPE_CURRENT_REVISION_KEY_PREFIX: &[u8] = b"schema:current_revision:edge_type:";
+
 /// Encode the name binding key of a label:
 /// `schema:current_revision:label:<name>`. Value: a
 /// [`crate::schema::label_id::LabelBinding`].
@@ -1644,8 +1647,8 @@ pub fn decode_edge_type_record_name(key: &[u8]) -> Option<&str> {
 /// Encode the current-revision pointer for an edge type:
 /// `schema:current_revision:edge_type:<name>`. Value: u64 BE.
 pub fn encode_edge_type_current_revision_key(name: &str) -> Vec<u8> {
-    let mut key = Vec::with_capacity(34 + name.len());
-    key.extend_from_slice(b"schema:current_revision:edge_type:");
+    let mut key = Vec::with_capacity(EDGE_TYPE_CURRENT_REVISION_KEY_PREFIX.len() + name.len());
+    key.extend_from_slice(EDGE_TYPE_CURRENT_REVISION_KEY_PREFIX);
     key.extend_from_slice(name.as_bytes());
     key
 }

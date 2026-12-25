@@ -11,6 +11,7 @@ use coordinode_core::graph::edge::{AdjDirection, PostingList, split_adj_key};
 use coordinode_core::graph::intern::FieldInterner;
 use coordinode_core::graph::node::{self, NodeId, NodeRecord};
 use coordinode_core::graph::types::Value;
+use coordinode_core::schema::definition::CURRENT_REVISION_KEY_PREFIX;
 use coordinode_modality::edge::{EdgeStore, LocalEdgeStore};
 use coordinode_storage::engine::StorageSnapshot;
 use coordinode_storage::engine::core::StorageEngine;
@@ -226,8 +227,8 @@ pub fn export_json<W: Write>(
 }
 
 /// The schema of a `json` dump, one line per declaration in name order: node
-/// labels, edge types and indexes, in logical names. The schema is not
-/// versioned by snapshot, so it is read as it stands, as the binary dump does.
+/// labels, edge types and indexes, in logical names, as they stand now
+/// rather than at the snapshot of the records.
 fn json_schema_lines(engine: &StorageEngine) -> Result<Vec<serde_json::Value>, ExportError> {
     use coordinode_modality::{
         IndexStore as _, LocalIndexStore, LocalSchemaStore, SchemaStore as _,
@@ -543,25 +544,32 @@ pub fn export_binary<W: Write>(
         writer.write_all(&encoded)?;
     }
 
-    // Export schema (schema is not MVCC-versioned — read directly)
-    let schema_prefix = b"schema:";
-    let iter = engine
-        .prefix_scan(Partition::Schema, schema_prefix)
-        .map_err(|e| ExportError::Storage(e.to_string()))?;
-
-    for guard in iter {
-        let (key_bytes, value_bytes) = guard
-            .into_inner()
+    // The catalog at the same snapshot. What makes a revision current comes
+    // after every body, so a restore reading in this order has the body
+    // before it publishes the revision.
+    for (prefix, current) in [
+        (b"schema:".as_slice(), false),
+        (CURRENT_REVISION_KEY_PREFIX, true),
+    ] {
+        let iter = engine
+            .snapshot_prefix_iter(snapshot, Partition::Schema, prefix)
             .map_err(|e| ExportError::Storage(e.to_string()))?;
-
-        let entry = BackupEntry::Schema {
-            key: key_bytes.to_vec(),
-            value: value_bytes.to_vec(),
-        };
-        let encoded =
-            rmp_serde::to_vec(&entry).map_err(|e| ExportError::Serialization(e.to_string()))?;
-        writer.write_all(&(encoded.len() as u32).to_le_bytes())?;
-        writer.write_all(&encoded)?;
+        for guard in iter {
+            let (key_bytes, value_bytes) = guard
+                .into_inner()
+                .map_err(|e| ExportError::Storage(e.to_string()))?;
+            if key_bytes.starts_with(CURRENT_REVISION_KEY_PREFIX) != current {
+                continue;
+            }
+            let entry = BackupEntry::Schema {
+                key: key_bytes.to_vec(),
+                value: value_bytes.to_vec(),
+            };
+            let encoded =
+                rmp_serde::to_vec(&entry).map_err(|e| ExportError::Serialization(e.to_string()))?;
+            writer.write_all(&(encoded.len() as u32).to_le_bytes())?;
+            writer.write_all(&encoded)?;
+        }
     }
 
     Ok(stats)

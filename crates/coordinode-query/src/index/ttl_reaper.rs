@@ -928,7 +928,8 @@ fn commit_page<'a>(
                 CommitError::Conflict(_)
                 | CommitError::LeadershipChanged { .. }
                 | CommitError::RevisionMismatch { .. }
-                | CommitError::InvariantRefused { .. },
+                | CommitError::InvariantRefused { .. }
+                | CommitError::DefinitionChanged { .. },
             ) => PageCommit::Retry,
             Err(e) => {
                 errors.push(format!("commit: {e}"));
