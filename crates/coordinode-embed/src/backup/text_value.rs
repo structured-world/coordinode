@@ -21,9 +21,9 @@ pub(super) fn encode(value: &Value) -> Json {
         Value::Int(i) => Json::from(*i),
         Value::Float(f) => encode_float(*f),
         Value::String(s) => Json::String(s.clone()),
-        Value::Timestamp(ts) => json!({ "_timestamp": ts }),
-        Value::Vector(v) => json!({ "_vector": encode_vector(v) }),
-        Value::Blob(b) => json!({ "_blob_ref": hex::encode(b) }),
+        Value::Timestamp(ts) => typed("_timestamp", Json::from(*ts)),
+        Value::Vector(v) => typed("_vector", encode_vector(v)),
+        Value::Blob(b) => typed("_blob_ref", Json::String(hex::encode(b))),
         Value::Array(items) => Json::Array(items.iter().map(encode).collect()),
         Value::Map(fields) => {
             let object: JsonMap<String, Json> = fields
@@ -31,7 +31,7 @@ pub(super) fn encode(value: &Value) -> Json {
                 .map(|(name, value)| (name.clone(), encode(value)))
                 .collect();
             if type_of(&object).is_some() {
-                json!({ "_map": object })
+                typed("_map", Json::Object(object))
             } else {
                 Json::Object(object)
             }
@@ -40,16 +40,23 @@ pub(super) fn encode(value: &Value) -> Json {
             "lat": encode_float(*lat),
             "lon": encode_float(*lon),
         }}}),
-        Value::Binary(b) => json!({ "_binary": hex::encode(b) }),
-        Value::Document(document) => json!({ "_document": encode_document(document) }),
-        Value::MultiVector(rows) => json!({
-            "_multi_vector": rows.iter().map(|row| encode_vector(row)).collect::<Vec<_>>(),
-        }),
+        Value::Binary(b) => typed("_binary", Json::String(hex::encode(b))),
+        Value::Document(document) => typed("_document", encode_document(document)),
+        Value::MultiVector(rows) => typed(
+            "_multi_vector",
+            Json::Array(rows.iter().map(|row| encode_vector(row)).collect()),
+        ),
         Value::Path(path) => json!({ "_path": {
             "nodes": path.nodes,
             "rels": path.rels.iter().map(encode_path_rel).collect::<Vec<_>>(),
         }}),
     }
+}
+
+/// `body` as a value of the type `name`. Takes it whole: `json!` would copy
+/// it, and once more for every value it is nested in.
+fn typed(name: &str, body: Json) -> Json {
+    Json::Object(JsonMap::from_iter([(name.to_owned(), body)]))
 }
 
 /// The value `json` of a dump stands for.
@@ -126,9 +133,14 @@ fn plain(json: &Json) -> Value {
 fn type_of(object: &JsonMap<String, Json>) -> Option<(&str, &Json)> {
     let mut fields = object.iter();
     match (fields.next(), fields.next()) {
-        (Some((name, body)), None) if name.starts_with('_') => Some((name, body)),
+        (Some((name, body)), None) if names_type(name) => Some((name, body)),
         _ => None,
     }
+}
+
+/// Whether an object whose one field is `name` is a value of a type.
+fn names_type(name: &str) -> bool {
+    name.starts_with('_')
 }
 
 fn no_value(name: &str, body: &Json) -> RestoreError {
@@ -172,8 +184,8 @@ fn decode_float(json: &Json) -> Option<f64> {
     }
 }
 
-fn encode_vector(vector: &[f32]) -> Vec<Json> {
-    vector.iter().map(|x| encode_float(f64::from(*x))).collect()
+fn encode_vector(vector: &[f32]) -> Json {
+    Json::Array(vector.iter().map(|x| encode_float(f64::from(*x))).collect())
 }
 
 /// Every `f32` is written as the `f64` equal to it, so narrowing gives it
@@ -251,14 +263,14 @@ fn encode_document(document: &rmpv::Value) -> Json {
             // An integer that is not unsigned is signed.
             None => i.as_i64().map_or(Json::Null, Json::from),
         },
-        Doc::F32(f) => json!({ "_f32": encode_float(f64::from(*f)) }),
+        Doc::F32(f) => typed("_f32", encode_float(f64::from(*f))),
         Doc::F64(f) => encode_float(*f),
         Doc::String(s) => match s.as_str() {
             Some(text) => Json::String(text.to_owned()),
             // MessagePack does not hold a string to UTF-8.
-            None => json!({ "_string": hex::encode(s.as_bytes()) }),
+            None => typed("_string", Json::String(hex::encode(s.as_bytes()))),
         },
-        Doc::Binary(b) => json!({ "_binary": hex::encode(b) }),
+        Doc::Binary(b) => typed("_binary", Json::String(hex::encode(b))),
         Doc::Ext(kind, data) => json!({ "_ext": { "type": kind, "data": hex::encode(data) } }),
         Doc::Array(items) => Json::Array(items.iter().map(encode_document).collect()),
         Doc::Map(entries) => encode_entries(entries),
@@ -269,22 +281,21 @@ fn encode_document(document: &rmpv::Value) -> Json {
 /// are named by text, each once and in order, and otherwise the list of its
 /// entries, `{"_entries": [[key, value], ...]}`.
 fn encode_entries(entries: &[(rmpv::Value, rmpv::Value)]) -> Json {
-    let named = entries.iter().all(|(key, _)| key.as_str().is_some())
+    // Told by the keys alone, before any value is encoded.
+    let names_no_type = !matches!(entries, [(key, _)] if key.as_str().is_some_and(names_type));
+    let object = names_no_type
+        && entries.iter().all(|(key, _)| key.as_str().is_some())
         && entries.is_sorted_by(|(a, _), (b, _)| a.as_str() < b.as_str());
-    if named {
-        let object: JsonMap<String, Json> = entries
+    if object {
+        let fields = entries
             .iter()
-            .filter_map(|(key, value)| Some((key.as_str()?.to_owned(), encode_document(value))))
-            .collect();
-        if type_of(&object).is_none() {
-            return Json::Object(object);
-        }
+            .filter_map(|(key, value)| Some((key.as_str()?.to_owned(), encode_document(value))));
+        return Json::Object(fields.collect());
     }
-    let entries: Vec<Json> = entries
+    let entries = entries
         .iter()
-        .map(|(key, value)| Json::Array(vec![encode_document(key), encode_document(value)]))
-        .collect();
-    json!({ "_entries": entries })
+        .map(|(key, value)| Json::Array(vec![encode_document(key), encode_document(value)]));
+    typed("_entries", Json::Array(entries.collect()))
 }
 
 fn decode_document(json: &Json) -> Result<rmpv::Value, RestoreError> {

@@ -131,6 +131,26 @@ fn a_document_is_read_back_as_it_was() {
     }
 }
 
+/// Maps of one field called as a type is, one within another over bytes, are
+/// read back as they were, and each is encoded once.
+/// Bug prevented: such a map was encoded as an object and then again as a list
+/// of entries, so every level doubled the work: 60 of them never ended.
+#[test]
+fn nested_maps_that_look_like_values_are_encoded_once() {
+    let bytes = vec![0x00, 0x80, 0xff];
+    let mut document = rmpv::Value::Binary(bytes.clone());
+    let mut value = Value::Binary(bytes);
+    for _ in 0..60 {
+        document = rmpv::Value::Map(vec![(text("_x"), document)]);
+        value = map(&[("_x", value)]);
+    }
+    // Not through a line of text: its reader goes 128 levels deep, and each
+    // of these takes several.
+    for value in [Value::Document(document), value] {
+        assert_eq!(decode(&encode(&value)).unwrap(), value);
+    }
+}
+
 /// What names a type and is no value of it is refused by that name.
 #[test]
 fn a_malformed_value_is_refused() {
