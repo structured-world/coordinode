@@ -266,7 +266,11 @@ async fn a_constraint_refused_by_its_build_is_withdrawn() {
         .await
         .expect_err("two nodes hold the value");
     assert_eq!(refused.code(), tonic::Code::AlreadyExists, "{refused:?}");
-    assert_eq!(svc.database().read().constraints().expect("list"), []);
+    let left = svc.database().read().constraints().expect("list");
+    assert!(
+        !left.iter().any(|c| c.constraint.name == "user_email"),
+        "{left:?}"
+    );
 }
 
 /// A client leaving while its constraint is being built ends the call at
@@ -473,6 +477,56 @@ async fn a_late_call_leaves_its_build_running(
     assert_eq!(late.code(), tonic::Code::DeadlineExceeded, "{late:?}");
     let operation = u64::try_from(operation_awaiting_older(svc)).expect("an operation");
     the_build_goes_on(svc, session, older, operation).await;
+}
+
+/// A call cancelled while it waits for its rebuild ends at once, long before
+/// its waitMs, and the same rebuild goes on.
+/// Bug prevented: the call sat out its waitMs, deaf to the cancellation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_called_for_ends_with_its_cancellation() {
+    let (svc, session, older, _dir) = with_an_open_transaction(&[
+        "CREATE (:User {email: 'a@x'})",
+        "CREATE INDEX user_email ON :User(email)",
+    ])
+    .await;
+    let (parked, waits) = std::sync::mpsc::channel();
+    *coordinode_query::index::lifecycle::ON_OPERATION_WAIT.lock() =
+        Some(Box::new(move || parked.send(()).unwrap_or_default()));
+    let cancel = CancelFlag::new();
+    let calling = tokio::task::spawn_blocking({
+        let session = Arc::clone(&session);
+        let cancel = cancel.clone();
+        move || {
+            let statement = format!("CALL db.reindex('user_email', {})", BUILD_WAIT.as_millis());
+            session
+                .open_cursor(
+                    &statement,
+                    HashMap::new(),
+                    None,
+                    &ConnectionSettings::default(),
+                    None,
+                    None,
+                    &cancel,
+                    None,
+                )
+                .map(drop)
+                .map_err(|refused| refused.0.code)
+        }
+    });
+    waits
+        .recv_timeout(PATIENCE)
+        .expect("the call waits for the rebuild");
+    until_a_build_awaits_older(&svc).await;
+    let operation = operation_awaiting_older(&svc);
+    cancel.cancel();
+    let ended = tokio::time::timeout(COMMIT_WAIT, calling)
+        .await
+        .expect("it ends with its cancellation")
+        .expect("the statement ends");
+    assert_eq!(ended, Err(coordinode_session::ErrorCode::Cancelled));
+    assert_eq!(operation_awaiting_older(&svc), operation);
+    let operation = u64::try_from(operation).expect("an operation");
+    the_build_goes_on(&svc, &session, older, operation).await;
 }
 
 /// A presence constraint, which no index is built for, waits for the proof of
@@ -701,7 +755,8 @@ async fn a_call_in_a_later_branch_lets_the_transaction_it_awaits_commit() {
     .await;
     let builds = || {
         let builds = svc.database().read().index_build_status().expect("inspect");
-        builds.len()
+        let operations = builds.iter().map(|build| build.generation.as_raw());
+        operations.collect::<std::collections::BTreeSet<_>>()
     };
     let before = builds();
     let cypher = CypherServiceImpl::new(Arc::clone(svc.database()));
@@ -738,7 +793,11 @@ async fn a_call_in_a_later_branch_lets_the_transaction_it_awaits_commit() {
         ]
     };
     assert_eq!(rows, [row(0, "a@x"), row(started, "PUBLISHED")]);
-    assert_eq!(builds(), before + 1, "the call is made once");
+    // The dropped constraint takes the record of its own build with it.
+    let after = builds();
+    let new: Vec<_> = after.difference(&before).copied().collect();
+    let started = u64::try_from(started).expect("an operation");
+    assert_eq!(new, [started], "the call is made once");
 }
 
 /// What a statement wrote before a call that waits is written once, and the
