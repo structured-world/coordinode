@@ -79,15 +79,75 @@ impl GroupReplica {
             .admit_free_space()
             .map_err(|e| Status::unavailable(e.to_string()))
     }
+}
 
-    /// Reserve the room the entries of `req` take under the hard limits, or
-    /// refuse them as unavailable: the leader admitted them against its own
-    /// limit, and this member's log append must not meet its limit inside
-    /// the write either. Held until the request is answered, by when the
-    /// append is charged to the log's files.
-    fn reserve_entries(&self, req: &openraft::raft::AppendEntriesRequest<TypeConfig>) -> Reserved {
-        reserve_entries(&self.space, req)
-    }
+/// What this member's consensus answers an append with.
+type AppendAnswer =
+    Result<openraft::raft::AppendResult<TypeConfig>, openraft::error::Fatal<TypeConfig>>;
+
+/// Hand `req` to the consensus and wait for its answer. The room its entries
+/// take is reserved first, or they are refused as unavailable: the leader
+/// admitted them against its own limit, and this member's log append must not
+/// meet its limit inside the write either. A heartbeat writes nothing and
+/// keeps this member following its leader, so it waits for no space.
+async fn append_one(
+    raft: &Arc<RaftInstance>,
+    space: &coordinode_storage::engine::space::SpaceGuard,
+    catch_up: &super::catch_up::CatchUp,
+    req: openraft::raft::AppendEntriesRequest<TypeConfig>,
+) -> Result<openraft::raft::AppendResult<TypeConfig>, Status> {
+    let _room = if req.entries.is_empty() {
+        Rooms::default()
+    } else {
+        reserve_entries(space, &req)?
+    };
+    catch_up.note(&req);
+    raft.append_entries(req)
+        .await
+        .map_err(|e| Status::internal(format!("append_entries: {e}")))
+}
+
+/// Hand the requests of `input` to the consensus as they come, without
+/// waiting for the answer to one before the next, and give its answers in
+/// order. Heartbeats pass while the disk is below its reserve; the first
+/// request carrying entries that do not fit ends the input and leaves the
+/// refusal in `cut`. A request's room is owned from before it reaches the
+/// consensus until its answer.
+fn append_each(
+    raft: &Arc<RaftInstance>,
+    space: Arc<coordinode_storage::engine::space::SpaceGuard>,
+    catch_up: super::catch_up::CatchUp,
+    input: impl Stream<Item = openraft::raft::AppendEntriesRequest<TypeConfig>> + Send + 'static,
+    cut: Arc<parking_lot::Mutex<Option<Status>>>,
+) -> impl Stream<Item = AppendAnswer> + Send + 'static {
+    let owed: Arc<parking_lot::Mutex<std::collections::VecDeque<Rooms>>> = Arc::default();
+    let owed_in = Arc::clone(&owed);
+    let input = input
+        .take_while(move |req| {
+            let room = if req.entries.is_empty() {
+                Ok(Rooms::default())
+            } else {
+                reserve_entries(&space, req)
+            };
+            let pass = match room {
+                Ok(room) => {
+                    owed_in.lock().push_back(room);
+                    true
+                }
+                Err(refused) => {
+                    *cut.lock() = Some(refused);
+                    false
+                }
+            };
+            futures_util::future::ready(pass)
+        })
+        .inspect(move |req| catch_up.note(req));
+    raft.stream_append(input).inspect(move |answer| {
+        if answer.is_ok() {
+            // The oldest request is answered: its room is given back.
+            drop(owed.lock().pop_front());
+        }
+    })
 }
 
 /// The room a request's entries hold while it is handled.
@@ -602,22 +662,8 @@ impl RaftService for RaftGrpcHandler {
         let (replica, data, caller) = admitted(&self.groups, request, Operation::Append)?;
         let req: openraft::raft::AppendEntriesRequest<TypeConfig> = de(&data)?;
         Admission::same_member(caller, req.vote.leader_id().node_id)?;
-        // A heartbeat writes nothing and keeps this member following its
-        // leader; only entries wait for space, holding theirs until they are
-        // answered.
-        let _room = if req.entries.is_empty() {
-            Rooms::default()
-        } else {
-            replica.reserve_entries(&req)?
-        };
-        replica.catch_up.note(&req);
-
         let reply = AppendReply::from(
-            replica
-                .raft
-                .append_entries(req)
-                .await
-                .map_err(|e| Status::internal(format!("append_entries: {e}")))?,
+            append_one(&replica.raft, &replica.space, &replica.catch_up, req).await?,
         );
 
         Ok(replica.answer(replica.payload(ser(&reply)?)))
@@ -702,49 +748,16 @@ impl RaftService for RaftGrpcHandler {
         let refusal = futures_util::stream::once(async move { refused.lock().take() })
             .filter_map(|status| async move { status.map(Err) });
 
-        // Heartbeats pass while the disk is below its reserve; the first
-        // request carrying entries that do not fit then ends the stream, and
-        // the reply stream ends with UNAVAILABLE so the leader backs off and
-        // sends again later. A request's room is owned from before it
-        // reaches the consensus until its answer, which the consensus gives
-        // in order, one per request.
-        let space = Arc::clone(&replica.space);
+        // Entries that do not fit end the reply stream with UNAVAILABLE, so
+        // the leader backs off and sends again later.
         let cut: Arc<parking_lot::Mutex<Option<Status>>> = Arc::default();
-        let cut_in = Arc::clone(&cut);
-        let owed: Arc<parking_lot::Mutex<std::collections::VecDeque<Rooms>>> = Arc::default();
-        let owed_in = Arc::clone(&owed);
-        // One request at a time: the next is not taken before this one's
-        // room is held, so the rooms queue in the order of the answers.
-        let input_stream = input_stream.take_while(move |req| {
-            let rooms = (!req.entries.is_empty()).then(|| {
-                let log = space.log_room();
-                let rooms = entries_footprint(req, log.as_deref());
-                (log, rooms)
-            });
-            let (space, owed_in, cut_in) = (
-                Arc::clone(&space),
-                Arc::clone(&owed_in),
-                Arc::clone(&cut_in),
-            );
-            async move {
-                let Some((log, rooms)) = rooms else {
-                    owed_in.lock().push_back(Rooms::default());
-                    return true;
-                };
-                match rooms.and_then(|rooms| reserve_rooms(&space, log.as_ref(), &rooms)) {
-                    Ok(room) => {
-                        owed_in.lock().push_back(room);
-                        true
-                    }
-                    Err(refused) => {
-                        *cut_in.lock() = Some(refused);
-                        false
-                    }
-                }
-            }
-        });
-        let catch_up = replica.catch_up.clone();
-        let input_stream = input_stream.inspect(move |req| catch_up.note(req));
+        let output = append_each(
+            &replica.raft,
+            Arc::clone(&replica.space),
+            replica.catch_up.clone(),
+            input_stream,
+            Arc::clone(&cut),
+        );
         let no_space = futures_util::stream::once(async move { cut.lock().take() })
             .filter_map(|refused| async move { refused.map(Err) });
         let wrong_group = futures_util::stream::once(async move {
@@ -758,15 +771,10 @@ impl RaftService for RaftGrpcHandler {
             })
         });
 
-        // Feed to openraft's stream_append — it handles everything
-        let output = replica.raft.stream_append(input_stream);
-
         // Serialize output stream: AppendResult → AppendReply → RaftPayload
         let output_stream = output.map(move |result| match result {
             Ok(result) => {
                 let reply = AppendReply::from(result);
-                // The oldest request is answered: its room is given back.
-                drop(owed.lock().pop_front());
                 let data = rmp_serde::to_vec(&reply)
                     .map_err(|e| Status::internal(format!("serialize: {e}")))?;
                 Ok(RaftPayload {
