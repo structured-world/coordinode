@@ -4644,8 +4644,10 @@ impl Database {
         }
 
         // An answer reporting a definition in force is given once the
-        // session's next view holds it. A session that waits for nothing has
-        // the receipt its next read is bounded by.
+        // session's next view holds it. A session that waits for nothing is
+        // answered at once: its answer does not say the definition can be
+        // used, and its receipt does not cover a definition put in force by
+        // a commit other than its own.
         if let Some(commit_ts) = write_stats.in_force_ts
             && session.causal.readiness == coordinode_core::txn::read_concern::Readiness::Await
         {

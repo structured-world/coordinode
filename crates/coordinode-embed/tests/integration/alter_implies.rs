@@ -562,10 +562,13 @@ fn a_change_waits_for_the_fold_it_overlaps() {
                 assert!(waiting.is_finished(), "{second}: neither waits nor ends");
                 panic!("{second} did not wait: {:?}", waiting.join());
             }
+            // The record as it stands: every view is below the commit held.
+            let catalog = coordinode_modality::LocalSchemaStore::new(db.engine());
+            let published = || catalog.label_changed_at("Unrelated").expect("the record");
+            assert_eq!(published(), None, "not there yet");
             run_at_once(&db, "CREATE NODE TYPE Unrelated WITH (note: STRING)")
                 .expect("a change that shares nothing");
-            let published = db.label_schemas().expect("schemas");
-            assert!(published.iter().any(|s| s.name == "Unrelated"));
+            assert!(published().is_some(), "published beside the wait");
             assert!(!folded(&db), "the fold is still held back");
             assert!(!waiting.is_finished(), "{second} still waits for it");
             held.end();
@@ -576,6 +579,8 @@ fn a_change_waits_for_the_fold_it_overlaps() {
         assert_eq!(rows[0].get("changed"), Some(&Value::Bool(true)), "{rows:?}");
         assert_eq!(rows[0].get("operation"), Some(&Value::Null), "{rows:?}");
         await_folded_after(&db, second);
+        let schemas = db.label_schemas().expect("schemas");
+        assert!(schemas.iter().any(|s| s.name == "Unrelated"), "{second}");
         let things = if second.contains("Chore") { 3 } else { 1 };
         assert_eq!(count(&mut db, "MATCH (n:Thing) RETURN n"), things);
     }

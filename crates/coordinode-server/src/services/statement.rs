@@ -63,6 +63,10 @@ pub struct StatementExecutor {
     /// it, as the wait begins: a test then knows the start is waiting.
     #[cfg(test)]
     start_waiting: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
+    /// Told the causal bound of each unary statement whose admission has to
+    /// wait, as the wait begins.
+    #[cfg(test)]
+    statement_waiting: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
     /// Told when a unary statement is handed to the blocking pool: a test then
     /// knows it waits there for a thread.
     #[cfg(test)]
@@ -80,6 +84,29 @@ pub struct StatementExecutor {
     /// the pool, until the test lets it on.
     #[cfg(test)]
     rest_stop: Option<Arc<tests::Stop>>,
+}
+
+/// `wait`, telling `waiting` the causal `bound` it is for once it is first
+/// polled without an outcome: one that ends at once tells nothing.
+#[cfg(test)]
+async fn telling_when_it_waits<T>(
+    waiting: Option<&tokio::sync::mpsc::UnboundedSender<u64>>,
+    bound: Option<u64>,
+    wait: impl Future<Output = T>,
+) -> T {
+    let mut wait = std::pin::pin!(wait);
+    let mut untold = waiting.zip(bound);
+    std::future::poll_fn(|cx| {
+        let polled = wait.as_mut().poll(cx);
+        if polled.is_pending()
+            && let Some((waiting, bound)) = untold.take()
+        {
+            // A test that stopped listening needs no word.
+            waiting.send(bound).ok();
+        }
+        polled
+    })
+    .await
 }
 
 impl StatementExecutor {
@@ -107,6 +134,8 @@ impl StatementExecutor {
             start_waiting: None,
             #[cfg(test)]
             pool_queued: None,
+            #[cfg(test)]
+            statement_waiting: None,
             #[cfg(test)]
             pool_spawned: Arc::default(),
             #[cfg(test)]
@@ -165,6 +194,17 @@ impl StatementExecutor {
         self
     }
 
+    /// Tell `waiting` the causal bound of each unary statement whose
+    /// admission has to wait, once its wait begins.
+    #[cfg(test)]
+    pub(crate) fn telling_statement_waits(
+        mut self,
+        waiting: tokio::sync::mpsc::UnboundedSender<u64>,
+    ) -> Self {
+        self.statement_waiting = Some(waiting);
+        self
+    }
+
     /// An executor over the databases a member serves: its own, and a
     /// session of each further namespace a client names, started beside the
     /// member as it opens. Client requests act as `access` says.
@@ -195,6 +235,8 @@ impl StatementExecutor {
             access,
             #[cfg(test)]
             start_waiting: None,
+            #[cfg(test)]
+            statement_waiting: None,
             #[cfg(test)]
             pool_queued: None,
             #[cfg(test)]
@@ -382,20 +424,7 @@ impl StatementExecutor {
             .admitter
             .await_start_bound(after_ts, level, readiness, deadline, cancel);
         #[cfg(test)]
-        if let (Some(waiting), Some(bound)) = (&self.start_waiting, after_ts) {
-            let mut wait = std::pin::pin!(wait);
-            let mut told = false;
-            return std::future::poll_fn(|cx| {
-                let polled = wait.as_mut().poll(cx);
-                if polled.is_pending() && !told {
-                    told = true;
-                    // A test that stopped listening needs no word.
-                    waiting.send(bound).ok();
-                }
-                polled
-            })
-            .await;
-        }
+        let wait = telling_when_it_waits(self.start_waiting.as_ref(), after_ts, wait);
         wait.await
     }
 
@@ -451,9 +480,14 @@ impl StatementExecutor {
         requested: &Requested,
         already_forwarded: bool,
     ) -> Result<Admission, DatabaseError> {
-        self.admitter
-            .admit(statement, requested, already_forwarded)
-            .await
+        let admitted = self.admitter.admit(statement, requested, already_forwarded);
+        #[cfg(test)]
+        let admitted = telling_when_it_waits(
+            self.statement_waiting.as_ref(),
+            (requested.after_ts > 0).then_some(requested.after_ts),
+            admitted,
+        );
+        admitted.await
     }
 
     /// Admit here a read whose forward was proven not sent, waiting what is

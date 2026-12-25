@@ -10,10 +10,10 @@ use core::time::Duration;
 use std::time::Instant;
 
 use coordinode_core::budget::{BudgetStop, CancelFlag, Thrown};
-use coordinode_core::schema::definition::{ConstraintState, EdgeTypeSchema, LabelSchema};
+use coordinode_core::schema::definition::{EdgeTypeSchema, LabelSchema};
 use coordinode_core::txn::command::ActingContext;
 use coordinode_modality::StoreError;
-use coordinode_query::executor::runner::{CatalogObject, ExecutionError};
+use coordinode_query::executor::runner::ExecutionError;
 use coordinode_query::index::{BuildError, GenerationId, IndexBuildOutcome};
 
 use super::catalog::{CatalogOptions, check_label_declaration};
@@ -162,19 +162,17 @@ where
         let waited: Vec<_> = publication
             .objects
             .iter()
-            .filter(|o| o.object != CatalogObject::EdgeType)
-            .filter(|o| o.state != Some(ConstraintState::Active))
-            .filter_map(|o| o.operation)
+            .filter_map(super::PublishedObject::awaited_operation)
             .collect();
         // One end for all of it.
         let end = self.end_of(wait)?;
         let outcomes = self.operations_by(&waited, end)?;
         let holding = (self.lend)(LentFor::Answer)?.publication_in_view(publication);
-        let unseen = match holding {
-            Some(holding) if !holding.met_by(&self.budget(), end)? => Some(holding.commit_ts()),
-            _ => None,
+        let in_view = match holding {
+            Some(holding) => holding.met_by(&self.budget(), end)?,
+            None => true,
         };
-        (self.lend)(LentFor::Answer)?.readiness_after(publication, outcomes, unseen)
+        (self.lend)(LentFor::Answer)?.readiness_after(publication, outcomes, in_view)
     }
 
     /// [`Database::await_operations`], for no longer than the call lasts.
@@ -258,9 +256,7 @@ where
         let budget = self.budget();
         for (state, holding) in in_force {
             if !holding.met_by(&budget, end)? && *state == Readiness::Ready {
-                *state = Readiness::InForce {
-                    after_ts: holding.commit_ts(),
-                };
+                *state = Readiness::Pending;
             }
         }
         Ok(out)

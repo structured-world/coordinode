@@ -39,11 +39,6 @@ impl ViewHolding {
         }
     }
 
-    /// The commit.
-    pub(super) fn commit_ts(&self) -> u64 {
-        self.commit_ts
-    }
-
     /// Whether a view chosen now holds the commit.
     pub(super) fn is_met(&self) -> bool {
         !self.is_blocked() && self.is_proved()

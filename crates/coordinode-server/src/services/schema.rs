@@ -909,8 +909,9 @@ fn published_to_proto(o: &PublishedObject) -> schema::PublishedSchemaObject {
 }
 
 /// Where `o` stands in `readiness`, in an answer that carries a causal
-/// receipt taken after it: an object in force that a new view may not hold
-/// yet is READY, since that receipt covers its commit.
+/// receipt taken after it. An object with no work left is in force; when it
+/// is pending only for a view to hold it, it is READY here, since the receipt
+/// covers its commit and bounds the caller's next operation.
 fn readiness_of(
     o: &PublishedObject,
     readiness: &coordinode_embed::SchemaReadiness,
@@ -922,7 +923,8 @@ fn readiness_of(
         .find(|(object, name, _)| *object == o.object && *name == o.name)
         .map(|(_, _, state)| state)
     {
-        Some(Readiness::Ready | Readiness::InForce { .. }) => (S::Ready, String::new()),
+        Some(Readiness::Ready) => (S::Ready, String::new()),
+        Some(Readiness::Pending) if o.awaited_operation().is_none() => (S::Ready, String::new()),
         Some(Readiness::Pending) => (S::Pending, String::new()),
         Some(Readiness::Failed(why)) => (S::Failed, why.clone()),
         // Every published object is reported.
@@ -1291,9 +1293,7 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
                         Readiness::Ready => (S::Ready, String::new()),
                         // The answer carries no receipt to bound the next
                         // operation by, so READY is said once it needs none.
-                        Readiness::Pending | Readiness::InForce { .. } => {
-                            (S::Pending, String::new())
-                        }
+                        Readiness::Pending => (S::Pending, String::new()),
                         Readiness::Failed(why) => (S::Failed, why),
                     };
                     schema::OperationReadiness {

@@ -226,11 +226,100 @@ fn an_immediate_definition_is_answered_with_its_receipt() {
     );
 }
 
-/// A package is answered at its commit; until a view holds that commit its
-/// objects are reported in force from it, an edge type too, and a package
-/// changing nothing says the same. An operation bounded by it is held to it.
+/// A constraint its proof puts in force above a commit in flight, admitted
+/// after the constraint's own: the statement names the activation, which its
+/// receipt does not cover, and is answered once a view holds it unless it
+/// waits for nothing. Asked for again beside another commit in flight, the
+/// constraint is read in the statement's own view and nothing is waited for.
 #[test]
-fn a_published_object_names_the_commit_a_view_does_not_hold_yet() {
+fn a_constraint_activated_later_is_answered_by_its_activation() {
+    use std::sync::mpsc::channel;
+
+    let define =
+        "CREATE CONSTRAINT note_text IF NOT EXISTS FOR (n:Note) REQUIRE n.text IS NOT NULL";
+    for waits_for in [
+        coordinode_core::txn::read_concern::Readiness::Await,
+        coordinode_core::txn::read_concern::Readiness::Immediate,
+    ] {
+        let (db, _dir) = open();
+        let options = StatementOptions {
+            read_concern: Some(ReadConcern {
+                readiness: waits_for,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let engine = db.engine_shared();
+        let (admitted, admission) = channel::<u64>();
+        let (end, ended) = channel::<()>();
+        *coordinode_query::index::lifecycle::AFTER_PROOF.lock() = Some(Box::new(move || {
+            let (up, is_up) = channel::<()>();
+            std::thread::spawn(move || {
+                let oracle = engine.oracle().expect("oracle");
+                let (at, held) = engine
+                    .pending_commits()
+                    .admit_allocated(|| oracle.next().as_raw(), Vec::new(), Vec::new(), None)
+                    .expect("hold a commit in flight");
+                admitted.send(at).expect("the test takes it");
+                up.send(()).expect("the proof waits for it");
+                // A test that failed ends it too.
+                ended.recv().unwrap_or_default();
+                drop(held);
+            });
+            is_up.recv().expect("the commit is admitted");
+        }));
+
+        let asleep = sleeps();
+        let (held_at, waited, answered) = std::thread::scope(|scope| {
+            let defining =
+                scope.spawn(|| db.execute_cypher_shared_with(define, None, None, &options));
+            let held_at = admission.recv().expect("the proof ran");
+            let waited = sleeps_in_a_wait(&defining, asleep);
+            end.send(()).expect("the holder waits");
+            (
+                held_at,
+                waited,
+                defining.join().expect("the caller's thread"),
+            )
+        });
+        let stats = answered.expect(define).write_stats;
+        let awaits = waits_for == coordinode_core::txn::read_concern::Readiness::Await;
+        assert_eq!(waited, awaits, "{waits_for:?}");
+        let activated = stats.in_force_ts.expect("in force");
+        assert!(activated > held_at, "{stats:?}");
+        assert!(
+            stats.commit_ts.max(stats.read_ts) < Some(held_at),
+            "the receipt is below the activation: {stats:?}"
+        );
+
+        let settled = db.causal_receipt();
+        let bounded = ReadConcern {
+            level: coordinode_core::txn::read_concern::ReadConcernLevel::Majority,
+            after_ts: Some(settled),
+            ..Default::default()
+        };
+        db.execute_cypher_shared("MATCH (n:Note) RETURN n", None, None, Some(&bounded), None)
+            .expect("the activation is in view");
+        let (_, held) = hold_in_flight(&db, EffectOwner::Shared);
+        let asleep = sleeps();
+        let again = run(&db, define).expect(define);
+        assert_eq!(sleeps(), asleep, "nothing to wait for");
+        assert_eq!(again.write_stats.commit_ts, None);
+        assert_eq!(again.write_stats.in_force_ts, None);
+        assert!(
+            again.write_stats.read_ts >= Some(activated),
+            "its view holds it"
+        );
+        drop(held);
+    }
+}
+
+/// A package is answered at its commit; its objects are pending until a view
+/// holds them, an edge type too, and a package changing nothing says the
+/// same. Waiting for the publication is all it takes, with no operation to
+/// name.
+#[test]
+fn a_published_object_is_pending_until_a_view_holds_it() {
     let (db, _dir) = open();
     let package = || SchemaPackage {
         edge_types: vec![EdgeTypeDeclaration {
@@ -245,25 +334,15 @@ fn a_published_object_names_the_commit_a_view_does_not_hold_yet() {
     let again = db.publish_schema(package()).expect("nothing to change");
     assert_eq!(sleeps(), asleep, "a publication waits for no view");
     assert_eq!((published.committed, again.committed), (true, false));
-    let mut named = Vec::new();
     for publication in [&published, &again] {
+        assert_eq!(publication.objects[0].awaited_operation(), None);
         let now = db.await_schema(publication, Duration::ZERO).expect("look");
-        assert!(!now.all_ready(), "{now:?}");
-        match now.of(CatalogObject::EdgeType, "CITES") {
-            Some(Readiness::InForce { after_ts }) => named.push(*after_ts),
-            other => unreachable!("in force from its commit: {other:?}"),
-        }
+        assert_eq!(
+            now.of(CatalogObject::EdgeType, "CITES"),
+            Some(&Readiness::Pending),
+            "{now:?}"
+        );
     }
-    assert_eq!(named[0], named[1], "one commit made it");
-    let bounded = db.begin_transaction_with(&TransactionOptions {
-        after_ts: Some(named[0]),
-        readiness: coordinode_core::txn::read_concern::Readiness::Immediate,
-        ..Default::default()
-    });
-    assert!(
-        matches!(&bounded, Err(DatabaseError::ReadNotReady { requested, .. }) if *requested == named[0]),
-        "{bounded:?}"
-    );
     let ready = std::thread::scope(|scope| {
         let asleep = sleeps();
         let waiting = scope.spawn(|| db.await_schema(&published, Duration::from_secs(30)));

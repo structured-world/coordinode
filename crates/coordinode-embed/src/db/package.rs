@@ -155,6 +155,18 @@ pub struct PublishedObject {
     pub operation: Option<GenerationId>,
 }
 
+impl PublishedObject {
+    /// The work that has yet to end for the object to be in force; `None`
+    /// for one the publication found or put in force. A constraint already
+    /// active names the build that made it so in `operation`, not here.
+    pub fn awaited_operation(&self) -> Option<GenerationId> {
+        match self.state {
+            Some(ConstraintState::Active) => None,
+            _ => self.operation,
+        }
+    }
+}
+
 /// The outcome of publishing a package.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SchemaPublication {
@@ -176,19 +188,12 @@ pub enum Readiness {
     /// It is in force over the stored data, and the next operation here can
     /// use it.
     Ready,
-    /// The proof of the definition, or the build of the constraint's index,
-    /// is still running; the rules in force before still are.
+    /// The next operation cannot count on it yet: the proof of the
+    /// definition, or the build of the constraint's index, is still running
+    /// and the rules in force before still are; or it is in force, and an
+    /// earlier commit still landing keeps new reads below it.
+    /// [`Database::await_schema`] waits for either.
     Pending,
-    /// In force over the stored data since the commit at `after_ts`, which a
-    /// new view here may not hold yet: a commit below it is still landing.
-    /// An operation bounded by `after_ts` (`ReadConcern::after_ts`,
-    /// `TransactionOptions::after_ts`) waits for that view and can use it;
-    /// one without the bound may read the state before it. Asking again
-    /// tells when no bound is needed. No work of its own is left.
-    InForce {
-        /// The timestamp to bound an operation by.
-        after_ts: u64,
-    },
     /// The proof or build ended without putting it in force: a candidate
     /// definition is withdrawn with the rules in force before kept, a
     /// constraint withdrawn with its index. Nothing else the package
@@ -941,13 +946,13 @@ impl Database {
     }
 
     /// Where every definition and constraint `publication` reports stands,
-    /// its operations having come to `outcomes` and its own commit, unless a
-    /// view holds it, being the one at `unseen`.
+    /// its operations having come to `outcomes` and its own commit being
+    /// `in_view` or not yet.
     pub(super) fn readiness_after(
         &self,
         publication: &SchemaPublication,
         outcomes: Vec<(GenerationId, Readiness)>,
-        unseen: Option<u64>,
+        in_view: bool,
     ) -> Result<SchemaReadiness, DatabaseError> {
         let outcomes: rustc_hash::FxHashMap<GenerationId, Readiness> =
             outcomes.into_iter().collect();
@@ -955,15 +960,12 @@ impl Database {
         let indexes = coordinode_modality::LocalIndexStore::new(&self.engine);
         let mut objects = Vec::with_capacity(publication.objects.len());
         for o in &publication.objects {
-            let readiness = match (o.state, o.operation) {
-                (Some(ConstraintState::Active), _) | (_, None) => match unseen {
-                    None => Readiness::Ready,
-                    Some(after_ts) => Readiness::InForce { after_ts },
-                },
-                (_, Some(operation)) => match outcomes.get(&operation) {
+            let readiness = match o.awaited_operation() {
+                None if in_view => Readiness::Ready,
+                None => Readiness::Pending,
+                Some(operation) => match outcomes.get(&operation) {
                     None | Some(Readiness::Pending) => Readiness::Pending,
                     Some(Readiness::Ready) => Readiness::Ready,
-                    Some(&Readiness::InForce { after_ts }) => Readiness::InForce { after_ts },
                     // A certification proves several labels and refuses
                     // each on its own: its record tells which it refused.
                     Some(Readiness::Failed(why)) => {
@@ -978,7 +980,7 @@ impl Database {
                                     if self.view_holding(at).is_met() {
                                         Readiness::Ready
                                     } else {
-                                        Readiness::InForce { after_ts: at }
+                                        Readiness::Pending
                                     }
                                 }
                                 None => Readiness::Failed(why.clone()),

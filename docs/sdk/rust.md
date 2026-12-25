@@ -332,13 +332,15 @@ if publication.is_ready() {
 - The package is published in one catalog change or none; an equal package
   changes nothing and answers at once.
 - The call answers once the publication committed, with each object's
-  readiness: `Ready`, `Pending` (its background work still running) or `Failed`. After `Ready`,
-  the client's next statement or transaction can use the object: the answer's
-  receipt joined its session, and the server waits for an earlier write still
-  landing before it reads. Another client carries the receipt with
-  `advance_causal_bookmark`. A client built with `immediate_reads` is refused
-  with `ReadNotReady` for that moment instead of waiting. Acceptance is not readiness: a uniqueness is enforced on every
+  readiness: `Ready`, `Pending` (its background work still running) or
+  `Failed`. Acceptance is not readiness: a uniqueness is enforced on every
   write from publication and proved over the stored data by its index build.
+- After `Ready`, the client's next statement or transaction can use the
+  object: the answer's receipt joined its session, and the server waits for an
+  earlier write still landing before it reads. Another client carries the
+  receipt with `advance_causal_bookmark`. A client built with
+  `immediate_reads` is refused with `ReadNotReady` for that moment instead of
+  waiting.
 - `ready_wait` waits that long at most, within the call, for that work. When it
   runs out the call still succeeds: the publication stands, the work goes on,
   and `pending()` names it with its `operation`. Nothing is cancelled. Without

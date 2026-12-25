@@ -1268,9 +1268,11 @@ pub struct WriteStats {
     pub read_ts: Option<u64>,
     /// The latest commit that put a definition this statement's answer
     /// reports in force: its own, the end of its proof or index build, or,
-    /// for a definition already in place, the one that made it. A view below
-    /// it may not show the definition. `None` for a statement that reports
-    /// none, one whose work still goes on included.
+    /// for a definition found in place past the statement's own view, the one
+    /// that made it. A view below it may not show the definition, and neither
+    /// `commit_ts` nor `read_ts` need reach it. `None` for a statement that
+    /// reports none, one whose work still goes on included, and for one that
+    /// read the definition in its own view.
     pub in_force_ts: Option<u64>,
 }
 
@@ -27184,9 +27186,6 @@ fn execute_create_constraint(
                 "operation".to_string(),
                 owned_build_operation(&existing.name, ctx),
             );
-            if existing.state == ConstraintState::Active {
-                ctx.report_label_in_force(&holder)?;
-            }
             // Read as "created" like the answer of the statement that was.
             ctx.sync_for_answer()?;
             return Ok(vec![row]);
@@ -27204,9 +27203,6 @@ fn execute_create_constraint(
                 "operation".to_string(),
                 owned_build_operation(&existing.name, ctx),
             );
-            if existing.state == ConstraintState::Active {
-                ctx.report_label_in_force(label)?;
-            }
             ctx.sync_for_answer()?;
             return Ok(vec![row]);
         }
