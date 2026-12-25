@@ -9,6 +9,11 @@ repository.workspace = true
 readme.workspace = true
 documentation = "https://docs.rs/coordinode-modality"
 
+[features]
+# Test builds only: a step a test runs between the reads of one label's key
+# scopes. Never enabled in a release build.
+test-hooks = []
+
 [dependencies]
 # History blocks read once per resolution and shared by the entries naming
 # them, as the store hands them out.

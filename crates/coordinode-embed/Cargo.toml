@@ -93,6 +93,8 @@ coordinode-embed = { path = ".", default-features = false, features = ["test-hoo
 time = { workspace = true, features = ["formatting"] }
 # Failure injection into the text indexes this crate's tests drive.
 coordinode-search = { workspace = true, features = ["test-hooks"] }
+# A commit landing between the reads of one label's key scopes.
+coordinode-modality = { workspace = true, features = ["test-hooks"] }
 # A certification paused after its proof, for the races of its tests.
 coordinode-query = { workspace = true, features = ["test-hooks"] }
 # Captures raced against a table's drop and a rebuild under way.

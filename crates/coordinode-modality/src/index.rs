@@ -1266,6 +1266,25 @@ fn decode_catalog<T: serde::de::DeserializeOwned>(
 /// merged: what a round may read past its frontier and read again.
 const MERGE_PAGE: usize = 256;
 
+/// What a test runs once a reader has read the first of a label's several
+/// key scopes and before it reads the next, taken by the next reader to get
+/// there: the window a commit moving postings between them lands in.
+// no-std: spin::Mutex
+#[cfg(any(test, feature = "test-hooks"))]
+pub static BETWEEN_LABEL_SCOPES: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn between_label_scopes() {
+    let hook = BETWEEN_LABEL_SCOPES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// The nodes holding `label` in shard `shard` under the key scope
 /// `generation`, after `after`, in NodeId order, handed to `visit` until it
 /// breaks.
@@ -2141,6 +2160,10 @@ impl IndexStore for LocalIndexStore<'_> {
                 pages[at].clear();
                 if done[at] {
                     continue;
+                }
+                #[cfg(any(test, feature = "test-hooks"))]
+                if at == 1 {
+                    between_label_scopes();
                 }
                 let page = &mut pages[at];
                 read_label_range::<E>(txn, generation, shard, label, cursor, budget, |node| {

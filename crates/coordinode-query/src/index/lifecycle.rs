@@ -322,6 +322,21 @@ fn on_fold_wait() {
     }
 }
 
+/// What a test runs once a count of a label has read what a change put in
+/// force left pending for it, and before it reads the label's counter, taken
+/// by the next count to get there.
+#[cfg(any(test, feature = "test-hooks"))]
+pub static AFTER_PENDING_COUNT: parking_lot::Mutex<Option<ProofHook>> =
+    parking_lot::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) fn after_pending_count() {
+    let hook = AFTER_PENDING_COUNT.lock().take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// A step run after each committed step of a fold, told whether the step
 /// emptied a part; returning `true` stops the fold there, as closing the
 /// process does. What a test interrupting a fold at an exact step installs.

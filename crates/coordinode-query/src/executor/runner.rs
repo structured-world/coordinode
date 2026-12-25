@@ -8723,6 +8723,8 @@ fn counted_nodes(
                 operation.as_raw(),
                 id,
             )?;
+            #[cfg(any(test, feature = "test-hooks"))]
+            crate::index::lifecycle::after_pending_count();
         }
     }
     let key = coordinode_core::graph::stats::label_count_key(label);

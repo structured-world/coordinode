@@ -9,7 +9,11 @@ use coordinode_embed::Database;
 
 /// `Thing` and `Task`, both STRICT with a title; `Activity` auxiliary.
 fn things() -> Database {
-    let mut db = Database::open_in_memory().expect("open");
+    with_things(Database::open_in_memory().expect("open"))
+}
+
+/// [`things`] in `db`.
+fn with_things(mut db: Database) -> Database {
     for ddl in [
         "CREATE NODE TYPE Thing WITH (title: STRING)",
         "CREATE NODE TYPE Task WITH (title: STRING, due: TIMESTAMP)",
@@ -353,6 +357,106 @@ impl Held {
         self.end.send(()).expect("the holder waits");
         self.thread.join().expect("the commit ends");
     }
+}
+
+/// Run `query` while a commit of the fold lands in the middle of it, the one
+/// after `steps` others: it has its timestamp and waits for the journal when
+/// the query starts, and is applied whole at the step `pause` installs a hook
+/// in. The database holds two tasks and a thing.
+fn while_the_fold_lands(
+    steps: usize,
+    query: &str,
+    pause: impl FnOnce(Box<dyn FnOnce() + Send>),
+) -> Vec<coordinode_query::executor::row::Row> {
+    use std::sync::mpsc::channel;
+
+    // On disk: a database in memory keeps no journal to hold a commit at.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = with_things(Database::open(dir.path()).expect("open"));
+    db.execute_cypher("CREATE (:Task {title: 'x'}), (:Task {title: 'y'}), (:Thing {title: 'z'})")
+        .expect("nodes");
+    let db = &db;
+    let held = Held::under(db, "ALTER NODE TYPE Task SET IMPLIES (Thing)");
+    let engine = db.engine_shared();
+    // The fold stops for the journal to be taken once `steps` have committed.
+    let (stepped, steps_done) = channel();
+    let (go_on, goes_on) = channel::<()>();
+    let mut left = steps;
+    *coordinode_query::index::lifecycle::AFTER_FOLD_STEP.lock() = Some(Box::new(move |_| {
+        if left > 0 {
+            left -= 1;
+            if left == 0 {
+                stepped.send(()).unwrap_or_default();
+                goes_on.recv().unwrap_or_default();
+            }
+        }
+        false
+    }));
+    let journal = if steps == 0 {
+        let journal = engine.hold_journal();
+        held.end();
+        journal
+    } else {
+        held.end();
+        steps_done.recv_timeout(PARKS_WITHIN).expect("the steps");
+        let journal = engine.hold_journal();
+        go_on.send(()).expect("the fold waits");
+        journal
+    }
+    .expect("a journal");
+    let pending = engine.pending_commits();
+    let deadline = std::time::Instant::now() + PARKS_WITHIN;
+    while pending.in_flight() == 0 {
+        assert!(std::time::Instant::now() < deadline, "no fold commit");
+        std::thread::yield_now();
+    }
+
+    let (reached, reaches) = channel();
+    let (land, landed) = channel::<()>();
+    pause(Box::new(move || {
+        reached.send(()).unwrap_or_default();
+        landed.recv().unwrap_or_default();
+    }));
+    std::thread::scope(|scope| {
+        let reading = scope.spawn(|| run(db, query));
+        let paused = reaches.recv_timeout(PARKS_WITHIN);
+        let latest = engine.oracle().expect("oracle").current().as_raw();
+        drop(journal);
+        paused.unwrap_or_else(|e| panic!("{query} did not get to the pause: {e}"));
+        pending
+            .await_complete_at(latest, PARKS_WITHIN)
+            .unwrap_or_else(|at| panic!("the commit at {at} did not land"));
+        land.send(()).expect("the reader waits");
+        reading.join().expect("the query ends").expect(query)
+    })
+}
+
+/// A scan of the label finds each carrier once while the fold of the change
+/// that gave it them moves their entries.
+/// Bug prevented: the scan read the index's own entries before the fold's
+/// commit and the part it moves them from after it, and answered without the
+/// carriers moved.
+#[test]
+fn a_scan_the_fold_lands_in_finds_every_carrier() {
+    let rows = while_the_fold_lands(0, "MATCH (n:Thing) RETURN n", |hook| {
+        *coordinode_modality::index::BETWEEN_LABEL_SCOPES
+            .lock()
+            .expect("hook") = Some(hook);
+    });
+    assert_eq!(rows.len(), 3, "{rows:?}");
+}
+
+/// A count of the label counts each carrier once while the fold settles what
+/// the change left pending for the counter.
+/// Bug prevented: the count added the pending part as it stood before the
+/// fold's commit to the counter as it stood after it.
+#[test]
+fn a_count_the_fold_lands_in_counts_every_carrier_once() {
+    // The pending count is settled by the step dropping the label's second part.
+    let rows = while_the_fold_lands(1, "MATCH (n:Thing) RETURN count(n) AS c", |hook| {
+        *coordinode_query::index::lifecycle::AFTER_PENDING_COUNT.lock() = Some(hook);
+    });
+    assert_eq!(rows[0].get("c"), Some(&Value::Int(3)), "{rows:?}");
 }
 
 /// Told when the next change to wait for a fold has parked.
