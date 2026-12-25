@@ -109,16 +109,15 @@ pub fn committed_since(
                     on_path: Some((at, place)),
                 })
             });
-            // Written, a node in hand or any node at all becomes no other
-            // one of the path, unless a condition reads what it holds.
+            // Written, a node asked for nothing becomes no other one of the
+            // path, unless a condition reads what it holds.
             let read = |place| {
                 let named = path.first_named(place);
                 let mut parts = path.conditions.iter().flat_map(|c| c.parts());
                 parts.any(|part| part.place() == Some(named))
             };
             by_row.extend(places.filter(|at| {
-                at.pattern.itself().is_none()
-                    && (!at.pattern.is_any() || at.on_path.is_some_and(|(_, place)| read(place)))
+                !at.pattern.asks_nothing() || at.on_path.is_some_and(|(_, place)| read(place))
             }));
         }
         if !by_row.is_empty() {
@@ -218,7 +217,7 @@ impl<'e> Search<'e> {
                     .engine
                     .written_since_snapshot(part, &key, self.unseen_from)?
                     && let Some((record, _paid, commit_ts)) = self.row(part, &key)?
-                    && self.matches(pattern, &record)?
+                    && self.matches(pattern, node, &record)?
                 {
                     named = later(named, UnseenMatch { node, commit_ts });
                 }
@@ -291,7 +290,7 @@ impl<'e> Search<'e> {
                         group.wanted.get(key_of_row.as_slice())
                     };
                     for place in every.into_iter().flatten().chain(equal).flatten() {
-                        let matches = self.matches(place.pattern, &record)?
+                        let matches = self.matches(place.pattern, node, &record)?
                             && match place.on_path {
                                 None => true,
                                 Some((at, place)) => paths.leads_through(at, place, node, self)?,
@@ -384,15 +383,15 @@ impl<'e> Search<'e> {
         shard: u16,
         node: NodeId,
     ) -> StorageResult<bool> {
-        if let Some(itself) = pattern.itself() {
-            return Ok(itself == node);
+        if pattern.itself().is_some_and(|itself| itself != node) {
+            return Ok(false);
         }
-        if pattern.is_any() {
+        if pattern.asks_nothing() {
             return Ok(true);
         }
         let rows = self.rows_of(shard, node)?;
         for record in &rows.records {
-            if self.matches(pattern, record)? {
+            if self.matches(pattern, node, record)? {
                 return Ok(true);
             }
         }
@@ -435,9 +434,18 @@ impl<'e> Search<'e> {
         Ok(rows)
     }
 
-    /// Whether `record` is a node of `pattern`, as a match judges it: a
-    /// document property compares under what the node's type declares of it.
-    fn matches(&mut self, pattern: &SoughtNode, record: &NodeRecord) -> StorageResult<bool> {
+    /// Whether `node`, as `record` has it, is a node of `pattern`, as a
+    /// match judges it: a document property compares under what the node's
+    /// type declares of it.
+    fn matches(
+        &mut self,
+        pattern: &SoughtNode,
+        node: NodeId,
+        record: &NodeRecord,
+    ) -> StorageResult<bool> {
+        if pattern.itself().is_some_and(|itself| itself != node) {
+            return Ok(false);
+        }
         for property in pattern.properties() {
             let field = self.field_of(property)?;
             let instant = pattern.evaluation_instant();

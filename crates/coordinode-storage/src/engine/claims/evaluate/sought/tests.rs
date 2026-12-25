@@ -811,6 +811,64 @@ fn a_relationship_between_nodes_in_hand_is_looked_up() {
     assert_eq!(unseen_path(&engine, &against, before), None, "seen before");
 }
 
+/// A node in hand that is also asked for a label or a value is a match once
+/// it has them: another node given them tells nothing, by its row or by the
+/// entries of an index.
+#[test]
+fn a_node_in_hand_is_judged_by_what_is_asked_of_it() {
+    let asked = || pattern(&["Vip"], &[("n", Value::Int(1))]);
+    let (engine, _dir) = engine();
+    for id in 1..=2 {
+        write(&engine, id, &["A"], &[("n", Value::Int(1))]);
+    }
+    let view = engine.snapshot();
+    let given = [("n", Value::Int(1))];
+    write(&engine, 2, &["Vip"], &given);
+    index(&engine, 2, &Value::Int(1));
+    for sought in [asked(), indexed(asked())] {
+        assert_eq!(
+            unseen(&engine, std::slice::from_ref(&sought), view),
+            Some(2)
+        );
+        assert_eq!(unseen(&engine, &[sought.being(node(1))], view), None);
+    }
+    write(&engine, 1, &["Vip"], &given);
+    index(&engine, 1, &Value::Int(1));
+    for sought in [asked(), indexed(asked())] {
+        let of_one = sought.being(node(1));
+        assert_eq!(unseen(&engine, &[of_one], view), Some(1));
+    }
+}
+
+/// The relationship between two nodes in hand is there, and the label asked
+/// of one of them is given since: that completes the path, and the same
+/// label given to another node does not. Without the label a new
+/// relationship between them completes nothing.
+#[test]
+fn a_label_given_to_a_node_in_hand_completes_its_path() {
+    let sought = path(
+        SoughtNode::in_hand(node(1)),
+        vec![(
+            related(&["R"], Crossing::Along, &[]),
+            1..=1,
+            pattern(&["Vip"], &[]).being(node(2)),
+        )],
+    );
+    let (engine, _dir) = engine();
+    for id in 1..=3 {
+        write(&engine, id, &["A"], &[]);
+    }
+    let before = engine.snapshot();
+    link(&engine, "R", 1, 2);
+    link(&engine, "R", 1, 3);
+    assert_eq!(unseen_path(&engine, &sought, before), None);
+    let view = engine.snapshot();
+    write(&engine, 3, &["Vip"], &[]);
+    assert_eq!(unseen_path(&engine, &sought, view), None);
+    write(&engine, 2, &["Vip"], &[]);
+    assert_eq!(unseen_path(&engine, &sought, view), Some(2));
+}
+
 /// A relationship taken away again completes nothing, and one added in a
 /// batch does.
 #[test]

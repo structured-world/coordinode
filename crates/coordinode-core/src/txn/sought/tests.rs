@@ -108,6 +108,8 @@ fn different_patterns_have_different_keys() {
         sought(&["User"], &[("email", a())]).depending_on_match(vec!["tenant".into()]),
         SoughtNode::in_hand(NodeId::from_raw(1)),
         SoughtNode::in_hand(NodeId::from_raw(2)),
+        sought(&["User"], &[("email", a())]).being(NodeId::from_raw(1)),
+        sought(&["User"], &[("email", a())]).being(NodeId::from_raw(2)),
     ]
     .map(node_key);
     for (at, one) in keys.iter().enumerate() {

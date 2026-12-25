@@ -160,6 +160,8 @@ ON MATCH SET u.login_count = u.login_count + 1
 ON CREATE CREATE (u:User {email: $email, login_count: 1, created: now()})
 ```
 
+After `MATCH`, `UNWIND` or `WITH` it runs once for each row, reading the row's values, and not at all when there is none. See [Extensions](./extensions.md#upsert-match-).
+
 #### MERGE ALL 🔷
 
 CoordiNode extension. Creates relationships between all matching `src × tgt` pairs (Cartesian product semantics).

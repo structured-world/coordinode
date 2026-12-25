@@ -115,6 +115,14 @@ impl SoughtNode {
         })
     }
 
+    /// The same pattern, for the very node `node`: the statement had it in
+    /// hand, and asks these labels and properties of it.
+    #[must_use]
+    pub fn being(mut self, node: NodeId) -> Self {
+        self.itself = Some(node);
+        self
+    }
+
     /// The one node `node`, whatever it carries and holds: the statement had
     /// it in hand.
     pub fn in_hand(node: NodeId) -> Self {
@@ -135,9 +143,10 @@ impl SoughtNode {
         self.itself
     }
 
-    /// Whether every node is one of the pattern.
-    pub fn is_any(&self) -> bool {
-        self.itself.is_none() && self.labels.is_empty() && self.properties.is_empty()
+    /// Whether it asks for no label and no property: what a node carries and
+    /// holds tells nothing of whether it is one of the pattern.
+    pub fn asks_nothing(&self) -> bool {
+        self.labels.is_empty() && self.properties.is_empty()
     }
 
     /// The same pattern, found by the `entries` of an index.

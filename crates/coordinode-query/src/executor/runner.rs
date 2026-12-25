@@ -7708,6 +7708,10 @@ fn execute_union(
 
 /// Join `left_rows` to the rows of `right`.
 ///
+/// An UPSERT on the right is one step for each left row: it matches or
+/// creates by that row's values, sees what the rows before it wrote, and does
+/// nothing when there is none.
+///
 /// MERGE (src)-[r:TYPE]->(tgt) on the right requires correlated execution so
 /// the Merge can access the bound src/tgt variables. Without this,
 /// execute_merge gets no source/target IDs and fails when it tries to create
@@ -7727,7 +7731,7 @@ fn join_product(
     right: &LogicalOp,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
-    if is_relationship_merge(right) {
+    if is_relationship_merge(right) || matches!(right, LogicalOp::Upsert { .. }) {
         return join_per_left_row(left_rows, right, None, ctx);
     }
     if !right_has_correlated_filter(right) {
@@ -18663,6 +18667,9 @@ fn execute_merge_relationship_standalone_create(
 /// whether a node, a relationship or a property completed it, refuses the
 /// commit; run again, the statement finds that match. Two UPSERTs whose
 /// patterns differ and that one match could be of both are not kept apart.
+///
+/// Under a source of rows it runs for `ctx.correlated_row`: the match is
+/// joined to that row, and both branches read it.
 fn execute_upsert(
     pattern: &LogicalOp,
     on_match: &[crate::plan::SetItem],
@@ -18674,7 +18681,15 @@ fn execute_upsert(
     let pattern = &*sought::settled(pattern, ctx, &mut paid)?;
 
     // Step 1: MATCH — find existing nodes
-    let matches = execute_op(pattern, ctx)?;
+    let matches = match ctx.correlated_row.take() {
+        None => execute_op(pattern, ctx)?,
+        Some(outer) => {
+            paid.grow(crate::executor::row::row_held_bytes(&outer))?;
+            let joined = join_per_left_row(vec![outer.clone()], pattern, None, ctx);
+            ctx.correlated_row = Some(outer);
+            joined?
+        }
+    };
 
     if !matches.is_empty() {
         // Step 2: ON MATCH — apply SET items
@@ -18690,7 +18705,14 @@ fn execute_upsert(
     // Step 3: ON CREATE, a CREATE as any other.
     refuse_unkeyed_upsert(on_create, ctx)?;
     ctx.depend_on_no_match(pattern)?;
-    execute_op(on_create, ctx)
+    let Some(outer) = ctx.correlated_row.take() else {
+        return execute_op(on_create, ctx);
+    };
+    // The CREATE starts from the row, lent to it and taken back.
+    let enclosing = ctx.foreach_scope.replace(outer);
+    let created = execute_op(on_create, ctx);
+    ctx.correlated_row = std::mem::replace(&mut ctx.foreach_scope, enclosing);
+    created
 }
 
 /// Refuse an UPSERT whose create branch, the CREATE `on_create`, would make a

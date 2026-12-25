@@ -502,8 +502,8 @@ fn beside(current: Option<LogicalOp>, op: LogicalOp) -> LogicalOp {
 
 /// The update chain or subquery `clauses` spell, as an independent plan whose
 /// leaf is Empty: the executor injects the row it runs for there.
-fn build_body(clauses: &[Clause]) -> Result<LogicalOp, PlanError> {
-    let mut body = None;
+fn build_body(source: Option<LogicalOp>, clauses: &[Clause]) -> Result<LogicalOp, PlanError> {
+    let mut body = source;
     for clause in clauses {
         body = Some(apply_clause(body, clause)?);
     }
@@ -734,7 +734,10 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
         }
         Clause::Foreach(fc) => {
             let input = current.unwrap_or(LogicalOp::Empty);
-            let body = build_body(&fc.body)?;
+            // An UPSERT runs for the row before it: at the head of the body,
+            // for the element.
+            let upserts = matches!(fc.body.first(), Some(Clause::Upsert(_)));
+            let body = build_body(upserts.then_some(LogicalOp::Empty), &fc.body)?;
             Ok(LogicalOp::Foreach {
                 input: Box::new(input),
                 variable: fc.variable.clone(),
@@ -747,7 +750,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
             // A leading importing WITH lands on the Empty leaf (the outer row
             // is injected there for correlation); an uncorrelated body starts
             // with its own scan.
-            let body = build_body(&cs.body)?;
+            let body = build_body(None, &cs.body)?;
             Ok(LogicalOp::CallSubquery {
                 input: Box::new(input),
                 body: Box::new(body),

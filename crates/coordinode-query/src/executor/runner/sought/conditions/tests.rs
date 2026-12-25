@@ -68,6 +68,7 @@ fn on_end(
     let values = Values {
         row: outer,
         bound: &bound,
+        joined: false,
     };
     let mut paid = budget.empty_charge();
     condition(

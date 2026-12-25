@@ -129,7 +129,7 @@ impl<'e> Search<'e> {
             let mut matches = true;
             for named in (0..=path.hops.len()).filter(|&other| path.first_named(other) == place) {
                 if let Some(pattern) = path.node_at(named) {
-                    matches = matches && self.matches(pattern, record)?;
+                    matches = matches && self.matches(pattern, node, record)?;
                 }
             }
             if matches {

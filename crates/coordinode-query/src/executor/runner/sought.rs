@@ -62,6 +62,9 @@ struct Values<'v> {
     /// The variables the match itself binds: a filter reading one has no
     /// value apart from it.
     bound: &'v std::collections::HashSet<String>,
+    /// The match was joined to the row: a node the row binds is the very one
+    /// the pattern names.
+    joined: bool,
 }
 
 /// The properties of one element of a pattern.
@@ -111,21 +114,22 @@ impl ExecutionContext<'_> {
         let budget = std::sync::Arc::clone(&self.budget);
         let mut building = budget.empty_charge();
         let asked = asked_of(pattern)?;
-        if let Some(sought) = self.sought(pattern, &asked, &mut building)? {
+        if let Some(sought) = self.sought(pattern, &asked, false, &mut building)? {
             self.keep_absent(sought, asked.ends_alone)?;
         }
         Ok(())
     }
 
     /// As [`Self::depend_on_absence`], and as one step: no other statement
-    /// doing the same for an equal pattern commits beside this one.
+    /// doing the same for an equal pattern commits beside this one. The match
+    /// was joined to the row the statement runs for, if there is one.
     pub(super) fn depend_on_no_match(&mut self, pattern: &LogicalOp) -> Result<(), ExecutionError> {
         let budget = std::sync::Arc::clone(&self.budget);
         // The key goes to the commit; the rest is paid again as it is kept.
         let mut kept = budget.empty_charge();
         let mut building = budget.empty_charge();
         let asked = asked_of(pattern)?;
-        let Some(sought) = self.sought(pattern, &asked, &mut building)? else {
+        let Some(sought) = self.sought(pattern, &asked, true, &mut building)? else {
             return Ok(());
         };
         let declared = self.definitions_of(&sought)?;
@@ -192,7 +196,11 @@ impl ExecutionContext<'_> {
             },
         };
         let bound = std::collections::HashSet::new();
-        let values = Values { row, bound: &bound };
+        let values = Values {
+            row,
+            bound: &bound,
+            joined: false,
+        };
         let length = hop.length.clone();
         let asked = Asked {
             start: AskedNode {
@@ -250,12 +258,13 @@ impl ExecutionContext<'_> {
     }
 
     /// `asked`, taken from `pattern`, with its values as the match read them;
-    /// `None` when nothing can match it. `building` pays for it before it is
-    /// built.
+    /// `None` when nothing can match it; `joined` as [`Values`] has it.
+    /// `building` pays for it before it is built.
     fn sought(
         &mut self,
         pattern: &LogicalOp,
         asked: &Asked<'_>,
+        joined: bool,
         building: &mut MemoryCharge<'_>,
     ) -> Result<Option<SoughtMatch>, ExecutionError> {
         let mut bound = std::collections::HashSet::new();
@@ -266,6 +275,7 @@ impl ExecutionContext<'_> {
         let values = Values {
             row: correlated.as_ref().unwrap_or(&none),
             bound: &bound,
+            joined,
         };
         let sought = self.sought_with(asked, values, building);
         self.correlated_row = correlated;
@@ -338,11 +348,20 @@ impl ExecutionContext<'_> {
             self.asked_properties(asked, SoughtPart::Node(place), values, building)?;
         let paid = &mut *building.paid;
         paid.grow(SoughtNode::building_bytes(known.iter().map(|p| &p.value)))?;
-        let labels = copied(asked.node_at(place).labels, paid)?;
+        let node = asked.node_at(place);
+        let labels = copied(node.labels, paid)?;
+        let in_hand = match values.row.get(node.variable) {
+            Some(Value::Int(id)) if values.joined => Some(NodeId::from_raw(*id as u64)),
+            _ => None,
+        };
         Ok(SoughtNode::new(labels, known).map(|sought| {
-            sought
+            let sought = sought
                 .depending_on_match(dependent)
-                .evaluated_at(self.valid_now)
+                .evaluated_at(self.valid_now);
+            match in_hand {
+                Some(id) => sought.being(id),
+                None => sought,
+            }
         }))
     }
 
