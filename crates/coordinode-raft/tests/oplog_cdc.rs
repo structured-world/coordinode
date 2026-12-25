@@ -745,6 +745,80 @@ async fn a_cut_of_a_partition_installed_ahead_or_replaced_is_refused() {
     node.shutdown().await.expect("shutdown");
 }
 
+/// A cut of node rows reads the versions of temporal nodes from their own
+/// tree, so that tree replaced between two pages loses the cut as the node
+/// tree does. A cut taken after the replacement is served.
+/// Bug prevented: a page of one copy followed by a page of another, handed
+/// over as one view.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_of_nodes_is_lost_once_the_tree_of_their_versions_is_replaced() {
+    use coordinode_storage::engine::fixed_cut::CutScope;
+    use coordinode_storage::engine::partition::Partition;
+    use coordinode_storage::error::StorageError;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = Arc::new(
+        StorageEngine::open_with_oracle(
+            &StorageConfig::with_endpoints(vec![EndpointConfig::new(
+                "default",
+                dir.path(),
+                Media::Hdd,
+                Durability::Durable,
+                Tier::Warm,
+            )]),
+            Arc::new(coordinode_core::txn::timestamp::TimestampOracle::new()),
+        )
+        .expect("open engine"),
+    );
+    let node = RaftNode::single_node(Arc::clone(&engine))
+        .await
+        .expect("bootstrap");
+    let engine_of = Arc::clone(&engine);
+    tokio::task::spawn_blocking(move || {
+        let engine = engine_of;
+        let budget = coordinode_core::budget::QueryBudget::new(1 << 20);
+        let cut_of = || {
+            let scope = CutScope::rows(Partition::Node, b"node:".to_vec()).expect("scope");
+            engine
+                .fixed_cut(scope, Duration::from_secs(10))
+                .expect("cut")
+        };
+        let page = |cut| {
+            engine
+                .cut_page(cut, None, 16, &budget)
+                .map(|(rows, _)| rows.len())
+        };
+        let cut = cut_of();
+        assert_eq!(page(&cut).expect("the view stands"), 0);
+
+        // An entry applied since the copy was taken leaves it behind: it is
+        // refused with nothing changed, and a new one is taken.
+        let replace = || {
+            let installed = (0..100).find_map(|_| {
+                let copy = engine
+                    .copy_partition(Partition::NodeHistory)
+                    .expect("copy the versions");
+                match engine.install_partition(Partition::NodeHistory, &copy, true) {
+                    Err(StorageError::PositionBehind { .. }) => None,
+                    installed => Some(installed),
+                }
+            });
+            installed
+                .expect("a copy at the applies")
+                .expect("install at the applies");
+        };
+        replace();
+        let lost = page(&cut);
+        assert!(
+            matches!(lost, Err(StorageError::CutLost { .. })),
+            "no page of a replaced view: {lost:?}"
+        );
+        assert_eq!(page(&cut_of()).expect("a new cut is served"), 0);
+    })
+    .await
+    .expect("join");
+    node.shutdown().await.expect("shutdown");
+}
+
 /// A member's store opened with no applies running is qualified by its
 /// trees' durable coverage alone: its Schema tree's closed bound accounts
 /// for entries another tree is no longer shown to hold, so no cut of that
