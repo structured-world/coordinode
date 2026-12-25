@@ -53,6 +53,7 @@ fn traverse_unbounded(input: LogicalOp) -> LogicalOp {
         edge_filters: vec![],
         temporal_filter: None,
         path_variable: None,
+        repeat_guard: Default::default(),
     }
 }
 
@@ -73,6 +74,7 @@ fn traverse_bounded(input: LogicalOp) -> LogicalOp {
         edge_filters: vec![],
         temporal_filter: None,
         path_variable: None,
+        repeat_guard: Default::default(),
     }
 }
 
@@ -238,6 +240,7 @@ fn fixed_length_traversal_ok() {
         edge_filters: vec![],
         temporal_filter: None,
         path_variable: None,
+        repeat_guard: Default::default(),
     };
     let suggestions = detect_suggestions(&plan(op), None);
     assert!(suggestions.is_empty());
@@ -418,6 +421,7 @@ fn vector_with_prefilter_ok() {
         edge_filters: vec![],
         temporal_filter: None,
         path_variable: None,
+        repeat_guard: Default::default(),
     };
     let p = plan(LogicalOp::VectorFilter {
         input: Box::new(traverse),

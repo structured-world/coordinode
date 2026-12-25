@@ -741,6 +741,7 @@ fn traverse_outgoing() {
                 edge_filters: vec![],
                 temporal_filter: None,
                 path_variable: None,
+                repeat_guard: Default::default(),
             }),
             items: vec![crate::planner::logical::ProjectItem {
                 expr: nx(Expr::PropertyAccess {
@@ -2120,6 +2121,7 @@ fn adaptive_parallel_on_super_node() {
                 edge_filters: vec![],
                 temporal_filter: None,
                 path_variable: None,
+                repeat_guard: Default::default(),
             }),
             items: vec![crate::planner::logical::ProjectItem {
                 expr: nx(Expr::Star),
@@ -2194,6 +2196,7 @@ fn adaptive_disabled_no_cap() {
             edge_filters: vec![],
             temporal_filter: None,
             path_variable: None,
+            repeat_guard: Default::default(),
         },
     };
 
@@ -2234,6 +2237,7 @@ fn adaptive_normal_fan_out_no_warning() {
             edge_filters: vec![],
             temporal_filter: None,
             path_variable: None,
+            repeat_guard: Default::default(),
         },
     };
 
@@ -2332,6 +2336,7 @@ fn adaptive_parallel_correctness_matches_sequential() {
             edge_filters: vec![],
             temporal_filter: None,
             path_variable: None,
+            repeat_guard: Default::default(),
         },
     };
 
@@ -2413,6 +2418,7 @@ fn adaptive_parallel_correctness_matches_sequential() {
             edge_filters: vec![],
             temporal_filter: None,
             path_variable: None,
+            repeat_guard: Default::default(),
         },
     };
     let targets = |rows: &[Row]| -> Vec<i64> {
@@ -2793,6 +2799,7 @@ fn varlen_traverse_exact_2_hops() {
             edge_filters: vec![],
             temporal_filter: None,
             path_variable: None,
+            repeat_guard: Default::default(),
         },
     };
 
@@ -2845,6 +2852,7 @@ fn varlen_count_distinct_dedups_multipath_targets() {
         edge_filters: vec![],
         temporal_filter: None,
         path_variable: None,
+        repeat_guard: Default::default(),
     };
 
     let plan = LogicalPlan {
@@ -2927,11 +2935,19 @@ fn a_walk_charges_each_edge_it_holds_once() {
         edge_shapes: &edge_shapes,
         temporal_filter: None,
         path_variable: Some("p"),
+        repeat_guard: Default::default(),
         target_dedup: None,
     };
     let budget = Arc::clone(&ctx.budget);
     let before = budget.memory_used();
-    let mut walk = PathWalk::from_source(1, None, budget.empty_charge(), &budget);
+    let row = Row::new();
+    let origin = Origin {
+        node: 1,
+        row: &row,
+        far: FarNode::Any,
+        earlier: &[],
+    };
+    let mut walk = PathWalk::from_source(origin, None, budget.empty_charge(), &budget);
     walk.step(&params, &mut ctx).expect("step");
 
     // Two of the one pair, and Alice's two of the other type.
@@ -2992,6 +3008,7 @@ fn varlen_plain_return_keeps_path_multiplicity() {
             edge_filters: vec![],
             temporal_filter: None,
             path_variable: None,
+            repeat_guard: Default::default(),
         },
     };
 
@@ -3048,6 +3065,7 @@ fn varlen_traverse_range_1_to_3() {
             edge_filters: vec![],
             temporal_filter: None,
             path_variable: None,
+            repeat_guard: Default::default(),
         },
     };
 
@@ -3133,6 +3151,7 @@ fn varlen_traverse_cycle_detection() {
             edge_filters: vec![],
             temporal_filter: None,
             path_variable: None,
+            repeat_guard: Default::default(),
         },
     };
 
@@ -3178,6 +3197,7 @@ fn varlen_traverse_min_greater_than_max_yields_empty() {
             edge_filters: vec![],
             temporal_filter: None,
             path_variable: None,
+            repeat_guard: Default::default(),
         },
     };
 
@@ -4314,6 +4334,7 @@ fn needs_correlated_non_correlated() {
             edge_filters: vec![],
             temporal_filter: None,
             path_variable: None,
+            repeat_guard: Default::default(),
         }),
         predicate: nx(Expr::BinaryOp {
             left: Box::new(Expr::PropertyAccess {
@@ -4380,6 +4401,7 @@ fn needs_correlated_no_filter() {
         edge_filters: vec![],
         temporal_filter: None,
         path_variable: None,
+        repeat_guard: Default::default(),
     };
     assert!(
         !super::needs_correlated_execution(&right),
@@ -4498,6 +4520,7 @@ fn parallel_traversal_leaves_no_occ_scope() {
             edge_filters: vec![],
             temporal_filter: None,
             path_variable: None,
+            repeat_guard: Default::default(),
         },
     };
 
@@ -6730,6 +6753,7 @@ fn parallel_occ_detects_conflict_on_target_node() {
             edge_filters: vec![],
             temporal_filter: None,
             path_variable: None,
+            repeat_guard: Default::default(),
         },
     };
 

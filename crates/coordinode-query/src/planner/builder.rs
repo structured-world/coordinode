@@ -5,6 +5,7 @@
 //! operator in a new one.
 
 use super::logical::{AggregateItem, LogicalOp, LogicalPlan, ProjectItem, YieldColumn};
+use super::repeats::{RepeatGuard, repeat_guards};
 use crate::cypher::ast::{
     BinaryOperator, CallYield, Clause, CreateClause, Direction, Expr, MapProjectionItem,
     MatchClause, NodePattern, Pattern, PatternElement, Query, RelationshipPattern, ReturnClause,
@@ -2950,6 +2951,7 @@ fn optimize_edge_vector_search(op: LogicalOp) -> LogicalOp {
             edge_filters,
             temporal_filter,
             path_variable,
+            repeat_guard,
         } => LogicalOp::Traverse {
             input: Box::new(optimize_edge_vector_search(*input)),
             source,
@@ -2963,6 +2965,7 @@ fn optimize_edge_vector_search(op: LogicalOp) -> LogicalOp {
             edge_filters,
             temporal_filter,
             path_variable,
+            repeat_guard,
         },
         LogicalOp::TextFilter {
             input,
@@ -3608,8 +3611,10 @@ fn build_pattern_chain(
         base => beside(base, build_node_scan(start)?),
     };
 
-    let mut source = start.variable.as_ref();
-    for step in after.chunks(2) {
+    // Every step, as it is walked: its relationship under the place it is
+    // written at, and the node it leads to.
+    let mut steps = Vec::with_capacity(pattern.elements.len() / 2);
+    for (n, step) in after.chunks(2).enumerate() {
         let [
             PatternElement::Relationship(rel),
             PatternElement::Node(target),
@@ -3617,29 +3622,36 @@ fn build_pattern_chain(
         else {
             return Err(PlanError::UnsupportedPattern);
         };
-        current = build_step(
-            current,
-            source,
-            (rel, lower_direction(rel.direction)),
-            target,
-        )?;
+        steps.push(((before.len() / 2 + n, rel), target));
+    }
+    let forward = steps.len();
+    for (n, step) in before.chunks(2).enumerate().rev() {
+        let [
+            PatternElement::Node(target),
+            PatternElement::Relationship(rel),
+        ] = step
+        else {
+            return Err(PlanError::UnsupportedPattern);
+        };
+        steps.push(((n, rel), target));
+    }
+    let written: Vec<_> = steps.iter().map(|(written, _)| *written).collect();
+    let mut steps = steps.into_iter().zip(repeat_guards(&written));
+
+    let mut source = start.variable.as_ref();
+    for (((_, rel), target), guard) in steps.by_ref().take(forward) {
+        let step = (rel, lower_direction(rel.direction), guard);
+        current = build_step(current, source, step, target)?;
         source = target.variable.as_ref();
     }
     source = start.variable.as_ref();
-    for step in before.rchunks(2) {
-        let [
-            PatternElement::Node(target),
-            PatternElement::Relationship(rel),
-        ] = step
-        else {
-            return Err(PlanError::UnsupportedPattern);
-        };
+    for (((_, rel), target), guard) in steps {
         let backward = match rel.direction {
             Direction::Outgoing => Direction::Incoming,
             Direction::Incoming => Direction::Outgoing,
             Direction::Both => Direction::Both,
         };
-        let step = (rel, lower_direction(backward));
+        let step = (rel, lower_direction(backward), guard);
         current = build_step(current, source, step, target)?;
         source = target.variable.as_ref();
     }
@@ -3662,7 +3674,7 @@ fn build_pattern_chain(
 fn build_step(
     input: LogicalOp,
     source: Option<&String>,
-    (rel, direction): (&RelationshipPattern, crate::plan::Direction),
+    (rel, direction, repeat_guard): (&RelationshipPattern, crate::plan::Direction, RepeatGuard),
     target: &NodePattern,
 ) -> Result<LogicalOp, PlanError> {
     Ok(LogicalOp::Traverse {
@@ -3678,6 +3690,7 @@ fn build_step(
         edge_filters: lower_property_filters(&rel.properties)?,
         temporal_filter: None,
         path_variable: None,
+        repeat_guard,
     })
 }
 
@@ -6209,6 +6222,7 @@ pub(crate) fn lift_temporal_filter(op: LogicalOp) -> LogicalOp {
                         edge_filters,
                         temporal_filter,
                         path_variable,
+                        repeat_guard,
                     },
                 ) if edge_variable.as_deref() == Some(edge_var.as_str())
                     && temporal_filter.is_none() =>
@@ -6230,6 +6244,7 @@ pub(crate) fn lift_temporal_filter(op: LogicalOp) -> LogicalOp {
                             lower_ms: Some(lower_ms),
                         }),
                         path_variable,
+                        repeat_guard,
                     }
                 }
                 (_, other) => lift_temporal_filter(other),

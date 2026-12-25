@@ -14,7 +14,9 @@ use coordinode_core::graph::edge::{AdjDirection, AdjKeyParts, PostingList, decod
 use coordinode_core::graph::intern::{DictionaryError, FieldInterner};
 use coordinode_core::graph::node::NodeIdAllocator;
 use coordinode_core::graph::node::{NodeId, NodeRecord, decode_temporal_node_key};
-use coordinode_core::graph::types::{Value, VectorConsistencyMode, VectorMetric, VectorMvccStats};
+use coordinode_core::graph::types::{
+    PathRel, PathValue, Value, VectorConsistencyMode, VectorMetric, VectorMvccStats,
+};
 use coordinode_core::schema::definition::{
     EdgeDiscriminator, EdgeTypeSchema, LabelSchema, PropertyDef, PropertyType, SchemaMode,
 };
@@ -44,6 +46,8 @@ use crate::index::{IndexDelta, IndexState, OnlineDuringBuild};
 use crate::plan::ViolationMode;
 use crate::plan::{Direction, LengthBound, Pattern, PatternElement};
 use crate::planner::logical::{AggregateItem, LogicalOp, LogicalPlan};
+use crate::planner::repeats::{PassedOn, RepeatGuard};
+use repeats::{crossed_before, crossed_the_pair, drop_passed_on, take_passed_on};
 
 /// Default maximum hops for unbounded variable-length paths.
 /// Prevents exponential fan-out on `*` or `*1..` patterns.
@@ -5913,11 +5917,14 @@ fn varlen_below(op: &LogicalOp, counted: Option<&str>) -> Option<TargetDedup> {
                 edge_variable,
                 target_filters,
                 edge_filters,
+                repeat_guard,
                 ..
             } => {
                 // A filter on the relationships binds them, though the plan
-                // names no variable for them.
+                // names no variable for them; and a later step may meet those
+                // of one path and not of another.
                 let apart = path_variable.is_some()
+                    || repeat_guard.passes_on != PassedOn::Nothing
                     || edge_variable.is_some()
                     || !edge_filters.is_empty()
                     || !target_filters.iter().all(|(_, e)| repeats(e, None))
@@ -6777,8 +6784,9 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             edge_filters,
             temporal_filter,
             path_variable,
+            repeat_guard,
         } => {
-            let input_rows = execute_op(input, ctx)?;
+            let mut input_rows = execute_op(input, ctx)?;
 
             let (effective_types, edge_shapes) = traversed_types(edge_types, ctx)?;
 
@@ -6804,11 +6812,12 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
                 edge_shapes: &edge_shapes,
                 temporal_filter: temporal_filter.as_ref(),
                 path_variable: path_variable.as_deref(),
+                repeat_guard: *repeat_guard,
                 target_dedup: ctx
                     .dedup_varlen_targets
                     .filter(|dedup| dedup.traverse == core::ptr::from_ref(op) as usize),
             };
-            let mut rows = execute_traverse(&input_rows, &params, ctx)?;
+            let mut rows = execute_traverse(&mut input_rows, &params, ctx)?;
             if anonymous_edge_filtered {
                 rows.iter_mut().for_each(drop_anonymous_edge);
             }
@@ -11929,9 +11938,10 @@ fn written_vector_nodes<'b>(
 }
 
 /// Edge binding a traversal uses for an anonymous relationship that carries an
-/// inline property map. The leading NUL keeps it out of reach of any Cypher
-/// identifier, so it never shadows or correlates with a query variable.
-const ANONYMOUS_EDGE_BINDING: &str = "\u{0}edge";
+/// inline property map. No query can bind it, for a quoted name holds any
+/// character but a backtick, so it never shadows or correlates with a query
+/// variable.
+const ANONYMOUS_EDGE_BINDING: &str = "``edge";
 
 /// Parameters for edge traversal.
 struct TraverseParams<'a> {
@@ -11954,6 +11964,7 @@ struct TraverseParams<'a> {
     /// Named-path variable to bind the source-to-target route. When set, the
     /// rows are built sequentially, each with the route it was reached over.
     path_variable: Option<&'a str>,
+    repeat_guard: RepeatGuard,
     /// Set when each target needs its rows once, not once for every path.
     target_dedup: Option<TargetDedup>,
 }
@@ -11963,7 +11974,7 @@ struct TraverseParams<'a> {
 /// Dispatches to single-hop or variable-length traversal based on
 /// `params.length`.
 fn execute_traverse(
-    input_rows: &[Row],
+    input_rows: &mut [Row],
     params: &TraverseParams<'_>,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
@@ -12353,6 +12364,9 @@ struct RowSource<'a> {
     filters: &'a TraversalFilters,
     /// The edges the hops name.
     crossed: &'a [CrossedEdge],
+    /// The relationships earlier steps of the pattern crossed and this one
+    /// may not.
+    earlier: &'a [PathRel],
 }
 
 impl<'a> RowSource<'a> {
@@ -13008,7 +13022,11 @@ impl ParallelTargets<'_> {
             pctx.correlated_row,
             pctx.budget,
         )?;
-        Ok(passes.then_some(row))
+        if !passes {
+            return Ok(None);
+        }
+        self.source.pass_on_hop(&mut row, (src, hop));
+        Ok(Some(row))
     }
 
     /// The input row with the columns of `target`, whose record is `record`,
@@ -13095,7 +13113,7 @@ impl ParallelTargets<'_> {
 /// Whether the rows of `fan_out` targets are built in parallel. The parallel
 /// path bypasses `ExecutionContext` and its prefix scans, so a temporal edge
 /// type or target label, whose versions need them, forces the sequential one,
-/// as does a requested path, whose route is bound exactly.
+/// as does a path that is bound or passed on to a later step whole.
 fn builds_in_parallel(
     fan_out: usize,
     params: &TraverseParams<'_>,
@@ -13107,6 +13125,7 @@ fn builds_in_parallel(
         && !ctx.txn.has_schema_changes()
         && !temporal
         && params.path_variable.is_none()
+        && (params.length.is_none() || params.repeat_guard.passes_on == PassedOn::Nothing)
         && fan_out >= ctx.adaptive.parallel_threshold
 }
 
@@ -13237,7 +13256,7 @@ impl FarNode {
 
 /// Single-hop traversal: the original behavior for patterns without `*`.
 fn execute_single_hop_traverse(
-    input_rows: &[Row],
+    input_rows: &mut [Row],
     params: &TraverseParams<'_>,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
@@ -13252,6 +13271,8 @@ fn execute_single_hop_traverse(
     let told_apart = params.edge_variable.is_some() || params.path_variable.is_some();
 
     for row in input_rows {
+        let earlier = take_passed_on(row, params.repeat_guard);
+        let row = &*row;
         let source_id = match row.get(params.source) {
             Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
             _ => continue,
@@ -13284,6 +13305,9 @@ fn execute_single_hop_traverse(
             let mut edges = Vec::with_capacity(single);
             for hop in neighbors {
                 let push = |edge| edges.push(edge);
+                let told_apart = told_apart
+                    || params.repeat_guard.passes_on.takes((src, hop))
+                    || crossed_the_pair(&earlier, (src, hop), params.edge_types);
                 crossed.resolve((src, hop), told_apart, params, &mut edges_held, ctx, push)?;
             }
             // The neighbours are gone, and their charge with them.
@@ -13294,7 +13318,15 @@ fn execute_single_hop_traverse(
             params,
             filters: &filters,
             crossed: &crossed.edges,
+            earlier: &earlier,
         };
+        if !earlier.is_empty() {
+            neighbors.retain(|&hop| {
+                let edge = rows.crossed_edge(hop);
+                let discriminator = edge.and_then(CrossedEdge::discriminator);
+                !crossed_before(&earlier, (src, hop), params.edge_types, discriminator)
+            });
+        }
         if builds_in_parallel(neighbors.len(), params, ctx) && ctx.adaptive.parallel_threshold > 0 {
             ctx.warnings.push(format!(
                 "adaptive: parallel processing activated for node {} ({} edges, threshold {})",
@@ -13309,10 +13341,10 @@ fn execute_single_hop_traverse(
             // stored.
             let route = |at: usize| {
                 let hop = neighbors[at];
-                Value::Path(coordinode_core::graph::types::PathValue {
+                PathValue {
                     nodes: vec![src, hop.target],
                     rels: vec![path_rel((src, hop), params.edge_types, rows.crossed)],
-                })
+                }
             };
             let hops = neighbors.iter().map(|&hop| (src, hop));
             keep_rows_in_sequence(hops.enumerate(), row, route, rows, &mut out, ctx)?;
@@ -13360,8 +13392,8 @@ impl<'b> KeptRows<'b> {
 }
 
 /// Keep the rows of `neighbors`, built in parallel; the targets that path
-/// cannot read follow sequentially. It runs only without a path variable, so
-/// no route is bound.
+/// cannot read follow sequentially. It runs only where no route is bound or
+/// passed on whole.
 fn keep_rows_in_parallel(
     neighbors: &[(u64, Hop)],
     row: &Row,
@@ -13372,29 +13404,29 @@ fn keep_rows_in_parallel(
     let (rows, unresolved) = rows_in_parallel(neighbors, row, source, out.budget, ctx)?;
     out.keep(rows)?;
     for hop in unresolved {
-        out.keep(rows_of_hop(hop, row, source, ctx)?)?;
+        let mut rows = rows_of_hop(hop, row, source, ctx)?;
+        for row in &mut rows {
+            source.pass_on_hop(row, hop);
+        }
+        out.keep(rows)?;
     }
     Ok(())
 }
 
 /// Keep the rows of `neighbors`, built one target at a time, each with the
-/// `route` of the place given with it bound when the pattern names its path.
+/// `route` of the place given with it bound when the pattern names its path,
+/// and passed on when a later step may meet its relationships.
 fn keep_rows_in_sequence(
     neighbors: impl IntoIterator<Item = (usize, SourcedHop)>,
     input_row: &Row,
-    route: impl Fn(usize) -> Value,
+    route: impl Fn(usize) -> PathValue,
     source: RowSource<'_>,
     out: &mut KeptRows<'_>,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<(), ExecutionError> {
     for (at, hop) in neighbors {
         let mut rows = rows_of_hop(hop, input_row, source, ctx)?;
-        if let (Some(path_variable), false) = (source.params.path_variable, rows.is_empty()) {
-            let path = route(at);
-            for row in &mut rows {
-                row.insert(path_variable.to_string(), path.clone());
-            }
-        }
+        source.bind_route(&mut rows, hop, || route(at));
         out.keep(rows)?;
     }
     Ok(())
@@ -13497,7 +13529,7 @@ fn expand_frontier(
 /// twice; two paths may share any of theirs. When nothing the query returns
 /// tells the paths to one target apart, each target gives its rows once.
 fn execute_varlen_traverse(
-    input_rows: &[Row],
+    input_rows: &mut [Row],
     params: &TraverseParams<'_>,
     lb: LengthBound,
     ctx: &mut ExecutionContext<'_>,
@@ -13543,6 +13575,8 @@ fn execute_varlen_traverse(
     };
 
     for row in input_rows {
+        let earlier = take_passed_on(row, params.repeat_guard);
+        let row = &*row;
         let Some(Value::Int(source)) = row.get(params.source) else {
             continue;
         };
@@ -13553,6 +13587,7 @@ fn execute_varlen_traverse(
             node: *source as u64,
             row,
             far,
+            earlier: &earlier,
         };
         if shortest_suffices {
             traversal.keep_targets(origin, &mut out, ctx)?;
@@ -13577,12 +13612,14 @@ struct VarlenTraversal<'a> {
 }
 
 /// Where the paths of one input row start, and where they may end. They run
-/// over any node on the way: only their last hop is held to `far`.
+/// over any node on the way: only their last hop is held to `far`. None runs
+/// over a relationship of `earlier`, which an earlier step crossed.
 #[derive(Clone, Copy)]
 struct Origin<'a> {
     node: u64,
     row: &'a Row,
     far: FarNode,
+    earlier: &'a [PathRel],
 }
 
 impl VarlenTraversal<'_> {
@@ -13595,7 +13632,7 @@ impl VarlenTraversal<'_> {
         ctx: &mut ExecutionContext<'_>,
     ) -> Result<(), ExecutionError> {
         let direction = self.params.direction;
-        let mut walk = TargetWalk::from_source(origin.node, direction, self.max_hops, out.budget);
+        let mut walk = TargetWalk::from_source(origin, direction, self.max_hops, out.budget);
         let mut diverged = false;
         for depth in 1..=self.max_hops {
             let frontier = walk.frontier.len();
@@ -13609,7 +13646,12 @@ impl VarlenTraversal<'_> {
             let depth_edges = walk.edges - edges_before;
             diverged =
                 diverged || warn_on_divergence(depth, walk.edges, depth_edges, frontier, ctx);
-            self.keep_rows(&reached, origin, &[], |_| Value::Null, out, ctx)?;
+            // Where the routes are told apart, each is walked instead.
+            let route = |_| PathValue {
+                nodes: Vec::new(),
+                rels: Vec::new(),
+            };
+            self.keep_rows(&reached, origin, &[], route, out, ctx)?;
         }
         Ok(())
     }
@@ -13625,7 +13667,7 @@ impl VarlenTraversal<'_> {
         let params = self.params;
         let mut held = out.budget.empty_charge();
         let conditions = EdgeConditions::of(params, &self.filters, origin.row, &mut held)?;
-        let mut walk = PathWalk::from_source(origin.node, conditions, held, out.budget);
+        let mut walk = PathWalk::from_source(origin, conditions, held, out.budget);
         let judged_at_end = self.filters.has_edge_stage(EdgeFilterStage::PathEnd);
         let mut emitted = self
             .dedup_targets
@@ -13657,7 +13699,7 @@ impl VarlenTraversal<'_> {
             // A route is bound only when every path is emitted: a hop's place
             // in `reached` is its path's place in the frontier.
             let first = walk.frontier.start;
-            let route = |at: usize| Value::Path(walk.route(first + at, params.edge_types));
+            let route = |at: usize| walk.route(first + at, params.edge_types);
             if judged_at_end {
                 self.keep_rows_judged_at_end(&walk, &reached, origin, out, ctx)?;
                 continue;
@@ -13683,6 +13725,7 @@ impl VarlenTraversal<'_> {
             params: self.params,
             filters: &self.filters,
             crossed: &walk.crossed.edges,
+            earlier: origin.earlier,
         };
         for (place, &hop) in walk.frontier.clone().zip(reached) {
             if !origin.far.admits(hop.1.target) {
@@ -13694,12 +13737,7 @@ impl VarlenTraversal<'_> {
                     kept.push(row);
                 }
             }
-            if let (Some(path_variable), false) = (self.params.path_variable, kept.is_empty()) {
-                let path = Value::Path(walk.route(place, self.params.edge_types));
-                for row in &mut kept {
-                    row.insert(path_variable.to_string(), path.clone());
-                }
-            }
+            source.bind_route(&mut kept, hop, || walk.route(place, self.params.edge_types));
             out.keep(kept)?;
         }
         Ok(())
@@ -13714,7 +13752,7 @@ impl VarlenTraversal<'_> {
         reached: &[SourcedHop],
         origin: Origin<'_>,
         crossed: &[CrossedEdge],
-        route: impl Fn(usize) -> Value,
+        route: impl Fn(usize) -> PathValue,
         out: &mut KeptRows<'_>,
         ctx: &mut ExecutionContext<'_>,
     ) -> Result<(), ExecutionError> {
@@ -13740,6 +13778,7 @@ impl VarlenTraversal<'_> {
             params,
             filters: &self.filters,
             crossed,
+            earlier: origin.earlier,
         };
         let kept = match far {
             FarNode::Any => reached.len(),
@@ -13784,6 +13823,9 @@ struct PathWalk<'b> {
     /// Pays for the steps and the hops for this source's whole traversal.
     held: coordinode_core::budget::MemoryCharge<'b>,
     source: u64,
+    /// The relationships no path may run over: an edge of them is in no
+    /// node's hops.
+    earlier: &'b [PathRel],
     steps: Vec<PathStep>,
     /// The places of the paths of the current depth.
     frontier: core::ops::Range<usize>,
@@ -13800,9 +13842,9 @@ struct PathWalk<'b> {
 }
 
 impl<'b> PathWalk<'b> {
-    /// The empty path at `source`. `held` pays for `conditions` already.
+    /// The empty path at `origin`. `held` pays for `conditions` already.
     fn from_source(
-        source: u64,
+        origin: Origin<'b>,
         conditions: Option<EdgeConditions<'b>>,
         held: coordinode_core::budget::MemoryCharge<'b>,
         budget: &'b coordinode_core::budget::QueryBudget,
@@ -13810,7 +13852,8 @@ impl<'b> PathWalk<'b> {
         Self {
             held,
             conditions,
-            source,
+            source: origin.node,
+            earlier: origin.earlier,
             steps: Vec::new(),
             frontier: 0..1,
             expanded: rustc_hash::FxHashMap::default(),
@@ -13908,9 +13951,31 @@ impl<'b> PathWalk<'b> {
                     }
                 }
             }
+            self.leave_earlier(node, first, params);
             self.expanded.insert(node, first..self.hops.len());
         }
         Ok(())
+    }
+
+    /// Drop, of the hops out of `node` that start at `first`, those over a
+    /// relationship an earlier step crossed.
+    fn leave_earlier(&mut self, node: u64, first: usize, params: &TraverseParams<'_>) {
+        if self.earlier.is_empty() {
+            return;
+        }
+        let mut kept = first;
+        for at in first..self.hops.len() {
+            let hop = self.hops[at];
+            let discriminator = self.discriminator(hop);
+            if !crossed_before(self.earlier, (node, hop), params.edge_types, discriminator) {
+                self.hops[kept] = hop;
+                kept += 1;
+            }
+        }
+        let dropped = self.hops.len() - kept;
+        self.hops.truncate(kept);
+        self.held
+            .shrink((dropped * core::mem::size_of::<Hop>()) as u64);
     }
 
     /// Whether the path at `place` already runs over the edge `hop` crosses
@@ -14011,6 +14076,8 @@ struct TargetWalk<'b> {
     held: coordinode_core::budget::MemoryCharge<'b>,
     /// What `held` has for them.
     bytes: u64,
+    /// The relationships an earlier step crossed, which no path runs over.
+    earlier: &'b [PathRel],
     /// The nodes the last depth reached.
     frontier: Vec<u64>,
     /// Edge-level cycle detection: the edge's stored (source, target,
@@ -14070,7 +14137,7 @@ impl WayBack {
 
 impl<'b> TargetWalk<'b> {
     fn from_source(
-        source: u64,
+        origin: Origin<'b>,
         direction: Direction,
         max_hops: usize,
         budget: &'b coordinode_core::budget::QueryBudget,
@@ -14078,14 +14145,15 @@ impl<'b> TargetWalk<'b> {
         Self {
             held: budget.empty_charge(),
             bytes: 0,
-            frontier: vec![source],
+            earlier: origin.earlier,
+            frontier: vec![origin.node],
             visited_edges: rustc_hash::FxHashSet::default(),
             expanded: rustc_hash::FxHashSet::default(),
             emitted: rustc_hash::FxHashSet::default(),
             edges: 0,
             depth: 0,
             way_back: (direction == Direction::Both).then(|| WayBack {
-                source,
+                source: origin.node,
                 max_hops,
                 reached: rustc_hash::FxHashMap::default(),
                 found: false,
@@ -14093,10 +14161,12 @@ impl<'b> TargetWalk<'b> {
         }
     }
 
-    /// Whether the source, one end of the pair `hop` was walked over from
-    /// `src`, has another edge of the type back from the other end.
-    fn returns_at_once(
+    /// Whether the pair `hop` was walked over from `src` has `wanted` edges of
+    /// the type that a path may run over.
+    fn has_edges(
+        wanted: usize,
         (src, hop): SourcedHop,
+        earlier: &[PathRel],
         params: &TraverseParams<'_>,
         ctx: &mut ExecutionContext<'_>,
     ) -> Result<bool, ExecutionError> {
@@ -14104,7 +14174,8 @@ impl<'b> TargetWalk<'b> {
             params.edge_shapes.get(hop.edge_type),
             params.edge_types.get(hop.edge_type),
         ) else {
-            return Ok(false);
+            let left = !crossed_the_pair(earlier, (src, hop), params.edge_types);
+            return Ok(usize::from(left) >= wanted);
         };
         let (from, to) = hop.endpoints(src);
         let pair = (
@@ -14113,15 +14184,18 @@ impl<'b> TargetWalk<'b> {
             NodeId::from_raw(to),
         );
         let mut edges = 0;
-        ctx.visit_edge_instances(pair, &d.value_type, |_, _| {
-            edges += 1;
-            Ok(if edges < 2 {
+        ctx.visit_edge_instances(pair, &d.value_type, |discriminator, _| {
+            let named = Some(&discriminator);
+            if !crossed_before(earlier, (src, hop), params.edge_types, named) {
+                edges += 1;
+            }
+            Ok(if edges < wanted {
                 core::ops::ControlFlow::Continue(())
             } else {
                 core::ops::ControlFlow::Break(())
             })
         })?;
-        Ok(edges == 2)
+        Ok(edges >= wanted)
     }
 
     /// Walk one hop from the whole frontier: the hops that reach a target for
@@ -14163,6 +14237,11 @@ impl<'b> TargetWalk<'b> {
             {
                 continue;
             }
+            if crossed_the_pair(self.earlier, (src, hop), params.edge_types)
+                && !Self::has_edges(1, (src, hop), self.earlier, params, ctx)?
+            {
+                continue;
+            }
             self.edges += 1;
             self.frontier.push(hop.target);
             // Whichever edge reached it: which of them the pair has is not
@@ -14180,7 +14259,7 @@ impl<'b> TargetWalk<'b> {
                 way_back.found |= self.depth == 1
                     && way_back.max_hops >= 2
                     && hop.target != way_back.source
-                    && Self::returns_at_once((src, hop), params, ctx)?;
+                    && Self::has_edges(2, (src, hop), self.earlier, params, ctx)?;
             }
             if way_back.found && self.emitted.insert(way_back.source) {
                 let target = way_back.source;
@@ -17709,7 +17788,8 @@ fn execute_mergemany_standalone(
     };
 
     // Step 1: Collect all matching source nodes (or create one if none exist).
-    let src_rows = execute_op(input, ctx)?;
+    let mut src_rows = execute_op(input, ctx)?;
+    drop_passed_on(&mut src_rows);
     let src_rows = if src_rows.is_empty() {
         execute_create_from_pattern(input, ctx)?
     } else {
@@ -18521,7 +18601,8 @@ fn execute_merge_relationship_standalone_create(
     // Step 1: Find or create source node from the Traverse's input (NodeScan).
     // Ambiguous pattern (multiple matching nodes) is an error: MERGE requires a unique match.
     // Use MERGE ALL if multi-target upsert is needed.
-    let src_rows = execute_op(input, ctx)?;
+    let mut src_rows = execute_op(input, ctx)?;
+    drop_passed_on(&mut src_rows);
     let src_row = match src_rows.len() {
         0 => {
             let created = execute_create_from_pattern(input, ctx)?;
@@ -27742,6 +27823,7 @@ pub fn commit_err_to_execution(
     }
 }
 
+mod repeats;
 mod sought;
 
 #[cfg(test)]

@@ -221,6 +221,9 @@ pub enum LogicalOp {
         /// reached target as a path value (the executor forces the
         /// sequential path so the predecessor chain stays exact).
         path_variable: Option<String>,
+        /// What keeps the pattern this is a step of from crossing one
+        /// relationship twice.
+        repeat_guard: super::repeats::RepeatGuard,
     },
 
     /// B-tree index point-lookup: replaces `Filter { input: NodeScan }` when a matching index exists.

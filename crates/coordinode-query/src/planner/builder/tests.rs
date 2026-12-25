@@ -1808,6 +1808,7 @@ fn push_down_invariant_teeth_catches_unannotated_violation() {
         edge_filters: vec![],
         temporal_filter: None,
         path_variable: None,
+        repeat_guard: Default::default(),
     };
     let violating = LogicalOp::VectorFilter {
         input: Box::new(traverse),
@@ -1861,6 +1862,7 @@ fn push_down_invariant_passes_when_decision_attached() {
         edge_filters: vec![],
         temporal_filter: None,
         path_variable: None,
+        repeat_guard: Default::default(),
     };
     let decision =
         select_push_down_strategy(50, VectorIndexParams::default_node(10_000, 128), 0.5, 10);
@@ -2035,6 +2037,7 @@ fn nested_vector_filters_both_get_push_down_decisions() {
             edge_filters: vec![],
             temporal_filter: None,
             path_variable: None,
+            repeat_guard: Default::default(),
         };
         LogicalOp::VectorFilter {
             input: Box::new(tr),

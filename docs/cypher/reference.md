@@ -34,7 +34,7 @@ DELETE r
 
 Such a pattern starts from the nodes already bound, wherever in it they stand, instead of scanning for them again. It is still walked from its first node where that one has a label and a filter of its own, which an index may answer, where the pattern gives a named path, or where a variable-length relationship before the bound node has a name or may cross nothing.
 
-Within one pattern a relationship is crossed once, so one name for two of its relationships, as in `(a)-[r]->(b)-[r]->(c)`, is an error.
+Within one pattern a relationship is crossed once, whichever of its hops cross it: `(a)-[:KNOWS]-(b)-[:KNOWS]-(c)` does not come back to `a` over the relationship it left by, only over another one. So one name for two relationships of a pattern, as in `(a)-[r]->(b)-[r]->(c)`, is an error. Another pattern, after a comma or in another MATCH, may cross the same relationship again.
 
 #### OPTIONAL MATCH ✅
 

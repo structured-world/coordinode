@@ -8,6 +8,7 @@ pub mod builder;
 pub mod expr_lower;
 pub mod logical;
 pub mod push_down;
+pub mod repeats;
 pub mod text_searches;
 
 pub use builder::{
