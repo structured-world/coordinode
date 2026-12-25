@@ -643,7 +643,9 @@ impl PendingCommits {
     /// here in full, every commit applied so far being below `below`, and
     /// wake the tasks waiting for a view. Only for an entry whose writer this
     /// process answers: one it finds in its log after a restart says nothing
-    /// of the others it appended with it. Called by the one task that applies.
+    /// of the others it appended with it. The whole log a group's only voter
+    /// opened with, applied, does say it: no other member has entries of it.
+    /// Called by the one task that applies, or while none can.
     pub(crate) fn note_led_through(&self, below: u64) {
         let mut table = self.inner.lock();
         // Of the same height too: an apply releases what held a view back.

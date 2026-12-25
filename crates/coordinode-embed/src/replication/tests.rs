@@ -158,6 +158,51 @@ async fn a_running_database_becomes_a_member_on_the_same_store() {
     db.shutdown().await.unwrap();
 }
 
+/// A member alone that stopped before its log closed its last commit shows
+/// that commit to the first read after it opens again: the commit is in the
+/// store, and so in the view.
+/// Bug prevented: the read stood on the bound closed before the stop, and an
+/// acknowledged write was missing until the next closing entry.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_reopened_before_its_log_closed_a_commit_shows_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ReplicatedDatabase::open(&storage(dir.path()), MemberOptions::new(1), None)
+        .await
+        .unwrap();
+    db.database()
+        .write()
+        .execute_cypher("CREATE (:Before {k: 1})")
+        .unwrap();
+    // A timestamp taken and never logged keeps every bound of this run below
+    // the next commit, as a stop right after that commit does.
+    let engine = Arc::clone(&db.member.engine);
+    let (held_at, held) = engine
+        .pending_commits()
+        .obligate(|| db.member.oracle.next().as_raw());
+    db.database()
+        .write()
+        .execute_cypher("CREATE (:Before {k: 2})")
+        .unwrap();
+    assert!(
+        engine.closure_frontier() <= held_at,
+        "the last commit is not closed"
+    );
+    drop(engine);
+    db.shutdown().await.unwrap();
+    drop(held);
+
+    let db = ReplicatedDatabase::open(&storage(dir.path()), MemberOptions::new(1), None)
+        .await
+        .unwrap();
+    let applied = db.member.engine.applied_commit_ceiling();
+    assert!(
+        applied.is_some_and(|applied| applied > held_at),
+        "the commit is in the store: {applied:?}, past {held_at}"
+    );
+    assert_eq!(befores(&db.database().read()), (2, 2));
+    db.shutdown().await.unwrap();
+}
+
 /// A member that has shut down has let go of its store: the host reopens the
 /// same directory at once, every time, and finds what it wrote.
 #[tokio::test(flavor = "multi_thread")]

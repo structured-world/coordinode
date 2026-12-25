@@ -7,6 +7,8 @@
 
 use std::time::Duration;
 
+use coordinode_storage::engine::core::StorageEngine;
+
 use super::{RaftInstance, RaftNodeError};
 use crate::storage::TypeConfig;
 
@@ -62,7 +64,26 @@ fn lacks(metrics: &openraft::RaftMetrics<TypeConfig>, node_id: u64) -> Option<No
 
 /// Wait, for at most `within` in all, until `node_id` lacks nothing to serve;
 /// whether it is its group's only voter, and so leads.
+///
+/// Such a node then shows every commit its log held when it opened: the last
+/// of them can lie past the bound the log closed, when the node stopped before
+/// it closed them, and its first read would miss them until the next closing
+/// entry. No entry is written for it. Called before the node takes a write.
 pub(super) async fn await_sole_voter(
+    raft: &RaftInstance,
+    engine: &StorageEngine,
+    node_id: u64,
+    within: Duration,
+) -> Result<bool, RaftNodeError> {
+    let alone = await_nothing_lacking(raft, node_id, within).await?;
+    if alone {
+        engine.note_led_apply();
+    }
+    Ok(alone)
+}
+
+/// [`await_sole_voter`], the wait alone.
+async fn await_nothing_lacking(
     raft: &RaftInstance,
     node_id: u64,
     within: Duration,

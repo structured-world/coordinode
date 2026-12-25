@@ -994,7 +994,7 @@ impl RaftNode {
         // applied. Returned before that, it would refuse its first writes as
         // not the leader, so the election is waited for here.
         // A group of others is left to elect its own leader.
-        readiness::await_sole_voter(&raft, node_id, sole_voter_ready_timeout).await?;
+        readiness::await_sole_voter(&raft, &engine, node_id, sole_voter_ready_timeout).await?;
 
         let raft = Arc::new(raft);
         let commands = Commands::new(Arc::clone(&raft), Arc::clone(&engine), oracle);
@@ -1308,7 +1308,8 @@ impl RaftNode {
                     .await
                     .map_err(|e| RaftNodeError::Init(e.to_string()))?;
                 if only_voter(&raft, node_id) {
-                    readiness::await_sole_voter(&raft, node_id, sole_voter_ready_timeout).await?;
+                    readiness::await_sole_voter(&raft, &engine, node_id, sole_voter_ready_timeout)
+                        .await?;
                 }
                 Some(advertise.clone())
             }
@@ -1348,7 +1349,8 @@ impl RaftNode {
                     }
                 }
                 let alone =
-                    readiness::await_sole_voter(&raft, node_id, sole_voter_ready_timeout).await?;
+                    readiness::await_sole_voter(&raft, &engine, node_id, sole_voter_ready_timeout)
+                        .await?;
                 // A group of one identifies its deployment as it forms: a
                 // node joining it is provisioned with the identity.
                 let unrecorded = deployment.borrow().is_none();

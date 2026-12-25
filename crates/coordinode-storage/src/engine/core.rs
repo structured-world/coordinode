@@ -10632,10 +10632,15 @@ impl Deployment {
         self.pending_commits.note_leadership(leading, below);
     }
 
-    /// Record that an entry this member appended while it led, whose writer
-    /// this process answers, has applied here in full, its closed bound
-    /// included, before that writer is answered
+    /// Record that nothing the group's log still brings lands under the
+    /// commits applied here but what this process appends itself and holds
+    /// registered
     /// ([`PendingCommits::whole_view_in`](crate::engine::pending::PendingCommits::whole_view_in)).
+    /// So it is once an entry this member appended while it led, whose writer
+    /// this process answers, has applied in full, its closed bound included,
+    /// before that writer is answered; and once a group's only voter, leading,
+    /// has applied the whole log it opened with, before it appends a write.
+    /// Called while no entry is applying.
     pub fn note_led_apply(&self) {
         // Entries apply one at a time: raised by this one and those before it.
         let applied = self
