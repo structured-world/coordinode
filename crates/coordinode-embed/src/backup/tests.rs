@@ -1673,7 +1673,12 @@ fn malformed_cypher_names_are_refused() {
 /// The binary dump of `1 -> 2` and `1 -> 200` under a type known only by its
 /// use, only the first with the properties `first`.
 fn undefined_edges_dump(edge_type: &str, first: &str) -> Vec<u8> {
-    let (source, _keep) = nodes_with_ids(&[1, 2, 200]);
+    undefined_edges_dump_among(&[1, 2, 200], edge_type, first)
+}
+
+/// [`undefined_edges_dump`] of a database of the nodes `ids`.
+fn undefined_edges_dump_among(ids: &[u64], edge_type: &str, first: &str) -> Vec<u8> {
+    let (source, _keep) = nodes_with_ids(ids);
     let edges: String = [(2, first), (200, "{}")]
         .map(|(to, properties)| {
             format!(
@@ -2202,6 +2207,217 @@ fn a_resumed_binary_load_is_held_to_the_definitions_made_since() {
         edges_of(&mut db, "KNOWS"),
         [(1, 2, Some(1)), (1, 200, None)]
     );
+}
+
+/// Where the first entry of the binary dump `input` that `wanted` tells
+/// starts.
+fn entry_offset(input: &[u8], wanted: impl Fn(&export::BackupEntry) -> bool) -> usize {
+    let mut rest = input;
+    loop {
+        let at = input.len() - rest.len();
+        let entry = restore::read_binary_entry(&mut rest).unwrap();
+        if wanted(&entry.expect("the entry looked for")) {
+            return at;
+        }
+    }
+}
+
+/// An input whose pass `pass` does `act` once it has been read up to `at`,
+/// before it hands out more.
+struct Interposed<'d> {
+    input: &'d [u8],
+    at: usize,
+    pass: usize,
+    opened: std::cell::Cell<usize>,
+    act: &'d dyn Fn() -> std::io::Result<()>,
+}
+
+impl restore::RestoreSource for Interposed<'_> {
+    fn open(&self) -> std::io::Result<Box<dyn std::io::BufRead + '_>> {
+        use std::io::Read as _;
+        self.opened.set(self.opened.get() + 1);
+        if self.opened.get() != self.pass {
+            return Ok(Box::new(self.input));
+        }
+        let (before, after) = self.input.split_at(self.at);
+        Ok(Box::new(before.chain(After {
+            act: Some(self.act),
+            rest: after,
+        })))
+    }
+}
+
+/// The rest of an [`Interposed`] input.
+struct After<'d> {
+    act: Option<&'d dyn Fn() -> std::io::Result<()>>,
+    rest: &'d [u8],
+}
+
+impl std::io::Read for After<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::BufRead as _;
+        self.fill_buf()?;
+        self.rest.read(out)
+    }
+}
+
+impl std::io::BufRead for After<'_> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if let Some(act) = self.act.take() {
+            act()?;
+        }
+        Ok(self.rest)
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.rest = &self.rest[amount..];
+    }
+}
+
+/// A definition activated while a binary load writes, after the input was
+/// checked against the target: no posting is written under it that was not
+/// checked against it, whether it comes between two batches of the load or
+/// while one is being staged. The load stays recorded with what it has
+/// written and completes once the definition admits its edges.
+/// Bug prevented: a batch begun after the definition carried a whole posting
+/// the commit does not judge, so an edge without its required property became
+/// visible.
+#[test]
+fn a_binary_load_writes_no_posting_under_a_definition_it_was_not_checked_against() {
+    use coordinode_core::schema::definition::{EdgeTypeSchema, PropertyDef, PropertyType};
+    let definition = |property: PropertyDef| {
+        let mut schema = EdgeTypeSchema::new("KNOWS");
+        schema.add_property(property);
+        schema.resolve_identity(None).unwrap();
+        schema
+    };
+    // The nodes fill the first batch: the posting begins the second one, or
+    // comes to it after its first node.
+    for nodes in [restore::BATCH_RECORDS, restore::BATCH_RECORDS + 1] {
+        let ids: Vec<u64> = (1..=nodes as u64).collect();
+        let input = undefined_edges_dump_among(&ids, "KNOWS", r#"{"w":1}"#);
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(dir.path()).unwrap();
+        let written_before = std::cell::Cell::new(false);
+        let refused = db.restore(
+            BackupFormat::Binary,
+            &Interposed {
+                input: &input,
+                at: entry_offset(&input, |entry| {
+                    matches!(entry, export::BackupEntry::Adj { .. })
+                }),
+                // A target without definitions is asked for nothing more
+                // between the survey and the write.
+                pass: 2,
+                opened: std::cell::Cell::new(0),
+                act: &|| {
+                    db.define_edge_type(definition(
+                        PropertyDef::new("w", PropertyType::Int).not_null(),
+                    ))
+                    .unwrap();
+                    written_before.set(true);
+                    Ok(())
+                },
+            },
+            &RestoreOptions::default(),
+        );
+        assert!(written_before.get(), "{nodes}: defined during the write");
+        assert!(
+            matches!(&refused, Err(restore::RestoreError::SchemaMismatch(m)) if m.contains("KNOWS")),
+            "{nodes}: {refused:?}"
+        );
+        assert_eq!(edges_of(&mut db, "KNOWS"), [], "{nodes}");
+        assert_eq!(
+            node_count(&mut db),
+            restore::BATCH_RECORDS as i64,
+            "{nodes}: the batch before the posting is in"
+        );
+        assert!(load_recorded(&db), "{nodes}");
+
+        // The same input is refused for the edge itself while it breaks the
+        // definition, and completes once that asks less.
+        let again = db.restore(BackupFormat::Binary, &input, &RestoreOptions::default());
+        assert!(
+            matches!(&again, Err(restore::RestoreError::SchemaMismatch(m))
+                if m.contains("node:1 -> node:200: NOT NULL violation: 'w'")),
+            "{nodes}: {again:?}"
+        );
+        db.create_edge_type_schema(definition(PropertyDef::new("w", PropertyType::Int)))
+            .unwrap();
+        let restored = db
+            .restore(BackupFormat::Binary, &input, &RestoreOptions::default())
+            .unwrap();
+        assert_eq!((restored.nodes, restored.edges), (nodes as u64, 2));
+        assert!(!load_recorded(&db), "{nodes}");
+        assert_eq!(
+            edges_of(&mut db, "KNOWS"),
+            [(1, 2, Some(1)), (1, 200, None)],
+            "{nodes}"
+        );
+    }
+}
+
+/// A binary load interrupted between the batches of its own definitions
+/// completes when it is rerun: a definition is made current only once its
+/// body is in.
+/// Bug prevented: a dump names the current revisions ahead of the bodies, and
+/// a load cut between the two left a definition nobody could read, the rerun
+/// of the load included.
+#[test]
+fn a_binary_load_interrupted_among_its_definitions_completes() {
+    use coordinode_core::schema::definition::{
+        EDGE_TYPE_NAME_KEY_PREFIX, EdgeTypeSchema, PropertyDef, PropertyType,
+        encode_edge_type_current_revision_key, encode_edge_type_schema_key,
+    };
+    let mut schema = EdgeTypeSchema::new("KNOWS");
+    schema.add_property(PropertyDef::new("w", PropertyType::Int));
+    schema.resolve_identity(None).unwrap();
+    let body_key = encode_edge_type_schema_key("KNOWS", schema.schema_revision);
+    let mut entries = vec![export::BackupEntry::Schema {
+        key: encode_edge_type_current_revision_key("KNOWS"),
+        value: schema.schema_revision.to_be_bytes().to_vec(),
+    }];
+    // Enough records between the two for a batch to end there.
+    entries.extend(
+        (0..restore::BATCH_RECORDS).map(|n| export::BackupEntry::Schema {
+            key: [EDGE_TYPE_NAME_KEY_PREFIX, format!("T{n}").as_bytes()].concat(),
+            value: Vec::new(),
+        }),
+    );
+    entries.push(export::BackupEntry::Schema {
+        key: body_key.clone(),
+        value: schema.to_msgpack().unwrap(),
+    });
+    let mut input = one_node_dump();
+    input.extend(encode_dump(&entries));
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    let cut = db.restore(
+        BackupFormat::Binary,
+        &Interposed {
+            input: &input,
+            at: entry_offset(
+                &input,
+                |entry| matches!(entry, export::BackupEntry::Schema { key, .. } if *key == body_key),
+            ),
+            pass: 2,
+            opened: std::cell::Cell::new(0),
+            act: &|| Err(std::io::Error::other("cut")),
+        },
+        &forced(),
+    );
+    assert!(
+        matches!(&cut, Err(restore::RestoreError::Io(e)) if e.to_string() == "cut"),
+        "{cut:?}"
+    );
+    assert!(load_recorded(&db));
+    assert_eq!(node_count(&mut db), 1, "the batch before the cut is in");
+    assert_eq!(db.edge_type_schemas().unwrap(), [], "none is current yet");
+
+    db.restore(BackupFormat::Binary, &input, &forced()).unwrap();
+    assert!(!load_recorded(&db));
+    assert_eq!(db.edge_type_schemas().unwrap(), [schema]);
 }
 
 /// A node of a VALIDATED label keeps its properties, the declared and those

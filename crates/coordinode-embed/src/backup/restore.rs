@@ -208,7 +208,7 @@ impl<'a> RestoreTarget<'a> {
 
 /// Records a commit of the write pass carries at most: one proposal stays a
 /// bounded unit of log, apply and memory, whatever the size of the input.
-const BATCH_RECORDS: usize = 512;
+pub(super) const BATCH_RECORDS: usize = 512;
 
 /// Staged bytes past which a batch commits before it holds
 /// [`BATCH_RECORDS`], so a batch of large records stays bounded too.
