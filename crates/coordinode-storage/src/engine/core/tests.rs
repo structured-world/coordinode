@@ -3511,12 +3511,22 @@ fn closing_entries_clean_up_within_the_limit_client_writes_are_refused_at() {
     );
 
     engine.set_retention_window(std::time::Duration::ZERO);
+    // The store holds a group's history and no bound of it: nothing of it is
+    // collected before the first one, so the entry that brings the bound
+    // retires nothing, and every entry after it does.
     let mut index = index + 1;
+    let before = ledger_held(&engine);
+    let first = oracle.next().as_raw() + 1;
+    apply_closure_entry(&engine, index, &[], first);
+    assert_eq!(engine.closure_frontier(), first, "the first bound is held");
+    assert_eq!(ledger_held(&engine), before, "retired under no bound");
+    index += 1;
     while ledger_held(&engine) > 0 {
         let before = ledger_held(&engine);
         apply_closure_entry(&engine, index, &[], oracle.next().as_raw() + 1);
         let retired = before - ledger_held(&engine);
-        assert!(retired > 0 && retired <= RETIRE_BATCH as u64);
+        assert!(retired > 0, "entry {index} retired none of {before}");
+        assert!(retired <= RETIRE_BATCH as u64, "{retired} retired at once");
         assert_eq!(stored_breakpoints(&engine), ledger_held(&engine));
         assert!(
             footprint.charged() <= footprint.enforced_limit(),
