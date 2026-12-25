@@ -439,6 +439,36 @@ async fn a_bound_admitter_waits_for_its_own_namespaces_commits_only() {
         matches!(&refused, Some(Err(DatabaseError::ReadNotReady { requested, .. })) if *requested == later),
         "the session's own commit in flight holds its start: {refused:?}"
     );
+    // Cancelled already, either ends as cancelled, not as not ready.
+    let cancel = CancelFlag::new();
+    cancel.cancel();
+    let request = Requested {
+        cancel: Some(cancel.clone()),
+        ..immediate(later)
+    };
+    let refused = answered_at_once(bound.admit(read, &request, false)).await;
+    assert!(
+        matches!(
+            refused,
+            Some(Err(DatabaseError::Budget(BudgetStop::Cancelled)))
+        ),
+        "a cancelled read: {refused:?}"
+    );
+    let refused = answered_at_once(bound.await_start_bound(
+        Some(later),
+        Some(ReadConcernLevel::Majority),
+        Readiness::Immediate,
+        None,
+        Some(&cancel),
+    ))
+    .await;
+    assert!(
+        matches!(
+            refused,
+            Some(Err(DatabaseError::Budget(BudgetStop::Cancelled)))
+        ),
+        "a cancelled start: {refused:?}"
+    );
     let unbound = admitter.admit(read, &immediate(later), false).await;
     assert!(
         matches!(unbound, Ok(Admission::Run(_))),

@@ -976,7 +976,8 @@ impl Admitter {
     /// below it is synced: until `waited` ends, and given up once `cancel` is
     /// thrown, each ending with its own outcome (a wait the operation's
     /// deadline cut ends as the deadline does). An immediate read waits for
-    /// nothing: where its bound stands now is its answer.
+    /// nothing: unless it is cancelled already, where its bound stands now is
+    /// its answer.
     async fn await_in_flight_bound(
         &self,
         after_ts: u64,
@@ -986,6 +987,9 @@ impl Admitter {
     ) -> Result<(), DatabaseError> {
         let database = self.database()?;
         if !waited.cut {
+            if cancel.is_some_and(CancelFlag::is_cancelled) {
+                return Err(DatabaseError::Budget(BudgetStop::Cancelled));
+            }
             // A bound held back by the first timestamp there is has nothing
             // ready to name; the choice of the view refuses that one.
             return match database.read().causal_ready_through(after_ts, durable) {
