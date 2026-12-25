@@ -3520,6 +3520,13 @@ fn closing_entries_clean_up_within_the_limit_client_writes_are_refused_at() {
     apply_closure_entry(&engine, index, &[], first);
     assert_eq!(engine.closure_frontier(), first, "the first bound is held");
     assert_eq!(ledger_held(&engine), before, "retired under no bound");
+    assert_eq!(stored_breakpoints(&engine), before);
+    assert!(
+        footprint.charged() <= footprint.enforced_limit(),
+        "the files passed what the endpoint may hold: {} over {}",
+        footprint.charged(),
+        footprint.enforced_limit()
+    );
     index += 1;
     while ledger_held(&engine) > 0 {
         let before = ledger_held(&engine);
