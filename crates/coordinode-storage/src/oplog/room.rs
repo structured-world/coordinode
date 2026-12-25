@@ -2,8 +2,8 @@
 //!
 //! A log that meets the limit inside an append cannot refuse the entry any
 //! more: consensus has taken it, and the member stops. So whoever hands the
-//! log a write reserves its room first ([`LogRoom::reserve`]), and is refused
-//! there while refusing still costs nothing.
+//! log a write reserves its room first, and is refused there while refusing
+//! still costs nothing.
 //!
 //! What a write takes is not its own bytes. The active segment is charged
 //! ahead of its writer ([`allocation_ahead`]), so most writes land in space
