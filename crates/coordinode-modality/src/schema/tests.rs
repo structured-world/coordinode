@@ -136,6 +136,125 @@ fn a_label_read_during_revision_commits_sees_a_whole_revision() {
     });
 }
 
+/// Read to be changed, a definition is the one committed last, though a commit
+/// in flight keeps every view below it; the change built on it is refused
+/// until a view holds it. A revision named before its body is there is a
+/// conflict to run again while its commit may still be being applied, and a
+/// damaged catalog once that commit is whole; never the definition before it.
+/// Bug prevented: the definition came from the view and its version from the
+/// latest write, so a change was judged by what the label no longer is.
+#[test]
+fn a_definition_read_for_update_is_the_last_one_beside_a_commit_in_flight() {
+    use coordinode_core::schema::label_id::LabelBinding;
+    use coordinode_core::txn::timestamp::TimestampOracle;
+    use coordinode_storage::engine::config::{
+        Durability, EndpointConfig, Media, StorageConfig, Tier,
+    };
+    use coordinode_storage::engine::transaction::CommitError;
+    use coordinode_storage::error::StorageError;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let oracle = Arc::new(TimestampOracle::new());
+    let engine = StorageEngine::open_with_oracle(
+        &StorageConfig::with_endpoints(vec![EndpointConfig::new(
+            "default",
+            dir.path(),
+            Media::Hdd,
+            Durability::Durable,
+            Tier::Warm,
+        )]),
+        Arc::clone(&oracle),
+    )
+    .expect("open engine");
+    let store = LocalSchemaStore::new(&engine);
+    let revision = |revision| {
+        let mut schema = sample_label();
+        schema.schema_revision = revision;
+        schema
+    };
+    let define = |defined: u64| {
+        let mut txn = identity_txn(&engine, &oracle);
+        store
+            .save_label_txn(&mut txn, &revision(defined))
+            .expect("stage");
+        commit_identity(&mut txn)
+    };
+    // The revision read for update, and what a change built on it comes to.
+    let change = |to: u64| {
+        let mut txn = identity_txn(&engine, &oracle);
+        let read = store
+            .load_label_for_update_txn(&mut txn, "User")
+            .expect("read")
+            .map(|s| s.schema_revision);
+        store
+            .save_label_txn(&mut txn, &revision(to))
+            .expect("stage");
+        (read, commit_identity(&mut txn))
+    };
+    let viewed = || {
+        store
+            .load_label("User")
+            .expect("read")
+            .map(|s| s.schema_revision)
+    };
+    define(1).expect("the first definition");
+
+    let (_, held) = engine
+        .pending_commits()
+        .admit_allocated(|| oracle.next().as_raw(), Vec::new(), Vec::new(), None)
+        .expect("hold a commit in flight");
+    let mut txn = identity_txn(&engine, &oracle);
+    store.save_label_txn(&mut txn, &revision(2)).expect("stage");
+    // Its own view holds the first revision, so it commits above the held one.
+    commit_identity(&mut txn).expect("the second definition");
+    assert_eq!(viewed(), Some(1), "a view stays below the commit in flight");
+    let (read, changed) = change(3);
+    assert_eq!(read, Some(2));
+    assert!(
+        matches!(changed, Err(CommitError::Conflict(_))),
+        "{changed:?}"
+    );
+    drop(held);
+    assert_eq!(viewed(), Some(2), "nothing took its place");
+    let (read, changed) = change(3);
+    assert_eq!(read, Some(2));
+    changed.expect("a view holds what it changes");
+
+    let (_, held) = engine
+        .pending_commits()
+        .admit_allocated(|| oracle.next().as_raw(), Vec::new(), Vec::new(), None)
+        .expect("hold a commit in flight");
+    let pointer = encode_label_current_revision_key("User");
+    let stored = engine
+        .get(Partition::Schema, &pointer)
+        .expect("read")
+        .expect("bound");
+    let named = LabelBinding {
+        revision: 4,
+        ..LabelBinding::decode(&stored).expect("a binding")
+    };
+    engine
+        .put(Partition::Schema, &pointer, &named.encode())
+        .expect("the binding ahead of its body");
+    let read = || {
+        let mut txn = identity_txn(&engine, &oracle);
+        store.load_label_for_update_txn(&mut txn, "User")
+    };
+    let applying = read();
+    assert!(
+        matches!(applying, Err(StoreError::Storage(StorageError::Conflict))),
+        "{applying:?}"
+    );
+    drop(held);
+    let damaged = read();
+    assert!(
+        matches!(&damaged, Err(StoreError::Decode { message, .. })
+            if message.contains("missing revision 4")),
+        "{damaged:?}"
+    );
+}
+
 #[test]
 fn corrupt_pointer_surfaces_as_decode_error() {
     let fx = open_engine();

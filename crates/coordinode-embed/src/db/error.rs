@@ -901,6 +901,10 @@ impl From<StorageError> for DatabaseError {
                 requested: snapshot.saturating_sub(1),
                 oldest_readable: watermark - 1,
             },
+            StorageError::Conflict => Self::TransactionConflict {
+                transaction: None,
+                message: "a record read is being changed concurrently; retry".into(),
+            },
             StorageError::IndexEntry(entry) => Self::IndexEntry(entry),
             StorageError::AccessRefused(refusal) => Self::AccessRefused(refusal),
             // A write whose namespace was dropped ahead of it: the catalog

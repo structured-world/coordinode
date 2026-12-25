@@ -20,8 +20,8 @@ use coordinode_modality::{
 
 use super::{
     BuildError, BuildPhase, Executed, GenerationId, IndexBuildOutcome, IndexBuildService, Shared,
-    begin_catalog_move, cannot_move_here, is_contention, move_attempts, next_token,
-    terminal_outcome, text,
+    begin_catalog_move, cannot_move_here, is_being_applied, is_contention, move_attempts,
+    next_token, terminal_outcome, text,
 };
 
 /// The longest a certification waiting for search indexes sleeps without a
@@ -67,7 +67,7 @@ impl IndexBuildService {
         let env = self.shared.env.as_ref();
         let store = LocalIndexStore::new(env.engine());
         let page_bytes = self.shared.config.read().maintenance_page_bytes;
-        for () in move_attempts() {
+        'moves: for () in move_attempts() {
             let Some((mut record, version)) = store.load_certification(generation).map_err(text)?
             else {
                 return Ok(false);
@@ -93,7 +93,10 @@ impl IndexBuildService {
                     .put_certification_txn(&mut txn, &record, Some(version))
                     .map_err(text)?;
                 for label in &record.labels {
-                    stage_withdrawal(env.engine(), &mut txn, label, generation).map_err(text)?;
+                    match stage_withdrawal(env.engine(), &mut txn, label, generation) {
+                        Err(e) if is_being_applied(&e) => continue 'moves,
+                        staged => staged.map_err(text)?,
+                    }
                 }
                 stage_selection_conclusion(
                     env.engine(),
@@ -491,8 +494,10 @@ impl Shared {
             let committed = {
                 let mut txn = begin_catalog_move(env);
                 let withdrawn =
-                    stage_candidates(env.engine(), &mut txn, labels, generation, &refused)
-                        .map_err(text)?;
+                    match stage_candidates(env.engine(), &mut txn, labels, generation, &refused) {
+                        Err(e) if is_being_applied(&e) => continue,
+                        staged => staged.map_err(text)?,
+                    };
                 if coupled && withdrawn.len() > refused.len() {
                     // A coupled candidate vanished after others were staged
                     // in force: none of them may be. Staged again, all

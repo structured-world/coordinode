@@ -1112,8 +1112,10 @@ impl IndexBuildService {
                     store
                         .expect_definition_txn(&mut txn, def.id, def_version)
                         .map_err(text)?;
-                    stage_failure(env, &mut txn, def, record.on_failure, "cancelled")
-                        .map_err(text)?;
+                    match stage_failure(env, &mut txn, def, record.on_failure, "cancelled") {
+                        Err(e) if is_being_applied(&e) => continue,
+                        staged => staged.map_err(text)?,
+                    }
                 }
                 env.commit_catalog(&mut txn)
             };
@@ -1739,7 +1741,10 @@ impl Shared {
                 store
                     .build_on_definition_txn(&mut txn, taken.def.id, def_version)
                     .map_err(text)?;
-                stage(&mut txn, &mut record, &current).map_err(text)?;
+                match stage(&mut txn, &mut record, &current) {
+                    Err(e) if is_being_applied(&e) => continue,
+                    staged => staged.map_err(text)?,
+                }
                 store
                     .move_build_txn(&mut txn, &record, version)
                     .map_err(text)?;
@@ -1894,6 +1899,15 @@ fn is_contention(e: &CommitError) -> bool {
         CommitError::Conflict(_)
             | CommitError::LeadershipChanged { .. }
             | CommitError::RevisionMismatch { .. }
+    )
+}
+
+/// Whether a move could not be staged because a record it reads is of a
+/// commit still being applied; the move is made again.
+fn is_being_applied(e: &StoreError) -> bool {
+    matches!(
+        e,
+        StoreError::Storage(coordinode_storage::error::StorageError::Conflict)
     )
 }
 

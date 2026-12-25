@@ -171,7 +171,8 @@ pub trait SchemaStore {
     /// Load the label schema as committed now, to write its next revision
     /// in `txn`: the commit is conditioned on that schema still being the
     /// current one, so a change committed in between refuses it rather than
-    /// being overwritten.
+    /// being overwritten. `StorageError::Conflict` while the commit that made
+    /// the current one is still being applied: to be run again.
     fn load_label_for_update_txn(
         &self,
         txn: &mut Transaction,
@@ -585,15 +586,63 @@ impl<'a> LocalSchemaStore<'a> {
         if revision == 0 {
             return Ok(None);
         }
-        // A revision's body is written once and kept.
-        let Some(body) = self.engine.get(
-            Partition::Schema,
-            &encode_label_schema_key(binding.id, revision),
-        )?
-        else {
-            return Err(missing_revision(name, revision));
-        };
-        decode_label_body(name, revision, &body).map(Some)
+        self.revision_body(name, binding.id, revision)?
+            .ok_or_else(|| missing_revision(name, revision))
+            .map(Some)
+    }
+
+    /// The body of one revision of label `id`, named `name`, which is written
+    /// once and kept; `None` when none is stored.
+    fn revision_body(
+        &self,
+        name: &str,
+        id: LabelId,
+        revision: u64,
+    ) -> StoreResult<Option<LabelSchema>> {
+        self.engine
+            .get(Partition::Schema, &encode_label_schema_key(id, revision))?
+            .map(|body| decode_label_body(name, revision, &body))
+            .transpose()
+    }
+
+    /// The definition `binding`, the latest of `name`, names. Read past every
+    /// view, the binding may be of a commit still being applied, its body not
+    /// there yet: a conflict to run again, never the definition before it.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Conflict`] then; [`StoreError::Decode`] when the
+    /// commit is applied whole and left no such body.
+    ///
+    /// [`StorageError::Conflict`]: coordinode_storage::error::StorageError::Conflict
+    fn latest_definition(
+        &self,
+        name: &str,
+        binding: LabelBinding,
+    ) -> StoreResult<Option<LabelSchema>> {
+        let revision = binding.declared_revision();
+        if revision == 0 {
+            return Ok(None);
+        }
+        if let Some(definition) = self.revision_body(name, binding.id, revision)? {
+            return Ok(Some(definition));
+        }
+        // A view holds only commits applied whole.
+        let (view, _pin) = self.pin_catalog_view();
+        let viewed = self
+            .engine
+            .snapshot_get(
+                &view,
+                Partition::Schema,
+                &encode_label_current_revision_key(name),
+            )?
+            .map(|bytes| decode_binding(name, &bytes))
+            .transpose()?;
+        if viewed == Some(binding) {
+            // Applied since the body was looked for, or damaged.
+            return self.load_label_at(view, name);
+        }
+        Err(coordinode_storage::error::StorageError::Conflict.into())
     }
 
     /// The definition label name `name` was bound to at system time
@@ -1236,19 +1285,26 @@ impl SchemaStore for LocalSchemaStore<'_> {
         name: &str,
     ) -> StoreResult<Option<LabelSchema>> {
         let pointer_key = encode_label_current_revision_key(name);
-        // Every change of a label's schema writes its pointer. The version is
-        // read before the schema: a change landing between the two reads
-        // refuses the commit instead of passing under the older schema.
-        let version = txn.record_condition(Partition::Schema, &pointer_key)?;
-        let current = self.load_label(name)?;
+        // Every change of a label's schema writes its pointer. Its value and
+        // version are of one write, the latest: a view would stay below a
+        // commit in flight and give the definition before one already made.
+        let read = self
+            .engine
+            .get_conditioned(Partition::Schema, &pointer_key)?;
+        let version = read.as_ref().map(|(_, version)| *version);
+        let binding = read
+            .map(|(bytes, _)| decode_binding(name, &bytes))
+            .transpose()?;
+        let current = match binding {
+            Some(binding) => self.latest_definition(name, binding)?,
+            None => None,
+        };
         // A name bound implicitly (its first use, or the binding the caller
         // published before declaring it) carries no definition: the
         // declaration builds on that binding as read, even when it was
         // written after the transaction's snapshot. Any other binding, a
         // definition above all, is held to the snapshot as every write is.
-        let implicit = self
-            .binding(name)?
-            .is_some_and(|binding| binding.state == BindingState::Implicit);
+        let implicit = binding.is_some_and(|b| b.state == BindingState::Implicit);
         match version {
             Some(version) if implicit => {
                 txn.accept_condition_written_at(Partition::Schema, &pointer_key, version)?;

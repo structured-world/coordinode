@@ -650,6 +650,11 @@ impl From<coordinode_modality::StoreError> for ExecutionError {
             StoreError::Budget(stop) | StoreError::Storage(StorageError::Budget(stop)) => {
                 Self::Budget(stop)
             }
+            // A record of a commit still being applied: a conflict like the
+            // one that commit gives this one a moment later.
+            StoreError::Storage(StorageError::Conflict) => Self::Conflict(
+                "the catalog record is being changed concurrently; retry the statement".into(),
+            ),
             // A vector the metric cannot evaluate is the caller's input, not
             // a store failure.
             StoreError::VectorSearch(coordinode_vector::hnsw::VectorSearchError::Domain(e)) => {
