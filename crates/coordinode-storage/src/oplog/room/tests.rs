@@ -107,6 +107,33 @@ fn what_is_held_for_writes_is_enough_across_rotations() {
     }
 }
 
+/// One write starts one segment, however far it runs past the size a segment
+/// rotates at: it holds its own bytes and one segment's allowance.
+/// Bug prevented: a segment counted for every threshold the write's bytes
+/// cover, gigabytes held for one entry and refused as no room.
+#[test]
+fn a_write_past_the_rotation_size_holds_one_segment() {
+    const BYTES: u64 = 700 << 10;
+    for max_bytes in [1, 4 << 10, BYTES - 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, room) = log(dir.path(), max_bytes, 1000);
+        for index in 1..=3 {
+            let hold = reserve(&room, index, BYTES).unwrap();
+            let held = room.footprint.admitted();
+            assert!(
+                (BYTES..BYTES + (2 << 20)).contains(&held),
+                "{held} held for write {index}, segments of {max_bytes}"
+            );
+            leave_only_what_is_held(&room);
+            room.taken(at(index), [LogWrite::Entry(index)].into_iter());
+            log.append(&entry(index, BYTES)).unwrap();
+            drop(hold);
+            assert_eq!(room.footprint.admitted(), 0);
+            room.footprint.set_limit(PLENTY, 0);
+        }
+    }
+}
+
 /// A write that fits in the space its segment is charged ahead of the writer
 /// holds nothing, and one past it only the difference.
 /// Bug prevented: holding a whole segment's allowance for every write.
