@@ -10,7 +10,7 @@ use std::time::Duration;
 use coordinode_core::txn::proposal::{Mutation, PartitionId, ProposalId, RaftProposal};
 use coordinode_core::txn::timestamp::Timestamp;
 use coordinode_storage::engine::core::StorageEngine;
-use coordinode_storage::engine::footprint::Footprint;
+use coordinode_storage::engine::footprint::{Footprint, MaintenanceScope};
 use openraft::async_runtime::watch::WatchReceiver as _;
 use openraft::entry::RaftEntry as _;
 
@@ -102,7 +102,8 @@ impl Member {
     }
 
     /// The room `held` for a request whose call is gone is still its own:
-    /// growth of another file is not given it.
+    /// a compaction, which may take only what admitted writes leave, is not
+    /// given it.
     fn keeps(&self, held: u64) {
         assert!(held >= ENTRY as u64, "{held} held for an entry of {ENTRY}");
         assert_eq!(
@@ -113,9 +114,10 @@ impl Member {
         self.footprint.set_limit(self.footprint.committed(), 0);
         let scratch = self.dir.path().join("competing");
         let competing = self.engine.footprints().file(&scratch).unwrap();
+        let _compacting = MaintenanceScope::enter();
         assert!(
             competing.grow_to(4096).is_err(),
-            "another file took the room"
+            "a compaction took the room"
         );
         self.engine.footprints().removed(&scratch);
     }
@@ -144,6 +146,29 @@ impl Member {
         assert!(self.footprint.charged() <= self.footprint.enforced_limit());
         self.footprint.set_limit(LIMIT, 0);
         self.node.shutdown().await.unwrap();
+    }
+}
+
+/// Where a stream leaves the refusal that cut it. It is the last thing of the
+/// stream's input to go, so the input is gone, with whatever it held, once
+/// nothing holds the refusal.
+struct InputGone(std::sync::Weak<parking_lot::Mutex<Option<Status>>>);
+
+impl InputGone {
+    fn watched() -> (Arc<parking_lot::Mutex<Option<Status>>>, Self) {
+        let cut = Arc::default();
+        let gone = Self(Arc::downgrade(&cut));
+        (cut, gone)
+    }
+
+    async fn wait(self) {
+        tokio::time::timeout(HANGS, async {
+            while self.0.strong_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the input of a stream broken off never went");
     }
 }
 
@@ -211,12 +236,13 @@ async fn break_off_a_stream(term: u64) {
             told.notify_one();
             std::task::Poll::Pending
         }));
+    let (cut, input_gone) = InputGone::watched();
     let mut answers = Box::pin(append_each(
         member.node.raft(),
         Arc::clone(member.engine.space()),
         CatchUp::new(None),
         input,
-        Arc::default(),
+        cut,
     ));
     tokio::time::timeout(HANGS, async {
         tokio::select! {
@@ -228,6 +254,7 @@ async fn break_off_a_stream(term: u64) {
     .expect("never handed over");
     let held = member.footprint.admitted();
     drop(answers);
+    input_gone.wait().await;
     member.keeps(held);
     drop(open);
     member
@@ -286,12 +313,13 @@ async fn the_refusal_of_a_request_leaves_the_room_of_the_next_one_held() {
         }
         next
     });
+    let (cut, input_gone) = InputGone::watched();
     let mut answers = Box::pin(append_each(
         member.node.raft(),
         Arc::clone(member.engine.space()),
         CatchUp::new(None),
         input,
-        Arc::default(),
+        cut,
     ));
     tokio::time::timeout(HANGS, async {
         tokio::select! {
@@ -313,8 +341,8 @@ async fn the_refusal_of_a_request_leaves_the_room_of_the_next_one_held() {
     assert!(answers.next().await.is_none(), "a refusal ends the stream");
     let held = member.footprint.admitted();
     assert!(held < both, "the refused request keeps its room");
-    member.keeps(held);
     drop(answers);
+    input_gone.wait().await;
     member.keeps(held);
     drop(second_gate);
     member.ends_at(last.index + 1).await;
