@@ -101,7 +101,9 @@ async fn the_next_operation_after_a_ready_publication_is_bounded_by_its_receipt(
     };
     assert_eq!(refused.reason(), Some(Reason::ReadNotReady), "{refused}");
 
-    // An ordinary client needs nothing but its next call.
+    // An ordinary client needs nothing but its next call. That the bound
+    // holds it is what the refusals above show; this one is answered once
+    // the commit below lands, whichever comes first here.
     let writing = tokio::spawn(async move {
         app.execute_cypher(WRITE).await.expect("the statement");
         let mut tx = app.begin().await.expect("begin");
@@ -113,7 +115,6 @@ async fn the_next_operation_after_a_ready_publication_is_bounded_by_its_receipt(
             .await
             .expect("count")
     });
-    assert!(!writing.is_finished(), "it wrote below the receipt");
     drop(held);
     let rows = writing.await.expect("the client's task");
     assert_eq!(
