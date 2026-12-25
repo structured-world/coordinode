@@ -2167,13 +2167,17 @@ async fn raft_write_returns_own_receipt() {
 }
 
 /// A read whose modalities must resolve at one timestamp
-/// (`read_consistency('snapshot')`) on a replicated member is taken at the
-/// closed bound, a timestamp every commit below is applied at, never at a
-/// fresh clock reading that can be past a lower-stamped commit still in the
-/// log; it is chosen without waiting. Bounded by a write it does not yet
-/// cover, it is refused at once and served after an explicit wait.
+/// (`read_consistency('snapshot')`) on a replicated member is answered from a
+/// view the member holds whole, without waiting for a later one, and its
+/// receipt tells what it saw: the write is in the rows exactly when the
+/// receipt reaches its commit. The view may be past the bound the log has
+/// closed, up to what this leader applied itself. A read bounded by either
+/// receipt is served and holds what the receipt names.
+///
+/// That the view never passes a commit still in the log is held by
+/// [`no_read_is_answered_from_a_hole_below_an_applied_commit`].
 #[tokio::test(flavor = "multi_thread")]
-async fn an_aligned_read_is_taken_at_the_closed_bound() {
+async fn an_aligned_read_reports_the_commits_it_saw() {
     let (svc, node, _dir) = test_service_raft().await;
     let written = svc
         .execute_cypher(cypher_request("CREATE (n:Aligned {v: 1})"))
@@ -2185,33 +2189,49 @@ async fn an_aligned_read_is_taken_at_the_closed_bound() {
         .expect("receipt")
         .operation_time;
 
+    // A bound of 0 is no bound: the read after the write would prove nothing.
+    assert!(written > 0, "the write names its commit");
+
     let aligned = "MATCH (n:Aligned) RETURN n.v /*+ read_consistency('snapshot') */";
+    // The receipt of an answer: one row with the value written when the
+    // receipt reaches the write, no row at all when it does not.
+    let told = |answer: query::ExecuteCypherResponse| {
+        let read_at = answer
+            .stats
+            .and_then(|s| s.receipt)
+            .expect("receipt")
+            .operation_time;
+        let at = format!("read at {read_at}, written at {written}");
+        if read_at < written {
+            assert!(answer.rows.is_empty(), "{at}: {:?}", answer.rows);
+        } else {
+            assert_eq!(answer.rows.len(), 1, "{at}: {:?}", answer.rows);
+            let one = common::PropertyValue {
+                value: Some(common::property_value::Value::IntValue(1)),
+            };
+            assert_eq!(answer.rows[0].values, [one], "{at}");
+        }
+        read_at
+    };
     let read = svc
         .execute_cypher(cypher_request(aligned))
         .await
         .expect("an aligned read is answered without waiting")
         .into_inner();
-    let read_at = read
-        .stats
-        .and_then(|s| s.receipt)
-        .expect("receipt")
-        .operation_time;
-    let closed = svc.database().read().engine().closure_frontier();
-    assert!(
-        read_at < closed,
-        "the aligned read is at or below the closed bound: read at {read_at}, closed below {closed}"
-    );
+    let read_at = told(read);
 
-    let seen = svc
-        .execute_cypher(causal_request(aligned, 2, written, None, WAITS))
-        .await
-        .expect("bounded by the write, after the wait")
-        .into_inner();
-    assert_eq!(
-        seen.rows.len(),
-        1,
-        "the aligned read sees the write it is bounded by"
-    );
+    for bound in [read_at, written] {
+        let bounded = svc
+            .execute_cypher(causal_request(aligned, 2, bound, None, WAITS))
+            .await
+            .expect("bounded by a receipt, after the wait")
+            .into_inner();
+        let bounded_at = told(bounded);
+        assert!(
+            bounded_at >= bound,
+            "read at {bounded_at}, bounded by {bound}"
+        );
+    }
 
     node.shutdown().await.expect("shutdown");
 }
