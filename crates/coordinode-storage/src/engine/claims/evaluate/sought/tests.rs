@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::ops::Bound;
+use std::time::Duration;
 
 use coordinode_core::budget::{BudgetStop, CancelFlag};
 use coordinode_core::graph::edge::{
@@ -11,6 +13,7 @@ use coordinode_core::index::identity::GenerationId;
 use coordinode_core::txn::sought::{
     Crossing, SoughtCondition, SoughtElement, SoughtHop, SoughtPart, SoughtPath, SoughtRelationship,
 };
+use coordinode_core::txn::timestamp::TimestampOracle;
 use tempfile::TempDir;
 
 use super::*;
@@ -21,16 +24,19 @@ use crate::error::StorageError;
 
 const DEFINITION: &[u8] = b"schema:idx:00000001";
 
-fn engine() -> (StorageEngine, TempDir) {
-    let dir = TempDir::new().expect("tempdir");
-    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+fn config(dir: &TempDir) -> StorageConfig {
+    StorageConfig::with_endpoints(vec![EndpointConfig::new(
         "default",
         dir.path(),
         Media::Hdd,
         Durability::Durable,
         Tier::Warm,
-    )]);
-    (StorageEngine::open(&config).expect("open"), dir)
+    )])
+}
+
+fn engine() -> (StorageEngine, TempDir) {
+    let dir = TempDir::new().expect("tempdir");
+    (StorageEngine::open(&config(&dir)).expect("open"), dir)
 }
 
 fn text(value: &str) -> Value {
@@ -806,7 +812,7 @@ fn a_relationship_between_nodes_in_hand_is_looked_up() {
 }
 
 /// A relationship taken away again completes nothing, and one added in a
-/// batch, or folded into its list by the store, does.
+/// batch does.
 #[test]
 fn a_relationship_is_judged_as_it_stands() {
     let sought = a_to_b(related(&["R"], Crossing::Along, &[]));
@@ -823,9 +829,62 @@ fn a_relationship_is_judged_as_it_stands() {
     merge(&forward, &encode_add_batch(&[5, 2]));
     merge(&reverse, &encode_add(1));
     assert_eq!(unseen_path(&engine, &sought, view), Some(1));
-    engine.persist().expect("flush");
-    engine.major_compact(Partition::Adj).expect("compact");
-    assert_eq!(unseen_path(&engine, &sought, view), Some(1), "folded");
+}
+
+/// A view held as a transaction holds its own, with no history kept besides:
+/// a relationship committed past it is still told to be new once the store
+/// has compacted its lists. That the relationship is there would not tell
+/// that: it stays there when the view is let go, and the bound the store
+/// keeps commits apart from moves past it.
+#[test]
+fn a_held_view_tells_a_relationship_is_new_after_a_compaction() {
+    let dir = TempDir::new().expect("tempdir");
+    let engine = StorageEngine::open_with_oracle(&config(&dir), Arc::new(TimestampOracle::new()))
+        .expect("open");
+    engine.set_retention_window(Duration::ZERO);
+    write(&engine, 1, &["A"], &[]);
+    write(&engine, 2, &["B"], &[]);
+    let (view, held) = engine.pin_snapshot();
+    link(&engine, "R", 1, 2);
+    let (forward, _) = lists("R", 1, 2);
+    let is_there = || {
+        let list = engine.get(Partition::Adj, &forward).expect("read");
+        crate::engine::claims::evaluate::decode_posting(&list.expect("the list"))
+            .expect("decode")
+            .contains(2)
+    };
+    let compact = || {
+        engine.persist().expect("flush");
+        engine.major_compact(Partition::Adj).expect("compact");
+    };
+
+    compact();
+    assert!(engine.gc_watermark() <= view, "the view is held");
+    assert!(is_there());
+    assert!(
+        engine
+            .may_have_changed_since(Partition::Adj, view)
+            .expect("the highest write")
+    );
+    let only = || Bound::Included(forward.clone());
+    let added = engine
+        .adjacency_added_since((only(), only()), view, None)
+        .expect("the changes");
+    let added: Vec<_> = added
+        .iter()
+        .map(|a| (&a.members[..], a.commit_ts))
+        .collect();
+    assert!(
+        matches!(added[..], [(&[2], commit_ts)] if commit_ts >= view),
+        "{added:?}"
+    );
+    let sought = a_to_b(related(&["R"], Crossing::Along, &[]));
+    assert_eq!(unseen_path(&engine, &sought, view), Some(1));
+
+    drop(held);
+    compact();
+    assert!(engine.gc_watermark() > view, "nothing holds it");
+    assert!(is_there());
 }
 
 /// What is read to decide is the statement's: its cancellation stops the
@@ -861,6 +920,104 @@ fn the_search_is_paid_for_by_the_statement() {
     let enough = QueryBudget::new(64 << 20);
     assert_eq!(search(&enough).expect("decide"), None);
     assert_eq!(enough.memory_used(), 0, "given back");
+}
+
+/// The properties of a relationship are paid for before they are decoded,
+/// wherever they are read: asked for by value, to tell the relationships of a
+/// pair apart, and by a condition. The record ends in a value of no kind, so
+/// a refusal over memory is one that came before decoding it.
+#[test]
+fn properties_of_a_relationship_are_paid_for_before_they_are_decoded() {
+    const WEIGHT: u32 = 7;
+    const LARGE: usize = 1 << 20;
+    let weighing = || related(&["R"], Crossing::Along, &[("w", WEIGHT, Value::Int(1))]);
+    let to_b = |relationship| (relationship, 1..=1, pattern(&["B"], &[]));
+    let weighs = SoughtCondition::new(SoughtPart::Relationship(0), Vec::new(), 0, |candidate| {
+        Ok(matches!(
+            candidate.elements,
+            [Some(SoughtElement::Relationship(crossed))]
+                if crossed.stored.iter().any(|(_, value)| *value == Value::Int(1))
+        ))
+    });
+    let by_condition = path_where(
+        pattern(&["A"], &[]),
+        vec![to_b(related(&["R"], Crossing::Along, &[]))],
+        vec![weighs],
+    );
+    // Two hops of one type need to know its relationships from each other.
+    let told_apart = path(
+        pattern(&["A"], &[]),
+        vec![to_b(weighing()), to_b(weighing())],
+    );
+    let large = Value::String("x".repeat(LARGE));
+    let whole = encode_edge_props(&[(1, large), (WEIGHT, Value::Int(1)), (9, Value::Null)])
+        .expect("encode");
+    let mut broken = whole.clone();
+    let kind = broken.len() - b"Null".len();
+    broken[kind..].copy_from_slice(b"Nope");
+
+    for (name, sought) in [
+        ("by value", a_to_b(weighing())),
+        ("told apart", told_apart),
+        ("by a condition", by_condition),
+    ] {
+        let several = name == "told apart";
+        let (engine, _dir) = engine();
+        super::super::tests::define(&engine, "R", several, false);
+        write(&engine, 1, &["A"], &[]);
+        write(&engine, 2, &["B"], &[]);
+        let key = if several {
+            encode_discriminated_edgeprop_key("R", node(1), node(2), &text("x")).expect("a key")
+        } else {
+            encode_edgeprop_key("R", node(1), node(2))
+        };
+        let store = |record: &[u8]| {
+            engine
+                .put(Partition::EdgeProp, &key, record)
+                .expect("the record");
+        };
+        store(&broken);
+        if several {
+            // All there before: the way along both starts at a node written
+            // since.
+            link(&engine, "R", 1, 2);
+            write(&engine, 3, &["B"], &[]);
+            link(&engine, "R", 2, 3);
+            let next = encode_discriminated_edgeprop_key("R", node(2), node(3), &text("x"));
+            let one = encode_edge_props(&[(WEIGHT, Value::Int(1))]).expect("encode");
+            engine
+                .put(Partition::EdgeProp, &next.expect("a key"), &one)
+                .expect("the next one");
+        }
+        let view = engine.snapshot();
+        if several {
+            write(&engine, 2, &["B"], &[("n", Value::Int(1))]);
+        } else {
+            link(&engine, "R", 1, 2);
+        }
+        let sought = [sought];
+        let search = |budget: &QueryBudget| {
+            let found = committed_since(&engine, &sought, view, &BTreeMap::new(), Some(budget));
+            assert_eq!(budget.memory_used(), 0, "{name}: given back");
+            found
+        };
+
+        let small = search(&QueryBudget::new(LARGE as u64 / 2));
+        assert!(
+            matches!(small, Err(StorageError::Budget(BudgetStop::Memory { .. }))),
+            "{name}: {small:?}"
+        );
+        let decoded = search(&QueryBudget::new(64 << 20));
+        assert!(
+            matches!(decoded, Err(StorageError::Serialization(_))),
+            "{name}: {decoded:?}"
+        );
+
+        store(&whole);
+        let enough = QueryBudget::new(64 << 20);
+        assert!(search(&enough).expect(name).is_some(), "{name}");
+        assert!(enough.memory_peak() >= LARGE as u64, "{name}: paid for");
+    }
 }
 
 /// A property the statement knew no id of, bound and written by the commit it
