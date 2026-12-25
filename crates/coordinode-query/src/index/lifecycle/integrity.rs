@@ -763,6 +763,10 @@ impl IndexBuildService {
         {
             let mut checks = self.shared.checks.lock();
             loop {
+                #[cfg(any(test, feature = "test-hooks"))]
+                if matches!(checks.get(&generation), Some(CheckSlot::Running)) {
+                    super::on_operation_wait();
+                }
                 match checks.get(&generation) {
                     Some(CheckSlot::Done(outcome)) => return Ok(Some(outcome.clone())),
                     Some(CheckSlot::Running) => {}

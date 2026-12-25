@@ -10,6 +10,8 @@ use coordinode_core::graph::edge::{
 use coordinode_core::graph::node::NodeRecord;
 use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
 
+mod check_wait;
+
 /// Lower a cypher test expression into the neutral IR carried by `Filter`,
 /// `NodeScan`, `Traverse`, and `IndexScan` operator fields.
 fn nx(e: crate::cypher::ast::Expr) -> crate::plan::expr::Expr {
