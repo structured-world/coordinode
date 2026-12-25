@@ -24,12 +24,17 @@ pub(crate) struct TestEnv {
     after_catalog: parking_lot::Mutex<Option<AfterCatalog>>,
     /// Catalog commits that landed.
     catalog_commits: std::sync::atomic::AtomicUsize,
+    before_move: parking_lot::Mutex<Option<BeforeMove>>,
     _dir: Option<tempfile::TempDir>,
 }
 
 /// Run after each catalog commit, on the committing thread, until it
 /// returns `true`.
 type AfterCatalog = Box<dyn FnMut(&StorageEngine) -> bool + Send>;
+
+/// Run as a mover opens each transaction, on its thread, until it returns
+/// `true`.
+type BeforeMove = Box<dyn FnMut() -> bool + Send>;
 
 /// Backfill pages held before they commit, once a number of them has.
 #[derive(Default)]
@@ -84,6 +89,7 @@ impl TestEnv {
             hold: PageHold::default(),
             after_catalog: parking_lot::Mutex::new(None),
             catalog_commits: std::sync::atomic::AtomicUsize::new(0),
+            before_move: parking_lot::Mutex::new(None),
             _dir: Some(dir),
         })
     }
@@ -102,6 +108,7 @@ impl TestEnv {
             hold: PageHold::default(),
             after_catalog: parking_lot::Mutex::new(None),
             catalog_commits: std::sync::atomic::AtomicUsize::new(0),
+            before_move: parking_lot::Mutex::new(None),
             _dir: None,
         })
     }
@@ -135,6 +142,13 @@ impl TestEnv {
         hook: impl FnMut(&StorageEngine) -> bool + Send + 'static,
     ) {
         *self.after_catalog.lock() = Some(Box::new(hook));
+    }
+
+    /// Run `hook` as a mover of this member asks for the oracle to open its
+    /// transaction with, before its view is taken, until it returns `true`:
+    /// the second run finds the first move given up.
+    pub(crate) fn before_moves(&self, hook: impl FnMut() -> bool + Send + 'static) {
+        *self.before_move.lock() = Some(Box::new(hook));
     }
 
     /// Catalog commits of this member that landed so far.
@@ -210,6 +224,13 @@ impl BuildEnvironment for TestEnv {
     }
 
     fn oracle(&self) -> Option<&TimestampOracle> {
+        // Taken out while it runs, as the hook after a catalog commit is.
+        let hook = self.before_move.lock().take();
+        if let Some(mut hook) = hook
+            && !hook()
+        {
+            *self.before_move.lock() = Some(hook);
+        }
         self.oracle.as_deref()
     }
 

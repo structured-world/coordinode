@@ -1579,6 +1579,133 @@ fn a_certification_leaves_its_seat_before_its_parts_are_folded() {
     builds.shutdown();
 }
 
+/// A certification whose last move meets its label's binding ahead of the
+/// revision it names, as while the commit writing both is being applied,
+/// makes the move again and ends as it was asked to: its candidate goes in
+/// force once, on that revision, with nothing published anew.
+/// Bug prevented: the conflict of the unfinished read ended the
+/// certification as failed, with its candidate left in the schema.
+// A commit half applied is written as the store's records: no store writes one.
+#[allow(clippy::disallowed_types)]
+#[test]
+fn a_certification_outlasts_a_commit_still_being_applied() {
+    use coordinode_core::schema::definition::{
+        LabelCandidate, LabelSchema, SchemaMode, encode_label_current_revision_key,
+        encode_label_schema_key,
+    };
+    use coordinode_core::schema::label_id::LabelBinding;
+    use coordinode_modality::{LabelCertificationRecord, LocalSchemaStore, SchemaStore as _};
+    use coordinode_storage::engine::partition::Partition;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    let env = env();
+    let store = LocalIndexStore::new(&env.engine);
+    let schemas = LocalSchemaStore::new(&env.engine);
+    env.label_id("Task");
+    let mut txn = env.begin();
+    let operation = store.allocate_generation_txn(&mut txn).expect("operation");
+    let mut published = LabelSchema::new_node_id("Task");
+    published.set_mode(SchemaMode::Flexible);
+    published.schema_revision = 1;
+    published.set_candidate(LabelCandidate {
+        properties: std::collections::BTreeMap::new(),
+        mode: SchemaMode::Strict,
+        implies: None,
+        operation,
+    });
+    schemas
+        .publish_candidate_txn(&mut txn, &published)
+        .expect("publish the candidate");
+    store
+        .put_certification_txn(
+            &mut txn,
+            &LabelCertificationRecord::accepted(operation, vec!["Task".to_string()]),
+            None,
+        )
+        .expect("accept the certification");
+    commit(&mut txn).expect("commit the change");
+    drop(txn);
+
+    // Between the proof and the last move, another commit begins to apply:
+    // the binding names revision 2, whose body follows once the first move
+    // was given up.
+    let moves = Arc::new(AtomicUsize::new(0));
+    let landed = Arc::new(AtomicUsize::new(0));
+    let (applying, seen, landed_before) =
+        (Arc::clone(&env), Arc::clone(&moves), Arc::clone(&landed));
+    let mut next = published.clone();
+    next.schema_revision = 2;
+    *AFTER_PROOF.lock() = Some(Box::new(move || {
+        let mut held = Some(Held::start(&applying));
+        let pointer = encode_label_current_revision_key("Task");
+        let stored = applying
+            .engine
+            .get(Partition::Schema, &pointer)
+            .expect("read")
+            .expect("bound");
+        let binding = LabelBinding {
+            revision: 2,
+            ..LabelBinding::decode(&stored).expect("a binding")
+        };
+        applying
+            .engine
+            .put(Partition::Schema, &pointer, &binding.encode())
+            .expect("the binding");
+        landed_before.store(applying.catalog_commits(), Ordering::Release);
+        let member = Arc::downgrade(&applying);
+        applying.before_moves(move || {
+            if seen.fetch_add(1, Ordering::AcqRel) == 0 {
+                return false;
+            }
+            let member = member.upgrade().expect("the member runs the move");
+            assert_eq!(
+                member.catalog_commits(),
+                landed_before.load(Ordering::Acquire),
+                "the first move landed"
+            );
+            member
+                .engine
+                .put(
+                    Partition::Schema,
+                    &encode_label_schema_key(binding.id, 2),
+                    &next.to_msgpack().expect("encode"),
+                )
+                .expect("the body");
+            held.take().expect("still applying").end();
+            true
+        });
+    }));
+
+    let builds = service(&env);
+    builds.submit_certification(operation).expect("submit");
+    let concluded = builds
+        .wait(operation, Some(Duration::from_secs(20)))
+        .expect("wait");
+    assert!(
+        matches!(concluded, Some(IndexBuildOutcome::Published { .. })),
+        "{concluded:?}"
+    );
+    assert!(
+        moves.load(Ordering::Acquire) >= 2,
+        "the move was made again"
+    );
+    assert_eq!(
+        env.catalog_commits(),
+        landed.load(Ordering::Acquire) + 1,
+        "one move landed"
+    );
+    let in_force = schemas.load_label("Task").expect("read").expect("declared");
+    assert_eq!(in_force.schema_revision, 3, "on the revision being applied");
+    assert_eq!(in_force.mode, SchemaMode::Strict);
+    assert!(in_force.candidate().is_none());
+    let (record, _) = store
+        .load_certification(operation)
+        .expect("load")
+        .expect("the certification");
+    assert_eq!(record.state, BuildState::Published);
+    builds.shutdown();
+}
+
 /// A cancellation whose parts a commit in flight holds back past the
 /// configured wait says they are not folded, with the change cancelled and
 /// its parts whole; they are folded once the commit ends.
