@@ -95,6 +95,56 @@ fn a_malformed_document_is_refused() {
     }
 }
 
+/// Byte 0xc1 begins no MessagePack value: a document with it where a value
+/// begins, itself or inside an array, a map or beside a payload, is refused
+/// and not read as null.
+#[test]
+fn a_document_with_the_never_used_marker_is_refused() {
+    for bytes in NEVER_USED_AS_A_MARKER {
+        let refused = from_proto(PropertyValue {
+            value: Some(property_value::Value::DocumentValue(bytes.to_vec())),
+        });
+        assert!(
+            matches!(refused, Err(ClientError::UnexpectedAnswer(_))),
+            "{bytes:02x?}: {refused:?}"
+        );
+    }
+}
+
+/// 0xc1 as a value begins: alone, in an array, as a map's value and key, and
+/// after a binary payload that holds the same byte.
+const NEVER_USED_AS_A_MARKER: [&[u8]; 5] = [
+    &[0xc1],
+    &[0x92, 0x01, 0xc1],
+    &[0x81, 0xa1, b'k', 0xc1],
+    &[0x81, 0xc1, 0x01],
+    &[0x92, 0xc4, 0x01, 0xc1, 0xc1],
+];
+
+/// The byte 0xc1 inside a value is data: of a binary, a number, an
+/// extension's type and body, a string that is no UTF-8, or a length.
+#[test]
+fn the_byte_0xc1_inside_a_value_is_kept() {
+    let held = rmpv::Value::Array(vec![
+        rmpv::Value::Binary(vec![0xc1, 0x00, 0xc1]),
+        rmpv::Value::Binary(vec![7; 0xc1]),
+        rmpv::Value::from(0xc1u8),
+        rmpv::Value::from(0xc1c1_c1c1_c1c1_c1c1_u64),
+        rmpv::Value::Ext(-63, vec![0xc1; 3]),
+        rmpv::Value::Nil,
+    ]);
+    let sent = to_proto(Value::Document(held.clone()));
+    assert_eq!(from_proto(sent).expect("a document"), Value::Document(held));
+
+    let not_utf8 = from_proto(PropertyValue {
+        value: Some(property_value::Value::DocumentValue(vec![0xa1, 0xc1])),
+    });
+    let Ok(Value::Document(rmpv::Value::String(text))) = &not_utf8 else {
+        unreachable!("a string that is no UTF-8 stays a string: {not_utf8:?}");
+    };
+    assert_eq!(text.as_bytes(), [0xc1]);
+}
+
 /// The value that identifies a path's relationship travels in its own type,
 /// and an empty one stays apart from none.
 #[test]

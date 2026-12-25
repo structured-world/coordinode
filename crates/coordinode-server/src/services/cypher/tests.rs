@@ -1815,7 +1815,19 @@ fn a_malformed_document_parameter_is_an_invalid_field() {
             },
         )),
     };
-    for pv in [malformed(vec![0x92, 0x01]), malformed(Vec::new()), nested] {
+    // Byte 0xc1 begins no value: alone, in an array, as a map's value and
+    // key, and after a binary payload holding the same byte.
+    let never_used = [
+        vec![0xc1],
+        vec![0x92, 0x01, 0xc1],
+        vec![0x81, 0xa1, b'k', 0xc1],
+        vec![0x81, 0xc1, 0x01],
+        vec![0x92, 0xc4, 0x01, 0xc1, 0xc1],
+    ];
+    for pv in [malformed(vec![0x92, 0x01]), malformed(Vec::new()), nested]
+        .into_iter()
+        .chain(never_used.map(malformed))
+    {
         let params = std::collections::HashMap::from([
             (
                 "ok".to_owned(),
@@ -1831,6 +1843,31 @@ fn a_malformed_document_parameter_is_an_invalid_field() {
         assert_eq!(info.reason, "INVALID_FIELD");
         assert_eq!(info.metadata["field"], "parameters.doc");
     }
+}
+
+/// The byte 0xc1 inside a value is data: of a binary, a number, an
+/// extension's type and body, a string that is no UTF-8, or a length.
+#[test]
+fn a_document_parameter_keeps_the_byte_0xc1_inside_its_values() {
+    let held = Value::Document(rmpv::Value::Array(vec![
+        rmpv::Value::Binary(vec![0xc1, 0x00, 0xc1]),
+        rmpv::Value::Binary(vec![7; 0xc1]),
+        rmpv::Value::from(0xc1u8),
+        rmpv::Value::from(0xc1c1_c1c1_c1c1_c1c1_u64),
+        rmpv::Value::Ext(-63, vec![0xc1; 3]),
+        rmpv::Value::Nil,
+    ]));
+    assert_eq!(proto_to_value(&value_to_proto(&held)), Ok(held));
+
+    let not_utf8 = proto_to_value(&common::PropertyValue {
+        value: Some(common::property_value::Value::DocumentValue(vec![
+            0xa1, 0xc1,
+        ])),
+    });
+    let Ok(Value::Document(rmpv::Value::String(text))) = &not_utf8 else {
+        unreachable!("a string that is no UTF-8 stays a string: {not_utf8:?}");
+    };
+    assert_eq!(text.as_bytes(), [0xc1]);
 }
 
 // --- Causal consistency tests ---
