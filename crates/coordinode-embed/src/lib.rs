@@ -67,9 +67,9 @@ pub use db::{
     AccessChange, AccessRefusal, ActingContext, AdmittedRun, AfterCommitDispatchReport,
     CallPurpose, CatalogOptions, ConstraintDeclaration, DEFAULT_VECTOR_BUILD_WAIT, Database,
     DatabaseError, Disposition, EdgeTypeDeclaration, GranteeName, Intent, LabelConstraint,
-    LabelDeclaration, MAX_SCHEMA_PACKAGE_DECLARATIONS, MissingRight, NamespaceRole,
+    LabelDeclaration, LentFor, MAX_SCHEMA_PACKAGE_DECLARATIONS, MissingRight, NamespaceRole,
     PackageConstraint, PeerFailure, Principal, PrincipalId, PublishOptions, PublishedObject,
-    ReadFenceFailure, Readiness, ResumedIndexBuilds, SchemaPackage, SchemaPublication,
+    ReadFenceFailure, Readiness, ResumedIndexBuilds, SchemaCalls, SchemaPackage, SchemaPublication,
     SchemaReadiness, StatementTraits, StorageFailure, TransactionEnd, TransactionId,
     TransactionOptions, TriggerDispatchConfig,
 };

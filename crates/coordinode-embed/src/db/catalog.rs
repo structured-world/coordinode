@@ -18,7 +18,8 @@ use coordinode_query::executor::runner::{CatalogObject, ExecutionError};
 use coordinode_query::index::GenerationId;
 use coordinode_query::planner::logical::{LogicalOp, LogicalPlan};
 
-use super::package::{Declarations, Existing};
+use super::package::{Declarations, Existing, SchemaPublication};
+use super::schema_calls::SchemaCalls;
 use super::{AdmittedRun, Database, DatabaseError, HandBack, QuerySession, Statement, TxnMode};
 
 /// A constraint to create, as `CREATE CONSTRAINT` declares one.
@@ -105,8 +106,7 @@ impl Database {
         schema: LabelSchema,
         options: &CatalogOptions,
     ) -> Result<u64, DatabaseError> {
-        let principal = self.statement_principal(options.actor.as_ref())?;
-        self.publish_label_definition(principal, schema, Existing::Refuse)
+        SchemaCalls::on(self).define_label(schema, options)
     }
 
     /// Define label `schema`, or replace the type facts of its definition.
@@ -121,47 +121,22 @@ impl Database {
     /// cannot hold under it; stored nodes of the label break it; or the
     /// catalog could not be written.
     pub fn create_label_schema(&self, schema: LabelSchema) -> Result<u64, DatabaseError> {
-        self.publish_label_definition(None, schema, Existing::Replace)
+        SchemaCalls::on(self).publish_label_definition(None, schema, Existing::Replace)
     }
 
-    /// Publish one label definition through the package core, in one
-    /// catalog transaction that reads the label's current definition, so a
-    /// constraint created or dropped concurrently is neither lost nor
-    /// brought back: that transaction's commit refuses this one instead. A
-    /// definition equal to the current one changes nothing: no revision, no
-    /// commit, no pass over the label's nodes.
-    fn publish_label_definition(
+    /// What the definition of `name` published as `published`, whose proof
+    /// `operation` came to `outcome`, answers: the revision in force.
+    pub(super) fn concluded_definition(
         &self,
-        principal: Option<coordinode_core::access::PrincipalId>,
-        schema: LabelSchema,
-        existing: Existing,
+        name: &str,
+        published: &SchemaPublication,
+        operation: GenerationId,
+        outcome: Option<coordinode_query::index::IndexBuildOutcome>,
     ) -> Result<u64, DatabaseError> {
-        check_label_declaration(&schema)?;
-        let name = schema.name.clone();
-        // One end for all the call waits for: the fold of an earlier change
-        // it overlaps, then its own proof.
-        let until = self.index_builds.statement_deadline()?;
-        let published = self.publish_declarations(
-            Declarations {
-                principal,
-                labels: vec![(schema, existing)],
-                ..Declarations::default()
-            },
-            Some(until),
-        )?;
-        let Some(operation) = published.objects.first().and_then(|o| o.operation) else {
-            return Ok(only_revision(&published));
-        };
-        // Facts that could refuse a stored node are put in force by their
-        // proof; the call waits for it as a statement waits for a build.
         use coordinode_query::index::{BuildError, IndexBuildOutcome};
-        match self.index_builds.wait_until(operation, Some(until))? {
+        match outcome {
             Some(IndexBuildOutcome::Published { .. }) => {
-                if self.write_concern.journal
-                    == coordinode_core::txn::write_concern::Journal::Journal
-                {
-                    self.engine.sync_applied()?;
-                }
+                self.sync_concluded()?;
                 // The proof's conclusion, the activation and the name's
                 // binding history commit together: the revision this
                 // publication put in force is the one the name was bound to
@@ -182,7 +157,7 @@ impl Database {
                     )?
                     .ok_or_else(|| broken("its certification has no record"))?;
                 let revision = LocalSchemaStore::new(&self.engine)
-                    .binding_written_by(&name, concluded)
+                    .binding_written_by(name, concluded)
                     .map_err(ExecutionError::from)?
                     .map(|binding| binding.declared_revision())
                     .filter(|&revision| revision != 0)
@@ -206,7 +181,7 @@ impl Database {
             ))),
             // Outwaited: published as a candidate, still being proved, with
             // the facts in force before still in force.
-            None => Ok(only_revision(&published)),
+            None => Ok(only_revision(published)),
         }
     }
 
@@ -233,10 +208,9 @@ impl Database {
         schema: EdgeTypeSchema,
         options: &CatalogOptions,
     ) -> Result<u64, DatabaseError> {
-        let principal = self.statement_principal(options.actor.as_ref())?;
-        let published = self.publish_declarations(
-            Declarations {
-                principal,
+        let published = SchemaCalls::on(self).publish(
+            &Declarations {
+                actor: options.actor.clone(),
                 edge_types: vec![(schema, Existing::Refuse)],
                 ..Declarations::default()
             },
@@ -257,8 +231,8 @@ impl Database {
     /// properties no longer fit the discriminator it was resolved to, or the
     /// catalog could not be written.
     pub fn create_edge_type_schema(&self, schema: EdgeTypeSchema) -> Result<u64, DatabaseError> {
-        let published = self.publish_declarations(
-            Declarations {
+        let published = SchemaCalls::on(self).publish(
+            &Declarations {
                 edge_types: vec![(schema, Existing::Replace)],
                 ..Declarations::default()
             },
@@ -577,7 +551,7 @@ fn dropped(rows: &[coordinode_query::executor::row::Row]) -> bool {
 }
 
 /// The revision of the one object a single-object call published.
-fn only_revision(published: &super::SchemaPublication) -> u64 {
+pub(super) fn only_revision(published: &super::SchemaPublication) -> u64 {
     published.objects.first().map_or(0, |o| o.revision)
 }
 

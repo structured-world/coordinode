@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use coordinode_core::budget::QueryBudget;
+use coordinode_core::budget::{BudgetStop, QueryBudget, Thrown};
 use coordinode_modality::{LocalIndexStore, PartState, SelectionPart, StoreError};
 
 use super::{Shared, panic_message};
@@ -46,10 +46,29 @@ impl FoldRequests {
         self.moved.notify_all();
     }
 
+    /// [`Self::signal`] for a caller that does not hold the state.
+    pub(super) fn moved_on(&self) {
+        self.signal(&mut self.state.lock());
+    }
+
     /// Have every waiter look again at the parts left.
     fn signal(&self, state: &mut State) {
         state.progress += 1;
         self.moved.notify_all();
+    }
+}
+
+/// Wakes the waiters of a fold when the call one of them waits for is
+/// cancelled: that one ends its wait, the others look again and go on. Weak:
+/// a switch its caller keeps does not keep the service, and with it the
+/// storage, open.
+struct WakeOnCancel(std::sync::Weak<Shared>);
+
+impl std::task::Wake for WakeOnCancel {
+    fn wake(self: Arc<Self>) {
+        if let Some(shared) = self.0.upgrade() {
+            shared.folding.moved_on();
+        }
     }
 }
 
@@ -91,19 +110,31 @@ impl Shared {
     ///
     /// # Errors
     ///
-    /// The index catalog could not be read.
+    /// [`BudgetStop::Cancelled`] once `cancelled` resolves, the fold going
+    /// on; the index catalog could not be read.
     pub(super) fn await_parts_folded(
         self: &Arc<Self>,
         awaited: &dyn Fn(&SelectionPart) -> bool,
         until: Instant,
+        mut cancelled: Option<Thrown<'_>>,
     ) -> Result<Option<String>, StoreError> {
+        let waker = std::task::Waker::from(Arc::new(WakeOnCancel(Arc::downgrade(self))));
+        let mut cx = std::task::Context::from_waker(&waker);
         let store = LocalIndexStore::new(self.env.engine());
         let page_bytes = self.config.read().maintenance_page_bytes;
         let mut requested = false;
+        // Whether the parts were read again for progress met past `until`.
+        let mut reread_late = false;
         loop {
-            // Both before the parts are read: a part dropped after the read
-            // has moved the progress, and one dropped by the deadline is seen.
+            // All before the parts are read: a part dropped after the read
+            // has moved the progress, one dropped by the deadline is seen,
+            // and a cancellation after the look at it moves the progress.
             let seen = self.folding.state.lock().progress;
+            if let Some(thrown) = cancelled.as_mut()
+                && std::future::Future::poll(std::pin::Pin::new(thrown), &mut cx).is_ready()
+            {
+                return Err(StoreError::Budget(BudgetStop::Cancelled));
+            }
             let late = Instant::now() >= until;
             let left = store.definitions_with_part(
                 |p| p.state != PartState::Proposed && awaited(p),
@@ -123,11 +154,15 @@ impl Shared {
             if self.stopping.load(core::sync::atomic::Ordering::Acquire) {
                 return Ok(Some(STOPPING.into()));
             }
+            // Moved while the parts were read, so what was read may be gone.
+            // Past `until` they are read once more, not for as long as the
+            // fold keeps moving on parts nobody here waits for.
+            if state.progress != seen && !reread_late {
+                reread_late = late;
+                continue;
+            }
             if late {
                 return Ok(Some("the fold goes on in the background".into()));
-            }
-            if state.progress != seen {
-                continue;
             }
             if !state.running {
                 // The pass asked for is over, and the parts were read after it.
@@ -135,6 +170,10 @@ impl Shared {
                     "the fold ended with parts concluded since".into()
                 })));
             }
+            // Under the lock every signal takes: whoever the hook tells moves
+            // nothing before this waiter is parked.
+            #[cfg(any(test, feature = "test-hooks"))]
+            super::on_fold_wait();
             coordinode_core::blocking::may_block(|| {
                 self.folding.moved.wait_until(&mut state, until)
             });
@@ -171,7 +210,7 @@ impl Shared {
             oracle: env.oracle(),
             stop: Some(&self.stopping),
             registry: Some(env.registry()),
-            dropped: Some(&|| self.folding.signal(&mut self.folding.state.lock())),
+            dropped: Some(&|| self.folding.moved_on()),
             page: config.fold_page,
             page_bytes: config.maintenance_page_bytes,
         }

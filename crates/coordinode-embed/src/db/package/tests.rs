@@ -1943,8 +1943,12 @@ fn a_publication_waits_for_the_fold_it_overlaps() {
         }],
         ..SchemaPackage::default()
     };
+    let (parked, waits) = channel();
+    *coordinode_query::index::lifecycle::ON_FOLD_WAIT.lock() =
+        Some(Box::new(move || parked.send(()).unwrap_or_default()));
     let published = std::thread::scope(|scope| {
         let publishing = scope.spawn(|| db.publish_schema_as(change.clone(), &descriptor));
+        waits.recv_timeout(WAIT).expect("it waits");
         db.publish_schema(package()).expect("shares nothing");
         end.send(()).expect("the commit is in flight");
         publishing.join().expect("the publication ends")

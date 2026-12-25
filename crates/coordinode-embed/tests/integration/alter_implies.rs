@@ -355,6 +355,17 @@ impl Held {
     }
 }
 
+/// Told when the next change to wait for a fold has parked.
+fn next_fold_wait() -> std::sync::mpsc::Receiver<()> {
+    let (parked, waits) = std::sync::mpsc::channel();
+    *coordinode_query::index::lifecycle::ON_FOLD_WAIT.lock() =
+        Some(Box::new(move || parked.send(()).unwrap_or_default()));
+    waits
+}
+
+/// How long a test waits for a change to park before it fails.
+const PARKS_WITHIN: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Run `query` on a handle other statements use at the same time.
 fn run(
     db: &Database,
@@ -383,9 +394,11 @@ fn a_change_waits_for_the_fold_it_overlaps() {
             db.execute_cypher(setup).expect(setup);
         }
         let held = Held::under(&db, "ALTER NODE TYPE Task SET IMPLIES (Thing)");
+        let waits = next_fold_wait();
 
         let changed = std::thread::scope(|scope| {
             let waiting = scope.spawn(|| run(&db, second));
+            waits.recv_timeout(PARKS_WITHIN).expect("it waits");
             run(&db, "CREATE NODE TYPE Unrelated WITH (note: STRING)")
                 .expect("a change that shares nothing");
             assert!(!folded(&db), "the fold is still held back");
@@ -430,6 +443,62 @@ fn a_change_outwaiting_the_fold_it_overlaps_is_refused() {
     db.set_index_build_config(config);
     db.execute_cypher("ALTER NODE TYPE Chore SET IMPLIES (Thing)")
         .expect("made once the fold went through");
+}
+
+/// A change cancelled, or out of its own time, while it waits for a fold ends
+/// there, the fold still held back, and is not made when the fold goes
+/// through.
+/// Bug prevented: the wait took only the configured one into account, and the
+/// change was made for a caller that had given it up.
+#[test]
+fn a_change_given_up_while_it_waits_is_not_made() {
+    use coordinode_core::budget::{BudgetStop, CancelFlag};
+    use coordinode_embed::DatabaseError;
+
+    for ends in [BudgetStop::Cancelled, BudgetStop::Deadline] {
+        let mut db = things();
+        db.execute_cypher("CREATE NODE TYPE Chore WITH (title: STRING)")
+            .expect("type");
+        let held = Held::under(&db, "ALTER NODE TYPE Task SET IMPLIES (Thing)");
+        let waits = next_fold_wait();
+        let cancel = CancelFlag::new();
+        let options = coordinode_embed::db::StatementOptions {
+            cancel: Some(cancel.clone()),
+            deadline: (ends == BudgetStop::Deadline)
+                .then(|| std::time::Instant::now() + std::time::Duration::from_secs(1)),
+            ..Default::default()
+        };
+
+        let answered = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                db.execute_cypher_shared_with(
+                    "ALTER NODE TYPE Chore SET IMPLIES (Thing)",
+                    None,
+                    None,
+                    &options,
+                )
+            });
+            waits.recv_timeout(PARKS_WITHIN).expect("it waits");
+            if ends == BudgetStop::Cancelled {
+                cancel.cancel();
+            }
+            waiting.join().expect("the statement ends")
+        });
+        assert!(
+            matches!(&answered, Err(DatabaseError::Budget(stop)) if *stop == ends),
+            "{ends:?}: {answered:?}"
+        );
+        assert!(!folded(&db), "{ends:?}: it ended before the fold");
+
+        held.end();
+        await_folded(&db);
+        let schemas = db.label_schemas().expect("schemas");
+        let chore = schemas.iter().find(|s| s.name == "Chore").expect("Chore");
+        assert!(
+            chore.implies().is_empty() && chore.candidate().is_none(),
+            "{ends:?}: {chore:?}"
+        );
+    }
 }
 
 /// A change overlapping one that is still being proved is refused at once:

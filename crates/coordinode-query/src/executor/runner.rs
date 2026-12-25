@@ -24694,8 +24694,13 @@ fn execute_alter_node_type_implies(
         }
     }
     // One end for all the statement waits for: the fold of an earlier change
-    // it overlaps, then its own proof.
-    let until = builds.statement_deadline()?;
+    // it overlaps, then its own proof; no later than the statement's own.
+    let waits_end = builds.statement_deadline()?;
+    let until = ctx
+        .budget
+        .time_left()
+        .and_then(|left| std::time::Instant::now().checked_add(left))
+        .map_or(waits_end, |end| end.min(waits_end));
     // The labels it comes to imply are bound before the admission reads them.
     for implied in &wanted {
         ctx.bind_label(implied)?;
@@ -24708,6 +24713,9 @@ fn execute_alter_node_type_implies(
     // an earlier change this one follows, and inside an interactive
     // transaction it does not move.
     let (next, affected, operation) = loop {
+        // Every attempt: the statement may have been cancelled, or its time
+        // may have run out, while the one before waited.
+        ctx.budget.check()?;
         let mut unchanged = None;
         let mut staged = None;
         let committed = ctx.commit_catalog_change_at(CatalogSync::AtAnswer, |txn| {
@@ -24786,7 +24794,15 @@ fn execute_alter_node_type_implies(
             }
             // Nothing of the attempt is left: its transaction ended with the
             // refusal, and the next one reads the catalog anew.
-            (Err(refused), _) => builds.outwait_fold(refused, until)?,
+            (Err(refused), _) => {
+                if let Err(refused) =
+                    builds.outwait_fold(refused, until, Some(ctx.budget.cancelled()))
+                {
+                    // The statement's own end, when that ended the wait.
+                    ctx.budget.check()?;
+                    return Err(refused);
+                }
+            }
         }
     };
     // This member's writers maintain the lookup and the indexes as they now

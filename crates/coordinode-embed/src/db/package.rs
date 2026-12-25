@@ -12,26 +12,27 @@
 
 use core::time::Duration;
 use std::collections::BTreeMap;
-use std::time::Instant;
 
 use coordinode_core::access::PrincipalId;
 use coordinode_core::schema::definition::{
     ConstraintKind, ConstraintState, EdgeTypeSchema, LabelCandidate, LabelSchema, PropertyDef,
     SchemaMode, encode_edge_type_current_revision_key,
 };
-use coordinode_core::txn::operation::{IntentDigest, OperationId};
+use coordinode_core::txn::command::ActingContext;
+use coordinode_core::txn::operation::IntentDigest;
 use coordinode_modality::LabelCertificationRecord;
 use coordinode_modality::{LocalSchemaStore, SchemaStore as _, StoreError};
 use coordinode_query::executor::constraint_plan::{
     ConstraintRequest, OwnedIndex, plan_constraint, stage_owned_index,
 };
 use coordinode_query::executor::runner::{CatalogObject, ExecutionError};
+use coordinode_query::index::GenerationId;
 use coordinode_query::index::definition::PartialFilter;
-use coordinode_query::index::{BuildError, GenerationId, IndexBuildOutcome};
 use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::transaction::Transaction;
 
 use super::catalog::{check_label_declaration, refused, resolve_edge_identity, unchanged_label};
+use super::schema_calls::SchemaCalls;
 use super::{Database, DatabaseError};
 
 /// The most declarations one package may carry. A larger one is refused
@@ -235,15 +236,65 @@ impl From<Intent> for Existing {
 #[derive(Default)]
 pub(super) struct Declarations {
     /// Whom it acts for; `None` is the embedding host's trusted access.
-    pub(super) principal: Option<PrincipalId>,
+    pub(super) actor: Option<ActingContext>,
     /// The client operation its commit records, and what that means.
-    pub(super) operation: Option<(OperationId, IntentDigest)>,
+    pub(super) operation: Option<(crate::operation::OperationDescriptor, IntentDigest)>,
     /// The label definitions.
     pub(super) labels: Vec<(LabelSchema, Existing)>,
     /// The edge type definitions.
     pub(super) edge_types: Vec<(EdgeTypeSchema, Existing)>,
     /// The constraints.
     pub(super) constraints: Vec<PackageConstraint>,
+}
+
+impl Declarations {
+    /// What publishing `package` as `options` say declares.
+    ///
+    /// # Errors
+    ///
+    /// The package is malformed on its own, whatever the catalog holds.
+    pub(super) fn of_package(
+        package: SchemaPackage,
+        options: &PublishOptions,
+    ) -> Result<Self, DatabaseError> {
+        check_package(&package)?;
+        let operation = match options.operation {
+            Some(descriptor) => {
+                let encoded = rmp_serde::to_vec(&package)
+                    .map_err(|e| DatabaseError::Other(format!("encode the schema package: {e}")))?;
+                Some((descriptor, crate::operation::package_intent(&encoded)))
+            }
+            None => None,
+        };
+        let SchemaPackage {
+            labels,
+            edge_types,
+            constraints,
+        } = package;
+        Ok(Self {
+            actor: options.actor.clone(),
+            operation,
+            labels: labels
+                .into_iter()
+                .map(|d| (d.schema, Existing::from(d.intent)))
+                .collect(),
+            edge_types: edge_types
+                .into_iter()
+                .map(|d| (d.schema, Existing::from(d.intent)))
+                .collect(),
+            constraints,
+        })
+    }
+}
+
+/// What one attempt of a publication came to.
+pub(super) enum Attempt {
+    /// It committed, or found every declaration in place.
+    Published(SchemaPublication),
+    /// It staged nothing: the declarations move carriers an earlier change
+    /// still keeps apart, as this refusal says. It can be made again once
+    /// those are folded back.
+    Overlaps(StoreError),
 }
 
 /// Why [`Database::stage_declarations`] staged nothing.
@@ -381,7 +432,7 @@ impl Database {
         package: SchemaPackage,
         options: &PublishOptions,
     ) -> Result<SchemaPublication, DatabaseError> {
-        self.publish_package(package, options)
+        SchemaCalls::on(self).publish_schema(package, options)
     }
 
     /// [`Self::publish_schema`] as the client operation `operation`: the
@@ -410,142 +461,71 @@ impl Database {
         )
     }
 
-    fn publish_package(
-        &self,
-        package: SchemaPackage,
-        options: &PublishOptions,
-    ) -> Result<SchemaPublication, DatabaseError> {
-        check_package(&package)?;
-        // Who publishes, settled before anything is read: a principal reads
-        // the catalog only while it holds a right on the namespace.
-        let principal = self.statement_principal(options.actor.as_ref())?;
-        let may_read = || -> Result<(), DatabaseError> {
-            #[cfg(feature = "tenancy")]
-            if let Some(principal) = &principal {
-                coordinode_storage::engine::access::may_read(
-                    self.engine.deployment(),
-                    principal,
-                    self.engine.namespace(),
-                )?
-                .map_err(DatabaseError::AccessRefused)?;
-            }
-            Ok(())
-        };
-        may_read()?;
-        let operation = match options.operation {
-            Some(descriptor) => {
-                let encoded = rmp_serde::to_vec(&package)
-                    .map_err(|e| DatabaseError::Other(format!("encode the schema package: {e}")))?;
-                Some((descriptor, crate::operation::package_intent(&encoded)))
-            }
-            None => None,
-        };
-        // Before the catalog is read: a retry of a publication that
-        // committed is answered by its outcome, not by the conflict its own
-        // commit now makes for it. A principal's operation is admitted only
-        // under an issuer it owns.
-        let admit_operation = || match &operation {
-            Some((descriptor, intent)) => {
-                self.admit_operation(principal.as_ref(), descriptor, intent)
-            }
-            None => Ok(()),
-        };
-        admit_operation()?;
-        let SchemaPackage {
-            labels,
-            edge_types,
-            constraints,
-        } = package;
-        let declared = Declarations {
-            principal: principal.clone(),
-            operation: operation.map(|(descriptor, intent)| (descriptor.op, intent)),
-            labels: labels
-                .into_iter()
-                .map(|d| (d.schema, Existing::from(d.intent)))
-                .collect(),
-            edge_types: edge_types
-                .into_iter()
-                .map(|d| (d.schema, Existing::from(d.intent)))
-                .collect(),
-            constraints,
-        };
-        self.publish_admitted(declared, None, &|| {
-            may_read()?;
-            admit_operation()
-        })
-    }
-
-    /// Publish `declared` for a call that settles nothing before the catalog
-    /// is read; `until` as [`Self::publish_admitted`] takes it.
-    /// `check_package` has passed.
-    pub(super) fn publish_declarations(
-        &self,
-        declared: Declarations,
-        until: Option<Instant>,
-    ) -> Result<SchemaPublication, DatabaseError> {
-        self.publish_admitted(declared, until, &|| Ok(()))
-    }
-
-    /// The publication core every schema entry point stages through: one
-    /// catalog read, one commit or none, acting for the principal when one
-    /// is named, its label bindings and its commit both checked where the
-    /// log applies them.
+    /// One attempt to publish `declared`: one catalog read, one commit or
+    /// none, acting for the principal when one is named, its label bindings
+    /// and its commit both checked where the log applies them. Whom it acts
+    /// for is admitted anew each time, before anything is read: a principal
+    /// reads the catalog only while it holds a right on the namespace, and a
+    /// retry of an operation that committed is answered by its outcome, not
+    /// by the conflict its own commit now makes for it.
     ///
-    /// Declarations moving carriers an earlier change still keeps apart wait
-    /// for those to be folded back, until `until` or, when it is `None`, for
-    /// a statement's wait from the first such refusal. Nothing staged is held
-    /// meanwhile: the next attempt asks `readmit` whether the publication may
-    /// still go on, then reads the catalog anew. Only an attempt that staged
-    /// nothing is made again, never one that reached its commit.
-    fn publish_admitted(
+    /// `may_commit` is asked last, with everything staged: a refusal there
+    /// publishes nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::publish_schema_with`], but for an overlap with an earlier
+    /// change not folded back yet, which is an [`Attempt::Overlaps`].
+    pub(super) fn attempt_publication(
         &self,
-        declared: Declarations,
-        mut until: Option<Instant>,
-        readmit: &dyn Fn() -> Result<(), DatabaseError>,
-    ) -> Result<SchemaPublication, DatabaseError> {
-        loop {
-            self.bind_declared_labels(
-                declared.principal.as_ref(),
-                declared.labels.iter().map(|(schema, _)| schema),
-                declared.constraints.iter().map(|c| c.label.as_str()),
-            )?;
-            let mut txn = self.begin_catalog_txn();
-            // The commit acts for the principal, checked where the log
-            // applies it.
-            if let Some(principal) = &declared.principal {
-                txn.act_as(principal.clone());
-            }
-            // Copied: staging turns the declarations into what the commit
-            // writes, and a refused attempt is staged again from them.
-            let overlap = match self.stage_declarations(
-                &mut txn,
-                declared.labels.clone(),
-                declared.edge_types.clone(),
-                declared.constraints.clone(),
-            ) {
-                Ok(staged) => {
-                    // The commit records the operation; a concurrent attempt
-                    // of the same one that committed first refuses this
-                    // commit there.
-                    if let Some((op, intent)) = declared.operation
-                        && staged.changes
-                    {
-                        txn.bind_operation(op, intent);
-                    }
-                    return self.finish_publication(txn, staged);
-                }
-                Err(StagingRefusal::Refused(refused)) => return Err(refused),
-                Err(StagingRefusal::Overlap(overlap)) => overlap,
-            };
-            drop(txn);
-            let end = match until {
-                Some(end) => end,
-                None => *until.insert(self.index_builds.statement_deadline()?),
-            };
-            self.index_builds
-                .outwait_fold(ExecutionError::from(overlap), end)?;
-            readmit()?;
+        declared: &Declarations,
+        may_commit: impl FnOnce() -> Result<(), DatabaseError>,
+    ) -> Result<Attempt, DatabaseError> {
+        let principal = self.statement_principal(declared.actor.as_ref())?;
+        #[cfg(feature = "tenancy")]
+        if let Some(principal) = &principal {
+            coordinode_storage::engine::access::may_read(
+                self.engine.deployment(),
+                principal,
+                self.engine.namespace(),
+            )?
+            .map_err(DatabaseError::AccessRefused)?;
         }
+        if let Some((descriptor, intent)) = &declared.operation {
+            self.admit_operation(principal.as_ref(), descriptor, intent)?;
+        }
+        self.bind_declared_labels(
+            principal.as_ref(),
+            declared.labels.iter().map(|(schema, _)| schema),
+            declared.constraints.iter().map(|c| c.label.as_str()),
+        )?;
+        let mut txn = self.begin_catalog_txn();
+        // The commit acts for the principal, checked where the log applies
+        // it.
+        if let Some(principal) = principal {
+            txn.act_as(principal);
+        }
+        // Copied: staging turns the declarations into what the commit
+        // writes, and a refused attempt is staged again from them.
+        let staged = match self.stage_declarations(
+            &mut txn,
+            declared.labels.clone(),
+            declared.edge_types.clone(),
+            declared.constraints.clone(),
+        ) {
+            Ok(staged) => staged,
+            Err(StagingRefusal::Refused(refused)) => return Err(refused),
+            Err(StagingRefusal::Overlap(overlap)) => return Ok(Attempt::Overlaps(overlap)),
+        };
+        may_commit()?;
+        // The commit records the operation; a concurrent attempt of the same
+        // one that committed first refuses this commit there.
+        if let Some((descriptor, intent)) = declared.operation
+            && staged.changes
+        {
+            txn.bind_operation(descriptor.op, intent);
+        }
+        self.finish_publication(txn, staged).map(Attempt::Published)
     }
 
     /// Bind every label a publication declares, implies or constrains,
@@ -859,15 +839,18 @@ impl Database {
         publication: &SchemaPublication,
         wait: Duration,
     ) -> Result<SchemaReadiness, DatabaseError> {
-        let waited: Vec<_> = publication
-            .objects
-            .iter()
-            .filter(|o| o.object != CatalogObject::EdgeType)
-            .filter(|o| o.state != Some(ConstraintState::Active))
-            .filter_map(|o| o.operation)
-            .collect();
+        SchemaCalls::on(self).await_schema(publication, wait)
+    }
+
+    /// Where every definition and constraint `publication` reports stands,
+    /// its operations having come to `outcomes`.
+    pub(super) fn readiness_after(
+        &self,
+        publication: &SchemaPublication,
+        outcomes: Vec<(GenerationId, Readiness)>,
+    ) -> Result<SchemaReadiness, DatabaseError> {
         let outcomes: rustc_hash::FxHashMap<GenerationId, Readiness> =
-            self.await_operations(&waited, wait)?.into_iter().collect();
+            outcomes.into_iter().collect();
         use coordinode_modality::IndexStore as _;
         let indexes = coordinode_modality::LocalIndexStore::new(&self.engine);
         let mut objects = Vec::new();
@@ -922,44 +905,17 @@ impl Database {
         operations: &[GenerationId],
         wait: Duration,
     ) -> Result<Vec<(GenerationId, Readiness)>, DatabaseError> {
-        // One end for every operation waited for.
-        let deadline = super::wait_end(wait, None)?;
-        let mut out = Vec::with_capacity(operations.len());
-        let mut any_published = false;
-        for &operation in operations {
-            let readiness = match self.index_builds.wait_until(operation, Some(deadline))? {
-                Some(IndexBuildOutcome::Published { .. }) => {
-                    any_published = true;
-                    Readiness::Ready
-                }
-                Some(IndexBuildOutcome::Failed(BuildError::Duplicate(v))) => {
-                    Readiness::Failed(ExecutionError::from(v).to_string())
-                }
-                Some(IndexBuildOutcome::Failed(BuildError::Other(reason))) => {
-                    Readiness::Failed(reason)
-                }
-                Some(IndexBuildOutcome::Failed(BuildError::IndexEntry(entry))) => {
-                    Readiness::Failed(entry.to_string())
-                }
-                Some(IndexBuildOutcome::Failed(error @ BuildError::Budget(_))) => {
-                    Readiness::Failed(error.to_string())
-                }
-                Some(IndexBuildOutcome::Cancelled) => Readiness::Failed(format!(
-                    "operation {} was cancelled, or is not known here",
-                    operation.as_raw()
-                )),
-                None => Readiness::Pending,
-            };
-            out.push((operation, readiness));
-        }
-        // Background work commits unsynced; an answer naming it in force
-        // waits for one sync covering every such commit.
-        if any_published
-            && self.write_concern.journal == coordinode_core::txn::write_concern::Journal::Journal
-        {
+        SchemaCalls::on(self).await_operations(operations, wait)
+    }
+
+    /// Make what background work committed durable before an answer names it
+    /// in force, where commits are acknowledged durable: that work commits
+    /// unsynced.
+    pub(super) fn sync_concluded(&self) -> Result<(), DatabaseError> {
+        if self.write_concern.journal == coordinode_core::txn::write_concern::Journal::Journal {
             self.engine.sync_applied()?;
         }
-        Ok(out)
+        Ok(())
     }
 
     /// The error a refused publication reports: when the commit refused it

@@ -112,7 +112,7 @@ impl IndexBuildService {
                     let until = std::time::Instant::now() + wait;
                     let left = self
                         .shared
-                        .await_parts_folded(&|p| p.operation == generation, until)
+                        .await_parts_folded(&|p| p.operation == generation, until, None)
                         .map_err(text)?;
                     return match left {
                         None => Ok(true),

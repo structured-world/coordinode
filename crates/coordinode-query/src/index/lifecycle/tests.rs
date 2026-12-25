@@ -1663,6 +1663,50 @@ fn a_cancellation_does_not_wait_for_the_rest_of_the_pass() {
     builds.shutdown();
 }
 
+/// A wait past its end answers from a read as new as the fold's progress: one
+/// that moved while the parts were read has them read again, once, so parts
+/// folded meanwhile are not reported left, and a fold that keeps moving on
+/// other parts does not hold the wait past its end.
+/// Bug prevented: a change was refused over parts already folded, because the
+/// deadline passed before they were read.
+#[test]
+fn a_wait_past_its_end_does_not_answer_from_a_stale_read() {
+    let env = env();
+    let change = Concluding::over(&env);
+    let held = Held::start(&env);
+    let builds = env.service_with(IndexBuildConfig {
+        older_transactions_wait: Duration::from_millis(50),
+        ..IndexBuildConfig::default()
+    });
+    let answered = builds.cancel(change.operation);
+    assert!(answered.is_err(), "held back: {answered:?}");
+    change.assert_unfolded();
+
+    // (whether the parts are gone by the second read, the reads made)
+    for (gone, reads) in [(true, 2), (false, 2)] {
+        let read = std::cell::Cell::new(0);
+        let left = builds
+            .shared
+            .await_parts_folded(
+                &|_| {
+                    // The fold moves on while the parts are being read.
+                    read.set(read.get() + 1);
+                    builds.shared.folding.moved_on();
+                    !(gone && read.get() > 1)
+                },
+                Instant::now(),
+                None,
+            )
+            .expect("read the catalog");
+        assert_eq!(left.is_none(), gone, "{left:?}");
+        // Asked for one part when it is left and for both when none is.
+        assert_eq!(read.get(), if gone { reads + 1 } else { reads });
+    }
+
+    change.assert_folds_once_ended(held);
+    builds.shutdown();
+}
+
 /// An open does not wait for the commit that holds back the parts a change
 /// left before the last close: they are folded once it ends. A close
 /// meanwhile ends the fold and leaves them whole for the next open.

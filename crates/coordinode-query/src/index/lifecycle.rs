@@ -308,6 +308,20 @@ fn after_certification() {
     }
 }
 
+/// The step a test runs when a waiter for a fold parks, taken by the next one
+/// to: it runs under the lock the fold's progress is told through, so what the
+/// test does once told finds the waiter waiting.
+#[cfg(any(test, feature = "test-hooks"))]
+pub static ON_FOLD_WAIT: parking_lot::Mutex<Option<ProofHook>> = parking_lot::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn on_fold_wait() {
+    let hook = ON_FOLD_WAIT.lock().take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// A step run after each committed step of a fold, told whether the step
 /// emptied a part; returning `true` stops the fold there, as closing the
 /// process does. What a test interrupting a fold at an exact step installs.
@@ -900,49 +914,39 @@ impl IndexBuildService {
 
     /// What a change of the catalog does when `refused`: overlapping an
     /// earlier change whose parts are not folded back yet, it waits for them
-    /// until `until` and is made again (`Ok`) on a new transaction, the
-    /// refused one ended before this call.
+    /// until `until` or until `cancelled` resolves, and is made again (`Ok`)
+    /// on a new transaction, the refused one ended before this call. The
+    /// service is a handle of its own: a caller reaching the database through
+    /// a lock waits on a clone with the lock released.
     ///
     /// # Errors
     ///
     /// `refused` itself, when it is any other refusal or the parts were not
-    /// folded back by `until`; the index catalog could not be read.
+    /// folded back by `until`; [`BudgetStop::Cancelled`] for a cancelled
+    /// call; the index catalog could not be read.
+    ///
+    /// [`BudgetStop::Cancelled`]: coordinode_core::budget::BudgetStop::Cancelled
     pub fn outwait_fold(
         &self,
         refused: crate::executor::runner::ExecutionError,
         until: Instant,
+        cancelled: Option<coordinode_core::budget::Thrown<'_>>,
     ) -> Result<(), crate::executor::runner::ExecutionError> {
         use crate::executor::runner::ExecutionError;
         let ExecutionError::Modality(StoreError::PartsNotFolded { label, .. }) = &refused else {
             return Err(refused);
         };
-        match self.await_label_folded(*label, until)? {
+        // Parts of other labels are not waited for.
+        let left =
+            self.shared
+                .await_parts_folded(&|part| part.label == *label, until, cancelled)?;
+        match left {
             None => Ok(()),
             Some(why) => {
                 tracing::info!(%refused, %why, "a change stopped waiting for an earlier one");
                 Err(refused)
             }
         }
-    }
-
-    /// Wait until `until` for the parts concluded changes keep for `label`
-    /// in any index to be folded back, asking for the fold when none is
-    /// under way. Parts of other labels are not waited for.
-    ///
-    /// Returns `None` once none is left, otherwise why some may still be:
-    /// the fold failed, the service is stopping, or `until` came first, the
-    /// fold then going on.
-    ///
-    /// # Errors
-    ///
-    /// The index catalog could not be read.
-    fn await_label_folded(
-        &self,
-        label: coordinode_core::schema::label_id::LabelId,
-        until: Instant,
-    ) -> Result<Option<String>, StoreError> {
-        self.shared
-            .await_parts_folded(&|part| part.label == label, until)
     }
 
     /// [`Self::wait`] up to `deadline` (`None`: until it has an outcome), a

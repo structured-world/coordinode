@@ -6189,6 +6189,7 @@ mod projection;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod readiness_wait_tests;
+mod schema_calls;
 mod state_cut;
 #[cfg(feature = "tenancy")]
 pub use access::{CatalogScope, DeploymentAdmin, GrantView, RoleView};
@@ -6235,6 +6236,7 @@ pub use package::{
     SchemaPublication, SchemaReadiness,
 };
 pub use projection::{ProjectionProgress, ProjectionTransaction};
+pub use schema_calls::{LentFor, SchemaCalls};
 pub use state_cut::{CutBatch, CutHistory, CutPage, CutResume, CutRows, CutScope, StateCut};
 
 #[cfg(test)]

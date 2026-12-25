@@ -1,0 +1,261 @@
+//! Schema calls that may wait: a publication for the fold of an earlier
+//! change it overlaps, a definition for its proof, an awaited package for its
+//! builds. The database is taken for each step and given back for each wait,
+//! so one shared behind a lock serves everyone else, a caller that needs it
+//! exclusively included, for as long as the wait takes.
+
+use core::ops::Deref;
+use core::time::Duration;
+use std::time::Instant;
+
+use coordinode_core::budget::{BudgetStop, CancelFlag};
+use coordinode_core::schema::definition::{ConstraintState, LabelSchema};
+use coordinode_core::txn::command::ActingContext;
+use coordinode_query::executor::runner::{CatalogObject, ExecutionError};
+use coordinode_query::index::{BuildError, GenerationId, IndexBuildOutcome};
+
+use super::catalog::{CatalogOptions, check_label_declaration, only_revision};
+use super::package::{Attempt, Declarations, Existing};
+use super::{
+    Database, DatabaseError, PublishOptions, Readiness, SchemaPackage, SchemaPublication,
+    SchemaReadiness,
+};
+
+/// What a schema call takes the database for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LentFor {
+    /// An attempt that may change the catalog. Refused when the call may no
+    /// longer make one: nothing of it ran.
+    Attempt,
+    /// The answer of a call that has changed the catalog, or changes nothing.
+    /// The call's end does not refuse it: what it did stands.
+    Answer,
+}
+
+/// Schema calls over a database taken through `lend`, once for each step and
+/// never through a wait. Every step of one call must be lent the same
+/// database.
+pub struct SchemaCalls<L> {
+    lend: L,
+    deadline: Option<Instant>,
+    cancel: Option<CancelFlag>,
+}
+
+impl<'d> SchemaCalls<()> {
+    /// The calls of a caller that holds `database` itself.
+    pub(super) fn on(
+        database: &'d Database,
+    ) -> SchemaCalls<impl Fn(LentFor) -> Result<&'d Database, DatabaseError>> {
+        SchemaCalls::lent(move |_| Ok(database))
+    }
+}
+
+impl<L, G> SchemaCalls<L>
+where
+    L: Fn(LentFor) -> Result<G, DatabaseError>,
+    G: Deref<Target = Database>,
+{
+    /// Calls over the database `lend` gives, bounded only by their own waits.
+    pub fn lent(lend: L) -> Self {
+        Self {
+            lend,
+            deadline: None,
+            cancel: None,
+        }
+    }
+
+    /// The same calls ending by `deadline`, or once `cancel` is thrown: a
+    /// publication not committed by then commits nothing. One that committed
+    /// stands, and its answer waits no longer than `deadline`.
+    #[must_use]
+    pub fn ending(mut self, deadline: Option<Instant>, cancel: Option<CancelFlag>) -> Self {
+        self.deadline = deadline;
+        self.cancel = cancel;
+        self
+    }
+
+    /// [`Database::publish_schema_with`].
+    ///
+    /// # Errors
+    ///
+    /// As there; [`DatabaseError::Budget`] for a call cancelled or out of
+    /// time before it committed: nothing is published.
+    pub fn publish_schema(
+        &self,
+        package: SchemaPackage,
+        options: &PublishOptions,
+    ) -> Result<SchemaPublication, DatabaseError> {
+        self.publish(&Declarations::of_package(package, options)?, None)
+    }
+
+    /// [`Database::define_label_with`].
+    ///
+    /// # Errors
+    ///
+    /// As there and as [`Self::publish_schema`].
+    pub fn define_label(
+        &self,
+        schema: LabelSchema,
+        options: &CatalogOptions,
+    ) -> Result<u64, DatabaseError> {
+        self.publish_label_definition(options.actor.clone(), schema, Existing::Refuse)
+    }
+
+    /// [`Database::await_schema`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    pub fn await_schema(
+        &self,
+        publication: &SchemaPublication,
+        wait: Duration,
+    ) -> Result<SchemaReadiness, DatabaseError> {
+        let waited: Vec<_> = publication
+            .objects
+            .iter()
+            .filter(|o| o.object != CatalogObject::EdgeType)
+            .filter(|o| o.state != Some(ConstraintState::Active))
+            .filter_map(|o| o.operation)
+            .collect();
+        let outcomes = self.await_operations(&waited, wait)?;
+        (self.lend)(LentFor::Answer)?.readiness_after(publication, outcomes)
+    }
+
+    /// [`Database::await_operations`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    pub fn await_operations(
+        &self,
+        operations: &[GenerationId],
+        wait: Duration,
+    ) -> Result<Vec<(GenerationId, Readiness)>, DatabaseError> {
+        // One end for every operation waited for.
+        let deadline = super::wait_end(wait, None)?;
+        let builds = (self.lend)(LentFor::Answer)?.index_builds.clone();
+        let mut out = Vec::with_capacity(operations.len());
+        let mut any_published = false;
+        for &operation in operations {
+            let readiness = match builds.wait_until(operation, Some(deadline))? {
+                Some(IndexBuildOutcome::Published { .. }) => {
+                    any_published = true;
+                    Readiness::Ready
+                }
+                Some(IndexBuildOutcome::Failed(BuildError::Duplicate(v))) => {
+                    Readiness::Failed(ExecutionError::from(v).to_string())
+                }
+                Some(IndexBuildOutcome::Failed(BuildError::Other(reason))) => {
+                    Readiness::Failed(reason)
+                }
+                Some(IndexBuildOutcome::Failed(BuildError::IndexEntry(entry))) => {
+                    Readiness::Failed(entry.to_string())
+                }
+                Some(IndexBuildOutcome::Failed(error @ BuildError::Budget(_))) => {
+                    Readiness::Failed(error.to_string())
+                }
+                Some(IndexBuildOutcome::Cancelled) => Readiness::Failed(format!(
+                    "operation {} was cancelled, or is not known here",
+                    operation.as_raw()
+                )),
+                None => Readiness::Pending,
+            };
+            out.push((operation, readiness));
+        }
+        // Background work commits unsynced; an answer naming it in force
+        // waits for one sync covering every such commit.
+        if any_published {
+            (self.lend)(LentFor::Answer)?.sync_concluded()?;
+        }
+        Ok(out)
+    }
+
+    /// Publish `declared`, its package already checked on its own.
+    ///
+    /// Declarations moving carriers an earlier change still keeps apart wait
+    /// for those to be folded back, until `until` or, when it is `None`, for
+    /// a statement's wait from the first such refusal, and no later than the
+    /// call's own end. Neither the database nor anything staged is held
+    /// meanwhile; the next attempt is admitted anew and reads the catalog
+    /// anew. Only an attempt that staged nothing is made again, never one
+    /// that reached its commit.
+    pub(super) fn publish(
+        &self,
+        declared: &Declarations,
+        mut until: Option<Instant>,
+    ) -> Result<SchemaPublication, DatabaseError> {
+        loop {
+            let (overlap, builds) = {
+                let database = (self.lend)(LentFor::Attempt)?;
+                // The wait for the database may have outlasted the call.
+                self.check()?;
+                match database.attempt_publication(declared, || self.check())? {
+                    Attempt::Published(publication) => return Ok(publication),
+                    Attempt::Overlaps(overlap) => (overlap, database.index_builds.clone()),
+                }
+            };
+            let end = match until {
+                Some(end) => end,
+                None => *until.insert(self.no_later(builds.statement_deadline()?)),
+            };
+            let cancelled = self.cancel.as_ref().map(CancelFlag::thrown);
+            if let Err(refused) = builds.outwait_fold(overlap.into(), end, cancelled) {
+                // The call's own end, when that ended the wait.
+                self.check()?;
+                return Err(refused.into());
+            }
+        }
+    }
+
+    /// Publish one label definition through the package core, in one catalog
+    /// transaction that reads the label's current definition, so a constraint
+    /// created or dropped concurrently is neither lost nor brought back: that
+    /// transaction's commit refuses this one instead. A definition equal to
+    /// the current one changes nothing: no revision, no commit, no pass over
+    /// the label's nodes.
+    pub(super) fn publish_label_definition(
+        &self,
+        actor: Option<ActingContext>,
+        schema: LabelSchema,
+        existing: Existing,
+    ) -> Result<u64, DatabaseError> {
+        check_label_declaration(&schema)?;
+        let name = schema.name.clone();
+        let builds = (self.lend)(LentFor::Attempt)?.index_builds.clone();
+        // One end for all the call waits for: the fold of an earlier change
+        // it overlaps, then its own proof.
+        let until = self.no_later(builds.statement_deadline()?);
+        let published = self.publish(
+            &Declarations {
+                actor,
+                labels: vec![(schema, existing)],
+                ..Declarations::default()
+            },
+            Some(until),
+        )?;
+        let Some(operation) = published.objects.first().and_then(|o| o.operation) else {
+            return Ok(only_revision(&published));
+        };
+        // Facts that could refuse a stored node are put in force by their
+        // proof; the call waits for it as a statement waits for a build.
+        let outcome = builds.wait_until(operation, Some(until))?;
+        (self.lend)(LentFor::Answer)?.concluded_definition(&name, &published, operation, outcome)
+    }
+
+    /// `end`, or the call's own when that comes first.
+    fn no_later(&self, end: Instant) -> Instant {
+        self.deadline.map_or(end, |deadline| deadline.min(end))
+    }
+
+    /// Whether the call may still change anything.
+    fn check(&self) -> Result<(), DatabaseError> {
+        if self.cancel.as_ref().is_some_and(CancelFlag::is_cancelled) {
+            return Err(DatabaseError::Budget(BudgetStop::Cancelled));
+        }
+        if self.deadline.is_some_and(|at| Instant::now() >= at) {
+            return Err(DatabaseError::Budget(BudgetStop::Deadline));
+        }
+        Ok(())
+    }
+}
