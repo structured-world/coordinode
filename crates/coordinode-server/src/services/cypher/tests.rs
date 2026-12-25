@@ -2223,7 +2223,9 @@ async fn an_aligned_read_is_taken_at_the_closed_bound() {
 /// named at or past H (`at_timestamp`, `AS OF TIMESTAMP`) is refused as not
 /// ready, never answered from the hole; a cursor and a transaction start
 /// below L; a read bounded only by H's log position, and a linearizable
-/// read, refuse rather than answer from a view without H. Once L is released
+/// read, refuse rather than answer from a view without H. Each refusal is
+/// asked for as an immediate check: an ordinary read waits within its
+/// deadline for the time it names. Once L is released
 /// the same bounds are met and H is seen.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_read_is_answered_from_a_hole_below_an_applied_commit() {
@@ -2268,6 +2270,7 @@ async fn no_read_is_answered_from_a_hole_below_an_applied_commit() {
             read_concern: Some(crate::proto::replication::ReadConcern {
                 level: 4, // SNAPSHOT
                 at_timestamp: high,
+                readiness: crate::proto::replication::Readiness::Immediate as i32,
                 ..Default::default()
             }),
             ..Default::default()
@@ -2279,10 +2282,13 @@ async fn no_read_is_answered_from_a_hole_below_an_applied_commit() {
         tonic::Code::Unavailable,
         "{named_time:?}"
     );
+    let mut as_of = cypher_request(&format!("MATCH (n:Hole) RETURN n.v AS OF TIMESTAMP {high}"));
+    as_of.get_mut().read_concern = Some(crate::proto::replication::ReadConcern {
+        readiness: crate::proto::replication::Readiness::Immediate as i32,
+        ..Default::default()
+    });
     let as_of = svc
-        .execute_cypher(cypher_request(&format!(
-            "MATCH (n:Hole) RETURN n.v AS OF TIMESTAMP {high}"
-        )))
+        .execute_cypher(as_of)
         .await
         .expect_err("AS OF TIMESTAMP H while L is open");
     assert_eq!(as_of.code(), tonic::Code::Unavailable, "{as_of:?}");
