@@ -932,10 +932,10 @@ fn readiness_of(
     }
 }
 
-/// What a call changing the catalog here keeps to until it commits.
+/// What a catalog call run here keeps to.
 pub(crate) struct ChangeBounds<'b> {
     /// Whether this member still decides catalog changes: asked before every
-    /// attempt, since the lead may move while a call waits.
+    /// attempt at a change, since the lead may move while a call waits.
     pub(crate) decides: &'b dyn Fn() -> Result<(), coordinode_embed::DatabaseError>,
     /// When the call must have finished.
     pub(crate) deadline: Option<std::time::Instant>,
@@ -966,8 +966,9 @@ pub(crate) fn decides_here(
 
 /// The schema calls of a request over `database`, locked for each step and
 /// for none of their waits. Shared: a change commits through the catalog's own
-/// guards, and the database serves everyone else meanwhile. An attempt does
-/// not start once the time is out, the wait for the database included.
+/// guards, and the database serves everyone else meanwhile. Neither an attempt
+/// nor an answer starts once the time is out, the wait for the database
+/// included.
 fn schema_calls<'c>(
     database: &'c RwLock<Database>,
     bounds: &'c ChangeBounds<'_>,
@@ -976,12 +977,11 @@ fn schema_calls<'c>(
         coordinode_embed::LentFor,
     ) -> Result<parking_lot::RwLockReadGuard<'c, Database>, coordinode_embed::DatabaseError>,
 > {
-    coordinode_embed::SchemaCalls::lent(move |purpose| match purpose {
-        coordinode_embed::LentFor::Attempt => {
+    coordinode_embed::SchemaCalls::lent(move |purpose| {
+        if purpose == coordinode_embed::LentFor::Attempt {
             (bounds.decides)()?;
-            super::read_by(database, bounds.deadline)
         }
-        coordinode_embed::LentFor::Answer => Ok(database.read()),
+        super::read_by(database, bounds.deadline)
     })
     .ending(bounds.deadline, Some(bounds.cancel.clone()))
 }
@@ -1015,7 +1015,8 @@ impl ParsedPublication {
 /// Publish `publication` in `database`, the namespace's, acting for `actor`,
 /// then wait for readiness as it asks within `bounds`: the answer a client
 /// gets from the member that decides the publication. One cancelled before it
-/// committed publishes nothing; cancelled later, it undoes nothing. The
+/// was handed to its commit publishes nothing; cancelled later, it undoes
+/// nothing and only stops waiting. The
 /// database is free for everyone else through both waits, for an earlier
 /// change to be folded back and for readiness. Blocking.
 ///
@@ -1042,16 +1043,10 @@ pub(crate) fn publish_here(
     // Outside the publication, which has committed: a wait that runs out
     // leaves it standing and cancels nothing. Zero reports where each object
     // stands now.
-    let wait =
-        ready_wait
-            .unwrap_or(Duration::ZERO)
-            .min(bounds.deadline.map_or(Duration::MAX, |end| {
-                end.saturating_duration_since(std::time::Instant::now())
-            }));
-    let readiness = calls.await_schema(&published, wait)?;
+    let readiness = calls.await_schema(&published, ready_wait.unwrap_or(Duration::ZERO))?;
     // Taken after the readiness was established, as a read taken then would
     // be answered: the activation of each object reported READY is under it.
-    let receipt = database.read().causal_receipt();
+    let receipt = super::read_by(database, bounds.deadline)?.causal_receipt();
     Ok(schema::PublishSchemaResponse {
         committed: published.committed,
         objects: published
@@ -1149,26 +1144,27 @@ impl SchemaServiceImpl {
             .map_err(db_error_to_status)
     }
 
-    /// Run `change`, a blocking call changing the catalog, on the blocking
+    /// Run `call`, a blocking catalog call that may wait, on the blocking
     /// pool within `deadline`: off the handler, so the client leaving drops
-    /// the call, which cancels a change that has not committed.
-    async fn change<T: Send + 'static>(
+    /// the handler, which ends the call's waits and refuses a change not yet
+    /// handed to its commit.
+    async fn bounded<T: Send + 'static>(
         &self,
         deadline: Option<std::time::Instant>,
-        change: impl FnOnce(&ChangeBounds<'_>) -> Result<T, Status> + Send + 'static,
+        call: impl FnOnce(&ChangeBounds<'_>) -> Result<T, Status> + Send + 'static,
     ) -> Result<T, Status> {
         let cancel = coordinode_core::budget::CancelFlag::new();
         let _cancel_on_drop = super::cypher::CancelOnDrop(cancel.clone());
         let leading = self.leading.clone();
         tokio::task::spawn_blocking(move || {
-            change(&ChangeBounds {
+            call(&ChangeBounds {
                 decides: &|| decides_here(leading.as_ref()),
                 deadline,
                 cancel: &cancel,
             })
         })
         .await
-        .map_err(|e| Status::internal(format!("the catalog change was lost: {e}")))?
+        .map_err(|e| Status::internal(format!("the catalog call was lost: {e}")))?
     }
 
     /// The database a test's calls reach, for the test to read and write
@@ -1204,23 +1200,14 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         )?;
 
         self.await_write_authority(deadline).await?;
-        let name = req.name;
-        self.change(deadline, move |bounds| {
+        self.bounded(deadline, move |bounds| {
             // The definition commits as the caller's, checked where the log
-            // applies it.
+            // applies it, and is answered as this call left it: the name may
+            // stand for another one already.
             schema_calls(&database, bounds)
                 .define_label(definition, &change_of(actor))
-                .map_err(db_error_to_status)?;
-            database
-                .read()
-                .label_schemas()
-                .map_err(db_error_to_status)?
-                .iter()
-                .find(|s| s.name == name)
-                .map(label_to_proto)
-                .ok_or_else(|| {
-                    Status::internal(format!("label '{name}' vanished after its definition"))
-                })
+                .map(|defined| label_to_proto(&defined))
+                .map_err(db_error_to_status)
         })
         .await
         .map(Response::new)
@@ -1268,7 +1255,7 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         // This member decides it: the namespace is opened where it runs.
         self.await_write_authority(deadline).await?;
         let database = self.databases.database_of(&namespace)?;
-        self.change(deadline, move |bounds| {
+        self.bounded(deadline, move |bounds| {
             publish_here(&database, actor, parsed, bounds).map_err(db_error_to_status)
         })
         .await
@@ -1282,6 +1269,7 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         let database = self
             .databases
             .admitted(&request, coordinode_embed::CallPurpose::Read)?;
+        let deadline = super::cypher::grpc_deadline(request.metadata());
         let req = request.into_inner();
         let wait = wait_from_proto("wait", req.wait)?.unwrap_or(Duration::ZERO);
         let operations: Vec<GenerationId> = req
@@ -1289,13 +1277,13 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
             .into_iter()
             .map(GenerationId::from_raw)
             .collect();
-        let waited = super::blocking(|| {
-            // Locked for the answer only: the wait holds back no one who
-            // needs the database exclusively.
-            coordinode_embed::SchemaCalls::lent(|_| Ok(database.read()))
-                .await_operations(&operations, wait)
-                .map_err(db_error_to_status)
-        })?;
+        let waited = self
+            .bounded(deadline, move |bounds| {
+                schema_calls(&database, bounds)
+                    .await_operations(&operations, wait)
+                    .map_err(db_error_to_status)
+            })
+            .await?;
         use schema::SchemaReadinessState as S;
         Ok(Response::new(schema::AwaitSchemaResponse {
             operations: waited

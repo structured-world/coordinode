@@ -18,7 +18,7 @@ use coordinode_query::executor::runner::{CatalogObject, ExecutionError};
 use coordinode_query::index::GenerationId;
 use coordinode_query::planner::logical::{LogicalOp, LogicalPlan};
 
-use super::package::{Declarations, Existing, SchemaPublication};
+use super::package::{Declarations, Existing};
 use super::schema_calls::SchemaCalls;
 use super::{AdmittedRun, Database, DatabaseError, HandBack, QuerySession, Statement, TxnMode};
 
@@ -106,7 +106,9 @@ impl Database {
         schema: LabelSchema,
         options: &CatalogOptions,
     ) -> Result<u64, DatabaseError> {
-        SchemaCalls::on(self).define_label(schema, options)
+        SchemaCalls::on(self)
+            .define_label(schema, options)
+            .map(|defined| defined.schema_revision)
     }
 
     /// Define label `schema`, or replace the type facts of its definition.
@@ -121,24 +123,25 @@ impl Database {
     /// cannot hold under it; stored nodes of the label break it; or the
     /// catalog could not be written.
     pub fn create_label_schema(&self, schema: LabelSchema) -> Result<u64, DatabaseError> {
-        SchemaCalls::on(self).publish_label_definition(None, schema, Existing::Replace)
+        SchemaCalls::on(self)
+            .publish_label_definition(None, schema, Existing::Replace)
+            .map(|defined| defined.schema_revision)
     }
 
-    /// What the definition of `name` published as `published`, whose proof
-    /// `operation` came to `outcome`, answers: the revision in force.
+    /// The definition of `name` that its proof `operation`, come to
+    /// `outcome`, put in force; `None` while it is still being proved.
     pub(super) fn concluded_definition(
         &self,
         name: &str,
-        published: &SchemaPublication,
         operation: GenerationId,
         outcome: Option<coordinode_query::index::IndexBuildOutcome>,
-    ) -> Result<u64, DatabaseError> {
+    ) -> Result<Option<LabelSchema>, DatabaseError> {
         use coordinode_query::index::{BuildError, IndexBuildOutcome};
         match outcome {
             Some(IndexBuildOutcome::Published { .. }) => {
                 self.sync_concluded()?;
                 // The proof's conclusion, the activation and the name's
-                // binding history commit together: the revision this
+                // binding history commit together: the definition this
                 // publication put in force is the one the name was bound to
                 // by that commit, whatever a view or a later change shows.
                 // The activation is done: a missing record of it is a broken
@@ -156,13 +159,11 @@ impl Database {
                         &coordinode_modality::LabelCertificationRecord::key_of(operation),
                     )?
                     .ok_or_else(|| broken("its certification has no record"))?;
-                let revision = LocalSchemaStore::new(&self.engine)
-                    .binding_written_by(name, concluded)
+                LocalSchemaStore::new(&self.engine)
+                    .load_label_written_by(name, concluded)
                     .map_err(ExecutionError::from)?
-                    .map(|binding| binding.declared_revision())
-                    .filter(|&revision| revision != 0)
-                    .ok_or_else(|| broken("its certification's commit declared no revision"))?;
-                Ok(revision)
+                    .ok_or_else(|| broken("its certification's commit declared no revision"))
+                    .map(Some)
             }
             Some(IndexBuildOutcome::Failed(BuildError::Other(reason))) => {
                 Err(ExecutionError::SchemaViolation(reason).into())
@@ -181,7 +182,7 @@ impl Database {
             ))),
             // Outwaited: published as a candidate, still being proved, with
             // the facts in force before still in force.
-            None => Ok(only_revision(published)),
+            None => Ok(None),
         }
     }
 
@@ -216,7 +217,7 @@ impl Database {
             },
             None,
         )?;
-        Ok(only_revision(&published))
+        Ok(only_revision(&published.report))
     }
 
     /// Define edge type `schema`, or replace its definition at the next
@@ -238,7 +239,7 @@ impl Database {
             },
             None,
         )?;
-        Ok(only_revision(&published))
+        Ok(only_revision(&published.report))
     }
 
     /// Every label with a definition, ordered by name.

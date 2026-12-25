@@ -548,29 +548,52 @@ impl<'a> LocalSchemaStore<'a> {
             .ok_or_else(undecodable)
     }
 
-    /// The binding the commit at `commit_ts` gave label name `name`, read
-    /// from the name's history at exactly that commit; `None` when that
-    /// commit bound no such name, never an earlier binding in its place.
+    /// The definition the commit at `commit_ts` bound label name `name` to,
+    /// read from the name's history at exactly that commit, whatever the name
+    /// is bound to since; `None` when that commit bound no such name or bound
+    /// it to no definition, never an earlier binding in its place.
     ///
     /// # Errors
     ///
-    /// A storage failure, or a history record that does not decode.
-    pub fn binding_written_by(
+    /// A storage failure, a history record or body that does not decode, or
+    /// a binding naming a revision whose body is missing.
+    pub fn load_label_written_by(
         &self,
         name: &str,
         commit_ts: u64,
-    ) -> StoreResult<Option<LabelBinding>> {
+    ) -> StoreResult<Option<LabelSchema>> {
         let mut key = encode_label_binding_history_prefix(name);
         key.extend_from_slice(&commit_ts.to_be_bytes());
         let Some(value) = self.engine.get(Partition::Schema, &key)? else {
             return Ok(None);
         };
-        LabelBinding::decode(&value)
-            .map(Some)
-            .ok_or_else(|| StoreError::Decode {
-                kind: "label binding history",
-                message: format!("the binding of '{name}' at {commit_ts} does not decode"),
-            })
+        let binding = LabelBinding::decode(&value).ok_or_else(|| StoreError::Decode {
+            kind: "label binding history",
+            message: format!("the binding of '{name}' at {commit_ts} does not decode"),
+        })?;
+        self.definition_bound_by(name, binding)
+    }
+
+    /// The definition `binding` of `name` names, whether or not it is the
+    /// current one: `None` for a binding that declares nothing.
+    fn definition_bound_by(
+        &self,
+        name: &str,
+        binding: LabelBinding,
+    ) -> StoreResult<Option<LabelSchema>> {
+        let revision = binding.declared_revision();
+        if revision == 0 {
+            return Ok(None);
+        }
+        // A revision's body is written once and kept.
+        let Some(body) = self.engine.get(
+            Partition::Schema,
+            &encode_label_schema_key(binding.id, revision),
+        )?
+        else {
+            return Err(missing_revision(name, revision));
+        };
+        decode_label_body(name, revision, &body).map(Some)
     }
 
     /// The definition label name `name` was bound to at system time
@@ -587,22 +610,10 @@ impl<'a> LocalSchemaStore<'a> {
         name: &str,
         known_at: coordinode_core::txn::timestamp::Timestamp,
     ) -> StoreResult<Option<LabelSchema>> {
-        let Some(binding) = self.binding_known_at(name, known_at)? else {
-            return Ok(None);
-        };
-        let revision = binding.declared_revision();
-        if revision == 0 {
-            return Ok(None);
+        match self.binding_known_at(name, known_at)? {
+            Some(binding) => self.definition_bound_by(name, binding),
+            None => Ok(None),
         }
-        // A revision's body is written once and kept.
-        let Some(body) = self.engine.get(
-            Partition::Schema,
-            &encode_label_schema_key(binding.id, revision),
-        )?
-        else {
-            return Err(missing_revision(name, revision));
-        };
-        decode_label_body(name, revision, &body).map(Some)
     }
 
     /// [`Self::implication_facts_at`] as the catalog stood at system time

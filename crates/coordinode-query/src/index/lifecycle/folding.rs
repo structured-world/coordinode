@@ -58,18 +58,37 @@ impl FoldRequests {
     }
 }
 
-/// Wakes the waiters of a fold when the call one of them waits for is
-/// cancelled: that one ends its wait, the others look again and go on. Weak:
-/// a switch its caller keeps does not keep the service, and with it the
-/// storage, open.
-struct WakeOnCancel(std::sync::Weak<Shared>);
+/// Wakes the waiters of a fold or of an outcome when the call one of them
+/// waits for is cancelled: that one ends its wait, the others look again and
+/// go on. Weak: a switch its caller keeps does not keep the service, and with
+/// it the storage, open.
+struct WakeOnCancel {
+    shared: std::sync::Weak<Shared>,
+    /// Wakes them under the lock they park with, so a waiter that saw the
+    /// switch not thrown is parked by then.
+    wake: fn(&Shared),
+}
 
 impl std::task::Wake for WakeOnCancel {
     fn wake(self: Arc<Self>) {
-        if let Some(shared) = self.0.upgrade() {
-            shared.folding.moved_on();
+        if let Some(shared) = self.shared.upgrade() {
+            (self.wake)(&shared);
         }
     }
+}
+
+/// Have `wake` called once `cancelled` resolves, for as long as nobody else
+/// waits on that switch. Taken before the lock `wake` takes: a switch thrown
+/// meanwhile may call it at once. One already thrown calls nothing, and the
+/// waiter finds it so ([`Thrown::is_thrown`]) before it parks.
+pub(super) fn wake_on_cancel(shared: &Arc<Shared>, cancelled: &mut Thrown<'_>, wake: fn(&Shared)) {
+    let waker = std::task::Waker::from(Arc::new(WakeOnCancel {
+        shared: Arc::downgrade(shared),
+        wake,
+    }));
+    let mut cx = std::task::Context::from_waker(&waker);
+    let thrown = std::future::Future::poll(std::pin::Pin::new(cancelled), &mut cx);
+    debug_assert!(thrown.is_pending() || cancelled.is_thrown());
 }
 
 const STOPPING: &str = "the index build service is shutting down";
@@ -118,8 +137,9 @@ impl Shared {
         until: Instant,
         mut cancelled: Option<Thrown<'_>>,
     ) -> Result<Option<String>, StoreError> {
-        let waker = std::task::Waker::from(Arc::new(WakeOnCancel(Arc::downgrade(self))));
-        let mut cx = std::task::Context::from_waker(&waker);
+        if let Some(cancelled) = &mut cancelled {
+            wake_on_cancel(self, cancelled, |shared| shared.folding.moved_on());
+        }
         let store = LocalIndexStore::new(self.env.engine());
         let page_bytes = self.config.read().maintenance_page_bytes;
         let mut requested = false;
@@ -130,9 +150,7 @@ impl Shared {
             // has moved the progress, one dropped by the deadline is seen,
             // and a cancellation after the look at it moves the progress.
             let seen = self.folding.state.lock().progress;
-            if let Some(thrown) = cancelled.as_mut()
-                && std::future::Future::poll(std::pin::Pin::new(thrown), &mut cx).is_ready()
-            {
+            if cancelled.as_ref().is_some_and(Thrown::is_thrown) {
                 return Err(StoreError::Budget(BudgetStop::Cancelled));
             }
             let late = Instant::now() >= until;

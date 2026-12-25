@@ -342,6 +342,11 @@ pub(crate) fn fold_stops_after(emptied: bool) -> bool {
         .is_some_and(|hook| hook(emptied))
 }
 
+/// Whether the caller of a wait was cancelled.
+fn given_up(cancelled: Option<&coordinode_core::budget::Thrown<'_>>) -> bool {
+    cancelled.is_some_and(coordinode_core::budget::Thrown::is_thrown)
+}
+
 /// Fills the replacement of one of this member's index copies from a peer's
 /// copy of the same generation: registers it beside the published copy,
 /// imports the peer's history of the generation, and records it complete.
@@ -898,7 +903,7 @@ impl IndexBuildService {
         timeout: Option<Duration>,
     ) -> Result<Option<IndexBuildOutcome>, StoreError> {
         let deadline = timeout.map(end_of_wait).transpose()?;
-        self.wait_until(generation, deadline)
+        self.wait_until(generation, deadline, None)
     }
 
     /// When the wait of a statement starting now ends
@@ -950,20 +955,36 @@ impl IndexBuildService {
     }
 
     /// [`Self::wait`] up to `deadline` (`None`: until it has an outcome), a
-    /// caller's proven end: several waits within one budget share it.
+    /// caller's proven end: several waits within one budget share it. Ended
+    /// as well once `cancelled` resolves, the build going on.
     ///
     /// # Errors
     ///
-    /// The build record could not be read.
+    /// [`BudgetStop::Cancelled`] for a caller cancelled before the build had
+    /// an outcome; the build record could not be read.
+    ///
+    /// [`BudgetStop::Cancelled`]: coordinode_core::budget::BudgetStop::Cancelled
     pub fn wait_until(
         &self,
         generation: GenerationId,
         deadline: Option<Instant>,
+        mut cancelled: Option<coordinode_core::budget::Thrown<'_>>,
     ) -> Result<Option<IndexBuildOutcome>, StoreError> {
+        if let Some(cancelled) = &mut cancelled {
+            folding::wake_on_cancel(&self.shared, cancelled, |shared| {
+                let _parked = shared.slots.lock();
+                shared.finished.notify_all();
+            });
+        }
         let mut slots = self.shared.slots.lock();
         loop {
             match slots.get(&generation) {
                 Some(Slot::Done(outcome)) => return Ok(Some(outcome.clone())),
+                Some(Slot::Running) if given_up(cancelled.as_ref()) => {
+                    return Err(StoreError::Budget(
+                        coordinode_core::budget::BudgetStop::Cancelled,
+                    ));
+                }
                 Some(Slot::Running) => match deadline {
                     Some(at) => {
                         if coordinode_core::blocking::may_block(|| {
@@ -982,7 +1003,7 @@ impl IndexBuildService {
                 // process has it: the record answers.
                 Some(Slot::Lost) | None => {
                     drop(slots);
-                    return self.follow_record(generation, deadline);
+                    return self.follow_record(generation, deadline, cancelled.as_ref());
                 }
             }
         }
@@ -1005,11 +1026,12 @@ impl IndexBuildService {
     }
 
     /// Wait on the record of `generation` until it carries an outcome, up to
-    /// `deadline`.
+    /// `deadline` and while `cancelled` has not resolved.
     fn follow_record(
         &self,
         generation: GenerationId,
         deadline: Option<Instant>,
+        cancelled: Option<&coordinode_core::budget::Thrown<'_>>,
     ) -> Result<Option<IndexBuildOutcome>, StoreError> {
         let store = LocalIndexStore::new(self.shared.env.engine());
         loop {
@@ -1024,6 +1046,11 @@ impl IndexBuildService {
             };
             if outcome.is_some() {
                 return Ok(outcome);
+            }
+            if given_up(cancelled) {
+                return Err(StoreError::Budget(
+                    coordinode_core::budget::BudgetStop::Cancelled,
+                ));
             }
             let Some(at) = deadline else {
                 coordinode_core::blocking::may_block(|| std::thread::sleep(LOST_POLL));

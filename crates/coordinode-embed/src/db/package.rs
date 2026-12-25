@@ -287,10 +287,20 @@ impl Declarations {
     }
 }
 
+/// A publication that committed or found every declaration in place.
+#[derive(Debug)]
+pub(super) struct Published {
+    /// What its caller is told.
+    pub(super) report: SchemaPublication,
+    /// The label definitions as its own commit published them, or, when it
+    /// changed nothing, as it found them: whatever changes them next.
+    pub(super) labels: Vec<LabelSchema>,
+}
+
 /// What one attempt of a publication came to.
 pub(super) enum Attempt {
     /// It committed, or found every declaration in place.
-    Published(SchemaPublication),
+    Published(Published),
     /// It staged nothing: the declarations move carriers an earlier change
     /// still keeps apart, as this refusal says. It can be made again once
     /// those are folded back.
@@ -330,8 +340,8 @@ pub(super) struct StagedPackage {
     pub(super) objects: Vec<PublishedObject>,
     /// Whether anything is staged for a commit.
     changes: bool,
-    /// The label definitions the commit publishes, to name a stored node
-    /// that refuses one.
+    /// The label definitions the commit publishes, or, with nothing to
+    /// commit, those found in place.
     labels: Vec<LabelSchema>,
     /// The indexes the commit publishes building.
     published: Vec<coordinode_query::index::IndexDefinition>,
@@ -649,7 +659,7 @@ impl Database {
             return Ok(StagedPackage {
                 objects,
                 changes,
-                labels: Vec::new(),
+                labels: staged.into_values().map(|l| l.schema).collect(),
                 published: Vec::new(),
                 certifications: Vec::new(),
             });
@@ -771,7 +781,7 @@ impl Database {
         &self,
         txn: Transaction<'_>,
         staged: StagedPackage,
-    ) -> Result<SchemaPublication, DatabaseError> {
+    ) -> Result<Published, DatabaseError> {
         let StagedPackage {
             objects,
             changes,
@@ -787,9 +797,12 @@ impl Database {
             if self.write_concern.journal == coordinode_core::txn::write_concern::Journal::Journal {
                 self.engine.sync_applied()?;
             }
-            return Ok(SchemaPublication {
-                committed: false,
-                objects,
+            return Ok(Published {
+                report: SchemaPublication {
+                    committed: false,
+                    objects,
+                },
+                labels,
             });
         }
         if let Err(refused) = self.commit_catalog_txn(txn) {
@@ -819,9 +832,12 @@ impl Database {
                 .submit_certification(operation)
                 .map_err(DatabaseError::Other)?;
         }
-        Ok(SchemaPublication {
-            committed: true,
-            objects,
+        Ok(Published {
+            report: SchemaPublication {
+                committed: true,
+                objects,
+            },
+            labels,
         })
     }
 

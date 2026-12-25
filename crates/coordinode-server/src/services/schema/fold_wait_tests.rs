@@ -1,6 +1,7 @@
-//! Catalog calls that wait for the fold of an earlier change, held back by a
-//! commit in flight: the database serves everyone else meanwhile, and a call
-//! given up while it waits changes nothing once the fold goes through.
+//! Catalog calls that wait, for the fold of an earlier change held back by a
+//! commit in flight or for the proof of what they published: the database
+//! serves everyone else meanwhile, and a call given up ends its wait. Given up
+//! before its commit it changes nothing; after it, what it published stands.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,8 +9,9 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use coordinode_core::budget::{BudgetStop, CancelFlag};
+use coordinode_core::schema::definition::{LabelSchema, PropertyDef, PropertyType};
 use coordinode_core::txn::command::ActingContext;
-use coordinode_embed::{Database, DatabaseError};
+use coordinode_embed::{Database, DatabaseError, Intent, LabelDeclaration, SchemaPackage};
 use parking_lot::RwLock;
 
 use super::{ChangeBounds, ParsedPublication, SchemaServiceImpl, publish_here};
@@ -122,13 +124,10 @@ impl FoldHeld {
             .expect("alter");
         let (end, holder) = held.recv().expect("the commit in flight");
 
-        let (parked, waits) = channel();
-        *coordinode_query::index::lifecycle::ON_FOLD_WAIT.lock() =
-            Some(Box::new(move || parked.send(()).unwrap_or_default()));
         Self {
             svc,
             chore,
-            waits,
+            waits: next_fold_wait(),
             end,
             holder,
             _dir: dir,
@@ -136,14 +135,8 @@ impl FoldHeld {
     }
 
     /// The definition of `name`, when it has one.
-    fn stored(&self, name: &str) -> Option<coordinode_core::schema::definition::LabelSchema> {
-        self.svc
-            .database()
-            .read()
-            .label_schemas()
-            .expect("schemas")
-            .into_iter()
-            .find(|s| s.name == name)
+    fn stored(&self, name: &str) -> Option<LabelSchema> {
+        stored(&self.svc, name)
     }
 
     /// Everything a call waiting for the fold leaves to others: the database
@@ -169,6 +162,83 @@ impl FoldHeld {
         self.end.send(()).expect("the holder waits");
         self.holder.join().expect("the commit ends");
         (self.svc, self._dir)
+    }
+}
+
+/// Told when the next call to wait for a fold has parked.
+fn next_fold_wait() -> Receiver<()> {
+    let (parked, waits) = channel();
+    *coordinode_query::index::lifecycle::ON_FOLD_WAIT.lock() =
+        Some(Box::new(move || parked.send(()).unwrap_or_default()));
+    waits
+}
+
+/// The definition of `name` in the database of `svc`, when it has one.
+fn stored(svc: &SchemaServiceImpl, name: &str) -> Option<LabelSchema> {
+    svc.database()
+        .read()
+        .label_schemas()
+        .expect("schemas")
+        .into_iter()
+        .find(|s| s.name == name)
+}
+
+/// A service over a fresh database, with no label defined.
+fn service() -> (Arc<SchemaServiceImpl>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Database::open(dir.path()).expect("open database");
+    let svc = Arc::new(SchemaServiceImpl::new(Arc::new(RwLock::new(database))));
+    (svc, dir)
+}
+
+/// Hold the next proof of a definition before it concludes anything: told
+/// once it is reached, it goes on when the sender is used or dropped.
+fn hold_next_proof() -> (Receiver<()>, Sender<()>) {
+    let (reach, reached) = channel();
+    let (resume, go_on) = channel::<()>();
+    *coordinode_query::index::lifecycle::AFTER_PROOF.lock() = Some(Box::new(move || {
+        reach.send(()).unwrap_or_default();
+        go_on.recv().unwrap_or_default();
+    }));
+    (reached, resume)
+}
+
+/// A call served by a runtime of its own, so that the end of everything it
+/// started, the blocking part included, can be waited for.
+struct ServedApart {
+    runtime: tokio::runtime::Runtime,
+    call: tokio::task::JoinHandle<()>,
+}
+
+impl ServedApart {
+    fn new(call: impl Future<Output = ()> + Send + 'static) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let call = runtime.spawn(call);
+        Self { runtime, call }
+    }
+
+    /// Drop the call as its client leaving does, and wait until its blocking
+    /// part has returned: closing a runtime waits for that.
+    async fn client_leaves(self) {
+        self.call.abort();
+        let gone = tokio::time::timeout(PATIENCE, self.call)
+            .await
+            .expect("the call holds its handler")
+            .expect_err("the call was dropped");
+        assert!(gone.is_cancelled(), "{gone:?}");
+        let runtime = self.runtime;
+        let (closed, ended) = channel();
+        std::thread::spawn(move || {
+            drop(runtime);
+            closed.send(()).unwrap_or_default();
+        });
+        ended
+            .recv_timeout(PATIENCE)
+            .expect("the call went on waiting for a client that left");
     }
 }
 
@@ -205,26 +275,226 @@ async fn a_publication_waiting_for_a_fold_serves_others() {
 async fn a_definition_whose_client_left_the_wait_defines_nothing() {
     let held = FoldHeld::new().await;
     let svc = Arc::clone(&held.svc);
-    let defining = tokio::spawn(async move {
-        svc.create_label(Request::new(label("Errand", &["Thing"])))
-            .await
+    let defining = ServedApart::new(async move {
+        let answered = svc
+            .create_label(Request::new(label("Errand", &["Thing"])))
+            .await;
+        panic!("answered with the fold held: {answered:?}");
     });
     held.waits.recv_timeout(PATIENCE).expect("it waits");
     held.assert_serves_others().await;
 
-    // The call's future is dropped before the fold may go through.
-    defining.abort();
-    let gone = defining.await.expect_err("the call was dropped");
-    assert!(gone.is_cancelled(), "{gone:?}");
+    // The whole call has ended with the fold still held back.
+    defining.client_leaves().await;
+    assert!(held.stored("Errand").is_none());
 
     let (svc, _dir) = held.release();
-    // Refused as already defined had the dropped call gone on.
+    assert!(stored(&svc, "Errand").is_none());
     let defined = svc
         .create_label(Request::new(label("Errand", &["Thing"])))
         .await
         .expect("nothing defined it")
         .into_inner();
     assert_eq!(defined.implies, ["Thing"]);
+}
+
+/// Of two definitions of one label waiting for the same fold, one is made and
+/// the other is refused as what it is: the label defined meanwhile, or a
+/// conflict to retry. The winner's definition stands.
+/// Bug prevented: definitions no longer exclude each other through the
+/// database's lock, so the loser may meet the winner only at its commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_concurrent_definition_of_one_label_is_refused_by_type() {
+    let held = FoldHeld::new().await;
+    let define = |svc: Arc<SchemaServiceImpl>| {
+        tokio::spawn(async move {
+            svc.create_label(Request::new(label("Errand", &["Thing"])))
+                .await
+        })
+    };
+    let one = define(Arc::clone(&held.svc));
+    held.waits.recv_timeout(PATIENCE).expect("the first waits");
+    let waits = next_fold_wait();
+    let other = define(Arc::clone(&held.svc));
+    waits.recv_timeout(PATIENCE).expect("the second waits");
+
+    let (svc, _dir) = held.release();
+    let one = one.await.expect("the first call ends");
+    let other = other.await.expect("the second call ends");
+    let (made, refused) = match (one, other) {
+        (Ok(made), Err(refused)) | (Err(refused), Ok(made)) => (made.into_inner(), refused),
+        both => panic!("one is made and one refused: {both:?}"),
+    };
+    assert!(
+        matches!(
+            refused.code(),
+            tonic::Code::AlreadyExists | tonic::Code::Aborted
+        ),
+        "{refused:?}"
+    );
+    let stands = stored(&svc, "Errand").expect("defined");
+    assert_eq!(stands.schema_revision, made.schema_revision);
+    assert_eq!(stands.implies(), ["Thing"]);
+}
+
+/// A definition answers with what it defined, though the label was changed
+/// between its proof putting it in force and the answer.
+/// Bug prevented: the answer was looked up by name afterwards, so it was the
+/// later change's definition, or an internal error after a success.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_definition_answers_with_its_own_after_a_later_change() {
+    let (svc, _dir) = service();
+    let (changed, own) = channel();
+    let database = Arc::clone(svc.database());
+    // Runs once the proof has concluded, before anyone waiting for it is
+    // told.
+    *coordinode_query::index::lifecycle::AFTER_CERTIFICATION.lock() = Some(Box::new(move || {
+        let database = database.read();
+        let errand = || {
+            database
+                .label_schemas()
+                .expect("schemas")
+                .into_iter()
+                .find(|s| s.name == "Errand")
+                .expect("defined")
+        };
+        let own = errand();
+        let mut next = own.clone();
+        next.add_property(PropertyDef::new("due", PropertyType::Int));
+        database
+            .publish_schema(SchemaPackage {
+                labels: vec![LabelDeclaration {
+                    schema: next,
+                    intent: Intent::Change {
+                        expected_revision: own.schema_revision,
+                    },
+                }],
+                ..SchemaPackage::default()
+            })
+            .expect("the later change");
+        changed
+            .send((own.schema_revision, errand().schema_revision))
+            .expect("the test takes it");
+    }));
+
+    let defined = svc
+        .create_label(Request::new(label("Errand", &[])))
+        .await
+        .expect("defined")
+        .into_inner();
+    let (own, later) = own.recv_timeout(PATIENCE).expect("changed");
+    assert!(later > own, "the later change is a revision of its own");
+    assert_eq!(defined.schema_revision, own);
+    assert_eq!(
+        defined
+            .properties
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["title"]
+    );
+}
+
+/// A definition whose client leaves while it is being proved stops waiting,
+/// and so does a wait for that proof; the definition stands and its proof goes
+/// on to put it in force.
+/// Bug prevented: the wait for a proof heard nothing of the client, and kept
+/// its thread until the proof or the wait's own end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_leaving_the_proof_leaves_it_running() {
+    let (svc, _dir) = service();
+    let (reached, resume) = hold_next_proof();
+    let defining = ServedApart::new({
+        let svc = Arc::clone(&svc);
+        async move {
+            let answered = svc.create_label(Request::new(label("Errand", &[]))).await;
+            panic!("answered with the proof held: {answered:?}");
+        }
+    });
+    reached
+        .recv_timeout(PATIENCE)
+        .expect("the proof is reached");
+    defining.client_leaves().await;
+
+    let operation = stored(&svc, "Errand")
+        .expect("published")
+        .candidate()
+        .expect("still being proved")
+        .operation
+        .as_raw();
+    let awaited = move |wait: Duration| {
+        Request::new(schema::AwaitSchemaRequest {
+            operations: vec![operation],
+            wait: Some(prost_types::Duration::try_from(wait).expect("a wait")),
+        })
+    };
+    let (started, waits) = channel();
+    let waiting = ServedApart::new({
+        let svc = Arc::clone(&svc);
+        async move {
+            started.send(()).expect("the test waits");
+            let answered = svc.await_schema(awaited(PATIENCE * 10)).await;
+            panic!("answered with the proof held: {answered:?}");
+        }
+    });
+    waits.recv_timeout(PATIENCE).expect("the wait started");
+    waiting.client_leaves().await;
+
+    resume.send(()).expect("the proof is held");
+    let ready = svc
+        .await_schema(awaited(PATIENCE))
+        .await
+        .expect("await")
+        .into_inner();
+    assert_eq!(
+        ready.operations[0].state,
+        schema::SchemaReadinessState::Ready as i32,
+        "{ready:?}"
+    );
+    let stands = stored(&svc, "Errand").expect("defined");
+    assert!(stands.candidate().is_none(), "{stands:?}");
+}
+
+/// A definition whose time runs out while someone else has the database to
+/// themselves ends then, though it has committed; the definition stands.
+/// Bug prevented: the lock for the answer was waited for without an end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_does_not_outwait_the_call() {
+    let (svc, _dir) = service();
+    let (reached, resume) = hold_next_proof();
+    let mut request = Request::new(label("Errand", &[]));
+    request.set_timeout(Duration::from_secs(2));
+    let defining = tokio::spawn({
+        let svc = Arc::clone(&svc);
+        async move { svc.create_label(request).await }
+    });
+    reached
+        .recv_timeout(PATIENCE)
+        .expect("the proof is reached");
+
+    let database = Arc::clone(svc.database());
+    let (locked, taken) = channel();
+    let (release, released) = channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let exclusive = database.write();
+        locked.send(()).expect("the test waits");
+        released.recv().unwrap_or_default();
+        drop(exclusive);
+    });
+    taken
+        .recv_timeout(PATIENCE)
+        .expect("the call holds the database while it is proved");
+    resume.send(()).expect("the proof is held");
+
+    let answered = tokio::time::timeout(PATIENCE, defining).await;
+    release.send(()).expect("the holder waits");
+    holder.join().expect("the holder ends");
+    let refused = answered
+        .expect("the call went on past its end")
+        .expect("the call ends")
+        .expect_err("the database was taken past the call's end");
+    assert_eq!(refused.code(), tonic::Code::DeadlineExceeded, "{refused:?}");
+    assert!(stored(&svc, "Errand").is_some(), "it had committed");
 }
 
 /// A publication that may no longer be made when its wait ends publishes

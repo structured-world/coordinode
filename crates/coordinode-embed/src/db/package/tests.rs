@@ -2128,7 +2128,8 @@ async fn background_lookup_provisioning_does_not_refuse_a_lone_publication() {
         .expect("the background provisioning");
     let published = session
         .finish_publication(txn, staged)
-        .expect("the lone writer's publication is not refused");
+        .expect("the lone writer's publication is not refused")
+        .report;
     assert!(published.committed);
     assert_settled(&session, &published);
     drop(session);

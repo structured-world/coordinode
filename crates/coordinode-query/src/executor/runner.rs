@@ -24819,7 +24819,7 @@ fn execute_alter_node_type_implies(
     builds
         .submit_certification(operation)
         .map_err(ExecutionError::Unsupported)?;
-    let outcome = builds.wait_until(operation, Some(until))?;
+    let outcome = builds.wait_until(operation, Some(until), None)?;
     ctx.forget_label_schema(label);
     let mut row = Row::new();
     row.insert("label".to_string(), Value::String(label.to_string()));

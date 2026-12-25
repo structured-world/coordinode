@@ -130,7 +130,7 @@ impl Database {
             .rebuild(def)
             .map_err(DatabaseError::Other)?;
         self.index_builds
-            .wait_until(def.generation, Some(deadline))?;
+            .wait_until(def.generation, Some(deadline), None)?;
         Ok(def.generation)
     }
 }

@@ -8,14 +8,15 @@ use core::ops::Deref;
 use core::time::Duration;
 use std::time::Instant;
 
-use coordinode_core::budget::{BudgetStop, CancelFlag};
+use coordinode_core::budget::{BudgetStop, CancelFlag, Thrown};
 use coordinode_core::schema::definition::{ConstraintState, LabelSchema};
 use coordinode_core::txn::command::ActingContext;
+use coordinode_modality::StoreError;
 use coordinode_query::executor::runner::{CatalogObject, ExecutionError};
 use coordinode_query::index::{BuildError, GenerationId, IndexBuildOutcome};
 
-use super::catalog::{CatalogOptions, check_label_declaration, only_revision};
-use super::package::{Attempt, Declarations, Existing};
+use super::catalog::{CatalogOptions, check_label_declaration};
+use super::package::{Attempt, Declarations, Existing, Published};
 use super::{
     Database, DatabaseError, PublishOptions, Readiness, SchemaPackage, SchemaPublication,
     SchemaReadiness,
@@ -28,7 +29,8 @@ pub enum LentFor {
     /// longer make one: nothing of it ran.
     Attempt,
     /// The answer of a call that has changed the catalog, or changes nothing.
-    /// The call's end does not refuse it: what it did stands.
+    /// Refused only when the database could not be lent within the call's
+    /// time: what the call did stands.
     Answer,
 }
 
@@ -64,9 +66,11 @@ where
         }
     }
 
-    /// The same calls ending by `deadline`, or once `cancel` is thrown: a
-    /// publication not committed by then commits nothing. One that committed
-    /// stands, and its answer waits no longer than `deadline`.
+    /// The same calls ending by `deadline`, or once `cancel` is thrown,
+    /// every wait of theirs included. A publication not yet handed to its
+    /// commit by then publishes nothing. One handed over is not taken back:
+    /// it commits or is refused as if the call had no end, the proofs and
+    /// builds it started go on, and only the call stops waiting for them.
     #[must_use]
     pub fn ending(mut self, deadline: Option<Instant>, cancel: Option<CancelFlag>) -> Self {
         self.deadline = deadline;
@@ -79,33 +83,39 @@ where
     /// # Errors
     ///
     /// As there; [`DatabaseError::Budget`] for a call cancelled or out of
-    /// time before it committed: nothing is published.
+    /// time before its publication was handed to its commit: nothing is
+    /// published.
     pub fn publish_schema(
         &self,
         package: SchemaPackage,
         options: &PublishOptions,
     ) -> Result<SchemaPublication, DatabaseError> {
         self.publish(&Declarations::of_package(package, options)?, None)
+            .map(|published| published.report)
     }
 
-    /// [`Database::define_label_with`].
+    /// [`Database::define_label_with`], answering with the definition this
+    /// call put in force, or, while it is still being proved, published as a
+    /// candidate: never one a later change made of it.
     ///
     /// # Errors
     ///
-    /// As there and as [`Self::publish_schema`].
+    /// As there and as [`Self::publish_schema`]. [`DatabaseError::Budget`]
+    /// also for a call that ended while its published definition was being
+    /// proved: the definition stands, and the proof goes on.
     pub fn define_label(
         &self,
         schema: LabelSchema,
         options: &CatalogOptions,
-    ) -> Result<u64, DatabaseError> {
+    ) -> Result<LabelSchema, DatabaseError> {
         self.publish_label_definition(options.actor.clone(), schema, Existing::Refuse)
     }
 
-    /// [`Database::await_schema`].
+    /// [`Database::await_schema`], for no longer than the call lasts.
     ///
     /// # Errors
     ///
-    /// As there.
+    /// As [`Self::await_operations`].
     pub fn await_schema(
         &self,
         publication: &SchemaPublication,
@@ -122,23 +132,27 @@ where
         (self.lend)(LentFor::Answer)?.readiness_after(publication, outcomes)
     }
 
-    /// [`Database::await_operations`].
+    /// [`Database::await_operations`], for no longer than the call lasts.
     ///
     /// # Errors
     ///
-    /// As there.
+    /// As there; [`DatabaseError::Budget`] for a call cancelled, or out of
+    /// time before its answer: the operations go on.
     pub fn await_operations(
         &self,
         operations: &[GenerationId],
         wait: Duration,
     ) -> Result<Vec<(GenerationId, Readiness)>, DatabaseError> {
         // One end for every operation waited for.
-        let deadline = super::wait_end(wait, None)?;
+        let left = self
+            .deadline
+            .map(|end| end.saturating_duration_since(Instant::now()));
+        let end = super::wait_end(wait, left)?;
         let builds = (self.lend)(LentFor::Answer)?.index_builds.clone();
         let mut out = Vec::with_capacity(operations.len());
         let mut any_published = false;
         for &operation in operations {
-            let readiness = match builds.wait_until(operation, Some(deadline))? {
+            let readiness = match builds.wait_until(operation, Some(end), self.cancelled())? {
                 Some(IndexBuildOutcome::Published { .. }) => {
                     any_published = true;
                     Readiness::Ready
@@ -184,14 +198,14 @@ where
         &self,
         declared: &Declarations,
         mut until: Option<Instant>,
-    ) -> Result<SchemaPublication, DatabaseError> {
+    ) -> Result<Published, DatabaseError> {
         loop {
             let (overlap, builds) = {
                 let database = (self.lend)(LentFor::Attempt)?;
                 // The wait for the database may have outlasted the call.
                 self.check()?;
                 match database.attempt_publication(declared, || self.check())? {
-                    Attempt::Published(publication) => return Ok(publication),
+                    Attempt::Published(published) => return Ok(published),
                     Attempt::Overlaps(overlap) => (overlap, database.index_builds.clone()),
                 }
             };
@@ -199,8 +213,7 @@ where
                 Some(end) => end,
                 None => *until.insert(self.no_later(builds.statement_deadline()?)),
             };
-            let cancelled = self.cancel.as_ref().map(CancelFlag::thrown);
-            if let Err(refused) = builds.outwait_fold(overlap.into(), end, cancelled) {
+            if let Err(refused) = builds.outwait_fold(overlap.into(), end, self.cancelled()) {
                 // The call's own end, when that ended the wait.
                 self.check()?;
                 return Err(refused.into());
@@ -213,20 +226,21 @@ where
     /// created or dropped concurrently is neither lost nor brought back: that
     /// transaction's commit refuses this one instead. A definition equal to
     /// the current one changes nothing: no revision, no commit, no pass over
-    /// the label's nodes.
+    /// the label's nodes. Returns the definition this publication put in
+    /// force, or the candidate it published when that is still being proved.
     pub(super) fn publish_label_definition(
         &self,
         actor: Option<ActingContext>,
         schema: LabelSchema,
         existing: Existing,
-    ) -> Result<u64, DatabaseError> {
+    ) -> Result<LabelSchema, DatabaseError> {
         check_label_declaration(&schema)?;
         let name = schema.name.clone();
         let builds = (self.lend)(LentFor::Attempt)?.index_builds.clone();
         // One end for all the call waits for: the fold of an earlier change
         // it overlaps, then its own proof.
         let until = self.no_later(builds.statement_deadline()?);
-        let published = self.publish(
+        let Published { report, labels } = self.publish(
             &Declarations {
                 actor,
                 labels: vec![(schema, existing)],
@@ -234,13 +248,26 @@ where
             },
             Some(until),
         )?;
-        let Some(operation) = published.objects.first().and_then(|o| o.operation) else {
-            return Ok(only_revision(&published));
-        };
         // Facts that could refuse a stored node are put in force by their
         // proof; the call waits for it as a statement waits for a build.
-        let outcome = builds.wait_until(operation, Some(until))?;
-        (self.lend)(LentFor::Answer)?.concluded_definition(&name, &published, operation, outcome)
+        if let Some(operation) = report.objects.first().and_then(|o| o.operation) {
+            let outcome = builds.wait_until(operation, Some(until), self.cancelled())?;
+            let database = (self.lend)(LentFor::Answer)?;
+            if let Some(in_force) = database.concluded_definition(&name, operation, outcome)? {
+                return Ok(in_force);
+            }
+        }
+        labels.into_iter().next().ok_or_else(|| {
+            ExecutionError::from(StoreError::Invariant(format!(
+                "the publication of :{name} left no definition of it"
+            )))
+            .into()
+        })
+    }
+
+    /// Resolves once the call is cancelled, when it can be.
+    fn cancelled(&self) -> Option<Thrown<'_>> {
+        self.cancel.as_ref().map(CancelFlag::thrown)
     }
 
     /// `end`, or the call's own when that comes first.

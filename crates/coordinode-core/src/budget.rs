@@ -65,6 +65,14 @@ impl CancelFlag {
 #[must_use = "a future does nothing unless polled"]
 pub struct Thrown<'f>(&'f CancelFlag);
 
+impl Thrown<'_> {
+    /// Whether it has resolved, without registering anyone to be woken: what
+    /// a waiter already registered looks at each time it wakes.
+    pub fn is_thrown(&self) -> bool {
+        self.0.is_cancelled()
+    }
+}
+
 impl core::future::Future for Thrown<'_> {
     type Output = ();
 
