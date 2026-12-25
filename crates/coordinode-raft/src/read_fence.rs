@@ -804,10 +804,12 @@ impl ReadFence {
     /// clock alone never gives), and the log applied through
     /// `after_position`, which must count entries of this member's history.
     ///
-    /// A position is met once the log is applied through it and the closed
-    /// bound covers every commit of that prefix: a view taken at the closed
-    /// bound then holds the prefix's effects. It is answered as the commit
-    /// timestamp bound it amounts to, which the read's view must reach.
+    /// A position is met once the log is applied through it, and is answered
+    /// as the commit timestamp bound it amounts to, which the read's view must
+    /// reach. Every view of a member stands under its closed bound, so with a
+    /// `wait` the read also waits for that bound to cover the prefix; without
+    /// one, or once the wait is over, the bound answered may still be open
+    /// here, and the caller refuses the read or sends it on.
     ///
     /// A bound not met is refused at once as not ready, unless `wait` asks
     /// the read to wait for it: then it waits up to `wait` as entries apply,
@@ -851,12 +853,11 @@ impl ReadFence {
             coordinode_storage::stage_timing::record("causal.gap", looking);
             let missing = match gap {
                 Ok(bound) => {
-                    // A position met, the read allowed a wait and the
-                    // prefix is not closed yet: a view chosen at the closed
-                    // bound would leave part of it out, so the wait goes on
-                    // until it is closed too. Running out of it refuses
-                    // nothing here: a latest view holds the prefix already,
-                    // and a lower one is refused where it is chosen.
+                    // The position is applied and its prefix not closed yet:
+                    // no view of this member holds the prefix before it is,
+                    // so a read allowed to wait waits for that too. Running
+                    // out of the wait refuses nothing here: the bound goes
+                    // back, and a view below it is refused where it is taken.
                     if let (Some(deadline), Some(ts)) = (deadline, bound)
                         && self.complete_through().is_none_or(|through| through < ts)
                         && self.progress_toward(ts, deadline).await
@@ -982,11 +983,10 @@ impl ReadFence {
                 );
                 return Ok(Err((missing, CausalShort::Applying)));
             }
-            // Applied through the position, the prefix is in this member's
-            // latest view. A view chosen lower (at the closed bound) holds it
-            // only up to the prefix's commit ceiling, which the read carries
-            // on as the timestamp its view must reach; it is not required
-            // complete here, since a latest view needs no closed bound.
+            // Applied through the position, the prefix is stored here. A view
+            // at the closed bound holds it once that bound passes the prefix's
+            // commit ceiling, which the read carries on as the timestamp its
+            // view must reach; whether it has is the caller's to ask.
             let prefix = self
                 .prefix_ceiling(position.index)
                 .await?

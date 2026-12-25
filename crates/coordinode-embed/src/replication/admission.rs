@@ -651,9 +651,12 @@ impl Admitter {
                     // A position is met once it is applied here; its commits
                     // may still be open, and no view holds them until they
                     // are closed. The leader closes them itself, before any
-                    // follower learns of it, so it keeps its read.
+                    // follower learns of it, so it keeps its read. A bound no
+                    // higher than the timestamp asked for is closed already:
+                    // the call above found it so.
                     Ok(Some(bound))
-                        if !fence.locally_leads()
+                        if after_ts < Some(bound)
+                            && !fence.locally_leads()
                             && fence
                                 .complete_through()
                                 .is_none_or(|through| through < bound) =>
