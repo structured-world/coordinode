@@ -18,6 +18,7 @@
 pub mod export;
 mod incoming;
 pub mod restore;
+mod text_value;
 
 /// Backup output format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

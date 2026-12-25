@@ -16,6 +16,8 @@ use coordinode_storage::engine::StorageSnapshot;
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::partition::Partition;
 
+use super::text_value;
+
 /// Build node key prefix for a shard: `node:<shard_id_be_bytes>`
 fn node_shard_prefix(shard_id: u16) -> Vec<u8> {
     let mut prefix = Vec::with_capacity(7);
@@ -385,7 +387,7 @@ pub fn export_cypher<W: Write>(
             .map(cypher_name)
             .collect::<Result<Vec<_>, _>>()?
             .join(":");
-        let props_str = format_cypher_props(&props);
+        let props_str = format_cypher_props(&props)?;
 
         let id = node_id.as_raw();
         let node = if props_str.is_empty() {
@@ -422,7 +424,7 @@ pub fn export_cypher<W: Write>(
         let rel = if properties.is_empty() {
             format!(":{edge_type}")
         } else {
-            format!(":{edge_type} {{{}}}", format_cypher_props(&properties))
+            format!(":{edge_type} {{{}}}", format_cypher_props(&properties)?)
         };
         match discriminator {
             None => writeln!(writer, "CREATE (n{source})-[{rel}]->(n{target});")?,
@@ -652,95 +654,12 @@ fn resolve_properties(
         let name = interner.resolve(field_id).ok_or_else(|| {
             ExportError::Serialization(format!("stored field id {field_id} has no binding"))
         })?;
-        map.insert(name.to_string(), value_to_json(value));
+        map.insert(name.to_string(), text_value::encode(value));
     }
     Ok(map)
 }
 
-/// Convert a CoordiNode Value to serde_json::Value.
-pub(crate) fn value_to_json(value: &Value) -> serde_json::Value {
-    match value {
-        Value::Null => serde_json::Value::Null,
-        Value::Bool(b) => serde_json::Value::Bool(*b),
-        Value::Int(i) => serde_json::json!(i),
-        Value::Float(f) => serde_json::json!(f),
-        Value::String(s) => serde_json::Value::String(s.clone()),
-        Value::Timestamp(ts) => serde_json::json!({"_timestamp": ts}),
-        Value::Vector(v) => serde_json::json!(v),
-        Value::Blob(b) => serde_json::json!({"_blob_ref": hex::encode(b)}),
-        Value::Array(arr) => {
-            let items: Vec<serde_json::Value> = arr.iter().map(value_to_json).collect();
-            serde_json::Value::Array(items)
-        }
-        Value::Map(m) => {
-            let obj: serde_json::Map<String, serde_json::Value> = m
-                .iter()
-                .map(|(k, v)| (k.clone(), value_to_json(v)))
-                .collect();
-            serde_json::Value::Object(obj)
-        }
-        Value::Geo(g) => serde_json::json!({"_geo": g}),
-        Value::Binary(b) => serde_json::json!({"_binary": hex::encode(b)}),
-        Value::Document(v) => serde_json::json!({"_document": rmpv_to_json(v)}),
-        Value::MultiVector(rows) => serde_json::json!({"_multi_vector": rows}),
-        Value::Path(p) => serde_json::json!({"_path": {
-            "nodes": p.nodes,
-            "rels": p.rels.iter().map(|r| {
-                let mut rel = serde_json::json!({
-                    "type": r.edge_type,
-                    "source": r.source,
-                    "target": r.target,
-                });
-                if let Some(discriminator) = &r.discriminator {
-                    rel["discriminator"] = value_to_json(discriminator);
-                }
-                rel
-            }).collect::<Vec<_>>(),
-        }}),
-    }
-}
-
-/// Convert an rmpv::Value to serde_json::Value for export.
-fn rmpv_to_json(v: &rmpv::Value) -> serde_json::Value {
-    match v {
-        rmpv::Value::Nil => serde_json::Value::Null,
-        rmpv::Value::Boolean(b) => serde_json::Value::Bool(*b),
-        rmpv::Value::Integer(i) => {
-            if let Some(n) = i.as_i64() {
-                serde_json::json!(n)
-            } else if let Some(n) = i.as_u64() {
-                serde_json::json!(n)
-            } else {
-                serde_json::Value::Null
-            }
-        }
-        rmpv::Value::F32(f) => serde_json::json!(f),
-        rmpv::Value::F64(f) => serde_json::json!(f),
-        rmpv::Value::String(s) => {
-            serde_json::Value::String(s.as_str().unwrap_or_default().to_string())
-        }
-        rmpv::Value::Binary(b) => serde_json::json!({"_binary": hex::encode(b)}),
-        rmpv::Value::Array(arr) => serde_json::Value::Array(arr.iter().map(rmpv_to_json).collect()),
-        rmpv::Value::Map(entries) => {
-            let obj: serde_json::Map<String, serde_json::Value> = entries
-                .iter()
-                .filter_map(|(k, v)| {
-                    let key = match k {
-                        rmpv::Value::String(s) => s.as_str().map(|s| s.to_string()),
-                        _ => Some(format!("{k}")),
-                    };
-                    key.map(|k| (k, rmpv_to_json(v)))
-                })
-                .collect();
-            serde_json::Value::Object(obj)
-        }
-        rmpv::Value::Ext(type_id, data) => {
-            serde_json::json!({"_ext": {"type": type_id, "data": hex::encode(data)}})
-        }
-    }
-}
-
-/// `name` as a label or type of a statement: as it is when it is a plain
+/// `name` as a label, type or property of a statement: as it is when it is a plain
 /// identifier, else in backticks, one within it written twice. A statement
 /// takes one line of the dump, so a name with a line break has no form there.
 fn cypher_name(name: &str) -> Result<Cow<'_, str>, ExportError> {
@@ -760,12 +679,14 @@ fn cypher_name(name: &str) -> Result<Cow<'_, str>, ExportError> {
 }
 
 /// Format properties as Cypher property string: `name: "Alice", age: 30`
-fn format_cypher_props(props: &serde_json::Map<String, serde_json::Value>) -> String {
-    props
+fn format_cypher_props(
+    props: &serde_json::Map<String, serde_json::Value>,
+) -> Result<String, ExportError> {
+    let named = props
         .iter()
-        .map(|(k, v)| format!("{k}: {v}"))
-        .collect::<Vec<_>>()
-        .join(", ")
+        .map(|(name, value)| Ok(format!("{}: {value}", cypher_name(name)?)))
+        .collect::<Result<Vec<_>, ExportError>>()?;
+    Ok(named.join(", "))
 }
 
 /// The edge type and source a forward adjacency `key` names; `None` for the

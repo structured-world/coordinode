@@ -32,6 +32,7 @@ use sha2::{Digest as _, Sha256};
 use super::BackupFormat;
 use super::export::BackupEntry;
 use super::incoming;
+use super::text_value;
 
 /// Errors during restore.
 #[derive(Debug, thiserror::Error)]
@@ -286,6 +287,14 @@ pub(crate) fn run(
         engine.persist_partition(Partition::Schema).map_err(storage)
     };
 
+    // Whole postings and records say nothing of each other as they are
+    // written, so a binary dump is judged before them. The commits of a text
+    // format judge what it brings.
+    let contradicts = || match format {
+        BackupFormat::Binary => incoming::contradiction(engine, source),
+        _ => Ok(None),
+    };
+
     let mut surveys = 0;
     loop {
         surveys += 1;
@@ -327,6 +336,11 @@ pub(crate) fn run(
             validate_manifest(engine, manifest, options.force || resume)?;
         }
         if resume {
+            // A definition made while it stood interrupted binds what it has
+            // yet to write. The load stays recorded: a part of it is in.
+            if let Some(why) = contradicts()? {
+                return Err(RestoreError::SchemaMismatch(why));
+            }
             // Its own records are in the store and its sequences are taken.
             break;
         }
@@ -346,12 +360,7 @@ pub(crate) fn run(
                 first: checked.issued,
             });
         }
-        // Whole postings and records say nothing of each other as they are
-        // written, so a binary dump is judged here. The commits of a text
-        // format judge what it brings.
-        if format == BackupFormat::Binary
-            && let Some(why) = incoming::contradiction(engine, source)?
-        {
+        if let Some(why) = contradicts()? {
             if recorded.is_some() {
                 forget_load()?;
             }
@@ -1115,9 +1124,9 @@ fn restore_json<R: BufRead>(
                         ))
                     })?),
                 };
-                let props = obj.get("properties").and_then(|v| v.as_object());
+                let props = json_props(&obj)?;
                 load.node(shard_id, id, |t, txn| {
-                    write_node(t, txn, shard_id, id, valid_from, labels, json_props(props))
+                    write_node(t, txn, shard_id, id, valid_from, labels, props)
                 })?;
             }
             "edge" => {
@@ -1150,9 +1159,9 @@ fn restore_json<R: BufRead>(
                 if let Some(suffix) = &discriminator {
                     check_instance_key(edgeprop_instance_key_len(edge_type, suffix.len()))?;
                 }
-                let props = obj.get("properties").and_then(|v| v.as_object());
+                let props = json_props(&obj)?;
                 load.edge(edge_type, |t, txn| {
-                    write_edge_record(
+                    write_edge(
                         t,
                         txn,
                         source,
@@ -1400,7 +1409,7 @@ fn restore_apoc_json<R: BufRead>(
                 }
                 let props = obj.get("properties").and_then(|v| v.as_object());
                 load.edge(edge_type, |t, txn| {
-                    write_edge_record(t, txn, source, target, edge_type, None, props)
+                    write_edge_record(t, txn, source, target, edge_type, props)
                 })?;
             }
             _ => {}
@@ -1441,8 +1450,8 @@ fn field_ids(fields: &dyn FieldRegistrar, names: &[&str]) -> Result<Vec<u32>, Re
         .map_err(|e| RestoreError::Storage(e.to_string()))
 }
 
-/// Stage one node (labels + properties) in `txn`, registering its property
-/// names first.
+/// Stage one node of an import (labels + properties) in `txn`, registering its
+/// property names first.
 fn write_node_record(
     target: &RestoreTarget<'_>,
     txn: &mut Transaction<'_>,
@@ -1451,19 +1460,37 @@ fn write_node_record(
     labels: Vec<String>,
     props: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Result<(), RestoreError> {
-    write_node(target, txn, shard_id, id, None, labels, json_props(props))
+    write_node(
+        target,
+        txn,
+        shard_id,
+        id,
+        None,
+        labels,
+        imported_props(props),
+    )
 }
 
-/// A json property map as `(name, value)` pairs.
-fn json_props(props: Option<&serde_json::Map<String, serde_json::Value>>) -> Vec<(String, Value)> {
+/// The properties of a line of a `json` dump. Read in both passes: the survey
+/// refuses one that is no value before anything is written.
+fn json_props(line: &serde_json::Value) -> Result<Vec<(String, Value)>, RestoreError> {
+    line.get("properties")
+        .and_then(|v| v.as_object())
+        .into_iter()
+        .flatten()
+        .map(|(name, value)| Ok((name.clone(), text_value::decode(value)?)))
+        .collect()
+}
+
+/// The properties of an import, whose maps are maps.
+fn imported_props(
+    props: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Vec<(String, Value)> {
     props
-        .map(|props| {
-            props
-                .iter()
-                .map(|(name, value)| (name.clone(), json_to_value(value)))
-                .collect()
-        })
-        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .map(|(name, value)| (name.clone(), text_value::decode_import(value)))
+        .collect()
 }
 
 /// Stage a single fully-built node record in `txn`, the batch it commits
@@ -1588,14 +1615,13 @@ fn note_restored_implication(
     Ok(())
 }
 
-/// Stage one edge from a json property map.
+/// Stage one edge of an import.
 fn write_edge_record(
     target: &RestoreTarget<'_>,
     txn: &mut Transaction<'_>,
     source: u64,
     target_id: u64,
     edge_type: &str,
-    discriminator: Option<&[u8]>,
     props: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Result<(), RestoreError> {
     write_edge(
@@ -1604,8 +1630,8 @@ fn write_edge_record(
         source,
         target_id,
         edge_type,
-        discriminator,
-        json_props(props),
+        None,
+        imported_props(props),
     )
 }
 
@@ -1662,7 +1688,7 @@ fn write_edge(
 /// Restore from a Cypher (OpenCypher `CREATE` statements) backup dump.
 ///
 /// Parses the statement form emitted by [`super::export::export_cypher`], in
-/// which a label or type that is no plain identifier stands in backticks:
+/// which a name that is no plain identifier stands in backticks:
 ///
 /// ```text
 /// CREATE (n<id>:<L1>:<L2> {<props>});
@@ -1670,8 +1696,8 @@ fn write_edge(
 /// ```
 ///
 /// and writes directly to storage, preserving the original node ids so
-/// edges link to their endpoints. Property values are JSON literals (see
-/// `format_cypher_props`), parsed via the shared `json_to_value`.
+/// edges link to their endpoints. Property values are the JSON of
+/// [`text_value`].
 ///
 /// This is the round-trip path for CoordiNode's own cypher dumps. It is
 /// deliberately NOT a general OpenCypher importer: arbitrary external
@@ -1805,26 +1831,7 @@ fn cypher_names(text: &str) -> Result<(Vec<String>, &str), RestoreError> {
     while let Some(after) = rest.strip_prefix(':') {
         let after = after.trim_start();
         let (name, tail) = match after.strip_prefix('`') {
-            Some(quoted) => {
-                let mut name = String::new();
-                let mut quoted = quoted;
-                loop {
-                    let Some((part, tail)) = quoted.split_once('`') else {
-                        return Err(RestoreError::InvalidFormat(format!(
-                            "unterminated name: {text}"
-                        )));
-                    };
-                    name.push_str(part);
-                    // A backtick of the name is written twice.
-                    match tail.strip_prefix('`') {
-                        Some(more) => {
-                            name.push('`');
-                            quoted = more;
-                        }
-                        None => break (name, tail),
-                    }
-                }
-            }
+            Some(quoted) => backticked(quoted).ok_or_else(|| unterminated(text))?,
             None => {
                 let end = after
                     .find(|c: char| c == ':' || c == '{' || c.is_whitespace())
@@ -1838,6 +1845,28 @@ fn cypher_names(text: &str) -> Result<(Vec<String>, &str), RestoreError> {
         rest = tail.trim_start();
     }
     Ok((names, rest))
+}
+
+/// The name `quoted` begins with, past the backtick that opens it, and what
+/// follows the one that closes it; `None` when none does. A backtick of the
+/// name is written twice.
+fn backticked(mut quoted: &str) -> Option<(String, &str)> {
+    let mut name = String::new();
+    loop {
+        let (part, tail) = quoted.split_once('`')?;
+        name.push_str(part);
+        match tail.strip_prefix('`') {
+            Some(more) => {
+                name.push('`');
+                quoted = more;
+            }
+            None => return Some((name, tail)),
+        }
+    }
+}
+
+fn unterminated(text: &str) -> RestoreError {
+    RestoreError::InvalidFormat(format!("unterminated name: {text}"))
 }
 
 /// The properties that end a pattern's element: `{<props>}`, or nothing.
@@ -1913,90 +1942,48 @@ fn parse_pid(s: &str) -> Result<u64, RestoreError> {
         .ok_or_else(|| RestoreError::InvalidFormat(format!("bad node ref: {s}")))
 }
 
-/// Parse a cypher property block `key: <json>, key2: <json>` (no braces)
-/// as emitted by `format_cypher_props`: bare identifier keys, JSON values.
-fn parse_cypher_props(s: &str) -> Result<Vec<(String, Value)>, RestoreError> {
-    let s = s.trim();
-    if s.is_empty() {
-        return Ok(Vec::new());
-    }
+/// Parse the properties `format_cypher_props` writes, `<name>: <json>` by
+/// commas and without the braces: a name that is no plain identifier stands
+/// in backticks, and a value is the JSON of a dump.
+fn parse_cypher_props(text: &str) -> Result<Vec<(String, Value)>, RestoreError> {
+    let bad = || RestoreError::InvalidFormat(format!("bad property: {text}"));
     let mut out = Vec::new();
-    for seg in split_top_level(s, ',') {
-        let seg = seg.trim();
-        if seg.is_empty() {
-            continue;
-        }
-        let colon = find_top_level(seg, ':')
-            .ok_or_else(|| RestoreError::InvalidFormat(format!("bad property: {seg}")))?;
-        let key = seg[..colon].trim().to_string();
-        let val_str = seg[colon + 1..].trim();
-        let json: serde_json::Value = serde_json::from_str(val_str).map_err(|e| {
-            RestoreError::Deserialization(format!("property value '{val_str}': {e}"))
-        })?;
-        out.push((key, json_to_value(&json)));
+    let mut rest = text.trim_start();
+    if rest.is_empty() {
+        return Ok(out);
     }
-    Ok(out)
-}
-
-/// Split `s` on `delim` at the top nesting level only (ignores delimiters
-/// inside `"..."` strings and `[]` / `{}` brackets).
-fn split_top_level(s: &str, delim: char) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let mut depth = 0i32;
-    let mut in_str = false;
-    let mut escaped = false;
-    for (i, c) in s.char_indices() {
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_str = false;
+    loop {
+        let (name, after) = match rest.strip_prefix('`') {
+            Some(quoted) => {
+                let (name, after) = backticked(quoted).ok_or_else(|| unterminated(text))?;
+                (name, after.trim_start().strip_prefix(':').ok_or_else(bad)?)
             }
-            continue;
-        }
-        match c {
-            '"' => in_str = true,
-            '[' | '{' => depth += 1,
-            ']' | '}' => depth -= 1,
-            _ if c == delim && depth == 0 => {
-                parts.push(s[start..i].to_string());
-                start = i + c.len_utf8();
+            None => {
+                let (name, after) = rest.split_once(':').ok_or_else(bad)?;
+                (name.trim_end().to_owned(), after)
             }
-            _ => {}
+        };
+        if name.is_empty() {
+            return Err(bad());
         }
+        let mut values = serde_json::Deserializer::from_str(after).into_iter::<serde_json::Value>();
+        let json = match values.next() {
+            Some(Ok(json)) => json,
+            Some(Err(e)) => {
+                return Err(RestoreError::Deserialization(format!(
+                    "property value '{}': {e}",
+                    after.trim_start()
+                )));
+            }
+            None => return Err(bad()),
+        };
+        out.push((name, text_value::decode(&json)?));
+        rest = after[values.byte_offset()..].trim_start();
+        if rest.is_empty() {
+            return Ok(out);
+        }
+        rest = rest.strip_prefix(',').ok_or_else(bad)?.trim_start();
     }
-    parts.push(s[start..].to_string());
-    parts
-}
-
-/// Byte index of the first top-level `delim` in `s`, or None.
-fn find_top_level(s: &str, delim: char) -> Option<usize> {
-    let mut depth = 0i32;
-    let mut in_str = false;
-    let mut escaped = false;
-    for (i, c) in s.char_indices() {
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match c {
-            '"' => in_str = true,
-            '[' | '{' => depth += 1,
-            ']' | '}' => depth -= 1,
-            _ if c == delim && depth == 0 => return Some(i),
-            _ => {}
-        }
-    }
-    None
 }
 
 /// Restore from a Neo4j APOC cypher-export dump (`apoc.export.cypher.all`).
@@ -2115,7 +2102,7 @@ fn apply_apoc_unwind(
             let target = nested_id(row, "end")?;
             let props = row.get("properties").and_then(|v| v.as_object());
             load.edge(&edge_type, |t, txn| {
-                write_edge_record(t, txn, source, target, &edge_type, None, props)
+                write_edge_record(t, txn, source, target, &edge_type, props)
             })?;
         }
     } else {
@@ -2192,7 +2179,7 @@ fn apply_apoc_plain_rel(stmt: &str, load: &mut Load<'_, '_>) -> Result<(), Resto
     let props = extract_rel_props(create_part)?;
     let (source, target) = (ids[0], ids[1]);
     load.edge(&edge_type, |t, txn| {
-        write_edge_record(t, txn, source, target, &edge_type, None, props.as_ref())
+        write_edge_record(t, txn, source, target, &edge_type, props.as_ref())
     })
 }
 
@@ -2641,93 +2628,6 @@ impl CypherLit {
     }
 }
 
-/// Convert JSON value to CoordiNode Value.
-fn json_to_value(v: &serde_json::Value) -> Value {
-    match v {
-        serde_json::Value::Null => Value::Null,
-        serde_json::Value::Bool(b) => Value::Bool(*b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Value::Int(i)
-            } else if let Some(f) = n.as_f64() {
-                Value::Float(f)
-            } else {
-                Value::Null
-            }
-        }
-        serde_json::Value::String(s) => Value::String(s.clone()),
-        serde_json::Value::Array(arr) => {
-            let items: Vec<Value> = arr.iter().map(json_to_value).collect();
-            Value::Array(items)
-        }
-        serde_json::Value::Object(obj) => {
-            // Check for special types
-            if let Some(ts) = obj.get("_timestamp").and_then(|v| v.as_i64()) {
-                return Value::Timestamp(ts);
-            }
-            if let Some(doc_val) = obj.get("_document") {
-                return Value::Document(json_to_rmpv(doc_val));
-            }
-            if let Some(mv_val) = obj.get("_multi_vector")
-                && let Some(arr) = mv_val.as_array()
-            {
-                let rows: Vec<Vec<f32>> = arr
-                    .iter()
-                    .filter_map(|row| row.as_array())
-                    .map(|row| {
-                        row.iter()
-                            .filter_map(|x| x.as_f64().map(|f| f as f32))
-                            .collect()
-                    })
-                    .collect();
-                if let Some(v) = Value::try_multi_vector(rows) {
-                    return v;
-                }
-                return Value::Null;
-            }
-            let map: std::collections::BTreeMap<String, Value> = obj
-                .iter()
-                .map(|(k, v)| (k.clone(), json_to_value(v)))
-                .collect();
-            Value::Map(map)
-        }
-    }
-}
-
-/// Convert a serde_json::Value to rmpv::Value for Document restore.
-fn json_to_rmpv(v: &serde_json::Value) -> rmpv::Value {
-    match v {
-        serde_json::Value::Null => rmpv::Value::Nil,
-        serde_json::Value::Bool(b) => rmpv::Value::Boolean(*b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                rmpv::Value::Integer(i.into())
-            } else if let Some(f) = n.as_f64() {
-                rmpv::Value::F64(f)
-            } else {
-                rmpv::Value::Nil
-            }
-        }
-        serde_json::Value::String(s) => rmpv::Value::String(s.clone().into()),
-        serde_json::Value::Array(arr) => rmpv::Value::Array(arr.iter().map(json_to_rmpv).collect()),
-        serde_json::Value::Object(obj) => {
-            // Sort keys alphabetically to produce deterministic rmpv::Map order.
-            // serde_json::Map is BTreeMap (sorted), so iterating already yields
-            // sorted keys — but we sort explicitly to be safe.
-            let mut entries: Vec<(rmpv::Value, rmpv::Value)> = obj
-                .iter()
-                .map(|(k, v)| (rmpv::Value::String(k.clone().into()), json_to_rmpv(v)))
-                .collect();
-            entries.sort_by(|(a, _), (b, _)| {
-                let ak = a.as_str().unwrap_or("");
-                let bk = b.as_str().unwrap_or("");
-                ak.cmp(bk)
-            });
-            rmpv::Value::Map(entries)
-        }
-    }
-}
-
 /// Restore from a Hetionet "hetnet" JSON document (the dhimmel/hetio source
 /// format that the `hetnetpy` library turns into a Neo4j graph). The document
 /// is a single object: `{nodes: [{kind, identifier, name, data}], edges:
@@ -2814,7 +2714,7 @@ fn restore_hetio_json<R: BufRead>(
             Some(&e.data)
         };
         load.edge(&e.kind, |t, txn| {
-            write_edge_record(t, txn, src, tgt, &e.kind, None, props)
+            write_edge_record(t, txn, src, tgt, &e.kind, props)
         })?;
     }
     Ok(())

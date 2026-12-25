@@ -1434,7 +1434,9 @@ type and every version of a temporal node under its own discriminator or
 - **An interrupted restore finishes when rerun with the same input.** A restore
   records the digest of its input before it writes. After a crash or a failed
   write, running it again with the same file completes it. Once the interrupted
-  restore may have written records, a different input is refused until then.
+  restore may have written records, a different input is refused until then. A
+  `binary` restore whose edges do not fit an edge type defined in between is
+  refused, still unfinished: change that definition and run it again.
 - **A `json` or `binary` dump brings its schema.** Node types, edge types and
   indexes are declared in the target before the data. A target that already
   declares one of them differently, or already stores edges that an edge type of
@@ -1442,6 +1444,21 @@ type and every version of a temporal node under its own discriminator or
   `cypher` dump is portable OpenCypher and holds nodes and edges only: declare
   its types and indexes in the target (`CREATE NODE TYPE ...`,
   `CREATE EDGE TYPE ...`, `CREATE INDEX ...`) before restoring it.
+- **Property values and names come back exactly.** A `json` or `cypher` dump
+  writes a value JSON has no type for as an object with one field naming the
+  type: `{"_binary": "00ff"}` and `{"_blob_ref": "..."}` (hex),
+  `{"_timestamp": 1700000000000000}`, `{"_vector": [0.1, 0.2]}`,
+  `{"_multi_vector": [[...], ...]}`, `{"_geo": ...}`, `{"_document": ...}`, and
+  `{"_float": "NaN"}`, `"Infinity"` or `"-Infinity"`. An object of one field
+  whose name begins with `_` is always read as such a value, so in a `json`
+  file made by hand write a map of that shape as `{"_map": {"_name": ...}}`; a
+  type the restore does not know, or a value that is none of its type, is
+  refused before anything is written. A `_blob_ref` is the reference alone:
+  the content it names is not part of a logical dump. The import formats
+  (`apoc-json`, `apoc-cypher`, `hetio-json`) read every map as a map. In a
+  `cypher` dump a label, type or property that is no plain identifier stands
+  in backticks; a name with a line break fails that export, and `json` or
+  `binary` holds it.
 - **Indexes cover the restored data when the restore returns.** Every B-tree,
   vector and full-text index is built from the loaded nodes as the last step of
   the restore. Restored data that breaks a unique index the target declared is

@@ -1,5 +1,5 @@
+use super::text_value::{decode, encode};
 use super::*;
-use crate::backup::export::value_to_json;
 
 #[test]
 fn cypher_lit_parses_map_with_backtick_keys_and_mixed_values() {
@@ -98,13 +98,13 @@ fn document_json_roundtrip_via_marker() {
     let original = Value::Document(doc);
 
     // export → JSON
-    let json = value_to_json(&original);
+    let json = encode(&original);
     // JSON should have _document wrapper
     assert!(json.is_object());
     assert!(json.get("_document").is_some());
 
     // import → Value
-    let restored = json_to_value(&json);
+    let restored = decode(&json).unwrap();
     assert_eq!(original, restored);
 }
 
@@ -121,8 +121,8 @@ fn document_nested_json_roundtrip() {
         )]),
     )]);
     let original = Value::Document(doc);
-    let json = value_to_json(&original);
-    let restored = json_to_value(&json);
+    let json = encode(&original);
+    let restored = decode(&json).unwrap();
     assert_eq!(original, restored);
 }
 
@@ -133,7 +133,7 @@ fn map_not_confused_with_document() {
         "name".to_string(),
         Value::String("test".into()),
     )]));
-    let json = value_to_json(&map);
-    let restored = json_to_value(&json);
+    let json = encode(&map);
+    let restored = decode(&json).unwrap();
     assert!(matches!(restored, Value::Map(_)));
 }
