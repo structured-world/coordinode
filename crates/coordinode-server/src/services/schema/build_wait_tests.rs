@@ -15,6 +15,8 @@ use super::SchemaServiceImpl;
 use super::alter_wait_tests::{begin, call, session};
 use super::fold_wait_tests::{PATIENCE, service};
 use super::tests::unique;
+use crate::proto::common::property_value;
+use crate::proto::query::ExecuteCypherResponse;
 use crate::proto::query::cypher_service_server::CypherService;
 use crate::proto::v2::graph as schema;
 use crate::proto::v2::graph::schema_service_server::SchemaService;
@@ -29,14 +31,14 @@ const BUILD_WAIT: Duration = Duration::from_secs(10);
 /// and well inside [`BUILD_WAIT`].
 const COMMIT_WAIT: Duration = Duration::from_secs(4);
 
-/// Whether a build of `svc` stands where `phase` says.
-fn any_build(svc: &SchemaServiceImpl, phase: impl Fn(Option<BuildPhase>) -> bool) -> bool {
+/// Whether a build of `svc` waits for the transactions opened before it.
+fn a_build_awaits_older(svc: &SchemaServiceImpl) -> bool {
     svc.database()
         .read()
         .index_build_status()
         .expect("inspect")
         .iter()
-        .any(|build| phase(build.phase))
+        .any(|build| build.phase == Some(BuildPhase::AwaitingOlderTransactions))
 }
 
 /// A database with a constraint on `Org`, and a session's transaction that
@@ -93,7 +95,7 @@ async fn commit_beside_a_drop<T: Send + 'static>(
     creating: tokio::task::JoinHandle<T>,
 ) -> T {
     let waits = async {
-        while !any_build(svc, |at| at == Some(BuildPhase::AwaitingOlderTransactions)) {
+        while !a_build_awaits_older(svc) {
             assert!(!creating.is_finished(), "it answered before its build");
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -112,10 +114,11 @@ async fn commit_beside_a_drop<T: Send + 'static>(
             .await
         }
     });
-    // Queued behind the call, before anything of it is admitted, or already
-    // made. A writer in the queue keeps new readers out as one inside does.
+    // Queued behind the call, before anything of it is admitted, inside, or
+    // already made: a writer keeps new readers out from the moment it queues,
+    // and nobody else here asks for the database to itself.
     let asked = async {
-        while !dropping.is_finished() && !svc.database().is_locked_exclusive() {
+        while !dropping.is_finished() && svc.database().try_read().is_some() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     };
@@ -140,14 +143,24 @@ async fn commit_beside_a_drop<T: Send + 'static>(
     });
     match tokio::time::timeout(COMMIT_WAIT, committing).await {
         Ok(committed) => committed.expect("the commit ends").expect("committed"),
-        // Nothing here asks for a lock: it could wait as the commit does.
-        Err(_) => panic!(
-            "the commit the build waits for does not get in: call answered {}, drop done {}, \
-             database asked for exclusively {}",
-            creating.is_finished(),
-            dropping.is_finished(),
-            svc.database().is_locked_exclusive(),
-        ),
+        // Nothing here waits for a lock, as the commit does.
+        Err(_) => {
+            let database = svc.database();
+            let drop_stands = if dropping.is_finished() {
+                "done"
+            } else if database.is_locked_exclusive() {
+                "inside, with the database to itself"
+            } else if database.is_locked() && database.try_read().is_none() {
+                "queued behind a reader"
+            } else {
+                "not asking for the database"
+            };
+            panic!(
+                "the commit the build waits for does not get in: the drop is {drop_stands}, \
+                 the call answered: {}",
+                creating.is_finished(),
+            )
+        }
     }
 
     let answered = tokio::time::timeout(PATIENCE, creating)
@@ -189,21 +202,51 @@ async fn a_constraint_being_built_lets_the_transaction_it_awaits_commit() {
     );
 }
 
-/// The same of an index created by a statement.
+/// The value of column `name` in the only row of `answer`.
+fn column(answer: &ExecuteCypherResponse, name: &str) -> Option<property_value::Value> {
+    let at = answer
+        .columns
+        .iter()
+        .position(|c| c == name)
+        .expect("the column");
+    assert_eq!(answer.rows.len(), 1, "{answer:?}");
+    answer.rows[0].values[at].value.clone()
+}
+
+/// The same of an index created by a statement, which answers it ready with
+/// the node stored before it, and lookups use it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_index_being_built_lets_the_transaction_it_awaits_commit() {
     let (svc, session, older, _dir) = with_an_open_transaction().await;
     let cypher = CypherServiceImpl::new(Arc::clone(svc.database()));
+    cypher
+        .execute_cypher(call("CREATE (:User {email: 'a@x'})"))
+        .await
+        .expect("a node to index");
     let creating = tokio::spawn(async move {
         cypher
             .execute_cypher(call("CREATE INDEX user_email ON :User(email)"))
             .await
     });
-    commit_beside_a_drop(&svc, session, older, creating)
+    let created = commit_beside_a_drop(&svc, session, older, creating)
         .await
-        .expect("created");
-    assert!(
-        !any_build(&svc, |at| at.is_some()),
-        "answered with its index still being built"
+        .expect("created")
+        .into_inner();
+    // What it was answered with, whatever has happened since.
+    assert_eq!(
+        column(&created, "state"),
+        Some(property_value::Value::StringValue("READY".to_string())),
+        "{created:?}"
     );
+    assert_eq!(
+        column(&created, "nodes_indexed"),
+        Some(property_value::Value::IntValue(1)),
+        "{created:?}"
+    );
+    let plan = svc
+        .database()
+        .read()
+        .explain_cypher("MATCH (u:User {email: 'a@x'}) RETURN u.email")
+        .expect("plan");
+    assert!(plan.contains("IndexScan"), "{plan}");
 }
