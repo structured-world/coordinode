@@ -996,9 +996,10 @@ is answered. A read under `majority`, `snapshot` or `linearizable` sees
 only writes a crash cannot take back, on a standalone node too: it reads
 the latest state below the oldest entry not yet synced. It does not wait
 for a sync and does not cause one. A read at a named timestamp that covers
-an unsynced or not yet applied write is refused with `UNAVAILABLE` and
-reason `READ_NOT_READY` rather than kept waiting; the metadata carries the
-latest timestamp readable now.
+an unsynced or not yet applied write waits for it within the statement's
+time; an immediate one (`READINESS_IMMEDIATE`) is refused with `UNAVAILABLE`
+and reason `READ_NOT_READY`, and the metadata carries the latest timestamp
+readable now.
 
 A crash loses the unsynced tail of the journal as a whole, in log order:
 never part of a write, and never a write whose successor survived. A

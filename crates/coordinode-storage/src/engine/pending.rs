@@ -275,6 +275,16 @@ struct Table {
     /// and only while that wait lives: as many as the waits in progress.
     /// Woken with the threads that wait for one.
     wakers: HashMap<u64, Waker>,
+    /// The view (exclusive) through the last entry applied here that this
+    /// member appended while it led ([`PendingCommits::note_led_through`]); 0
+    /// before one was.
+    led_below: u64,
+    /// The lowest and the highest timestamp of the writes the log gave up
+    /// without applying them here: another leader may still commit them.
+    given_up: Option<(u64, u64)>,
+    /// The exact times reads of a member wait for, by the number of the wait:
+    /// one the log has to close past even when no write comes.
+    awaited_times: HashMap<u64, u64>,
 }
 
 /// A proposal registrations are sealed into.
@@ -297,6 +307,9 @@ struct SealedProposal {
     /// it can still apply: released when it applies here, or when its last
     /// hand-over ends.
     left: SmallVec<[u64; 1]>,
+    /// Whether an admitted commit was sealed into it: its registration names
+    /// whose views the proposal can change, and stands for as long as it can.
+    commit: bool,
 }
 
 /// Registrations taken out of the table, to drop once it is unlocked: a
@@ -377,11 +390,62 @@ impl Table {
         }
     }
 
+    /// The view (exclusive) the group's log brings nothing under any more but
+    /// the commits admitted here: `settled`, or a later one proven by what this
+    /// member appended while it led.
+    ///
+    /// An entry it appended has applied here, so every entry before it has,
+    /// and every later one is either its own, registered in this table until
+    /// it applies or is given up, or a later leader's. That leader applies
+    /// this entry before it stamps anything, and refuses to append a write
+    /// stamped no later than what the earlier terms committed
+    /// ([`PendingCommits::earlier_leaders_below`]). So up to that entry only
+    /// what this table still holds can land, whoever leads by then: an admitted
+    /// commit, whose owner says which views it can change and which the reader
+    /// of this view counts for its own scope; a write whose owner is not known
+    /// and one the log gave up, both of which hold every view back.
+    fn log_view(&self, settled: u64) -> u64 {
+        let mut below = self.led_below;
+        if let Some((lowest, _)) = self.given_up {
+            below = below.min(lowest);
+        }
+        // Nothing led here reaches past the settled view: the holds are not
+        // looked through.
+        if below <= settled {
+            return settled;
+        }
+        for (id, commit_ts) in &self.unlogged {
+            if *commit_ts < below && self.may_change_any_view(id) {
+                below = *commit_ts;
+            }
+        }
+        below.max(settled)
+    }
+
+    /// Whether the write of the not-yet-logged hold `id` can still land in a
+    /// view nobody said it cannot change. Not once its proposal applied here,
+    /// nor when the commit sealed into that proposal answers for it.
+    fn may_change_any_view(&self, id: &u64) -> bool {
+        self.sealed
+            .get(id)
+            .and_then(|proposal| self.proposals.get(proposal))
+            .is_none_or(|sealing| !sealing.applied && !sealing.commit)
+    }
+
     /// Whether `proposal` was appended to this member's log under `leading`.
     fn appended_under(&self, proposal: &ProposalId, leading: Leadership) -> bool {
         self.proposals
             .get(proposal)
             .is_some_and(|sealing| sealing.appended == Some(leading))
+    }
+
+    /// The earliest time a read waits for that no bound handed out is past.
+    fn first_awaited_time(&self) -> Option<u64> {
+        self.awaited_times
+            .values()
+            .copied()
+            .filter(|ts| *ts >= self.last_closed)
+            .min()
     }
 
     /// Whether any of `proposals` carries a commit decided in a term other
@@ -406,6 +470,14 @@ pub struct Leadership {
     pub node: u64,
 }
 
+impl Leadership {
+    /// Whether this leadership comes after `other` in the group's log: in a
+    /// later term, or in the same one by the node that won it from `other`'s.
+    fn follows(self, other: Self) -> bool {
+        (self.term, self.node) > (other.term, other.node)
+    }
+}
+
 /// The commits this leader has admitted but not yet applied.
 #[derive(Debug)]
 pub struct PendingCommits {
@@ -421,8 +493,14 @@ pub struct PendingCommits {
     /// before an entry is applied and raises it after a sync.
     durable_ceiling: std::sync::atomic::AtomicU64,
     /// The term of the last entry of the group's log applied here
-    /// ([`Self::note_term`]); 0, in which no member leads, before any was.
+    /// ([`Self::note_leadership`]); 0, in which no member leads, before any
+    /// was.
     applied_term: std::sync::atomic::AtomicU64,
+    /// The node that led in [`Self::applied_term`] when it appended that
+    /// entry: two can lead in one term, one after the other.
+    applied_node: std::sync::atomic::AtomicU64,
+    /// See [`Self::earlier_leaders_below`].
+    earlier_leaders_below: std::sync::atomic::AtomicU64,
     /// The view a read of a member applying a group's log stands on
     /// ([`Self::settled_view`]); 0 while there is none.
     settled: std::sync::atomic::AtomicU64,
@@ -482,6 +560,8 @@ impl PendingCommits {
             max_in_flight,
             durable_ceiling: std::sync::atomic::AtomicU64::new(u64::MAX),
             applied_term: std::sync::atomic::AtomicU64::new(0),
+            applied_node: std::sync::atomic::AtomicU64::new(0),
+            earlier_leaders_below: std::sync::atomic::AtomicU64::new(0),
             settled: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -492,17 +572,89 @@ impl PendingCommits {
         self.settled.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Publish `view` as [`Self::settled_view`], or withdraw it with 0, and
-    /// wake the tasks waiting for one. Called by the one task that applies.
-    pub(crate) fn note_settled(&self, view: u64) {
-        // Stored before the table is locked to take the wakers: a wait checks
-        // it and registers under that lock, so it finds one or the other.
-        self.settled
-            .store(view, std::sync::atomic::Ordering::Release);
+    /// The latest view (exclusive) of `scope` at or below the clock's value
+    /// that nothing still to come lands under: below every commit in flight it
+    /// can see and, on a `member` applying a group's log, under what that log
+    /// brings nothing more to. `None` on a member with no
+    /// [`Self::settled_view`]. A commit confined to another namespace holds a
+    /// view back only through the settled view, and a member that led proves
+    /// more than that one.
+    ///
+    /// One lock covers the clock and both looks: a commit admitted after it is
+    /// stamped above the clock value read here.
+    pub fn whole_view_in(
+        &self,
+        scope: ViewScope,
+        member: bool,
+        read_clock: impl FnOnce() -> u64,
+    ) -> Option<u64> {
+        let table = self.inner.lock();
+        let latest = read_clock();
+        let below = if member {
+            latest.min(self.log_view(&table)?)
+        } else {
+            latest
+        };
+        Some(Self::floor_of(&table, below, scope))
+    }
+
+    /// [`Self::whole_view_in`] of a member whose log has `closed` its bound,
+    /// whether or not every tree serves it yet: how far the commits of
+    /// `scope` are known here, not a view to read.
+    pub(crate) fn known_view_in(
+        &self,
+        scope: ViewScope,
+        closed: u64,
+        read_clock: impl FnOnce() -> u64,
+    ) -> u64 {
+        let table = self.inner.lock();
+        let latest = read_clock();
+        Self::floor_of(&table, latest.min(table.log_view(closed)), scope)
+    }
+
+    /// How much of `view` (exclusive) of `scope` is complete here now: below
+    /// the commits in flight it can see and the journal entries not yet
+    /// durable and, on a `member` applying a group's log, under what that log
+    /// brings nothing more to; 0 on a member with no settled view.
+    pub fn complete_below(&self, view: u64, scope: ViewScope, member: bool) -> u64 {
+        self.complete_below_in(&self.inner.lock(), view, scope, member)
+    }
+
+    fn complete_below_in(&self, table: &Table, view: u64, scope: ViewScope, member: bool) -> u64 {
+        // The floor is read before the ceiling, as in [`Self::durable_floor`].
+        let landed = Self::floor_of(table, view, scope);
+        let durable = landed.min(self.durable_ceiling());
+        if member {
+            durable.min(self.log_view(table).unwrap_or(0))
+        } else {
+            durable
+        }
+    }
+
+    /// [`Table::log_view`] over the settled view; `None` while there is none.
+    fn log_view(&self, table: &Table) -> Option<u64> {
+        match self.settled_view() {
+            0 => None,
+            settled => Some(table.log_view(settled)),
+        }
+    }
+
+    /// Record that an entry this member appended while it led has applied
+    /// here in full, every commit applied so far being below `below`, and
+    /// wake the tasks waiting for a view. Only for an entry whose writer this
+    /// process answers: one it finds in its log after a restart says nothing
+    /// of the others it appended with it. Called by the one task that applies.
+    pub(crate) fn note_led_through(&self, below: u64) {
         let mut table = self.inner.lock();
-        // Raised with every entry: nobody waiting costs one look, and the
-        // threads waiting for a commit to finish are left asleep.
-        if view == 0 || table.wakers.is_empty() {
+        // Of the same height too: an apply releases what held a view back.
+        table.led_below = table.led_below.max(below);
+        Self::wake_tasks(table);
+    }
+
+    /// Wake the tasks waiting without a thread, leaving the threads that wait
+    /// for a commit to finish asleep.
+    fn wake_tasks(mut table: parking_lot::MutexGuard<'_, Table>) {
+        if table.wakers.is_empty() {
             return;
         }
         let wakers = std::mem::take(&mut table.wakers);
@@ -512,20 +664,63 @@ impl PendingCommits {
         }
     }
 
-    /// Record that an entry of `term` is about to apply here, every entry of
-    /// an earlier term that will ever commit having applied. Called by the
-    /// one task that applies.
-    pub fn note_term(&self, term: u64) {
-        use std::sync::atomic::Ordering;
-        // Written once per term: every attempt reads it as it opens, and a
-        // store per entry would take the line from them each time.
-        if self.applied_term.load(Ordering::Relaxed) != term {
-            // Released after those entries' effects, so whoever reads the
-            // term finds them. Stored before the table is locked to take the
-            // wakers, as the durable ceiling is.
-            self.applied_term.store(term, Ordering::Release);
-            self.wake_all(self.inner.lock());
+    /// Publish `view` as [`Self::settled_view`], or withdraw it with 0, and
+    /// wake the tasks waiting for one. Withdrawn, what this member proved
+    /// while it led goes too: the store can hold another history now. Called
+    /// by the one task that applies.
+    pub(crate) fn note_settled(&self, view: u64) {
+        // Stored before the table is locked to take the wakers: a wait checks
+        // it and registers under that lock, so it finds one or the other.
+        self.settled
+            .store(view, std::sync::atomic::Ordering::Release);
+        let mut table = self.inner.lock();
+        if view == 0 {
+            table.led_below = 0;
+            table.given_up = None;
+            return;
         }
+        // No entry still to come lands under the bound, given up or not.
+        if table.given_up.is_some_and(|(_, highest)| highest < view) {
+            table.given_up = None;
+        }
+        // Raised with every entry: nobody waiting costs one look.
+        Self::wake_tasks(table);
+    }
+
+    /// Record that an entry of `leading` is about to apply here, every entry
+    /// of an earlier leadership that will ever commit having applied: their
+    /// commits are below `committed_below`. Called by the one task that
+    /// applies, once per leadership: every attempt reads the term as it opens,
+    /// and a store per entry would take the line from them each time.
+    pub(crate) fn note_leadership(&self, leading: Leadership, committed_below: u64) {
+        use std::sync::atomic::Ordering;
+        self.earlier_leaders_below
+            .store(committed_below, Ordering::Release);
+        let mut table = self.inner.lock();
+        // What the log gave up either applied by now or never will.
+        table.given_up = None;
+        self.applied_node.store(leading.node, Ordering::Release);
+        // Released after those entries' effects, so whoever reads the term
+        // finds them. Stored before the wakers are taken, under the lock a
+        // wait registers under.
+        self.applied_term.store(leading.term, Ordering::Release);
+        self.wake_all(table);
+    }
+
+    /// The leadership of the last entry applied here; term 0 before any was.
+    pub(crate) fn applied_leadership(&self) -> Leadership {
+        Leadership {
+            term: self.applied_term(),
+            node: self.applied_node.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+
+    /// The view (exclusive) of what the leaderships before the last one
+    /// applied here committed. A leader appends no new write stamped below
+    /// it: a member that led one of them may have answered a read there.
+    pub fn earlier_leaders_below(&self) -> u64 {
+        self.earlier_leaders_below
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The term whose predecessors' entries are all in the state read from
@@ -745,11 +940,69 @@ impl PendingCommits {
         self.wait_until(Until::TermApplied(term))
     }
 
-    /// Ready once [`Self::settled_view`] is above `bound`: a view chosen then
-    /// holds every commit at or below it. Holds no thread while it waits; its
-    /// caller bounds the wait.
+    /// Whether this member has a view, and its log brings no commit at or
+    /// below `bound` any more but those in flight here: past the settled
+    /// view, or through what it appended while it led.
+    pub fn is_settled_above(&self, bound: u64) -> bool {
+        // The settled view answers most askers without the lock.
+        self.settled_view() > bound || self.is_settled_above_in(&self.inner.lock(), bound)
+    }
+
+    fn is_settled_above_in(&self, table: &Table, bound: u64) -> bool {
+        self.log_view(table).is_some_and(|view| view > bound)
+    }
+
+    /// Whether a view of `scope` on a member applying a group's log holds
+    /// every commit at or below `bound`: [`Self::is_settled_above`] it, and
+    /// none the view can see in flight there.
+    pub fn is_whole_above(&self, bound: u64, scope: ViewScope) -> bool {
+        self.settled_view() > bound || self.is_whole_above_in(&self.inner.lock(), bound, scope)
+    }
+
+    fn is_whole_above_in(&self, table: &Table, bound: u64, scope: ViewScope) -> bool {
+        self.is_settled_above_in(table, bound) && Self::first_at(table, bound, scope).is_none()
+    }
+
+    /// Ready once [`Self::is_settled_above`] `bound`. Holds no thread while
+    /// it waits; its caller bounds the wait.
     pub fn settled_above(self: &Arc<Self>, bound: u64) -> PendingWait {
         self.wait_until(Until::SettledAbove(bound))
+    }
+
+    /// Ready once [`Self::is_whole_above`] `bound` for `scope`. Holds no
+    /// thread while it waits; its caller bounds the wait.
+    pub fn whole_above(self: &Arc<Self>, bound: u64, scope: ViewScope) -> PendingWait {
+        self.wait_until(Until::WholeAbove { bound, scope })
+    }
+
+    /// Whether a read of `scope` at exactly `ts` has every commit it covers
+    /// here, durable; on a `member` applying a group's log also none still to
+    /// come. A later view does not stand in for it: the time is the read's.
+    pub fn holds_time(&self, ts: u64, scope: ViewScope, member: bool) -> bool {
+        self.holds_time_in(&self.inner.lock(), ts, scope, member)
+    }
+
+    fn holds_time_in(&self, table: &Table, ts: u64, scope: ViewScope, member: bool) -> bool {
+        // At the top of the domain nothing is above `ts` to be missing.
+        let view = ts.saturating_add(1);
+        self.complete_below_in(table, view, scope, member) >= view
+    }
+
+    /// Ready once [`Self::holds_time`]. While it waits on a `member` that
+    /// leads, that member closes its log past `ts` as soon as it may, without
+    /// waiting for a write to do so. On any other member the wait is not
+    /// known to the leader and asks nothing of it: it ends with an entry that
+    /// comes for a reason of its own, or with the caller's bound. Holds no
+    /// thread; its caller bounds the wait.
+    pub fn time_held(self: &Arc<Self>, ts: u64, scope: ViewScope, member: bool) -> PendingWait {
+        self.wait_until(Until::TimeHeld { ts, scope, member })
+    }
+
+    /// Whether a read waits for a time no bound handed out is past yet
+    /// ([`Self::time_held`]).
+    pub fn awaits_a_time(&self) -> bool {
+        let table = self.inner.lock();
+        table.first_awaited_time().is_some()
     }
 
     fn wait_until(self: &Arc<Self>, until: Until) -> PendingWait {
@@ -1414,7 +1667,8 @@ impl PendingCommits {
 
     /// The bound a closing entry stamped under `leading` would carry now,
     /// when it covers a timestamp withdrawn since the last bound was handed
-    /// out; `None` when it would cover nothing new. A closing entry carries
+    /// out, or a time a read waits for ([`Self::time_held`]); `None` when it
+    /// would cover nothing new. A closing entry carries
     /// no timestamp of its own, so stamping it does not make another one due.
     pub fn closure_due(
         &self,
@@ -1423,12 +1677,15 @@ impl PendingCommits {
     ) -> Option<u64> {
         let table = self.inner.lock();
         let bound = Self::closed_below_except(&table, read_clock(), &[], leading);
-        (table.max_released >= table.last_closed && bound > table.last_closed).then_some(bound)
+        let withdrawn = table.max_released >= table.last_closed && bound > table.last_closed;
+        let awaited = table.first_awaited_time().is_some_and(|ts| bound > ts);
+        (withdrawn || awaited).then_some(bound)
     }
 
     /// Wait until more than `seen` withdrawals have happened, or until
-    /// `timeout`; the count then. A closing entry can only become due
-    /// through a withdrawal.
+    /// `timeout`; the count then. A closing entry becomes due through a
+    /// withdrawal, or through a read that begins to wait for a time, which
+    /// counts as one.
     pub fn await_withdrawal(&self, seen: u64, timeout: Duration) -> u64 {
         let deadline = Instant::now() + timeout;
         let mut table = self.inner.lock();
@@ -1572,7 +1829,9 @@ impl PendingCommits {
         let mut table = self.inner.lock();
         if let Some(admitted) = table.admitted.get_mut(&id) {
             admitted.claims = claims;
-            table.seal(id, proposal).decided_in = decided_in;
+            let sealing = table.seal(id, proposal);
+            sealing.decided_in = decided_in;
+            sealing.commit = true;
         }
     }
 
@@ -1678,6 +1937,20 @@ impl PendingCommits {
             sealing.handed -= 1;
             if sealing.handed == 0 {
                 let left = std::mem::take(&mut sealing.left);
+                // Not applied here, it may be in a log another leader goes
+                // on from, which nothing in this table answers for. One
+                // appended under a leadership already followed by another
+                // met its fate before that one's first entry applied.
+                let undecided = !sealing.applied
+                    && sealing
+                        .appended
+                        .is_none_or(|under| !self.applied_leadership().follows(under));
+                if undecided && let Some(&commit_ts) = table.unlogged.get(&id) {
+                    table.given_up = Some(match table.given_up {
+                        Some((low, high)) => (low.min(commit_ts), high.max(commit_ts)),
+                        None => (commit_ts, commit_ts),
+                    });
+                }
                 table.release_left(left, &mut released);
             }
         }
@@ -1701,13 +1974,23 @@ enum Until {
     Durable { ts: u64, scope: ViewScope },
     /// An entry of this term or a later one reached the apply.
     TermApplied(u64),
-    /// The settled view is above this timestamp.
+    /// The log brings nothing more at or below this timestamp.
     SettledAbove(u64),
+    /// A view of `scope` holds every commit at or below `bound`.
+    WholeAbove { bound: u64, scope: ViewScope },
+    /// A read of `scope` at exactly `ts` is complete here.
+    TimeHeld {
+        ts: u64,
+        scope: ViewScope,
+        /// On a member applying a group's log.
+        member: bool,
+    },
 }
 
 /// The wait of [`PendingCommits::complete_at`],
-/// [`PendingCommits::durable_at`], [`PendingCommits::term_applied`] and
-/// [`PendingCommits::settled_above`]. Its waker is registered under its own
+/// [`PendingCommits::durable_at`], [`PendingCommits::term_applied`],
+/// [`PendingCommits::settled_above`], [`PendingCommits::whole_above`] and
+/// [`PendingCommits::time_held`]. Its waker is registered under its own
 /// number while it waits, and withdrawn when it is met or dropped.
 #[derive(Debug)]
 pub struct PendingWait {
@@ -1727,18 +2010,25 @@ impl Future for PendingWait {
             Until::Complete { ts, scope } => PendingCommits::first_at(&table, ts, scope).is_none(),
             Until::Durable { ts, scope } => this.pending.durable_met(&table, ts, scope),
             Until::TermApplied(term) => this.pending.applied_term() >= term,
-            Until::SettledAbove(bound) => this.pending.settled_view() > bound,
+            Until::SettledAbove(bound) => this.pending.is_settled_above_in(&table, bound),
+            Until::WholeAbove { bound, scope } => {
+                this.pending.is_whole_above_in(&table, bound, scope)
+            }
+            Until::TimeHeld { ts, scope, member } => {
+                this.pending.holds_time_in(&table, ts, scope, member)
+            }
         };
         if met {
             if let Some(id) = this.registered.take() {
                 table.wakers.remove(&id);
+                table.awaited_times.remove(&id);
             }
             return Poll::Ready(());
         }
         // Registered under the lock the finishing commit, a raised durable
-        // ceiling, a new term and a settled view take, so their wake cannot fall between this
-        // check and the registration. A wake takes every registration out, so
-        // one may be gone: it is made again.
+        // ceiling, a new term and a raised view take, so their wake cannot
+        // fall between this check and the registration. A wake takes every
+        // registration out, so one may be gone: it is made again.
         let id = *this.registered.get_or_insert_with(|| {
             this.pending
                 .next_id
@@ -1750,6 +2040,16 @@ impl Future for PendingWait {
                 table.wakers.insert(id, cx.waker().clone());
             }
         }
+        if let Until::TimeHeld {
+            ts, member: true, ..
+        } = this.until
+            && table.awaited_times.insert(id, ts).is_none()
+        {
+            // Told to the closer of this member, once per wait.
+            table.withdrawals += 1;
+            drop(table);
+            this.pending.finished.notify_all();
+        }
         Poll::Pending
     }
 }
@@ -1757,7 +2057,9 @@ impl Future for PendingWait {
 impl Drop for PendingWait {
     fn drop(&mut self) {
         if let Some(id) = self.registered {
-            self.pending.inner.lock().wakers.remove(&id);
+            let mut table = self.pending.inner.lock();
+            table.wakers.remove(&id);
+            table.awaited_times.remove(&id);
         }
     }
 }

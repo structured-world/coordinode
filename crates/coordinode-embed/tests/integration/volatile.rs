@@ -248,12 +248,14 @@ fn a_local_read_across_modalities_sees_an_unsynced_write() {
     );
 }
 
-/// A snapshot read at a timestamp covering an unsynced write is refused as
-/// not ready at once, naming what is readable now, instead of waiting; a
-/// read at the timestamp before it is answered, and once the journal syncs
-/// the first read succeeds.
+/// An immediate snapshot read at a timestamp covering an unsynced write is
+/// refused as not ready at once, naming what is readable now; a read at the
+/// timestamp before it is answered, and once the journal syncs the first
+/// read succeeds.
 #[test]
-fn a_read_at_an_unsynced_timestamp_is_not_ready() {
+fn an_immediate_read_at_an_unsynced_timestamp_is_not_ready() {
+    use coordinode_core::txn::read_concern::Readiness;
+
     let dir = tempdir().unwrap();
     let mut db = open_flusher_held(dir.path());
     db.set_write_concern(WriteConcern::memory());
@@ -262,7 +264,10 @@ fn a_read_at_an_unsynced_timestamp_is_not_ready() {
     let started = std::time::Instant::now();
     let read = db.execute_cypher_with_read_concern(
         "MATCH (n:Tick) RETURN n.k",
-        read_at(ReadConcernLevel::Snapshot, Some(written)),
+        ReadConcern {
+            readiness: Readiness::Immediate,
+            ..read_at(ReadConcernLevel::Snapshot, Some(written))
+        },
     );
     assert!(
         started.elapsed() < std::time::Duration::from_secs(1),
@@ -301,6 +306,59 @@ fn a_read_at_an_unsynced_timestamp_is_not_ready() {
         )
         .unwrap();
     assert_eq!(after.len(), 1, "{after:?}");
+}
+
+/// An ordinary read at a timestamp covering an unsynced write waits for the
+/// journal to sync it and is answered at that very timestamp, however the
+/// read names it.
+/// Bug prevented: the read was refused at once, and its client had to repeat
+/// it until the sync came.
+#[test]
+fn a_read_at_an_unsynced_timestamp_waits_for_the_sync() {
+    use coordinode_embed::db::StatementOptions;
+    use std::time::{Duration, Instant};
+
+    for by_clause in [false, true] {
+        let dir = tempdir().unwrap();
+        let mut db = open_flusher_held(dir.path());
+        db.set_write_concern(WriteConcern::memory());
+        let written = write_volatile(&mut db, "CREATE (n:Tick {k: 1})");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let (query, concern) = if by_clause {
+            (
+                format!("MATCH (n:Tick) RETURN n.k AS OF TIMESTAMP {written}"),
+                None,
+            )
+        } else {
+            (
+                "MATCH (n:Tick) RETURN n.k".to_owned(),
+                Some(read_at(ReadConcernLevel::Snapshot, Some(written))),
+            )
+        };
+        let read = StatementOptions {
+            read_concern: concern,
+            deadline: Some(deadline),
+            ..StatementOptions::default()
+        };
+        let journaled = StatementOptions {
+            write_concern: Some(WriteConcern::majority()),
+            ..StatementOptions::default()
+        };
+        let (outcome, ended) = std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let outcome = db.execute_cypher_shared_with(&query, None, None, &read);
+                (outcome, Instant::now())
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            db.execute_cypher_shared_with("CREATE (n:Tick {k: 2})", None, None, &journaled)
+                .expect("a journaled write syncs the journal");
+            reader.join().expect("the read thread")
+        });
+        let rows = outcome.unwrap_or_else(|e| panic!("{query}: {e:?}"));
+        assert_eq!(rows.rows.len(), 1, "{query}: at its time: {:?}", rows.rows);
+        assert!(synced(&db, written), "{query}: over an unsynced write");
+        assert!(ended < deadline, "{query}: ended by its deadline");
+    }
 }
 
 /// A durable causal read bounded at a volatile write's receipt waits for the

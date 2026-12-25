@@ -1099,6 +1099,69 @@ async fn a_commit_decided_in_an_earlier_term_is_not_stamped() {
     node.shutdown().await.expect("shutdown");
 }
 
+/// A leader stamps nothing below what the leaderships before it committed,
+/// though no bound closed over it yet: one of those leaders may have answered
+/// a read there. The same write is taken while the leadership goes on.
+/// Bug prevented: a timestamp taken before the member led was appended under
+/// a view another member had proven whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_below_an_earlier_leaderships_commits_is_not_stamped() {
+    use coordinode_storage::engine::pending::Leadership;
+
+    let dir = TempDir::new().expect("tempdir");
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path(),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let oracle = Arc::new(coordinode_core::txn::timestamp::TimestampOracle::new());
+    let engine =
+        Arc::new(StorageEngine::open_with_oracle(&config, Arc::clone(&oracle)).expect("open"));
+    let node = RaftNode::open_with_oracle(1, Arc::clone(&engine), Some(Arc::clone(&oracle)))
+        .await
+        .expect("open raft node");
+    settle(&node, &engine, &oracle).await;
+    let pipeline = node.pipeline();
+    let ids = ProposalIdGenerator::with_base(1 << 58);
+    let put = |ts: u64| RaftProposal {
+        id: ids.next(),
+        mutations: unit![Mutation::Put {
+            partition: PartitionId::Node,
+            key: format!("node:1:at-{ts}").into_bytes(),
+            value: b"v".to_vec(),
+        }],
+        commit_ts: Timestamp::from_raw(ts),
+        start_ts: Timestamp::from_raw(ts),
+        bypass_rate_limiter: false,
+    };
+
+    // Holds the closed bound below both writes and the commit after them.
+    let (low, held) = engine.pending_commits().obligate(|| oracle.next().as_raw());
+    let (taken, refused) = (put(oracle.next().as_raw()), put(oracle.next().as_raw()));
+    pipeline
+        .propose_and_wait(&put(oracle.next().as_raw()))
+        .expect("a later commit");
+    assert!(engine.closure_frontier() <= low, "the bound is held");
+    pipeline
+        .propose_and_wait(&taken)
+        .expect("a write below a commit of the same leadership");
+
+    // The group's last entry was another leadership's: this one follows it.
+    engine.note_leadership(Leadership {
+        term: node.current_term(),
+        node: 9,
+    });
+    let first = pipeline.entry(&refused, 0).await.map(|_| ());
+    assert!(
+        matches!(first, Err(ProposalError::BelowClosedBound { .. })),
+        "{first:?}"
+    );
+    drop(held);
+    node.shutdown().await.expect("shutdown");
+}
+
 /// A caller that goes away right after giving its entry to the log leaves the
 /// hand-over behind: it stands while the entry is not applied, and ends with
 /// the apply. The write is polled once and dropped, so nothing the caller

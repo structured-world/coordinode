@@ -1,3 +1,4 @@
+use crate::engine::pending::ViewScope;
 use std::sync::Arc;
 
 use coordinode_core::txn::proposal::{Mutation, PartitionId};
@@ -751,7 +752,9 @@ fn a_settled_view_is_pinned_while_the_bound_rises() {
     engine.reset_raft_coverage(0, &[]).expect("establish");
     engine.register_raft_fence(Arc::new(OpenFence));
     assert!(
-        engine.pin_settled_view(|| u64::MAX - 1).is_none(),
+        engine
+            .pin_whole_view(ViewScope::Deployment, false, || u64::MAX - 1)
+            .is_none(),
         "no bound closed: no view"
     );
     // No window: the watermark follows the bound at once.
@@ -764,7 +767,7 @@ fn a_settled_view_is_pinned_while_the_bound_rises() {
             let mut last = 0;
             while !done.load(std::sync::atomic::Ordering::Acquire) {
                 let (view, pin) = engine
-                    .pin_settled_view(|| u64::MAX - 1)
+                    .pin_whole_view(ViewScope::Deployment, false, || u64::MAX - 1)
                     .expect("the bound never goes back");
                 assert!(pin.is_some(), "the view {view} is pinned");
                 assert!(view >= last, "{view} after {last}");

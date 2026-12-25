@@ -4049,6 +4049,156 @@ fn a_read_with_no_bound_closed_waits_for_the_first_one() {
     });
 }
 
+/// A read that names its time on a member, by its read concern or by `AS OF
+/// TIMESTAMP`, waits for the entry that proves nothing at or below that time
+/// is missing, with no bound closed yet and with one closed short of the
+/// time, and is answered at that very time. An immediate one is refused at
+/// once; a deadline and a cancel end the wait with their own outcome.
+/// Bug prevented: one form was refused at once however long the command
+/// could wait, the other only once a first bound had closed.
+#[test]
+fn a_read_at_a_named_time_waits_for_exactly_that_time() {
+    use coordinode_core::budget::{BudgetStop, CancelFlag};
+    use coordinode_core::graph::types::Value;
+    use coordinode_core::txn::read_concern::{ReadConcern, Readiness};
+
+    for (closed_short, by_clause) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("closed short: {closed_short}, by clause: {by_clause}");
+        let (db, _dir, id) = indexed_post();
+        db.engine().register_raft_fence(Arc::new(LogApplied));
+        if closed_short {
+            db.engine()
+                .raise_closure_frontier(db.oracle.next().as_raw(), 1)
+                .expect("a first bound");
+        }
+        let entry = late_commit(&db, &[(id, &[("title", "owl")])]);
+        let at = db.oracle.next().as_raw();
+        let after = late_commit(&db, &[(id, &[("title", "elk")])]);
+        let query = if by_clause {
+            format!("MATCH (p:Post) RETURN p.title AS t AS OF TIMESTAMP {at}")
+        } else {
+            "MATCH (p:Post) RETURN p.title AS t".to_owned()
+        };
+        let options = |readiness, deadline, cancel| StatementOptions {
+            read_concern: Some(ReadConcern {
+                readiness,
+                ..if by_clause {
+                    ReadConcern::local()
+                } else {
+                    ReadConcern::snapshot_at(at)
+                }
+            }),
+            deadline,
+            cancel,
+            ..StatementOptions::default()
+        };
+        let read = |options: &StatementOptions| {
+            db.execute_cypher_shared_with(&query, None, None, options)
+                .map(|read| read.rows[0].get("t").cloned())
+        };
+
+        let refused = read(&options(Readiness::Immediate, None, None));
+        assert!(
+            matches!(refused, Err(DatabaseError::ReadNotReady { .. })),
+            "{case}: {refused:?}"
+        );
+        let soon = Instant::now() + Duration::from_millis(100);
+        let ended = read(&options(Readiness::Await, Some(soon), None));
+        assert!(
+            matches!(ended, Err(DatabaseError::Budget(BudgetStop::Deadline))),
+            "{case}: {ended:?}"
+        );
+        assert!(Instant::now() >= soon, "{case}: ended early");
+
+        let sleeps = || super::CAUSAL_WAIT_SLEEPS.load(std::sync::atomic::Ordering::SeqCst);
+        let cancel = CancelFlag::new();
+        let cancellable = options(Readiness::Await, None, Some(cancel.clone()));
+        std::thread::scope(|scope| {
+            let before = sleeps();
+            let reading = scope.spawn(|| read(&cancellable));
+            assert!(sleeps_in_a_wait(&reading, before), "{case}: did not wait");
+            cancel.cancel();
+            let ended = reading.join().expect("join");
+            assert!(
+                matches!(ended, Err(DatabaseError::Budget(BudgetStop::Cancelled))),
+                "{case}: {ended:?}"
+            );
+        });
+
+        let ordinary = options(Readiness::Await, None, None);
+        std::thread::scope(|scope| {
+            let before = sleeps();
+            let reading = scope.spawn(|| read(&ordinary));
+            assert!(sleeps_in_a_wait(&reading, before), "{case}: did not wait");
+            entry();
+            // Closed through the time but not past it: not the read's yet.
+            db.engine().raise_closure_frontier(at, 2).expect("short");
+            after();
+            assert!(!reading.is_finished(), "{case}: answered below its time");
+            db.engine()
+                .raise_closure_frontier(db.oracle.current().as_raw() + 1, 3)
+                .expect("past the time");
+            let title = reading.join().expect("join").expect("answered");
+            assert_eq!(title, Some(Value::String("owl".into())), "{case}");
+        });
+    }
+}
+
+/// A read at a time whose history is gone is refused as that and waits for
+/// nothing, though the member has closed no bound: no entry brings it back.
+/// One that temporal nodes could still answer from the history they keep is
+/// not gone yet, and waits. A read at a time the clock has not reached is refused, not slept up to.
+#[test]
+fn a_read_at_a_time_no_wait_brings_is_refused_at_once() {
+    use coordinode_core::budget::BudgetStop;
+    use coordinode_core::txn::read_concern::ReadConcern;
+
+    let (db, _dir, _) = indexed_post();
+    db.engine().register_raft_fence(Arc::new(LogApplied));
+    let gone = db.oracle.current().as_raw();
+    for _ in 0..3 {
+        db.oracle.next();
+    }
+    db.engine()
+        .set_gc_watermark(db.oracle.current().as_raw() + 1);
+    let ahead = db.oracle.current().as_raw() + 3_600_000_000;
+    let read = |pattern: &str, at: u64, by_clause: bool| {
+        // A read that waits ends with the deadline, whose outcome is another.
+        let options = StatementOptions {
+            read_concern: (!by_clause).then(|| ReadConcern::snapshot_at(at)),
+            deadline: Some(Instant::now() + Duration::from_millis(200)),
+            ..StatementOptions::default()
+        };
+        let clause = if by_clause {
+            format!(" AS OF TIMESTAMP {at}")
+        } else {
+            String::new()
+        };
+        let query = format!("MATCH {pattern} RETURN p.title AS t{clause}");
+        db.execute_cypher_shared_with(&query, None, None, &options)
+            .map(drop)
+    };
+    // An edge is read from the row versions alone.
+    let (nodes, edges) = ("(p:Post)", "(p:Post)-[:CITES]->(:Post)");
+    for by_clause in [false, true] {
+        let refused = read(edges, gone, by_clause);
+        assert!(
+            matches!(refused, Err(DatabaseError::OutsideRetention { requested, .. }) if requested == gone),
+            "by clause {by_clause}: {refused:?}"
+        );
+        let refused = read(nodes, ahead, by_clause);
+        assert!(
+            matches!(refused, Err(DatabaseError::ReadNotReady { requested, .. }) if requested == ahead),
+            "by clause {by_clause}: {refused:?}"
+        );
+    }
+    let waited = read(nodes, gone, true);
+    assert!(
+        matches!(waited, Err(DatabaseError::Budget(BudgetStop::Deadline))),
+        "{waited:?}"
+    );
+}
+
 /// Cancelling a read ends its wait for a member's first closed bound.
 #[test]
 fn a_cancel_ends_the_wait_for_the_first_bound() {

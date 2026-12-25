@@ -2774,9 +2774,7 @@ impl CoordinodeStateMachine {
         // A member can lead again in the term it applied last, with nothing
         // more to apply first.
         if let Some(applied) = &last_applied {
-            engine
-                .pending_commits()
-                .note_term(applied.committed_leader_id().term);
+            engine.note_leadership(crate::closure::leadership(applied.committed_leader_id()));
         }
 
         Ok(Self {
@@ -3495,9 +3493,9 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
 
             // Before the entry applies, hence before this member can lead in
             // its term: it leads only once such an entry has applied.
-            self.engine
-                .pending_commits()
-                .note_term(entry.log_id.committed_leader_id().term);
+            self.engine.note_leadership(crate::closure::leadership(
+                entry.log_id.committed_leader_id(),
+            ));
 
             // Membership changes are applied before normal entries (pure metadata,
             // no tree mutations, no crash-consistency concern with ordering).
@@ -3548,6 +3546,13 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
             if self.engine.has_trees_to_serve(index + 1) {
                 in_place(|| self.engine.serve_replaced_trees(index + 1))
                     .map_err(|e| io::Error::other(format!("serve the replaced trees: {e}")))?;
+            }
+
+            // Only an entry this process appended as the leader has a writer
+            // to answer here. Shown before that writer is answered and before
+            // the position is: a read either wakes finds the write in its view.
+            if responder.is_some() {
+                self.engine.note_led_apply();
             }
 
             self.note_applied(gate, entry.log_id)?;

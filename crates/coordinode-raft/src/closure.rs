@@ -199,8 +199,9 @@ impl<K: Send + 'static> Drop for HandedOver<K> {
 /// [`ProposalError::LeaderNotReady`] when the leader has not applied an
 /// entry of its term within [`LEADER_READY_WAIT`];
 /// [`ProposalError::BelowClosedBound`] when a proposal's timestamp is below
-/// the bound already applied here: an entry before promises no such commit
-/// follows.
+/// the bound already applied here, or below what the leaderships before this
+/// one committed: an entry before promises no such commit follows, and a
+/// member that led in one of them may have read there.
 pub(crate) async fn stamp(
     raft: &RaftInstance,
     engine: &StorageEngine,
@@ -224,7 +225,9 @@ pub(crate) async fn stamp(
         }
         Leading::Unready { .. } => wait_ready(raft).await?,
     };
-    let closed = engine.closure_frontier();
+    let closed = engine
+        .closure_frontier()
+        .max(engine.pending_commits().earlier_leaders_below());
     // A proposal below the bound is refused: the bound promised no commit
     // there follows. The exception is one that can only settle to the
     // commit it already made: applied here, or appended by this very
@@ -376,6 +379,8 @@ pub(crate) fn spawn_closer(
         // is in no withdrawal here, or no bound to read at.
         let uncovered =
             |engine: &StorageEngine| engine.effects_past_closure() || engine.owes_first_bound();
+        // A read waiting for an exact time an idle group has not closed past.
+        let awaited = |engine: &StorageEngine| engine.pending_commits().awaits_a_time();
         // Until this node may close the first bound, or another did.
         let mut patience = if engine.settled_view().is_none() {
             let settled = engine.pending_commits().settled_above(0);
@@ -401,7 +406,7 @@ pub(crate) fn spawn_closer(
             let Ok(count) = woke else {
                 return;
             };
-            if count == seen && !uncovered(&engine) {
+            if count == seen && !uncovered(&engine) && !awaited(&engine) {
                 continue;
             }
             if count != seen {
@@ -421,6 +426,12 @@ pub(crate) fn spawn_closer(
             let Some(leader) = leader else {
                 continue;
             };
+            // The clock last handed out may be behind the time waited for;
+            // the entry closing past it, not the clock, is what excludes a
+            // later write there.
+            if awaited(&engine) {
+                oracle.next();
+            }
             let due = engine
                 .pending_commits()
                 .closure_due(Some(leadership(&leader)), || oracle.current().as_raw());

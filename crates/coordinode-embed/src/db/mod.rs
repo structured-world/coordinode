@@ -21,7 +21,7 @@ use coordinode_query::advisor::{AdvisorContext, DismissedSet, QueryRegistry, Sou
 use coordinode_query::executor::row::Row;
 use coordinode_query::executor::runner::{
     AdaptiveConfig, ExecutionContext, ExecutionError, ExtensionHandler, ExtensionRegistry,
-    FeedbackCache, ScanPaging, WriteStats, execute, execute_no_commit,
+    FeedbackCache, NamedTime, ScanPaging, WriteStats, execute, execute_no_commit,
 };
 use coordinode_query::frontend::{CypherFrontend, QueryFrontend};
 use coordinode_query::planner;
@@ -81,12 +81,35 @@ fn await_term_applied(
     budget: &coordinode_core::budget::QueryBudget,
     until: Option<Instant>,
 ) -> Result<(), DatabaseError> {
+    wait_in_budget_until(engine.pending_commits().term_applied(term), budget, until)
+}
+
+/// Wait on this thread until `ready` resolves, for as long as `budget`
+/// allows.
+///
+/// # Errors
+///
+/// [`DatabaseError::Budget`] when the budget's deadline or its cancel ends
+/// the wait; [`DatabaseError::SettingsRefused`] when its end cannot be
+/// represented.
+fn wait_in_budget(
+    ready: impl Future<Output = ()>,
+    budget: &coordinode_core::budget::QueryBudget,
+) -> Result<(), DatabaseError> {
+    wait_in_budget_until(ready, budget, None)
+}
+
+/// [`wait_in_budget`], and by `until` when one is given.
+fn wait_in_budget_until(
+    ready: impl Future<Output = ()>,
+    budget: &coordinode_core::budget::QueryBudget,
+    until: Option<Instant>,
+) -> Result<(), DatabaseError> {
     use coordinode_core::budget::BudgetStop;
     let left = budget.time_left_nanos().map(Duration::from_nanos);
     let budget_end = wait_end(left.unwrap_or(UNLIMITED_WAIT), left)?;
     let until = until.map_or(budget_end, |until| until.min(budget_end));
-    let applied = engine.pending_commits().term_applied(term);
-    match wait_on_events(applied, Some(budget), until) {
+    match wait_on_events(ready, Some(budget), until) {
         WaitEnd::Ready => Ok(()),
         WaitEnd::Cancelled => Err(DatabaseError::Budget(BudgetStop::Cancelled)),
         WaitEnd::TimedOut => Err(DatabaseError::Budget(BudgetStop::Deadline)),
@@ -108,6 +131,9 @@ pub struct StatementTraits {
     /// [first step](Database::execute_cypher_shared_first_step) may answer it
     /// whole. Not a bound on its work: the step finds that as it reads.
     pub index_point_shape: bool,
+    /// The time its `AS OF TIMESTAMP` names, when the statement writes it out
+    /// rather than take it from a parameter.
+    pub named_time: Option<NamedTime>,
 }
 
 /// One page of a keyset-resumable server-side cursor.
@@ -3009,11 +3035,93 @@ impl Database {
             .and_then(|blocking| blocking.checked_sub(1))
     }
 
+    /// Whether a read at exactly `at` has something to wait for here: a commit
+    /// of this namespace at or below it, or the sync of one, or on a member
+    /// the entry that proves none is missing. Not once that time is held, nor
+    /// when its history is gone, which no wait brings back, nor for a time still
+    /// ahead of the clock, which is refused rather than slept up to.
+    pub fn awaits_time(&self, at: NamedTime) -> bool {
+        let ts = at.ts;
+        let member = self.engine.raft_fence().is_some();
+        let pending = self.engine.pending_commits();
+        // The snapshot a read at `ts` is served from is one past it; at the
+        // top of the domain there is none past it to be collected.
+        !pending.holds_time(ts, self.engine.view_scope(), member)
+            && (at.from_history || self.engine.oldest_readable_seqno() <= ts.saturating_add(1))
+            && (ts <= self.oracle.current().as_raw()
+                || i64::try_from(ts)
+                    .is_ok_and(|ts| ts < coordinode_query::executor::runner::wall_clock_us()))
+    }
+
+    /// Ready once a read at exactly `at` misses nothing it covers here. The
+    /// wait holds no thread and no lock of the database; the caller bounds
+    /// it.
+    pub fn time_held(&self, at: NamedTime) -> impl Future<Output = ()> + Send + 'static {
+        let member = self.engine.raft_fence().is_some();
+        self.engine
+            .pending_commits()
+            .time_held(at.ts, self.engine.view_scope(), member)
+    }
+
+    /// Wait until a read at exactly `at` misses nothing it covers here, for
+    /// as long as `budget` allows: asleep, woken by the commits, the syncs
+    /// and the entries that bring it. An immediate read waits for nothing,
+    /// and neither does one whose history is gone: the choice of its view
+    /// refuses it.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError::Budget`] when the budget ends the wait;
+    /// [`DatabaseError::SettingsRefused`] when its end cannot be represented.
+    fn await_time(
+        &self,
+        at: NamedTime,
+        readiness: coordinode_core::txn::read_concern::Readiness,
+        budget: &coordinode_core::budget::QueryBudget,
+    ) -> Result<(), DatabaseError> {
+        use coordinode_core::txn::read_concern::Readiness;
+        if readiness == Readiness::Immediate || !self.awaits_time(at) {
+            return Ok(());
+        }
+        wait_in_budget(self.time_held(at), budget)
+    }
+
+    /// Before a statement refused for a commit it did not see runs again:
+    /// wait until a view of this member can hold what its log landed here so
+    /// far. A member just elected may hold a commit its log has not closed
+    /// past: until it has, every run would read below that commit and be
+    /// refused again. A commit in flight here is no reason to wait. Standalone
+    /// there is nothing to wait for.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::await_time`].
+    fn await_applied_in_view(
+        &self,
+        budget: &coordinode_core::budget::QueryBudget,
+    ) -> Result<(), DatabaseError> {
+        let Some(applied) = self.engine.applied_commit_ceiling() else {
+            return Ok(());
+        };
+        let pending = self.engine.pending_commits();
+        if pending.is_settled_above(applied) {
+            return Ok(());
+        }
+        tracing::debug!(
+            term = pending.applied_term(),
+            applied,
+            "auto-commit statement runs again once a view here holds the commits applied"
+        );
+        wait_in_budget(pending.settled_above(applied), budget)
+    }
+
     /// The view (exclusive) of a read that names no time, pinned: the latest
     /// one nothing can land under while it is read, so every modality
     /// resolves at one state of the store. It is below every commit in flight
     /// here this namespace can see, and on a member applying a log also at or
-    /// below the bound the log settled ([`StorageEngine::pin_settled_view`]).
+    /// below the one proven whole for it ([`StorageEngine::pin_whole_view`]):
+    /// a commit of another namespace in flight holds it back only where
+    /// nothing here tells whose it is.
     /// A `durable` view stays, besides, below every journal entry not yet
     /// synced; a `local` one holds those.
     ///
@@ -3044,12 +3152,12 @@ impl Database {
         loop {
             // An immediate read takes the view there is: its bound is checked
             // against that view.
-            if !immediate && self.engine.is_unsettled_at(bound) {
+            if !immediate && self.engine.is_unsettled_at(bound, scope) {
                 let left = budget
                     .and_then(coordinode_core::budget::QueryBudget::time_left_nanos)
                     .map(Duration::from_nanos);
                 let until = wait_end(left.unwrap_or(UNLIMITED_WAIT), left)?;
-                match wait_on_events(pending.settled_above(bound), budget, until) {
+                match wait_on_events(pending.whole_above(bound, scope), budget, until) {
                     WaitEnd::Ready => {}
                     WaitEnd::Cancelled => {
                         return Err(DatabaseError::Budget(BudgetStop::Cancelled));
@@ -3059,13 +3167,9 @@ impl Database {
                     }
                 }
             }
-            let pinned = self.engine.pin_settled_view(|| {
-                if durable {
-                    pending.durable_floor_in(scope, self.oracle.next().as_raw())
-                } else {
-                    pending.snapshot_floor_in(scope, || self.oracle.next().as_raw())
-                }
-            });
+            let pinned = self
+                .engine
+                .pin_whole_view(scope, durable, || self.oracle.next().as_raw());
             match pinned {
                 Some((seqno, pin)) => return Ok(PinnedView { seqno, pin }),
                 None if immediate => {
@@ -3978,6 +4082,7 @@ impl Database {
                 .resolve(&|name| self.procedures().writes(name)),
             inspects_this_member: cached.plan.root.inspects_this_member(),
             index_point_shape: cached.point.is_some(),
+            named_time: coordinode_query::executor::runner::named_time(&cached.plan),
         })
     }
 
@@ -4519,6 +4624,7 @@ impl Database {
                     #[cfg(feature = "stage-timing")]
                     let retrying = Instant::now();
                     tracing::debug!(attempt, %reason, "auto-commit statement refused at commit; running it again");
+                    self.await_applied_in_view(&run.session.budget)?;
                     pause_before_rerun(&run.session.budget, backoff)?;
                     #[cfg(feature = "stage-timing")]
                     coordinode_storage::stage_timing::record("embed.retry", retrying);
@@ -4551,8 +4657,8 @@ impl Database {
     ///   replicated member, below its closed bound; volatile writes included.
     /// - Majority/Linearizable/Snapshot: the latest state a crash cannot take
     ///   back, below the oldest unsynced journal entry.
-    /// - Snapshot with a timestamp: that timestamp, or refused as not ready
-    ///   while a write it covers is in flight or unsynced.
+    /// - Snapshot with a timestamp: that timestamp, once every write it covers
+    ///   has landed durably here.
     fn statement_view(
         &self,
         txn_mode: &mut TxnMode,
@@ -4591,6 +4697,11 @@ impl Database {
                 if session.read_concern == ReadConcernLevel::Snapshot
                     && let Some(ts) = session.snapshot_read_ts
                 {
+                    let at = NamedTime {
+                        ts,
+                        from_history: false,
+                    };
+                    self.await_time(at, session.causal.readiness, &session.budget)?;
                     return self.view_at_named_timestamp(ts);
                 }
                 let PinnedView { seqno, pin } = if reads_no_data {
@@ -4610,7 +4721,8 @@ impl Database {
         }
     }
 
-    /// The view of a read at the timestamp `ts` its read concern names.
+    /// The view of a read at the timestamp `ts` its read concern names, as it
+    /// stands: a read that may wait did so before ([`Self::await_time`]).
     ///
     /// # Errors
     ///
@@ -4625,25 +4737,35 @@ impl Database {
         // nothing above to include, so the top snapshot is the right bound,
         // not an overflow.
         let seqno = ts.saturating_add(1);
-        // A named timestamp is preserved, not lowered, and the read does not
-        // wait: it is answered when every commit it covers has landed and is
-        // durable, and refused as not ready otherwise. Answering earlier would
+        // A named timestamp is preserved, not lowered: the read is answered
+        // when every commit it covers has landed and is durable, and refused
+        // as not ready otherwise. Answering earlier would
         // read a state missing a write the timestamp covers, or one a crash
         // can still take back; answering at another timestamp would give a
         // different read than asked for.
         // Every commit this namespace's view can see: one in flight confined
         // to another namespace changes nothing the read covers, as for the
         // view a cursor pins.
-        let mut ready_below = self
-            .engine
-            .pending_commits()
-            .durable_floor_in(self.engine.view_scope(), seqno);
-        // A replicated member holds every commit at or below the time only
-        // under its closed bound.
-        if self.engine.raft_fence().is_some() {
-            ready_below = ready_below.min(self.engine.settled_view().unwrap_or(0));
-        }
+        // On a replicated member, besides, under what its log brings nothing
+        // more to.
+        let member = self.engine.raft_fence().is_some();
+        let ready_below =
+            self.engine
+                .pending_commits()
+                .complete_below(seqno, self.engine.view_scope(), member);
+        let gone = || DatabaseError::OutsideRetention {
+            requested: ts,
+            // One below the first readable seqno, since a read at T is
+            // served from snapshot T + 1. Clamped at the bottom of the
+            // timestamp domain, not against overflow: horizon zero means
+            // nothing collected.
+            oldest_readable: self.engine.oldest_readable_seqno().saturating_sub(1),
+        };
         if ready_below < seqno {
+            // Gone history is refused as that: it never becomes ready.
+            if self.engine.oldest_readable_seqno() > seqno {
+                return Err(gone());
+            }
             return Err(DatabaseError::ReadNotReady {
                 requested: ts,
                 ready_through: ready_below.checked_sub(1),
@@ -4653,14 +4775,7 @@ impl Database {
         // history may be collected, and a read there would answer from
         // whatever survived.
         let Some(pin) = self.engine.pin_snapshot_at(seqno) else {
-            return Err(DatabaseError::OutsideRetention {
-                requested: ts,
-                // One below the first readable seqno, since a read at T is
-                // served from snapshot T + 1. Clamped at the bottom of the
-                // timestamp domain, not against overflow: horizon zero means
-                // nothing collected.
-                oldest_readable: self.engine.oldest_readable_seqno().saturating_sub(1),
-            });
+            return Err(gone());
         };
         Ok(StatementView {
             read_ts: Timestamp::from_raw(seqno),
@@ -4817,6 +4932,12 @@ impl Database {
         read_hold: Option<&mut ReadHold>,
     ) -> Result<ControlFlow<Attempt, u64>, DatabaseError> {
         let &StatementRun { plan, session, .. } = run;
+        // A first step stops before a read of history: its rest waits.
+        if !run.first_step
+            && let Some(at) = coordinode_query::executor::runner::named_time(plan)
+        {
+            self.await_time(at, session.causal.readiness, &session.budget)?;
+        }
         // Before the view: a fresh one can lie past a write another leader
         // stamped lower and this member has not applied yet.
         let term = self.engine.pending_commits().applied_term();

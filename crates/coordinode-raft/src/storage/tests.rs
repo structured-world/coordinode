@@ -3835,7 +3835,7 @@ async fn a_reopened_member_stands_on_the_bound_its_log_brings() {
         let mut sm =
             CoordinodeStateMachine::with_oracle(Arc::clone(&engine), Some(oracle)).expect("reopen");
         assert_eq!(engine.settled_view(), None, "no bound was ever closed");
-        assert!(engine.is_unsettled_at(0));
+        assert!(engine.is_unsettled_at(0, engine.view_scope()));
         apply_entries(
             &mut sm,
             vec![capture_entry(

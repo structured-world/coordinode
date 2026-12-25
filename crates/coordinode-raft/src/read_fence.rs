@@ -409,7 +409,7 @@ impl ReadFence {
     pub fn closed_bound_held(&self) -> bool {
         self.engine
             .as_ref()
-            .is_none_or(|engine| !engine.is_unsettled_at(0))
+            .is_none_or(|engine| !engine.is_unsettled_at(0, self.scope))
     }
 
     /// Wait, holding no thread, until [`Self::closed_bound_held`]; with no
@@ -935,8 +935,9 @@ impl ReadFence {
             coordinode_storage::stage_timing::record("causal.withdrawal", waiting);
             return came;
         }
-        // No commit at or below `ts` is in flight, so only an apply can raise
-        // the cut from here. Marked as seen before the look below, an apply
+        // No commit at or below `ts` is in flight, so what raises the cut from
+        // here is an apply, or the end of a write in flight whose namespace is
+        // not known. Marked as seen before the look below, an apply
         // the look missed still wakes the wait, and one it took in does not.
         self.applied_rx.mark_unchanged();
         if self.complete_through().is_some_and(|through| through >= ts) {
@@ -944,10 +945,21 @@ impl ReadFence {
             coordinode_storage::stage_timing::record("causal.completed", waiting);
             return true;
         }
-        let applied = matches!(
-            tokio::time::timeout_at(deadline, self.applied_rx.changed()).await,
-            Ok(Ok(()))
-        );
+        let whole = self
+            .engine
+            .as_ref()
+            .map(|engine| engine.pending_commits().whole_above(ts, self.scope));
+        let whole = async {
+            match whole {
+                Some(whole) => whole.await,
+                None => core::future::pending().await,
+            }
+        };
+        let applied = tokio::select! {
+            changed = self.applied_rx.changed() => changed.is_ok(),
+            () = whole => true,
+            () = tokio::time::sleep_until(deadline) => false,
+        };
         #[cfg(feature = "stage-timing")]
         coordinode_storage::stage_timing::record("causal.next_apply", waiting);
         applied

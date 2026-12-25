@@ -669,7 +669,8 @@ fn a_wait_for_a_term_ends_once_it_or_a_later_one_applies() {
     }
 
     let pending = Arc::new(table());
-    pending.note_term(3);
+    let of_term = |term| Leadership { term, node: 1 };
+    pending.note_leadership(of_term(3), 0);
     let by = Arc::new(Count(AtomicUsize::new(0)));
     let waker = Waker::from(Arc::clone(&by));
     let mut cx = Context::from_waker(&waker);
@@ -681,11 +682,246 @@ fn a_wait_for_a_term_ends_once_it_or_a_later_one_applies() {
 
     let mut next = pending.term_applied(4);
     assert!(Pin::new(&mut next).poll(&mut cx).is_pending());
-    pending.note_term(3);
-    assert_eq!(by.0.load(Ordering::SeqCst), 0, "the same term woke it");
-    pending.note_term(5);
+    assert_eq!(by.0.load(Ordering::SeqCst), 0);
+    pending.note_leadership(of_term(5), 0);
     assert_eq!(by.0.load(Ordering::SeqCst), 1, "a new term wakes it");
     assert!(Pin::new(&mut next).poll(&mut cx).is_ready());
+}
+
+/// Commits of each owner at the timestamps given, in flight.
+fn owned(pending: &PendingCommits, ts: u64, owner: EffectOwner) -> Admission<'_> {
+    pending
+        .admit(
+            || ts,
+            Vec::new(),
+            Vec::new(),
+            (owner, Footprint::Unknown),
+            AdmissionWait::Refuse,
+            None,
+        )
+        .map(|(_, admission)| admission)
+        .expect("admit")
+}
+
+/// What a member that led proved of its own log is each scope's to read: a
+/// commit in flight holds the views it can change below it, and no other's.
+/// The closed bound still holds every one of them on a member that proved
+/// nothing, and a member with no settled view has none.
+/// Bug prevented: a commit in flight in one namespace kept another's
+/// acknowledged writes out of the leader's reads.
+#[test]
+fn a_view_of_a_member_that_led_is_held_by_its_scopes_commits_alone() {
+    let (a, b) = (NS, NamespaceId::from_raw(2));
+    let (in_a, in_b) = (ViewScope::Namespace(a), ViewScope::Namespace(b));
+    let pending = table();
+    let held = owned(&pending, 10, EffectOwner::Namespace(a));
+    let view = |scope| pending.whole_view_in(scope, true, || 100);
+
+    pending.note_led_through(31);
+    assert_eq!(view(in_b), None, "no bound settled: no view at all");
+    pending.note_settled(0);
+    pending.note_settled(5);
+    assert_eq!(
+        view(in_b),
+        Some(5),
+        "proven before the withdrawal, forgotten"
+    );
+
+    pending.note_led_through(31);
+    assert_eq!(view(in_b), Some(31));
+    assert!(pending.is_whole_above(30, in_b));
+    assert!(!pending.is_whole_above(31, in_b));
+    assert!(pending.holds_time(30, in_b, true));
+    for scope in [in_a, ViewScope::Deployment] {
+        assert_eq!(view(scope), Some(10), "{scope:?}");
+        assert!(!pending.is_whole_above(30, scope), "{scope:?}");
+        assert!(!pending.holds_time(30, scope, true), "{scope:?}");
+        assert!(pending.holds_time(9, scope, true), "{scope:?}");
+    }
+    assert_eq!(
+        pending.whole_view_in(in_b, false, || 100),
+        Some(100),
+        "standalone, the clock's"
+    );
+
+    let shared = owned(&pending, 20, EffectOwner::Shared);
+    assert_eq!(view(in_b), Some(20), "a shared commit holds every scope");
+    drop((shared, held));
+    assert_eq!(view(ViewScope::Deployment), Some(31));
+}
+
+/// A write whose owner nobody named holds every view of a member that led
+/// until its entry applies or it is let go; the hand-over of an admitted
+/// commit is no such write, its registration naming the owner.
+#[test]
+fn a_write_of_an_unnamed_owner_holds_every_view_of_a_member_that_led() {
+    let (a, b) = (NS, NamespaceId::from_raw(2));
+    let in_b = ViewScope::Namespace(b);
+    let pending = Arc::new(table());
+    pending.note_settled(5);
+    pending.note_led_through(31);
+    let view = || pending.whole_view_in(in_b, true, || 100);
+
+    let commit = ProposalId::from_raw(1);
+    let of_a = owned(&pending, 10, EffectOwner::Namespace(a));
+    of_a.seal(commit, None, None);
+    let handed = pending.hand_over(commit, 10);
+    assert_eq!(view(), Some(31), "the commit's own hand-over");
+
+    let metadata = ProposalId::from_raw(2);
+    let (_, held) = unlogged(&pending, 12);
+    assert_eq!(view(), Some(12), "not yet in the log");
+    held.seal(metadata);
+    assert_eq!(view(), Some(12), "in the log, not applied");
+    pending.mark_applied([metadata]);
+    assert_eq!(
+        view(),
+        Some(31),
+        "applied, though its writer still holds it"
+    );
+    drop(held);
+
+    let (_, local) = pending.obligate_local(|| 14);
+    assert_eq!(view(), Some(14));
+    drop(local);
+    assert_eq!(view(), Some(31));
+    pending.mark_applied([commit]);
+    drop((handed, of_a));
+}
+
+/// A commit whose hand-over ended with its fate unknown may be in the log
+/// another leader goes on from: no registration stands for it any more, and
+/// it still holds every view, until a bound covers it or an entry of a later
+/// leadership applies, in a later term or in the same one.
+/// Bug prevented: the leader's view rose over a write that landed under it.
+#[test]
+fn a_write_the_log_gave_up_holds_every_view_until_its_fate_is_known() {
+    let in_b = ViewScope::Namespace(NamespaceId::from_raw(2));
+    let first = Leadership { term: 3, node: 1 };
+    let given_up = || {
+        let pending = Arc::new(table());
+        pending.note_leadership(first, 4);
+        pending.note_settled(5);
+        pending.note_led_through(31);
+        let proposal = ProposalId::from_raw(1);
+        let commit = owned(&pending, 10, EffectOwner::Namespace(NS));
+        commit.seal(proposal, None, None);
+        let handed = pending.hand_over(proposal, 10);
+        pending.mark_appended([(proposal, first)]);
+        drop(commit);
+        drop(handed);
+        assert_eq!(pending.in_flight(), 0, "nothing is registered for it");
+        assert_eq!(pending.whole_view_in(in_b, true, || 100), Some(10));
+        pending
+    };
+
+    let pending = given_up();
+    pending.note_settled(10);
+    assert_eq!(pending.whole_view_in(in_b, true, || 100), Some(10));
+    pending.note_settled(11);
+    assert_eq!(
+        pending.whole_view_in(in_b, true, || 100),
+        Some(31),
+        "a bound past it"
+    );
+
+    for next in [
+        Leadership { term: 4, node: 1 },
+        Leadership { term: 3, node: 2 },
+    ] {
+        let pending = given_up();
+        pending.note_leadership(next, 25);
+        assert_eq!(pending.applied_leadership(), next);
+        assert_eq!(pending.earlier_leaders_below(), 25);
+        assert_eq!(
+            pending.whole_view_in(in_b, true, || 100),
+            Some(31),
+            "applied or lost by {next:?}"
+        );
+    }
+
+    // Appended under a leadership another already followed: its fate was
+    // known before the hand-over ended.
+    let pending = Arc::new(table());
+    pending.note_settled(5);
+    pending.note_led_through(31);
+    let proposal = ProposalId::from_raw(1);
+    let handed = pending.hand_over(proposal, 10);
+    pending.mark_appended([(proposal, first)]);
+    pending.note_leadership(Leadership { term: 4, node: 2 }, 31);
+    drop(handed);
+    assert_eq!(pending.whole_view_in(in_b, true, || 100), Some(31));
+}
+
+/// A task waiting for a view wakes when the member proves more of its own
+/// log, not at each commit's end alone; and once its scope's commit ends.
+#[test]
+fn a_wait_for_a_view_ends_with_what_a_member_that_led_proves() {
+    let (a, b) = (NS, NamespaceId::from_raw(2));
+    let pending = Arc::new(table());
+    pending.note_settled(5);
+    let _foreign = owned(&pending, 10, EffectOwner::Namespace(a));
+    let own = owned(&pending, 20, EffectOwner::Namespace(b));
+    let woken = Arc::new(WakeCount::default());
+    let waker = Waker::from(Arc::clone(&woken));
+    let mut cx = Context::from_waker(&waker);
+    let count = || woken.0.load(std::sync::atomic::Ordering::SeqCst);
+
+    let mut wait = pending.whole_above(30, ViewScope::Namespace(b));
+    assert!(Pin::new(&mut wait).poll(&mut cx).is_pending());
+    pending.note_led_through(31);
+    assert_eq!(count(), 1, "what it led to wakes the wait");
+    assert!(
+        Pin::new(&mut wait).poll(&mut cx).is_pending(),
+        "its own scope's commit is still in flight"
+    );
+    drop(own);
+    assert_eq!(count(), 2);
+    assert!(Pin::new(&mut wait).poll(&mut cx).is_ready());
+}
+
+/// A read waiting for an exact time makes a closing entry due on the member
+/// it waits on once the bound would pass that time, with no write withdrawn;
+/// not before, not for a time already closed past, and not once the wait is
+/// gone. A wait on a store no log applies to asks for none.
+/// Bug prevented: a read of a time after an idle group's last write waited
+/// for the next write.
+#[test]
+fn a_wait_for_a_time_makes_a_closing_entry_due() {
+    let scope = ViewScope::Namespace(NS);
+    let pending = Arc::new(table());
+    pending.note_settled(11);
+    assert_eq!(pending.stamp_closed_below(|| 10), 11);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let mut standalone = pending.time_held(50, scope, false);
+    assert!(Pin::new(&mut standalone).poll(&mut cx).is_ready());
+    let mut past = pending.time_held(10, scope, true);
+    assert!(Pin::new(&mut past).poll(&mut cx).is_ready());
+    assert!(!pending.awaits_a_time());
+
+    let seen = pending.await_withdrawal(u64::MAX, Duration::ZERO);
+    let mut wait = pending.time_held(50, scope, true);
+    assert!(Pin::new(&mut wait).poll(&mut cx).is_pending());
+    assert!(Pin::new(&mut wait).poll(&mut cx).is_pending());
+    assert_eq!(
+        pending.await_withdrawal(seen, Duration::ZERO),
+        seen + 1,
+        "the closer is told once"
+    );
+    assert!(pending.awaits_a_time());
+    assert_eq!(pending.closure_due(None, || 49), None, "not past it yet");
+    assert_eq!(pending.closure_due(None, || 50), Some(51));
+    drop(wait);
+    assert!(!pending.awaits_a_time());
+    assert_eq!(pending.closure_due(None, || 50), None, "no one waits");
+
+    let mut wait = pending.time_held(50, scope, true);
+    assert!(Pin::new(&mut wait).poll(&mut cx).is_pending());
+    assert_eq!(pending.stamp_closed_below(|| 50), 51);
+    assert_eq!(pending.closure_due(None, || 60), None, "closed past it");
+    pending.note_settled(51);
+    assert!(Pin::new(&mut wait).poll(&mut cx).is_ready());
 }
 
 /// A sync that leaves the durable ceiling where it was wakes no durable wait:

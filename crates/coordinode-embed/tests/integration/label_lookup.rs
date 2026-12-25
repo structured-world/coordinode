@@ -7,7 +7,7 @@
 use core::ops::ControlFlow;
 
 use coordinode_core::graph::types::Value;
-use coordinode_embed::{Database, DatabaseError};
+use coordinode_embed::Database;
 use coordinode_modality::index::{IndexStore, LabelScope, LocalIndexStore};
 use coordinode_modality::{IndexState, StoreError};
 use coordinode_storage::engine::transaction::Transaction;
@@ -569,19 +569,12 @@ fn a_scan_before_the_lookup_is_ready_reads_the_records() {
         names(&mut db, "MATCH (n:Z) RETURN n.name AS name").len(),
         4000
     );
-    // A read at a named time does not wait: the build's last pages, stamped
-    // at or below it and synced with the journal's next round, refuse it as
-    // not ready until then, as they would refuse any client's.
+    // The build's last pages may be stamped at or below the time and synced
+    // with the journal's next round: the read waits for them itself.
     let at_before = format!("MATCH (n:Z) RETURN n.name AS name AS OF TIMESTAMP {before}");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let read = loop {
-        match db.execute_cypher(&at_before) {
-            Err(DatabaseError::ReadNotReady { .. }) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            read => break read.unwrap_or_else(|e| panic!("{at_before}: {e}")),
-        }
-    };
+    let read = db
+        .execute_cypher(&at_before)
+        .unwrap_or_else(|e| panic!("{at_before}: {e}"));
     assert_eq!(
         read.len(),
         4000,

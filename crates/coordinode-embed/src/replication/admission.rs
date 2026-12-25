@@ -16,6 +16,7 @@ use coordinode_core::txn::read_concern::{
     HistoryId, HistoryPosition, ReadConcern, ReadConcernLevel, Readiness,
 };
 use coordinode_core::txn::write_concern::WriteConcern;
+use coordinode_query::executor::runner::NamedTime;
 use coordinode_raft::cluster::RaftNode;
 use coordinode_raft::read_fence::{ReadConcern as FenceConcern, ReadFenceError, ReadPreference};
 use coordinode_wire::peer::PeerTarget;
@@ -95,6 +96,9 @@ pub struct Checked {
     inspects_member: bool,
     /// Shaped as an exact read of one B-tree index.
     index_point_shape: bool,
+    /// The latest time the statement names to read at exactly, by its read
+    /// concern or its own `AS OF TIMESTAMP`.
+    named_time: Option<NamedTime>,
 }
 
 impl Checked {
@@ -381,10 +385,12 @@ impl Admitter {
             writes,
             inspects_this_member: inspects_member,
             index_point_shape,
+            named_time,
         } = traits.unwrap_or(crate::db::StatementTraits {
             writes: false,
             inspects_this_member: false,
             index_point_shape: false,
+            named_time: None,
         });
 
         // A causal read is bounded by what a majority committed. A LOCAL
@@ -461,6 +467,10 @@ impl Admitter {
             writes,
             inspects_member,
             index_point_shape,
+            named_time: named_time.max((requested.at_timestamp > 0).then_some(NamedTime {
+                ts: requested.at_timestamp,
+                from_history: false,
+            })),
         })
     }
 
@@ -507,6 +517,10 @@ impl Admitter {
             if let (Some(after_ts), Some(waited)) = (checked.read_concern.after_ts, waited) {
                 let durable = checked.read_concern.level.is_durable();
                 self.await_in_flight_bound(after_ts, durable, waited, checked.cancel.as_ref())
+                    .await?;
+            }
+            if let (Some(at), Some(waited)) = (checked.named_time, waited) {
+                self.await_named_time(at, waited, checked.cancel.as_ref())
                     .await?;
             }
             return Ok(Admission::Run(Box::new(self.admit_standalone(checked))));
@@ -627,6 +641,18 @@ impl Admitter {
         }
         #[cfg(feature = "stage-timing")]
         coordinode_storage::stage_timing::record("admit.closed_bound", bounding);
+        // A read at an exact time this member cannot prove complete yet goes
+        // to one that may, by the rule for a member with no view at all;
+        // kept here, it waits. No causal bound comes with one.
+        if let (Some(at), Some(waited)) = (checked.named_time, waited) {
+            if self.database()?.read().awaits_time(at)
+                && let Some(to) = unready_route(node, &fence, &checked, already_forwarded)
+            {
+                return send_to(to);
+            }
+            self.await_named_time(at, waited, checked.cancel.as_ref())
+                .await?;
+        }
         let mut read_concern = checked.read_concern;
         // The caller's own minimum: the bound its token names, before the
         // causal wait turns a position into the bound its prefix needs.
@@ -930,6 +956,33 @@ impl Admitter {
                 ready_through: database.read().causal_ready_through(after_ts, durable),
             }),
         }
+    }
+
+    /// Wait, holding no thread, until this member holds all that a read at
+    /// exactly `at` covers, until `waited` ends or `cancel` is thrown. An
+    /// immediate read is left to the choice of its view, which refuses it.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError::Budget`] when the operation's deadline or its cancel
+    /// ends the wait.
+    async fn await_named_time(
+        &self,
+        at: NamedTime,
+        waited: WaitEnd,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<(), DatabaseError> {
+        if !waited.cut {
+            return Ok(());
+        }
+        let held = {
+            let database = self.database()?.read();
+            if !database.awaits_time(at) {
+                return Ok(());
+            }
+            database.time_held(at)
+        };
+        within_deadline_and_cancel(Some(waited.at), cancel, held).await
     }
 
     /// Check and fence in one step.

@@ -6932,29 +6932,36 @@ impl Deployment {
     }
 
     /// Pin a view nothing can land under while it is read, chosen and pinned
-    /// in one step. `landed` names the latest one below every commit in
-    /// flight here; on a member applying a group's log the view is also at or
-    /// below the one its log settled ([`Self::settled_view`]). That bound is
-    /// the log's, not the leadership's: it holds on a leader and on a
-    /// follower, and across a change of either while the view is read.
+    /// in one step: the latest at or below the clock's value, below every
+    /// commit in flight here that a view of `scope` can see and, on a member
+    /// applying a group's log, under what that log brings nothing more to
+    /// ([`PendingCommits::whole_view_in`](crate::engine::pending::PendingCommits::whole_view_in)).
+    /// Neither proof rests on who leads by the time the view is read: both
+    /// hold across a change of leadership. A `durable` view stays, besides,
+    /// below every journal entry not yet synced.
     ///
     /// `None` on a member with no settled view: nothing there proves any
     /// state whole, and the caller waits for one or refuses.
-    pub fn pin_settled_view(
+    pub fn pin_whole_view(
         &self,
-        landed: impl FnOnce() -> lsm_tree::SeqNo,
+        scope: crate::engine::pending::ViewScope,
+        durable: bool,
+        read_clock: impl FnOnce() -> lsm_tree::SeqNo,
     ) -> Option<(lsm_tree::SeqNo, Option<SnapshotPin>)> {
         let hold = self.coordinator.hold_watermark();
-        let landed = landed();
         // Read under the hold. The watermark held stands at or below the
         // collection floor it was computed with, and a bound is published as
         // the settled view before it becomes that floor, so the view read
         // here is at or above it and its pin is granted.
-        let view = match self.pending_commits.settled_view() {
-            0 if self.raft_fence().is_some() => return None,
-            0 => landed,
-            settled => landed.min(settled),
-        };
+        let member = self.raft_fence().is_some();
+        let mut view = self
+            .pending_commits
+            .whole_view_in(scope, member, read_clock)?;
+        if durable {
+            // Read after the commits in flight: one that left them lowered
+            // the ceiling first.
+            view = view.min(self.pending_commits.durable_ceiling());
+        }
         Some(self.pin_chosen(hold, view))
     }
 
@@ -10386,13 +10393,19 @@ impl Deployment {
     }
 
     /// [`Self::complete_cut_now`] for a view of `scope`: below the commits in
-    /// flight it can see, and under the same closed bound, which every scope
-    /// shares.
+    /// flight it can see and, on a member, under the view proven whole for
+    /// it. The deployment's own is under the closed bound alone, which is what
+    /// a change stream or an index build may advance to.
     pub fn complete_cut_now_in(&self, scope: crate::engine::pending::ViewScope) -> Option<u64> {
-        self.complete_cut_below(
-            self.pending_commits
-                .snapshot_floor_in(scope, || self.coordinator.current_seqno()),
-        )
+        use crate::engine::pending::ViewScope;
+        let clock = || self.coordinator.current_seqno();
+        match scope {
+            ViewScope::Namespace(_) if self.raft_fence().is_some() => self
+                .pending_commits
+                .known_view_in(scope, self.closure_frontier(), clock)
+                .checked_sub(1),
+            _ => self.complete_cut_below(self.pending_commits.snapshot_floor_in(scope, clock)),
+        }
     }
 
     /// The complete cut over a complete snapshot `snapshot`: a member's is
@@ -10468,12 +10481,48 @@ impl Deployment {
         }
     }
 
-    /// Whether a view here can miss a commit at or below `bound` that an
-    /// entry of the group's log still has to bring or to close; for 0,
-    /// whether a member has no settled view at all. Never on a store no log
-    /// applies to.
-    pub fn is_unsettled_at(&self, bound: u64) -> bool {
-        self.pending_commits.settled_view() <= bound && self.raft_fence().is_some()
+    /// Whether a view of `scope` here can miss a commit at or below `bound`
+    /// that an entry of the group's log still has to bring or to close; for
+    /// 0, whether a member has no view to stand on at all. Never on a store
+    /// no log applies to.
+    pub fn is_unsettled_at(&self, bound: u64, scope: crate::engine::pending::ViewScope) -> bool {
+        self.raft_fence().is_some() && !self.pending_commits.is_whole_above(bound, scope)
+    }
+
+    /// Record that an entry of `leading` is about to apply here, every entry
+    /// of an earlier leadership that will ever commit having applied. The
+    /// clock is brought past what they committed first: this member, once it
+    /// leads after them, stamps nothing there.
+    pub fn note_leadership(&self, leading: crate::engine::pending::Leadership) {
+        if self.pending_commits.applied_leadership() == leading {
+            return;
+        }
+        let committed = self
+            .raft_effects_ceiling
+            .load(std::sync::atomic::Ordering::Acquire);
+        if let Some(oracle) = self.oracle() {
+            oracle.advance_to(coordinode_core::txn::timestamp::Timestamp::from_raw(
+                committed,
+            ));
+        }
+        // A commit timestamp is microseconds since the epoch, far below the
+        // type's end; none committed is the view at 0.
+        let below = if committed == 0 { 0 } else { committed + 1 };
+        self.pending_commits.note_leadership(leading, below);
+    }
+
+    /// Record that an entry this member appended while it led, whose writer
+    /// this process answers, has applied here in full, its closed bound
+    /// included, before that writer is answered
+    /// ([`PendingCommits::whole_view_in`](crate::engine::pending::PendingCommits::whole_view_in)).
+    pub fn note_led_apply(&self) {
+        // Entries apply one at a time: raised by this one and those before it.
+        let applied = self
+            .raft_effects_ceiling
+            .load(std::sync::atomic::Ordering::Acquire);
+        if applied > 0 {
+            self.pending_commits.note_led_through(applied + 1);
+        }
     }
 
     /// Whether a leader has to close a later bound for this member to have a
@@ -10727,6 +10776,16 @@ impl Deployment {
         self.raft_effects_ceiling
             .load(std::sync::atomic::Ordering::Acquire)
             >= self.closure_frontier()
+    }
+
+    /// The highest commit of the group's log landed here, or landing now;
+    /// `None` for a store no log applies to.
+    pub fn applied_commit_ceiling(&self) -> Option<u64> {
+        self.raft_fence()?;
+        Some(
+            self.raft_effects_ceiling
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
     }
 
     /// Raise the effects ceiling to `commit_ts`, a committed Raft entry's,

@@ -6144,7 +6144,7 @@ async fn the_last_write_of_a_quiet_group_is_read_by_its_receipt() {
             drop(held);
             for (member, preference) in [
                 (leader, ReadPreference::Primary),
-                (&members[1], ReadPreference::Nearest),
+                (&members[1], ReadPreference::Secondary),
             ] {
                 let mut read = Statement::new(format!("MATCH (n:Last {{k: {k}}}) RETURN n.k AS k"));
                 read.requested.after_ts = receipt;
@@ -6153,10 +6153,150 @@ async fn the_last_write_of_a_quiet_group_is_read_by_its_receipt() {
                 read.requested.readiness = coordinode_core::txn::read_concern::Readiness::Await;
                 read.requested.read_preference = Some(preference);
                 read.requested.deadline = Some(Instant::now() + Duration::from_secs(30));
-                let rows = member.execute(read).await.expect("the bound is reached");
-                assert_eq!(rows.value.rows.len(), 1, "write {k}, {preference:?}");
+                let read = member.execute(read).await.expect("the bound is reached");
+                assert_eq!(
+                    (read.forwarded_to, read.value.rows),
+                    (None, vec![vec![Value::Int(k)]]),
+                    "write {k}, {preference:?}: read by the member asked"
+                );
             }
         }
+        for m in members.into_iter().rev() {
+            m.shutdown().await.unwrap();
+        }
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
+/// A read at a time after the last write of a quiet group, named by its read
+/// concern or by `AS OF TIMESTAMP`, is answered at that time with no write
+/// after it: by the leader, which closes its log past the time for the read,
+/// and through a follower, which sends the read there when its preference
+/// permits, the leader being the one that can.
+/// Bug prevented: the read was refused until somebody wrote.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_time_after_a_quiet_groups_last_write_is_read_without_another() {
+    use coordinode_core::txn::read_concern::ReadConcernLevel;
+
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (members, _ports) = group(&dirs, None).await;
+        followers_reach_the_leader(&members).await;
+        let leader = &members[0];
+        let written = leader
+            .execute(Statement::new("CREATE (:Quiet {k: 1})"))
+            .await
+            .expect("the last write")
+            .value
+            .stats
+            .commit_ts;
+        let engine = leader.database().read().engine_shared();
+        let oracle = engine.oracle().expect("an oracle");
+        // Closed past the write, the group owes no entry of its own.
+        wait_until("the write is closed past", || {
+            engine.closure_frontier() > written
+        })
+        .await;
+        for (member, forwarded) in [(leader, None), (&members[1], Some(1))] {
+            for by_clause in [false, true] {
+                let at = oracle.next().as_raw();
+                assert!(written < at && engine.closure_frontier() <= at);
+                let mut read = Statement::new(if by_clause {
+                    format!("MATCH (n:Quiet) RETURN n.k AS k AS OF TIMESTAMP {at}")
+                } else {
+                    "MATCH (n:Quiet) RETURN n.k AS k".to_owned()
+                });
+                if !by_clause {
+                    read.requested.read_concern = Some(ReadConcernLevel::Snapshot);
+                    read.requested.at_timestamp = at;
+                }
+                read.requested.read_preference = Some(ReadPreference::Nearest);
+                read.requested.deadline = Some(Instant::now() + Duration::from_secs(30));
+                let read = member.execute(read).await.expect("the time is reached");
+                assert_eq!(
+                    (read.forwarded_to, read.value.rows),
+                    (forwarded, vec![vec![Value::Int(1)]]),
+                    "by clause {by_clause}, at {at}"
+                );
+            }
+        }
+        drop(engine);
+        for m in members.into_iter().rev() {
+            m.shutdown().await.unwrap();
+        }
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
+/// A view a leader proved of one namespace, past a commit it holds in flight
+/// in another, stays whole when it stops leading: a transaction begun on it
+/// reads the same rows after the next leader wrote and those writes applied
+/// here, and a read begun then sees them.
+/// Bug prevented: a view chosen as the leader and read as a follower took in
+/// the next leader's writes part by part.
+#[cfg(feature = "tenancy")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leaders_view_of_a_namespace_outlives_its_leadership() {
+    use coordinode_storage::engine::pending::{AdmissionWait, EffectOwner, Footprint};
+
+    const ITEMS: &str = "MATCH (n:Item) RETURN n.k AS k";
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (members, _ports) = group(&dirs, None).await;
+        followers_reach_the_leader(&members).await;
+        for name in ["a", "b"] {
+            members[0].database().read().create_namespace(name).unwrap();
+        }
+        let served = |m: usize| members[m].member().served_database().in_namespace("b");
+        let engine = members[0].database().read().engine_shared();
+        let oracle = engine.oracle().expect("an oracle");
+        let a = engine.deployment().namespace_id("a").unwrap();
+        let (low, held) = engine
+            .pending_commits()
+            .admit(
+                || oracle.next().as_raw(),
+                Vec::new(),
+                Vec::new(),
+                (EffectOwner::Namespace(a), Footprint::Unknown),
+                AdmissionWait::Refuse,
+                None,
+            )
+            .expect("a commit in flight in a");
+        let b = served(0).unwrap();
+        b.write()
+            .execute_cypher("CREATE (:Item {k: 1})")
+            .expect("a write in b");
+        let id = b
+            .read()
+            .begin_transaction_with(&coordinode_embed::db::TransactionOptions::trusted())
+            .expect("begin");
+        let rows = |id| {
+            b.read()
+                .execute_in_transaction(id, ITEMS, None)
+                .expect("read")
+                .len()
+        };
+        assert_eq!(rows(id), 1, "past a's commit in flight at {low}");
+        assert!(engine.closure_frontier() <= low, "which holds the bound");
+
+        members[0].transfer_leadership(2).await.expect("hand over");
+        wait_until("member 2 leads", || members[1].leader() == Some(2)).await;
+        wait_until("member 2 takes a write in b", || {
+            served(1).is_ok_and(|b| b.write().execute_cypher("MERGE (:Item {k: 2})").is_ok())
+        })
+        .await;
+        wait_until("member 1 reads it", || {
+            b.read()
+                .execute_cypher_shared(ITEMS, None, None, None, None)
+                .is_ok_and(|read| read.rows.len() == 2)
+        })
+        .await;
+        assert_eq!(rows(id), 1, "the transaction's view is the one it began on");
+        b.read().rollback_transaction(id).expect("rollback");
+        drop((b, held));
+        drop(engine);
         for m in members.into_iter().rev() {
             m.shutdown().await.unwrap();
         }

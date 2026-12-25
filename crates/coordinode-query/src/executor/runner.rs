@@ -6050,20 +6050,13 @@ pub fn execute_no_commit(
     run_plan(plan, ctx)
 }
 
-/// Move the statement's reads to the time `AS OF TIMESTAMP` names.
-///
-/// Since commit_ts = seqno (OracleSeqnoGenerator), the timestamp value
-/// is directly usable as a snapshot seqno for both node and adj partitions.
+/// The system time `AS OF TIMESTAMP` names with `at`, as written and as a
+/// commit timestamp.
 ///
 /// # Errors
 ///
-/// The expression names no time, or a time this store cannot answer at: one
-/// not reached yet, or one below the retained history.
-fn read_as_of(
-    at: &crate::plan::expr::Expr,
-    root: &LogicalOp,
-    ctx: &mut ExecutionContext<'_>,
-) -> Result<(), ExecutionError> {
+/// The expression names no time, or one before the epoch.
+fn as_of_time(at: &crate::plan::expr::Expr) -> Result<(i64, u64), ExecutionError> {
     let ts = match eval_neutral(at, &Row::new())? {
         Value::Timestamp(ts) | Value::Int(ts) => ts,
         // The HLC value is wall-clock microseconds since the Unix epoch,
@@ -6084,11 +6077,52 @@ fn read_as_of(
     // A system time before the epoch names no commit of any store.
     // Refused before any conversion: read as unsigned it would name a
     // time past every commit.
-    let Ok(unsigned) = u64::try_from(ts) else {
-        return Err(ExecutionError::Unsupported(format!(
+    let unsigned = u64::try_from(ts).map_err(|_| {
+        ExecutionError::Unsupported(format!(
             "AS OF TIMESTAMP {ts} is before the Unix epoch: no commit is that old"
-        )));
-    };
+        ))
+    })?;
+    Ok((ts, unsigned))
+}
+
+/// A system time a read is answered at exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NamedTime {
+    /// The time, as a commit timestamp.
+    pub ts: u64,
+    /// The read may be answered from the history temporal nodes keep once the
+    /// row versions of that time are collected, so their loss alone does not
+    /// say its answer is gone.
+    pub from_history: bool,
+}
+
+/// The time `plan` reads at by its own `AS OF TIMESTAMP`, for a caller that
+/// waits until the store holds it before the plan runs. `None` without one,
+/// with its parameter still to bind, and for a time that is none: running the
+/// plan says what is wrong with it.
+pub fn named_time(plan: &LogicalPlan) -> Option<NamedTime> {
+    let (_, ts) = as_of_time(plan.snapshot_ts.as_ref()?).ok()?;
+    Some(NamedTime {
+        ts,
+        from_history: reads_only_history(&plan.root),
+    })
+}
+
+/// Move the statement's reads to the time `AS OF TIMESTAMP` names.
+///
+/// Since commit_ts = seqno (OracleSeqnoGenerator), the timestamp value
+/// is directly usable as a snapshot seqno for both node and adj partitions.
+///
+/// # Errors
+///
+/// The expression names no time, or a time this store cannot answer at: one
+/// not reached yet, or one below the retained history.
+fn read_as_of(
+    at: &crate::plan::expr::Expr,
+    root: &LogicalOp,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    let (ts, unsigned) = as_of_time(at)?;
     ctx.snapshot_ts = Some(ts);
 
     // Override MVCC and adj snapshots to the requested timestamp.
@@ -6123,16 +6157,33 @@ fn read_as_of(
         }
     }
     // The named time is kept, never lowered, and answered only once
-    // every commit at or below it is applied here: below every
-    // commit in flight and, on a replicated member, under its closed
-    // bound, past which a lower-stamped commit can still be on its way.
+    // every commit at or below it that this namespace sees is applied
+    // here: below those in flight and, on a replicated member, under the
+    // view proven whole, past which a lower-stamped commit can still be on
+    // its way. Whoever runs the statement waited for that, when it may.
     // A read of canonical history keeps this logical time too, though
     // it may read a newer physical view.
-    let mut ready_below = ctx.engine.pending_commits().durable_floor(seqno);
-    if ctx.engine.raft_fence().is_some() {
-        ready_below = ready_below.min(ctx.engine.closure_frontier());
-    }
+    let member = ctx.engine.raft_fence().is_some();
+    let ready_below =
+        ctx.engine
+            .pending_commits()
+            .complete_below(seqno, ctx.engine.view_scope(), member);
+    // A time whose history is gone is refused as that: no wait brings it back.
+    let gone = || ExecutionError::OutsideRetention {
+        // `seqno` is the timestamp plus one, so at least 1.
+        requested: seqno - 1,
+        // A read at T is served from snapshot T + 1, so the
+        // oldest readable timestamp is one below the first
+        // readable seqno. The clamp is the bottom of the
+        // timestamp domain, not an overflow guard: a horizon
+        // of zero means nothing has been collected and there
+        // is no timestamp below zero to name.
+        oldest_readable: ctx.engine.oldest_readable_seqno().saturating_sub(1),
+    };
     if ready_below < seqno {
+        if ctx.engine.oldest_readable_seqno() > seqno && !reads_only_history(root) {
+            return Err(gone());
+        }
         return Err(ExecutionError::ReadNotReady {
             requested: seqno - 1,
             ready_through: ready_below.checked_sub(1),
@@ -6168,19 +6219,7 @@ fn read_as_of(
             ctx.labels = Default::default();
             ctx.label_schema_cache.clear();
         }
-        None => {
-            return Err(ExecutionError::OutsideRetention {
-                // `seqno` is the timestamp plus one, so at least 1.
-                requested: seqno - 1,
-                // A read at T is served from snapshot T + 1, so the
-                // oldest readable timestamp is one below the first
-                // readable seqno. The clamp is the bottom of the
-                // timestamp domain, not an overflow guard: a horizon
-                // of zero means nothing has been collected and there
-                // is no timestamp below zero to name.
-                oldest_readable: ctx.engine.oldest_readable_seqno().saturating_sub(1),
-            });
-        }
+        None => return Err(gone()),
     }
     Ok(())
 }
