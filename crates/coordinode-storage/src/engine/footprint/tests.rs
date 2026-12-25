@@ -645,6 +645,33 @@ fn compaction(footprint: &Arc<Footprint>, dir: &Path) -> impl FnOnce() -> bool +
     }
 }
 
+/// Run `other` on a thread of its own until it is done or waits for the
+/// judgement it came into; the thread returned ends with its result.
+fn until_done_or_waiting<T: Send + 'static>(
+    footprint: &Footprint,
+    other: impl FnOnce() -> T + Send + 'static,
+) -> std::thread::JoinHandle<T> {
+    let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let here = std::thread::current();
+    let tell = {
+        let reached = Arc::clone(&reached);
+        move || {
+            reached.store(true, Ordering::Release);
+            here.unpark();
+        }
+    };
+    footprint.on_next_waiting(tell.clone());
+    let running = std::thread::spawn(move || {
+        let result = other();
+        tell();
+        result
+    });
+    while !reached.load(Ordering::Acquire) {
+        std::thread::park();
+    }
+    running
+}
+
 /// Of a compaction's growth and a write's admission judged at once, one was
 /// let in, inside the limit; a write let in is then written.
 fn assert_one_holds(
@@ -674,9 +701,13 @@ fn a_write_admitted_as_a_compaction_grows_does_not_share_its_room() {
     let footprint = opened(dir.path(), 64 * UNIT);
     let grow = compaction(&footprint, dir.path());
     let (tell, told) = std::sync::mpsc::channel();
-    footprint.on_next_admitting(move || tell.send(grow()).unwrap());
+    let growing = Arc::clone(&footprint);
+    footprint.on_next_admitting(move || {
+        tell.send(until_done_or_waiting(&growing, grow)).unwrap();
+    });
     let admission = footprint.admit(WRITTEN, Admit::Recovery);
-    assert_one_holds(&footprint, dir.path(), told.recv().unwrap(), admission);
+    let grown = told.recv().unwrap().join().unwrap();
+    assert_one_holds(&footprint, dir.path(), grown, admission);
 }
 
 /// A write is admitted between the check of a compaction's growth and its
@@ -691,11 +722,13 @@ fn a_compaction_growing_as_a_write_is_admitted_does_not_take_its_room() {
     let (tell, told) = std::sync::mpsc::channel();
     let admitting = Arc::clone(&footprint);
     footprint.on_next_taking(move || {
-        tell.send(admitting.admit(WRITTEN, Admit::Recovery))
-            .unwrap();
+        let write = Arc::clone(&admitting);
+        let admit = move || write.admit(WRITTEN, Admit::Recovery);
+        tell.send(until_done_or_waiting(&admitting, admit)).unwrap();
     });
     let grown = grow();
-    assert_one_holds(&footprint, dir.path(), grown, told.recv().unwrap());
+    let admission = told.recv().unwrap().join().unwrap();
+    assert_one_holds(&footprint, dir.path(), grown, admission);
 }
 
 /// A store opened holding more than its limit opens: the limit is pending.

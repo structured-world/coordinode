@@ -361,6 +361,9 @@ pub struct Footprint {
     /// hold.
     #[cfg(test)]
     on_admitting: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test hook: see [`Footprint::on_next_waiting`].
+    #[cfg(test)]
+    on_waiting: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl std::fmt::Debug for Footprint {
@@ -405,6 +408,8 @@ impl Footprint {
             on_taking: parking_lot::Mutex::new(None),
             #[cfg(test)]
             on_admitting: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            on_waiting: parking_lot::Mutex::new(None),
         });
         footprint.charge_existing()?;
         footprint.pend_if_over();
@@ -784,6 +789,13 @@ impl Footprint {
     #[cfg(test)]
     pub(crate) fn on_next_admitting(&self, hook: impl FnOnce() + Send + 'static) {
         *self.on_admitting.lock() = Some(Box::new(hook));
+    }
+
+    /// Run `hook` once, on the next thread that is about to wait for another
+    /// one's admission or maintenance growth to be judged and held.
+    #[cfg(test)]
+    pub(crate) fn on_next_waiting(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.on_waiting.lock() = Some(Box::new(hook));
     }
 
     /// The hook is taken out first: it may charge and admit itself.
