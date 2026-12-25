@@ -11,6 +11,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::graph::types::Value;
+
 /// Decay formula for time-based value interpolation.
 ///
 /// All formulas take a normalized time parameter `t ∈ [0, 1]` where
@@ -139,6 +141,51 @@ impl ComputedSpec {
             Self::Decay { anchor_field, .. }
             | Self::Ttl { anchor_field, .. }
             | Self::VectorDecay { anchor_field, .. } => anchor_field,
+        }
+    }
+
+    /// The value at `now_us`, in microseconds since the Unix epoch, of a node
+    /// whose anchor field holds `anchor`: NULL without one, and for a TTL that
+    /// has run out.
+    pub fn value_at(&self, anchor: Option<&Value>, now_us: i64) -> Value {
+        // A literal written to the anchor is an integer.
+        let Some(Value::Timestamp(anchor_us) | Value::Int(anchor_us)) = anchor else {
+            return Value::Null;
+        };
+        let elapsed_secs = ((now_us - anchor_us).max(0) as f64) / 1_000_000.0;
+        match self {
+            Self::Decay {
+                formula,
+                initial,
+                target,
+                duration_secs,
+                ..
+            } => {
+                if *duration_secs == 0 {
+                    return Value::Float(*target);
+                }
+                // Full weight is fresh, the initial value; none, the target.
+                let weight = formula.evaluate((elapsed_secs / *duration_secs as f64).min(1.0));
+                Value::Float(*initial * weight + *target * (1.0 - weight))
+            }
+            Self::Ttl { duration_secs, .. } => {
+                let remaining = *duration_secs as f64 - elapsed_secs;
+                if remaining <= 0.0 {
+                    Value::Null
+                } else {
+                    Value::Int(remaining as i64)
+                }
+            }
+            Self::VectorDecay {
+                formula,
+                duration_secs,
+                ..
+            } => {
+                if *duration_secs == 0 {
+                    return Value::Float(0.0);
+                }
+                Value::Float(formula.evaluate((elapsed_secs / *duration_secs as f64).min(1.0)))
+            }
         }
     }
 }

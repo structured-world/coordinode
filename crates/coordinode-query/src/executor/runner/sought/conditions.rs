@@ -1,185 +1,287 @@
-//! The properties a sought pattern asks for by what its match binds, stated
-//! so that a match committed meanwhile is judged by its own values.
+//! The properties a sought pattern asks for by what its match binds, judged
+//! on a match committed meanwhile as this statement judges one it reads: by
+//! the row its elements bind and the evaluator of expressions.
 
-use coordinode_core::budget::MemoryCharge;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use coordinode_core::budget::{BudgetStop, MemoryCharge, QueryBudget};
 use coordinode_core::graph::intern::FieldInterner;
-use coordinode_core::graph::types::Value;
-use coordinode_core::txn::sought::{SoughtCondition, SoughtRead};
+use coordinode_core::graph::types::{Value, map_entry_bytes};
+use coordinode_core::schema::definition::LabelSchema;
+use coordinode_core::txn::sought::{
+    SoughtCandidate, SoughtCondition, SoughtCrossed, SoughtElement, SoughtPart,
+};
+use parking_lot::Mutex;
 
-use super::{Asked, Values};
-use crate::executor::eval_neutral::eval_neutral;
-use crate::executor::row::{Row, row_held_bytes};
-use crate::executor::runner::{ExecutionError, binding_columns, collect_expr_vars};
+use super::{Asked, Values, variable_of};
+use crate::executor::columns::NodeColumns;
+use crate::executor::eval_neutral::eval_neutral_in;
+use crate::executor::members::Declared;
+use crate::executor::row::{
+    Row, column_entry_bytes, column_lookup_bytes, key_entry_bytes, property, row_held_bytes,
+};
+use crate::executor::runner::{
+    ANONYMOUS_EDGE_BINDING, ExecutionError, NodeRowEnv, binding_columns, collect_expr_vars,
+    filter_lookup_bytes, insert_charged, insert_edge_endpoints, insert_edge_type, named_value,
+    node_row_from,
+};
 use crate::plan::expr::Expr;
 use crate::planner::builder::for_each_child;
 
-/// An element of a pattern: a node by its place, or a relationship by its
-/// hop.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Element {
-    Node(usize),
-    Relationship(usize),
+/// An inline filter with what the statement reads for it beside the match.
+struct Judge {
+    property: String,
+    expr: Expr,
+    /// The variables of the parts of the condition, in their order: the one
+    /// the filter is on first.
+    variables: Vec<String>,
+    /// The properties read of the nodes; `None` for all of them.
+    columns: Option<NodeColumns>,
+    /// What the filter reads of the row the statement ran for. The match
+    /// judged is bound over it for the evaluation alone, so that it is not
+    /// copied for each one.
+    row: Mutex<Row>,
+    /// The instant the statement evaluates computed properties at.
+    valid_now: i64,
 }
 
-/// A column a filter reads of the match: `variable`, or a property of it.
-struct Column {
-    variable: String,
-    /// The property, or the path to a member of one.
-    keys: Vec<String>,
-}
-
-impl Element {
-    /// The property `name` of this element.
-    pub(super) fn property(self, name: String, field: Option<u32>) -> SoughtRead {
-        match self {
-            Self::Node(place) => SoughtRead::OfNode { place, name, field },
-            Self::Relationship(hop) => SoughtRead::OfRelationship { hop, name, field },
-        }
-    }
-
-    /// Whether the elements of the pattern up to `other` include this one:
-    /// a filter is judged once what it is on is bound, a hop's together.
-    fn is_bound_with(self, other: Self) -> bool {
-        // Hop `h` binds its relationship and the node at place `h + 1`.
-        let step = |element| match element {
-            Self::Node(place) => place,
-            Self::Relationship(hop) => hop + 1,
-        };
-        step(self) <= step(other)
-    }
+/// Whether the elements of a pattern up to `other` include `part`: a filter is
+/// judged once what it is on is bound, a hop's together.
+fn is_bound_with(part: SoughtPart, other: SoughtPart) -> bool {
+    // Hop `h` binds its relationship and the node at place `h + 1`.
+    let step = |part| match part {
+        SoughtPart::Node(place) => place,
+        SoughtPart::Relationship(hop) => hop + 1,
+    };
+    step(part) <= step(other)
 }
 
 /// The condition that the property `name` of `on` equals `expr`, as a match
-/// judges it. `None` when `expr` reads what is not kept as a value of its
-/// own: the labels or the type of an element, all of its properties, or the
-/// relationships of a walk.
+/// judges it at `valid_now`. `building` pays for all of it before it is
+/// copied.
 pub(super) fn condition(
     asked: &Asked<'_>,
-    on: Element,
+    on: SoughtPart,
     (name, expr): (&str, &Expr),
     values: Values<'_>,
-    interner: &FieldInterner,
+    valid_now: i64,
     building: &mut MemoryCharge<'_>,
-) -> Result<Option<SoughtCondition>, ExecutionError> {
-    let mut columns = Vec::new();
-    if !columns_of(expr, values, &mut columns) {
-        return Ok(None);
-    }
-    let read = |element: Element, name: &str| {
-        let field = interner.lookup(name);
-        element.property(name.to_owned(), field)
+) -> Result<SoughtCondition, ExecutionError> {
+    let own = match on {
+        SoughtPart::Node(place) => asked.node_at(place).variable,
+        SoughtPart::Relationship(hop) => asked.hops[hop].variable.unwrap_or(ANONYMOUS_EDGE_BINDING),
     };
-    let mut reads = Vec::new();
-    // The column of the row each value read stands for.
-    let mut names: Vec<String> = Vec::new();
-    for Column { variable, keys } in columns {
-        let Some(element) = asked.element(&variable) else {
-            return Ok(None);
-        };
-        // Not bound yet, it is NULL there too.
-        if !element.is_bound_with(on) {
+    let mut names = Vec::new();
+    collect_expr_vars(expr, &mut names);
+    names.sort_unstable();
+    names.dedup();
+    // A node named twice is read at the first place; one without a name is
+    // itself alone.
+    let named_first = (!own.is_empty()).then(|| asked.element(own)).flatten();
+    let first = named_first.unwrap_or(on);
+    let mut parts = vec![first];
+    let mut variables = vec![own.to_owned()];
+    // One column named by a variable and its property.
+    let mut joined = false;
+    for name in &names {
+        let Some(variable) = variable_of(name, |name| asked.element(name).is_some()) else {
             continue;
-        }
-        match (element, keys.is_empty()) {
-            (Element::Node(place), true) => {
-                names.push(variable);
-                reads.push(SoughtRead::NodeId { place });
-            }
-            (Element::Relationship(_), true) => return Ok(None),
-            // A member is found under a property named by all of the path,
-            // or by the start of it.
-            (_, false) => {
-                for end in 1..=keys.len() {
-                    let key = keys[..end].join(".");
-                    names.push(format!("{variable}.{key}"));
-                    reads.push(read(element, &key));
-                }
-            }
+        };
+        joined |= variable != name;
+        // One bound later is what it is without the match there too.
+        if let Some(part) = asked.element(variable)
+            && is_bound_with(part, on)
+            && !parts.contains(&part)
+        {
+            parts.push(part);
+            variables.push(variable.to_owned());
         }
     }
-    // What the filter reads beside the match, as it stood then.
-    let mut beside = Row::new();
-    let mut variables = Vec::new();
-    collect_expr_vars(expr, &mut variables);
-    for variable in &variables {
-        let columns = binding_columns(values.row, variable);
-        beside.extend(columns.map(|(name, value)| (name.clone(), value.clone())));
-    }
-    let own: usize = names.iter().map(|n| size_of::<String>() + n.len()).sum();
-    let asked_bytes = super::expr_bytes(expr) + row_held_bytes(&beside) + own as u64;
-    building.grow(asked_bytes)?;
-    let expr = expr.clone();
-    let value = move |read: &[Value]| {
-        let mut row = beside.clone();
-        for (name, value) in names.iter().zip(read) {
-            // A column there is none of reads as NULL, and one with the
-            // start of the path is looked for then.
-            if !value.is_null() {
-                row.insert(name.clone(), value.clone());
-            }
-        }
-        eval_neutral(&expr, &row).ok()
+    // The match binds what is its own; a name of the row that only begins as
+    // one of the match does is the row's.
+    let is_lent = |name: &String| {
+        let own = variable_of(name, |name| variables.iter().any(|own| own == name));
+        own.is_none_or(|own| own != name && !values.row.contains_key(own))
     };
-    let property = read(on, name);
-    Ok(Some(SoughtCondition::new(
-        property,
-        reads,
-        asked_bytes,
-        value,
-    )))
+    let lent = || {
+        let outer = names.iter().filter(|name| is_lent(name));
+        outer.flat_map(|name| binding_columns(values.row, name))
+    };
+    let copied: u64 = lent()
+        .map(|(column, value)| map_entry_bytes(column) + value.held_bytes())
+        .sum();
+    let named: usize = variables
+        .iter()
+        .map(|v| size_of::<String>() + v.len())
+        .sum();
+    // The names of the columns read are each in the expression.
+    let fixed = size_of::<Judge>() + name.len() + 2 * named;
+    let held = 2 * super::expr_bytes(expr) + copied + fixed as u64;
+    building.grow(held)?;
+    let row = lent()
+        .map(|(column, value)| (column.clone(), value.clone()))
+        .collect();
+    let judge = Judge {
+        property: name.to_owned(),
+        expr: expr.clone(),
+        columns: if joined || reads_below(expr) {
+            None
+        } else {
+            NodeColumns::for_filter(&variables, name, expr)
+        },
+        variables,
+        row: Mutex::new(row),
+        valid_now,
+    };
+    let reads = parts.split_off(1);
+    Ok(SoughtCondition::new(first, reads, held, move |candidate| {
+        judge.holds(candidate)
+    }))
 }
 
-/// Add to `out` the columns `expr` reads of what the match binds. `false`
-/// when it reads more of an element than its id or a property.
-fn columns_of(expr: &Expr, values: Values<'_>, out: &mut Vec<Column>) -> bool {
-    let bound = |variable: &str| values.bound.contains(variable);
-    let whole = |expr: &Expr| matches!(expr, Expr::Variable(name) if bound(name));
-    match expr {
-        Expr::Variable(variable) => {
-            if bound(variable) {
-                out.push(Column {
-                    variable: variable.clone(),
-                    keys: Vec::new(),
-                });
-            }
-            return true;
-        }
-        Expr::Property { base, key } => {
-            let mut keys = vec![key.clone()];
-            let mut at = base.as_ref();
-            while let Expr::Property { base, key } = at {
-                keys.push(key.clone());
-                at = base;
-            }
-            if let Expr::Variable(variable) = at {
-                if bound(variable) {
-                    keys.reverse();
-                    out.push(Column {
-                        variable: variable.clone(),
-                        keys,
-                    });
-                }
-                return true;
-            }
-        }
-        // A function of an element reads its columns by itself; the id is
-        // its value.
-        Expr::Call { name, args, .. } => {
-            if args.first().is_some_and(whole) && !name.eq_ignore_ascii_case("id") {
-                return false;
-            }
-        }
-        Expr::MapProjection { base, .. } | Expr::Subscript { base, .. } if whole(base) => {
-            return false;
-        }
-        Expr::ExistsSubplan(_)
-        | Expr::CountSubplan(_)
-        | Expr::CollectSubplan { .. }
-        | Expr::PatternComprehension { .. }
-        | Expr::Star => return false,
-        _ => {}
+/// Whether `expr` reads a member of a property, which a column named by the
+/// whole path can hold as well.
+fn reads_below(expr: &Expr) -> bool {
+    if let Expr::Property { base, .. } = expr
+        && matches!(base.as_ref(), Expr::Property { .. })
+    {
+        return true;
     }
-    let mut all = true;
-    for_each_child(expr, |child| all = all && columns_of(child, values, out));
-    all
+    let mut below = false;
+    for_each_child(expr, |child| below = below || reads_below(child));
+    below
 }
+
+impl Judge {
+    fn holds(&self, candidate: &SoughtCandidate<'_>) -> Result<bool, BudgetStop> {
+        let unmetered;
+        let budget = match candidate.budget {
+            Some(budget) => budget,
+            None => {
+                unmetered = QueryBudget::new(u64::MAX);
+                &unmetered
+            }
+        };
+        match self.holds_in(&mut self.row.lock(), candidate, budget) {
+            Ok(holds) => Ok(holds),
+            Err(ExecutionError::Budget(stop)) => Err(stop),
+            // The statement run again on this match meets the failure itself.
+            Err(_) => Ok(true),
+        }
+    }
+
+    /// Judge the filter over `row` with `candidate` bound over it, and leave
+    /// `row` as it was. `budget` pays for each copy before it is made and
+    /// until it is dropped.
+    fn holds_in(
+        &self,
+        row: &mut Row,
+        candidate: &SoughtCandidate<'_>,
+        budget: &QueryBudget,
+    ) -> Result<bool, ExecutionError> {
+        let definitions: HashMap<String, Option<Arc<LabelSchema>>> = candidate
+            .elements
+            .iter()
+            .filter_map(|element| match element {
+                Some(SoughtElement::Node { definition, .. }) => *definition,
+                _ => None,
+            })
+            .map(|definition| (definition.name.clone(), Some(Arc::clone(definition))))
+            .collect();
+        let env = NodeRowEnv {
+            interner: candidate.fields,
+            schemas: &definitions,
+            labels: candidate.labels,
+            valid_now: self.valid_now,
+            correlated_row: None,
+            columns: self.columns.as_ref(),
+            declared: Declared::none(),
+        };
+        let mut charge = budget.empty_charge();
+        let mut bound = Row::new();
+        for (variable, element) in self.variables.iter().zip(candidate.elements) {
+            match element {
+                Some(SoughtElement::Node { id, record, .. }) => {
+                    let id = id.as_raw();
+                    let node = node_row_from(variable, id, record, &[], &env, &mut charge)?;
+                    bound.extend(node.into_iter().flatten());
+                }
+                Some(SoughtElement::Relationship(crossed)) => {
+                    bind_crossed(&mut bound, variable, crossed, candidate.fields, &mut charge)?;
+                }
+                None => {}
+            }
+        }
+        let columns = bound.keys();
+        let entries =
+            columns.map(|column| map_entry_bytes(column) + size_of::<Option<Value>>() as u64);
+        charge.grow(entries.sum())?;
+        let mut displaced = Vec::with_capacity(bound.len());
+        for (column, value) in bound {
+            let before = row.insert(column.clone(), value);
+            displaced.push((column, before));
+        }
+        let holds = self.evaluate(row, &definitions, budget);
+        for (column, before) in displaced {
+            match before {
+                Some(before) => row.insert(column, before),
+                None => row.remove(&column),
+            };
+        }
+        holds
+    }
+
+    /// Whether `row`, with the match bound, holds the property.
+    fn evaluate(
+        &self,
+        row: &Row,
+        definitions: &HashMap<String, Option<Arc<LabelSchema>>>,
+        budget: &QueryBudget,
+    ) -> Result<bool, ExecutionError> {
+        let mut charge = budget.empty_charge();
+        let on = self.variables.first().map_or("", String::as_str);
+        let name = self.property.as_str();
+        charge.grow(column_lookup_bytes(on, name) + filter_lookup_bytes(&self.expr))?;
+        let declared = Declared::once(definitions, budget);
+        let actual = property(row, on, name).unwrap_or(&Value::Null);
+        if let Some(expected) = named_value(&self.expr, row, None) {
+            return Ok(declared.holds(row, on, name, actual, expected, None)?);
+        }
+        // What the evaluation copies out of the row.
+        charge.grow(row_held_bytes(row))?;
+        let expected = eval_neutral_in(&self.expr, row, &declared)?;
+        Ok(declared.holds(row, on, name, actual, &expected, None)?)
+    }
+}
+
+/// Bind the relationship `crossed` to `variable`, as a traversal binds it.
+fn bind_crossed(
+    row: &mut Row,
+    variable: &str,
+    crossed: &SoughtCrossed<'_>,
+    fields: &FieldInterner,
+    charge: &mut MemoryCharge<'_>,
+) -> Result<(), ExecutionError> {
+    let columns: u64 = ["__type__", "__src__", "__tgt__"]
+        .iter()
+        .map(|name| column_entry_bytes(variable, name))
+        .sum();
+    let values = 4 * size_of::<Value>() + 2 * crossed.edge_type.len();
+    charge.grow(columns + key_entry_bytes(variable.len()) + values as u64)?;
+    insert_edge_type(row, variable, crossed.edge_type);
+    insert_edge_endpoints(row, variable, (crossed.source, crossed.target));
+    for (field, value) in crossed.stored {
+        if let Some(name) = fields.resolve(*field) {
+            insert_charged(row, variable, name, value, charge)?;
+        }
+    }
+    if let Some((name, value)) = crossed.identity {
+        insert_charged(row, variable, name, value, charge)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests;

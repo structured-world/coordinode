@@ -9,7 +9,7 @@ use coordinode_core::graph::intern::{encode_field_id, field_id_key, field_name_k
 use coordinode_core::index::encoding::{encode_entry_key, encode_tuple};
 use coordinode_core::index::identity::GenerationId;
 use coordinode_core::txn::sought::{
-    Crossing, SoughtCondition, SoughtHop, SoughtPath, SoughtRead, SoughtRelationship,
+    Crossing, SoughtCondition, SoughtElement, SoughtHop, SoughtPart, SoughtPath, SoughtRelationship,
 };
 use tempfile::TempDir;
 
@@ -533,19 +533,27 @@ fn two_hops_need_a_relationship_each() {
     assert!(unseen_path(&engine, &apart, view).is_some());
 }
 
-/// The condition that `property` equals `read`.
-fn equals(property: SoughtRead, read: SoughtRead) -> SoughtCondition {
-    SoughtCondition::new(property, vec![read], 0, |read: &[Value]| {
-        read.first().cloned()
+/// The condition that the property `name` of `on` equals `other` of the part
+/// `of`; one that neither holds is equal.
+fn equals(
+    (on, name): (SoughtPart, &'static str),
+    (of, other): (SoughtPart, &'static str),
+) -> SoughtCondition {
+    let reads: Vec<SoughtPart> = (of != on).then_some(of).into_iter().collect();
+    let at = reads.len();
+    SoughtCondition::new(on, reads, 0, move |candidate| {
+        let value = |at: usize, name: &str| match candidate.elements[at]? {
+            SoughtElement::Node { record, .. } => record.get_extra(name).cloned(),
+            SoughtElement::Relationship(crossed) => {
+                crossed.stored.last().map(|(_, value)| value.clone())
+            }
+        };
+        Ok(value(0, name) == value(at, other))
     })
 }
 
-fn of_node(place: usize, name: &str) -> SoughtRead {
-    SoughtRead::OfNode {
-        place,
-        name: name.to_owned(),
-        field: None,
-    }
+fn of_node(place: usize, name: &'static str) -> (SoughtPart, &'static str) {
+    (SoughtPart::Node(place), name)
 }
 
 /// A property asked for by another of the match is judged by the values of
@@ -599,8 +607,11 @@ fn a_condition_reads_whatever_the_match_holds() {
         Vec::new(),
         vec![equals(of_node(0, "n"), of_node(0, "m"))],
     );
-    let lacks = SoughtCondition::new(of_node(0, "n"), Vec::new(), 0, |_: &[Value]| {
-        Some(Value::Null)
+    let lacks = SoughtCondition::new(SoughtPart::Node(0), Vec::new(), 0, |candidate| {
+        Ok(match candidate.elements {
+            [Some(SoughtElement::Node { record, .. })] => record.get_extra("n").is_none(),
+            _ => false,
+        })
     });
     let lacking = path_where(pattern(&["A"], &[]), Vec::new(), vec![lacks]);
     let (engine, _dir) = engine();
@@ -631,14 +642,7 @@ fn a_condition_reads_whatever_the_match_holds() {
             1..=2,
             pattern(&["B"], &[]),
         )],
-        vec![equals(
-            SoughtRead::OfRelationship {
-                hop: 0,
-                name: "w".to_owned(),
-                field: Some(WEIGHT),
-            },
-            of_node(0, "m"),
-        )],
+        vec![equals((SoughtPart::Relationship(0), "w"), of_node(0, "m"))],
     );
     let weigh = |source, target, w| {
         let record = encode_edge_props(&[(WEIGHT, Value::Int(w))]).expect("encode");
@@ -663,6 +667,35 @@ fn a_condition_reads_whatever_the_match_holds() {
     assert!(found.is_some(), "each one crossed weighs it");
     weigh(1, 2, 3);
     assert_eq!(unseen_path(&engine, &weighing, view), None);
+}
+
+/// A constant asked of a computed property goes by the value it has at the
+/// instant the statement evaluates it, which no row keeps.
+#[test]
+fn a_computed_property_is_asked_for_at_the_instant_of_the_statement() {
+    use coordinode_core::schema::computed::TtlScope;
+
+    let (engine, _dir) = engine();
+    let mut session = LabelSchema::new_node_id("Session");
+    session.add_property(PropertyDef::computed(
+        "left",
+        ComputedSpec::Ttl {
+            duration_secs: 60,
+            anchor_field: "since".into(),
+            scope: TtlScope::Node,
+            target_field: None,
+        },
+    ));
+    super::super::tests::store_label_schema(&engine, &session);
+    let view = engine.snapshot();
+    write(&engine, 1, &["Session"], &[("since", Value::Timestamp(0))]);
+    let asking = |left, second: i64| {
+        let sought = pattern(&["Session"], &[("left", Value::Int(left))]);
+        unseen(&engine, &[sought.evaluated_at(second * 1_000_000)], view)
+    };
+    assert_eq!(asking(50, 10), Some(1));
+    assert_eq!(asking(50, 20), None, "40 are left");
+    assert_eq!(asking(0, 70), None, "it has run out");
 }
 
 /// A name at two places of a path is one node: a relationship to another

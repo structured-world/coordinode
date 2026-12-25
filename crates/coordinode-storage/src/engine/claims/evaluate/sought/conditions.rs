@@ -8,13 +8,16 @@ use coordinode_core::graph::edge::{
     decode_discriminator_value, decode_edge_props, encode_edgeprop_key,
     split_discriminated_edgeprop_key, temporal_edgeprop_pair_prefix,
 };
-use coordinode_core::graph::node::NodeRecord;
+use coordinode_core::graph::node::NodeId;
 use coordinode_core::graph::types::Value;
 use coordinode_core::schema::definition::PropertyType;
-use coordinode_core::txn::sought::{SoughtCondition, SoughtPath, SoughtRead, SoughtRelationship};
+use coordinode_core::txn::sought::{
+    SoughtCandidate, SoughtCondition, SoughtCrossed, SoughtElement, SoughtPart, SoughtPath,
+    SoughtRelationship,
+};
 
 use super::paths::{Route, Step};
-use super::{NodeRows, Search, held, structured};
+use super::{NodeRows, Search};
 use crate::engine::partition::Partition;
 use crate::error::{StorageError, StorageResult};
 
@@ -28,9 +31,9 @@ enum Part {
 
 /// The states a part is kept in that match the pattern: one, or the versions
 /// of a temporal one.
-enum States {
-    Node(NodeRows, Vec<usize>),
-    Crossed(Vec<Record>),
+enum States<'s, 'e> {
+    Node(NodeId, NodeRows<'e>, Vec<usize>),
+    Crossed(&'s Step, Vec<Record>),
 }
 
 /// A relationship's record: the property its key tells it by, and those
@@ -40,35 +43,26 @@ struct Record {
     stored: Vec<(u32, Value)>,
 }
 
-/// Where a value a condition reads is found.
-enum Source<'c> {
-    Known(Value),
-    Property {
-        part: usize,
-        name: &'c str,
-        field: Option<u32>,
-    },
-}
-
 /// A condition on the parts of one route.
 struct Check<'c> {
     condition: &'c SoughtCondition,
-    property: Source<'c>,
-    reads: Vec<Source<'c>>,
-    /// The last part it reads: judged once a state of that one is chosen.
+    /// The number of each part it goes by, in the condition's order; `None`
+    /// of a hop that crossed nothing.
+    parts: Vec<Option<usize>>,
+    /// The last of them: judged once a state of that one is chosen.
     last: usize,
 }
 
-struct Judged<'c> {
-    checks: Vec<Check<'c>>,
-    states: Vec<States>,
+struct Judged<'s, 'e> {
+    checks: Vec<Check<'s>>,
+    states: Vec<States<'s, 'e>>,
 }
 
-impl States {
+impl States<'_, '_> {
     fn len(&self) -> usize {
         match self {
-            Self::Node(_, matching) => matching.len(),
-            Self::Crossed(records) => records.len(),
+            Self::Node(.., matching) => matching.len(),
+            Self::Crossed(_, records) => records.len(),
         }
     }
 }
@@ -87,113 +81,37 @@ impl<'e> Search<'e> {
         let mut parts = Vec::new();
         let mut checks = Vec::new();
         for condition in &path.conditions {
-            self.checks_of(condition, path, route, &mut parts, &mut checks)?;
+            checks_of(condition, path, route, &mut parts, &mut checks);
         }
         let mut paid = self.budget.map(QueryBudget::empty_charge);
         let mut states = Vec::with_capacity(parts.len());
         for part in parts {
             states.push(match part {
-                Part::Node(place) => self.node_states(path, route, place)?,
+                Part::Node(place) => match route.nodes[place] {
+                    Some(node) => self.node_states(path, place, node)?,
+                    None => return Ok(false),
+                },
                 Part::Crossed(at) => {
                     let (hop, step) = &route.crossed[at];
                     let wanted = &path.hops[*hop].relationship;
-                    States::Crossed(self.records_of(wanted, step, &mut paid)?)
+                    States::Crossed(step, self.records_of(wanted, step, &mut paid)?)
                 }
             });
         }
         self.some_choice(&Judged { checks, states }, &mut Vec::new())
     }
 
-    /// Add to `checks` what `condition` asks of `route`, and to `parts` what
-    /// that reads: of a hop crossing several relationships, each of them.
-    fn checks_of<'c>(
-        &mut self,
-        condition: &'c SoughtCondition,
-        path: &SoughtPath,
-        route: &Route,
-        parts: &mut Vec<Part>,
-        checks: &mut Vec<Check<'c>>,
-    ) -> StorageResult<()> {
-        let crossed_by = |hop: usize| {
-            let crossed = route.crossed.iter().enumerate();
-            crossed.filter_map(move |(at, (of, _))| (*of == hop).then_some(at))
-        };
-        let several = condition
-            .read()
-            .filter_map(SoughtRead::hop)
-            .find(|&hop| path.hops[hop].length != (1..=1));
-        let each: Vec<Option<usize>> = match several {
-            Some(hop) => crossed_by(hop).map(Some).collect(),
-            None => vec![None],
-        };
-        for one in each {
-            let mut last = 0;
-            let mut sources = Vec::with_capacity(1 + condition.reads.len());
-            for read in condition.read() {
-                let (part, name, field) = match read {
-                    SoughtRead::NodeId { place } => {
-                        // Every place of a whole route has its node.
-                        if let Some(node) = route.nodes[*place] {
-                            sources.push(Source::Known(Value::Int(node.as_raw() as i64)));
-                        }
-                        continue;
-                    }
-                    SoughtRead::OfNode { place, name, field } => (Part::Node(*place), name, field),
-                    SoughtRead::OfRelationship { hop, name, field } => {
-                        let at = if several == Some(*hop) {
-                            one
-                        } else {
-                            crossed_by(*hop).next()
-                        };
-                        let Some(at) = at else { continue };
-                        (Part::Crossed(at), name, field)
-                    }
-                };
-                let part = parts
-                    .iter()
-                    .position(|known| *known == part)
-                    .unwrap_or_else(|| {
-                        parts.push(part);
-                        parts.len() - 1
-                    });
-                last = last.max(part);
-                sources.push(Source::Property {
-                    part,
-                    name,
-                    field: self.field_named(name, *field)?,
-                });
-            }
-            // One not found is of a route that is not whole: nothing to go by.
-            if sources.len() != 1 + condition.reads.len() {
-                continue;
-            }
-            let reads = sources.split_off(1);
-            if let Some(property) = sources.pop() {
-                checks.push(Check {
-                    condition,
-                    property,
-                    reads,
-                    last,
-                });
-            }
-        }
-        Ok(())
-    }
-
     /// The versions of the node at `place` that match the pattern wherever
     /// the path names it.
-    fn node_states(
+    fn node_states<'s>(
         &mut self,
         path: &SoughtPath,
-        route: &Route,
         place: usize,
-    ) -> StorageResult<States> {
-        let Some(node) = route.nodes[place] else {
-            return Ok(States::Crossed(Vec::new()));
-        };
+        node: NodeId,
+    ) -> StorageResult<States<'s, 'e>> {
         let rows = self.rows_of(path.shard_id, node)?;
-        let mut matching = Vec::with_capacity(rows.len());
-        for (at, record) in rows.iter().enumerate() {
+        let mut matching = Vec::with_capacity(rows.records.len());
+        for (at, record) in rows.records.iter().enumerate() {
             let mut matches = true;
             for named in (0..=path.hops.len()).filter(|&other| path.first_named(other) == place) {
                 if let Some(pattern) = path.node_at(named) {
@@ -201,10 +119,11 @@ impl<'e> Search<'e> {
                 }
             }
             if matches {
+                self.learn_labels(record)?;
                 matching.push(at);
             }
         }
-        Ok(States::Node(rows, matching))
+        Ok(States::Node(node, rows, matching))
     }
 
     /// The records kept of the relationship `step` that `wanted` asks for: of
@@ -283,7 +202,7 @@ impl<'e> Search<'e> {
 
     /// Whether the parts past those `chosen` have states that, with these,
     /// meet every check left.
-    fn some_choice(&mut self, judged: &Judged<'_>, chosen: &mut Vec<usize>) -> StorageResult<bool> {
+    fn some_choice(&self, judged: &Judged<'_, 'e>, chosen: &mut Vec<usize>) -> StorageResult<bool> {
         let part = chosen.len();
         let Some(states) = judged.states.get(part) else {
             return Ok(true);
@@ -306,83 +225,94 @@ impl<'e> Search<'e> {
         Ok(false)
     }
 
-    /// Whether `check` holds of the `chosen` states. A value that is not kept
-    /// leaves it open, which is taken for a match.
+    /// Whether `check` holds of the `chosen` states.
     fn is_met(
-        &mut self,
+        &self,
         check: &Check<'_>,
-        states: &[States],
+        states: &[States<'_, 'e>],
         chosen: &[usize],
     ) -> StorageResult<bool> {
-        let Some(actual) = self.value(&check.property, states, chosen)? else {
-            return Ok(true);
+        let parts = check.parts.iter();
+        let elements: Vec<_> = parts
+            .map(|part| part.map(|part| self.element(&states[part], chosen[part])))
+            .collect();
+        let candidate = SoughtCandidate {
+            elements: &elements,
+            fields: self.dictionary()?,
+            labels: &self.labels,
+            budget: self.budget,
         };
-        let mut values = Vec::with_capacity(check.reads.len());
-        for read in &check.reads {
-            match self.value(read, states, chosen)? {
-                Some(value) => values.push(value),
-                None => return Ok(true),
-            }
-        }
-        let Some(asked) = check.condition.asked(&values) else {
-            return Ok(true);
-        };
-        if let Source::Property { part, name, .. } = check.property
-            && let Some(record) = chosen_row(&states[part], chosen[part])
-        {
-            return self.equal(record, name, &actual, &asked);
-        }
-        Ok(actual == asked
-            || (structured(&actual) && structured(&asked) && actual.same_value(&asked)))
+        check
+            .condition
+            .holds(&candidate)
+            .map_err(StorageError::Budget)
     }
 
-    /// The value at `source`, NULL when there is none; `None` for a computed
-    /// property, which no row keeps.
-    fn value(
-        &mut self,
-        source: &Source<'_>,
-        states: &[States],
-        chosen: &[usize],
-    ) -> StorageResult<Option<Value>> {
-        let (part, name, field) = match source {
-            Source::Known(value) => return Ok(Some(value.clone())),
-            Source::Property { part, name, field } => (*part, *name, *field),
-        };
-        let kept = match &states[part] {
-            States::Node(..) => {
-                let Some(record) = chosen_row(&states[part], chosen[part]) else {
-                    return Ok(None);
-                };
-                let kept = held(record, name, field).cloned();
-                if kept.is_none() && self.is_computed(record, name)? {
-                    return Ok(None);
+    /// The part in its state `chosen`.
+    fn element<'r>(&'r self, states: &'r States<'_, 'e>, chosen: usize) -> SoughtElement<'r> {
+        match states {
+            States::Node(id, rows, matching) => {
+                let record = &rows.records[matching[chosen]];
+                SoughtElement::Node {
+                    id: *id,
+                    record,
+                    definition: self.definition(record),
                 }
-                kept
             }
-            States::Crossed(records) => {
-                let Record { identity, stored } = &records[chosen[part]];
-                let kept = stored.iter().rev().find(|(id, _)| Some(*id) == field);
-                kept.map(|(_, value)| value.clone()).or_else(|| {
-                    let identity = identity.as_ref().filter(|(column, _)| column == name);
-                    identity.map(|(_, value)| value.clone())
+            States::Crossed(step, records) => {
+                let Record { identity, stored } = &records[chosen];
+                SoughtElement::Relationship(SoughtCrossed {
+                    edge_type: &step.of.name,
+                    source: step.source,
+                    target: step.target,
+                    identity: identity.as_ref().map(|(name, value)| (&**name, value)),
+                    stored,
                 })
             }
-        };
-        Ok(Some(kept.unwrap_or(Value::Null)))
-    }
-
-    /// Whether the type of `record` computes its property `name`.
-    fn is_computed(&mut self, record: &NodeRecord, name: &str) -> StorageResult<bool> {
-        let declared = self.declared(record, name)?;
-        Ok(declared.is_some_and(|property| property.is_computed()))
+        }
     }
 }
 
-/// The row of state `chosen` when `states` are a node's.
-fn chosen_row(states: &States, chosen: usize) -> Option<&NodeRecord> {
-    match states {
-        States::Node(rows, matching) => Some(&rows[matching[chosen]]),
-        States::Crossed(_) => None,
+/// Add to `checks` what `condition` asks of `route`, and to `parts` what
+/// that goes by. One on the relationships of a hop is asked of each crossed
+/// in it; one that reads them goes by the last, as a walk binds its variable.
+fn checks_of<'c>(
+    condition: &'c SoughtCondition,
+    path: &SoughtPath,
+    route: &Route,
+    parts: &mut Vec<Part>,
+    checks: &mut Vec<Check<'c>>,
+) {
+    let crossed_by = |hop: usize| {
+        let crossed = route.crossed.iter().enumerate();
+        crossed.filter_map(move |(at, (of, _))| (*of == hop).then_some(at))
+    };
+    let found = |part: SoughtPart| match part {
+        SoughtPart::Node(place) => Some(Part::Node(path.first_named(place))),
+        SoughtPart::Relationship(hop) => crossed_by(hop).next_back().map(Part::Crossed),
+    };
+    let on: Vec<Part> = match condition.on {
+        SoughtPart::Node(_) => found(condition.on).into_iter().collect(),
+        SoughtPart::Relationship(hop) => crossed_by(hop).map(Part::Crossed).collect(),
+    };
+    for on in on {
+        let reads = condition.reads.iter().map(|&read| found(read));
+        let numbered: Vec<Option<usize>> = core::iter::once(Some(on))
+            .chain(reads)
+            .map(|part| {
+                let part = part?;
+                let known = parts.iter().position(|known| *known == part);
+                Some(known.unwrap_or_else(|| {
+                    parts.push(part);
+                    parts.len() - 1
+                }))
+            })
+            .collect();
+        checks.push(Check {
+            condition,
+            last: numbered.iter().flatten().copied().max().unwrap_or(0),
+            parts: numbered,
+        });
     }
 }
 

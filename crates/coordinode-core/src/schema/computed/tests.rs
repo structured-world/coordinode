@@ -97,6 +97,38 @@ fn computed_spec_anchor_field() {
 
 // ── Serialization roundtrip ──────────────────────────────────
 
+/// The value by the time since the anchor: none without one, the first or the
+/// last at the ends, and no division by a duration of zero.
+#[test]
+fn a_computed_value_follows_its_anchor() {
+    let decay = |duration_secs| ComputedSpec::Decay {
+        formula: DecayFormula::Linear,
+        initial: 1.0,
+        target: 0.0,
+        duration_secs,
+        anchor_field: "at".into(),
+    };
+    let ttl = ComputedSpec::Ttl {
+        duration_secs: 10,
+        anchor_field: "at".into(),
+        scope: TtlScope::Node,
+        target_field: None,
+    };
+    let anchor = Value::Timestamp(1_000_000);
+    let after =
+        |spec: &ComputedSpec, secs: i64| spec.value_at(Some(&anchor), 1_000_000 * (1 + secs));
+    assert_eq!(after(&decay(10), 0), Value::Float(1.0));
+    assert_eq!(after(&decay(10), 5), Value::Float(0.5));
+    assert_eq!(after(&decay(10), 20), Value::Float(0.0));
+    assert_eq!(after(&decay(10), -5), Value::Float(1.0), "not begun");
+    assert_eq!(after(&decay(0), 5), Value::Float(0.0));
+    assert_eq!(after(&ttl, 4), Value::Int(6));
+    assert_eq!(after(&ttl, 10), Value::Null, "run out");
+    for none in [None, Some(&Value::Null), Some(&Value::Bool(true))] {
+        assert_eq!(ttl.value_at(none, 0), Value::Null, "{none:?}");
+    }
+}
+
 #[test]
 fn decay_formula_msgpack_roundtrip() {
     let formulas = vec![

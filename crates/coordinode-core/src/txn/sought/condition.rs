@@ -1,149 +1,160 @@
 //! Properties a sought pattern asks for by what the match itself binds.
 
-use alloc::string::String;
 // no-std: portable_atomic_util::Arc on targets without pointer atomics
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::budget::{BudgetStop, QueryBudget};
+use crate::graph::intern::FieldInterner;
+use crate::graph::node::{NodeId, NodeRecord};
 use crate::graph::types::Value;
+use crate::schema::definition::LabelSchema;
+use crate::schema::labels::LabelView;
 
-/// One value of a match a condition goes by. A place is as
-/// [`SoughtPath::node_at`](super::SoughtPath::node_at) has it, the first one
-/// of its name.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SoughtRead {
-    /// The id of the node at a place, as an integer.
-    NodeId {
-        /// The place.
-        place: usize,
-    },
-    /// A property of the node at a place, NULL when it holds none.
-    OfNode {
-        /// The place.
-        place: usize,
-        /// The property's name.
-        name: String,
-        /// The id it is stored under, when the statement knew one.
-        field: Option<u32>,
-    },
-    /// A property of the relationship crossed, NULL when it holds none; of
-    /// each one crossed where the hop crosses several.
-    OfRelationship {
-        /// The number of the hop.
-        hop: usize,
-        /// The property's name.
-        name: String,
-        /// The id it is stored under, when the statement knew one.
-        field: Option<u32>,
-    },
+/// A part of a path a condition goes by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoughtPart {
+    /// The node at a place, as [`SoughtPath::node_at`](super::SoughtPath::node_at)
+    /// has it, the first one of its name.
+    Node(usize),
+    /// The relationship crossed in a hop. Of a hop crossing several, a
+    /// condition on them holds of each one, and one that only reads them
+    /// goes by the last.
+    Relationship(usize),
 }
 
-impl SoughtRead {
-    /// The place read, of a node.
-    pub fn place(&self) -> Option<usize> {
+impl SoughtPart {
+    /// The place, of a node.
+    pub fn place(self) -> Option<usize> {
         match self {
-            Self::NodeId { place } | Self::OfNode { place, .. } => Some(*place),
-            Self::OfRelationship { .. } => None,
+            Self::Node(place) => Some(place),
+            Self::Relationship(_) => None,
         }
     }
 
-    /// The hop read, of a relationship.
-    pub fn hop(&self) -> Option<usize> {
+    /// The hop, of a relationship.
+    pub fn hop(self) -> Option<usize> {
         match self {
-            Self::OfRelationship { hop, .. } => Some(*hop),
-            Self::NodeId { .. } | Self::OfNode { .. } => None,
-        }
-    }
-
-    fn moved_to_start(self) -> Self {
-        match self {
-            Self::NodeId { .. } => Self::NodeId { place: 0 },
-            Self::OfNode { name, field, .. } => Self::OfNode {
-                place: 0,
-                name,
-                field,
-            },
-            of_relationship @ Self::OfRelationship { .. } => of_relationship,
+            Self::Relationship(hop) => Some(hop),
+            Self::Node(_) => None,
         }
     }
 }
 
-/// The value asked for, from the values read; `None` when it has none.
-type Asked = dyn Fn(&[Value]) -> Option<Value> + Send + Sync;
+/// What stands at a part in one match.
+#[derive(Clone, Copy)]
+pub enum SoughtElement<'r> {
+    /// A node.
+    Node {
+        /// Its id.
+        id: NodeId,
+        /// Its row.
+        record: &'r NodeRecord,
+        /// The definition of its type, of one that has any.
+        definition: Option<&'r Arc<LabelSchema>>,
+    },
+    /// A relationship.
+    Relationship(SoughtCrossed<'r>),
+}
+
+/// A relationship a match crosses.
+#[derive(Clone, Copy)]
+pub struct SoughtCrossed<'r> {
+    /// The name of its type.
+    pub edge_type: &'r str,
+    /// The node it leaves.
+    pub source: NodeId,
+    /// The node it comes to.
+    pub target: NodeId,
+    /// The property only its key keeps, with the value.
+    pub identity: Option<(&'r str, &'r Value)>,
+    /// The properties of its record; a later one of an id stands.
+    pub stored: &'r [(u32, Value)],
+}
+
+/// One match a condition is judged by.
+#[derive(Clone, Copy)]
+pub struct SoughtCandidate<'r> {
+    /// What stands at each of [`SoughtCondition::parts`], in their order;
+    /// `None` for the relationship of a hop that crossed none.
+    pub elements: &'r [Option<SoughtElement<'r>>],
+    /// The names of the property ids.
+    pub fields: &'r FieldInterner,
+    /// The names of the labels the nodes carry and what their types imply.
+    pub labels: &'r LabelView,
+    /// Pays for the copies the judging takes.
+    pub budget: Option<&'r QueryBudget>,
+}
+
+/// Whether a match holds the property asked for.
+type Holds = dyn Fn(&SoughtCandidate<'_>) -> Result<bool, BudgetStop> + Send + Sync;
 
 /// A property a match has to hold with a value made of others of its own:
-/// `n` of `b` in `(a)-[:R]->(b {n: a.n})`. NULL asks for a property that is
-/// not there, as it does in a match.
+/// `n` of `b` in `(a)-[:R]->(b {n: a.n})`. It is judged by the evaluator of
+/// the statement that asks, so a match is told the same way as when that
+/// statement reads it.
 #[derive(Clone)]
 pub struct SoughtCondition {
-    /// The property that has to equal the value.
-    pub property: SoughtRead,
-    /// What the value is made of.
-    pub reads: Vec<SoughtRead>,
-    asked: Arc<Asked>,
-    asked_bytes: u64,
+    /// The part the property is of.
+    pub on: SoughtPart,
+    /// The other parts the value is made of, each once.
+    pub reads: Vec<SoughtPart>,
+    holds: Arc<Holds>,
+    holds_bytes: u64,
 }
 
 impl SoughtCondition {
-    /// The condition that `property` equals what `asked` makes of the values
-    /// of `reads`, in their order. `asked` holds `asked_bytes` of its own.
+    /// The condition on the part `on`, reading `reads` too, that `holds`
+    /// judges; `holds` keeps `holds_bytes` of its own. A candidate it cannot
+    /// evaluate holds: the statement run again on it meets that failure.
     pub fn new(
-        property: SoughtRead,
-        reads: Vec<SoughtRead>,
-        asked_bytes: u64,
-        asked: impl Fn(&[Value]) -> Option<Value> + Send + Sync + 'static,
+        on: SoughtPart,
+        reads: Vec<SoughtPart>,
+        holds_bytes: u64,
+        holds: impl Fn(&SoughtCandidate<'_>) -> Result<bool, BudgetStop> + Send + Sync + 'static,
     ) -> Self {
         Self {
-            property,
+            on,
             reads,
-            asked: Arc::new(asked),
-            asked_bytes,
+            holds: Arc::new(holds),
+            holds_bytes,
         }
     }
 
-    /// The value asked for when `values` are read; `None` when it has none,
-    /// which settles nothing.
-    pub fn asked(&self, values: &[Value]) -> Option<Value> {
-        (self.asked)(values)
+    /// Whether `candidate` holds the property.
+    ///
+    /// # Errors
+    ///
+    /// The budget does not cover the copies, or the statement has to stop.
+    pub fn holds(&self, candidate: &SoughtCandidate<'_>) -> Result<bool, BudgetStop> {
+        (self.holds)(candidate)
     }
 
-    /// Everything read of the match, the property itself first.
-    pub fn read(&self) -> impl Iterator<Item = &SoughtRead> {
-        core::iter::once(&self.property).chain(&self.reads)
+    /// Everything read of the match, the part the property is of first.
+    pub fn parts(&self) -> impl Iterator<Item = SoughtPart> + '_ {
+        core::iter::once(self.on).chain(self.reads.iter().copied())
     }
 
     /// The same condition of the node at `place` sought alone; `None` when
     /// it reads anything else of the path.
     pub fn of_node_alone(self, place: usize) -> Option<Self> {
-        if self.read().any(|read| read.place() != Some(place)) {
-            return None;
-        }
-        Some(Self {
-            property: self.property.moved_to_start(),
-            reads: self
-                .reads
-                .into_iter()
-                .map(SoughtRead::moved_to_start)
-                .collect(),
+        // Each part is named once: it reads no other than the one it is on.
+        (self.on == SoughtPart::Node(place) && self.reads.is_empty()).then_some(Self {
+            on: SoughtPart::Node(0),
             ..self
         })
     }
 
     /// The bytes it holds on the heap, at most.
     pub(super) fn held_bytes(&self) -> u64 {
-        let names = self.read().map(|read| match read {
-            SoughtRead::NodeId { .. } => 0,
-            SoughtRead::OfNode { name, .. } | SoughtRead::OfRelationship { name, .. } => name.len(),
-        });
-        (names.sum::<usize>() + self.reads.len() * size_of::<SoughtRead>()) as u64
-            + self.asked_bytes
+        (self.reads.len() * size_of::<SoughtPart>()) as u64 + self.holds_bytes
     }
 }
 
 impl core::fmt::Debug for SoughtCondition {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SoughtCondition")
-            .field("property", &self.property)
+            .field("on", &self.on)
             .field("reads", &self.reads)
             .finish_non_exhaustive()
     }
@@ -151,8 +162,6 @@ impl core::fmt::Debug for SoughtCondition {
 
 impl PartialEq for SoughtCondition {
     fn eq(&self, other: &Self) -> bool {
-        self.property == other.property
-            && self.reads == other.reads
-            && Arc::ptr_eq(&self.asked, &other.asked)
+        self.on == other.on && self.reads == other.reads && Arc::ptr_eq(&self.holds, &other.holds)
     }
 }

@@ -16,7 +16,7 @@ use crate::index::identity::GenerationId;
 mod condition;
 mod key;
 
-pub use condition::{SoughtCondition, SoughtRead};
+pub use condition::{SoughtCandidate, SoughtCondition, SoughtCrossed, SoughtElement, SoughtPart};
 use key::{Keyed, LEN_BYTES, append_bytes, append_len, append_value};
 
 /// One property a sought node or relationship had to hold.
@@ -76,6 +76,9 @@ pub struct SoughtNode {
     /// The key the properties' values are looked up by, in their order.
     lookup_key: Vec<u8>,
     entries: Option<SoughtEntries>,
+    /// The instant computed properties are evaluated at, in microseconds
+    /// since the Unix epoch.
+    evaluated_at: i64,
 }
 
 impl SoughtNode {
@@ -108,6 +111,7 @@ impl SoughtNode {
             same_as: None,
             lookup_key,
             entries: None,
+            evaluated_at: 0,
         })
     }
 
@@ -122,6 +126,7 @@ impl SoughtNode {
             same_as: None,
             lookup_key: Vec::new(),
             entries: None,
+            evaluated_at: 0,
         }
     }
 
@@ -142,9 +147,23 @@ impl SoughtNode {
         self
     }
 
+    /// The same pattern with computed properties taking the value they have
+    /// at `instant`, in microseconds since the Unix epoch: the one the
+    /// statement evaluates them at.
+    #[must_use]
+    pub fn evaluated_at(mut self, instant: i64) -> Self {
+        self.evaluated_at = instant;
+        self
+    }
+
+    /// The instant computed properties are evaluated at.
+    pub fn evaluation_instant(&self) -> i64 {
+        self.evaluated_at
+    }
+
     /// The same pattern asking for the properties `names` too, by a
-    /// [`SoughtCondition`] each or by a value there is no telling: the
-    /// pattern is another one than without them.
+    /// [`SoughtCondition`] each: the pattern is another one than without
+    /// them.
     #[must_use]
     pub fn depending_on_match(mut self, mut names: Vec<String>) -> Self {
         names.sort_unstable();

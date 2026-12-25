@@ -630,7 +630,7 @@ fn ids(engine: &StorageEngine, names: &[&str]) -> Vec<coordinode_core::schema::l
 }
 
 /// Store `schema` as `label`'s current schema, the way DDL publishes it.
-fn store_label_schema(
+pub(super) fn store_label_schema(
     engine: &StorageEngine,
     schema: &coordinode_core::schema::definition::LabelSchema,
 ) {

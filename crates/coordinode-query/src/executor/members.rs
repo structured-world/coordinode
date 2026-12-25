@@ -127,6 +127,19 @@ impl<'e> Declared<'e> {
         }
     }
 
+    /// The definitions in `schemas`, with comparisons charged to `budget`,
+    /// for one evaluation: no constant is prepared for the next one.
+    pub(crate) fn once(
+        schemas: &'e HashMap<String, Option<Arc<LabelSchema>>>,
+        budget: &'e QueryBudget,
+    ) -> Self {
+        Self {
+            schemas: Some(schemas),
+            budget: Some(budget),
+            cache: None,
+        }
+    }
+
     /// Whether comparisons here follow any definition at all.
     pub(crate) fn follows_definitions(&self) -> bool {
         self.schemas.is_some()

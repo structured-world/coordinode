@@ -279,20 +279,14 @@ fn a_relationship_nothing_equals_is_not_sought() {
 /// that node, which is then at the start.
 #[test]
 fn a_condition_of_one_node_goes_with_it() {
-    let of = |place, name: &str| SoughtRead::OfNode {
-        place,
-        name: name.into(),
-        field: None,
-    };
-    let equal =
-        |reads| SoughtCondition::new(of(1, "n"), reads, 0, |read: &[Value]| read.first().cloned());
-    let own = equal(vec![of(1, "m"), SoughtRead::NodeId { place: 1 }]);
+    let reading = |reads| SoughtCondition::new(SoughtPart::Node(1), reads, 0, |_| Ok(false));
+    let own = reading(Vec::new());
     assert!(own.clone().of_node_alone(0).is_none());
     let alone = own.of_node_alone(1).expect("it reads the node alone");
-    assert_eq!(alone.property, of(0, "n"));
-    assert_eq!(alone.reads, [of(0, "m"), SoughtRead::NodeId { place: 0 }]);
-    assert_eq!(alone.asked(&[Value::Int(3)]), Some(Value::Int(3)));
-    assert!(equal(vec![of(0, "n")]).of_node_alone(1).is_none());
+    assert!(alone.parts().eq([SoughtPart::Node(0)]));
+    for other in [SoughtPart::Node(0), SoughtPart::Relationship(0)] {
+        assert!(reading(vec![other]).of_node_alone(1).is_none(), "{other:?}");
+    }
 }
 
 /// An integer and a float property are different values, as `=` has it, and

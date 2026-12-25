@@ -5974,8 +5974,7 @@ fn repeats(expr: &crate::plan::expr::Expr, unread: Option<&str>) -> bool {
     match expr {
         Expr::Literal(_) | Expr::Parameter(_) => true,
         Expr::Star => unread.is_none(),
-        // A name may carry its property: `n.age`.
-        Expr::Variable(name) => unread.is_none_or(|v| name.split('.').next() != Some(v)),
+        Expr::Variable(name) => unread.is_none_or(|v| !reads_variable(name, v)),
         Expr::Property { base: operand, .. }
         | Expr::Unary { operand, .. }
         | Expr::IsNull { operand, .. }
@@ -8075,6 +8074,13 @@ fn traversed_types<'t>(
 /// Remove the columns of the edge bound only to filter it.
 fn drop_anonymous_edge(row: &mut Row) {
     unbind(row, ANONYMOUS_EDGE_BINDING);
+}
+
+/// Whether `name`, one an expression reads, is `variable` or carries its
+/// property: `n.age` reads `n`. A quoted variable may hold dots itself.
+fn reads_variable(name: &str, variable: &str) -> bool {
+    name.strip_prefix(variable)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
 /// Drop the binding `variable` from `row`, its property columns with it.
@@ -10254,10 +10260,9 @@ impl TraversalFilters {
                 let stage_of = |(_, expr): &(String, crate::plan::expr::Expr)| {
                     let mut names = Vec::new();
                     collect_expr_vars(expr, &mut names);
-                    // A name may carry its property: `b.age`.
                     let reads_end = names
                         .iter()
-                        .any(|name| name.split('.').next() == Some(params.target_variable));
+                        .any(|name| reads_variable(name, params.target_variable));
                     if reads_end {
                         EdgeFilterStage::PathEnd
                     } else {
@@ -24569,7 +24574,9 @@ fn inject_computed_from_schema(row: &mut Row, variable: &str, schema: &LabelSche
             coordinode_core::schema::definition::PropertyType::Computed(s) => s,
             _ => continue,
         };
-        let val = evaluate_computed_spec(spec, variable, row, now_us);
+        // Read per row, uncharged, so found without assembling the column name.
+        let anchor = crate::executor::row::property(row, variable, spec.anchor_field());
+        let val = spec.value_at(anchor, now_us);
         row.insert(crate::executor::row::column_name(variable, prop_name), val);
     }
 }
@@ -24593,64 +24600,6 @@ fn computed_columns_bytes(variable: &str, schema: &LabelSchema) -> u64 {
                 + crate::executor::row::column_lookup_bytes(variable, spec.anchor_field())
         })
         .sum()
-}
-
-/// Evaluate a single ComputedSpec to produce a Value.
-fn evaluate_computed_spec(
-    spec: &coordinode_core::schema::computed::ComputedSpec,
-    variable: &str,
-    row: &Row,
-    now_us: i64,
-) -> Value {
-    use coordinode_core::schema::computed::ComputedSpec;
-
-    // Read per row, uncharged, so found without assembling the column name.
-    // Accept both Timestamp and Int as anchor values (Cypher literals are Int).
-    let anchor_us = match super::row::property(row, variable, spec.anchor_field()) {
-        Some(Value::Timestamp(ts)) => *ts,
-        Some(Value::Int(ts)) => *ts,
-        _ => return Value::Null, // anchor field missing → cannot compute
-    };
-
-    let elapsed_secs = ((now_us - anchor_us).max(0) as f64) / 1_000_000.0;
-
-    match spec {
-        ComputedSpec::Decay {
-            formula,
-            initial,
-            target,
-            duration_secs,
-            ..
-        } => {
-            if *duration_secs == 0 {
-                return Value::Float(*target);
-            }
-            let t = (elapsed_secs / *duration_secs as f64).min(1.0);
-            let weight = formula.evaluate(t);
-            // weight = 1.0 at t=0 (fresh) → value = initial
-            // weight = 0.0 at t=1 (decayed) → value = target
-            Value::Float(*initial * weight + *target * (1.0 - weight))
-        }
-        ComputedSpec::Ttl { duration_secs, .. } => {
-            let remaining = *duration_secs as f64 - elapsed_secs;
-            if remaining <= 0.0 {
-                Value::Null // expired → triggers background cleanup
-            } else {
-                Value::Int(remaining as i64)
-            }
-        }
-        ComputedSpec::VectorDecay {
-            formula,
-            duration_secs,
-            ..
-        } => {
-            if *duration_secs == 0 {
-                return Value::Float(0.0);
-            }
-            let t = (elapsed_secs / *duration_secs as f64).min(1.0);
-            Value::Float(formula.evaluate(t))
-        }
-    }
 }
 
 fn decode_node_id_from_key(key: &[u8]) -> u64 {

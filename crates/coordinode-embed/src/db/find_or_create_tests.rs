@@ -804,6 +804,28 @@ fn an_upsert_asking_by_the_match_itself_goes_by_its_values() {
             [false, false, false, false, false],
         ),
         ("(a:A {n: a.m})", [false, false, false, false, true]),
+        // A name with a dot of its own is not the property of another.
+        (
+            "(`a.b`:A)-[:R]->(c:B {n: `a.b`.n})",
+            [true, false, true, false, false],
+        ),
+        (
+            "(a:A)-[:R]->(b:B {n: size(labels(a))})",
+            [true, false, true, false, false],
+        ),
+        (
+            "(a:A)-[:R]->(b:B {n: size(labels(a)) + 1})",
+            [false, true, true, false, false],
+        ),
+        (
+            "(a:A)-[r:R]->(b:B {n: size(type(r)) + 1})",
+            [false, true, true, false, false],
+        ),
+        // A walk binds its variable to the last relationship crossed.
+        (
+            "(a:A)-[r:R*1..2]->(b:B {n: r.w})",
+            [true, false, true, false, false],
+        ),
     ] {
         let writes = [LINK, LINK_OTHER, LINK_BOTH, TOUCH, EVEN];
         for (meanwhile, found) in writes.into_iter().zip(finds) {

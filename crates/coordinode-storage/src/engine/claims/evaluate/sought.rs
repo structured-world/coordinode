@@ -3,28 +3,32 @@
 //! The attempt found no match, so any match there is now goes through
 //! something written since: a node row, a relationship or its properties.
 //! Those are the only places looked at, and from each of them the whole
-//! pattern is checked as it stands, by the rules a match goes by. A match told
-//! of here can be one the pattern itself would leave out only by a value that
-//! is not kept (a computed property) or that the statement named no way to
-//! tell: the statement then runs once more on a view holding the write, and
-//! nothing written before that view tells again.
+//! pattern is checked as it stands, by the rules a match goes by: a property
+//! asked for by what the match itself binds is judged by the statement that
+//! asks, on the rows and relationships found here.
 
-use coordinode_core::budget::QueryBudget;
+use std::borrow::Cow;
+use std::cell::OnceCell;
+use std::sync::Arc;
+
+use coordinode_core::budget::{MemoryCharge, QueryBudget};
 use coordinode_core::graph::intern::FieldInterner;
 use coordinode_core::graph::node::{
     NodeId, NodeRecord, decode_written_node, encode_node_key, encode_temporal_node_key,
     temporal_node_id_prefix,
 };
 use coordinode_core::graph::types::Value;
-use coordinode_core::schema::definition::{LabelSchema, PropertyDef};
+use coordinode_core::schema::computed::ComputedSpec;
+use coordinode_core::schema::definition::{LabelSchema, PropertyDef, PropertyType};
 use coordinode_core::schema::label_id::LabelId;
+use coordinode_core::schema::labels::LabelView;
 use coordinode_core::txn::sought::{SoughtEntries, SoughtMatch, SoughtNode, SoughtProperty};
 use rustc_hash::FxHashMap;
 
 use super::{Closures, StagedPoints, current_binding, decoded_node, is_node_copy, label_body};
 use crate::engine::core::StorageEngine;
 use crate::engine::partition::Partition;
-use crate::error::StorageResult;
+use crate::error::{StorageError, StorageResult};
 
 mod conditions;
 mod paths;
@@ -61,7 +65,8 @@ pub fn committed_since(
         unseen_from,
         closures: Closures::new(engine, staged_points),
         types: FxHashMap::default(),
-        dictionary: None,
+        labels: LabelView::default(),
+        dictionary: OnceCell::new(),
         edge_types: None,
         known_types: FxHashMap::default(),
         read: Vec::new(),
@@ -108,8 +113,8 @@ pub fn committed_since(
             // one of the path, unless a condition reads what it holds.
             let read = |place| {
                 let named = path.first_named(place);
-                let mut reads = path.conditions.iter().flat_map(|c| c.read());
-                reads.any(|read| read.place() == Some(named))
+                let mut parts = path.conditions.iter().flat_map(|c| c.parts());
+                parts.any(|part| part.place() == Some(named))
             };
             by_row.extend(places.filter(|at| {
                 at.pattern.itself().is_none()
@@ -145,27 +150,36 @@ struct SameProperties<'s> {
 /// two ends of one relationship are read for every path it may be on.
 const ROWS_KEPT: usize = 4;
 
-type NodeRows = std::rc::Rc<[NodeRecord]>;
+type NodeRows<'e> = std::rc::Rc<ReadRows<'e>>;
+
+/// The rows of one node, with what pays for them while they are kept.
+struct ReadRows<'e> {
+    records: Vec<NodeRecord>,
+    _paid: Option<MemoryCharge<'e>>,
+}
 
 struct Search<'e> {
     engine: &'e StorageEngine,
     unseen_from: lsm_tree::SeqNo,
     closures: Closures<'e>,
     /// The definition of each type met; `None` for one without.
-    types: FxHashMap<LabelId, Option<LabelSchema>>,
+    types: FxHashMap<LabelId, Option<Arc<LabelSchema>>>,
+    /// The names of the labels of the nodes conditions were judged on, and
+    /// what their types imply.
+    labels: LabelView,
     /// Loaded once a property is met whose id the statement did not know.
-    dictionary: Option<FieldInterner>,
+    dictionary: OnceCell<FieldInterner>,
     /// Every relationship type, once a pattern names none.
     edge_types: Option<std::rc::Rc<[String]>>,
     /// The relationship types a route met, by name.
     known_types: FxHashMap<String, std::rc::Rc<KnownType>>,
     /// The last [`ROWS_KEPT`] nodes read, the latest last.
-    read: Vec<((u16, NodeId), NodeRows)>,
+    read: Vec<((u16, NodeId), NodeRows<'e>)>,
     budget: Option<&'e QueryBudget>,
     latest: Option<UnseenMatch>,
 }
 
-impl Search<'_> {
+impl<'e> Search<'e> {
     /// Count `units` of work, stopping where the statement has to.
     fn work(&self, units: u64) -> StorageResult<()> {
         if let Some(budget) = self.budget {
@@ -203,7 +217,7 @@ impl Search<'_> {
                 if self
                     .engine
                     .written_since_snapshot(part, &key, self.unseen_from)?
-                    && let Some((record, commit_ts)) = self.row(part, &key)?
+                    && let Some((record, _paid, commit_ts)) = self.row(part, &key)?
                     && self.matches(pattern, &record)?
                 {
                     named = later(named, UnseenMatch { node, commit_ts });
@@ -244,7 +258,7 @@ impl Search<'_> {
                 let Some((_, node)) = decode_written_node(&key) else {
                     continue;
                 };
-                let Some((record, commit_ts)) = self.row(part, &key)? else {
+                let Some((record, _paid, commit_ts)) = self.row(part, &key)? else {
                     continue;
                 };
                 // Built once a row is there to look up.
@@ -254,20 +268,29 @@ impl Search<'_> {
                 };
                 for group in groups.iter() {
                     key_of_row.clear();
-                    let whole = group.properties.iter().all(|&(name, field)| {
-                        held(&record, name, field)
-                            .inspect(|value| SoughtNode::append_lookup_key(value, &mut key_of_row))
-                            .is_some()
-                    });
+                    // A computed value is another at another instant: each
+                    // place is asked about with its own.
+                    let (mut whole, mut computed) = (true, false);
+                    for &(name, field) in &group.properties {
+                        if self.computed(&record, name)?.is_some() {
+                            computed = true;
+                        } else if let Some(value) = held(&record, name, field) {
+                            SoughtNode::append_lookup_key(value, &mut key_of_row);
+                        } else {
+                            whole = false;
+                            break;
+                        }
+                    }
                     if !whole {
                         continue;
                     }
-                    for place in group
-                        .wanted
-                        .get(key_of_row.as_slice())
-                        .into_iter()
-                        .flatten()
-                    {
+                    let every = computed.then(|| group.wanted.values());
+                    let equal = if computed {
+                        None
+                    } else {
+                        group.wanted.get(key_of_row.as_slice())
+                    };
+                    for place in every.into_iter().flatten().chain(equal).flatten() {
                         let matches = self.matches(place.pattern, &record)?
                             && match place.on_path {
                                 None => true,
@@ -326,17 +349,21 @@ impl Search<'_> {
         if known.is_some() {
             return Ok(known);
         }
-        let dictionary = match &mut self.dictionary {
-            Some(loaded) => loaded,
-            None => self
-                .dictionary
-                .insert(crate::engine::metadata::load_field_dictionary(self.engine)?),
-        };
-        Ok(dictionary.lookup(name))
+        Ok(self.dictionary()?.lookup(name))
     }
 
-    /// The node row under `key` as it stands, with the commit that wrote it.
-    fn row(&self, part: Partition, key: &[u8]) -> StorageResult<Option<(NodeRecord, u64)>> {
+    /// The property names as they stand, loaded once.
+    fn dictionary(&self) -> StorageResult<&FieldInterner> {
+        if let Some(loaded) = self.dictionary.get() {
+            return Ok(loaded);
+        }
+        let loaded = crate::engine::metadata::load_field_dictionary(self.engine)?;
+        Ok(self.dictionary.get_or_init(|| loaded))
+    }
+
+    /// The node row under `key` as it stands, with what pays for it and the
+    /// commit that wrote it.
+    fn row(&self, part: Partition, key: &[u8]) -> StorageResult<Option<ReadRow<'e>>> {
         let Some((bytes, commit_ts)) = self.engine.get_versioned(part, key)? else {
             return Ok(None);
         };
@@ -344,7 +371,9 @@ impl Search<'_> {
         if is_node_copy(&bytes) {
             return Ok(None);
         }
-        Ok(Some((decoded_node(&bytes)?, commit_ts)))
+        let mut paid = self.budget.map(QueryBudget::empty_charge);
+        let record = decoded_under(&bytes, &mut paid)?;
+        Ok(Some((record, paid, commit_ts)))
     }
 
     /// Whether the node `node` of `shard` is one of `pattern` as it stands, a
@@ -362,7 +391,7 @@ impl Search<'_> {
             return Ok(true);
         }
         let rows = self.rows_of(shard, node)?;
-        for record in rows.iter() {
+        for record in &rows.records {
             if self.matches(pattern, record)? {
                 return Ok(true);
             }
@@ -371,28 +400,34 @@ impl Search<'_> {
     }
 
     /// The rows of `node`: its one row, or a version each.
-    fn rows_of(&mut self, shard: u16, node: NodeId) -> StorageResult<NodeRows> {
+    fn rows_of(&mut self, shard: u16, node: NodeId) -> StorageResult<NodeRows<'e>> {
         let named = (shard, node);
         if let Some((_, rows)) = self.read.iter().find(|(read, _)| *read == named) {
             return Ok(std::rc::Rc::clone(rows));
         }
-        let mut rows = Vec::new();
+        let mut paid = self.budget.map(QueryBudget::empty_charge);
+        let mut records = Vec::new();
         match self
             .engine
             .get(Partition::Node, &encode_node_key(shard, node))?
         {
             // A copy of a temporal node's state is no node row.
-            Some(bytes) if !is_node_copy(&bytes) => rows.push(decoded_node(&bytes)?),
+            Some(bytes) if !is_node_copy(&bytes) => {
+                records.push(decoded_under(&bytes, &mut paid)?);
+            }
             _ => {
                 let versions = temporal_node_id_prefix(shard, node);
                 for guard in self.engine.prefix_scan(Partition::NodeHistory, &versions)? {
                     let (_, bytes) = guard.into_inner()?;
                     self.work(1)?;
-                    rows.push(decoded_node(&bytes)?);
+                    records.push(decoded_under(&bytes, &mut paid)?);
                 }
             }
         }
-        let rows: NodeRows = rows.into();
+        let rows = std::rc::Rc::new(ReadRows {
+            records,
+            _paid: paid,
+        });
         if self.read.len() == ROWS_KEPT {
             self.read.remove(0);
         }
@@ -405,10 +440,11 @@ impl Search<'_> {
     fn matches(&mut self, pattern: &SoughtNode, record: &NodeRecord) -> StorageResult<bool> {
         for property in pattern.properties() {
             let field = self.field_of(property)?;
-            let Some(value) = held(record, &property.name, field) else {
+            let instant = pattern.evaluation_instant();
+            let Some(value) = self.value_of(record, (&property.name, field), instant)? else {
                 return Ok(false);
             };
-            if !self.equal(record, &property.name, value, &property.value)? {
+            if !self.equal(record, &property.name, &value, &property.value)? {
                 return Ok(false);
             }
         }
@@ -418,6 +454,36 @@ impl Search<'_> {
             }
         }
         Ok(true)
+    }
+
+    /// The value `record` holds of a property, a computed one's at
+    /// `instant`.
+    fn value_of<'r>(
+        &mut self,
+        record: &'r NodeRecord,
+        (name, field): (&str, Option<u32>),
+        instant: i64,
+    ) -> StorageResult<Option<Cow<'r, Value>>> {
+        let Some(spec) = self.computed(record, name)?.cloned() else {
+            return Ok(held(record, name, field).map(Cow::Borrowed));
+        };
+        let anchor = self.field_named(spec.anchor_field(), None)?;
+        let anchor = held(record, spec.anchor_field(), anchor);
+        Ok(Some(Cow::Owned(spec.value_at(anchor, instant))))
+    }
+
+    /// How the type of `record` computes its property `name`; `None` for one
+    /// it keeps.
+    fn computed(
+        &mut self,
+        record: &NodeRecord,
+        name: &str,
+    ) -> StorageResult<Option<&ComputedSpec>> {
+        let declared = self.declared(record, name)?;
+        Ok(declared.and_then(|property| match &property.property_type {
+            PropertyType::Computed(spec) => Some(spec),
+            _ => None,
+        }))
     }
 
     fn equal(
@@ -441,15 +507,55 @@ impl Search<'_> {
 
     /// What the type of `record` declares of its property `name`.
     fn declared(&mut self, record: &NodeRecord, name: &str) -> StorageResult<Option<&PropertyDef>> {
-        let Some(&primary) = record.labels.first() else {
-            return Ok(None);
-        };
-        if !self.types.contains_key(&primary) {
-            let definition = self.definition_of(primary)?;
+        self.learn_type(record)?;
+        let definition = self.definition(record);
+        Ok(definition.and_then(|definition| definition.get_property(name)))
+    }
+
+    /// Load the definition of the type of `record`, once.
+    fn learn_type(&mut self, record: &NodeRecord) -> StorageResult<()> {
+        if let Some(&primary) = record.labels.first()
+            && !self.types.contains_key(&primary)
+        {
+            let definition = self.definition_of(primary)?.map(Arc::new);
             self.types.insert(primary, definition);
         }
-        let definition = self.types.get(&primary).and_then(Option::as_ref);
-        Ok(definition.and_then(|definition| definition.get_property(name)))
+        Ok(())
+    }
+
+    /// The definition of the type of `record`, once it is loaded.
+    fn definition(&self, record: &NodeRecord) -> Option<&Arc<LabelSchema>> {
+        self.types.get(record.labels.first()?)?.as_ref()
+    }
+
+    /// Load the names of the labels `record` carries, what its type implies
+    /// and the definition of that.
+    fn learn_labels(&mut self, record: &NodeRecord) -> StorageResult<()> {
+        self.learn_type(record)?;
+        let Some(&primary) = record.labels.first() else {
+            return Ok(());
+        };
+        let closures = &mut self.closures;
+        let implied = self.labels.implied_mut();
+        implied
+            .compile(primary, |id| closures.facts(id))?
+            .map_err(|e| {
+                StorageError::Serialization(format!("labels imply one another in a cycle: {e:?}"))
+            })?;
+        let carried: Vec<LabelId> = implied
+            .membership(&record.labels)
+            .map(|membership| membership.iter().collect())
+            .unwrap_or_default();
+        for id in carried {
+            if self.labels.name(id).is_some() {
+                continue;
+            }
+            let name = self.closures.name_of(id)?;
+            let bound = self.closures.label_id(&name)?;
+            self.labels.learn_id(&name, bound);
+            self.labels.learn_name(id, name);
+        }
+        Ok(())
     }
 
     fn definition_of(&self, label: LabelId) -> StorageResult<Option<LabelSchema>> {
@@ -463,6 +569,26 @@ impl Search<'_> {
             Some(revision) => label_body(self.engine, &name, revision, staged_points),
         }
     }
+}
+
+/// A node row, what pays for it, and the commit that wrote it.
+type ReadRow<'e> = (NodeRecord, Option<MemoryCharge<'e>>, u64);
+
+/// The node row `bytes`, with `paid` growing by the most its decoding takes
+/// before that and kept at what the row holds.
+fn decoded_under(bytes: &[u8], paid: &mut Option<MemoryCharge<'_>>) -> StorageResult<NodeRecord> {
+    let Some(paid) = paid else {
+        return decoded_node(bytes);
+    };
+    let bound = NodeRecord::decode_bound(bytes)
+        .map_err(|e| StorageError::Serialization(format!("node record: {e}")))?;
+    let bound = (size_of::<NodeRecord>() + bound) as u64;
+    paid.grow(bound)?;
+    let record = decoded_node(bytes)?;
+    paid.shrink(bound.checked_sub(record.held_bytes()).ok_or_else(|| {
+        StorageError::Serialization("a node record holds more than its decoding takes".into())
+    })?);
+    Ok(record)
 }
 
 /// Whether `value` is compared by what it holds.

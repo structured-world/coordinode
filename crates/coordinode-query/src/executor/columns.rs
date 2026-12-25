@@ -32,6 +32,20 @@ impl NodeColumns {
             .map(|(_, properties)| properties.as_slice())
     }
 
+    /// The columns the inline filter `property: expr` of the first of
+    /// `variables` reads of them; `None` as [`Self::for_plan`].
+    pub(crate) fn for_filter(variables: &[String], property: &str, expr: &Expr) -> Option<Self> {
+        let mut uses = Uses::default();
+        for variable in variables {
+            note(&mut uses.scanned, variable);
+        }
+        if let Some(on) = variables.first() {
+            uses.read(on, property);
+        }
+        uses.expr(expr)?;
+        Some(uses.wanted())
+    }
+
     /// The columns `root` reads of its scanned nodes, or `None` when the
     /// plan holds an operator this analysis does not cover.
     pub fn for_plan(root: &LogicalOp) -> Option<Self> {
@@ -53,23 +67,7 @@ impl NodeColumns {
             }
         }
         uses.op(root)?;
-        // Names are borrowed from the plan while it is walked and copied
-        // once, for the variables whose columns are cut.
-        let wanted = uses
-            .scanned
-            .iter()
-            .filter(|var| !uses.whole.contains(var))
-            .map(|var| {
-                let properties = uses
-                    .properties
-                    .iter()
-                    .find(|(v, _)| v == var)
-                    .map(|(_, read)| read.iter().map(|p| (*p).to_string()).collect())
-                    .unwrap_or_default();
-                ((*var).to_string(), properties)
-            })
-            .collect();
-        Some(Self { wanted })
+        Some(uses.wanted())
     }
 }
 
@@ -91,6 +89,22 @@ struct Uses<'a> {
 }
 
 impl<'a> Uses<'a> {
+    /// The columns of the variables that are cut. Names are borrowed from the
+    /// plan while it is walked and copied once, here.
+    fn wanted(&self) -> NodeColumns {
+        let cut = self.scanned.iter().filter(|var| !self.whole.contains(var));
+        let wanted = cut.map(|var| {
+            let read = self.properties.iter().find(|(v, _)| v == var);
+            let properties = read
+                .map(|(_, read)| read.iter().map(|p| (*p).to_string()).collect())
+                .unwrap_or_default();
+            ((*var).to_string(), properties)
+        });
+        NodeColumns {
+            wanted: wanted.collect(),
+        }
+    }
+
     fn read(&mut self, var: &'a str, property: &'a str) {
         match self.properties.iter_mut().find(|(v, _)| *v == var) {
             Some((_, read)) => note(read, property),

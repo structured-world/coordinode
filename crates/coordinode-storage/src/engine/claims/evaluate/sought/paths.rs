@@ -1,5 +1,7 @@
 //! Paths of a sought pattern that changes committed since lie in.
 
+use std::collections::VecDeque;
+
 use coordinode_core::budget::{MemoryCharge, QueryBudget};
 use coordinode_core::graph::edge::{
     AdjDirection, decode_adj_key, decode_edgeprop_key, encode_adj_key_forward,
@@ -53,8 +55,9 @@ pub(super) struct Route {
     /// The node at each place named so far, under the first place of its
     /// name.
     pub(super) nodes: Vec<Option<NodeId>>,
-    /// The relationships crossed, each with its hop.
-    pub(super) crossed: Vec<(usize, Step)>,
+    /// The relationships crossed, each with its hop, in the order of the
+    /// path.
+    pub(super) crossed: VecDeque<(usize, Step)>,
     /// Of each hop, whether the relationships of one pair are told apart in
     /// it ([`tells_apart`]).
     told_apart: Vec<bool>,
@@ -322,11 +325,17 @@ impl<'s> Paths<'s> {
                         if route.crossed.iter().any(|(_, crossed)| crossed.is(&step)) {
                             continue;
                         }
-                        route.crossed.push((hop, step));
+                        match side {
+                            Side::Start => route.crossed.push_front((hop, step)),
+                            Side::End => route.crossed.push_back((hop, step)),
+                        }
                         if self.follows(at, route, Way::Hop(to), rest, search)? {
                             return Ok(true);
                         }
-                        route.crossed.pop();
+                        match side {
+                            Side::Start => route.crossed.pop_front(),
+                            Side::End => route.crossed.pop_back(),
+                        };
                     }
                 }
             }
@@ -585,13 +594,13 @@ impl<'s> Paths<'s> {
                             target,
                             instance,
                         };
-                        route.crossed.push((hop, step));
+                        route.crossed.push_back((hop, step));
                         let back = Way::Hop(place(Side::Start, before, from));
                         let on = Way::Hop(place(Side::End, after, to));
                         if self.follows(at, &mut route, back, Some(on), search)? {
                             return Ok(true);
                         }
-                        route.crossed.pop();
+                        route.crossed.pop_back();
                     }
                 }
             }
@@ -899,7 +908,7 @@ impl Route {
     fn along(path: &SoughtPath) -> Self {
         Self {
             nodes: vec![None; path.hops.len() + 1],
-            crossed: Vec::with_capacity(most_crossed(path)),
+            crossed: VecDeque::with_capacity(most_crossed(path)),
             told_apart: (0..path.hops.len())
                 .map(|hop| tells_apart(path, hop))
                 .collect(),
@@ -946,8 +955,8 @@ fn tells_apart(path: &SoughtPath, hop: usize) -> bool {
 
 /// Whether a condition reads the relationships of hop `hop`.
 fn is_read(path: &SoughtPath, hop: usize) -> bool {
-    let mut reads = path.conditions.iter().flat_map(|c| c.read());
-    reads.any(|read| read.hop() == Some(hop))
+    let mut parts = path.conditions.iter().flat_map(|c| c.parts());
+    parts.any(|part| part.hop() == Some(hop))
 }
 
 /// The hop of `path` that leaves `place` towards `side`, with its number.

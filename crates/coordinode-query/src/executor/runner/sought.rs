@@ -8,8 +8,8 @@ use coordinode_core::graph::types::Value;
 use coordinode_core::schema::definition::LabelSchema;
 use coordinode_core::txn::invariant::{Claim, ClaimPredicate, ClaimScope};
 use coordinode_core::txn::sought::{
-    Crossing, SoughtCondition, SoughtEntries, SoughtHop, SoughtMatch, SoughtNode, SoughtPath,
-    SoughtProperty, SoughtRead, SoughtRelationship,
+    Crossing, SoughtCondition, SoughtEntries, SoughtHop, SoughtMatch, SoughtNode, SoughtPart,
+    SoughtPath, SoughtProperty, SoughtRelationship,
 };
 
 use super::{
@@ -24,7 +24,7 @@ use crate::planner::logical::LogicalOp;
 
 mod conditions;
 
-use conditions::{Element, condition};
+use conditions::condition;
 
 /// A property a pattern asks for, with the value asked for.
 type Filter<'p> = (&'p str, &'p Expr);
@@ -82,15 +82,14 @@ impl<'p> Asked<'p> {
         }
     }
 
-    /// What the pattern binds to `variable`; `None` for the relationships of
-    /// a walk or a path.
-    fn element(&self, variable: &str) -> Option<Element> {
+    /// What the pattern binds to `variable`.
+    fn element(&self, variable: &str) -> Option<SoughtPart> {
         let nodes = core::iter::once(&self.start).chain(self.hops.iter().map(|hop| &hop.end));
         let place = nodes.map(|node| node.variable).position(|n| n == variable);
-        place.map(Element::Node).or_else(|| {
+        place.map(SoughtPart::Node).or_else(|| {
             let mut hops = self.hops.iter();
-            hops.position(|hop| hop.variable == Some(variable) && hop.length == (1..=1))
-                .map(Element::Relationship)
+            hops.position(|hop| hop.variable == Some(variable))
+                .map(SoughtPart::Relationship)
         })
     }
 }
@@ -336,11 +335,15 @@ impl ExecutionContext<'_> {
         building: &mut Building<'_, '_>,
     ) -> Result<Option<SoughtNode>, ExecutionError> {
         let AskedProperties { known, dependent } =
-            self.asked_properties(asked, Element::Node(place), values, building)?;
+            self.asked_properties(asked, SoughtPart::Node(place), values, building)?;
         let paid = &mut *building.paid;
         paid.grow(SoughtNode::building_bytes(known.iter().map(|p| &p.value)))?;
         let labels = copied(asked.node_at(place).labels, paid)?;
-        Ok(SoughtNode::new(labels, known).map(|sought| sought.depending_on_match(dependent)))
+        Ok(SoughtNode::new(labels, known).map(|sought| {
+            sought
+                .depending_on_match(dependent)
+                .evaluated_at(self.valid_now)
+        }))
     }
 
     /// The relationship `asked` has in hop `at`.
@@ -352,7 +355,7 @@ impl ExecutionContext<'_> {
         building: &mut Building<'_, '_>,
     ) -> Result<Option<SoughtRelationship>, ExecutionError> {
         let AskedProperties { known, dependent } =
-            self.asked_properties(asked, Element::Relationship(at), values, building)?;
+            self.asked_properties(asked, SoughtPart::Relationship(at), values, building)?;
         let hop = &asked.hops[at];
         let crossing = match hop.direction {
             Direction::Outgoing => Crossing::Along,
@@ -368,22 +371,28 @@ impl ExecutionContext<'_> {
     fn asked_properties(
         &self,
         asked: &Asked<'_>,
-        on: Element,
+        on: SoughtPart,
         values: Values<'_>,
         building: &mut Building<'_, '_>,
     ) -> Result<AskedProperties, ExecutionError> {
         let filters = match on {
-            Element::Node(place) => &asked.node_at(place).filters,
-            Element::Relationship(hop) => &asked.hops[hop].filters,
+            SoughtPart::Node(place) => &asked.node_at(place).filters,
+            SoughtPart::Relationship(hop) => &asked.hops[hop].filters,
         };
         let Building { conditions, paid } = building;
         let mut properties = AskedProperties::default();
+        let null = Expr::Literal(Value::Null);
         for &(name, expr) in filters {
             paid.grow((name.len() + size_of::<SoughtCondition>()) as u64)?;
-            if reads_any(expr, values.bound) {
+            let mut depends_on = |expr, paid: &mut MemoryCharge<'_>| {
                 properties.dependent.push(name.to_owned());
                 let filter = (name, expr);
-                conditions.extend(condition(asked, on, filter, values, self.interner, paid)?);
+                let condition = condition(asked, on, filter, values, self.valid_now, paid)?;
+                conditions.push(condition);
+                Ok::<_, ExecutionError>(())
+            };
+            if reads_any(expr, values.bound) {
+                depends_on(expr, paid)?;
                 continue;
             }
             let constant = match expr {
@@ -395,15 +404,12 @@ impl ExecutionContext<'_> {
             if constant == 0 {
                 paid.grow(value.held_bytes())?;
             }
-            let (name, field) = (name.to_owned(), self.interner.lookup(name));
             if value.is_null() {
                 // One lacking the property matches, as one holding NULL.
-                properties.dependent.push(name.clone());
-                let property: SoughtRead = on.property(name, field);
-                let lacks = |_: &[Value]| Some(Value::Null);
-                conditions.push(SoughtCondition::new(property, Vec::new(), 0, lacks));
+                depends_on(&null, paid)?;
                 continue;
             }
+            let (name, field) = (name.to_owned(), self.interner.lookup(name));
             properties.known.push(SoughtProperty { name, field, value });
         }
         Ok(properties)
@@ -663,10 +669,19 @@ fn reads_any(expr: &Expr, bound: &std::collections::HashSet<String>) -> bool {
     }
     let mut read = Vec::new();
     collect_expr_vars(expr, &mut read);
-    // A name may carry its property: `n.age`.
     read.iter()
-        .filter_map(|name| name.split('.').next())
-        .any(|name| bound.contains(name))
+        .any(|name| variable_of(name, |variable| bound.contains(variable)).is_some())
+}
+
+/// The variable that `name`, one an expression reads, is of: itself when it
+/// `is_bound`, or else the longest one it carries a property of (`n.age`). A
+/// quoted variable may hold dots itself.
+fn variable_of(name: &str, is_bound: impl Fn(&str) -> bool) -> Option<&str> {
+    let mut variable = name;
+    while !is_bound(variable) {
+        variable = variable.rsplit_once('.')?.0;
+    }
+    Some(variable)
 }
 
 fn expr_bytes(expr: &Expr) -> u64 {
