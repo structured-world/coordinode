@@ -1545,6 +1545,10 @@ pub fn encode_label_schema_key(id: crate::schema::label_id::LabelId, revision: u
     key
 }
 
+/// Prefix of the records that make a revision of a definition the current one:
+/// a label's name binding and an edge type's pointer.
+pub const CURRENT_REVISION_KEY_PREFIX: &[u8] = b"schema:current_revision:";
+
 /// Encode the name binding key of a label:
 /// `schema:current_revision:label:<name>`. Value: a
 /// [`crate::schema::label_id::LabelBinding`].

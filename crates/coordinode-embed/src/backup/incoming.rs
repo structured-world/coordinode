@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use coordinode_core::graph::edge::{AdjDirection, edgeprop_key_type, encode_edgeprop_key};
 use coordinode_core::graph::intern::{FieldInterner, decode_field_id, field_name_key};
 use coordinode_core::graph::node::NodeId;
-use coordinode_modality::{LocalSchemaStore, SchemaStore};
+use coordinode_core::schema::definition::EdgeTypeSchema;
 use coordinode_storage::engine::claims::evaluate::IncomingRules;
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::partition::Partition;
@@ -22,9 +22,8 @@ use super::export::BackupEntry;
 use super::restore::{Posting, RestoreError, RestoreSource, read_binary_entry, storage_error};
 
 /// The first edge of the dump in `source` that breaks the definition its type
-/// has in the target, and what it breaks; `None` when all of them fit. A
-/// target that defines no edge type is not asked for more, nor is the dump
-/// read.
+/// has among `defined`, those of the target, and what it breaks; `None` when
+/// all of them fit. Without a definition the dump is not read.
 ///
 /// The records are read once. When a definition does not admit an edge
 /// without one, the postings are read beside them: a dump lists both by type,
@@ -32,10 +31,8 @@ use super::restore::{Posting, RestoreError, RestoreSource, read_binary_entry, st
 pub(super) fn contradiction(
     engine: &StorageEngine,
     source: &dyn RestoreSource,
+    defined: &[EdgeTypeSchema],
 ) -> Result<Option<String>, RestoreError> {
-    let defined = LocalSchemaStore::new(engine)
-        .list_edge_types()
-        .map_err(|e| RestoreError::Storage(e.to_string()))?;
     if defined.is_empty() {
         return Ok(None);
     }

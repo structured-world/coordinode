@@ -6337,6 +6337,11 @@ impl Database {
         match txn.commit(&commit_ctx) {
             Ok(_) => Ok(()),
             Err(CommitError::NotLeader { leader_id }) => Err(RestoreError::NotLeader { leader_id }),
+            // A definition the batch was written under changed before it
+            // landed, or the stored records do not fit one it brings.
+            Err(CommitError::InvariantRefused { reason }) => {
+                Err(RestoreError::SchemaMismatch(reason))
+            }
             Err(e) => Err(RestoreError::Storage(e.to_string())),
         }
     }

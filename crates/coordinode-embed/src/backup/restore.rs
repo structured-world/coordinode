@@ -21,9 +21,12 @@ use coordinode_core::graph::node::{
     encode_node_key,
 };
 use coordinode_core::graph::types::Value;
-use coordinode_core::schema::definition::{LabelSchema, SchemaMode, TEMPORAL_ENGINE_FIELDS};
+use coordinode_core::schema::definition::{
+    CURRENT_REVISION_KEY_PREFIX, LabelSchema, SchemaMode, TEMPORAL_ENGINE_FIELDS,
+};
 use coordinode_core::txn::timestamp::TimestampOracle;
 use coordinode_modality::edge::{EdgeStore, LocalEdgeStore};
+use coordinode_modality::{LocalSchemaStore, SchemaStore};
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::metadata::{node_lease_ceiling, node_lease_holder};
 use coordinode_storage::engine::partition::Partition;
@@ -289,15 +292,26 @@ pub(crate) fn run(
     };
 
     // Whole postings and records say nothing of each other as they are
-    // written, so a binary dump is judged before them. The commits of a text
-    // format judge what it brings.
-    let contradicts = || match format {
-        BackupFormat::Binary => incoming::contradiction(engine, source),
-        _ => Ok(None),
+    // written, so a binary dump is judged before them, and written only under
+    // the definitions it was judged by. The commits of a text format judge
+    // what it brings.
+    let judge = || -> Result<(JudgedBy, Option<String>), RestoreError> {
+        if format != BackupFormat::Binary {
+            return Ok((JudgedBy::new(), None));
+        }
+        let defined = LocalSchemaStore::new(engine)
+            .list_edge_types()
+            .map_err(|e| RestoreError::Storage(e.to_string()))?;
+        let broken = incoming::contradiction(engine, source, &defined)?;
+        let judged_by = defined
+            .into_iter()
+            .map(|schema| (schema.name, schema.schema_revision))
+            .collect();
+        Ok((judged_by, broken))
     };
 
     let mut surveys = 0;
-    loop {
+    let judged_by = loop {
         surveys += 1;
         // Pass one: read only, so a refusal leaves the target as it was.
         let ceiling = node_lease_ceiling(engine).map_err(storage)?;
@@ -339,11 +353,12 @@ pub(crate) fn run(
         if resume {
             // A definition made while it stood interrupted binds what it has
             // yet to write. The load stays recorded: a part of it is in.
-            if let Some(why) = contradicts()? {
+            let (judged_by, broken) = judge()?;
+            if let Some(why) = broken {
                 return Err(RestoreError::SchemaMismatch(why));
             }
             // Its own records are in the store and its sequences are taken.
-            break;
+            break judged_by;
         }
         // Not asked of a rerun: what it would meet are its own relationships.
         if let Some(why) = checked.contradicted {
@@ -361,7 +376,8 @@ pub(crate) fn run(
                 first: checked.issued,
             });
         }
-        if let Some(why) = contradicts()? {
+        let (judged_by, broken) = judge()?;
+        if let Some(why) = broken {
             if recorded.is_some() {
                 forget_load()?;
             }
@@ -374,7 +390,7 @@ pub(crate) fn run(
             || (target.raise_lease)(ceiling, checked.max_sequence, lease_token(&digest))
                 .map_err(RestoreError::Lease)?
         {
-            break;
+            break judged_by;
         }
         // A lease was granted since the survey read the ceiling, and it may
         // hold identifiers of the input: check them again against it.
@@ -383,10 +399,10 @@ pub(crate) fn run(
                 "other allocators took a lease during each of {MAX_SURVEYS} surveys"
             )));
         }
-    }
+    };
 
     // Pass two: write.
-    let mut write = Load::write(target);
+    let mut write = Load::write(target, judged_by);
     read_input(format, source, options, &mut write, None)?;
     write.flush()?;
     let stats = write.stats;
@@ -541,7 +557,14 @@ struct Load<'t, 'a> {
     known_types: HashSet<String>,
     /// The definitions the nodes of the batch are written under.
     definitions: Definitions,
+    /// The definitions the whole postings of a binary dump were judged by.
+    judged_by: JudgedBy,
+    /// The edge types whose definition the batch read as the judged one.
+    confirmed: HashSet<String>,
 }
+
+/// The revision of every edge type definition of the target, by name.
+type JudgedBy = HashMap<String, u64>;
 
 /// Label definitions as a batch read them, by name.
 type Definitions = HashMap<String, Option<LabelSchema>>;
@@ -567,10 +590,12 @@ impl<'t, 'a> Load<'t, 'a> {
             staged_records: 0,
             known_types: HashSet::new(),
             definitions: Definitions::new(),
+            judged_by: JudgedBy::new(),
+            confirmed: HashSet::new(),
         }
     }
 
-    fn write(target: &'t RestoreTarget<'a>) -> Self {
+    fn write(target: &'t RestoreTarget<'a>, judged_by: JudgedBy) -> Self {
         Self {
             target,
             survey: None,
@@ -579,6 +604,8 @@ impl<'t, 'a> Load<'t, 'a> {
             staged_records: 0,
             known_types: HashSet::new(),
             definitions: Definitions::new(),
+            judged_by,
+            confirmed: HashSet::new(),
         }
     }
 
@@ -610,6 +637,7 @@ impl<'t, 'a> Load<'t, 'a> {
     /// Commit the records staged so far.
     fn flush(&mut self) -> Result<(), RestoreError> {
         self.staged_records = 0;
+        self.confirmed.clear();
         match self.staged.take() {
             Some(txn) => (self.target.commit)(txn),
             None => Ok(()),
@@ -693,6 +721,30 @@ impl<'t, 'a> Load<'t, 'a> {
         Ok(())
     }
 
+    /// Stage the whole posting `value` of `edge_type` at `key`, which
+    /// replaces what the key held. The commit that writes it judges no edge of
+    /// it, so it is written only under the definition the input was judged by:
+    /// the batch reads that before the first posting of the type, and its
+    /// commit refuses one published since.
+    fn posting(&mut self, edge_type: &str, key: &[u8], value: &[u8]) -> Result<(), RestoreError> {
+        if !self.confirmed.contains(edge_type) {
+            let target = self.target;
+            let txn = self.staged.get_or_insert_with(|| target.begin());
+            let now = LocalSchemaStore::new(target.engine)
+                .load_edge_type_txn(txn, edge_type)
+                .map_err(|e| RestoreError::Storage(e.to_string()))?
+                .map(|schema| schema.schema_revision);
+            if now != self.judged_by.get(edge_type).copied() {
+                return Err(RestoreError::SchemaMismatch(format!(
+                    "edge type '{edge_type}': its definition changed after the input was \
+                     checked against it; restore the same input again"
+                )));
+            }
+            self.confirmed.insert(edge_type.to_owned());
+        }
+        self.stage(|_, txn| txn.put(Partition::Adj, key, value).map_err(storage_error))
+    }
+
     /// A node of a text format: checked in the survey, written in the write
     /// pass.
     fn node(&mut self, node: TextNode) -> Result<(), RestoreError> {
@@ -763,6 +815,10 @@ fn restore_binary<R: Read>(
     let storage = storage_error;
     let mut adopted = false;
     let mut entries = 0u64;
+    // What names the current revision of a definition, written after all its
+    // bodies: they are listed after it, and a load cut between the two would
+    // leave a definition nobody can read.
+    let mut current: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
 
     while let Some(entry) = read_binary_entry(reader)? {
         // The manifest must lead the dump. Any other first entry means a
@@ -814,8 +870,7 @@ fn restore_binary<R: Read>(
                     AdjDirection::In => 0,
                 };
                 if load.writes() {
-                    // A whole posting list: it replaces what the key held.
-                    load.stage(|_, txn| txn.put(Partition::Adj, &key, &value).map_err(storage))?;
+                    load.posting(&posting.edge_type, &key, &value)?;
                     load.stats.edges += edges;
                 }
             }
@@ -827,8 +882,14 @@ fn restore_binary<R: Read>(
                     })?;
                 }
             }
+            BackupEntry::Schema { key, value } if key.starts_with(CURRENT_REVISION_KEY_PREFIX) => {
+                current.push((key, value));
+            }
             BackupEntry::Schema { key, value } => restore_schema_entry(load, &key, &value)?,
         }
+    }
+    for (key, value) in current {
+        restore_schema_entry(load, &key, &value)?;
     }
     // Even an empty database exports its manifest and its dictionary: an
     // input with no entry is no dump. Forcing admits whole entries without a
@@ -1220,7 +1281,6 @@ fn json_schema(
     only_labels: Option<&HashSet<String>>,
 ) -> Result<(), RestoreError> {
     use coordinode_core::schema::definition::{EdgeTypeSchema, LabelSchema};
-    use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
     use coordinode_query::index::IndexDescriptor;
 
     let engine = load.target.engine;
@@ -1528,7 +1588,7 @@ fn write_node(
         props,
     } = node;
     use coordinode_core::graph::node::NodeRecord;
-    use coordinode_modality::{LocalNodeStore, LocalSchemaStore, NodeStore as _, SchemaStore as _};
+    use coordinode_modality::{LocalNodeStore, NodeStore as _};
 
     // The dump names the labels a node stores, its type first. Each is bound
     // to this database's identity for the name, allocated on its first use,
@@ -1635,11 +1695,10 @@ fn write_node(
 /// implies nothing.
 fn note_restored_implication(
     target: &RestoreTarget<'_>,
-    store: &coordinode_modality::LocalSchemaStore<'_>,
+    store: &LocalSchemaStore<'_>,
     txn: &mut Transaction<'_>,
     primary: coordinode_core::schema::label_id::LabelId,
 ) -> Result<(), RestoreError> {
-    use coordinode_modality::SchemaStore as _;
     if txn.implication_noted(primary) {
         return Ok(());
     }
