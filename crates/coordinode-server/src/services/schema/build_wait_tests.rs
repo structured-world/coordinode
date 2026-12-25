@@ -127,15 +127,14 @@ async fn with_an_open_transaction(
     (svc, session, older, dir)
 }
 
-/// With `creating` waiting for a build that waits for `older`, drop another
-/// constraint, which needs the database to itself, then commit `older`: the
-/// commit goes through and lets the build, and so the call, finish. Returns
-/// the call's answer.
+/// With `calling` waiting for a build that waits for `older`, drop another
+/// constraint, then commit `older`: the commit goes through and lets the
+/// build, and so the call, finish. Returns the call's answer.
 async fn commit_beside_a_drop<T: Send + 'static>(
     svc: &Arc<SchemaServiceImpl>,
     session: Arc<DatabaseCursorEngine>,
     older: TransactionId,
-    creating: tokio::task::JoinHandle<T>,
+    calling: tokio::task::JoinHandle<T>,
 ) -> T {
     until_a_build_awaits_older(svc).await;
     let dropping = tokio::spawn({
@@ -146,19 +145,45 @@ async fn commit_beside_a_drop<T: Send + 'static>(
                 ..Default::default()
             }))
             .await
+            .map(drop)
+            .expect("dropped");
         }
     });
-    // Queued behind the call, before anything of it is admitted, inside, or
-    // already made: a writer keeps new readers out from the moment it queues,
-    // and nobody else here asks for the database to itself.
+    commit_beside(svc, session, older, calling, dropping).await
+}
+
+/// The same beside a host of the database that takes it to itself.
+async fn commit_beside_an_exclusive_host<T: Send + 'static>(
+    svc: &Arc<SchemaServiceImpl>,
+    session: Arc<DatabaseCursorEngine>,
+    older: TransactionId,
+    calling: tokio::task::JoinHandle<T>,
+) -> T {
+    until_a_build_awaits_older(svc).await;
+    let database = Arc::clone(svc.database());
+    let host = tokio::task::spawn_blocking(move || drop(database.write()));
+    commit_beside(svc, session, older, calling, host).await
+}
+
+/// Commit `older` once `other`, a call of somebody else, has ended or
+/// waits for the database; the answer of `calling`.
+async fn commit_beside<T: Send + 'static>(
+    svc: &Arc<SchemaServiceImpl>,
+    session: Arc<DatabaseCursorEngine>,
+    older: TransactionId,
+    calling: tokio::task::JoinHandle<T>,
+    other: tokio::task::JoinHandle<()>,
+) -> T {
+    // Done, inside, or queued: a writer keeps new readers out from the moment
+    // it queues, and nobody else here asks for the database to itself.
     let asked = async {
-        while !dropping.is_finished() && svc.database().try_read().is_some() {
+        while !other.is_finished() && svc.database().try_read().is_some() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     };
     tokio::time::timeout(COMMIT_WAIT, asked)
         .await
-        .expect("the drop asks for the database");
+        .expect("the other call asks for the database");
 
     let committing = tokio::task::spawn_blocking(move || commit(&session, older));
     match tokio::time::timeout(COMMIT_WAIT, committing).await {
@@ -166,7 +191,7 @@ async fn commit_beside_a_drop<T: Send + 'static>(
         // Nothing here waits for a lock, as the commit does.
         Err(_) => {
             let database = svc.database();
-            let drop_stands = if dropping.is_finished() {
+            let other_stands = if other.is_finished() {
                 "done"
             } else if database.is_locked_exclusive() {
                 "inside, with the database to itself"
@@ -176,22 +201,21 @@ async fn commit_beside_a_drop<T: Send + 'static>(
                 "not asking for the database"
             };
             panic!(
-                "the commit the build waits for does not get in: the drop is {drop_stands}, \
-                 the call answered: {}",
-                creating.is_finished(),
+                "the commit the build waits for does not get in: the other call is \
+                 {other_stands}, the waiting one answered: {}",
+                calling.is_finished(),
             )
         }
     }
 
-    let answered = tokio::time::timeout(PATIENCE, creating)
+    let answered = tokio::time::timeout(PATIENCE, calling)
         .await
         .expect("the build goes on once the transaction ended")
         .expect("the call ends");
-    tokio::time::timeout(PATIENCE, dropping)
+    tokio::time::timeout(PATIENCE, other)
         .await
-        .expect("the drop goes on")
-        .expect("the drop ends")
-        .expect("dropped");
+        .expect("the other call goes on")
+        .expect("the other call ends");
     answered
 }
 
@@ -211,7 +235,7 @@ async fn a_constraint_being_built_lets_the_transaction_it_awaits_commit() {
                 .await
         }
     });
-    let created = commit_beside_a_drop(&svc, session, older, creating)
+    let created = commit_beside_an_exclusive_host(&svc, session, older, creating)
         .await
         .expect("created")
         .into_inner();
@@ -238,7 +262,7 @@ async fn a_constraint_refused_by_its_build_is_withdrawn() {
                 .await
         }
     });
-    let refused = commit_beside_a_drop(&svc, session, older, creating)
+    let refused = commit_beside_an_exclusive_host(&svc, session, older, creating)
         .await
         .expect_err("two nodes hold the value");
     assert_eq!(refused.code(), tonic::Code::AlreadyExists, "{refused:?}");
@@ -474,6 +498,236 @@ async fn an_index_being_rebuilt_lets_the_transaction_it_awaits_commit() {
     .await;
 }
 
+/// `CALL db.reindex` with a wait lets the transaction its rebuild waits for
+/// commit, though a constraint is dropped meanwhile, and answers it
+/// published.
+/// Bug prevented: the drop took the database to itself, queued behind the
+/// call, and kept the commit out until the call's wait ran out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_called_for_lets_the_transaction_it_awaits_commit() {
+    let (svc, session, older, _dir) = with_an_open_transaction(&[
+        "CREATE (:User {email: 'a@x'})",
+        "CREATE INDEX user_email ON :User(email)",
+    ])
+    .await;
+    let cypher = CypherServiceImpl::new(Arc::clone(svc.database()));
+    let calling = tokio::spawn(async move {
+        let statement = format!("CALL db.reindex('user_email', {})", BUILD_WAIT.as_millis());
+        cypher.execute_cypher(call(&statement)).await
+    });
+    let rebuilt = commit_beside_a_drop(&svc, session, older, calling)
+        .await
+        .expect("rebuilt")
+        .into_inner();
+    assert_eq!(
+        column(&rebuilt, "state"),
+        Some(property_value::Value::StringValue("PUBLISHED".to_string())),
+        "{rebuilt:?}"
+    );
+}
+
+/// `CALL db.indexBuild` with a wait, for a build another call left running,
+/// lets the transaction that build waits for commit the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_called_for_lets_the_transaction_it_awaits_commit() {
+    let (svc, session, older, _dir) = with_an_open_transaction(&[]).await;
+    let created = svc
+        .create_constraint(Request::new(schema::CreateConstraintRequest {
+            wait: Some(prost_types::Duration::default()),
+            ..unique("user_email", "User", "email")
+        }))
+        .await
+        .expect("admitted")
+        .into_inner();
+    let operation = created.build.expect("its build").operation;
+    until_a_build_awaits_older(&svc).await;
+
+    let (parked, waits) = std::sync::mpsc::channel();
+    *coordinode_query::index::lifecycle::ON_OPERATION_WAIT.lock() =
+        Some(Box::new(move || parked.send(()).unwrap_or_default()));
+    let cypher = CypherServiceImpl::new(Arc::clone(svc.database()));
+    let calling = tokio::spawn(async move {
+        let statement = format!(
+            "CALL db.indexBuild({operation}, {})",
+            BUILD_WAIT.as_millis()
+        );
+        cypher.execute_cypher(call(&statement)).await
+    });
+    waits
+        .recv_timeout(PATIENCE)
+        .expect("the call waits for the build");
+    let inspected = commit_beside_a_drop(&svc, session, older, calling)
+        .await
+        .expect("inspected")
+        .into_inner();
+    assert_eq!(
+        column(&inspected, "state"),
+        Some(property_value::Value::StringValue("PUBLISHED".to_string())),
+        "{inspected:?}"
+    );
+}
+
+/// The operation of the build of `svc` that waits for older transactions.
+fn operation_awaiting_older(svc: &SchemaServiceImpl) -> i64 {
+    let builds = svc.database().read().index_build_status().expect("inspect");
+    let waiting = builds
+        .iter()
+        .find(|build| build.phase == Some(BuildPhase::AwaitingOlderTransactions))
+        .expect("a build waits");
+    i64::try_from(waiting.generation.as_raw()).expect("an operation")
+}
+
+/// A call made for each row of the clause before it goes on, once its wait
+/// has ended, from the row it waited for: that row is answered with the
+/// rebuild started for it, and the next one gets its own.
+/// Bug prevented: the plan run again from its beginning, which starts
+/// another rebuild for a row already answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_for_each_row_goes_on_from_the_row_it_waited_for() {
+    let (svc, session, older, _dir) = with_an_open_transaction(&[
+        "CREATE (:User {email: 'a@x'})",
+        "CREATE (:User {email: 'b@x'})",
+        "CREATE INDEX user_email ON :User(email)",
+    ])
+    .await;
+    let cypher = CypherServiceImpl::new(Arc::clone(svc.database()));
+    let calling = tokio::spawn(async move {
+        let statement = format!(
+            "MATCH (u:User) CALL db.reindex('user_email', {}) YIELD operation, state \
+             RETURN u.email AS email, operation, state",
+            BUILD_WAIT.as_millis()
+        );
+        cypher.execute_cypher(call(&statement)).await
+    });
+    until_a_build_awaits_older(&svc).await;
+    let first = operation_awaiting_older(&svc);
+    let answer = commit_beside_a_drop(&svc, session, older, calling)
+        .await
+        .expect("rebuilt twice")
+        .into_inner();
+
+    assert_eq!(answer.columns, ["email", "operation", "state"]);
+    let rows: Vec<_> = answer
+        .rows
+        .iter()
+        .map(|row| match &row.values[..] {
+            [email, operation, state] => match (&email.value, &operation.value, &state.value) {
+                (
+                    Some(property_value::Value::StringValue(email)),
+                    Some(property_value::Value::IntValue(operation)),
+                    Some(property_value::Value::StringValue(state)),
+                ) => (email.as_str(), *operation, state.as_str()),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let [(one, started, published), (other, second, again)] = rows[..] else {
+        panic!("one row for each node: {rows:?}");
+    };
+    let mut emails = [one, other];
+    emails.sort_unstable();
+    assert_eq!(emails, ["a@x", "b@x"]);
+    assert_eq!((published, again), ("PUBLISHED", "PUBLISHED"), "{rows:?}");
+    assert_eq!(started, first, "the rebuild it waited for: {rows:?}");
+    assert_ne!(second, first, "each row has its own rebuild: {rows:?}");
+}
+
+/// A call in a later branch of a UNION does the same: the rows of the branch
+/// before it stay, and one rebuild is started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_in_a_later_branch_lets_the_transaction_it_awaits_commit() {
+    let (svc, session, older, _dir) = with_an_open_transaction(&[
+        "CREATE (:User {email: 'a@x'})",
+        "CREATE INDEX user_email ON :User(email)",
+    ])
+    .await;
+    let builds = || {
+        let builds = svc.database().read().index_build_status().expect("inspect");
+        builds.len()
+    };
+    let before = builds();
+    let cypher = CypherServiceImpl::new(Arc::clone(svc.database()));
+    let calling = tokio::spawn(async move {
+        let statement = format!(
+            "MATCH (u:User) RETURN 0 AS operation, u.email AS state \
+             UNION ALL \
+             CALL db.reindex('user_email', {}) YIELD operation, state \
+             RETURN operation, state",
+            BUILD_WAIT.as_millis()
+        );
+        cypher.execute_cypher(call(&statement)).await
+    });
+    until_a_build_awaits_older(&svc).await;
+    let started = operation_awaiting_older(&svc);
+    let answer = commit_beside_a_drop(&svc, session, older, calling)
+        .await
+        .expect("both branches")
+        .into_inner();
+
+    assert_eq!(answer.columns, ["operation", "state"]);
+    let rows: Vec<_> = answer
+        .rows
+        .iter()
+        .map(|row| {
+            let values = row.values.iter().map(|value| value.value.clone());
+            values.collect::<Vec<_>>()
+        })
+        .collect();
+    let row = |operation, state: &str| {
+        vec![
+            Some(property_value::Value::IntValue(operation)),
+            Some(property_value::Value::StringValue(state.to_string())),
+        ]
+    };
+    assert_eq!(rows, [row(0, "a@x"), row(started, "PUBLISHED")]);
+    assert_eq!(builds(), before + 1, "the call is made once");
+}
+
+/// What a statement wrote before a call that waits is written once, and the
+/// rebuild the call started is the one it answers with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_before_a_call_that_waits_is_made_once() {
+    let (svc, session, older, _dir) = with_an_open_transaction(&[
+        "CREATE (:User {email: 'a@x'})",
+        "CREATE INDEX user_email ON :User(email)",
+    ])
+    .await;
+    let cypher = CypherServiceImpl::new(Arc::clone(svc.database()));
+    let answer = cypher
+        .execute_cypher(call(
+            "CREATE (m:Mark {at: 1}) WITH m \
+             CALL db.reindex('user_email', 200) YIELD operation, state \
+             RETURN operation, state",
+        ))
+        .await
+        .expect("answered with the rebuild going on")
+        .into_inner();
+    assert_eq!(
+        column(&answer, "state"),
+        Some(property_value::Value::StringValue("RUNNING".to_string())),
+        "{answer:?}"
+    );
+    until_a_build_awaits_older(&svc).await;
+    let operation = operation_awaiting_older(&svc);
+    assert_eq!(
+        column(&answer, "operation"),
+        Some(property_value::Value::IntValue(operation)),
+        "{answer:?}"
+    );
+    let marks = cypher
+        .execute_cypher(call("MATCH (m:Mark) RETURN count(m) AS marks"))
+        .await
+        .expect("read")
+        .into_inner();
+    assert_eq!(
+        column(&marks, "marks"),
+        Some(property_value::Value::IntValue(1))
+    );
+    let operation = u64::try_from(operation).expect("an operation");
+    the_build_goes_on(&svc, &session, older, operation).await;
+}
+
 /// The same of index `user_email` that `statement` builds after `before`
 /// ran, which answers it ready with the node stored before it, and lookups
 /// use it.
@@ -481,7 +735,7 @@ async fn a_statement_building_an_index_lets_older_commit(before: &[&str], statem
     let (svc, session, older, _dir) = with_an_open_transaction(before).await;
     let cypher = CypherServiceImpl::new(Arc::clone(svc.database()));
     let creating = tokio::spawn(async move { cypher.execute_cypher(call(statement)).await });
-    let created = commit_beside_a_drop(&svc, session, older, creating)
+    let created = commit_beside_an_exclusive_host(&svc, session, older, creating)
         .await
         .expect("created")
         .into_inner();

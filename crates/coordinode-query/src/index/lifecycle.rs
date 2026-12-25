@@ -322,6 +322,20 @@ fn on_fold_wait() {
     }
 }
 
+/// The step a test runs when a waiter for an operation this service runs
+/// parks, taken by the next one to: under the lock its outcome is told
+/// through, so what the test does once told finds the waiter waiting.
+#[cfg(any(test, feature = "test-hooks"))]
+pub static ON_OPERATION_WAIT: parking_lot::Mutex<Option<ProofHook>> = parking_lot::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn on_operation_wait() {
+    let hook = ON_OPERATION_WAIT.lock().take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// What a test runs once a count of a label has read what a change put in
 /// force left pending for it, and before it reads the label's counter, taken
 /// by the next count to get there.
@@ -995,6 +1009,10 @@ impl IndexBuildService {
         }
         let mut slots = self.shared.slots.lock();
         loop {
+            #[cfg(any(test, feature = "test-hooks"))]
+            if matches!(slots.get(&generation), Some(Slot::Running)) {
+                on_operation_wait();
+            }
             match slots.get(&generation) {
                 Some(Slot::Done(outcome)) => return Ok(Some(outcome.clone())),
                 Some(Slot::Running) if given_up(cancelled.as_ref()) => {

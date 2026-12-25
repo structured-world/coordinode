@@ -1000,3 +1000,107 @@ async fn a_simple_query_waits_out_transient_lag_within_its_timeout() {
     assert_eq!(rows.len(), 1, "the ordinary write landed");
     node.shutdown().await.expect("shutdown");
 }
+
+/// A SQL statement keeps nobody out of the database while another call waits
+/// in it: the transaction that call's rebuild waits for commits, and the call
+/// is answered.
+/// Bug prevented: each SQL statement took the database to itself, queued
+/// behind the waiting call, and the commit queued behind the statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sql_statement_beside_a_waiting_call_keeps_no_commit_out() {
+    use coordinode_core::graph::types::Value;
+    use coordinode_query::index::BuildPhase;
+    use std::time::Duration;
+
+    const PATIENCE: Duration = Duration::from_secs(4);
+    let dir = TempDir::new().expect("temp dir");
+    let mut db = Database::open(dir.path()).expect("open db");
+    for statement in [
+        "CREATE (:User {email: 'a@x'})",
+        "CREATE INDEX user_email ON :User(email)",
+    ] {
+        db.execute_cypher(statement).expect(statement);
+    }
+    db.execute_sql("CREATE TABLE Item (id BIGINT PRIMARY KEY)")
+        .expect("a table");
+    let older = db.begin_transaction().expect("begin");
+    let database = Arc::new(RwLock::new(db));
+    let port = listen(
+        Arc::clone(&database),
+        coordinode_embed::replication::routing::CheckedRoutingLimits::default().command_slots(),
+    )
+    .await;
+    let client = client(port, coordinode_core::namespace::DEFAULT_NAMESPACE).await;
+
+    let calling = tokio::task::spawn_blocking({
+        let database = Arc::clone(&database);
+        move || {
+            database.read().execute_cypher_shared(
+                "CALL db.reindex('user_email', 10000) YIELD state RETURN state",
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+    });
+    let waits = async {
+        loop {
+            let builds = database.read().index_build_status().expect("inspect");
+            if builds
+                .iter()
+                .any(|build| build.phase == Some(BuildPhase::AwaitingOlderTransactions))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(PATIENCE, waits)
+        .await
+        .expect("the rebuild waits for the open transaction");
+
+    let writing = tokio::spawn(async move {
+        client
+            .simple_query("INSERT INTO Item (id) VALUES (1)")
+            .await
+            .expect("written");
+        data_rows(
+            &client
+                .simple_query("SELECT id FROM Item")
+                .await
+                .expect("read"),
+        )
+        .len()
+    });
+    // Answered, or queued: a writer keeps new readers out once it queues.
+    let asked = async {
+        while !writing.is_finished() && database.try_read().is_some() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(PATIENCE, asked)
+        .await
+        .expect("the SQL statements run or ask for the database");
+
+    let committing = tokio::task::spawn_blocking({
+        let database = Arc::clone(&database);
+        move || database.read().commit_transaction(older).map(drop)
+    });
+    tokio::time::timeout(PATIENCE, committing)
+        .await
+        .expect("the commit the rebuild waits for gets in")
+        .expect("the commit ends")
+        .expect("committed");
+    let rows = calling
+        .await
+        .expect("the call ends")
+        .expect("answered")
+        .rows;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0].get("state"),
+        Some(&Value::String("PUBLISHED".to_string()))
+    );
+    assert_eq!(writing.await.expect("the SQL statements end"), 1);
+}
