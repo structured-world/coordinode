@@ -15,7 +15,7 @@ use coordinode_core::txn::sought::{Crossing, SoughtHop, SoughtPath, SoughtRelati
 use rustc_hash::FxHashMap;
 
 use super::super::decode_posting;
-use super::conditions::{Identities, decoded};
+use super::conditions::{Identities, decoded_under};
 use super::{Search, UnseenMatch, later};
 use crate::engine::partition::Partition;
 use crate::error::{StorageError, StorageResult};
@@ -778,7 +778,9 @@ impl<'e> Search<'e> {
         for guard in self.engine.prefix_scan(Partition::EdgeProp, &prefix)? {
             let (key, stored) = guard.into_inner()?;
             self.work(1)?;
-            if self.record_holds(wanted, relationship, &key, &decoded(&stored)?)? {
+            let mut paid = self.budget.map(QueryBudget::empty_charge);
+            let stored = decoded_under(&stored, &mut paid)?;
+            if self.record_holds(wanted, relationship, &key, &stored)? {
                 return Ok(true);
             }
         }
@@ -808,10 +810,12 @@ impl<'e> Search<'e> {
         for guard in self.engine.prefix_scan(Partition::EdgeProp, &pair)? {
             let (key, stored) = guard.into_inner()?;
             self.work(1)?;
-            if !(wanted.properties.is_empty()
-                || self.record_holds(wanted, relationship, &key, &decoded(&stored)?)?)
-            {
-                continue;
+            if !wanted.properties.is_empty() {
+                let mut paid = self.budget.map(QueryBudget::empty_charge);
+                let stored = decoded_under(&stored, &mut paid)?;
+                if !self.record_holds(wanted, relationship, &key, &stored)? {
+                    continue;
+                }
             }
             let identity = &key[pair.len()..];
             if let Some(paid) = &mut paid {

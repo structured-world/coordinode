@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use coordinode_core::budget::{MemoryCharge, QueryBudget};
 use coordinode_core::graph::edge::{
-    decode_discriminator_value, decode_edge_props, encode_edgeprop_key,
+    decode_discriminator_value, decode_edge_props, edge_props_decode_bound, encode_edgeprop_key,
     split_discriminated_edgeprop_key, temporal_edgeprop_pair_prefix,
 };
 use coordinode_core::graph::node::NodeId;
@@ -33,14 +33,15 @@ enum Part {
 /// of a temporal one.
 enum States<'s, 'e> {
     Node(NodeId, NodeRows<'e>, Vec<usize>),
-    Crossed(&'s Step, Vec<Record>),
+    Crossed(&'s Step, Vec<Record<'e>>),
 }
 
 /// A relationship's record: the property its key tells it by, and those
 /// stored.
-struct Record {
+struct Record<'e> {
     identity: Option<(String, Value)>,
     stored: Vec<(u32, Value)>,
+    _paid: Option<MemoryCharge<'e>>,
 }
 
 /// A condition on the parts of one route.
@@ -83,7 +84,6 @@ impl<'e> Search<'e> {
         for condition in &path.conditions {
             checks_of(condition, path, route, &mut parts, &mut checks);
         }
-        let mut paid = self.budget.map(QueryBudget::empty_charge);
         let mut states = Vec::with_capacity(parts.len());
         for part in parts {
             states.push(match part {
@@ -94,7 +94,7 @@ impl<'e> Search<'e> {
                 Part::Crossed(at) => {
                     let (hop, step) = &route.crossed[at];
                     let wanted = &path.hops[*hop].relationship;
-                    States::Crossed(step, self.records_of(wanted, step, &mut paid)?)
+                    States::Crossed(step, self.records_of(wanted, step)?)
                 }
             });
         }
@@ -132,8 +132,7 @@ impl<'e> Search<'e> {
         &mut self,
         wanted: &SoughtRelationship,
         step: &Step,
-        paid: &mut Option<MemoryCharge<'e>>,
-    ) -> StorageResult<Vec<Record>> {
+    ) -> StorageResult<Vec<Record<'e>>> {
         let (of, engine) = (&step.of, self.engine);
         let mut records = Vec::new();
         if of.has_versions {
@@ -141,7 +140,7 @@ impl<'e> Search<'e> {
             for guard in engine.prefix_scan(Partition::EdgeProp, &pair)? {
                 let (key, stored) = guard.into_inner()?;
                 self.work(1)?;
-                records.extend(self.record_of(wanted, step, &key, &stored, paid)?);
+                records.extend(self.record_of(wanted, step, &key, &stored)?);
             }
             return Ok(records);
         }
@@ -151,11 +150,12 @@ impl<'e> Search<'e> {
             key.extend_from_slice(identity);
         }
         match engine.get(Partition::EdgeProp, &key)? {
-            Some(stored) => records.extend(self.record_of(wanted, step, &key, &stored, paid)?),
+            Some(stored) => records.extend(self.record_of(wanted, step, &key, &stored)?),
             None if step.instance.is_none() && wanted.properties.is_empty() => {
                 records.push(Record {
                     identity: None,
                     stored: Vec::new(),
+                    _paid: None,
                 });
             }
             None => {}
@@ -171,11 +171,17 @@ impl<'e> Search<'e> {
         step: &Step,
         key: &[u8],
         stored: &[u8],
-        paid: &mut Option<MemoryCharge<'e>>,
-    ) -> StorageResult<Option<Record>> {
-        let stored = decoded(stored)?;
+    ) -> StorageResult<Option<Record<'e>>> {
+        let mut paid = self.budget.map(QueryBudget::empty_charge);
+        let stored = decoded_under(stored, &mut paid)?;
         if !self.record_holds(wanted, step.relationship(), key, &stored)? {
             return Ok(None);
+        }
+        if let Some(paid) = &mut paid {
+            // The list of them grows to twice what it holds at most. The key
+            // spells the value it tells the record by in no fewer bytes.
+            let named = step.of.identity.as_ref().map_or(0, |i| i.column.len());
+            paid.grow((2 * size_of::<Record<'_>>() + named + key.len()) as u64)?;
         }
         let identity = step.of.identity.as_ref().and_then(|identity| {
             // A version is bound by its start as a number.
@@ -188,16 +194,11 @@ impl<'e> Search<'e> {
             let value = decode_discriminator_value(suffix, kind)?;
             Some((identity.column.clone(), value))
         });
-        if let Some(paid) = paid {
-            let properties = stored
-                .iter()
-                .map(|(_, value)| size_of::<(u32, Value)>() as u64 + value.held_bytes());
-            let named = identity
-                .as_ref()
-                .map_or(0, |(name, value)| name.len() as u64 + value.held_bytes());
-            paid.grow(size_of::<Record>() as u64 + properties.sum::<u64>() + named)?;
-        }
-        Ok(Some(Record { identity, stored }))
+        Ok(Some(Record {
+            identity,
+            stored,
+            _paid: paid,
+        }))
     }
 
     /// Whether the parts past those `chosen` have states that, with these,
@@ -260,7 +261,9 @@ impl<'e> Search<'e> {
                 }
             }
             States::Crossed(step, records) => {
-                let Record { identity, stored } = &records[chosen];
+                let Record {
+                    identity, stored, ..
+                } = &records[chosen];
                 SoughtElement::Relationship(SoughtCrossed {
                     edge_type: &step.of.name,
                     source: step.source,
@@ -316,10 +319,27 @@ fn checks_of<'c>(
     }
 }
 
-/// The properties encoded in a relationship's record.
-pub(super) fn decoded(stored: &[u8]) -> StorageResult<Vec<(u32, Value)>> {
-    decode_edge_props(stored)
-        .map_err(|e| StorageError::Serialization(format!("relationship properties: {e}")))
+/// The properties encoded in a relationship's record, with `paid` growing by
+/// the most their decoding takes before that and kept at what they hold.
+pub(super) fn decoded_under(
+    stored: &[u8],
+    paid: &mut Option<MemoryCharge<'_>>,
+) -> StorageResult<Vec<(u32, Value)>> {
+    let malformed = |e| StorageError::Serialization(format!("relationship properties: {e}"));
+    let Some(paid) = paid else {
+        return decode_edge_props(stored).map_err(malformed);
+    };
+    let bound = edge_props_decode_bound(stored).map_err(malformed)? as u64;
+    paid.grow(bound)?;
+    let properties = decode_edge_props(stored).map_err(malformed)?;
+    let values = properties
+        .iter()
+        .map(|(_, value)| value.held_bytes() - size_of::<Value>() as u64);
+    let held = (properties.capacity() * size_of::<(u32, Value)>()) as u64 + values.sum::<u64>();
+    paid.shrink(bound.checked_sub(held).ok_or_else(|| {
+        StorageError::Serialization("properties hold more than their decoding takes".into())
+    })?);
+    Ok(properties)
 }
 
 /// The identities of the relationships of one pair, each as its key ends.

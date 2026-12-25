@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::node::{NodeId, PropertyValue};
+use super::node::{NodeId, PropertyValue, skip_msgpack_value};
 use crate::schema::definition::PropertyType;
 
 // -- Key encoding --
@@ -588,6 +588,40 @@ pub fn decode_edge_props(
     bytes: &[u8],
 ) -> Result<Vec<(u32, PropertyValue)>, rmp_serde::decode::Error> {
     rmp_serde::from_slice(bytes)
+}
+
+/// An upper bound of the heap bytes [`decode_edge_props`] takes for `bytes`,
+/// read from markers and lengths alone: what a reader holding to a memory
+/// budget reserves before decoding.
+///
+/// # Errors
+///
+/// `bytes` are no list of properties, or end before what they declare.
+pub fn edge_props_decode_bound(bytes: &[u8]) -> Result<usize, rmp_serde::decode::Error> {
+    let syntax = |what: &str, e: &dyn core::fmt::Display| {
+        rmp_serde::decode::Error::Syntax(format!("relationship {what}: {e}"))
+    };
+    let mut rest = bytes;
+    let count = rmp::decode::read_array_len(&mut rest).map_err(|e| syntax("properties", &e))?;
+    // Every property takes a byte at least: a list declaring more than the
+    // bytes left is refused before its declared size counts for anything.
+    if count as usize > rest.len() {
+        return Err(syntax(
+            "properties",
+            &format_args!("{count} declared, {} bytes left", rest.len()),
+        ));
+    }
+    // A list longer than its decoder preallocates for grows by doubling.
+    let mut bound = 2 * count as usize * core::mem::size_of::<(u32, PropertyValue)>();
+    for _ in 0..count {
+        let parts = rmp::decode::read_array_len(&mut rest).map_err(|e| syntax("property", &e))?;
+        if parts != 2 {
+            return Err(syntax("property", &format_args!("{parts} parts")));
+        }
+        rmp::decode::read_int::<u32, _>(&mut rest).map_err(|e| syntax("property id", &e))?;
+        bound += skip_msgpack_value(&mut rest).map_err(|e| syntax("property", &e))?;
+    }
+    Ok(bound)
 }
 
 /// Direction of an adjacency key.

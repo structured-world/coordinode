@@ -1191,7 +1191,7 @@ fn take_value(rest: &mut &[u8]) -> Result<Result<PropertyValue, rmp_serde::decod
 /// value's size for each element of a list (a list longer than its decoder
 /// preallocates for grows by doubling), the nodes of each map, and its
 /// string, binary and extension bytes.
-fn skip_msgpack_value(rest: &mut &[u8]) -> Result<usize, String> {
+pub(super) fn skip_msgpack_value(rest: &mut &[u8]) -> Result<usize, String> {
     use rmp::Marker;
 
     fn take<'a>(rest: &mut &'a [u8], n: usize) -> Result<&'a [u8], String> {

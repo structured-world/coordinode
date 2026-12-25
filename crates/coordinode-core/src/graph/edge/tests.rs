@@ -55,6 +55,56 @@ fn edge_props_codec_dedups_last_wins() {
     );
 }
 
+/// The bound read from the lengths covers what the decoded properties hold,
+/// nested ones and an empty list included.
+#[test]
+fn the_decode_bound_covers_the_decoded_properties() {
+    let nested = Value::Map(
+        (0..20)
+            .map(|n| (format!("key {n}"), Value::Array(vec![Value::Int(n); 3])))
+            .collect(),
+    );
+    let values = [
+        Value::Null,
+        Value::String("x".repeat(70_000)),
+        Value::Binary(vec![7; 300]),
+        Value::Vector(vec![0.5; 100]),
+        Value::Array(vec![Value::Bool(true); 5_000]),
+        nested,
+    ];
+    let props: Vec<_> = (0..).zip(values).collect();
+    for props in [&props[..], &props[..1], &[]] {
+        let bytes = encode_edge_props(props).expect("encode");
+        let bound = edge_props_decode_bound(&bytes).expect("bound") as u64;
+        let decoded = decode_edge_props(&bytes).expect("decode");
+        let slots = decoded.capacity() * size_of::<(u32, Value)>();
+        let values = decoded
+            .iter()
+            .map(|(_, value)| value.held_bytes() - size_of::<Value>() as u64);
+        let held = slots as u64 + values.sum::<u64>();
+        assert!(bound >= held, "{bound} for {held}");
+    }
+}
+
+/// Bytes that are no list of properties have no bound: neither a cut one, nor
+/// one declaring more than there is, nor a property of other than two parts.
+#[test]
+fn malformed_properties_have_no_decode_bound() {
+    let whole = encode_edge_props(&[(1, Value::String("abc".into()))]).expect("encode");
+    let reason = |bytes: &[u8]| {
+        edge_props_decode_bound(bytes)
+            .expect_err("refused")
+            .to_string()
+    };
+    for cut in 0..whole.len() {
+        reason(&whole[..cut]);
+    }
+    let huge = [0xdd, 0xff, 0xff, 0xff, 0xff, 0x92];
+    assert!(reason(&huge).contains("4294967295 declared, 1 bytes left"));
+    assert!(reason(&[0x91, 0x93, 1, 2, 3]).contains("3 parts"));
+    assert!(reason(&[0x91, 0x92, 0xa1, b'x', 2]).contains("property id"));
+}
+
 #[test]
 fn edge_properties_wire_matches_executor_vec_shape() {
     // EdgeProperties (the typed Layer-4 value) and the executor's raw
