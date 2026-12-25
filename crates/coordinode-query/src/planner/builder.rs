@@ -4377,15 +4377,16 @@ fn build_with_op(input: LogicalOp, wc: &WithClause) -> Result<LogicalOp, PlanErr
 ///
 /// A path node written without a variable still has to be addressable by the
 /// relationships beside it, and distinctly from the other anonymous nodes of
-/// the same path, so it gets a name no identifier can spell. A lone anonymous
-/// node has nobody referring to it and keeps the executor's default.
+/// the same path, so it gets a name no identifier can spell: a quoted one ends
+/// at a backtick. A lone anonymous node has nobody referring to it and keeps
+/// the executor's default.
 fn node_column(elements: &[PatternElement], pattern_idx: usize, at: usize) -> Option<String> {
     let PatternElement::Node(np) = elements.get(at)? else {
         return None;
     };
     match &np.variable {
         Some(v) => Some(v.clone()),
-        None if elements.len() > 1 => Some(format!("_#{pattern_idx}_{at}")),
+        None if elements.len() > 1 => Some(format!("``node{pattern_idx}_{at}")),
         None => None,
     }
 }

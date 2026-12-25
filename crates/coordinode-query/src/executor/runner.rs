@@ -11945,6 +11945,10 @@ fn written_vector_nodes<'b>(
 /// variable.
 const ANONYMOUS_EDGE_BINDING: &str = "``edge";
 
+/// The column of a created node no other part of its pattern refers to, by a
+/// name no identifier can spell.
+const ANONYMOUS_NODE_BINDING: &str = "``node";
+
 /// Parameters for edge traversal.
 struct TraverseParams<'a> {
     source: &'a str,
@@ -18709,7 +18713,7 @@ fn execute_upsert(
             // the index entries and the CREATE triggers of each label.
             let created = execute_create_node(
                 std::slice::from_ref(&row),
-                Some(np.variable.as_deref().unwrap_or("_")),
+                Some(np.variable.as_deref().unwrap_or(ANONYMOUS_NODE_BINDING)),
                 &np.labels,
                 &np.properties,
                 ctx,
@@ -19162,7 +19166,7 @@ fn execute_create_node(
 
         // Build output row
         let mut row = input_row.clone();
-        let var_name = variable.unwrap_or("_");
+        let var_name = variable.unwrap_or(ANONYMOUS_NODE_BINDING);
         row.insert(var_name.to_string(), Value::Int(node_id.as_raw() as i64));
         insert_label_columns(&mut row, var_name, &record, ctx)?;
         for (prop_name, expr) in properties {

@@ -151,6 +151,32 @@ fn relationships_of_a_pair_are_told_apart_and_versions_are_not() {
     }
 }
 
+/// A CREATE names the nodes written without a variable for itself, and by no
+/// name a variable can have: the relationship runs between the nodes it is
+/// written between, and the variable stays the node it was given to.
+#[test]
+fn a_node_without_a_variable_takes_the_name_of_no_other() {
+    for (create, linked) in [
+        ("(`_#0_2`:A {n: 1})-[:R]->(:B {n: 2})", true),
+        ("(:B {n: 2})<-[:R]-(`_#0_0`:A {n: 1})", true),
+        ("(`_`:A {n: 1}), (:B {n: 2})", false),
+    ] {
+        let (mut db, _dir) = open(&[]);
+        let variable = create.split('`').nth(1).expect("a quoted variable");
+        let rows = run(
+            &mut db,
+            &format!("CREATE {create} RETURN `{variable}`.n AS n"),
+        );
+        assert_eq!(rows.len(), 1, "{create}");
+        assert_eq!(number(&rows[0], "n"), 1, "{create}");
+        let stored = ends(&mut db, "MATCH (a)-[:R]->(c)", "RETURN");
+        let expected: &[(i64, i64)] = if linked { &[(1, 2)] } else { &[] };
+        assert_eq!(stored, expected, "{create}");
+        let labelled = ends(&mut db, "MATCH (a:A), (c:B)", "RETURN");
+        assert_eq!(labelled, [(1, 2)], "{create}");
+    }
+}
+
 /// A quoted name can be of any characters but a backtick, so none of them is
 /// taken by what a statement keeps in its rows for itself.
 #[test]
