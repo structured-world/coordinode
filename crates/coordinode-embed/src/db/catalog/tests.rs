@@ -1,6 +1,7 @@
 use super::*;
 use crate::db::package::Existing;
-use coordinode_core::schema::definition::{ConstraintState, PropertyDef, PropertyType, SchemaMode};
+use coordinode_core::schema::definition::{PropertyDef, PropertyType, SchemaMode};
+use coordinode_query::executor::runner::CatalogObject;
 
 fn open() -> (Database, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");

@@ -710,11 +710,14 @@ DROP CONSTRAINT user_handle   -- a unique index goes with its constraint
 - **Builds are operations.** A build belongs to the engine, not to the
   statement that admitted it. `CREATE INDEX`, `CREATE UNIQUE INDEX` and
   `CREATE CONSTRAINT` return its `operation` and wait for it up to
-  `index_build_statement_wait_secs` (60 by default). A statement that
+  `index_build_statement_wait_secs` (60 by default), or up to the
+  statement's own time when that ends first. Nobody else waits with them:
+  other statements, schema changes included, run meanwhile. A statement that
   outwaits it returns with the build still running: the index `BUILDING`,
   a uniqueness or key constraint `VALIDATING` and already enforced on every
   write. The build goes on, and its outcome makes the constraint `ACTIVE` or
-  withdraws it. `CREATE CONSTRAINT ... IF NOT EXISTS` while the constraint
+  withdraws it. Cancelling the statement while it waits ends only the wait:
+  the build goes on. `CREATE CONSTRAINT ... IF NOT EXISTS` while the constraint
   validates (as after a lost reply) returns the same constraint and
   operation, admitting no second build. The operation is inspected, awaited
   and cancelled with procedures:

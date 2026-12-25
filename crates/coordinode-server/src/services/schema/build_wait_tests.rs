@@ -1,19 +1,21 @@
 //! Calls that wait for an index to be built, while the build itself waits for
 //! a transaction opened before the index: that transaction ends as any other
-//! does, and the build then goes on, whoever else needs the database.
+//! does, and the build then goes on, whoever else needs the database. A call
+//! given up ends its wait, never the build.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use coordinode_core::budget::CancelFlag;
+use coordinode_core::schema::definition::ConstraintState;
 use coordinode_core::txn::command::TransactionId;
 use coordinode_query::index::{BuildPhase, IndexBuildConfig};
 use coordinode_session::{CommitWait, ConnectionSettings, CursorEngine, InTransaction};
 
 use super::SchemaServiceImpl;
 use super::alter_wait_tests::{begin, call, session};
-use super::fold_wait_tests::{PATIENCE, service};
+use super::fold_wait_tests::{PATIENCE, ServedApart, hold_next_proof, service};
 use super::tests::unique;
 use crate::proto::common::property_value;
 use crate::proto::query::ExecuteCypherResponse;
@@ -41,9 +43,40 @@ fn a_build_awaits_older(svc: &SchemaServiceImpl) -> bool {
         .any(|build| build.phase == Some(BuildPhase::AwaitingOlderTransactions))
 }
 
-/// A database with a constraint on `Org`, and a session's transaction that
-/// wrote a node of a label of its own and is still open.
-async fn with_an_open_transaction() -> (
+/// Wait until a build of `svc` waits for the transactions opened before it.
+async fn until_a_build_awaits_older(svc: &SchemaServiceImpl) {
+    let waits = async {
+        while !a_build_awaits_older(svc) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(PATIENCE, waits)
+        .await
+        .expect("the build waits for the open transaction");
+}
+
+/// Commit `older`, which `session` holds.
+fn commit(session: &DatabaseCursorEngine, older: TransactionId) -> Result<(), String> {
+    session
+        .commit_transaction(
+            older,
+            None,
+            &[],
+            CommitWait {
+                overlap: None,
+                until: None,
+                cancel: &CancelFlag::new(),
+            },
+        )
+        .map(drop)
+        .map_err(|refused| refused.0.message)
+}
+
+/// A database with a constraint on `Org` where `before` ran, and a session's
+/// transaction that wrote a node of a label of its own and is still open.
+async fn with_an_open_transaction(
+    before: &[&str],
+) -> (
     Arc<SchemaServiceImpl>,
     Arc<DatabaseCursorEngine>,
     TransactionId,
@@ -60,6 +93,13 @@ async fn with_an_open_transaction() -> (
             statement_wait: BUILD_WAIT,
             ..database.index_build_config()
         });
+    }
+    let cypher = CypherServiceImpl::new(Arc::clone(database));
+    for statement in before {
+        cypher
+            .execute_cypher(call(statement))
+            .await
+            .expect(statement);
     }
     let session = Arc::new(session(database));
     let older = begin(&session);
@@ -94,16 +134,7 @@ async fn commit_beside_a_drop<T: Send + 'static>(
     older: TransactionId,
     creating: tokio::task::JoinHandle<T>,
 ) -> T {
-    let waits = async {
-        while !a_build_awaits_older(svc) {
-            assert!(!creating.is_finished(), "it answered before its build");
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    };
-    tokio::time::timeout(PATIENCE, waits)
-        .await
-        .expect("the build waits for the open transaction");
-
+    until_a_build_awaits_older(svc).await;
     let dropping = tokio::spawn({
         let svc = Arc::clone(svc);
         async move {
@@ -126,21 +157,7 @@ async fn commit_beside_a_drop<T: Send + 'static>(
         .await
         .expect("the drop asks for the database");
 
-    let committing = tokio::task::spawn_blocking(move || {
-        session
-            .commit_transaction(
-                older,
-                None,
-                &[],
-                CommitWait {
-                    overlap: None,
-                    until: None,
-                    cancel: &CancelFlag::new(),
-                },
-            )
-            .map(drop)
-            .map_err(|refused| refused.0.message)
-    });
+    let committing = tokio::task::spawn_blocking(move || commit(&session, older));
     match tokio::time::timeout(COMMIT_WAIT, committing).await {
         Ok(committed) => committed.expect("the commit ends").expect("committed"),
         // Nothing here waits for a lock, as the commit does.
@@ -183,7 +200,7 @@ async fn commit_beside_a_drop<T: Send + 'static>(
 /// was waiting for; all of them stood until the wait ran out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_constraint_being_built_lets_the_transaction_it_awaits_commit() {
-    let (svc, session, older, _dir) = with_an_open_transaction().await;
+    let (svc, session, older, _dir) = with_an_open_transaction(&[]).await;
     let creating = tokio::spawn({
         let svc = Arc::clone(&svc);
         async move {
@@ -202,6 +219,105 @@ async fn a_constraint_being_built_lets_the_transaction_it_awaits_commit() {
     );
 }
 
+/// One stored data breaks is refused once its build has read that data, and
+/// nothing of it is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_constraint_refused_by_its_build_is_withdrawn() {
+    let (svc, session, older, _dir) = with_an_open_transaction(&[
+        "CREATE (:User {email: 'a@x'})",
+        "CREATE (:User {email: 'a@x'})",
+    ])
+    .await;
+    let creating = tokio::spawn({
+        let svc = Arc::clone(&svc);
+        async move {
+            svc.create_constraint(Request::new(unique("user_email", "User", "email")))
+                .await
+        }
+    });
+    let refused = commit_beside_a_drop(&svc, session, older, creating)
+        .await
+        .expect_err("two nodes hold the value");
+    assert_eq!(refused.code(), tonic::Code::AlreadyExists, "{refused:?}");
+    assert_eq!(svc.database().read().constraints().expect("list"), []);
+}
+
+/// A client leaving while its constraint is being built ends the call at
+/// once, and the build goes on to make the constraint active.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_leaving_a_build_leaves_it_running() {
+    let (svc, session, older, _dir) = with_an_open_transaction(&[]).await;
+    let creating = ServedApart::new({
+        let svc = Arc::clone(&svc);
+        async move {
+            let request = schema::CreateConstraintRequest {
+                wait: Some(prost_types::Duration::try_from(PATIENCE * 10).expect("a wait")),
+                ..unique("user_email", "User", "email")
+            };
+            let answered = svc.create_constraint(Request::new(request)).await;
+            panic!("answered with its build waiting: {answered:?}");
+        }
+    });
+    until_a_build_awaits_older(&svc).await;
+    creating.client_leaves().await;
+
+    let state = || {
+        let constraints = svc.database().read().constraints().expect("list");
+        constraints
+            .iter()
+            .find(|c| c.constraint.name == "user_email")
+            .map(|c| (c.constraint.state, c.operation))
+    };
+    let (standing, operation) = state().expect("published");
+    assert_eq!(standing, ConstraintState::Validating);
+    commit(&session, older).expect("committed");
+    svc.database()
+        .read()
+        .index_build(operation.expect("its build"), PATIENCE)
+        .expect("inspect")
+        .expect("the build is known");
+    assert_eq!(state(), Some((ConstraintState::Active, operation)));
+}
+
+/// A presence constraint, which no index is built for, waits for the proof of
+/// the stored nodes the same way: a caller needing the database to itself
+/// gets it meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_constraint_being_proved_leaves_the_database_to_others() {
+    let (svc, _dir) = service();
+    let (reached, resume) = hold_next_proof();
+    let creating = tokio::spawn({
+        let svc = Arc::clone(&svc);
+        async move {
+            let request = schema::CreateConstraintRequest {
+                kind: schema::ConstraintKind::NotNull as i32,
+                ..unique("user_email", "User", "email")
+            };
+            svc.create_constraint(Request::new(request)).await
+        }
+    });
+    reached
+        .recv_timeout(PATIENCE)
+        .expect("the proof is reached");
+    assert!(
+        svc.database().try_write_for(COMMIT_WAIT).is_some(),
+        "the call keeps the database while it waits for its proof"
+    );
+    assert!(!creating.is_finished(), "answered with the proof held");
+    resume.send(()).expect("the proof is held");
+    let created = tokio::time::timeout(PATIENCE, creating)
+        .await
+        .expect("the proof goes on")
+        .expect("the call ends")
+        .expect("created")
+        .into_inner();
+    assert_eq!(
+        created.state,
+        schema::ConstraintState::Active as i32,
+        "{created:?}"
+    );
+}
+
 /// The value of column `name` in the only row of `answer`.
 fn column(answer: &ExecuteCypherResponse, name: &str) -> Option<property_value::Value> {
     let at = answer
@@ -213,21 +329,43 @@ fn column(answer: &ExecuteCypherResponse, name: &str) -> Option<property_value::
     answer.rows[0].values[at].value.clone()
 }
 
-/// The same of an index created by a statement, which answers it ready with
-/// the node stored before it, and lookups use it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_index_being_built_lets_the_transaction_it_awaits_commit() {
-    let (svc, session, older, _dir) = with_an_open_transaction().await;
+    a_statement_building_an_index_lets_older_commit(
+        &["CREATE (:User {email: 'a@x'})"],
+        "CREATE INDEX user_email ON :User(email)",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_unique_index_being_built_lets_the_transaction_it_awaits_commit() {
+    a_statement_building_an_index_lets_older_commit(
+        &["CREATE (:User {email: 'a@x'})"],
+        "CREATE UNIQUE INDEX user_email ON :User(email)",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_being_rebuilt_lets_the_transaction_it_awaits_commit() {
+    a_statement_building_an_index_lets_older_commit(
+        &[
+            "CREATE (:User {email: 'a@x'})",
+            "CREATE INDEX user_email ON :User(email)",
+        ],
+        "REINDEX user_email",
+    )
+    .await;
+}
+
+/// The same of index `user_email` that `statement` builds after `before`
+/// ran, which answers it ready with the node stored before it, and lookups
+/// use it.
+async fn a_statement_building_an_index_lets_older_commit(before: &[&str], statement: &'static str) {
+    let (svc, session, older, _dir) = with_an_open_transaction(before).await;
     let cypher = CypherServiceImpl::new(Arc::clone(svc.database()));
-    cypher
-        .execute_cypher(call("CREATE (:User {email: 'a@x'})"))
-        .await
-        .expect("a node to index");
-    let creating = tokio::spawn(async move {
-        cypher
-            .execute_cypher(call("CREATE INDEX user_email ON :User(email)"))
-            .await
-    });
+    let creating = tokio::spawn(async move { cypher.execute_cypher(call(statement)).await });
     let created = commit_beside_a_drop(&svc, session, older, creating)
         .await
         .expect("created")

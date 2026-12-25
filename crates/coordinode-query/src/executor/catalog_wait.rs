@@ -1,24 +1,28 @@
 //! What a statement changing the catalog waits for: the fold of an earlier
-//! change it overlaps, then the proof of its own. The wait is a value of its
-//! own, so it is taken where the statement runs or, for a caller sharing the
+//! change it overlaps, then the operation carrying out its own: a proof over
+//! the stored nodes or the build of an index. The wait is a value of its own,
+//! so it is taken where the statement runs or, for a caller sharing the
 //! database behind a lock, once that caller has given the database back.
 
 use std::time::Instant;
 
 use coordinode_core::budget::QueryBudget;
 use coordinode_core::graph::types::Value;
+use coordinode_core::schema::definition::NodeConstraint;
 use coordinode_modality::StoreError;
 
 use super::row::Row;
 use super::runner::ExecutionError;
-use crate::index::{BuildError, GenerationId, IndexBuildOutcome, IndexBuildService};
+use crate::index::{
+    BuildError, GenerationId, IndexBuildOutcome, IndexBuildService, IndexDefinition,
+};
 
 /// A wait a statement stopped before, left in
 /// [`StatementStep::Waits`](super::runner::StatementStep::Waits).
 pub enum CatalogWait {
     /// Before the change: nothing of it was made.
     Fold(FoldWait),
-    /// After it: the change is committed and is being proved.
+    /// After it: the change is committed and is being carried out.
     Proof(ProofWait),
 }
 
@@ -93,18 +97,19 @@ impl FoldWait {
     }
 }
 
-/// The wait for the proof of a committed change.
+/// The wait for the operation carrying out a committed change.
 pub struct ProofWait {
     pub(super) builds: IndexBuildService,
     pub(super) until: Instant,
-    pub(super) change: ImplicationChange,
+    pub(super) change: CommittedChange,
 }
 
 impl ProofWait {
-    /// Wait for the proof, up to the end of the statement's waits.
+    /// Wait for the operation, up to the end of the statement's waits. It
+    /// goes on whatever ends the wait.
     pub(super) fn outwait(self, budget: &QueryBudget) -> Result<ProvedChange, ExecutionError> {
         let outcome = self.builds.wait_until(
-            self.change.operation,
+            self.change.operation(),
             Some(self.until),
             Some(budget.cancelled()),
         )?;
@@ -113,6 +118,58 @@ impl ProofWait {
             outcome,
         })
     }
+}
+
+/// A committed change of the catalog an operation of the engine's executor
+/// carries out, with what its statement answers from.
+#[derive(Debug, Clone)]
+pub(super) enum CommittedChange {
+    Implication(ImplicationChange),
+    /// `CREATE INDEX`: an index of no constraint.
+    IndexCreated(Box<IndexDefinition>),
+    /// `REINDEX`: the new generation.
+    IndexRebuilt(Box<IndexDefinition>),
+    Constraint(Box<ConstraintChange>),
+}
+
+impl CommittedChange {
+    /// The operation carrying it out.
+    pub(super) fn operation(&self) -> GenerationId {
+        match self {
+            Self::Implication(change) => change.operation,
+            Self::IndexCreated(def) | Self::IndexRebuilt(def) => def.generation,
+            Self::Constraint(change) => match &change.carried_out_by {
+                ConstraintOperation::Build(def) => def.generation,
+                ConstraintOperation::Certification(operation) => *operation,
+            },
+        }
+    }
+
+    /// The label it is of.
+    pub(super) fn label(&self) -> &str {
+        match self {
+            Self::Implication(change) => &change.label,
+            Self::IndexCreated(def) | Self::IndexRebuilt(def) => &def.label,
+            Self::Constraint(change) => &change.label,
+        }
+    }
+}
+
+/// A committed constraint, enforced on every write and not active yet.
+#[derive(Debug, Clone)]
+pub(super) struct ConstraintChange {
+    pub(super) label: String,
+    pub(super) constraint: NodeConstraint,
+    pub(super) carried_out_by: ConstraintOperation,
+}
+
+/// What makes a constraint active.
+#[derive(Debug, Clone)]
+pub(super) enum ConstraintOperation {
+    /// The build of the index it owns.
+    Build(Box<IndexDefinition>),
+    /// The proof of its label's stored nodes.
+    Certification(GenerationId),
 }
 
 /// A committed change of what a type implies.
@@ -127,39 +184,29 @@ pub(super) struct ImplicationChange {
     pub(super) operation: GenerationId,
 }
 
-/// A committed change with what its proof came to; `None` while it goes on.
+/// A committed change with what its operation came to; `None` while it goes
+/// on.
 #[derive(Debug, Clone)]
 pub struct ProvedChange {
-    change: ImplicationChange,
-    outcome: Option<IndexBuildOutcome>,
+    pub(super) change: CommittedChange,
+    pub(super) outcome: Option<IndexBuildOutcome>,
 }
 
-impl ProvedChange {
-    /// The label the change is of.
-    pub(super) fn label(&self) -> &str {
-        &self.change.label
-    }
-
-    /// The operation that put the change in force, once it has.
-    pub(super) fn in_force_by(&self) -> Option<GenerationId> {
-        matches!(self.outcome, Some(IndexBuildOutcome::Published { .. }))
-            .then_some(self.change.operation)
-    }
-
-    /// The statement's row: the label, the implication in force and, while
-    /// the proof goes on, its operation.
+impl ImplicationChange {
+    /// The statement's row after its proof came to `outcome`: the label, the
+    /// implication in force and, while the proof goes on, its operation.
     ///
     /// # Errors
     ///
     /// What the proof found against the change, or that it was cancelled.
-    pub(super) fn row(self) -> Result<Row, ExecutionError> {
-        let ImplicationChange {
+    pub(super) fn row(self, outcome: Option<IndexBuildOutcome>) -> Result<Row, ExecutionError> {
+        let Self {
             label,
             wanted,
             before,
             operation,
-        } = self.change;
-        let (implies, operation) = match self.outcome {
+        } = self;
+        let (implies, operation) = match outcome {
             Some(IndexBuildOutcome::Published { .. }) => (wanted, Value::Null),
             Some(IndexBuildOutcome::Failed(BuildError::Other(reason))) => {
                 return Err(ExecutionError::SchemaViolation(format!(

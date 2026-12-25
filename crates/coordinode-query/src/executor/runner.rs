@@ -3654,6 +3654,37 @@ impl<'a> ExecutionContext<'a> {
         Err(ExecutionError::Suspended)
     }
 
+    /// Whether the statement leaves its waits to its caller
+    /// ([`StatementStep::WaitsAtCaller`]).
+    fn waits_at_caller(&self) -> bool {
+        matches!(self.step, StatementStep::WaitsAtCaller(_))
+    }
+
+    /// What the last wait its caller took ended with, given once.
+    fn take_ended_wait(&mut self) -> Option<super::catalog_wait::WaitEnded> {
+        match &mut self.step {
+            StatementStep::WaitsAtCaller(ended) => ended.take(),
+            _ => None,
+        }
+    }
+
+    /// The change this statement committed before the wait it goes on from:
+    /// only its answer is left to give.
+    fn take_proved_change(&mut self) -> Option<super::catalog_wait::ProvedChange> {
+        match self.take_ended_wait() {
+            Some(super::catalog_wait::WaitEnded::Proved(proved)) => Some(proved),
+            Some(super::catalog_wait::WaitEnded::Folded(_)) | None => None,
+        }
+    }
+
+    /// `end`, or the statement's own when that comes first.
+    fn no_later(&self, end: std::time::Instant) -> std::time::Instant {
+        self.budget
+            .time_left()
+            .and_then(|left| std::time::Instant::now().checked_add(left))
+            .map_or(end, |own| own.min(end))
+    }
+
     /// Stop the statement before `wait`, leaving it to the caller.
     fn stop_before_wait<T>(
         &mut self,
@@ -24786,7 +24817,7 @@ fn execute_alter_node_type_implies(
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
     use super::catalog_wait::{
-        CatalogWait, FoldWait, ImplicationChange, ProofWait, WaitEnded, implication_row,
+        CatalogWait, CommittedChange, FoldWait, ImplicationChange, WaitEnded, implication_row,
     };
     use coordinode_core::schema::definition::LabelCandidate;
     use coordinode_modality::{
@@ -24798,16 +24829,7 @@ fn execute_alter_node_type_implies(
             "changing what a type implies requires the engine's index builds".into(),
         )
     })?;
-    // Where the statement stands with its waits: which it takes here, or
-    // stops before for its caller, and what the last one ended with.
-    let (waits_at_caller, ended) = match std::mem::take(&mut ctx.step) {
-        StatementStep::WaitsAtCaller(ended) => (true, ended),
-        step => {
-            ctx.step = step;
-            (false, None)
-        }
-    };
-    let waits_end = match ended {
+    let waits_end = match ctx.take_ended_wait() {
         Some(WaitEnded::Proved(proved)) => return answer_proved_change(proved, ctx),
         Some(WaitEnded::Folded(until)) => until,
         None => builds.statement_deadline()?,
@@ -24820,11 +24842,7 @@ fn execute_alter_node_type_implies(
     }
     // One end for all the statement waits for: the fold of an earlier change
     // it overlaps, then its own proof; no later than the statement's own.
-    let until = ctx
-        .budget
-        .time_left()
-        .and_then(|left| std::time::Instant::now().checked_add(left))
-        .map_or(waits_end, |end| end.min(waits_end));
+    let until = ctx.no_later(waits_end);
     // The labels it comes to imply are bound before the admission reads them.
     for implied in &wanted {
         ctx.bind_label(implied)?;
@@ -24919,7 +24937,7 @@ fn execute_alter_node_type_implies(
             // refusal, and the next one reads the catalog anew.
             (Err(refused), _) => {
                 let wait = FoldWait::ending(refused, builds, until)?;
-                if waits_at_caller {
+                if ctx.waits_at_caller() {
                     return ctx.stop_before_wait(CatalogWait::Fold(wait));
                 }
                 wait.outwait(&ctx.budget)?;
@@ -24940,37 +24958,79 @@ fn execute_alter_node_type_implies(
     builds
         .submit_certification(operation)
         .map_err(ExecutionError::Unsupported)?;
-    let wait = ProofWait {
+    let change = CommittedChange::Implication(ImplicationChange {
+        label: label.to_string(),
+        wanted,
+        before: next.implies().to_vec(),
+        operation,
+    });
+    answer_once_carried_out(change, builds, until, ctx)
+}
+
+/// The answer of a statement that committed `change`, whose operation is
+/// with the engine's executor, once that operation has an outcome or `until`
+/// passes. A statement whose caller takes its waits stops before this one and
+/// answers when it goes on.
+fn answer_once_carried_out(
+    change: super::catalog_wait::CommittedChange,
+    builds: &crate::index::IndexBuildService,
+    until: std::time::Instant,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    let wait = super::catalog_wait::ProofWait {
         builds: builds.clone(),
         until,
-        change: ImplicationChange {
-            label: label.to_string(),
-            wanted,
-            before: next.implies().to_vec(),
-            operation,
-        },
+        change,
     };
-    if waits_at_caller {
-        return ctx.stop_before_wait(CatalogWait::Proof(wait));
+    if ctx.waits_at_caller() {
+        return ctx.stop_before_wait(super::catalog_wait::CatalogWait::Proof(wait));
     }
     let proved = wait.outwait(&ctx.budget)?;
     answer_proved_change(proved, ctx)
 }
 
-/// The answer of a committed `ALTER NODE TYPE ... SET IMPLIES` whose wait for
-/// its proof has ended, as durable as the statement asked.
+/// The answer of a statement whose committed change has been waited for, as
+/// durable as the statement asked. Nothing of the change is made again.
 fn answer_proved_change(
     proved: super::catalog_wait::ProvedChange,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
-    ctx.forget_label_schema(proved.label());
-    let operation = proved.in_force_by();
-    let row = proved.row()?;
-    if let Some(operation) = operation {
-        report_certified(operation, ctx)?;
+    use super::catalog_wait::{CommittedChange, ProvedChange};
+    let ProvedChange { change, outcome } = proved;
+    // Its operation moved the label on.
+    ctx.forget_label_schema(change.label());
+    match change {
+        CommittedChange::Implication(change) => {
+            let in_force = matches!(
+                outcome,
+                Some(crate::index::IndexBuildOutcome::Published { .. })
+            )
+            .then_some(change.operation);
+            let row = change.row(outcome)?;
+            if let Some(operation) = in_force {
+                report_certified(operation, ctx)?;
+            }
+            ctx.sync_for_answer()?;
+            Ok(vec![row])
+        }
+        CommittedChange::IndexCreated(def) => {
+            let waited = index_build_outcome(&def, outcome, ctx)?;
+            let mut row = built_index_row(&def, waited);
+            row.insert(
+                "property".to_string(),
+                Value::String(def.property().to_string()),
+            );
+            row.insert("unique".to_string(), Value::Bool(false));
+            row.insert("sparse".to_string(), Value::Bool(def.sparse));
+            insert_maintenance(&mut row, &def.maintenance);
+            Ok(vec![row])
+        }
+        CommittedChange::IndexRebuilt(def) => {
+            let waited = index_build_outcome(&def, outcome, ctx)?;
+            Ok(vec![built_index_row(&def, waited)])
+        }
+        CommittedChange::Constraint(change) => answer_constraint(*change, outcome, ctx),
     }
-    ctx.sync_for_answer()?;
-    Ok(vec![row])
 }
 
 /// Note that the answer reports in force what the certification `operation`
@@ -26563,6 +26623,14 @@ fn execute_create_btree_index(
                 .into(),
         ));
     }
+    if let Some(proved) = ctx.take_proved_change() {
+        let answer = answer_proved_change(proved, ctx)?;
+        return Ok(if unique {
+            unique_index_answer(&answer, name, label, property, sparse, ctx)
+        } else {
+            answer
+        });
+    }
     // Indexes and constraints share one namespace: a uniqueness constraint's
     // index carries the constraint's name.
     if ctx.constraint_label(name)?.is_some() {
@@ -26589,31 +26657,14 @@ fn execute_create_btree_index(
             },
             ctx,
         )?;
-        let mut row = Row::new();
-        row.insert("index".to_string(), Value::String(name.to_string()));
-        row.insert("label".to_string(), Value::String(label.to_string()));
-        row.insert("property".to_string(), Value::String(property.to_string()));
-        row.insert("unique".to_string(), Value::Bool(true));
-        row.insert("sparse".to_string(), Value::Bool(sparse));
-        // The constraint's build is the index's: the same operation, the
-        // index ready exactly when the constraint is active.
-        if let Some(constrained) = constrained.first() {
-            for column in ["operation", "nodes_indexed"] {
-                row.insert(
-                    column.to_string(),
-                    constrained.get(column).cloned().unwrap_or(Value::Null),
-                );
-            }
-            let state = match constrained.get("state") {
-                Some(Value::String(s)) if s == "ACTIVE" => "READY",
-                _ => "BUILDING",
-            };
-            row.insert("state".to_string(), Value::String(state.into()));
-        }
-        if let Some(def) = ctx.btree_index_registry.and_then(|r| r.get(name)) {
-            insert_maintenance(&mut row, &def.maintenance);
-        }
-        return Ok(vec![row]);
+        return Ok(unique_index_answer(
+            &constrained,
+            name,
+            label,
+            property,
+            sparse,
+            ctx,
+        ));
     }
     let mut descriptor = crate::index::IndexDescriptor::btree(name, label, property);
     if sparse {
@@ -26624,19 +26675,45 @@ fn execute_create_btree_index(
     }
     let def = publish_index_build(descriptor, maintenance, None, ctx, |_| Ok(()));
     ctx.forget_label_schema(label);
-    let def = def?;
-    let waited = await_index_build(&def, None, ctx)?;
+    let change = super::catalog_wait::CommittedChange::IndexCreated(Box::new(def?));
+    await_index_build(change, None, ctx)
+}
 
+/// The answer of `CREATE UNIQUE INDEX`, from `constrained`, the answer of the
+/// constraint it is.
+fn unique_index_answer(
+    constrained: &[Row],
+    name: &str,
+    label: &str,
+    property: &str,
+    sparse: bool,
+    ctx: &ExecutionContext<'_>,
+) -> Vec<Row> {
     let mut row = Row::new();
     row.insert("index".to_string(), Value::String(name.to_string()));
     row.insert("label".to_string(), Value::String(label.to_string()));
     row.insert("property".to_string(), Value::String(property.to_string()));
-    row.insert("unique".to_string(), Value::Bool(false));
+    row.insert("unique".to_string(), Value::Bool(true));
     row.insert("sparse".to_string(), Value::Bool(sparse));
-    insert_build(&mut row, &def, waited);
-    row.insert("state".to_string(), index_state(waited));
-    insert_maintenance(&mut row, &def.maintenance);
-    Ok(vec![row])
+    // The constraint's build is the index's: the same operation, the index
+    // ready exactly when the constraint is active.
+    if let Some(constrained) = constrained.first() {
+        for column in ["operation", "nodes_indexed"] {
+            row.insert(
+                column.to_string(),
+                constrained.get(column).cloned().unwrap_or(Value::Null),
+            );
+        }
+        let state = match constrained.get("state") {
+            Some(Value::String(s)) if s == "ACTIVE" => "READY",
+            _ => "BUILDING",
+        };
+        row.insert("state".to_string(), Value::String(state.into()));
+    }
+    if let Some(def) = ctx.btree_index_registry.and_then(|r| r.get(name)) {
+        insert_maintenance(&mut row, &def.maintenance);
+    }
+    vec![row]
 }
 
 /// The error a catalog commit that lost the name race fails with: the
@@ -26713,17 +26790,16 @@ enum BuildWait {
     Running,
 }
 
-/// Run the admitted build of `def` on the engine's executor and wait up to
-/// `wait` (`None`: the engine's statement wait) for its outcome. A build
-/// that fails or is cancelled within the wait is the error the statement
-/// fails with. The executor publishes the index ready, or withdraws it with
-/// the constraint that owns it, itself, whether anyone still waits or not.
+/// Run the admitted build carrying out `change` on the engine's executor and
+/// answer once it has an outcome, or `wait` (`None`: the engine's statement
+/// wait) or the statement's own time runs out. The executor publishes the
+/// index ready, or withdraws it with the constraint that owns it, itself,
+/// whether anyone still waits or not.
 fn await_index_build(
-    def: &crate::index::IndexDefinition,
+    change: super::catalog_wait::CommittedChange,
     wait: Option<Duration>,
     ctx: &mut ExecutionContext<'_>,
-) -> Result<BuildWait, ExecutionError> {
-    use crate::index::{BuildError, IndexBuildOutcome};
+) -> Result<Vec<Row>, ExecutionError> {
     let builds = ctx.index_builds.ok_or_else(|| {
         ExecutionError::Unsupported("building an index requires the engine's index builds".into())
     })?;
@@ -26733,10 +26809,34 @@ fn await_index_build(
     // already staged node writes stays, and the build ends after it does.
     ctx.txn.release_from_schema_waits();
     builds
-        .submit(def.generation)
+        .submit(change.operation())
         .map_err(ExecutionError::Unsupported)?;
-    let wait = wait.unwrap_or_else(|| builds.config().statement_wait);
-    let waited = match builds.wait(def.generation, Some(wait))? {
+    let until = ctx.no_later(end_of_build_wait(wait, builds)?);
+    answer_once_carried_out(change, builds, until, ctx)
+}
+
+/// When a statement's wait of `wait` (`None`: the engine's statement wait),
+/// started now, ends.
+fn end_of_build_wait(
+    wait: Option<Duration>,
+    builds: &crate::index::IndexBuildService,
+) -> Result<std::time::Instant, ExecutionError> {
+    Ok(match wait {
+        Some(wait) => crate::index::lifecycle::end_of_wait(wait)?,
+        None => builds.statement_deadline()?,
+    })
+}
+
+/// How the wait for the build of `def` ended, from `outcome`. A build that
+/// failed or was cancelled within the wait is the error the statement fails
+/// with.
+fn index_build_outcome(
+    def: &crate::index::IndexDefinition,
+    outcome: Option<crate::index::IndexBuildOutcome>,
+    ctx: &ExecutionContext<'_>,
+) -> Result<BuildWait, ExecutionError> {
+    use crate::index::{BuildError, IndexBuildOutcome};
+    let waited = match outcome {
         Some(IndexBuildOutcome::Published { indexed }) => {
             BuildWait::Published(indexed.unwrap_or(0))
         }
@@ -26792,6 +26892,19 @@ fn insert_build(row: &mut Row, def: &crate::index::IndexDefinition, wait: BuildW
         BuildWait::Running => Value::Null,
     };
     row.insert("nodes_indexed".to_string(), indexed);
+}
+
+/// The columns every answer about the build of index `def` has.
+fn built_index_row(def: &crate::index::IndexDefinition, wait: BuildWait) -> Row {
+    let mut row = Row::new();
+    row.insert(
+        "index".to_string(),
+        def.name.clone().map_or(Value::Null, Value::String),
+    );
+    row.insert("label".to_string(), Value::String(def.label.clone()));
+    row.insert("state".to_string(), index_state(wait));
+    insert_build(&mut row, def, wait);
+    row
 }
 
 /// The `state` column of an index a statement created.
@@ -26941,6 +27054,9 @@ fn execute_reindex(
     let builds = ctx.index_builds.ok_or_else(|| {
         ExecutionError::Unsupported("REINDEX requires the engine's index builds".into())
     })?;
+    if let Some(proved) = ctx.take_proved_change() {
+        return answer_proved_change(proved, ctx);
+    }
     let (def, _) = stored_definition(name, ctx.engine)?.ok_or_else(|| {
         ExecutionError::CatalogObjectMissing {
             object: CatalogObject::Index,
@@ -26961,13 +27077,8 @@ fn execute_reindex(
         )));
     }
     let def = builds.rebuild(def).map_err(ExecutionError::Unsupported)?;
-    let wait = await_index_build(&def, None, ctx)?;
-    let mut row = Row::new();
-    row.insert("index".to_string(), Value::String(name.to_string()));
-    row.insert("label".to_string(), Value::String(def.label.clone()));
-    row.insert("state".to_string(), index_state(wait));
-    insert_build(&mut row, &def, wait);
-    Ok(vec![row])
+    let change = super::catalog_wait::CommittedChange::IndexRebuilt(Box::new(def));
+    await_index_build(change, None, ctx)
 }
 
 /// Execute `DROP INDEX idx`: the definition and every entry go in one
@@ -27142,10 +27253,13 @@ fn execute_create_constraint(
     shape: OwnedIndexShape,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
+    use super::catalog_wait::{CommittedChange, ConstraintChange, ConstraintOperation};
     use super::constraint_plan::{ConstraintRequest, plan_constraint};
-    use coordinode_core::schema::definition::ConstraintState;
     use coordinode_modality::{LocalSchemaStore, SchemaStore as _, StoreError};
 
+    if let Some(proved) = ctx.take_proved_change() {
+        return answer_proved_change(proved, ctx);
+    }
     let request = ConstraintRequest {
         name: name.map(str::to_string),
         label: label.to_string(),
@@ -27234,7 +27348,7 @@ fn execute_create_constraint(
             s
         }
     };
-    let mut published = constraint.clone();
+    let published = constraint.clone();
     next.add_constraint(published.clone());
 
     // A node key's commit decides this authoritatively; checking here as
@@ -27291,20 +27405,85 @@ fn execute_create_constraint(
 
     // The executor activates the constraint with the index, or withdraws it
     // with the index, in the commit that ends the build.
-    let waited = await_index_build(&def, shape.wait, ctx);
-    ctx.forget_label_schema(label);
-    let waited = waited?;
+    let change = ConstraintChange {
+        label: label.to_string(),
+        constraint: published,
+        carried_out_by: ConstraintOperation::Build(Box::new(def)),
+    };
+    await_index_build(
+        CommittedChange::Constraint(Box::new(change)),
+        shape.wait,
+        ctx,
+    )
+}
 
-    if matches!(waited, BuildWait::Published(_)) {
-        published.state = ConstraintState::Active;
-        // The build's end and the activation are one commit.
-        use coordinode_modality::IndexStore as _;
-        let ended =
-            coordinode_modality::LocalIndexStore::new(ctx.engine).load_build(def.generation)?;
-        ctx.report_in_force(ended.map(|(_, at)| at));
+/// The answer of a committed `CREATE CONSTRAINT` whose operation came to
+/// `outcome`: the constraint active, or validating while the operation goes
+/// on. Refused by a stored node, it was withdrawn and the statement fails.
+fn answer_constraint(
+    change: super::catalog_wait::ConstraintChange,
+    outcome: Option<crate::index::IndexBuildOutcome>,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    use super::catalog_wait::{ConstraintChange, ConstraintOperation};
+    use crate::index::{BuildError, IndexBuildOutcome};
+    use coordinode_core::schema::definition::ConstraintState;
+    let ConstraintChange {
+        label,
+        mut constraint,
+        carried_out_by,
+    } = change;
+    let operation = match carried_out_by {
+        ConstraintOperation::Build(def) => {
+            let waited = index_build_outcome(&def, outcome, ctx)?;
+            if matches!(waited, BuildWait::Published(_)) {
+                constraint.state = ConstraintState::Active;
+                // The build's end and the activation are one commit.
+                use coordinode_modality::IndexStore as _;
+                let ended = coordinode_modality::LocalIndexStore::new(ctx.engine)
+                    .load_build(def.generation)?;
+                ctx.report_in_force(ended.map(|(_, at)| at));
+            }
+            let mut row = constraint_row(&constraint, &label, ("created", true));
+            insert_build(&mut row, &def, waited);
+            return Ok(vec![row]);
+        }
+        ConstraintOperation::Certification(operation) => operation,
+    };
+    let mut row_operation = Value::Int(operation_value(operation));
+    match outcome {
+        Some(IndexBuildOutcome::Published { .. }) => {
+            constraint.state = ConstraintState::Active;
+            row_operation = Value::Null;
+            report_certified(operation, ctx)?;
+        }
+        Some(IndexBuildOutcome::Failed(BuildError::Other(reason))) => {
+            return Err(ExecutionError::SchemaViolation(format!(
+                "cannot create constraint '{}': {reason}",
+                constraint.name
+            )));
+        }
+        Some(IndexBuildOutcome::Failed(BuildError::Duplicate(v))) => return Err(v.into()),
+        Some(IndexBuildOutcome::Failed(BuildError::IndexEntry(entry))) => {
+            return Err(coordinode_modality::StoreError::IndexEntry(entry).into());
+        }
+        Some(IndexBuildOutcome::Failed(BuildError::Budget(stop))) => {
+            return Err(ExecutionError::Budget(stop));
+        }
+        Some(IndexBuildOutcome::Cancelled) => {
+            return Err(ExecutionError::CatalogRefused(format!(
+                "the proof of constraint '{}' was cancelled",
+                constraint.name
+            )));
+        }
+        None => {}
     }
-    let mut row = constraint_row(&published, label, ("created", true));
-    insert_build(&mut row, &def, waited);
+    // The answer names the constraint active or validating: what the
+    // statement committed, and the proof's records up to its outcome, are
+    // made durable first, in one sync.
+    ctx.sync_for_answer()?;
+    let mut row = constraint_row(&constraint, &label, ("created", true));
+    row.insert("operation".to_string(), row_operation);
     Ok(vec![row])
 }
 
@@ -27323,7 +27502,7 @@ fn create_proved_constraint(
     wait: Option<Duration>,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
-    use crate::index::{BuildError, IndexBuildOutcome};
+    use super::catalog_wait::{CommittedChange, ConstraintChange, ConstraintOperation};
     use coordinode_core::schema::definition::{ConstraintState, LabelCandidate};
     use coordinode_modality::{
         IndexStore as _, LabelCertificationRecord, LocalIndexStore, LocalSchemaStore,
@@ -27379,44 +27558,18 @@ fn create_proved_constraint(
     builds
         .submit_certification(operation)
         .map_err(ExecutionError::Unsupported)?;
-    let wait = wait.unwrap_or_else(|| builds.config().statement_wait);
-    let outcome = builds.wait(operation, Some(wait))?;
-    ctx.forget_label_schema(label);
-    let mut row_operation = Value::Int(operation_value(operation));
-    match outcome {
-        Some(IndexBuildOutcome::Published { .. }) => {
-            published.state = ConstraintState::Active;
-            row_operation = Value::Null;
-            report_certified(operation, ctx)?;
-        }
-        Some(IndexBuildOutcome::Failed(BuildError::Other(reason))) => {
-            return Err(ExecutionError::SchemaViolation(format!(
-                "cannot create constraint '{}': {reason}",
-                published.name
-            )));
-        }
-        Some(IndexBuildOutcome::Failed(BuildError::Duplicate(v))) => return Err(v.into()),
-        Some(IndexBuildOutcome::Failed(BuildError::IndexEntry(entry))) => {
-            return Err(coordinode_modality::StoreError::IndexEntry(entry).into());
-        }
-        Some(IndexBuildOutcome::Failed(BuildError::Budget(stop))) => {
-            return Err(ExecutionError::Budget(stop));
-        }
-        Some(IndexBuildOutcome::Cancelled) => {
-            return Err(ExecutionError::CatalogRefused(format!(
-                "the proof of constraint '{}' was cancelled",
-                published.name
-            )));
-        }
-        None => {}
-    }
-    // The answer names the constraint active or validating: what the
-    // statement committed, and the proof's records up to its outcome, are
-    // made durable first, in one sync.
-    ctx.sync_for_answer()?;
-    let mut row = constraint_row(&published, label, ("created", true));
-    row.insert("operation".to_string(), row_operation);
-    Ok(vec![row])
+    let until = ctx.no_later(end_of_build_wait(wait, builds)?);
+    let change = ConstraintChange {
+        label: label.to_string(),
+        constraint: published,
+        carried_out_by: ConstraintOperation::Certification(operation),
+    };
+    answer_once_carried_out(
+        CommittedChange::Constraint(Box::new(change)),
+        builds,
+        until,
+        ctx,
+    )
 }
 
 /// Stage, in the catalog commit that publishes a validated index as ready,

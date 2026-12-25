@@ -703,7 +703,7 @@ pub struct IndexBuildService {
 }
 
 /// The end of a wait of `wait` starting now.
-fn end_of_wait(wait: Duration) -> Result<Instant, StoreError> {
+pub(crate) fn end_of_wait(wait: Duration) -> Result<Instant, StoreError> {
     Instant::now().checked_add(wait).ok_or_else(|| {
         StoreError::Invariant(format!(
             "a wait of {wait:?} ends past what the clock can represent"

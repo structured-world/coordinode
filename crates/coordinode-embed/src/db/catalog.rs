@@ -7,14 +7,17 @@
 //! one catalog through one admission path.
 
 use core::time::Duration;
+use std::sync::Arc;
 
-use coordinode_core::graph::types::VectorConsistencyMode;
+use coordinode_core::budget::QueryBudget;
+use coordinode_core::graph::types::{Value, VectorConsistencyMode};
 use coordinode_core::schema::definition::{
-    ConstraintKind, EdgeTypeSchema, LabelSchema, NodeConstraint,
+    ConstraintKind, ConstraintState, EdgeTypeSchema, LabelSchema, NodeConstraint,
 };
 use coordinode_core::txn::read_consistency::ReadConsistencyMode;
 use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
-use coordinode_query::executor::runner::{CatalogObject, ExecutionError};
+use coordinode_query::executor::row::Row;
+use coordinode_query::executor::runner::{ExecutionError, WriteStats};
 use coordinode_query::index::GenerationId;
 use coordinode_query::planner::logical::{LogicalOp, LogicalPlan};
 
@@ -332,60 +335,13 @@ impl Database {
         declaration: ConstraintDeclaration,
         options: &CatalogOptions,
     ) -> Result<LabelConstraint, DatabaseError> {
-        let rows =
-            self.run_catalog_statement(options, create_operation(declaration), HandBack::Nothing)?;
-        self.created_constraint(&rows)
-    }
-
-    /// [`Self::create_constraint_with`] for a caller that admitted the change
-    /// and can admit it again, as [`Self::execute_admitted_cypher`] runs a
-    /// statement. The answer is given once the next operation can rely on the
-    /// constraint ([`Answered::when_in_view`]).
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::create_constraint_with`].
-    pub fn create_admitted_constraint(
-        &self,
-        declaration: ConstraintDeclaration,
-        options: &CatalogOptions,
-    ) -> Result<AdmittedRun<Answered<LabelConstraint>>, DatabaseError> {
-        let (mut unapplied, mut in_view) = (None, None);
-        let rows = self.run_catalog_statement(
+        let (rows, _) = self.run_catalog_statement(
             options,
-            create_operation(declaration),
-            HandBack::Locked {
-                unapplied: &mut unapplied,
-                in_view: &mut in_view,
-            },
+            create_operation(declaration.clone()),
+            super::statement_budget(self.query_memory_limit, None, None),
+            HandBack::Nothing,
         )?;
-        Ok(match unapplied {
-            Some(_) => AdmittedRun::AdmitAgain(()),
-            None => AdmittedRun::Done(Answered::new(self.created_constraint(&rows)?, in_view)),
-        })
-    }
-
-    /// The constraint a creation that answered `rows` names.
-    fn created_constraint(
-        &self,
-        rows: &[coordinode_query::executor::row::Row],
-    ) -> Result<LabelConstraint, DatabaseError> {
-        let created = rows
-            .first()
-            .and_then(|row| match row.get("constraint") {
-                Some(coordinode_core::graph::types::Value::String(name)) => Some(name.clone()),
-                _ => None,
-            })
-            .ok_or_else(|| {
-                DatabaseError::Other("CREATE CONSTRAINT returned no constraint name".into())
-            })?;
-        self.constraints()?
-            .into_iter()
-            .find(|c| c.constraint.name == created)
-            .ok_or_else(|| DatabaseError::CatalogObjectMissing {
-                object: CatalogObject::Constraint,
-                name: created,
-            })
+        created_constraint(declaration, &rows)
     }
 
     /// Drop constraint `name` and the index it owns in one catalog change,
@@ -413,12 +369,19 @@ impl Database {
         if_exists: bool,
         options: &CatalogOptions,
     ) -> Result<bool, DatabaseError> {
-        self.run_catalog_statement(options, drop_operation(name, if_exists), HandBack::Nothing)
-            .map(|rows| dropped(&rows))
+        self.run_catalog_statement(
+            options,
+            drop_operation(name, if_exists),
+            super::statement_budget(self.query_memory_limit, None, None),
+            HandBack::Nothing,
+        )
+        .map(|(rows, _)| dropped(&rows))
     }
 
     /// [`Self::drop_constraint_with`] for a caller that admitted the change
-    /// and can admit it again, as [`Self::create_admitted_constraint`].
+    /// and can admit it again, as [`Self::execute_admitted_cypher`] runs a
+    /// statement. The answer is given once the next operation can rely on the
+    /// constraint being gone ([`Answered::when_in_view`]).
     ///
     /// # Errors
     ///
@@ -430,9 +393,10 @@ impl Database {
         options: &CatalogOptions,
     ) -> Result<AdmittedRun<Answered<bool>>, DatabaseError> {
         let (mut unapplied, mut in_view) = (None, None);
-        let rows = self.run_catalog_statement(
+        let (rows, _) = self.run_catalog_statement(
             options,
             drop_operation(name, if_exists),
+            super::statement_budget(self.query_memory_limit, None, None),
             HandBack::Locked {
                 unapplied: &mut unapplied,
                 in_view: &mut in_view,
@@ -479,13 +443,15 @@ impl Database {
 
     /// Run one catalog operation as an auto-commit statement, the path every
     /// statement takes, acting for whom `options` names: its catalog commit
-    /// carries that principal to where the log applies it.
-    fn run_catalog_statement(
+    /// carries that principal to where the log applies it. Its waits end with
+    /// `budget`.
+    pub(super) fn run_catalog_statement(
         &self,
         options: &CatalogOptions,
         root: LogicalOp,
+        budget: Arc<QueryBudget>,
         hand_back: HandBack<'_>,
-    ) -> Result<Vec<coordinode_query::executor::row::Row>, DatabaseError> {
+    ) -> Result<(Vec<Row>, WriteStats), DatabaseError> {
         let actor = self.statement_principal(options.actor.as_ref())?;
         let plan = LogicalPlan {
             root,
@@ -505,7 +471,7 @@ impl Database {
             vector_consistency: self.vector_consistency,
             vector_build_wait: self.vector_build_wait,
             after_commit_generation: 0,
-            budget: super::statement_budget(self.query_memory_limit, None, None),
+            budget,
             operation: None,
             actor,
         };
@@ -529,12 +495,58 @@ impl Database {
             None,
             hand_back,
         )
-        .map(|(rows, _, _)| rows)
+        .map(|(rows, write_stats, _)| (rows, write_stats))
     }
 }
 
+/// The constraint a creation of `declaration` answered `rows` with, as that
+/// call left it: never one a later change made of the name.
+pub(super) fn created_constraint(
+    declaration: ConstraintDeclaration,
+    rows: &[Row],
+) -> Result<LabelConstraint, DatabaseError> {
+    let row = rows.first();
+    let text = |column: &str| match row.and_then(|row| row.get(column)) {
+        Some(Value::String(text)) => Ok(text.as_str()),
+        _ => Err(DatabaseError::Other(format!(
+            "CREATE CONSTRAINT returned no {column}"
+        ))),
+    };
+    let state = match text("state")? {
+        "ACTIVE" => ConstraintState::Active,
+        "VALIDATING" => ConstraintState::Validating,
+        other => {
+            return Err(DatabaseError::Other(format!(
+                "CREATE CONSTRAINT returned the unknown state {other}"
+            )));
+        }
+    };
+    // One in place already has the same requirement, under a name of its own.
+    let constraint = NodeConstraint {
+        name: text("constraint")?.to_string(),
+        properties: declaration.properties,
+        kind: declaration.kind,
+        state,
+        scope: declaration.scope,
+    };
+    // The build of the index it owns; the proof of one without an index is
+    // not a build.
+    let operation = match row.and_then(|row| row.get("operation")) {
+        Some(Value::Int(operation)) if constraint.owns_index() => {
+            u64::try_from(*operation).ok().map(GenerationId::from_raw)
+        }
+        _ => None,
+    };
+    Ok(LabelConstraint {
+        label: declaration.label,
+        backing_index: operation.map(|_| constraint.name.clone()),
+        operation,
+        constraint,
+    })
+}
+
 /// The operation `CREATE CONSTRAINT` runs for `declaration`.
-fn create_operation(declaration: ConstraintDeclaration) -> LogicalOp {
+pub(super) fn create_operation(declaration: ConstraintDeclaration) -> LogicalOp {
     let ConstraintDeclaration {
         name,
         label,

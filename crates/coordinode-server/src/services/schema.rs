@@ -23,7 +23,7 @@ use coordinode_core::schema::definition::{
 use coordinode_embed::{
     AdmittedRun, CatalogObject, ConstraintDeclaration, Database, Disposition, EdgeTypeDeclaration,
     Intent, LabelConstraint, LabelDeclaration, MAX_SCHEMA_PACKAGE_DECLARATIONS, PackageConstraint,
-    PublishedObject, Readiness, SchemaPackage,
+    PublishedObject, Readiness, SchemaPackage, StatementCalls,
 };
 use coordinode_query::index::definition::PartialFilter;
 use coordinode_query::index::{BuildPhase, BuildState, BuildStatus, GenerationId};
@@ -1404,27 +1404,32 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         let options = change_of(actor);
         loop {
             self.await_write_authority(deadline).await?;
-            let ran = super::blocking(|| {
-                // Shared: the call may wait for the build, and the database
-                // serves everyone else meanwhile.
-                let ran = super::read_by(&database, deadline)?
-                    .create_admitted_constraint(declaration.clone(), &options)?;
-                let created = match ran {
-                    // The database is unlocked again: the wait holds up nobody.
-                    AdmittedRun::Done(created) => created.when_in_view(deadline)?,
-                    AdmittedRun::AdmitAgain(()) => return Ok(AdmittedRun::AdmitAgain(())),
-                };
-                let build = match created.operation {
-                    Some(operation) => super::read_by(&database, deadline)?
-                        .index_build(operation, Duration::ZERO)?,
-                    None => None,
-                };
-                Ok(AdmittedRun::Done(constraint_to_proto(
-                    &created,
-                    build.as_ref(),
-                )))
-            })
-            .map_err(db_error_to_status)?;
+            let (database, declaration) = (Arc::clone(&database), declaration.clone());
+            let options = options.clone();
+            let ran = self
+                .bounded(deadline, move |bounds| {
+                    // The database is locked for none of the call's waits, so
+                    // it serves everyone else meanwhile, the transactions the
+                    // build waits for included.
+                    let created = match StatementCalls::sharing(&database, bounds.deadline)
+                        .create_constraint(declaration, &options, Some(bounds.cancel.clone()))
+                        .map_err(db_error_to_status)?
+                    {
+                        AdmittedRun::Done(created) => created,
+                        AdmittedRun::AdmitAgain(()) => return Ok(AdmittedRun::AdmitAgain(())),
+                    };
+                    let build = match created.operation {
+                        Some(operation) => super::read_by(&database, bounds.deadline)
+                            .and_then(|db| db.index_build(operation, Duration::ZERO))
+                            .map_err(db_error_to_status)?,
+                        None => None,
+                    };
+                    Ok(AdmittedRun::Done(constraint_to_proto(
+                        &created,
+                        build.as_ref(),
+                    )))
+                })
+                .await?;
             if let AdmittedRun::Done(created) = ran {
                 return Ok(Response::new(created));
             }

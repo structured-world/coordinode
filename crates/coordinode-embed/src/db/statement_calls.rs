@@ -1,16 +1,16 @@
 //! Statements that may wait long: a change of the catalog, for the fold of an
-//! earlier change it overlaps, for its own proof, then until a view holds the
-//! definition it reports in force. A database shared behind a lock is taken
-//! for each step of the statement and given back for each wait, so it serves
-//! everyone else, a caller that needs it exclusively included. A statement that waits for nothing takes the database once. The
-//! commands of an interactive transaction wait for their turn the same way:
+//! earlier change it overlaps, for its own proof or index build, then until a
+//! view holds the definition it reports in force. A database shared behind a
+//! lock is taken for each step of the statement and given back for each wait,
+//! so it serves everyone else, a caller that needs it exclusively included. A
+//! statement that waits for nothing takes the database once. The commands of an interactive transaction wait for their turn the same way:
 //! the one before may be such a statement, which needs the database again.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use coordinode_core::budget::BudgetStop;
+use coordinode_core::budget::{BudgetStop, CancelFlag};
 use coordinode_core::graph::types::Value;
 use coordinode_core::txn::command::{ActingContext, TransactionId};
 use coordinode_core::txn::transaction::CommitReceipt;
@@ -21,10 +21,13 @@ use coordinode_query::executor::runner::WriteStats;
 use coordinode_storage::engine::transaction::TransactionState;
 use parking_lot::RwLock;
 
+use super::catalog::{
+    CatalogOptions, ConstraintDeclaration, LabelConstraint, create_operation, created_constraint,
+};
 use super::interactive::{Arrival, Committed, StatementInTransaction, TurnWait, host_actor};
 use super::{
     AdmittedRun, CommitOptions, CypherResult, Database, DatabaseError, HandBack, HandedBack,
-    ParkedStatement, RollbackOptions, StatementOptions,
+    Parameters, ParkedStatement, RollbackOptions, StatementOptions, statement_budget,
 };
 
 /// Statements over one database, its own or shared, and the commands ending
@@ -82,8 +85,8 @@ impl<'d> StatementCalls<'d> {
     ///
     /// As [`Database::execute_cypher_shared_with`]. A statement cancelled or
     /// out of time while it waits for an earlier change made nothing; one
-    /// that ends while its change is being proved leaves the change, whose
-    /// proof goes on, and one that ends before a view holds the definition it
+    /// that ends while its change is being proved or its index built leaves the
+    /// change, whose proof or build goes on, and one that ends before a view holds the definition it
     /// put in force leaves the definition: neither is to be run again. A
     /// cancellation thrown while the statement waits for the database itself
     /// is heard once it has it, before anything is made.
@@ -108,6 +111,67 @@ impl<'d> StatementCalls<'d> {
                 },
             )
         })?;
+        self.to_its_end((ran.rows, ran.write_stats), left)
+            .map(|run| match run {
+                AdmittedRun::Done((rows, write_stats)) => {
+                    AdmittedRun::Done(CypherResult { rows, write_stats })
+                }
+                AdmittedRun::AdmitAgain(params) => AdmittedRun::AdmitAgain(params),
+            })
+    }
+
+    /// Create a constraint its caller admitted, as
+    /// [`Database::create_constraint_with`]: answered as this call left it,
+    /// once the next operation can rely on it. The call ends by the calls'
+    /// deadline or once `cancel` is thrown, its waits included. One that must
+    /// wait for this member to apply what the leaders before it committed is
+    /// handed back, to be admitted again: nothing of it was proposed.
+    ///
+    /// # Errors
+    ///
+    /// As there. After [`DatabaseError::Budget`] the constraint may stand,
+    /// its proof or build going on.
+    pub fn create_constraint(
+        &self,
+        declaration: ConstraintDeclaration,
+        options: &CatalogOptions,
+        cancel: Option<CancelFlag>,
+    ) -> Result<AdmittedRun<LabelConstraint>, DatabaseError> {
+        let deadline = match self.access {
+            Access::Held(_) => None,
+            Access::Shared { deadline, .. } => deadline,
+        };
+        let mut left = None;
+        let ran = self.step(Within::Deadline, |database| {
+            let budget = statement_budget(database.query_memory_limit, deadline, cancel);
+            // It may have ended while it waited for the database.
+            budget.check()?;
+            database.run_catalog_statement(
+                options,
+                create_operation(declaration.clone()),
+                budget,
+                HandBack::Waits {
+                    ended: None,
+                    slot: &mut left,
+                },
+            )
+        })?;
+        Ok(match self.to_its_end(ran, left)? {
+            AdmittedRun::Done((rows, _)) => {
+                AdmittedRun::Done(created_constraint(declaration, &rows)?)
+            }
+            AdmittedRun::AdmitAgain(_) => AdmittedRun::AdmitAgain(()),
+        })
+    }
+
+    /// Take an autonomous statement that ran as `ran` and left `left` to its
+    /// end, or hand it back to be admitted again.
+    #[allow(clippy::type_complexity)]
+    fn to_its_end(
+        &self,
+        ran: (Vec<Row>, WriteStats),
+        left: Option<HandedBack>,
+    ) -> Result<AdmittedRun<(Vec<Row>, WriteStats), Parameters>, DatabaseError> {
         match left {
             None => Ok(AdmittedRun::Done(ran)),
             Some(HandedBack::UnappliedTerm(params)) => Ok(AdmittedRun::AdmitAgain(params)),
@@ -117,7 +181,7 @@ impl<'d> StatementCalls<'d> {
             }
             Some(HandedBack::Parked(parked)) => {
                 let (rows, write_stats, _) = self.carry_on(parked, Within::Deadline)?;
-                Ok(AdmittedRun::Done(CypherResult { rows, write_stats }))
+                Ok(AdmittedRun::Done((rows, write_stats)))
             }
         }
     }
