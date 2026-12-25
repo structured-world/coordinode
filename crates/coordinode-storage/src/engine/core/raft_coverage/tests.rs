@@ -171,6 +171,35 @@ fn a_floor_is_one_trees() {
     assert_eq!(applies.floor(a), 0);
 }
 
+/// The floors a restart or an install left are kept while any tree is ahead
+/// of the applies and dropped by the entry that reaches the furthest, so the
+/// applies after it look nothing up; a later install is told apart anew.
+/// Bug prevented: every applied mutation went on searching the floors of
+/// trees passed long ago.
+#[test]
+fn the_floors_go_once_the_applies_reach_the_furthest_tree() {
+    let tree = |ns| TreeId::namespace(NamespaceId::from_raw(ns), Partition::Node);
+    let mut applies = RaftApplyState::new(3);
+    for ns in 1..=100 {
+        applies.raise_floor(tree(ns), 4 + ns % 7);
+    }
+    // The furthest floor is 10: entries 3 to 8 leave a tree ahead.
+    for index in 3..9 {
+        applies.applied(index);
+        assert!(applies.skips(tree(6), index + 1), "entry {}", index + 1);
+        assert_eq!(applies.floor(tree(6)), 10, "after entry {index}");
+    }
+    applies.applied(9);
+    assert!(applies.floors.is_empty(), "no tree is ahead of the applies");
+    assert_eq!(applies.next(), 10);
+
+    applies.raise_floor(tree(1), 12);
+    applies.applied(10);
+    assert!(applies.skips(tree(1), 11), "an install after the catch-up");
+    applies.applied(11);
+    assert!(applies.floors.is_empty());
+}
+
 #[test]
 fn a_fold_replaces_the_markers_below_it_with_a_base() {
     let dir = TempDir::new().expect("dir");

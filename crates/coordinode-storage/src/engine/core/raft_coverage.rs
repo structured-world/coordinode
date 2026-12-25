@@ -48,10 +48,14 @@ pub struct RaftApplied {
 #[derive(Debug, Default)]
 pub struct RaftApplyState {
     next: u64,
-    /// The trees ahead of the applies, each with its floor. Empty but for
-    /// the time between a tree's install from a peer and the applies passing
-    /// it, so the check every applied mutation makes is a scan of nothing.
-    floors: Vec<(TreeId, u64)>,
+    /// The trees ahead of the applies, each with its floor. Dropped once the
+    /// applies reach the furthest of them, so the check every applied
+    /// mutation makes is a lookup in an empty map but for the time between a
+    /// tree's install from a peer, or a restart with trees further along than
+    /// others, and the applies catching up.
+    floors: rustc_hash::FxHashMap<TreeId, u64>,
+    /// The highest of the floors.
+    furthest: u64,
 }
 
 impl RaftApplyState {
@@ -60,7 +64,7 @@ impl RaftApplyState {
     pub fn new(next: u64) -> Self {
         Self {
             next,
-            floors: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -73,6 +77,11 @@ impl RaftApplyState {
     /// Record that entry `index` was applied.
     pub fn applied(&mut self, index: u64) {
         self.next = index + 1;
+        if !self.floors.is_empty() && self.next >= self.furthest {
+            // The allocation goes too: a restart can bring back every tree.
+            self.floors = rustc_hash::FxHashMap::default();
+            self.furthest = 0;
+        }
     }
 
     /// Every tree now holds exactly the entries below `next`: a snapshot
@@ -92,18 +101,14 @@ impl RaftApplyState {
     /// ahead of the applies.
     #[must_use]
     pub fn floor(&self, tree: TreeId) -> u64 {
-        self.floors
-            .iter()
-            .find(|(id, _)| *id == tree)
-            .map_or(0, |(_, floor)| *floor)
+        self.floors.get(&tree).copied().unwrap_or(0)
     }
 
     /// `tree` now holds every entry below `next`.
     pub fn raise_floor(&mut self, tree: TreeId, next: u64) {
-        match self.floors.iter_mut().find(|(id, _)| *id == tree) {
-            Some((_, floor)) => *floor = (*floor).max(next),
-            None => self.floors.push((tree, next)),
-        }
+        let floor = self.floors.entry(tree).or_insert(next);
+        *floor = (*floor).max(next);
+        self.furthest = self.furthest.max(next);
     }
 }
 
