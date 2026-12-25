@@ -3505,8 +3505,16 @@ impl<'a> Transaction<'a> {
         // and this sees the state they have all committed. Neither is
         // sufficient alone, and the evaluation reads storage, so it belongs
         // outside the tables rather than inside them.
-        if !self.claims.is_empty() {
-            self.evaluate_claims()?;
+        if !self.claims.is_empty()
+            && let Err(refused) = self.evaluate_claims()
+        {
+            // Judged against the definition in force, which may not be the
+            // one the attempt read: then the attempt lost to that change and
+            // contradicts nothing it knew of.
+            if matches!(refused, CommitError::DefinitionContradicted { .. }) {
+                self.check_expected_versions()?;
+            }
+            return Err(refused);
         }
 
         // Records written on the condition of their version. Checked here,

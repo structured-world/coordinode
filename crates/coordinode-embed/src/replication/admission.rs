@@ -975,7 +975,8 @@ impl Admitter {
     /// flight here, and for a `durable` read until every journal entry at or
     /// below it is synced: until `waited` ends, and given up once `cancel` is
     /// thrown, each ending with its own outcome (a wait the operation's
-    /// deadline cut ends as the deadline does).
+    /// deadline cut ends as the deadline does). An immediate read waits for
+    /// nothing: where its bound stands now is its answer.
     async fn await_in_flight_bound(
         &self,
         after_ts: u64,
@@ -984,6 +985,17 @@ impl Admitter {
         cancel: Option<&CancelFlag>,
     ) -> Result<(), DatabaseError> {
         let database = self.database()?;
+        if !waited.cut {
+            // A bound held back by the first timestamp there is has nothing
+            // ready to name; the choice of the view refuses that one.
+            return match database.read().causal_ready_through(after_ts, durable) {
+                None => Ok(()),
+                through => Err(DatabaseError::ReadNotReady {
+                    requested: after_ts,
+                    ready_through: through,
+                }),
+            };
+        }
         let met = database.read().causal_bound_met(after_ts, durable);
         let outcome = within_deadline_and_cancel(
             None,
@@ -993,11 +1005,7 @@ impl Admitter {
         .await?;
         match outcome {
             Ok(()) => Ok(()),
-            Err(_elapsed) if waited.cut => Err(DatabaseError::Budget(BudgetStop::Deadline)),
-            Err(_elapsed) => Err(DatabaseError::ReadNotReady {
-                requested: after_ts,
-                ready_through: database.read().causal_ready_through(after_ts, durable),
-            }),
+            Err(_elapsed) => Err(DatabaseError::Budget(BudgetStop::Deadline)),
         }
     }
 
