@@ -631,6 +631,63 @@ fn growth_beside_a_growing_manifest_leaves_the_room_it_needs_now() {
     }
 }
 
+/// A compaction growing its file and a write being admitted at once, in both
+/// orders: whichever is judged second sees the other, so the write that was
+/// let in finds its room.
+/// Bug prevented: each was judged by what it read of the other before, both
+/// were let in, and the admitted write met the limit while it was written.
+#[test]
+fn a_write_admitted_beside_a_growing_compaction_finds_its_room() {
+    const COMPACTED: u64 = 50 * UNIT;
+    const WRITTEN: u64 = 20 * UNIT;
+    for admitted_first in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        // Room for either, not for both.
+        let footprint = opened(dir.path(), 64 * UNIT);
+        let table = footprint.file(&dir.path().join("table"));
+        let (tell, told) = std::sync::mpsc::channel();
+        let grow = {
+            let table = Arc::clone(&table);
+            move || {
+                let _compacting = MaintenanceScope::enter();
+                table.grow_to(COMPACTED).is_ok()
+            }
+        };
+        let (grown, admission) = if admitted_first {
+            // The write is judged before the growth and holds after it.
+            footprint.on_next_admitting(move || tell.send(grow()).unwrap());
+            let admission = footprint.admit(WRITTEN, Admit::Recovery);
+            (told.recv().unwrap(), admission)
+        } else {
+            // The growth is judged before the write and charged after it.
+            let (tell, told) = std::sync::mpsc::channel();
+            let admitting = Arc::clone(&footprint);
+            footprint.on_next_taking(move || {
+                tell.send(admitting.admit(WRITTEN, Admit::Recovery))
+                    .unwrap();
+            });
+            let grown = grow();
+            (grown, told.recv().unwrap())
+        };
+
+        let held = footprint.committed();
+        assert!(
+            grown || admission.is_ok(),
+            "admitted first {admitted_first}: neither was let in"
+        );
+        if admission.is_ok() {
+            let log = footprint.file(&dir.path().join("log"));
+            let written = log.grow_to(WRITTEN);
+            assert!(
+                written.is_ok(),
+                "admitted first {admitted_first}: the write was let in with the compaction \
+                 grown={grown}, {held} held of {}: {written:?}",
+                footprint.limit()
+            );
+        }
+    }
+}
+
 /// A store opened holding more than its limit opens: the limit is pending.
 /// Client writes are refused, the store's own work grows only by the
 /// over-limit room past what it holds, and the pending ceiling follows the

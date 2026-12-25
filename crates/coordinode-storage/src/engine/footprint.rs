@@ -357,6 +357,10 @@ pub struct Footprint {
     /// Test hook: see [`Footprint::on_next_taking`].
     #[cfg(test)]
     on_taking: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Run once in the next admission that fits, between its check and its
+    /// hold.
+    #[cfg(test)]
+    on_admitting: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl std::fmt::Debug for Footprint {
@@ -399,6 +403,8 @@ impl Footprint {
             on_checking: parking_lot::Mutex::new(None),
             #[cfg(test)]
             on_taking: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            on_admitting: parking_lot::Mutex::new(None),
         });
         footprint.charge_existing()?;
         footprint.pend_if_over();
@@ -652,6 +658,8 @@ impl Footprint {
                     hard_limit_bytes: limit,
                 });
             }
+            #[cfg(test)]
+            Self::run_hook(&self.on_admitting);
             match self.admitted.compare_exchange_weak(
                 admitted,
                 admitted + bytes,
@@ -745,7 +753,7 @@ impl Footprint {
                 ));
             }
             #[cfg(test)]
-            self.run_taking_hook();
+            Self::run_hook(&self.on_taking);
             match self.charged.compare_exchange_weak(
                 charged,
                 next,
@@ -771,10 +779,17 @@ impl Footprint {
         *self.on_taking.lock() = Some(Box::new(hook));
     }
 
-    /// The hook is taken out first: it may charge files itself.
+    /// Run `hook` once, in the next admission that fits, between its check
+    /// and its hold.
     #[cfg(test)]
-    fn run_taking_hook(&self) {
-        let hook = self.on_taking.lock().take();
+    pub(crate) fn on_next_admitting(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.on_admitting.lock() = Some(Box::new(hook));
+    }
+
+    /// The hook is taken out first: it may charge and admit itself.
+    #[cfg(test)]
+    fn run_hook(hook: &parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>) {
+        let hook = hook.lock().take();
         if let Some(hook) = hook {
             hook();
         }

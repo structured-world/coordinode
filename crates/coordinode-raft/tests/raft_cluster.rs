@@ -565,6 +565,84 @@ async fn a_client_write_waits_for_follower_room_and_then_commits() {
     assert!(result.is_ok(), "test timed out");
 }
 
+/// A follower that lets an entry in with no room for the space its log's file
+/// takes ahead of it stays in the group: its consensus runs on, it takes the
+/// entry once room comes back, and its files never pass the limit.
+/// Bug prevented: the log's writer was refused the room, wrote nothing, and
+/// still stopped the log for good, and with it the member.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follower_short_of_room_for_its_log_catches_up() {
+    const LIMIT: u64 = 256 << 20;
+    const ENTRY: usize = 128 << 10;
+    // The entry fits, the entry with the allowance past it does not.
+    const ROOM: u64 = 160 << 10;
+    let result = tokio::time::timeout(Duration::from_secs(60), async {
+        let (n1, n2, n3, _, _, _) = bootstrap_3_node_limited(LIMIT).await;
+        let pipeline = Arc::new(n1.node.pipeline());
+        let ids = ProposalIdGenerator::with_base(13u64 << 48);
+        // The group's own work: a follower takes it from its reserve.
+        let proposal = |key: &[u8], bytes: usize| RaftProposal {
+            id: ids.next(),
+            mutations: unit![Mutation::Put {
+                partition: PartitionId::Node,
+                key: key.to_vec(),
+                value: vec![7u8; bytes],
+            }],
+            commit_ts: Timestamp::from_raw(0),
+            start_ts: Timestamp::from_raw(0),
+            bypass_rate_limiter: true,
+        };
+        pipeline
+            .propose_and_wait(&proposal(b"node:1:before", 1))
+            .expect("a write while there is room");
+        for node in [&n2, &n3] {
+            assert!(await_replicated(&node.engine, b"node:1:before", &[7u8]).await);
+        }
+
+        let footprint = n2.engine.footprints().get("default").expect("a limit");
+        let limit = footprint.committed() + ROOM;
+        footprint.set_limit(limit, ROOM);
+        let through = n2.node.raft().metrics().borrow_watched().last_log_index;
+        pipeline
+            .propose_and_wait(&proposal(b"node:1:large", ENTRY))
+            .expect("the leader and the other follower are a majority");
+
+        // A member the refusal stops does so once its log's writer met it;
+        // one that goes on shows nothing, so it is given time to stop.
+        let stopped = n2
+            .node
+            .raft()
+            .wait(Some(Duration::from_secs(3)))
+            .metrics(|m| m.running_state.is_err(), "the member stopped")
+            .await;
+        let stands = n2.node.raft().metrics().borrow_watched().clone();
+        assert!(
+            stopped.is_err(),
+            "the member stopped: {:?}; charged {} of {limit}, log {through:?} -> {:?}",
+            stands.running_state,
+            footprint.charged(),
+            stands.last_log_index,
+        );
+        assert!(footprint.charged() <= limit, "past the limit");
+
+        footprint.set_limit(LIMIT, 16 << 20);
+        assert!(
+            await_replicated(&n2.engine, b"node:1:large", &[7u8; ENTRY]).await,
+            "the entry reaches the member once it has room"
+        );
+        pipeline
+            .propose_and_wait(&proposal(b"node:1:after", 1))
+            .expect("the group goes on");
+        assert!(await_replicated(&n2.engine, b"node:1:after", &[7u8]).await);
+
+        n1.node.shutdown().await.expect("shutdown 1");
+        n2.node.shutdown().await.expect("shutdown 2");
+        n3.node.shutdown().await.expect("shutdown 3");
+    })
+    .await;
+    assert!(result.is_ok(), "test timed out");
+}
+
 /// What the members of a group went through, for a failure to tell which of
 /// them fell silent and what it was doing: every change of role, snapshot and
 /// purge point, and every pause of a member, of the async runtime and of the

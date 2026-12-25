@@ -131,3 +131,63 @@ fn uncommitted_client_entries_meet_the_client_ceiling_and_committed_ones_do_not(
     let _rooms = reserve_entries(space, &append(vec![entry], Some(1)))
         .expect("a committed one is taken from the reserve");
 }
+
+/// Entries a member let in go into its log: what the log's file grows by to
+/// take them is what they were admitted for, with nothing else running.
+/// Bug prevented: only the entries' own bytes were admitted, while the file
+/// also asks for the space a file system may allocate past them, so an entry
+/// let in met the limit in the log's writer.
+#[tokio::test]
+async fn an_entry_let_in_goes_into_the_log() {
+    use openraft::storage::{IOFlushed, RaftLogStorage as _};
+    use openraft::type_config::TypeConfigExt as _;
+
+    // (what the log holds before, the entry let in, the room left)
+    for (what, before, entry_bytes, room) in [
+        ("the first entry of a segment", None, 1 << 10, 32 << 10),
+        (
+            "within the segment's allowance",
+            Some(1 << 10),
+            16 << 10,
+            24 << 10,
+        ),
+        (
+            "a segment past its first allowance",
+            Some(128 << 10),
+            128 << 10,
+            160 << 10,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path(), Some(256 << 20));
+        let footprint = Arc::clone(engine.space().footprints().get("default").unwrap());
+        let mut log = crate::storage::LogStore::open(Arc::clone(&engine)).unwrap();
+        let mut next = 1;
+        if let Some(bytes) = before {
+            let (tx, rx) = TypeConfig::oneshot();
+            log.append([client_entry(next, bytes)], IOFlushed::signal(tx))
+                .await
+                .unwrap();
+            rx.await.unwrap().expect("room for all of it");
+            next += 1;
+        }
+
+        let charged = footprint.charged();
+        let limit = footprint.committed() + room;
+        footprint.set_limit(limit, room);
+        let entry = client_entry(next, entry_bytes);
+        let _rooms = reserve_entries(engine.space(), &append(vec![entry.clone()], Some(next)))
+            .unwrap_or_else(|e| panic!("{what}: let in: {e}"));
+        let admitted = footprint.admitted();
+        let (tx, rx) = TypeConfig::oneshot();
+        log.append([entry], IOFlushed::signal(tx)).await.unwrap();
+        let written = rx.await.unwrap();
+        assert!(
+            written.is_ok(),
+            "{what}: charged {charged}, room {room}, admitted {admitted}, then refused with \
+             charged {} of {limit}: {written:?}",
+            footprint.charged()
+        );
+        assert!(footprint.charged() <= limit, "{what}: past the limit");
+    }
+}
