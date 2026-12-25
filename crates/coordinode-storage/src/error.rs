@@ -104,10 +104,11 @@ pub enum StorageError {
         evidence: &'static str,
     },
 
-    /// A copy of a partition stands behind this node's Raft applies:
-    /// installing it would lose the entries in between, which this node
-    /// has applied already and will not apply again. A peer further along,
-    /// or the same one a moment later, serves a usable copy.
+    /// A copy of a partition stands behind this node's Raft applies, or
+    /// behind what the partition itself holds past them: installing it would
+    /// lose the entries in between, which this node will not apply to the
+    /// partition again. A peer further along, or the same one a moment later,
+    /// serves a usable copy.
     #[error(
         "the copy of {partition} holds the Raft log up to {source_next}, behind this \
          node's {local_next}"

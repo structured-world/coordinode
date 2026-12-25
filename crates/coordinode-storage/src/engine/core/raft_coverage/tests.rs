@@ -190,14 +190,14 @@ fn the_floors_go_once_the_applies_reach_the_furthest_tree() {
         assert_eq!(applies.floor(tree(6)), 10, "after entry {index}");
     }
     applies.applied(9);
-    assert!(applies.floors.is_empty(), "no tree is ahead of the applies");
+    assert!(applies.ahead.is_empty(), "no tree is ahead of the applies");
     assert_eq!(applies.next(), 10);
 
     applies.raise_floor(tree(1), 12);
     applies.applied(10);
     assert!(applies.skips(tree(1), 11), "an install after the catch-up");
     applies.applied(11);
-    assert!(applies.floors.is_empty());
+    assert!(applies.ahead.is_empty());
 }
 
 #[test]

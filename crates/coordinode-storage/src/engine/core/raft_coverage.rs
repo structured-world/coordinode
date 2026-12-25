@@ -48,14 +48,25 @@ pub struct RaftApplied {
 #[derive(Debug, Default)]
 pub struct RaftApplyState {
     next: u64,
-    /// The trees ahead of the applies, each with its floor. Dropped once the
-    /// applies reach the furthest of them, so the check every applied
-    /// mutation makes is a lookup in an empty map but for the time between a
-    /// tree's install from a peer, or a restart with trees further along than
-    /// others, and the applies catching up.
-    floors: rustc_hash::FxHashMap<TreeId, u64>,
-    /// The highest of the floors.
+    /// The trees that held entries the applies had not reached. Dropped
+    /// together once the applies reach the furthest of them, one passed
+    /// earlier staying until then, so the check every applied mutation makes
+    /// is a lookup in an empty map but for the time between a tree's install
+    /// from a peer, or a restart with trees further along than others, and
+    /// the applies catching up.
+    ahead: rustc_hash::FxHashMap<TreeId, Ahead>,
+    /// The highest `through` among them.
     furthest: u64,
+}
+
+/// What a tree further along than the applies holds.
+#[derive(Debug, Default, Clone, Copy)]
+struct Ahead {
+    /// Every entry below this: the tree's floor.
+    below: u64,
+    /// Entries up to this one exclusive, not every one between: what a tree
+    /// flushed of its own before a crash.
+    through: u64,
 }
 
 impl RaftApplyState {
@@ -77,9 +88,9 @@ impl RaftApplyState {
     /// Record that entry `index` was applied.
     pub fn applied(&mut self, index: u64) {
         self.next = index + 1;
-        if !self.floors.is_empty() && self.next >= self.furthest {
+        if !self.ahead.is_empty() && self.next >= self.furthest {
             // The allocation goes too: a restart can bring back every tree.
-            self.floors = rustc_hash::FxHashMap::default();
+            self.ahead = rustc_hash::FxHashMap::default();
             self.furthest = 0;
         }
     }
@@ -97,18 +108,47 @@ impl RaftApplyState {
         index < self.floor(tree)
     }
 
-    /// The entry below which `tree` holds everything; `0` when it is not
-    /// ahead of the applies.
+    /// The entry below which `tree` holds everything, for a tree that stood
+    /// ahead of the applies; `0` for one that did not. A floor the applies
+    /// have passed can still be told, until they pass the furthest tree: only
+    /// one above [`Self::next`] says the tree is ahead.
     #[must_use]
     pub fn floor(&self, tree: TreeId) -> u64 {
-        self.floors.get(&tree).copied().unwrap_or(0)
+        self.ahead.get(&tree).map_or(0, |held| held.below)
     }
 
     /// `tree` now holds every entry below `next`.
     pub fn raise_floor(&mut self, tree: TreeId, next: u64) {
-        let floor = self.floors.entry(tree).or_insert(next);
-        *floor = (*floor).max(next);
-        self.furthest = self.furthest.max(next);
+        self.note_held(tree, next, next);
+    }
+
+    /// `tree` holds every entry below `below` and some of those up to
+    /// `through`, exclusive.
+    pub fn note_held(&mut self, tree: TreeId, below: u64, through: u64) {
+        let held = self.ahead.entry(tree).or_default();
+        held.below = held.below.max(below);
+        held.through = held.through.max(through);
+        self.furthest = self.furthest.max(through);
+    }
+
+    /// Refuse to replace `tree` with content holding the entries below
+    /// `next` when the applies, or the tree itself, stand past that: neither
+    /// brings the entries between again, and the replacement would lose them.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::PositionBehind`].
+    pub fn admit_replacement(&self, tree: TreeId, next: u64) -> StorageResult<()> {
+        let held = self.ahead.get(&tree).map_or(0, |held| held.through);
+        let local_next = self.next.max(held);
+        if next < local_next {
+            return Err(StorageError::PositionBehind {
+                partition: tree.part.name().to_string(),
+                source_next: next,
+                local_next,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -276,6 +316,14 @@ impl RaftCoverage {
             .get(&tree)
             .and_then(TreeCoverage::base)
             .map(|(next, _)| next)
+    }
+
+    /// One past the last entry `tree` records any of; `0` for none.
+    #[must_use]
+    pub fn held_through(&self, tree: TreeId) -> u64 {
+        self.trees
+            .get(&tree)
+            .map_or(0, TreeCoverage::next_uncovered)
     }
 
     /// Every tree the record was read from.
@@ -1041,7 +1089,8 @@ impl StorageEngine {
     /// Install `copy`, taken from a peer: the whole of `partition` when
     /// `whole`, else a key range of it. With a Raft state machine over the
     /// engine only a whole partition installs, and the copy must stand at or
-    /// past this node's applies; the partition then holds every entry below
+    /// past this node's applies and every entry the partition holds already;
+    /// the partition then holds every entry below
     /// the copy's position, and the applies leave it alone until they pass
     /// it. Without Raft a whole copy replaces the partition and a range is
     /// written over it.
@@ -1051,7 +1100,8 @@ impl StorageEngine {
     /// # Errors
     ///
     /// [`StorageError::PositionBehind`] when the copy stands behind the
-    /// applies; a range, or a copy without a position, for a Raft store; the
+    /// applies or the partition it replaces, nothing changed; a range, or a
+    /// copy without a position, for a Raft store; the
     /// errors of [`Self::begin_partition_rebuild`] and
     /// [`Self::finish_raft_rebuild`].
     pub fn install_partition(
@@ -1087,13 +1137,7 @@ impl StorageEngine {
             )));
         };
         fence.with_applies_paused(&mut |applies, _| {
-            if position.next < applies.next() {
-                return Err(StorageError::PositionBehind {
-                    partition: partition.name().to_string(),
-                    source_next: position.next,
-                    local_next: applies.next(),
-                });
-            }
+            applies.admit_replacement(self.tree_id(partition), position.next)?;
             self.install_raft_partition(partition, &copy.rows, position.next, &position.payload)?;
             applies.raise_floor(self.tree_id(partition), position.next);
             self.serve_replaced_trees(applies.next())

@@ -626,9 +626,10 @@ fn decided_by_binding(proposal: &RaftProposal) -> bool {
 ///
 /// # Errors
 ///
-/// No Raft state machine runs over `engine`, the log no longer holds an
-/// entry the checkpoint lacks, or the checkpoint or a write fails. Nothing
-/// is changed unless the log holds every entry needed.
+/// No Raft state machine runs over `engine`, the tree holds entries the
+/// applies have not reached (a rebuild would lose them), the log no longer
+/// holds an entry the checkpoint lacks, or the checkpoint or a write fails.
+/// Nothing is changed unless the log holds every entry needed.
 pub fn rebuild_partition_from_checkpoint(
     engine: &StorageEngine,
     log: &RaftLogHandle,
@@ -640,6 +641,7 @@ pub fn rebuild_partition_from_checkpoint(
         .ok_or_else(|| io::Error::other("no Raft state machine runs over this store"))?;
     fence
         .with_applies_paused(&mut |applies, payload| {
+            applies.admit_replacement(engine.tree_id(partition), applies.next())?;
             let (rows, held) = engine.checkpoint_raft_partition(checkpoint_dir, partition)?;
             let (from, to) = (held.base_next(), applies.next());
             let entries = if from < to {
@@ -2738,17 +2740,17 @@ impl CoordinodeStateMachine {
         }
         let next = last_applied.map_or(0, |id| id.index + 1);
         // A tree that durably holds more than the others (installed from a
-        // peer further along, or alone in having its last fold flushed) is
-        // left alone until the applies pass it, as before the restart: a fold
-        // short of its base would lower it, and a later restart would apply
-        // the entries between a second time.
+        // peer further along, or alone in what it flushed last) is left alone
+        // until the applies pass it, as before the restart: a fold short of
+        // its base would lower it, and a later restart would apply the
+        // entries between a second time. Nor is it replaced with less than it
+        // holds: the entries it is skipped for would be lost.
         let mut applies = RaftApplyState::new(next);
         if let Some(held) = &replay_skip {
             for tree in held.trees() {
-                if let Some(base) = held.base_of(tree)
-                    && base > next
-                {
-                    applies.raise_floor(tree, base);
+                let through = held.held_through(tree);
+                if through > next {
+                    applies.note_held(tree, held.base_of(tree).unwrap_or(0), through);
                 }
             }
         }
