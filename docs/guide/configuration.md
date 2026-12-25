@@ -1430,7 +1430,7 @@ type and every version of a temporal node under its own discriminator or
   and export a `json` or `cypher` dump, which name labels and properties and
   restore into any release.
 - **A binary dump is whole or it is not restored.** One that names a
-  definition it does not hold is refused before anything is written, even with
+  definition it does not hold, or holds one that cannot be read, is refused before anything is written, even with
   `--force`, and the target takes a corrected dump. The check holds the keys
   of the dump's definitions in memory, within `query_memory_limit_mb`: a dump
   with more of them is refused the same way, so raise the limit for that

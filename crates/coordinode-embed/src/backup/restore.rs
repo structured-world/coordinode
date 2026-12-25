@@ -23,8 +23,9 @@ use coordinode_core::graph::node::{
 use coordinode_core::graph::types::Value;
 use coordinode_core::schema::definition::{
     CURRENT_REVISION_KEY_PREFIX, EDGE_TYPE_CURRENT_REVISION_KEY_PREFIX,
-    EDGE_TYPE_SCHEMA_KEY_PREFIX, LabelSchema, SchemaMode, TEMPORAL_ENGINE_FIELDS,
-    decode_edge_type_record_name, encode_edge_type_schema_key, encode_label_schema_key,
+    EDGE_TYPE_SCHEMA_KEY_PREFIX, LABEL_SCHEMA_KEY_PREFIX, LabelSchema, SchemaMode,
+    TEMPORAL_ENGINE_FIELDS, decode_edge_type_record_name, encode_edge_type_schema_key,
+    encode_label_schema_key,
 };
 use coordinode_core::schema::label_id::LabelBinding;
 use coordinode_core::txn::timestamp::TimestampOracle;
@@ -1217,6 +1218,12 @@ fn restore_schema_entry(
         // revision may have relaxed them; what identifies its relationships
         // is the same in every revision.
         load.check_stored(&schema, false)?;
+    }
+    // A label's body, any revision of it: read in the survey alone, which
+    // refuses one nobody could read before anything is written.
+    if !load.writes() && key.starts_with(LABEL_SCHEMA_KEY_PREFIX) {
+        LabelSchema::from_msgpack(value)
+            .map_err(|e| RestoreError::Deserialization(format!("label: {e}")))?;
     }
     if load.writes() {
         // A body takes the place of the one at its revision: not of one
