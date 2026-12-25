@@ -243,6 +243,10 @@ fn reserve_rooms(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests;
 
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod append_tests;
+
 impl GroupReplica {
     /// Admit a call: its caller must be a member that `op` is open to, its
     /// version record must speak for that member, and its version must
