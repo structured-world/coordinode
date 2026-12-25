@@ -5139,8 +5139,8 @@ impl Deployment {
         })
     }
 
-    /// Refuse a group member's cut of `scope` whose view the scope's tree
-    /// does not physically hold as the closure says: every entry below
+    /// Refuse a group member's cut of `scope` whose view a tree it is read
+    /// from does not physically hold as the closure says: every entry below
     /// `join_end` applied, none beyond installed into it. The closure ledger
     /// lives in the Schema tree, which can stand further along than another
     /// tree after a reopen, and a partition installed from a peer ahead of
@@ -5149,7 +5149,7 @@ impl Deployment {
     /// commit timestamps.
     ///
     /// A running member is asked with its applies paused; a store with none
-    /// running is qualified by the scope tree's durable coverage alone.
+    /// running is qualified by the durable coverage of those trees alone.
     ///
     /// # Errors
     ///
@@ -5169,18 +5169,23 @@ impl Deployment {
             )));
         }
         let Some(fence) = self.raft_fence() else {
-            return match self.raft_coverage()?.base_of(tree) {
-                Some(next) if next == join_end => Ok(()),
-                held => Err(not_ready(format!(
-                    "the {} tree is shown to hold its group's log through {}, not through \
-                     entry {} the closure accounts for; open it as a member until its trees \
-                     hold the entries",
-                    partition.name(),
-                    held.unwrap_or(0),
-                    join_end - 1
-                ))),
-            };
+            let coverage = self.raft_coverage()?;
+            for tree in scope.trees()? {
+                let held = coverage.base_of(tree);
+                if held != Some(join_end) {
+                    return Err(not_ready(format!(
+                        "the {} tree is shown to hold its group's log through {}, not through \
+                         entry {} the closure accounts for; open it as a member until its trees \
+                         hold the entries",
+                        tree.part.name(),
+                        held.unwrap_or(0),
+                        join_end - 1
+                    )));
+                }
+            }
+            return Ok(());
         };
+        let mut trees = scope.trees()?;
         let mut verdict = Ok(());
         fence.with_applies_paused(&mut |applies, _| {
             if applies.next() < join_end {
@@ -5189,11 +5194,11 @@ impl Deployment {
                     applies.next(),
                     join_end
                 )));
-            } else if applies.floor(tree) > applies.next() {
+            } else if let Some(ahead) = trees.find(|tree| applies.floor(*tree) > applies.next()) {
                 verdict = Err(not_ready(format!(
                     "the {} partition was installed at entry {}, ahead of the applies at {}",
-                    partition.name(),
-                    applies.floor(tree),
+                    ahead.part.name(),
+                    applies.floor(ahead),
                     applies.next()
                 )));
             }
