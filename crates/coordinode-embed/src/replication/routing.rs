@@ -383,7 +383,9 @@ pub struct RoutedStats {
     pub read_index: u64,
     /// What a read on a read-only member is as of; zero otherwise.
     pub read_as_of_ts: u64,
-    /// The timestamp it read at; zero for none.
+    /// What its answer rests on ([`WriteStats::read_ts`]); zero for none.
+    ///
+    /// [`WriteStats::read_ts`]: coordinode_query::executor::WriteStats::read_ts
     pub read_ts: u64,
     /// Whether the executing member led its group when it served it.
     pub served_by_leader: bool,

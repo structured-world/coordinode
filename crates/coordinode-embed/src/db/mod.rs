@@ -4625,7 +4625,7 @@ impl Database {
             session: session.clone(),
             goes_on,
         };
-        let (results, write_stats, out_state, duration_us) = match attempted {
+        let (results, mut write_stats, out_state, duration_us) = match attempted {
             Attempt::Ran(results, write_stats, out_state, duration_us) => {
                 // The rest of a stopped statement counts its first step's time.
                 (results, write_stats, out_state, duration_us + ran_before_us)
@@ -4721,6 +4721,12 @@ impl Database {
         if let Some(commit_ts) = write_stats.in_force_ts
             && session.causal.readiness == coordinode_core::txn::read_concern::Readiness::Await
         {
+            // The answer rests on that view, so its receipt is the one a read
+            // there gives: the caller's next command finds the definition at
+            // any member. It names no commit the log does not hold.
+            write_stats.read_ts = write_stats
+                .read_ts
+                .max(self.engine.view_receipt(commit_ts + 1));
             let durable = session.read_concern.is_durable();
             let holding = ViewHolding::of(&self.engine, commit_ts, durable);
             if !holding.is_met() {

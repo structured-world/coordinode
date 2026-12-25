@@ -72,13 +72,15 @@ pub(crate) fn readiness_to_proto(readiness: Readiness) -> replication::Readiness
 }
 
 /// The receipt of a statement that committed at `commit_ts` with its entry
-/// at `applied_index`, or read at `read_ts`, on a member of `history`.
+/// at `applied_index`, and whose answer rests on the commits through
+/// `read_ts`, on a member of `history`.
 ///
-/// A write is answered by its own commit. On a replicated member a write
+/// A write is answered by its own commit, or by a later one its answer rests
+/// on: the one that put in force a definition it reports. On a replicated member a write
 /// with a timestamp but no entry was answered before it reached the log (a
 /// volatile journal, fewer acknowledgements than a majority): it may still be
 /// lost, so it gives no operation time a later read could wait for. A read
-/// is answered by the timestamp its view was taken at.
+/// is answered by what its view saw.
 pub(crate) fn receipt(
     commit_ts: Option<u64>,
     applied_index: Option<u64>,
@@ -89,7 +91,7 @@ pub(crate) fn receipt(
         .zip(applied_index.filter(|index| *index > 0))
         .map(|(history, index)| HistoryPosition { history, index });
     let operation_time = match (commit_ts, position, history) {
-        (Some(ts), Some(_), _) | (Some(ts), None, None) => ts,
+        (Some(ts), Some(_), _) | (Some(ts), None, None) => ts.max(read_ts.unwrap_or(0)),
         (Some(_), None, Some(_)) => 0,
         (None, _, _) => read_ts.unwrap_or(0),
     };

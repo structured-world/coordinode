@@ -1444,9 +1444,11 @@ pub struct WriteStats {
     /// a caller that wrote a record already holds the version to condition
     /// its next write on rather than having to read it back.
     pub commit_ts: Option<u64>,
-    /// What this statement's view saw: the latest commit in it that every
-    /// member applying the same log can reach, so no commit it saw is later
-    /// and a member can close a bound at it. With `commit_ts` it is the
+    /// What this statement's answer rests on: the latest commit in its view
+    /// that every member applying the same log can reach, so no commit it saw
+    /// is later and a member can close a bound at it. An answer given once a
+    /// definition can be used rests on the view that holds it, so this is
+    /// then at [`Self::in_force_ts`] or past it. With `commit_ts` it is the
     /// statement's causal receipt; a read's next causal statement is bounded
     /// below by it.
     /// `None` when the caller that ran the statement did not record it.
@@ -1454,10 +1456,11 @@ pub struct WriteStats {
     /// The latest commit that put a definition this statement's answer
     /// reports in force: its own, the end of its proof or index build, or,
     /// for a definition found in place past the statement's own view, the one
-    /// that made it. A view below it may not show the definition, and neither
-    /// `commit_ts` nor `read_ts` need reach it. `None` for a statement that
-    /// reports none, one whose work still goes on included, and for one that
-    /// read the definition in its own view.
+    /// that made it. A view below it may not show the definition. `commit_ts`
+    /// need not reach it, and neither does `read_ts` of an answer that waits
+    /// for nothing. `None` for a statement that reports none, one whose work
+    /// still goes on included, and for one that read the definition in its
+    /// own view.
     pub in_force_ts: Option<u64>,
 }
 
