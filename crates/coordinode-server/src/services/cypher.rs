@@ -1490,7 +1490,7 @@ pub(crate) fn memory_limit_from_proto(mib: Option<u32>) -> Result<Option<u64>, S
 /// is dropped because the client cancelled or went away, the statement still
 /// running (on the blocking pool or on its own task) stops at its next check. Dropped after the
 /// statement finished, it changes nothing.
-struct CancelOnDrop(coordinode_core::budget::CancelFlag);
+pub(super) struct CancelOnDrop(pub(super) coordinode_core::budget::CancelFlag);
 
 /// What a unary statement's stage timing carries to the pool: its marks and
 /// when it was handed over.

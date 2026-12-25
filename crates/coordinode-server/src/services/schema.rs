@@ -23,7 +23,7 @@ use coordinode_core::schema::definition::{
 use coordinode_embed::{
     AdmittedRun, CatalogObject, ConstraintDeclaration, Database, Disposition, EdgeTypeDeclaration,
     Intent, LabelConstraint, LabelDeclaration, MAX_SCHEMA_PACKAGE_DECLARATIONS, PackageConstraint,
-    PublishedObject, Readiness, SchemaPackage, SchemaPublication,
+    PublishedObject, Readiness, SchemaPackage,
 };
 use coordinode_query::index::definition::PartialFilter;
 use coordinode_query::index::{BuildPhase, BuildState, BuildStatus, GenerationId};
@@ -932,6 +932,60 @@ fn readiness_of(
     }
 }
 
+/// What a call changing the catalog here keeps to until it commits.
+pub(crate) struct ChangeBounds<'b> {
+    /// Whether this member still decides catalog changes: asked before every
+    /// attempt, since the lead may move while a call waits.
+    pub(crate) decides: &'b dyn Fn() -> Result<(), coordinode_embed::DatabaseError>,
+    /// When the call must have finished.
+    pub(crate) deadline: Option<std::time::Instant>,
+    /// Thrown when its caller cancels it or goes away.
+    pub(crate) cancel: &'b coordinode_core::budget::CancelFlag,
+}
+
+/// Whether this member decides catalog changes: it leads, by the account of
+/// `leading`, or serves no group (`None`).
+///
+/// # Errors
+///
+/// [`NotLeader`](coordinode_embed::DatabaseError::NotLeader) naming the
+/// member that does, or why none could be found.
+pub(crate) fn decides_here(
+    leading: Option<&super::statement::StatementExecutor>,
+) -> Result<(), coordinode_embed::DatabaseError> {
+    match leading {
+        Some(executor) => match executor.transaction_leader()? {
+            Some(leader) => Err(coordinode_embed::DatabaseError::NotLeader {
+                leader_id: Some(leader),
+            }),
+            None => Ok(()),
+        },
+        None => Ok(()),
+    }
+}
+
+/// The schema calls of a request over `database`, locked for each step and
+/// for none of their waits. Shared: a change commits through the catalog's own
+/// guards, and the database serves everyone else meanwhile. An attempt does
+/// not start once the time is out, the wait for the database included.
+fn schema_calls<'c>(
+    database: &'c RwLock<Database>,
+    bounds: &'c ChangeBounds<'_>,
+) -> coordinode_embed::SchemaCalls<
+    impl Fn(
+        coordinode_embed::LentFor,
+    ) -> Result<parking_lot::RwLockReadGuard<'c, Database>, coordinode_embed::DatabaseError>,
+> {
+    coordinode_embed::SchemaCalls::lent(move |purpose| match purpose {
+        coordinode_embed::LentFor::Attempt => {
+            (bounds.decides)()?;
+            super::read_by(database, bounds.deadline)
+        }
+        coordinode_embed::LentFor::Answer => Ok(database.read()),
+    })
+    .ending(bounds.deadline, Some(bounds.cancel.clone()))
+}
+
 /// A publication request, decoded and checked: what it publishes, under
 /// which operation, and how long it waits for readiness.
 pub(crate) struct ParsedPublication {
@@ -959,10 +1013,11 @@ impl ParsedPublication {
 }
 
 /// Publish `publication` in `database`, the namespace's, acting for `actor`,
-/// then wait for readiness as it asks within `deadline`: the answer a client
-/// gets from the member that decides the publication. One whose `cancel` is
-/// thrown before the publication starts publishes nothing; thrown later, it
-/// undoes nothing. Blocking.
+/// then wait for readiness as it asks within `bounds`: the answer a client
+/// gets from the member that decides the publication. One cancelled before it
+/// committed publishes nothing; cancelled later, it undoes nothing. The
+/// database is free for everyone else through both waits, for an earlier
+/// change to be folded back and for readiness. Blocking.
 ///
 /// # Errors
 ///
@@ -971,8 +1026,7 @@ pub(crate) fn publish_here(
     database: &RwLock<Database>,
     actor: coordinode_core::txn::command::ActingContext,
     publication: ParsedPublication,
-    cancel: Option<&coordinode_core::budget::CancelFlag>,
-    deadline: Option<std::time::Instant>,
+    bounds: &ChangeBounds<'_>,
 ) -> Result<schema::PublishSchemaResponse, coordinode_embed::DatabaseError> {
     let ParsedPublication {
         package,
@@ -983,33 +1037,21 @@ pub(crate) fn publish_here(
         operation,
         actor: Some(actor),
     };
-    // Shared: publication commits through the catalog's own guards, and the
-    // database serves everyone else meanwhile. Released before the wait, so
-    // the wait holds back no one who needs the database exclusively.
-    // Not started once the time is out or the call is cancelled, the wait for
-    // the database included.
-    let published: SchemaPublication = {
-        let db = super::read_by(database, deadline)?;
-        if cancel.is_some_and(coordinode_core::budget::CancelFlag::is_cancelled) {
-            return Err(coordinode_embed::DatabaseError::Budget(
-                coordinode_core::budget::BudgetStop::Cancelled,
-            ));
-        }
-        db.publish_schema_with(package, &options)?
-    };
+    let calls = schema_calls(database, bounds);
+    let published = calls.publish_schema(package, &options)?;
     // Outside the publication, which has committed: a wait that runs out
     // leaves it standing and cancels nothing. Zero reports where each object
     // stands now.
-    let wait = ready_wait
-        .unwrap_or(Duration::ZERO)
-        .min(deadline.map_or(Duration::MAX, |end| {
-            end.saturating_duration_since(std::time::Instant::now())
-        }));
-    let db = database.read();
-    let readiness = db.await_schema(&published, wait)?;
+    let wait =
+        ready_wait
+            .unwrap_or(Duration::ZERO)
+            .min(bounds.deadline.map_or(Duration::MAX, |end| {
+                end.saturating_duration_since(std::time::Instant::now())
+            }));
+    let readiness = calls.await_schema(&published, wait)?;
     // Taken after the readiness was established, as a read taken then would
     // be answered: the activation of each object reported READY is under it.
-    let receipt = db.causal_receipt();
+    let receipt = database.read().causal_receipt();
     Ok(schema::PublishSchemaResponse {
         committed: published.committed,
         objects: published
@@ -1107,6 +1149,28 @@ impl SchemaServiceImpl {
             .map_err(db_error_to_status)
     }
 
+    /// Run `change`, a blocking call changing the catalog, on the blocking
+    /// pool within `deadline`: off the handler, so the client leaving drops
+    /// the call, which cancels a change that has not committed.
+    async fn change<T: Send + 'static>(
+        &self,
+        deadline: Option<std::time::Instant>,
+        change: impl FnOnce(&ChangeBounds<'_>) -> Result<T, Status> + Send + 'static,
+    ) -> Result<T, Status> {
+        let cancel = coordinode_core::budget::CancelFlag::new();
+        let _cancel_on_drop = super::cypher::CancelOnDrop(cancel.clone());
+        let leading = self.leading.clone();
+        tokio::task::spawn_blocking(move || {
+            change(&ChangeBounds {
+                decides: &|| decides_here(leading.as_ref()),
+                deadline,
+                cancel: &cancel,
+            })
+        })
+        .await
+        .map_err(|e| Status::internal(format!("the catalog change was lost: {e}")))?
+    }
+
     /// The database a test's calls reach, for the test to read and write
     /// beside the service.
     #[cfg(test)]
@@ -1141,13 +1205,15 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
 
         self.await_write_authority(deadline).await?;
         let name = req.name;
-        let label = super::blocking(|| -> Result<schema::Label, Status> {
-            let db = super::write_by(&database, deadline).map_err(db_error_to_status)?;
+        self.change(deadline, move |bounds| {
             // The definition commits as the caller's, checked where the log
             // applies it.
-            db.define_label_with(definition, &change_of(actor))
+            schema_calls(&database, bounds)
+                .define_label(definition, &change_of(actor))
                 .map_err(db_error_to_status)?;
-            db.label_schemas()
+            database
+                .read()
+                .label_schemas()
                 .map_err(db_error_to_status)?
                 .iter()
                 .find(|s| s.name == name)
@@ -1155,8 +1221,9 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
                 .ok_or_else(|| {
                     Status::internal(format!("label '{name}' vanished after its definition"))
                 })
-        })?;
-        Ok(Response::new(label))
+        })
+        .await
+        .map(Response::new)
     }
 
     async fn publish_schema(
@@ -1201,9 +1268,11 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         // This member decides it: the namespace is opened where it runs.
         self.await_write_authority(deadline).await?;
         let database = self.databases.database_of(&namespace)?;
-        super::blocking(|| publish_here(&database, actor, parsed, None, deadline))
-            .map(Response::new)
-            .map_err(db_error_to_status)
+        self.change(deadline, move |bounds| {
+            publish_here(&database, actor, parsed, bounds).map_err(db_error_to_status)
+        })
+        .await
+        .map(Response::new)
     }
 
     async fn await_schema(
@@ -1221,8 +1290,9 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
             .map(GenerationId::from_raw)
             .collect();
         let waited = super::blocking(|| {
-            database
-                .read()
+            // Locked for the answer only: the wait holds back no one who
+            // needs the database exclusively.
+            coordinode_embed::SchemaCalls::lent(|_| Ok(database.read()))
                 .await_operations(&operations, wait)
                 .map_err(db_error_to_status)
         })?;
@@ -1751,3 +1821,7 @@ mod tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod package_tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod fold_wait_tests;

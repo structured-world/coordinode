@@ -186,18 +186,18 @@ impl CommandExecutor for ServerCommandExecutor {
         // publication waited would otherwise answer from its own catalog,
         // finding a package in place it no longer holds the latest of and
         // proposing nothing a commit could refuse. Refused, never routed on.
-        if let Some(leader) = self.executor.transaction_leader()? {
-            return Err(DatabaseError::NotLeader {
-                leader_id: Some(leader),
-            });
-        }
+        let decides = || crate::services::schema::decides_here(Some(&self.executor));
+        decides()?;
         let bound = self.bound(&namespace)?;
         let response = crate::services::schema::publish_here(
             bound.database(),
             actor,
             parsed,
-            Some(cancel),
-            deadline,
+            &crate::services::schema::ChangeBounds {
+                decides: &decides,
+                deadline,
+                cancel,
+            },
         )?;
         Ok(prost::Message::encode_to_vec(&response))
     }
