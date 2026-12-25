@@ -843,9 +843,9 @@ impl TransactionState {
         self.reading_for_update = on;
     }
 
-    /// Approximate size in bytes of the buffered, uncommitted mutations —
-    /// the point write buffer (keys + values) plus the adjacency and node
-    /// merge buffers — of the records read for update it protects, and of the
+    /// Approximate size in bytes of the buffered, uncommitted mutations (the
+    /// point write buffer, keys and values, plus the adjacency and node merge
+    /// buffers), of the records read for update it protects, and of the
     /// patterns it found no node of. An
     /// interactive transaction caps this against a configured ceiling so a
     /// client that buffers without committing cannot grow leader memory
