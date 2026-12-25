@@ -209,9 +209,14 @@ impl LogRoom {
             // segment charged past that already grows by nothing.
             return appending(framed(bytes + coming.bytes)).saturating_sub(charged);
         }
-        // Past a rotation. A segment after the next one starts only once the
-        // one before it was filled by what is coming.
-        let segments = 1 + cuts as u64 + coming.bytes / max_bytes + coming.entries / max_entries;
+        // Past a rotation. A segment starts on an entry, so no more of them
+        // start than entries come, however far one entry runs past the
+        // threshold; and one after the next starts only once the one before
+        // it was filled by what is coming. The active one is still to get
+        // its footer.
+        let filled = coming.bytes / max_bytes + coming.entries / max_entries;
+        let started = (1 + cuts as u64 + filled).min(coming.entries);
+        let segments = started + u64::from(active.is_some());
         // The bytes land once; each segment adds its header, its footer and a
         // part of an allocation unit; the active one is charged further ahead
         // before it is sealed, and one new segment at a time is charged
