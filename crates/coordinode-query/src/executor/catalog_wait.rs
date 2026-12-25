@@ -140,6 +140,12 @@ impl ProvedChange {
         &self.change.label
     }
 
+    /// The operation that put the change in force, once it has.
+    pub(super) fn in_force_by(&self) -> Option<GenerationId> {
+        matches!(self.outcome, Some(IndexBuildOutcome::Published { .. }))
+            .then_some(self.change.operation)
+    }
+
     /// The statement's row: the label, the implication in force and, while
     /// the proof goes on, its operation.
     ///

@@ -294,9 +294,7 @@ fn a_change_follows_one_whose_fold_was_held_back() {
         concluded.send(holder).expect("the test takes the holder");
     }));
 
-    let rows = db
-        .execute_cypher("ALTER NODE TYPE Task SET IMPLIES (Thing)")
-        .expect("alter");
+    let rows = run_at_once(&db, "ALTER NODE TYPE Task SET IMPLIES (Thing)").expect("alter");
     assert_eq!(
         rows[0].get("operation"),
         Some(&Value::Null),
@@ -346,7 +344,7 @@ impl Held {
             admission.recv().expect("the commit is admitted");
             hold.send(Self { end, thread }).expect("the test takes it");
         }));
-        let rows = run(db, change).expect(change);
+        let rows = run_at_once(db, change).expect(change);
         assert_eq!(rows[0].get("operation"), Some(&Value::Null), "{rows:?}");
         let held = held.recv().expect("the commit in flight");
         assert!(!folded(db), "the commit in flight holds the fold back");
@@ -520,6 +518,23 @@ fn run(
         .map(|answered| answered.rows)
 }
 
+/// [`run`], answered as soon as the change is published: the view its next
+/// statement would read stays below a commit held in flight.
+fn run_at_once(
+    db: &Database,
+    query: &str,
+) -> Result<Vec<coordinode_query::executor::row::Row>, coordinode_embed::DatabaseError> {
+    let options = coordinode_embed::db::StatementOptions {
+        read_concern: Some(coordinode_core::txn::read_concern::ReadConcern {
+            readiness: coordinode_core::txn::read_concern::Readiness::Immediate,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    db.execute_cypher_shared_with(query, None, None, &options)
+        .map(|answered| answered.rows)
+}
+
 /// A change of the same label made while the fold of the one before is held
 /// back waits for it and is made at its one run, by the same type or by
 /// another; a change that shares nothing with it is made meanwhile.
@@ -547,9 +562,12 @@ fn a_change_waits_for_the_fold_it_overlaps() {
                 assert!(waiting.is_finished(), "{second}: neither waits nor ends");
                 panic!("{second} did not wait: {:?}", waiting.join());
             }
-            run(&db, "CREATE NODE TYPE Unrelated WITH (note: STRING)")
+            run_at_once(&db, "CREATE NODE TYPE Unrelated WITH (note: STRING)")
                 .expect("a change that shares nothing");
+            let published = db.label_schemas().expect("schemas");
+            assert!(published.iter().any(|s| s.name == "Unrelated"));
             assert!(!folded(&db), "the fold is still held back");
+            assert!(!waiting.is_finished(), "{second} still waits for it");
             held.end();
             waiting.join().expect("the statement ends")
         });

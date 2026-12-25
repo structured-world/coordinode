@@ -1,8 +1,8 @@
 //! Statements that may wait long: a change of the catalog, for the fold of an
-//! earlier change it overlaps, then for its own proof. A database shared
-//! behind a lock is taken for each step of the statement and given back for
-//! each wait, so it serves everyone else, a caller that needs it exclusively
-//! included. A statement that waits for nothing takes the database once. The
+//! earlier change it overlaps, for its own proof, then until a view holds the
+//! definition it reports in force. A database shared behind a lock is taken
+//! for each step of the statement and given back for each wait, so it serves
+//! everyone else, a caller that needs it exclusively included. A statement that waits for nothing takes the database once. The
 //! commands of an interactive transaction wait for their turn the same way:
 //! the one before may be such a statement, which needs the database again.
 
@@ -21,7 +21,7 @@ use coordinode_query::executor::runner::WriteStats;
 use coordinode_storage::engine::transaction::TransactionState;
 use parking_lot::RwLock;
 
-use super::interactive::{Arrival, StatementInTransaction, TurnWait, host_actor};
+use super::interactive::{Arrival, Committed, StatementInTransaction, TurnWait, host_actor};
 use super::{
     AdmittedRun, CommitOptions, CypherResult, Database, DatabaseError, HandBack, HandedBack,
     ParkedStatement, RollbackOptions, StatementOptions,
@@ -83,8 +83,10 @@ impl<'d> StatementCalls<'d> {
     /// As [`Database::execute_cypher_shared_with`]. A statement cancelled or
     /// out of time while it waits for an earlier change made nothing; one
     /// that ends while its change is being proved leaves the change, whose
-    /// proof goes on. A cancellation thrown while the statement waits for the
-    /// database itself is heard once it has it, before anything is made.
+    /// proof goes on, and one that ends before a view holds the definition it
+    /// put in force leaves the definition: neither is to be run again. A
+    /// cancellation thrown while the statement waits for the database itself
+    /// is heard once it has it, before anything is made.
     pub fn execute_admitted(
         &self,
         query: &str,
@@ -109,6 +111,10 @@ impl<'d> StatementCalls<'d> {
         match left {
             None => Ok(AdmittedRun::Done(ran)),
             Some(HandedBack::UnappliedTerm(params)) => Ok(AdmittedRun::AdmitAgain(params)),
+            Some(HandedBack::InView(in_view)) => {
+                in_view.outwait(None)?;
+                Ok(AdmittedRun::Done(ran))
+            }
             Some(HandedBack::Parked(parked)) => {
                 let (rows, write_stats, _) = self.carry_on(parked, Within::Deadline)?;
                 Ok(AdmittedRun::Done(CypherResult { rows, write_stats }))
@@ -151,6 +157,15 @@ impl<'d> StatementCalls<'d> {
         };
         match started {
             StatementInTransaction::Ran(rows) => Ok(rows),
+            StatementInTransaction::InView {
+                in_view,
+                rows,
+                state,
+                taken,
+            } => match in_view.outwait(None) {
+                Ok(()) => taken.finish(rows, state.map(|state| *state)),
+                Err(failed) => Err(taken.fail(failed)),
+            },
             StatementInTransaction::Parked { parked, taken } => {
                 // Its transaction ends with a wait that fails, whether or not
                 // the database can be had again.
@@ -190,6 +205,7 @@ impl<'d> StatementCalls<'d> {
             },
             |database, turn| database.commit_at_turn(id, options, until, turn),
         )
+        .map(Committed::when_in_view)
     }
 
     /// [`Database::rollback_transaction_with`].
@@ -272,6 +288,10 @@ impl<'d> StatementCalls<'d> {
             })?;
             match left {
                 None => return Ok(ran),
+                Some(HandedBack::InView(in_view)) => {
+                    in_view.outwait(None)?;
+                    return Ok(ran);
+                }
                 Some(HandedBack::Parked(next)) => parked = next,
                 Some(HandedBack::UnappliedTerm(_)) => {
                     return Err(DatabaseError::Other(

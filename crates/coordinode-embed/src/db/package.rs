@@ -32,7 +32,7 @@ use coordinode_storage::engine::transaction::Transaction;
 
 use super::catalog::{check_label_declaration, refused, resolve_edge_identity, unchanged_label};
 use super::schema_calls::SchemaCalls;
-use super::{Database, DatabaseError};
+use super::{Database, DatabaseError, ViewHolding};
 
 /// The most declarations one package may carry. A larger one is refused
 /// before any work, never split into several commits.
@@ -165,16 +165,30 @@ pub struct SchemaPublication {
     /// Every declared object, labels first, then edge types, then
     /// constraints, each in declaration order.
     pub objects: Vec<PublishedObject>,
+    /// The commit every object stands as reported from: the publication's
+    /// own, or the last that changed one of them when it changed nothing.
+    in_force_ts: Option<u64>,
 }
 
-/// Where a published label definition or constraint is after a wait.
+/// Where a published definition or constraint is after a wait.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Readiness {
-    /// It is in force over the stored data.
+    /// It is in force over the stored data, and the next operation here can
+    /// use it.
     Ready,
     /// The proof of the definition, or the build of the constraint's index,
     /// is still running; the rules in force before still are.
     Pending,
+    /// In force over the stored data since the commit at `after_ts`, which a
+    /// new view here may not hold yet: a commit below it is still landing.
+    /// An operation bounded by `after_ts` (`ReadConcern::after_ts`,
+    /// `TransactionOptions::after_ts`) waits for that view and can use it;
+    /// one without the bound may read the state before it. Asking again
+    /// tells when no bound is needed. No work of its own is left.
+    InForce {
+        /// The timestamp to bound an operation by.
+        after_ts: u64,
+    },
     /// The proof or build ended without putting it in force: a candidate
     /// definition is withdrawn with the rules in force before kept, a
     /// constraint withdrawn with its index. Nothing else the package
@@ -182,16 +196,15 @@ pub enum Readiness {
     Failed(String),
 }
 
-/// The readiness of a publication's label definitions and constraints after
-/// a wait.
+/// The readiness of a publication's objects after a wait.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaReadiness {
-    /// Each label and constraint of the publication, in its order.
+    /// Each object of the publication, in its order.
     pub objects: Vec<(CatalogObject, String, Readiness)>,
 }
 
 impl SchemaReadiness {
-    /// Whether every one is in force.
+    /// Whether every one is in force and can be used.
     pub fn all_ready(&self) -> bool {
         self.objects
             .iter()
@@ -296,6 +309,8 @@ pub(super) struct Published {
     pub(super) labels: Vec<LabelSchema>,
     /// The edge type definitions its own commit published.
     pub(super) edge_types: Vec<EdgeTypeSchema>,
+    /// The commit all of it stands from, for the views chosen next.
+    pub(super) in_view: Option<ViewHolding>,
 }
 
 /// What one attempt of a publication came to.
@@ -806,18 +821,22 @@ impl Database {
             if self.write_concern.journal == coordinode_core::txn::write_concern::Journal::Journal {
                 self.engine.sync_applied()?;
             }
+            let in_force_ts = self.last_changed_at(&objects)?;
             return Ok(Published {
                 report: SchemaPublication {
                     committed: false,
                     objects,
+                    in_force_ts,
                 },
                 labels,
                 edge_types,
+                in_view: in_force_ts.map(|at| self.view_holding(at)),
             });
         }
-        if let Err(refused) = self.commit_catalog_txn(txn) {
-            return Err(self.name_refusing_node(refused, &labels));
-        }
+        let in_force_ts = match self.commit_catalog_txn(txn) {
+            Ok(committed) => committed.map(|ts| ts.as_raw()),
+            Err(refused) => return Err(self.name_refusing_node(refused, &labels)),
+        };
         for def in published {
             let generation = def.generation;
             self.index_registry
@@ -846,17 +865,69 @@ impl Database {
             report: SchemaPublication {
                 committed: true,
                 objects,
+                in_force_ts,
             },
             labels,
             edge_types,
+            in_view: in_force_ts.map(|at| self.view_holding(at)),
         })
     }
 
-    /// Wait up to `wait` for every label definition and constraint
-    /// `publication` reports to be in force: a candidate definition proved
-    /// over the stored nodes, a constraint's index built. Waiting cancels
-    /// nothing: work outwaited goes on, and a failed one leaves every other
-    /// published object in place.
+    /// The last commit that changed the definition of one of `objects`, a
+    /// constraint being part of its label's.
+    fn last_changed_at(&self, objects: &[PublishedObject]) -> Result<Option<u64>, DatabaseError> {
+        let store = LocalSchemaStore::new(&self.engine);
+        let mut last = None;
+        for object in objects {
+            let changed = if object.object == CatalogObject::EdgeType {
+                store.edge_type_changed_at(&object.name)
+            } else {
+                store.label_changed_at(object.label.as_deref().unwrap_or(&object.name))
+            };
+            last = last.max(changed.map_err(ExecutionError::from)?);
+        }
+        Ok(last)
+    }
+
+    /// The commit `publication` stands from, for the views chosen next.
+    pub(super) fn publication_in_view(
+        &self,
+        publication: &SchemaPublication,
+    ) -> Option<ViewHolding> {
+        publication.in_force_ts.map(|at| self.view_holding(at))
+    }
+
+    /// The commit in which the certification or index build `operation` put
+    /// what it proved in force, for the views chosen next; `None` for one
+    /// that put nothing in force, or has no record any more.
+    pub(super) fn put_in_force_by(
+        &self,
+        operation: GenerationId,
+    ) -> Result<Option<ViewHolding>, DatabaseError> {
+        use coordinode_modality::{BuildState, IndexStore as _};
+        let indexes = coordinode_modality::LocalIndexStore::new(&self.engine);
+        let certified = indexes
+            .load_certification(operation)
+            .map_err(ExecutionError::from)?
+            .map(|(record, at)| (record.state, at));
+        let ended = match certified {
+            Some(ended) => Some(ended),
+            None => indexes
+                .load_build(operation)
+                .map_err(ExecutionError::from)?
+                .map(|(record, at)| (record.state, at)),
+        };
+        Ok(ended
+            .filter(|(state, _)| *state == BuildState::Published)
+            .map(|(_, at)| self.view_holding(at)))
+    }
+
+    /// Wait up to `wait` for every definition and constraint `publication`
+    /// reports to be in force and usable by the next operation: a candidate
+    /// definition proved over the stored nodes, a constraint's index built,
+    /// and no earlier commit still in flight that keeps new reads below them.
+    /// Waiting cancels nothing: work outwaited goes on, and a failed one
+    /// leaves every other published object in place.
     ///
     /// # Errors
     ///
@@ -870,27 +941,29 @@ impl Database {
     }
 
     /// Where every definition and constraint `publication` reports stands,
-    /// its operations having come to `outcomes`.
+    /// its operations having come to `outcomes` and its own commit, unless a
+    /// view holds it, being the one at `unseen`.
     pub(super) fn readiness_after(
         &self,
         publication: &SchemaPublication,
         outcomes: Vec<(GenerationId, Readiness)>,
+        unseen: Option<u64>,
     ) -> Result<SchemaReadiness, DatabaseError> {
         let outcomes: rustc_hash::FxHashMap<GenerationId, Readiness> =
             outcomes.into_iter().collect();
         use coordinode_modality::IndexStore as _;
         let indexes = coordinode_modality::LocalIndexStore::new(&self.engine);
-        let mut objects = Vec::new();
-        for o in publication
-            .objects
-            .iter()
-            .filter(|o| o.object != CatalogObject::EdgeType)
-        {
+        let mut objects = Vec::with_capacity(publication.objects.len());
+        for o in &publication.objects {
             let readiness = match (o.state, o.operation) {
-                (Some(ConstraintState::Active), _) | (_, None) => Readiness::Ready,
+                (Some(ConstraintState::Active), _) | (_, None) => match unseen {
+                    None => Readiness::Ready,
+                    Some(after_ts) => Readiness::InForce { after_ts },
+                },
                 (_, Some(operation)) => match outcomes.get(&operation) {
                     None | Some(Readiness::Pending) => Readiness::Pending,
                     Some(Readiness::Ready) => Readiness::Ready,
+                    Some(&Readiness::InForce { after_ts }) => Readiness::InForce { after_ts },
                     // A certification proves several labels and refuses
                     // each on its own: its record tells which it refused.
                     Some(Readiness::Failed(why)) => {
@@ -899,10 +972,14 @@ impl Database {
                             .load_certification(operation)
                             .map_err(ExecutionError::from)?
                         {
-                            Some((record, _)) => match record.refusal_of(label) {
+                            Some((record, at)) => match record.refusal_of(label) {
                                 Some(refusal) => Readiness::Failed(refusal.to_string()),
                                 None if record.labels.iter().any(|l| l == label) => {
-                                    Readiness::Ready
+                                    if self.view_holding(at).is_met() {
+                                        Readiness::Ready
+                                    } else {
+                                        Readiness::InForce { after_ts: at }
+                                    }
                                 }
                                 None => Readiness::Failed(why.clone()),
                             },
@@ -918,7 +995,8 @@ impl Database {
 
     /// Wait up to `wait`, for all of them together, for the background
     /// schema operations `operations` (label certifications and index
-    /// builds) to end, and report each: `Ready` once its object is in force.
+    /// builds) to end, and report each: `Ready` once its object is in force
+    /// and the next operation can use it.
     /// An operation nothing records is reported failed. Waiting cancels
     /// nothing.
     ///

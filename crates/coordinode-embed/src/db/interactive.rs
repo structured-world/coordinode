@@ -29,8 +29,8 @@ use coordinode_storage::engine::transaction::TransactionState;
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
 use super::{
-    Database, DatabaseError, HandBack, HandedBack, ParkedStatement, QuerySession, Row,
-    StatementCalls, StatementOptions, TxnMode,
+    Database, DatabaseError, HandBack, HandedBack, InView, ParkedStatement, QuerySession, Row,
+    StatementCalls, StatementOptions, TxnMode, ViewHolding,
 };
 use crate::operation::{IntentDigest, OperationDescriptor};
 
@@ -596,6 +596,7 @@ impl Registry {
                 .state
                 .ok_or_else(|| DatabaseError::Other("transaction context vanished".into()))?,
             chain: context.chain,
+            read_concern: context.read_concern,
             write_concern: context.write_concern,
             operation: context.operation,
         }))
@@ -689,6 +690,14 @@ pub(super) enum StatementInTransaction {
     /// Commands before it are not finished: nothing of it ran, and it holds
     /// this turn. Only for [`TurnWait::AtCaller`].
     Queued(Arc<Registry>, u64),
+    /// It ran, and its rows are given once a view holds the definition they
+    /// report in force; its transaction still taken for it.
+    InView {
+        in_view: InView,
+        rows: Vec<Row>,
+        state: Option<Box<TransactionState>>,
+        taken: TakenTransaction,
+    },
     /// It waits, its transaction still taken for it.
     Parked {
         parked: Box<ParkedStatement>,
@@ -724,10 +733,32 @@ impl TakenTransaction {
     }
 }
 
+/// A committed transaction, before its caller is told.
+pub(super) struct Committed {
+    receipt: coordinode_core::txn::transaction::CommitReceipt,
+    /// The wait until a view holds the definitions it published, if any.
+    in_view: Option<InView>,
+}
+
+impl Committed {
+    /// The receipt, once a view holds the definitions the transaction
+    /// published or the command's time ends. Its commit stands either way, so
+    /// the receipt is given either way: a read bounded by it holds them.
+    pub(super) fn when_in_view(self) -> coordinode_core::txn::transaction::CommitReceipt {
+        if let Some(in_view) = &self.in_view
+            && let Err(ended) = in_view.outwait(None)
+        {
+            tracing::debug!(%ended, "a commit is answered before a view holds its definitions");
+        }
+        self.receipt
+    }
+}
+
 /// A context removed to commit it.
 struct Finished {
     state: TransactionState,
     chain: IntentDigest,
+    read_concern: ReadConcernLevel,
     write_concern: WriteConcern,
     operation: Option<OperationDescriptor>,
 }
@@ -1094,6 +1125,12 @@ impl Database {
                 },
             )
             .map_err(failed)?;
+        let taken = || TakenTransaction {
+            registry: Arc::clone(&self.interactive),
+            id,
+            chain,
+            max_bytes: self.max_interactive_txn_bytes,
+        };
         match left {
             None => self
                 .interactive
@@ -1101,12 +1138,13 @@ impl Database {
                 .map(StatementInTransaction::Ran),
             Some(HandedBack::Parked(parked)) => Ok(StatementInTransaction::Parked {
                 parked,
-                taken: TakenTransaction {
-                    registry: Arc::clone(&self.interactive),
-                    id,
-                    chain,
-                    max_bytes: self.max_interactive_txn_bytes,
-                },
+                taken: taken(),
+            }),
+            Some(HandedBack::InView(in_view)) => Ok(StatementInTransaction::InView {
+                in_view,
+                rows,
+                state: out_state.map(Box::new),
+                taken: taken(),
             }),
             // Only a statement that commits itself is admitted again.
             Some(HandedBack::UnappliedTerm(_)) => Err(failed(DatabaseError::Other(
@@ -1158,7 +1196,11 @@ impl Database {
 
     /// Commit `id`'s transaction as `options` say: once every command that
     /// reached it before has run, acting for its caller and carrying out its
-    /// operation, or the one it was started under.
+    /// operation, or the one it was started under. One that published
+    /// definitions is answered once the next operation can use them, or its
+    /// time has run out: with the receipt either way. The receipt says that
+    /// it committed, not that a view holds the definitions; an operation
+    /// bounded by it waits for one that does.
     ///
     /// # Errors
     ///
@@ -1178,6 +1220,7 @@ impl Database {
             .deadline
             .and_then(|left| std::time::Instant::now().checked_add(left));
         self.commit_at_turn(id, options, until, None)
+            .map(Committed::when_in_view)
     }
 
     /// Commit `id`, whose operation is checked, by `until`, at the turn it was
@@ -1188,7 +1231,7 @@ impl Database {
         options: &CommitOptions<'_>,
         until: Option<Instant>,
         handed: Option<u64>,
-    ) -> Result<coordinode_core::txn::transaction::CommitReceipt, DatabaseError> {
+    ) -> Result<Committed, DatabaseError> {
         let actor = host_actor(options.actor);
         let Some(finished) = self.interactive.take(&id, &actor, handed, None)? else {
             // A commit repeated after its reply was lost: the context is gone
@@ -1230,10 +1273,11 @@ impl Database {
         operation: Option<&OperationDescriptor>,
         expect: &[ExpectedVersion],
         wait: CommitWait<'_>,
-    ) -> Result<coordinode_core::txn::transaction::CommitReceipt, DatabaseError> {
+    ) -> Result<Committed, DatabaseError> {
         let Finished {
             mut state,
             chain,
+            read_concern,
             write_concern,
             operation: _,
         } = finished;
@@ -1282,6 +1326,7 @@ impl Database {
             id_gen: Some(&self.proposal_id_gen),
         };
         let rows_stay = txn.has_landed_rows();
+        let defines = txn.has_schema_changes();
         let outcome = txn.commit(&commit_ctx).map_err(|e| {
             let refused = self.commit_error(id, e);
             if rows_stay {
@@ -1299,9 +1344,19 @@ impl Database {
                 "transaction {id} committed without a commit timestamp"
             ))
         })?;
-        Ok(coordinode_core::txn::transaction::CommitReceipt {
-            commit_ts,
-            applied_index: outcome.applied_index,
+        let in_view = defines
+            .then(|| ViewHolding::of(&self.engine, commit_ts.as_raw(), read_concern.is_durable()))
+            .filter(|holding| !holding.is_met())
+            .map(|holding| {
+                let left = super::statement_budget(u64::MAX, wait.until, wait.cancel.cloned());
+                InView::new(holding, left)
+            });
+        Ok(Committed {
+            receipt: coordinode_core::txn::transaction::CommitReceipt {
+                commit_ts,
+                applied_index: outcome.applied_index,
+            },
+            in_view,
         })
     }
 
@@ -1558,6 +1613,7 @@ impl Database {
                 Finished {
                     state,
                     chain: context.chain,
+                    read_concern: context.read_concern,
                     write_concern: context.write_concern,
                     operation: context.operation,
                 },
@@ -1572,17 +1628,20 @@ impl Database {
         // Outside the registry's lock: a commit waits on consensus.
         for (id, finished) in commits {
             let operation = finished.operation;
-            let result = self.commit_finished(
-                id,
-                finished,
-                operation.as_ref(),
-                &[],
-                CommitWait {
-                    overlap: None,
-                    until: None,
-                    cancel: None,
-                },
-            );
+            let result = self
+                .commit_finished(
+                    id,
+                    finished,
+                    operation.as_ref(),
+                    &[],
+                    CommitWait {
+                        overlap: None,
+                        until: None,
+                        cancel: None,
+                    },
+                )
+                // Nobody is told of it, so nobody waits for its view.
+                .map(|committed| committed.receipt);
             if let Err(e) = &result {
                 tracing::warn!(transaction = %id, error = %e, "commit at idle expiry failed");
             }

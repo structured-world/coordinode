@@ -64,7 +64,7 @@ pub mod vector_worker;
 pub use coordinode_core::txn::transaction::CommitReceipt;
 pub use coordinode_query::executor::runner::CatalogObject;
 pub use db::{
-    AccessChange, AccessRefusal, ActingContext, AdmittedRun, AfterCommitDispatchReport,
+    AccessChange, AccessRefusal, ActingContext, AdmittedRun, AfterCommitDispatchReport, Answered,
     CallPurpose, CatalogOptions, ConstraintDeclaration, DEFAULT_VECTOR_BUILD_WAIT, Database,
     DatabaseError, Disposition, EdgeTypeDeclaration, GranteeName, Intent, LabelConstraint,
     LabelDeclaration, LentFor, MAX_SCHEMA_PACKAGE_DECLARATIONS, MissingRight, NamespaceRole,

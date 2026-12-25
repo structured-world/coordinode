@@ -410,8 +410,13 @@ impl PgBackend {
             })?;
         let rows = loop {
             let ran = crate::services::blocking(|| {
-                crate::services::write_by(database, deadline)?
-                    .execute_admitted_sql(&prepared, deadline)
+                let ran = crate::services::write_by(database, deadline)?
+                    .execute_admitted_sql(&prepared, deadline)?;
+                // The database is unlocked again: the wait holds up nobody.
+                Ok(match ran {
+                    AdmittedRun::Done(rows) => AdmittedRun::Done(rows.when_in_view(deadline)?),
+                    AdmittedRun::AdmitAgain(()) => AdmittedRun::AdmitAgain(()),
+                })
             })
             .map_err(refused)?;
             match ran {

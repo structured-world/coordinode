@@ -20,7 +20,10 @@ use coordinode_query::planner::logical::{LogicalOp, LogicalPlan};
 
 use super::package::{Declarations, Existing};
 use super::schema_calls::SchemaCalls;
-use super::{AdmittedRun, Database, DatabaseError, HandBack, QuerySession, Statement, TxnMode};
+use super::{
+    AdmittedRun, Answered, Database, DatabaseError, HandBack, QuerySession, Statement, TxnMode,
+    ViewHolding,
+};
 
 /// A constraint to create, as `CREATE CONSTRAINT` declares one.
 #[derive(Debug, Clone, PartialEq)]
@@ -129,13 +132,14 @@ impl Database {
     }
 
     /// The definition of `name` that its proof `operation`, come to
-    /// `outcome`, put in force; `None` while it is still being proved.
+    /// `outcome`, put in force, and the commit that did; `None` while it is
+    /// still being proved.
     pub(super) fn concluded_definition(
         &self,
         name: &str,
         operation: GenerationId,
         outcome: Option<coordinode_query::index::IndexBuildOutcome>,
-    ) -> Result<Option<LabelSchema>, DatabaseError> {
+    ) -> Result<Option<(LabelSchema, ViewHolding)>, DatabaseError> {
         use coordinode_query::index::{BuildError, IndexBuildOutcome};
         match outcome {
             Some(IndexBuildOutcome::Published { .. }) => {
@@ -163,7 +167,7 @@ impl Database {
                     .load_label_written_by(name, concluded)
                     .map_err(ExecutionError::from)?
                     .ok_or_else(|| broken("its certification's commit declared no revision"))
-                    .map(Some)
+                    .map(|in_force| Some((in_force, self.view_holding(concluded))))
             }
             Some(IndexBuildOutcome::Failed(BuildError::Other(reason))) => {
                 Err(ExecutionError::SchemaViolation(reason).into())
@@ -184,6 +188,12 @@ impl Database {
             // the facts in force before still in force.
             None => Ok(None),
         }
+    }
+
+    /// The commit at `commit_ts`, for the views the database's own settings
+    /// choose.
+    pub(super) fn view_holding(&self, commit_ts: u64) -> ViewHolding {
+        ViewHolding::of(&self.engine, commit_ts, self.read_concern.is_durable())
     }
 
     /// Define edge type `schema`. An edge type that already has a
@@ -233,13 +243,15 @@ impl Database {
     /// edges do not fit it as in [`Self::define_edge_type`], or the catalog
     /// could not be written.
     pub fn create_edge_type_schema(&self, schema: EdgeTypeSchema) -> Result<u64, DatabaseError> {
-        let published = SchemaCalls::on(self).publish(
+        let calls = SchemaCalls::on(self);
+        let published = calls.publish(
             &Declarations {
                 edge_types: vec![(schema, Existing::Replace)],
                 ..Declarations::default()
             },
             None,
         )?;
+        calls.await_in_view(&published.in_view)?;
         Ok(only_revision(&published.report))
     }
 
@@ -312,7 +324,9 @@ impl Database {
     /// # Errors
     ///
     /// As [`Self::create_constraint`]; [`DatabaseError::AccessRefused`] for a
-    /// principal lacking the right it needs.
+    /// principal lacking the right it needs. After [`DatabaseError::Budget`]
+    /// the constraint may stand: the time may end once it was published,
+    /// before the next operation could rely on it.
     pub fn create_constraint_with(
         &self,
         declaration: ConstraintDeclaration,
@@ -325,7 +339,8 @@ impl Database {
 
     /// [`Self::create_constraint_with`] for a caller that admitted the change
     /// and can admit it again, as [`Self::execute_admitted_cypher`] runs a
-    /// statement.
+    /// statement. The answer is given once the next operation can rely on the
+    /// constraint ([`Answered::when_in_view`]).
     ///
     /// # Errors
     ///
@@ -334,16 +349,19 @@ impl Database {
         &self,
         declaration: ConstraintDeclaration,
         options: &CatalogOptions,
-    ) -> Result<AdmittedRun<LabelConstraint>, DatabaseError> {
-        let mut unapplied = None;
+    ) -> Result<AdmittedRun<Answered<LabelConstraint>>, DatabaseError> {
+        let (mut unapplied, mut in_view) = (None, None);
         let rows = self.run_catalog_statement(
             options,
             create_operation(declaration),
-            HandBack::UnappliedTerm(&mut unapplied),
+            HandBack::Locked {
+                unapplied: &mut unapplied,
+                in_view: &mut in_view,
+            },
         )?;
         Ok(match unapplied {
             Some(_) => AdmittedRun::AdmitAgain(()),
-            None => AdmittedRun::Done(self.created_constraint(&rows)?),
+            None => AdmittedRun::Done(Answered::new(self.created_constraint(&rows)?, in_view)),
         })
     }
 
@@ -387,7 +405,8 @@ impl Database {
     /// # Errors
     ///
     /// As [`Self::drop_constraint`]; [`DatabaseError::AccessRefused`] for a
-    /// principal lacking the right it needs.
+    /// principal lacking the right it needs. After [`DatabaseError::Budget`]
+    /// the constraint may be gone, as a created one may stand.
     pub fn drop_constraint_with(
         &self,
         name: &str,
@@ -409,16 +428,19 @@ impl Database {
         name: &str,
         if_exists: bool,
         options: &CatalogOptions,
-    ) -> Result<AdmittedRun<bool>, DatabaseError> {
-        let mut unapplied = None;
+    ) -> Result<AdmittedRun<Answered<bool>>, DatabaseError> {
+        let (mut unapplied, mut in_view) = (None, None);
         let rows = self.run_catalog_statement(
             options,
             drop_operation(name, if_exists),
-            HandBack::UnappliedTerm(&mut unapplied),
+            HandBack::Locked {
+                unapplied: &mut unapplied,
+                in_view: &mut in_view,
+            },
         )?;
         Ok(match unapplied {
             Some(_) => AdmittedRun::AdmitAgain(()),
-            None => AdmittedRun::Done(dropped(&rows)),
+            None => AdmittedRun::Done(Answered::new(dropped(&rows), in_view)),
         })
     }
 

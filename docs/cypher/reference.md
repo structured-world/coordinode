@@ -993,6 +993,11 @@ must have exactly that type: a float is not an `INTEGER`.
   constraint the definition contradicts, or one still validating, with
   `FAILED_PRECONDITION`, reason `CATALOG_CHANGE_REFUSED` (SQLSTATE `55000`).
   The metadata of the first two carries `object` and `name`.
+- **Usable once answered.** A schema statement that reports its definition in
+  force answers once the next statement can use it. An earlier write still
+  committing in the namespace is waited out within the statement's deadline;
+  one that runs out there fails with `DEADLINE_EXCEEDED`, and the definition
+  stands.
 - **Schema API.** `coordinode.v2.graph.SchemaService` creates, drops and lists
   the same constraints (`CreateConstraint`, `DropConstraint`,
   `ListConstraints`, or `/v2/graph/schema/constraints` over REST); each one

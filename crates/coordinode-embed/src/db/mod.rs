@@ -422,7 +422,7 @@ enum Attempt {
     Waits(Box<StoppedAtWait>),
     /// It proposed nothing and may run again once this member, leading in
     /// this term, has applied what the leaders before it committed. Only for
-    /// a run that hands such a statement back ([`HandBack::UnappliedTerm`],
+    /// a run that hands such a statement back ([`HandBack::Locked`],
     /// [`HandBack::Waits`]).
     UnappliedTerm(u64),
 }
@@ -447,11 +447,17 @@ enum HandBack<'h> {
     /// [first step](coordinode_query::executor::runner::StatementStep::First),
     /// when it stops before work the step does not bound.
     FirstStep(&'h mut Option<Box<StatementRest>>),
-    /// The parameters of a statement that must wait until this member has
-    /// applied what the leaders before it committed: it proposed nothing.
-    UnappliedTerm(&'h mut Option<Parameters>),
-    /// Every wait of a statement that may be long: the one above, and those
-    /// of a change of the catalog.
+    /// To a caller that shares the database behind a lock.
+    Locked {
+        /// The parameters of a statement that must wait until this member has
+        /// applied what the leaders before it committed: it proposed nothing.
+        unapplied: &'h mut Option<Parameters>,
+        /// The wait before the answer of a statement that ran: until a view
+        /// holds the definition it reports in force.
+        in_view: &'h mut Option<InView>,
+    },
+    /// Every wait of a statement that may be long: those above, and those of
+    /// a change of the catalog.
     Waits {
         /// What the statement's last wait ended with; `None` for its first
         /// run.
@@ -463,8 +469,11 @@ enum HandBack<'h> {
 /// What a run given [`HandBack::Waits`] left to its caller.
 enum HandedBack {
     /// The parameters of a statement to be admitted again, as
-    /// [`HandBack::UnappliedTerm`] leaves them.
+    /// [`HandBack::Locked`] leaves them.
     UnappliedTerm(Parameters),
+    /// The wait before the answer of a statement that ran, as
+    /// [`HandBack::Locked`] leaves it.
+    InView(InView),
     /// A statement that goes on after a wait.
     Parked(Box<ParkedStatement>),
 }
@@ -2766,7 +2775,9 @@ impl Database {
     ///
     /// SQL is parsed and lowered natively into the same neutral `LogicalPlan`
     /// as Cypher via the [`SqlFrontend`](coordinode_query::sql::SqlFrontend),
-    /// then run through the identical dialect-agnostic execute path.
+    /// then run through the identical dialect-agnostic execute path. A schema
+    /// statement answers, and ends out of time, as
+    /// [`Self::execute_cypher_shared_with`] says.
     pub fn execute_sql(&mut self, query: &str) -> Result<Vec<Row>, DatabaseError> {
         let deadline = self.statement_deadline(Instant::now(), None, None);
         let prepared = self.prepare_sql(query)?;
@@ -2798,7 +2809,9 @@ impl Database {
     }
 
     /// Run `statement` for a server that admitted it: it ends at `deadline`,
-    /// whatever the database's own statement timeout.
+    /// whatever the database's own statement timeout. The rows of one that
+    /// changed the schema are given once the next statement can use it
+    /// ([`Answered::when_in_view`]).
     ///
     /// # Errors
     ///
@@ -2808,12 +2821,19 @@ impl Database {
         &mut self,
         statement: &PreparedSql,
         deadline: Option<Instant>,
-    ) -> Result<AdmittedRun<Vec<Row>>, DatabaseError> {
-        let mut unapplied = None;
-        let rows = self.run_sql(statement, deadline, HandBack::UnappliedTerm(&mut unapplied))?;
+    ) -> Result<AdmittedRun<Answered<Vec<Row>>>, DatabaseError> {
+        let (mut unapplied, mut in_view) = (None, None);
+        let rows = self.run_sql(
+            statement,
+            deadline,
+            HandBack::Locked {
+                unapplied: &mut unapplied,
+                in_view: &mut in_view,
+            },
+        )?;
         Ok(match unapplied {
             Some(_) => AdmittedRun::AdmitAgain(()),
-            None => AdmittedRun::Done(rows),
+            None => AdmittedRun::Done(Answered::new(rows, in_view)),
         })
     }
 
@@ -3723,6 +3743,18 @@ impl Database {
     /// [`Self::execute_cypher_shared`] with every per-statement setting in
     /// `options`: what a server runs a client session's statement with, so
     /// the session's settings apply to its own statements alone.
+    ///
+    /// A statement that reports a definition in force answers once the next
+    /// one can use it, unless its read concern waits for nothing
+    /// (`Readiness::Immediate`): then a read bounded by its commit timestamp
+    /// tells whether it can.
+    ///
+    /// # Errors
+    ///
+    /// Why the statement was refused or failed. [`DatabaseError::Budget`]
+    /// does not mean that a schema statement changed nothing: one whose time
+    /// ends, or that is cancelled, after its definition was published leaves
+    /// it published.
     pub fn execute_cypher_shared_with(
         &self,
         query: &str,
@@ -4488,9 +4520,7 @@ impl Database {
         };
         let (catalog_waits_at_caller, ended) = match &mut hand_back {
             HandBack::Waits { ended, .. } => (true, ended.take()),
-            HandBack::Nothing | HandBack::FirstStep(_) | HandBack::UnappliedTerm(_) => {
-                (false, None)
-            }
+            HandBack::Nothing | HandBack::FirstStep(_) | HandBack::Locked { .. } => (false, None),
         };
         let run = StatementRun {
             plan: &plan,
@@ -4501,10 +4531,7 @@ impl Database {
             causal_after_ts,
             reexecutable: std::cell::Cell::new(reexecutable),
             first_step,
-            waits_at_caller: matches!(
-                hand_back,
-                HandBack::UnappliedTerm(_) | HandBack::Waits { .. }
-            ),
+            waits_at_caller: matches!(hand_back, HandBack::Locked { .. } | HandBack::Waits { .. }),
             catalog_waits_at_caller,
             ended,
         };
@@ -4561,7 +4588,7 @@ impl Database {
             }
             Attempt::UnappliedTerm(term) => {
                 match (hand_back, waits_until) {
-                    (HandBack::UnappliedTerm(slot), _) => *slot = Some(params),
+                    (HandBack::Locked { unapplied, .. }, _) => *unapplied = Some(params),
                     // Admitted again, it would start its waits over.
                     (HandBack::Waits { slot, .. }, Some(until)) => {
                         *slot = Some(HandedBack::Parked(Box::new(ParkedStatement {
@@ -4614,6 +4641,24 @@ impl Database {
         // for interactive statements: their writes are not yet committed.
         if had_mutations && !interactive {
             self.drive_after_commit_inline();
+        }
+
+        // An answer reporting a definition in force is given once the
+        // session's next view holds it. A session that waits for nothing has
+        // the receipt its next read is bounded by.
+        if let Some(commit_ts) = write_stats.in_force_ts
+            && session.causal.readiness == coordinode_core::txn::read_concern::Readiness::Await
+        {
+            let durable = session.read_concern.is_durable();
+            let holding = ViewHolding::of(&self.engine, commit_ts, durable);
+            if !holding.is_met() {
+                let wait = InView::new(holding, Arc::clone(&session.budget));
+                match hand_back {
+                    HandBack::Nothing | HandBack::FirstStep(_) => wait.outwait(None)?,
+                    HandBack::Locked { in_view, .. } => *in_view = Some(wait),
+                    HandBack::Waits { slot, .. } => *slot = Some(HandedBack::InView(wait)),
+                }
+            }
         }
 
         Ok((results, write_stats, out_state))
@@ -4790,22 +4835,11 @@ impl Database {
         use coordinode_core::txn::read_concern::Readiness;
 
         let durable = session.read_concern.is_durable();
-        let scope = self.engine.view_scope();
-        // Only a member applying a log can lack the proof.
-        let (blocked, unproved) = (
-            self.causal_blocked(commit_ts, durable),
-            self.engine.is_unsettled_at(commit_ts, scope),
-        );
+        let holding = ViewHolding::of(&self.engine, commit_ts, durable);
         if session.causal.readiness == Readiness::Immediate {
-            return Ok(!(blocked || unproved));
+            return Ok(holding.is_met());
         }
-        if blocked {
-            wait_in_budget(self.causal_bound_met(commit_ts, durable), &session.budget)?;
-        }
-        if unproved {
-            let proved = self.engine.pending_commits().whole_above(commit_ts, scope);
-            wait_in_budget(proved, &session.budget)?;
-        }
+        holding.outwait(&session.budget, None)?;
         Ok(true)
     }
 
@@ -5756,7 +5790,7 @@ impl Database {
             }
             return Err(refused);
         }
-        self.commit_catalog_txn(txn)
+        self.commit_catalog_txn(txn).map(|_| ())
     }
 
     /// A transaction for one catalog change, held to the memory limit a
@@ -5772,11 +5806,12 @@ impl Database {
         txn
     }
 
-    /// Commit catalog change `txn` through the write pipeline.
+    /// Commit catalog change `txn` through the write pipeline. Returns when
+    /// it committed.
     fn commit_catalog_txn(
         &self,
         mut txn: coordinode_storage::engine::transaction::Transaction<'_>,
-    ) -> Result<(), DatabaseError> {
+    ) -> Result<Option<Timestamp>, DatabaseError> {
         let wc = self.write_concern;
         let commit_ctx = coordinode_storage::engine::transaction::CommitContext {
             write_concern: &wc,
@@ -5789,9 +5824,10 @@ impl Database {
         txn.wait_for_overlapping_commits(
             coordinode_query::executor::runner::CATALOG_ADMISSION_WAIT,
         );
-        txn.commit(&commit_ctx)
+        let outcome = txn
+            .commit(&commit_ctx)
             .map_err(coordinode_query::executor::runner::catalog_commit_error)?;
-        Ok(())
+        Ok(outcome.commit_ts)
     }
 
     /// Create a vector (HNSW) index on a label's vector property.
@@ -6720,6 +6756,7 @@ mod schema_calls;
 mod schema_use_tests;
 mod state_cut;
 mod statement_calls;
+mod view_holding;
 #[cfg(feature = "tenancy")]
 pub use access::{CatalogScope, DeploymentAdmin, GrantView, RoleView};
 pub use after_commit::{AfterCommitDispatchReport, TriggerDispatchConfig};
@@ -6768,6 +6805,8 @@ pub use projection::{ProjectionProgress, ProjectionTransaction};
 pub use schema_calls::{LentFor, SchemaCalls};
 pub use state_cut::{CutBatch, CutHistory, CutPage, CutResume, CutRows, CutScope, StateCut};
 pub use statement_calls::StatementCalls;
+pub use view_holding::Answered;
+use view_holding::{InView, ViewHolding};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

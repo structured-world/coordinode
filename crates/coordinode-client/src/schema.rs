@@ -100,7 +100,9 @@ pub struct PublishedObject {
     /// in force already. Inspect it later, from any connection, with
     /// [`crate::CoordinodeClient::await_schema`].
     pub operation: Option<u64>,
-    /// Where the object stood when the call answered.
+    /// Where the object stood when the call answered. `Ready` is told with
+    /// [`Publication::receipt`]: an operation bounded by it, as every later
+    /// one of this client is, can use the object.
     pub readiness: SchemaReadinessState,
     /// Why its work failed, for [`SchemaReadinessState::Failed`]; empty
     /// otherwise.
@@ -146,14 +148,16 @@ impl Publication {
         }
     }
 
-    /// Whether every object was in force when the call answered.
+    /// Whether every object was in force when the call answered: the client's
+    /// next statement or transaction can use them.
     pub fn is_ready(&self) -> bool {
         self.objects
             .iter()
             .all(|object| object.readiness == SchemaReadinessState::Ready)
     }
 
-    /// The objects whose background work was still running.
+    /// The objects whose background work was still running, each with its
+    /// `operation`.
     pub fn pending(&self) -> impl Iterator<Item = &PublishedObject> {
         self.objects
             .iter()

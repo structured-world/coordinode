@@ -908,26 +908,24 @@ fn published_to_proto(o: &PublishedObject) -> schema::PublishedSchemaObject {
     }
 }
 
-/// Where `o` stands in `readiness`. An edge type has no background work: it
-/// is in force once published.
+/// Where `o` stands in `readiness`, in an answer that carries a causal
+/// receipt taken after it: an object in force that a new view may not hold
+/// yet is READY, since that receipt covers its commit.
 fn readiness_of(
     o: &PublishedObject,
     readiness: &coordinode_embed::SchemaReadiness,
 ) -> (schema::SchemaReadinessState, String) {
     use schema::SchemaReadinessState as S;
-    if o.object == CatalogObject::EdgeType {
-        return (S::Ready, String::new());
-    }
     match readiness
         .objects
         .iter()
         .find(|(object, name, _)| *object == o.object && *name == o.name)
         .map(|(_, _, state)| state)
     {
-        Some(Readiness::Ready) => (S::Ready, String::new()),
+        Some(Readiness::Ready | Readiness::InForce { .. }) => (S::Ready, String::new()),
         Some(Readiness::Pending) => (S::Pending, String::new()),
         Some(Readiness::Failed(why)) => (S::Failed, why.clone()),
-        // Every published object but an edge type is reported.
+        // Every published object is reported.
         None => (S::Pending, String::new()),
     }
 }
@@ -1291,7 +1289,11 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
                 .map(|(operation, readiness)| {
                     let (state, failure) = match readiness {
                         Readiness::Ready => (S::Ready, String::new()),
-                        Readiness::Pending => (S::Pending, String::new()),
+                        // The answer carries no receipt to bound the next
+                        // operation by, so READY is said once it needs none.
+                        Readiness::Pending | Readiness::InForce { .. } => {
+                            (S::Pending, String::new())
+                        }
                         Readiness::Failed(why) => (S::Failed, why),
                     };
                     schema::OperationReadiness {
@@ -1405,13 +1407,16 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
             let ran = super::blocking(|| {
                 // Shared: the call may wait for the build, and the database
                 // serves everyone else meanwhile.
-                let db = super::read_by(&database, deadline)?;
-                let created = match db.create_admitted_constraint(declaration.clone(), &options)? {
-                    AdmittedRun::Done(created) => created,
+                let ran = super::read_by(&database, deadline)?
+                    .create_admitted_constraint(declaration.clone(), &options)?;
+                let created = match ran {
+                    // The database is unlocked again: the wait holds up nobody.
+                    AdmittedRun::Done(created) => created.when_in_view(deadline)?,
                     AdmittedRun::AdmitAgain(()) => return Ok(AdmittedRun::AdmitAgain(())),
                 };
                 let build = match created.operation {
-                    Some(operation) => db.index_build(operation, Duration::ZERO)?,
+                    Some(operation) => super::read_by(&database, deadline)?
+                        .index_build(operation, Duration::ZERO)?,
                     None => None,
                 };
                 Ok(AdmittedRun::Done(constraint_to_proto(
@@ -1442,11 +1447,18 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         loop {
             self.await_write_authority(deadline).await?;
             let ran = super::blocking(|| {
-                super::write_by(&database, deadline)?.drop_admitted_constraint(
+                let ran = super::write_by(&database, deadline)?.drop_admitted_constraint(
                     &req.name,
                     req.if_exists,
                     &options,
-                )
+                )?;
+                // The database is unlocked again: the wait holds up nobody.
+                Ok(match ran {
+                    AdmittedRun::Done(dropped) => {
+                        AdmittedRun::Done(dropped.when_in_view(deadline)?)
+                    }
+                    AdmittedRun::AdmitAgain(()) => AdmittedRun::AdmitAgain(()),
+                })
             })
             .map_err(db_error_to_status)?;
             if let AdmittedRun::Done(_) = ran {
@@ -1803,6 +1815,10 @@ mod tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod package_tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod client_session_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

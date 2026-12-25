@@ -1,6 +1,7 @@
 //! Schema calls that may wait: a publication for the fold of an earlier
 //! change it overlaps, a definition for its proof, an awaited package for its
-//! builds. The database is taken for each step and given back for each wait,
+//! builds, and an answer that a definition is in force until a view holds it.
+//! The database is taken for each step and given back for each wait,
 //! so one shared behind a lock serves everyone else, a caller that needs it
 //! exclusively included, for as long as the wait takes.
 
@@ -19,7 +20,7 @@ use super::catalog::{CatalogOptions, check_label_declaration};
 use super::package::{Attempt, Declarations, Existing, Published};
 use super::{
     Database, DatabaseError, PublishOptions, Readiness, SchemaPackage, SchemaPublication,
-    SchemaReadiness,
+    SchemaReadiness, ViewHolding,
 };
 
 /// What a schema call takes the database for.
@@ -81,7 +82,9 @@ where
         self
     }
 
-    /// [`Database::publish_schema_with`].
+    /// [`Database::publish_schema_with`]. Answers once the publication
+    /// committed: whether its objects can be used is
+    /// [`Self::await_schema`]'s to say.
     ///
     /// # Errors
     ///
@@ -104,8 +107,9 @@ where
     /// # Errors
     ///
     /// As there and as [`Self::publish_schema`]. [`DatabaseError::Budget`]
-    /// also for a call that ended while its published definition was being
-    /// proved: the definition stands, and the proof goes on.
+    /// also for a call that ended after its definition was published, while
+    /// it was being proved or before the next operation could use it: the
+    /// definition stands, the proof goes on, and nothing is to be repeated.
     pub fn define_label(
         &self,
         schema: LabelSchema,
@@ -115,12 +119,14 @@ where
     }
 
     /// [`Database::define_edge_type_with`], answering with the definition this
-    /// call's commit published: never one a later change made of it, nor one
-    /// a read of the catalog may not show yet.
+    /// call's commit published, once the next operation can use it: never one
+    /// a later change made of it.
     ///
     /// # Errors
     ///
-    /// As there and as [`Self::publish_schema`].
+    /// As there and as [`Self::publish_schema`]. [`DatabaseError::Budget`]
+    /// also for a call that ended after its definition was published, before
+    /// the next operation could use it: the definition stands.
     pub fn define_edge_type(
         &self,
         schema: EdgeTypeSchema,
@@ -135,6 +141,7 @@ where
             },
             None,
         )?;
+        self.await_in_view(&published.in_view)?;
         published
             .edge_types
             .into_iter()
@@ -159,8 +166,15 @@ where
             .filter(|o| o.state != Some(ConstraintState::Active))
             .filter_map(|o| o.operation)
             .collect();
-        let outcomes = self.await_operations(&waited, wait)?;
-        (self.lend)(LentFor::Answer)?.readiness_after(publication, outcomes)
+        // One end for all of it.
+        let end = self.end_of(wait)?;
+        let outcomes = self.operations_by(&waited, end)?;
+        let holding = (self.lend)(LentFor::Answer)?.publication_in_view(publication);
+        let unseen = match holding {
+            Some(holding) if !holding.met_by(&self.budget(), end)? => Some(holding.commit_ts()),
+            _ => None,
+        };
+        (self.lend)(LentFor::Answer)?.readiness_after(publication, outcomes, unseen)
     }
 
     /// [`Database::await_operations`], for no longer than the call lasts.
@@ -174,11 +188,23 @@ where
         operations: &[GenerationId],
         wait: Duration,
     ) -> Result<Vec<(GenerationId, Readiness)>, DatabaseError> {
-        // One end for every operation waited for.
+        self.operations_by(operations, self.end_of(wait)?)
+    }
+
+    /// The end of a wait of up to `wait`, no later than the call's own.
+    fn end_of(&self, wait: Duration) -> Result<Instant, DatabaseError> {
         let left = self
             .deadline
             .map(|end| end.saturating_duration_since(Instant::now()));
-        let end = super::wait_end(wait, left)?;
+        super::wait_end(wait, left)
+    }
+
+    /// [`Self::await_operations`] up to `end`, for all of them together.
+    fn operations_by(
+        &self,
+        operations: &[GenerationId],
+        end: Instant,
+    ) -> Result<Vec<(GenerationId, Readiness)>, DatabaseError> {
         let builds = (self.lend)(LentFor::Answer)?.index_builds.clone();
         let mut out = Vec::with_capacity(operations.len());
         let mut any_published = false;
@@ -208,10 +234,34 @@ where
             };
             out.push((operation, readiness));
         }
-        // Background work commits unsynced; an answer naming it in force
-        // waits for one sync covering every such commit.
-        if any_published {
-            (self.lend)(LentFor::Answer)?.sync_concluded()?;
+        if out.iter().all(|(_, state)| *state == Readiness::Pending) {
+            return Ok(out);
+        }
+        let mut in_force = Vec::new();
+        {
+            let database = (self.lend)(LentFor::Answer)?;
+            // One that failed too: a certification that refused some of its
+            // labels put the others in force.
+            for (operation, state) in &mut out {
+                if *state != Readiness::Pending
+                    && let Some(holding) = database.put_in_force_by(*operation)?
+                {
+                    in_force.push((state, holding));
+                }
+            }
+            // Background work commits unsynced; an answer naming it in force
+            // waits for one sync covering every such commit.
+            if any_published || !in_force.is_empty() {
+                database.sync_concluded()?;
+            }
+        }
+        let budget = self.budget();
+        for (state, holding) in in_force {
+            if !holding.met_by(&budget, end)? && *state == Readiness::Ready {
+                *state = Readiness::InForce {
+                    after_ts: holding.commit_ts(),
+                };
+            }
         }
         Ok(out)
     }
@@ -265,7 +315,8 @@ where
     /// transaction's commit refuses this one instead. A definition equal to
     /// the current one changes nothing: no revision, no commit, no pass over
     /// the label's nodes. Returns the definition this publication put in
-    /// force, or the candidate it published when that is still being proved.
+    /// force, once the next operation can use it, or the candidate it
+    /// published when that is still being proved.
     pub(super) fn publish_label_definition(
         &self,
         actor: Option<ActingContext>,
@@ -278,7 +329,12 @@ where
         // One end for all the call waits for: the fold of an earlier change
         // it overlaps, then its own proof.
         let until = self.no_later(builds.statement_deadline()?);
-        let Published { report, labels, .. } = self.publish(
+        let Published {
+            report,
+            labels,
+            in_view,
+            ..
+        } = self.publish(
             &Declarations {
                 actor,
                 labels: vec![(schema, existing)],
@@ -290,15 +346,38 @@ where
         // proof; the call waits for it as a statement waits for a build.
         if let Some(operation) = report.objects.first().and_then(|o| o.operation) {
             let outcome = builds.wait_until(operation, Some(until), self.cancelled())?;
-            let database = (self.lend)(LentFor::Answer)?;
-            if let Some(in_force) = database.concluded_definition(&name, operation, outcome)? {
+            let concluded =
+                (self.lend)(LentFor::Answer)?.concluded_definition(&name, operation, outcome)?;
+            if let Some((in_force, holding)) = concluded {
+                self.await_in_view(&Some(holding))?;
                 return Ok(in_force);
             }
+        } else {
+            self.await_in_view(&in_view)?;
         }
         labels
             .into_iter()
             .next()
             .ok_or_else(|| left_no_definition("label", &name))
+    }
+
+    /// Wait until the next view holds the commit an answer reports a
+    /// definition in force from, as long as the call lasts. The database is
+    /// not held meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError::Budget`] when the call ends first.
+    pub(super) fn await_in_view(&self, holding: &Option<ViewHolding>) -> Result<(), DatabaseError> {
+        match holding {
+            Some(holding) => holding.outwait(&self.budget(), None),
+            None => Ok(()),
+        }
+    }
+
+    /// The call's own end, as a wait takes it; no memory limit of its own.
+    fn budget(&self) -> std::sync::Arc<coordinode_core::budget::QueryBudget> {
+        super::statement_budget(u64::MAX, self.deadline, self.cancel.clone())
     }
 
     /// Resolves once the call is cancelled, when it can be.

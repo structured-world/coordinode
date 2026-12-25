@@ -574,6 +574,31 @@ impl<'a> LocalSchemaStore<'a> {
         self.definition_bound_by(name, binding)
     }
 
+    /// The commit that last changed the definition of label `name`; zero when
+    /// it is not known, `None` for a name nothing binds.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure.
+    pub fn label_changed_at(&self, name: &str) -> StoreResult<Option<u64>> {
+        Ok(self
+            .engine
+            .record_condition(Partition::Schema, &encode_label_current_revision_key(name))?)
+    }
+
+    /// The commit that last changed the definition of edge type `name`, as
+    /// [`Self::label_changed_at`].
+    ///
+    /// # Errors
+    ///
+    /// A storage failure.
+    pub fn edge_type_changed_at(&self, name: &str) -> StoreResult<Option<u64>> {
+        Ok(self.engine.record_condition(
+            Partition::Schema,
+            &encode_edge_type_current_revision_key(name),
+        )?)
+    }
+
     /// The definition `binding` of `name` names, whether or not it is the
     /// current one: `None` for a binding that declares nothing.
     fn definition_bound_by(

@@ -1266,6 +1266,12 @@ pub struct WriteStats {
     /// below by it.
     /// `None` when the caller that ran the statement did not record it.
     pub read_ts: Option<u64>,
+    /// The latest commit that put a definition this statement's answer
+    /// reports in force: its own, the end of its proof or index build, or,
+    /// for a definition already in place, the one that made it. A view below
+    /// it may not show the definition. `None` for a statement that reports
+    /// none, one whose work still goes on included.
+    pub in_force_ts: Option<u64>,
 }
 
 impl WriteStats {
@@ -3976,12 +3982,13 @@ impl<'a> ExecutionContext<'a> {
     /// through this statement's commit path, outside the statement
     /// transaction: DDL whose record is written on the condition of its
     /// version, so two concurrent changes cannot both build on one state.
+    /// Returns when it committed, where commits carry a timestamp.
     pub fn commit_catalog_change<E>(
         &mut self,
         stage: impl FnOnce(
             &mut coordinode_storage::engine::transaction::Transaction<'_>,
         ) -> Result<(), E>,
-    ) -> Result<(), ExecutionError>
+    ) -> Result<Option<Timestamp>, ExecutionError>
     where
         ExecutionError: From<E>,
     {
@@ -3997,7 +4004,7 @@ impl<'a> ExecutionContext<'a> {
         stage: impl FnOnce(
             &mut coordinode_storage::engine::transaction::Transaction<'_>,
         ) -> Result<(), E>,
-    ) -> Result<(), ExecutionError>
+    ) -> Result<Option<Timestamp>, ExecutionError>
     where
         ExecutionError: From<E>,
     {
@@ -4038,6 +4045,20 @@ impl<'a> ExecutionContext<'a> {
         if let Some(index) = outcome.applied_index {
             self.write_stats.applied_index = self.write_stats.applied_index.max(Some(index));
         }
+        Ok(outcome.commit_ts)
+    }
+
+    /// Note that the answer reports in force a definition the commit at
+    /// `commit_ts` put there ([`WriteStats::in_force_ts`]).
+    fn report_in_force(&mut self, commit_ts: Option<u64>) {
+        self.write_stats.in_force_ts = self.write_stats.in_force_ts.max(commit_ts);
+    }
+
+    /// [`Self::report_in_force`] for the definition of `label` as it stands.
+    fn report_label_in_force(&mut self, label: &str) -> Result<(), ExecutionError> {
+        let changed =
+            coordinode_modality::LocalSchemaStore::new(self.engine).label_changed_at(label)?;
+        self.report_in_force(changed);
         Ok(())
     }
 
@@ -5445,6 +5466,7 @@ impl<'a> ExecutionContext<'a> {
         // Asked before the commit drains the buffers, which is the only
         // moment the answer exists.
         let wrote = !self.txn.write_buffer_is_empty() || self.txn.has_pending_merges();
+        let defines = self.txn.has_schema_changes();
         // The wait for the write's acknowledgement spends what is left of
         // the statement's time; a statement already out of it hands nothing
         // over.
@@ -5504,6 +5526,9 @@ impl<'a> ExecutionContext<'a> {
         // against it would be refused for a reason nobody could explain.
         if wrote {
             self.write_stats.commit_ts = outcome.commit_ts.map(|ts| ts.as_raw());
+        }
+        if defines {
+            self.report_in_force(outcome.commit_ts.map(|ts| ts.as_raw()));
         }
         Ok(outcome.commit_ts)
     }
@@ -24679,7 +24704,9 @@ fn execute_alter_label_history(
             store.save_label_txn(txn, &schema)
         });
         ctx.forget_label_schema(label);
-        committed?;
+        ctx.report_in_force(committed?.map(|ts| ts.as_raw()));
+    } else {
+        ctx.report_label_in_force(label)?;
     }
 
     // The stored history moves node by node, a page of nodes per commit.
@@ -24870,6 +24897,7 @@ fn execute_alter_node_type_implies(
         });
         ctx.forget_label_schema(label);
         if let Some(current) = unchanged {
+            ctx.report_label_in_force(label)?;
             ctx.sync_for_answer()?;
             return Ok(vec![implication_row(
                 label.to_string(),
@@ -24879,8 +24907,8 @@ fn execute_alter_node_type_implies(
             )]);
         }
         match (committed, staged) {
-            (Ok(()), Some(staged)) => break staged,
-            (Ok(()), None) => {
+            (Ok(_), Some(staged)) => break staged,
+            (Ok(_), None) => {
                 return Err(ExecutionError::Unsupported(
                     "the implication change staged no certification".into(),
                 ));
@@ -24934,9 +24962,26 @@ fn answer_proved_change(
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
     ctx.forget_label_schema(proved.label());
+    let operation = proved.in_force_by();
     let row = proved.row()?;
+    if let Some(operation) = operation {
+        report_certified(operation, ctx)?;
+    }
     ctx.sync_for_answer()?;
     Ok(vec![row])
+}
+
+/// Note that the answer reports in force what the certification `operation`
+/// put there.
+fn report_certified(
+    operation: crate::index::GenerationId,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    use coordinode_modality::IndexStore as _;
+    let concluded =
+        coordinode_modality::LocalIndexStore::new(ctx.engine).load_certification(operation)?;
+    ctx.report_in_force(concluded.map(|(_, at)| at));
+    Ok(())
 }
 
 /// The labels type `label` carries through one of `before` (what it implies
@@ -27139,6 +27184,9 @@ fn execute_create_constraint(
                 "operation".to_string(),
                 owned_build_operation(&existing.name, ctx),
             );
+            if existing.state == ConstraintState::Active {
+                ctx.report_label_in_force(&holder)?;
+            }
             // Read as "created" like the answer of the statement that was.
             ctx.sync_for_answer()?;
             return Ok(vec![row]);
@@ -27156,6 +27204,9 @@ fn execute_create_constraint(
                 "operation".to_string(),
                 owned_build_operation(&existing.name, ctx),
             );
+            if existing.state == ConstraintState::Active {
+                ctx.report_label_in_force(label)?;
+            }
             ctx.sync_for_answer()?;
             return Ok(vec![row]);
         }
@@ -27250,6 +27301,11 @@ fn execute_create_constraint(
 
     if matches!(waited, BuildWait::Published(_)) {
         published.state = ConstraintState::Active;
+        // The build's end and the activation are one commit.
+        use coordinode_modality::IndexStore as _;
+        let ended =
+            coordinode_modality::LocalIndexStore::new(ctx.engine).load_build(def.generation)?;
+        ctx.report_in_force(ended.map(|(_, at)| at));
     }
     let mut row = constraint_row(&published, label, ("created", true));
     insert_build(&mut row, &def, waited);
@@ -27335,6 +27391,7 @@ fn create_proved_constraint(
         Some(IndexBuildOutcome::Published { .. }) => {
             published.state = ConstraintState::Active;
             row_operation = Value::Null;
+            report_certified(operation, ctx)?;
         }
         Some(IndexBuildOutcome::Failed(BuildError::Other(reason))) => {
             return Err(ExecutionError::SchemaViolation(format!(
@@ -27517,7 +27574,7 @@ fn execute_drop_constraint(
         Ok(())
     });
     ctx.forget_label_schema(&label);
-    dropped?;
+    ctx.report_in_force(dropped?.map(|ts| ts.as_raw()));
     if let Some((def, _)) = &index
         && let Some(registry) = ctx.btree_index_registry
     {
