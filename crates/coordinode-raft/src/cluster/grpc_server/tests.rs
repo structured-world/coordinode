@@ -132,62 +132,81 @@ fn uncommitted_client_entries_meet_the_client_ceiling_and_committed_ones_do_not(
         .expect("a committed one is taken from the reserve");
 }
 
-/// Entries a member let in go into its log: what the log's file grows by to
-/// take them is what they were admitted for, with nothing else running.
-/// Bug prevented: only the entries' own bytes were admitted, while the file
-/// also asks for the space a file system may allocate past them, so an entry
-/// let in met the limit in the log's writer.
-#[tokio::test]
-async fn an_entry_let_in_goes_into_the_log() {
+/// Offer a member an entry of `entry_bytes` with `room` bytes left under its
+/// limit, its log holding one entry of `before` bytes already when given,
+/// written and synced. Refused for lack of room, it is not in the log;
+/// let in, it goes into the log inside the limit. Returns whether it was let
+/// in.
+async fn offer(before: Option<usize>, entry_bytes: usize, room: u64) -> bool {
     use openraft::storage::{IOFlushed, RaftLogStorage as _};
     use openraft::type_config::TypeConfigExt as _;
 
-    // (what the log holds before, the entry let in, the room left)
-    for (what, before, entry_bytes, room) in [
-        ("the first entry of a segment", None, 1 << 10, 32 << 10),
-        (
-            "within the segment's allowance",
-            Some(1 << 10),
-            16 << 10,
-            24 << 10,
-        ),
-        (
-            "a segment past its first allowance",
-            Some(128 << 10),
-            128 << 10,
-            160 << 10,
-        ),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = engine(dir.path(), Some(256 << 20));
-        let footprint = Arc::clone(engine.space().footprints().get("default").unwrap());
-        let mut log = crate::storage::LogStore::open(Arc::clone(&engine)).unwrap();
-        let mut next = 1;
-        if let Some(bytes) = before {
-            let (tx, rx) = TypeConfig::oneshot();
-            log.append([client_entry(next, bytes)], IOFlushed::signal(tx))
-                .await
-                .unwrap();
-            rx.await.unwrap().expect("room for all of it");
-            next += 1;
-        }
-
-        let charged = footprint.charged();
-        let limit = footprint.committed() + room;
-        footprint.set_limit(limit, room);
-        let entry = client_entry(next, entry_bytes);
-        let _rooms = reserve_entries(engine.space(), &append(vec![entry.clone()], Some(next)))
-            .unwrap_or_else(|e| panic!("{what}: let in: {e}"));
-        let admitted = footprint.admitted();
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine(dir.path(), Some(256 << 20));
+    let footprint = Arc::clone(engine.space().footprints().get("default").unwrap());
+    let mut log = crate::storage::LogStore::open(Arc::clone(&engine)).unwrap();
+    let mut next = 1;
+    if let Some(bytes) = before {
         let (tx, rx) = TypeConfig::oneshot();
-        log.append([entry], IOFlushed::signal(tx)).await.unwrap();
-        let written = rx.await.unwrap();
-        assert!(
-            written.is_ok(),
-            "{what}: charged {charged}, room {room}, admitted {admitted}, then refused with \
-             charged {} of {limit}: {written:?}",
-            footprint.charged()
-        );
-        assert!(footprint.charged() <= limit, "{what}: past the limit");
+        log.append([client_entry(next, bytes)], IOFlushed::signal(tx))
+            .await
+            .unwrap();
+        rx.await.unwrap().expect("room for all of it");
+        next += 1;
     }
+
+    // Taken after the sync: what the log's file keeps charged ahead of its
+    // length by now is in it.
+    let charged = footprint.charged();
+    let limit = footprint.committed() + room;
+    footprint.set_limit(limit, room);
+    let entry = client_entry(next, entry_bytes);
+    let rooms = match reserve_entries(engine.space(), &append(vec![entry.clone()], Some(next))) {
+        Ok(rooms) => rooms,
+        Err(refused) => {
+            assert_eq!(refused.code(), tonic::Code::Unavailable, "{refused}");
+            return false;
+        }
+    };
+    let admitted = footprint.admitted();
+    let (tx, rx) = TypeConfig::oneshot();
+    log.append([entry], IOFlushed::signal(tx)).await.unwrap();
+    let written = rx.await.unwrap();
+    assert!(
+        written.is_ok(),
+        "charged {charged}, room {room}, admitted {admitted}, then refused with charged {} of \
+         {limit}: {written:?}",
+        footprint.charged()
+    );
+    assert!(footprint.charged() <= limit, "past the limit");
+    drop(rooms);
+    true
+}
+
+/// The first entry of a segment, with room for it and not for the space the
+/// file system may allocate past it, is refused before the consensus takes
+/// it or is written.
+/// Bug prevented: only the entry's own bytes were admitted, so an entry let
+/// in met the limit in the log's writer.
+#[tokio::test]
+async fn the_first_entry_of_a_segment_is_refused_early_or_written() {
+    offer(None, 1 << 10, 32 << 10).await;
+}
+
+/// An entry that takes its segment past the space charged ahead of it, with
+/// room for its own bytes and not for the space charged ahead anew, is
+/// refused before the consensus takes it or is written.
+/// Bug prevented: as for the first entry of a segment.
+#[tokio::test]
+async fn an_entry_past_a_segments_allowance_is_refused_early_or_written() {
+    offer(Some(128 << 10), 128 << 10, 160 << 10).await;
+}
+
+/// An entry with room for itself and all its segment may be charged ahead,
+/// whatever the sync before it gave back, is let in and written.
+/// Bug prevented: a check that refuses what fits.
+#[tokio::test]
+async fn an_entry_with_room_for_its_segments_growth_is_written() {
+    // 16 KiB and its framing, with 64 KiB ahead of a segment this short.
+    assert!(offer(Some(1 << 10), 16 << 10, 256 << 10).await, "refused");
 }

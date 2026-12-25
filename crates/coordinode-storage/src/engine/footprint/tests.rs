@@ -631,61 +631,71 @@ fn growth_beside_a_growing_manifest_leaves_the_room_it_needs_now() {
     }
 }
 
-/// A compaction growing its file and a write being admitted at once, in both
-/// orders: whichever is judged second sees the other, so the write that was
-/// let in finds its room.
-/// Bug prevented: each was judged by what it read of the other before, both
-/// were let in, and the admitted write met the limit while it was written.
-#[test]
-fn a_write_admitted_beside_a_growing_compaction_finds_its_room() {
-    const COMPACTED: u64 = 50 * UNIT;
-    const WRITTEN: u64 = 20 * UNIT;
-    for admitted_first in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        // Room for either, not for both.
-        let footprint = opened(dir.path(), 64 * UNIT);
-        let table = footprint.file(&dir.path().join("table"));
-        let (tell, told) = std::sync::mpsc::channel();
-        let grow = {
-            let table = Arc::clone(&table);
-            move || {
-                let _compacting = MaintenanceScope::enter();
-                table.grow_to(COMPACTED).is_ok()
-            }
-        };
-        let (grown, admission) = if admitted_first {
-            // The write is judged before the growth and holds after it.
-            footprint.on_next_admitting(move || tell.send(grow()).unwrap());
-            let admission = footprint.admit(WRITTEN, Admit::Recovery);
-            (told.recv().unwrap(), admission)
-        } else {
-            // The growth is judged before the write and charged after it.
-            let (tell, told) = std::sync::mpsc::channel();
-            let admitting = Arc::clone(&footprint);
-            footprint.on_next_taking(move || {
-                tell.send(admitting.admit(WRITTEN, Admit::Recovery))
-                    .unwrap();
-            });
-            let grown = grow();
-            (grown, told.recv().unwrap())
-        };
+/// What the compaction of the two tests below grows its table by, and what
+/// their write is admitted for: 64 units have room for either, not for both.
+const COMPACTED: u64 = 50 * UNIT;
+const WRITTEN: u64 = 20 * UNIT;
 
-        let held = footprint.committed();
-        assert!(
-            grown || admission.is_ok(),
-            "admitted first {admitted_first}: neither was let in"
-        );
-        if admission.is_ok() {
-            let log = footprint.file(&dir.path().join("log"));
-            let written = log.grow_to(WRITTEN);
-            assert!(
-                written.is_ok(),
-                "admitted first {admitted_first}: the write was let in with the compaction \
-                 grown={grown}, {held} held of {}: {written:?}",
-                footprint.limit()
-            );
-        }
+/// A growth of a compaction's table to [`COMPACTED`]: whether it was let in.
+fn compaction(footprint: &Arc<Footprint>, dir: &Path) -> impl FnOnce() -> bool + Send + 'static {
+    let table = footprint.file(&dir.join("table"));
+    move || {
+        let _compacting = MaintenanceScope::enter();
+        table.grow_to(COMPACTED).is_ok()
     }
+}
+
+/// Of a compaction's growth and a write's admission judged at once, one was
+/// let in, inside the limit; a write let in is then written.
+fn assert_one_holds(
+    footprint: &Arc<Footprint>,
+    dir: &Path,
+    grown: bool,
+    admission: Result<Admission, StorageError>,
+) {
+    let (held, limit) = (footprint.committed(), footprint.limit());
+    assert!(
+        grown != admission.is_ok() && held <= limit,
+        "compaction let in: {grown}, write let in: {admission:?}, {held} held of {limit}"
+    );
+    if admission.is_ok() {
+        let written = footprint.file(&dir.join("log")).grow_to(WRITTEN);
+        assert!(written.is_ok(), "the write let in: {written:?}");
+    }
+}
+
+/// A compaction grows its table between the check of a write's admission and
+/// its hold: one of the two is let in.
+/// Bug prevented: the write was judged by the bytes charged before the
+/// growth, both were let in, and the write met the limit while it was written.
+#[test]
+fn a_write_admitted_as_a_compaction_grows_does_not_share_its_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let footprint = opened(dir.path(), 64 * UNIT);
+    let grow = compaction(&footprint, dir.path());
+    let (tell, told) = std::sync::mpsc::channel();
+    footprint.on_next_admitting(move || tell.send(grow()).unwrap());
+    let admission = footprint.admit(WRITTEN, Admit::Recovery);
+    assert_one_holds(&footprint, dir.path(), told.recv().unwrap(), admission);
+}
+
+/// A write is admitted between the check of a compaction's growth and its
+/// charge: one of the two is let in.
+/// Bug prevented: the growth was judged by what was admitted before the
+/// write, both were let in, and the write met the limit while it was written.
+#[test]
+fn a_compaction_growing_as_a_write_is_admitted_does_not_take_its_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let footprint = opened(dir.path(), 64 * UNIT);
+    let grow = compaction(&footprint, dir.path());
+    let (tell, told) = std::sync::mpsc::channel();
+    let admitting = Arc::clone(&footprint);
+    footprint.on_next_taking(move || {
+        tell.send(admitting.admit(WRITTEN, Admit::Recovery))
+            .unwrap();
+    });
+    let grown = grow();
+    assert_one_holds(&footprint, dir.path(), grown, told.recv().unwrap());
 }
 
 /// A store opened holding more than its limit opens: the limit is pending.

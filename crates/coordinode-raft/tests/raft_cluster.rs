@@ -565,82 +565,192 @@ async fn a_client_write_waits_for_follower_room_and_then_commits() {
     assert!(result.is_ok(), "test timed out");
 }
 
-/// A follower that lets an entry in with no room for the space its log's file
-/// takes ahead of it stays in the group: its consensus runs on, it takes the
-/// entry once room comes back, and its files never pass the limit.
-/// Bug prevented: the log's writer was refused the room, wrote nothing, and
-/// still stopped the log for good, and with it the member.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_follower_short_of_room_for_its_log_catches_up() {
+/// Tells of each write a member refused for lack of room, by the bytes it
+/// asked for: the event the refusal itself is logged with.
+struct Refusals(tokio::sync::mpsc::UnboundedSender<u64>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Refusals {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        #[derive(Default)]
+        struct Refusal {
+            write: bool,
+            bytes: u64,
+        }
+        impl tracing::field::Visit for Refusal {
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                if field.name() == "bytes" {
+                    self.bytes = value;
+                }
+            }
+            fn record_debug(
+                &mut self,
+                field: &tracing::field::Field,
+                value: &dyn core::fmt::Debug,
+            ) {
+                if field.name() == "message" {
+                    self.write = format!("{value:?}") == "footprint refused a write";
+                }
+            }
+        }
+        let mut refusal = Refusal::default();
+        event.record(&mut refusal);
+        if refusal.write {
+            // The test may be over.
+            self.0.send(refusal.bytes).unwrap_or_default();
+        }
+    }
+}
+
+/// What a follower short of room did with an entry sent to it.
+#[derive(Debug, PartialEq, Eq)]
+enum Offered {
+    /// Refused it before its consensus took it.
+    Refused,
+    /// Took it, inside its limit.
+    Took,
+}
+
+/// Commit one entry of 128 KiB with a follower left `room` bytes, see what
+/// the follower does with it, then give it room and see that same member
+/// catch up and follow the next write. Until room comes back it runs on, and
+/// having refused the entry its log does not move.
+async fn a_follower_left(room: u64) -> Offered {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
     const LIMIT: u64 = 256 << 20;
     const ENTRY: usize = 128 << 10;
-    // The entry fits, the entry with the allowance past it does not.
-    const ROOM: u64 = 160 << 10;
-    let result = tokio::time::timeout(Duration::from_secs(60), async {
-        let (n1, n2, n3, _, _, _) = bootstrap_3_node_limited(LIMIT).await;
-        let pipeline = Arc::new(n1.node.pipeline());
-        let ids = ProposalIdGenerator::with_base(13u64 << 48);
-        // The group's own work: a follower takes it from its reserve.
-        let proposal = |key: &[u8], bytes: usize| RaftProposal {
-            id: ids.next(),
-            mutations: unit![Mutation::Put {
-                partition: PartitionId::Node,
-                key: key.to_vec(),
-                value: vec![7u8; bytes],
-            }],
-            commit_ts: Timestamp::from_raw(0),
-            start_ts: Timestamp::from_raw(0),
-            bypass_rate_limiter: true,
+    let (tell, mut refusals) = tokio::sync::mpsc::unbounded_channel();
+    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(Refusals(tell)))
+        .expect("each test runs in a process of its own");
+
+    let (n1, n2, n3, _, _, _) = bootstrap_3_node_limited(LIMIT).await;
+    let pipeline = Arc::new(n1.node.pipeline());
+    let ids = ProposalIdGenerator::with_base(13u64 << 48);
+    // The group's own work: a follower takes it from its reserve.
+    let proposal = |key: &[u8], bytes: usize| RaftProposal {
+        id: ids.next(),
+        mutations: unit![Mutation::Put {
+            partition: PartitionId::Node,
+            key: key.to_vec(),
+            value: vec![7u8; bytes],
+        }],
+        commit_ts: Timestamp::from_raw(0),
+        start_ts: Timestamp::from_raw(0),
+        bypass_rate_limiter: true,
+    };
+    pipeline
+        .propose_and_wait(&proposal(b"node:1:before", 1))
+        .expect("a write while there is room");
+    for node in [&n2, &n3] {
+        assert!(await_replicated(&node.engine, b"node:1:before", &[7u8]).await);
+    }
+
+    let footprint = n2.engine.footprints().get("default").expect("a limit");
+    let limit = footprint.committed() + room;
+    footprint.set_limit(limit, room);
+    let through = n2.node.raft().metrics().borrow_watched().last_log_index;
+    pipeline
+        .propose_and_wait(&proposal(b"node:1:large", ENTRY))
+        .expect("the leader and the other follower are a majority");
+
+    // The one entry of this size there is, met by the only member short of
+    // room for it: it is refused, or it is in the log and applied, or the
+    // member stopped on it.
+    let stands = || n2.node.raft().metrics().borrow_watched().clone();
+    let offered = {
+        let stopped = async {
+            n2.node
+                .raft()
+                .wait(None)
+                .metrics(|m| m.running_state.is_err(), "the member stopped")
+                .await
         };
-        pipeline
-            .propose_and_wait(&proposal(b"node:1:before", 1))
-            .expect("a write while there is room");
-        for node in [&n2, &n3] {
-            assert!(await_replicated(&node.engine, b"node:1:before", &[7u8]).await);
+        let refused = async {
+            while let Some(bytes) = refusals.recv().await {
+                if bytes >= ENTRY as u64 {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = stopped => {
+                let m = stands();
+                panic!(
+                    "the member stopped: {:?}; charged {} of {limit}, log {through:?} -> {:?}",
+                    m.running_state,
+                    footprint.charged(),
+                    m.last_log_index,
+                );
+            }
+            () = refused => Offered::Refused,
+            taken = await_replicated(&n2.engine, b"node:1:large", &[7u8; ENTRY]) => {
+                assert!(taken, "neither refused nor taken: {:?}", stands());
+                Offered::Took
+            }
         }
-
-        let footprint = n2.engine.footprints().get("default").expect("a limit");
-        let limit = footprint.committed() + ROOM;
-        footprint.set_limit(limit, ROOM);
-        let through = n2.node.raft().metrics().borrow_watched().last_log_index;
-        pipeline
-            .propose_and_wait(&proposal(b"node:1:large", ENTRY))
-            .expect("the leader and the other follower are a majority");
-
-        // A member the refusal stops does so once its log's writer met it;
-        // one that goes on shows nothing, so it is given time to stop.
-        let stopped = n2
-            .node
-            .raft()
-            .wait(Some(Duration::from_secs(3)))
-            .metrics(|m| m.running_state.is_err(), "the member stopped")
-            .await;
-        let stands = n2.node.raft().metrics().borrow_watched().clone();
+    };
+    assert!(footprint.charged() <= limit, "past the limit");
+    if offered == Offered::Refused {
+        // The leader sends it again and is refused again: the refusal is not
+        // the last thing the member did.
+        while let Some(bytes) = refusals.recv().await {
+            if bytes >= ENTRY as u64 {
+                break;
+            }
+        }
+        let m = stands();
+        assert!(m.running_state.is_ok(), "{:?}", m.running_state);
+        assert_eq!(m.last_log_index, through, "a refused entry is in the log");
         assert!(
-            stopped.is_err(),
-            "the member stopped: {:?}; charged {} of {limit}, log {through:?} -> {:?}",
-            stands.running_state,
-            footprint.charged(),
-            stands.last_log_index,
+            n2.engine
+                .get(Partition::Node, b"node:1:large")
+                .expect("get")
+                .is_none(),
+            "a refused entry was applied"
         );
-        assert!(footprint.charged() <= limit, "past the limit");
+    }
 
-        footprint.set_limit(LIMIT, 16 << 20);
-        assert!(
-            await_replicated(&n2.engine, b"node:1:large", &[7u8; ENTRY]).await,
-            "the entry reaches the member once it has room"
-        );
-        pipeline
-            .propose_and_wait(&proposal(b"node:1:after", 1))
-            .expect("the group goes on");
-        assert!(await_replicated(&n2.engine, b"node:1:after", &[7u8]).await);
+    footprint.set_limit(LIMIT, 16 << 20);
+    assert!(
+        await_replicated(&n2.engine, b"node:1:large", &[7u8; ENTRY]).await,
+        "the entry reaches the member once it has room"
+    );
+    pipeline
+        .propose_and_wait(&proposal(b"node:1:after", 1))
+        .expect("the group goes on");
+    assert!(await_replicated(&n2.engine, b"node:1:after", &[7u8]).await);
+    assert!(stands().running_state.is_ok(), "the member runs on");
 
-        n1.node.shutdown().await.expect("shutdown 1");
-        n2.node.shutdown().await.expect("shutdown 2");
-        n3.node.shutdown().await.expect("shutdown 3");
-    })
-    .await;
-    assert!(result.is_ok(), "test timed out");
+    n1.node.shutdown().await.expect("shutdown 1");
+    n2.node.shutdown().await.expect("shutdown 2");
+    n3.node.shutdown().await.expect("shutdown 3");
+    offered
+}
+
+/// A follower whose room is less than an entry's own bytes refuses it, stays
+/// in the group and takes the entry once room comes back.
+/// Bug prevented: a member out of room for good, or one that takes an entry
+/// it cannot hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follower_without_room_for_an_entry_takes_it_once_there_is() {
+    let offered = tokio::time::timeout(Duration::from_secs(60), a_follower_left(32 << 10)).await;
+    assert_eq!(offered.expect("test timed out"), Offered::Refused);
+}
+
+/// A follower with room for an entry and not for the space its log's file
+/// may take ahead of it refuses the entry or takes it, and stays in the group
+/// either way.
+/// Bug prevented: the entry was let in, the log's writer was refused the room
+/// ahead, and that stopped the log for good, and with it the member.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follower_with_room_for_an_entry_alone_stays_in_its_group() {
+    let offered = tokio::time::timeout(Duration::from_secs(60), a_follower_left(160 << 10)).await;
+    offered.expect("test timed out");
 }
 
 /// What the members of a group went through, for a failure to tell which of
