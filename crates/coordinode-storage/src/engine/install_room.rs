@@ -189,6 +189,9 @@ impl Deployment {
         if reasons.id.is_none() {
             reasons.id = Some(self.pending_commits().hold_views(|| self.next_seqno()));
             self.install_hold.held.store(true, Ordering::Release);
+            // No bound of the log settles a view while the trees are part one
+            // state and part the other.
+            self.pending_commits().note_settled(0);
         }
     }
 
@@ -225,6 +228,7 @@ impl Deployment {
             // view the replaced trees answer.
             self.pending_commits().release_views(id);
             self.install_hold.held.store(false, Ordering::Release);
+            self.settle_view();
         }
     }
 }

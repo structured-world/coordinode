@@ -9633,6 +9633,13 @@ async fn a_snapshot_carries_the_closed_bound_across_install_and_restart() {
         );
         assert_prefix_ceilings(&back.node, &back.engine, &written, "installed").await;
         let installed = back.engine.closure_frontier();
+        // The group is idle: the installed trees serve that bound itself, no
+        // later one is on its way.
+        assert_eq!(
+            back.engine.settled_view(),
+            Some(installed),
+            "a read has the snapshot's view to stand on"
+        );
         back.node.shutdown().await.expect("stop member 3");
         drop(back);
         let back = open_clocked(3, dirs[2].path(), port, None).await;
@@ -9642,6 +9649,11 @@ async fn a_snapshot_carries_the_closed_bound_across_install_and_restart() {
             back.engine.closure_frontier()
         );
         assert_prefix_ceilings(&back.node, &back.engine, &written, "reopened").await;
+        assert_eq!(
+            back.engine.settled_view(),
+            Some(back.engine.closure_frontier()),
+            "and after a restart"
+        );
         assert!(
             back.oracle.next().as_raw() >= installed,
             "the clock resumes at or above the bound"

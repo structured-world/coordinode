@@ -544,3 +544,239 @@ fn a_latest_read_across_a_replacement_reads_the_copy() {
         "no progress, no second read"
     );
 }
+
+/// A fence whose applies are always paused: marks the store as a member's.
+struct OpenFence;
+
+impl RaftApplyFence for OpenFence {
+    fn with_applies_paused(
+        &self,
+        work: &mut dyn FnMut(&mut RaftApplyState, &[u8]) -> StorageResult<()>,
+    ) -> StorageResult<()> {
+        work(&mut RaftApplyState::new(0), &[])
+    }
+}
+
+/// Apply entry `index` as the state machine does: a node put at `ts`, then
+/// the closure records with the closed bound `below` it carries (0 for none).
+fn apply_put(engine: &StorageEngine, index: u64, ts: u64, value: &[u8], below: u64) {
+    let put = crate::engine::scope::store_unit([Mutation::Put {
+        partition: PartitionId::Node,
+        key: b"node:00:0001".to_vec(),
+        value: value.to_vec(),
+    }]);
+    engine
+        .apply_raft_proposal(&put, ts, index, 0, |_| false)
+        .expect("apply the put");
+    if let Some((records, at)) = engine
+        .closure_record(below, index, false)
+        .expect("plan the closure records")
+    {
+        engine
+            .apply_raft_proposal(&records, at, index, 1, |_| false)
+            .expect("write the closure records");
+    }
+    engine
+        .raise_closure_frontier(below, index)
+        .expect("install the plan");
+}
+
+/// A member whose log closed below the returned bound with entry 1, and whose
+/// node tree a copy standing at `next` then replaced. The bound is below the
+/// moment of the install, which this member's clock names.
+fn member_with_a_replaced_tree(dir: &TempDir, next: u64) -> (StorageEngine, u64) {
+    let (engine, oracle) = open(dir);
+    engine.reset_raft_coverage(0, &[]).expect("establish");
+    engine.register_raft_fence(Arc::new(OpenFence));
+    let ts = oracle.next().as_raw();
+    let bound = ts + 1;
+    apply_put(&engine, 1, ts, b"n", bound);
+    assert_eq!(engine.settled_view(), Some(bound), "closed and served");
+    while oracle.current().as_raw() <= bound {
+        std::thread::yield_now();
+    }
+    engine
+        .install_raft_image(
+            &[Partition::Node],
+            |_| snapshot_rows(),
+            next,
+            b"position",
+            &[],
+            None,
+        )
+        .expect("install");
+    assert!(
+        node_floor(&engine) >= bound,
+        "the scenario needs a tree that refuses the bound"
+    );
+    assert_eq!(engine.settled_view(), None, "no view of both states");
+    (engine, bound)
+}
+
+fn node_floor(engine: &StorageEngine) -> u64 {
+    engine
+        .tree(Partition::Node)
+        .expect("tree")
+        .retention_floor()
+}
+
+/// A tree replaced whole refuses every view up to its install by this
+/// member's clock, while the group's closed bound stays below it for as long
+/// as nobody writes. Once the applies stand where the copy does, the tree
+/// serves the bound again, with no entry after it.
+/// Bug prevented: a follower caught up by a snapshot on a quiet group had no
+/// view to answer from until somebody wrote.
+#[test]
+fn a_replaced_tree_serves_the_closed_bound_below_its_install() {
+    let dir = TempDir::new().expect("dir");
+    let (engine, bound) = member_with_a_replaced_tree(&dir, 2);
+    assert!(engine.has_trees_to_serve(2));
+    engine.serve_replaced_trees(2).expect("serve");
+    assert_eq!(engine.settled_view(), Some(bound));
+    let row = engine
+        .snapshot_get(&bound, Partition::Node, b"node:00:0001")
+        .expect("the bound is served");
+    assert_eq!(row.as_deref(), Some(b"n".as_slice()));
+    assert!(!engine.has_trees_to_serve(3), "nothing is left to serve");
+}
+
+/// The same tree after a crash between the install and its serving: the tree
+/// records that it was replaced, so the reopened member serves the bound.
+#[test]
+fn a_tree_replaced_before_a_crash_serves_the_closed_bound_after_it() {
+    let dir = TempDir::new().expect("dir");
+    let bound = {
+        let (engine, bound) = member_with_a_replaced_tree(&dir, 2);
+        engine.persist().expect("persist");
+        bound
+    };
+    let (engine, _) = open(&dir);
+    engine.register_raft_fence(Arc::new(OpenFence));
+    engine.reload_closure_frontier().expect("reload");
+    assert_eq!(engine.closure_frontier(), bound, "the bound is on disk");
+    assert_eq!(engine.settled_view(), None, "the tree refuses it still");
+    engine.serve_reopened_trees(2).expect("serve");
+    assert_eq!(engine.settled_view(), Some(bound));
+}
+
+/// A tree installed ahead of the applies holds entries no other tree has: no
+/// view is settled until the applies reach it, before a crash and after one.
+#[test]
+fn a_tree_installed_ahead_settles_no_view_until_the_applies_reach_it() {
+    let dir = TempDir::new().expect("dir");
+    let (bound, floor) = {
+        let (engine, bound) = member_with_a_replaced_tree(&dir, 20);
+        let floor = node_floor(&engine);
+        engine.serve_replaced_trees(2).expect("serve");
+        assert_eq!(engine.settled_view(), None, "entries 2..20 are missing");
+        assert_eq!(node_floor(&engine), floor, "still refusing");
+        assert!(!engine.has_trees_to_serve(19));
+        engine.persist().expect("persist");
+        (bound, floor)
+    };
+    let (engine, _) = open(&dir);
+    engine.register_raft_fence(Arc::new(OpenFence));
+    engine.reload_closure_frontier().expect("reload");
+    engine.serve_reopened_trees(2).expect("serve");
+    assert_eq!(engine.settled_view(), None, "still missing after the crash");
+    assert_eq!(node_floor(&engine), floor);
+    assert!(engine.has_trees_to_serve(20));
+    engine.serve_replaced_trees(20).expect("serve");
+    assert_eq!(engine.settled_view(), Some(bound));
+}
+
+/// History a collection dropped is never served again: neither in a tree
+/// that was not replaced, nor in a replaced one whose floor the collection
+/// raised since. The member has no view until its log closes past the
+/// floor.
+/// Bug prevented: at reopen the floor of any tree with an apply record was
+/// lowered to the closed bound, whatever had raised it.
+#[test]
+fn a_floor_raised_by_collection_is_not_lowered() {
+    for replaced in [false, true] {
+        let dir = TempDir::new().expect("dir");
+        let (bound, floor) = {
+            let (engine, bound) = if replaced {
+                member_with_a_replaced_tree(&dir, 2)
+            } else {
+                let (engine, oracle) = open(&dir);
+                engine.reset_raft_coverage(0, &[]).expect("establish");
+                engine.register_raft_fence(Arc::new(OpenFence));
+                let ts = oracle.next().as_raw();
+                apply_put(&engine, 1, ts, b"n", ts + 1);
+                (engine, ts + 1)
+            };
+            let left = node_floor(&engine);
+            for value in [b"a", b"b"] {
+                engine
+                    .put(Partition::Node, b"node:00:0002", value)
+                    .expect("a version to collect");
+            }
+            engine.set_gc_watermark(engine.next_seqno());
+            engine
+                .force_compaction(Partition::Node)
+                .expect("collect the older version");
+            let floor = node_floor(&engine);
+            assert!(
+                floor > left && floor >= bound,
+                "the collection raised it: {left} to {floor}, bound {bound}"
+            );
+            engine.persist().expect("persist");
+            (bound, floor)
+        };
+        let (engine, _) = open(&dir);
+        engine.register_raft_fence(Arc::new(OpenFence));
+        engine.reload_closure_frontier().expect("reload");
+        engine.serve_reopened_trees(2).expect("serve");
+        assert_eq!(engine.closure_frontier(), bound);
+        assert_eq!(node_floor(&engine), floor, "replaced: {replaced}");
+        assert_eq!(engine.settled_view(), None, "replaced: {replaced}");
+        assert!(engine.owes_first_bound(), "a leader closes a later one");
+
+        apply_put(&engine, 2, floor + 1, b"later", floor + 2);
+        assert_eq!(
+            engine.settled_view(),
+            Some(floor + 2),
+            "a bound past the floor is served, replaced: {replaced}"
+        );
+    }
+}
+
+/// A reader that chose its view while the closed bound rose is granted the
+/// pin of what it chose: the settled view is shown before collection may
+/// follow the bound.
+#[test]
+fn a_settled_view_is_pinned_while_the_bound_rises() {
+    let dir = TempDir::new().expect("dir");
+    let (engine, oracle) = open(&dir);
+    engine.reset_raft_coverage(0, &[]).expect("establish");
+    engine.register_raft_fence(Arc::new(OpenFence));
+    assert!(
+        engine.pin_settled_view(|| u64::MAX - 1).is_none(),
+        "no bound closed: no view"
+    );
+    // No window: the watermark follows the bound at once.
+    engine.set_retention_window(std::time::Duration::ZERO);
+    let ts = oracle.next().as_raw();
+    apply_put(&engine, 1, ts, b"n", ts + 1);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let reader = s.spawn(|| {
+            let mut last = 0;
+            while !done.load(std::sync::atomic::Ordering::Acquire) {
+                let (view, pin) = engine
+                    .pin_settled_view(|| u64::MAX - 1)
+                    .expect("the bound never goes back");
+                assert!(pin.is_some(), "the view {view} is pinned");
+                assert!(view >= last, "{view} after {last}");
+                last = view;
+            }
+        });
+        for index in 2..500 {
+            let ts = oracle.next().as_raw();
+            apply_put(&engine, index, ts, b"n", ts + 1);
+        }
+        done.store(true, std::sync::atomic::Ordering::Release);
+        reader.join().expect("reader");
+    });
+}

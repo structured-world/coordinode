@@ -100,10 +100,6 @@ pub struct StatementTraits {
     /// It writes: a member that does not lead sends it to the leader rather
     /// than run it to have consensus refuse it.
     pub writes: bool,
-    /// It reads a view every modality resolves at one timestamp
-    /// (`read_consistency` `snapshot` or `exact`), which on a replicated
-    /// member stands on its closed bound.
-    pub aligned: bool,
     /// It reports the live operations of the member it runs on (`SHOW
     /// SESSIONS`, `SHOW TRANSACTIONS`, `SHOW CHANGE STREAMS`), and answers
     /// wherever it is sent.
@@ -1238,6 +1234,13 @@ enum WaitEnd {
     Cancelled,
     /// `until` passed first.
     TimedOut,
+}
+
+/// A view a read stands on, with what keeps its history.
+struct PinnedView {
+    /// Exclusive: the view holds the commits stamped below it.
+    seqno: u64,
+    pin: Option<coordinode_storage::engine::coordinator::SnapshotPin>,
 }
 
 /// Wakes the thread waiting in [`wait_on_events`].
@@ -3006,116 +3009,77 @@ impl Database {
             .and_then(|blocking| blocking.checked_sub(1))
     }
 
-    /// The view of a read whose modalities must all resolve at one timestamp
-    /// (`read_consistency` `snapshot` or `exact`): the latest one every
-    /// commit below is applied at. On a replicated member that is its closed
-    /// bound: a fresh clock reading can be past a lower-stamped commit still
-    /// on its way through the log, and a view there would hold one
-    /// modality's effects without another's. Standalone it is below every
-    /// commit still in flight. Chosen from what is published, never by
-    /// waiting.
+    /// The view (exclusive) of a read that names no time, pinned: the latest
+    /// one nothing can land under while it is read, so every modality
+    /// resolves at one state of the store. It is below every commit in flight
+    /// here this namespace can see, and on a member applying a log also at or
+    /// below the bound the log settled ([`StorageEngine::pin_settled_view`]).
+    /// A `durable` view stays, besides, below every journal entry not yet
+    /// synced; a `local` one holds those.
+    ///
+    /// The view can be older than a commit already acknowledged; a read that
+    /// must hold one is bounded by it. A member whose log has settled no view
+    /// yet, or none past the read's causal bound, has nothing to answer from:
+    /// the read waits for the entry that settles it, asleep until that entry
+    /// applies, for as long as its `budget` allows. A caller on an async
+    /// runtime waits before it calls, holding no thread.
     ///
     /// # Errors
     ///
-    /// [`DatabaseError::ReadNotReady`] on a replicated member with no closed
-    /// bound yet, which proves no state complete, not an empty one;
-    /// [`DatabaseError::OutsideRetention`] when the view's history may be
-    /// collected already.
-    fn aligned_pinned_read_ts(
+    /// [`DatabaseError::ReadNotReady`] at once for an immediate read with no
+    /// settled view; [`DatabaseError::Budget`] when the budget ends the wait.
+    fn pin_whole_view(
         &self,
-        hold: &mut Option<coordinode_storage::engine::coordinator::SnapshotPin>,
         durable: bool,
-    ) -> Result<Timestamp, DatabaseError> {
-        let ready = self.ready_pinned_read_ts(hold, durable);
-        // Standalone the ready view is complete already.
-        if self.engine.raft_fence().is_none() {
-            return Ok(ready);
-        }
-        let complete = self.complete_below(ready.as_raw(), durable)?;
-        if complete == ready.as_raw() {
-            return Ok(ready);
-        }
-        let Some(pin) = self.engine.pin_snapshot_at(complete) else {
-            return Err(DatabaseError::OutsideRetention {
-                // Both clamped at the bottom of the timestamp domain: an
-                // empty view and horizon zero name no timestamp below it.
-                requested: complete.saturating_sub(1),
-                oldest_readable: self.engine.oldest_readable_seqno().saturating_sub(1),
-            });
-        };
-        *hold = Some(pin);
-        Ok(Timestamp::from_raw(complete))
-    }
+        causal: &CausalBound,
+        budget: Option<&coordinode_core::budget::QueryBudget>,
+    ) -> Result<PinnedView, DatabaseError> {
+        use coordinode_core::budget::BudgetStop;
+        use coordinode_core::txn::read_concern::Readiness;
 
-    /// The latest snapshot at or below `view` (exclusive, as storage
-    /// snapshots are) that every commit below is applied at: on a replicated
-    /// member its closed bound, standalone below every commit in flight. A
-    /// `durable` view also stays below every journal entry not yet synced; a
-    /// `local` one holds those, as its unaligned view does.
-    ///
-    /// # Errors
-    ///
-    /// [`DatabaseError::ReadNotReady`] on a replicated member whose log has
-    /// carried no closed bound yet.
-    fn complete_below(&self, view: u64, durable: bool) -> Result<u64, DatabaseError> {
-        // Every commit below that this namespace's view can see: one in
-        // flight confined to another namespace leaves nothing missing here.
+        let immediate = causal.readiness == Readiness::Immediate;
         let pending = self.engine.pending_commits();
         let scope = self.engine.view_scope();
-        let floor = if durable {
-            pending.durable_floor_in(scope, view)
-        } else {
-            pending.snapshot_floor_in(scope, || view)
-        };
-        if self.engine.raft_fence().is_none() {
-            return Ok(floor);
-        }
-        let closed = self.engine.closure_frontier();
-        if closed == 0 {
-            return Err(DatabaseError::ReadNotReady {
-                // The view's inclusive timestamp; an empty view names the
-                // bottom of the timestamp domain, there being none below.
-                requested: view.saturating_sub(1),
-                ready_through: None,
-            });
-        }
-        Ok(floor.min(closed))
-    }
-
-    /// The view of a read that names no time: the latest one nothing can land
-    /// under while it is read, neither a commit in flight here nor, on a
-    /// member applying a log, an entry still to come
-    /// ([`StorageEngine::settled_view`]). That bound is the log's, not the
-    /// leadership's: it holds on a leader and on a follower, and across a
-    /// change of either while the read runs. The view is taken as it stands,
-    /// with no wait, so it can be older than a commit already acknowledged;
-    /// a read that must hold one is bounded by it (`prepare_causal_read`).
-    ///
-    /// A member that holds no closed bound is answered too, from the clock:
-    /// an entry can still land under that view. `aligned_pinned_read_ts`
-    /// refuses there.
-    fn ready_pinned_read_ts(
-        &self,
-        hold: &mut Option<coordinode_storage::engine::coordinator::SnapshotPin>,
-        durable: bool,
-    ) -> Timestamp {
-        let pending = self.engine.pending_commits();
-        // The commits in flight this namespace can see: one confined to
-        // another adds nothing to the view.
-        let scope = self.engine.view_scope();
-        let (seqno, pin) = self.engine.pin_new_snapshot(|| {
-            let landed = if durable {
-                pending.durable_floor_in(scope, self.oracle.next().as_raw())
-            } else {
-                pending.snapshot_floor_in(scope, || self.oracle.next().as_raw())
-            };
-            match self.engine.settled_view() {
-                Some(settled) if settled < landed => settled,
-                _ => landed,
+        let bound = causal.after_ts.unwrap_or(0);
+        loop {
+            // An immediate read takes the view there is: its bound is checked
+            // against that view.
+            if !immediate && self.engine.is_unsettled_at(bound) {
+                let left = budget
+                    .and_then(coordinode_core::budget::QueryBudget::time_left_nanos)
+                    .map(Duration::from_nanos);
+                let until = wait_end(left.unwrap_or(UNLIMITED_WAIT), left)?;
+                match wait_on_events(pending.settled_above(bound), budget, until) {
+                    WaitEnd::Ready => {}
+                    WaitEnd::Cancelled => {
+                        return Err(DatabaseError::Budget(BudgetStop::Cancelled));
+                    }
+                    WaitEnd::TimedOut => {
+                        return Err(DatabaseError::Budget(BudgetStop::Deadline));
+                    }
+                }
             }
-        });
-        *hold = pin;
-        Timestamp::from_raw(seqno)
+            let pinned = self.engine.pin_settled_view(|| {
+                if durable {
+                    pending.durable_floor_in(scope, self.oracle.next().as_raw())
+                } else {
+                    pending.snapshot_floor_in(scope, || self.oracle.next().as_raw())
+                }
+            });
+            match pinned {
+                Some((seqno, pin)) => return Ok(PinnedView { seqno, pin }),
+                None if immediate => {
+                    return Err(DatabaseError::ReadNotReady {
+                        requested: causal
+                            .after_ts
+                            .unwrap_or_else(|| self.oracle.current().as_raw()),
+                        ready_through: None,
+                    });
+                }
+                // Withdrawn since the wait: a snapshot is being installed.
+                None => {}
+            }
+        }
     }
 
     /// A causal receipt covering every commit applied here by the moment of
@@ -3851,25 +3815,22 @@ impl Database {
         budget: Option<Arc<coordinode_core::budget::QueryBudget>>,
     ) -> Result<PagedCypherResult, DatabaseError> {
         let actor = self.statement_principal(actor)?;
+        let budget = budget.unwrap_or_else(|| self.default_budget());
         // Pin the snapshot once; later pages re-pin to the same timestamp. A
         // new cursor chooses the latest view that is complete and durable
         // rather than naming a fresh timestamp, which a commit in flight or
         // an unsynced write below it would refuse. A view at S holds what is
         // stamped below S, and a timestamp names what it covers, so the
-        // cursor's timestamp is S - 1. On a replicated member the view is
-        // also under the closed bound, past which a lower-stamped commit can
-        // still be on its way. Saturating by design: a store with nothing in
-        // it has S = 0, and timestamp 0, never assigned to a commit, reads
-        // nothing too.
-        let pinned = match read_ts {
-            Some(pinned) => pinned,
-            None => self
-                .complete_below(
-                    self.engine
-                        .namespace_durable_view(self.engine.view_snapshot()),
-                    true,
-                )?
-                .saturating_sub(1),
+        // cursor's timestamp is S - 1. Saturating by design: a store with
+        // nothing in it has S = 0, and timestamp 0, never assigned to a
+        // commit, reads nothing too.
+        let (pinned, _held) = match read_ts {
+            Some(pinned) => (pinned, None),
+            None => {
+                let view = self.pin_whole_view(true, &CausalBound::default(), Some(&budget))?;
+                // Held until the page pins the view itself.
+                (view.seqno.saturating_sub(1), view.pin)
+            }
         };
         // The admission waited for the bound; a view still below it is
         // refused, never read as if the bound's commits were not there.
@@ -3890,7 +3851,7 @@ impl Database {
             vector_consistency: self.vector_consistency,
             vector_build_wait: self.vector_build_wait,
             after_commit_generation: 0,
-            budget: budget.unwrap_or_else(|| self.default_budget()),
+            budget,
             operation: None,
             actor,
         };
@@ -4015,7 +3976,6 @@ impl Database {
             writes: cached
                 .writes
                 .resolve(&|name| self.procedures().writes(name)),
-            aligned: cached.plan.read_consistency.requires_aligned_view(),
             inspects_this_member: cached.plan.root.inspects_this_member(),
             index_point_shape: cached.point.is_some(),
         })
@@ -4581,8 +4541,8 @@ impl Database {
         }
     }
 
-    /// The view an attempt in `txn_mode` reads; `aligned` when every modality
-    /// must resolve at one timestamp.
+    /// The view an attempt in `txn_mode` reads; one that `reads_no_data` (it
+    /// reports what runs on this member) takes any, waiting for none.
     ///
     /// All reads use snapshot isolation at the view, and all writes are
     /// buffered and flushed atomically through the proposal pipeline at the
@@ -4597,7 +4557,7 @@ impl Database {
         &self,
         txn_mode: &mut TxnMode,
         session: &QuerySession,
-        aligned: bool,
+        reads_no_data: bool,
     ) -> Result<StatementView, DatabaseError> {
         use coordinode_core::txn::read_concern::ReadConcernLevel;
         match txn_mode {
@@ -4633,17 +4593,17 @@ impl Database {
                 {
                     return self.view_at_named_timestamp(ts);
                 }
-                let durable = session.read_concern.is_durable();
-                let mut retention_pin = None;
-                let read_ts = if aligned {
-                    self.aligned_pinned_read_ts(&mut retention_pin, durable)?
+                let PinnedView { seqno, pin } = if reads_no_data {
+                    let (seqno, pin) = self.engine.pin_latest_view();
+                    PinnedView { seqno, pin }
                 } else {
-                    self.ready_pinned_read_ts(&mut retention_pin, durable)
+                    let durable = session.read_concern.is_durable();
+                    self.pin_whole_view(durable, &session.causal, Some(&session.budget))?
                 };
                 Ok(StatementView {
-                    read_ts,
-                    snapshot: read_ts.as_raw(),
-                    retention_pin,
+                    read_ts: Timestamp::from_raw(seqno),
+                    snapshot: seqno,
+                    retention_pin: pin,
                     named_read_ts: None,
                 })
             }
@@ -4681,7 +4641,7 @@ impl Database {
         // A replicated member holds every commit at or below the time only
         // under its closed bound.
         if self.engine.raft_fence().is_some() {
-            ready_below = ready_below.min(self.engine.closure_frontier());
+            ready_below = ready_below.min(self.engine.settled_view().unwrap_or(0));
         }
         if ready_below < seqno {
             return Err(DatabaseError::ReadNotReady {
@@ -4857,7 +4817,6 @@ impl Database {
         read_hold: Option<&mut ReadHold>,
     ) -> Result<ControlFlow<Attempt, u64>, DatabaseError> {
         let &StatementRun { plan, session, .. } = run;
-        let aligned = plan.read_consistency.requires_aligned_view();
         // Before the view: a fresh one can lie past a write another leader
         // stamped lower and this member has not applied yet.
         let term = self.engine.pending_commits().applied_term();
@@ -4866,7 +4825,7 @@ impl Database {
             snapshot,
             retention_pin,
             named_read_ts,
-        } = self.statement_view(&mut txn_mode, session, aligned)?;
+        } = self.statement_view(&mut txn_mode, session, plan.root.inspects_this_member())?;
         if let Some(bound) = run.causal_after_ts {
             self.check_view_holds_bound(bound, snapshot, session.read_concern.is_durable())?;
         }
@@ -5912,9 +5871,13 @@ impl Database {
                 reason,
             },
         };
+        // A search request is a query: it runs under this database's
+        // statement memory limit and timeout like any other.
+        let budget = self.default_budget();
         // Held until the transaction pins the view itself.
-        let mut hold = None;
-        let view = self.ready_pinned_read_ts(&mut hold, false);
+        let PinnedView { seqno, pin: _held } =
+            self.pin_whole_view(false, &CausalBound::default(), Some(&budget))?;
+        let view = Timestamp::from_raw(seqno);
         let read = coordinode_storage::engine::transaction::Transaction::new(
             &self.engine,
             Some(&self.oracle),
@@ -5932,9 +5895,6 @@ impl Database {
                 carriers: carriers.as_ref(),
             })
             .collect();
-        // A search request is a query: it runs under this database's
-        // statement memory limit and timeout like any other.
-        let budget = self.default_budget();
         let mut search = coordinode_core::budget::BatchedWork::new(&budget);
         let mut taken = self
             .text_index_registry

@@ -403,28 +403,34 @@ impl ReadFence {
             .and_then(|engine| engine.complete_cut_now_in(self.scope))
     }
 
-    /// Whether this member's applied log has carried a closed bound: until it
-    /// has, no state here is proven complete, not even an empty one, and a
-    /// view chosen at the bound has nothing to stand on.
+    /// Whether this member's applied log has carried a closed bound its trees
+    /// serve: until it has, no state here is proven complete, not even an
+    /// empty one, and a read has no view to stand on.
     pub fn closed_bound_held(&self) -> bool {
         self.engine
             .as_ref()
-            .is_none_or(|engine| engine.closure_frontier() > 0)
+            .is_none_or(|engine| !engine.is_unsettled_at(0))
     }
 
-    /// Wait, holding no thread, until this member's applied log has carried a
-    /// closed bound, or `until` passes or its state machine closes: whether
-    /// it has. The bound only rises as entries apply, so the wait wakes on
-    /// each one.
+    /// Wait, holding no thread, until [`Self::closed_bound_held`], or `until`
+    /// passes or this member's state machine closes: whether it is.
     pub async fn await_closed_bound(&mut self, until: std::time::Instant) -> bool {
+        if self.closed_bound_held() {
+            return true;
+        }
+        let Some(engine) = self.engine.as_ref() else {
+            return true;
+        };
+        let mut settled = engine.pending_commits().settled_above(0);
         let until = tokio::time::Instant::from_std(until);
         loop {
-            if self.closed_bound_held() {
-                return true;
-            }
-            match tokio::time::timeout_at(until, self.applied_rx.changed()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) | Err(_) => return self.closed_bound_held(),
+            tokio::select! {
+                biased;
+                () = &mut settled => return true,
+                applied = self.applied_rx.changed() => if applied.is_err() {
+                    return self.closed_bound_held();
+                },
+                () = tokio::time::sleep_until(until) => return self.closed_bound_held(),
             }
         }
     }

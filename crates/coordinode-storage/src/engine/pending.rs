@@ -423,6 +423,9 @@ pub struct PendingCommits {
     /// The term of the last entry of the group's log applied here
     /// ([`Self::note_term`]); 0, in which no member leads, before any was.
     applied_term: std::sync::atomic::AtomicU64,
+    /// The view a read of a member applying a group's log stands on
+    /// ([`Self::settled_view`]); 0 while there is none.
+    settled: std::sync::atomic::AtomicU64,
 }
 
 /// Why a wait for the commits a scan waits for ended before they finished
@@ -479,6 +482,33 @@ impl PendingCommits {
             max_in_flight,
             durable_ceiling: std::sync::atomic::AtomicU64::new(u64::MAX),
             applied_term: std::sync::atomic::AtomicU64::new(0),
+            settled: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// The latest view (exclusive) no entry of the group's log still to apply
+    /// here lands under and every tree serves; 0 while there is none.
+    pub fn settled_view(&self) -> u64 {
+        self.settled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Publish `view` as [`Self::settled_view`], or withdraw it with 0, and
+    /// wake the tasks waiting for one. Called by the one task that applies.
+    pub(crate) fn note_settled(&self, view: u64) {
+        // Stored before the table is locked to take the wakers: a wait checks
+        // it and registers under that lock, so it finds one or the other.
+        self.settled
+            .store(view, std::sync::atomic::Ordering::Release);
+        let mut table = self.inner.lock();
+        // Raised with every entry: nobody waiting costs one look, and the
+        // threads waiting for a commit to finish are left asleep.
+        if view == 0 || table.wakers.is_empty() {
+            return;
+        }
+        let wakers = std::mem::take(&mut table.wakers);
+        drop(table);
+        for waker in wakers.into_values() {
+            waker.wake();
         }
     }
 
@@ -713,6 +743,13 @@ impl PendingCommits {
     /// Holds no thread while it waits; its caller bounds the wait.
     pub fn term_applied(self: &Arc<Self>, term: u64) -> PendingWait {
         self.wait_until(Until::TermApplied(term))
+    }
+
+    /// Ready once [`Self::settled_view`] is above `bound`: a view chosen then
+    /// holds every commit at or below it. Holds no thread while it waits; its
+    /// caller bounds the wait.
+    pub fn settled_above(self: &Arc<Self>, bound: u64) -> PendingWait {
+        self.wait_until(Until::SettledAbove(bound))
     }
 
     fn wait_until(self: &Arc<Self>, until: Until) -> PendingWait {
@@ -1664,12 +1701,14 @@ enum Until {
     Durable { ts: u64, scope: ViewScope },
     /// An entry of this term or a later one reached the apply.
     TermApplied(u64),
+    /// The settled view is above this timestamp.
+    SettledAbove(u64),
 }
 
 /// The wait of [`PendingCommits::complete_at`],
-/// [`PendingCommits::durable_at`] and [`PendingCommits::term_applied`]. Its
-/// waker is registered under its own number while it waits, and withdrawn
-/// when it is met or dropped.
+/// [`PendingCommits::durable_at`], [`PendingCommits::term_applied`] and
+/// [`PendingCommits::settled_above`]. Its waker is registered under its own
+/// number while it waits, and withdrawn when it is met or dropped.
 #[derive(Debug)]
 pub struct PendingWait {
     pending: Arc<PendingCommits>,
@@ -1688,6 +1727,7 @@ impl Future for PendingWait {
             Until::Complete { ts, scope } => PendingCommits::first_at(&table, ts, scope).is_none(),
             Until::Durable { ts, scope } => this.pending.durable_met(&table, ts, scope),
             Until::TermApplied(term) => this.pending.applied_term() >= term,
+            Until::SettledAbove(bound) => this.pending.settled_view() > bound,
         };
         if met {
             if let Some(id) = this.registered.take() {
@@ -1696,7 +1736,7 @@ impl Future for PendingWait {
             return Poll::Ready(());
         }
         // Registered under the lock the finishing commit, a raised durable
-        // ceiling and a new term take, so their wake cannot fall between this
+        // ceiling, a new term and a settled view take, so their wake cannot fall between this
         // check and the registration. A wake takes every registration out, so
         // one may be gone: it is made again.
         let id = *this.registered.get_or_insert_with(|| {

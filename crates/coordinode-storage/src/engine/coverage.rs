@@ -91,6 +91,39 @@ impl Domain {
 
 pub(crate) const MARKER_LEN: usize = 16;
 
+/// The record of a tree whose whole content was replaced and that does not
+/// serve the views of the group's log yet: the retention floor that
+/// replacement left. Beside the Raft base, outside its markers' range.
+const REPLACED_KEY: [u8; 4] = [0x00, b'c', b'r', b'f'];
+
+/// Record that `tree`'s content was just replaced and that its floor stands
+/// where the replacement put it. Written under the replacement's rebuild
+/// intent and before the base that ends it, so it is on disk by the time the
+/// intent goes: a crash leaves the record or a rebuild still owed.
+pub(crate) fn write_replaced(tree: &AnyTree, seqno: SeqNo) {
+    tree.insert(REPLACED_KEY, tree.retention_floor().to_be_bytes(), seqno);
+}
+
+/// The floor the replacement recorded by [`write_replaced`] left; `None` for
+/// a tree that holds no such record.
+pub(crate) fn replaced_floor(tree: &AnyTree) -> StorageResult<Option<SeqNo>> {
+    let Some(value) = tree.get(REPLACED_KEY, SeqNo::MAX)? else {
+        return Ok(None);
+    };
+    let floor = <[u8; 8]>::try_from(&*value).map_err(|_| {
+        StorageError::Serialization(format!(
+            "the floor of a replaced tree holds {} bytes, expected 8",
+            value.len()
+        ))
+    })?;
+    Ok(Some(SeqNo::from_be_bytes(floor)))
+}
+
+/// Drop the record of [`write_replaced`]: the tree serves the log's views.
+pub(crate) fn clear_replaced(tree: &AnyTree, seqno: SeqNo) {
+    tree.remove(REPLACED_KEY, seqno);
+}
+
 /// The coverage marker one apply writes into every tree it touches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Mark {

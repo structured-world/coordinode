@@ -373,6 +373,41 @@ async fn a_group_formed_around_existing_data_has_closed_it() {
     }
 }
 
+/// A group formed over an empty store closes a first bound by itself: its
+/// first command stands on a settled view, with nothing written before it.
+/// Bug prevented: the leader closed a bound only after a write, and the
+/// first command, waiting for a bound, waited for itself.
+#[tokio::test]
+async fn an_empty_group_settles_a_view_with_no_write() {
+    use coordinode_core::txn::timestamp::TimestampOracle;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = coordinode_storage::engine::config::StorageConfig::with_endpoints(vec![
+        coordinode_storage::engine::config::EndpointConfig::new(
+            "default",
+            dir.path(),
+            coordinode_storage::engine::config::Media::Hdd,
+            coordinode_storage::engine::config::Durability::Durable,
+            coordinode_storage::engine::config::Tier::Warm,
+        ),
+    ]);
+    let oracle = Arc::new(TimestampOracle::new());
+    let engine = Arc::new(
+        StorageEngine::open_with_oracle(&config, Arc::clone(&oracle)).expect("open the store"),
+    );
+    let node = RaftNode::open_with_oracle(1, Arc::clone(&engine), Some(oracle))
+        .await
+        .expect("open the member");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        engine.pending_commits().settled_above(0),
+    )
+    .await
+    .expect("the group closes a bound by itself");
+    assert_eq!(engine.settled_view(), Some(engine.closure_frontier()));
+    node.shutdown().await.expect("shutdown");
+}
+
 #[tokio::test]
 async fn single_node_bootstrap_becomes_leader() {
     let (_dir, engine) = test_engine();

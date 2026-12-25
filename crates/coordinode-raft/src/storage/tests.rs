@@ -3801,6 +3801,85 @@ async fn an_offline_capture_takes_only_commits_below_the_closed_bound() {
     assert!(read(b"node:00:above").is_none(), "above the bound");
 }
 
+/// A member reopened before its log is applied again serves a view only at
+/// the bound its trees hold: none while they hold none, and below an entry
+/// they hold that no bound covers, until the log brings the bound past it.
+/// Bug prevented: the reopened member's reads stood on its clock, above
+/// entries still to be applied under them.
+#[tokio::test]
+async fn a_reopened_member_stands_on_the_bound_its_log_brings() {
+    let rig = coordinode_test_fixtures::PowerRig::new();
+    let t = {
+        let (engine, oracle) = open_rig_engine(&rig);
+        let mut sm = CoordinodeStateMachine::with_oracle(Arc::clone(&engine), Some(oracle.clone()))
+            .expect("open");
+        let t = oracle.current().as_raw() + 1_000;
+        apply_entries(
+            &mut sm,
+            vec![capture_entry(
+                1,
+                t + 1,
+                PartitionId::Node,
+                b"node:00:a",
+                b"v",
+                0,
+            )],
+        )
+        .await;
+        drop(sm);
+        engine.persist().expect("persist");
+        t
+    };
+    {
+        let (engine, oracle) = open_rig_engine(&rig);
+        let mut sm =
+            CoordinodeStateMachine::with_oracle(Arc::clone(&engine), Some(oracle)).expect("reopen");
+        assert_eq!(engine.settled_view(), None, "no bound was ever closed");
+        assert!(engine.is_unsettled_at(0));
+        apply_entries(
+            &mut sm,
+            vec![capture_entry(
+                2,
+                t + 2,
+                PartitionId::Node,
+                b"node:00:b",
+                b"v",
+                t + 2,
+            )],
+        )
+        .await;
+        assert_eq!(engine.settled_view(), Some(t + 2), "the first bound");
+        drop(sm);
+        engine.persist().expect("persist");
+    }
+    let (engine, oracle) = open_rig_engine(&rig);
+    let mut sm =
+        CoordinodeStateMachine::with_oracle(Arc::clone(&engine), Some(oracle)).expect("reopen");
+    let at = |view: u64, key: &[u8]| {
+        engine
+            .snapshot_get(&view, Partition::Node, key)
+            .expect("served")
+            .is_some()
+    };
+    assert_eq!(engine.settled_view(), Some(t + 2), "the bound on disk");
+    assert!(at(t + 2, b"node:00:a"), "closed");
+    assert!(!at(t + 2, b"node:00:b"), "applied, and not closed");
+    apply_entries(
+        &mut sm,
+        vec![capture_entry(
+            3,
+            t + 3,
+            PartitionId::Node,
+            b"node:00:c",
+            b"v",
+            t + 3,
+        )],
+    )
+    .await;
+    assert_eq!(engine.settled_view(), Some(t + 3));
+    assert!(at(t + 3, b"node:00:b"), "closed by the next entry");
+}
+
 /// The same member reopened after its clock passed the bound, its Registry
 /// tree compacted (as maintenance does at any time: each apply writes the
 /// tree's coverage marker) before the capture pins its cut: the capture

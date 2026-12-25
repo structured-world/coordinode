@@ -1735,6 +1735,9 @@ pub(crate) fn replace_with_received(
             .bind_raft_log_tree(next, payload)
             .map_err(|e| storage("bind the consensus log's tree to the snapshot", e))?;
         engine.note_field_dictionary_change();
+        deployment
+            .serve_replaced_trees(next)
+            .map_err(|e| storage("serve the snapshot's views", e))?;
         finish(deployment);
         tracing::info!(
             total_written,

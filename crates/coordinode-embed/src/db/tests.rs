@@ -3893,15 +3893,21 @@ fn a_receipt_does_not_wait_for_a_commit_after_its_view() {
 }
 
 /// A replicated member whose log has carried no closed bound yet (just
-/// joined, or reopened) knows no state complete: every read that must answer
-/// from a complete view is refused as not ready rather than answered from
-/// whatever it holds, while an ordinary read is answered.
+/// joined, or reopened) knows no state complete: no read is answered from
+/// whatever it holds. One that asked not to wait is refused as not ready;
+/// one that cannot say so waits, and its statement's time ends it.
+/// Bug prevented: an ordinary read was answered from the member's clock,
+/// above entries its log had still to bring.
 #[test]
-fn a_member_with_no_closed_bound_answers_no_aligned_read() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let db = Database::open(dir.path()).expect("open");
-    db.execute_cypher_shared("CREATE (:Held {k: 1})", None, None, None, None)
-        .expect("seed");
+fn a_member_with_no_closed_bound_answers_no_read() {
+    use coordinode_core::budget::BudgetStop;
+    use coordinode_core::txn::command::StatementTimeout;
+    use coordinode_core::txn::read_concern::{ReadConcern, Readiness};
+    use coordinode_search::tantivy::multi_lang::TextRequest;
+    use coordinode_search::tantivy::pending::Matches;
+
+    let (mut db, _dir, _) = indexed_post();
+    db.set_statement_timeout(StatementTimeout::Limit(Duration::from_millis(100)));
     db.engine().register_raft_fence(Arc::new(LogApplied));
     assert_eq!(db.engine().closure_frontier(), 0, "no closed bound yet");
 
@@ -3911,28 +3917,62 @@ fn a_member_with_no_closed_bound_answers_no_aligned_read() {
             "{what}: {result:?}"
         );
     };
+    let at_once = ReadConcern {
+        readiness: Readiness::Immediate,
+        ..ReadConcern::local()
+    };
+    for hint in ["", " /*+ read_consistency('snapshot') */"] {
+        let query = format!("MATCH (p:Post) RETURN p.title AS t{hint}");
+        not_ready(
+            &query,
+            db.execute_cypher_shared(&query, None, None, Some(&at_once), None)
+                .map(drop),
+        );
+    }
     not_ready(
-        "an aligned read",
-        db.execute_cypher_shared(
-            "MATCH (n:Held) RETURN n /*+ read_consistency('snapshot') */",
-            None,
-            None,
-            None,
-            None,
+        "a transaction's begin",
+        db.begin_transaction_with(&TransactionOptions {
+            readiness: Readiness::Immediate,
+            ..TransactionOptions::trusted()
+        })
+        .map(drop),
+    );
+
+    let timed_out = |what: &str, result: Result<(), DatabaseError>| {
+        assert!(
+            matches!(result, Err(DatabaseError::Budget(BudgetStop::Deadline))),
+            "{what}: {result:?}"
+        );
+    };
+    timed_out(
+        "an ordinary read",
+        db.execute_cypher_shared("MATCH (p:Post) RETURN p.title AS t", None, None, None, None)
+            .map(drop),
+    );
+    timed_out(
+        "a cursor's first page",
+        db.execute_cypher_paged("MATCH (p:Post) RETURN p.title AS t", None, None, None, 10)
+            .map(drop),
+    );
+    timed_out(
+        "a text search",
+        db.text_search_properties(
+            "Post",
+            &["title"],
+            TextRequest::Terms {
+                query: "fox",
+                language: None,
+                snippets: false,
+            },
+            Matches::Top(10),
         )
         .map(drop),
     );
-    not_ready(
-        "a cursor's first page",
-        db.execute_cypher_paged("MATCH (n:Held) RETURN n", None, None, None, 10)
-            .map(drop),
-    );
-    not_ready("a transaction's begin", db.begin_transaction().map(drop));
     let now = db.oracle.current().as_raw();
     not_ready(
         "a named time",
         db.execute_cypher_shared(
-            &format!("MATCH (n:Held) RETURN n AS OF TIMESTAMP {now}"),
+            &format!("MATCH (p:Post) RETURN p.title AS t AS OF TIMESTAMP {now}"),
             None,
             None,
             None,
@@ -3940,10 +3980,82 @@ fn a_member_with_no_closed_bound_answers_no_aligned_read() {
         )
         .map(drop),
     );
-    let current = db
-        .execute_cypher_shared("MATCH (n:Held) RETURN n", None, None, None, None)
-        .expect("an ordinary read is answered");
-    assert_eq!(current.rows.len(), 1);
+
+    // It reads no data: it answers on any member, settled or not.
+    db.execute_cypher_shared("SHOW SESSIONS", None, None, Some(&at_once), None)
+        .expect("a report of this member's own sessions");
+
+    db.engine()
+        .raise_closure_frontier(db.oracle.current().as_raw() + 1, 1)
+        .expect("the first closed bound");
+    let read = db
+        .execute_cypher_shared(
+            "MATCH (p:Post) RETURN p.title AS t",
+            None,
+            None,
+            Some(&at_once),
+            None,
+        )
+        .expect("answered at the first bound");
+    assert_eq!(read.rows.len(), 1);
+}
+
+/// On a member reopened before its log brought the entries it had not
+/// flushed, an ordinary read waits for the first closed bound and answers
+/// with what that bound covers; the bound's own entry wakes it.
+/// Bug prevented: the read was answered at once from the clock, and the entry
+/// stamped below that view applied after the answer.
+#[test]
+fn a_read_on_a_reopened_member_waits_for_its_first_bound() {
+    let (db, _dir, id) = indexed_post();
+    db.engine().register_raft_fence(Arc::new(LogApplied));
+    let entry = late_commit(&db, &[(id, &[("title", "owl")])]);
+    std::thread::scope(|scope| {
+        let read = scope.spawn(|| {
+            db.execute_cypher_shared("MATCH (p:Post) RETURN p.title AS t", None, None, None, None)
+                .expect("answered once the bound is there")
+                .rows[0]
+                .get("t")
+                .cloned()
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let waited = !read.is_finished();
+        entry();
+        db.engine()
+            .raise_closure_frontier(db.oracle.current().as_raw() + 1, 1)
+            .expect("the first closed bound");
+        let title = read.join().expect("read");
+        assert!(waited, "answered {title:?} with no bound closed");
+        assert_eq!(
+            title,
+            Some(coordinode_core::graph::types::Value::String("owl".into()))
+        );
+    });
+}
+
+/// Cancelling a read ends its wait for a member's first closed bound.
+#[test]
+fn a_cancel_ends_the_wait_for_the_first_bound() {
+    use coordinode_core::budget::{BudgetStop, CancelFlag};
+
+    let (db, _dir, _) = indexed_post();
+    db.engine().register_raft_fence(Arc::new(LogApplied));
+    let cancel = CancelFlag::new();
+    let options = StatementOptions {
+        cancel: Some(cancel.clone()),
+        ..StatementOptions::default()
+    };
+    let cancelled = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            cancel.cancel();
+        });
+        db.execute_cypher_shared_with("MATCH (p:Post) RETURN p.title AS t", None, None, &options)
+    });
+    assert!(
+        matches!(cancelled, Err(DatabaseError::Budget(BudgetStop::Cancelled))),
+        "{cancelled:?}"
+    );
 }
 
 /// A store with one post, 'fox' in its title and 'hen' in its body, both
@@ -4744,16 +4856,19 @@ fn a_word_moved_between_a_read_post_and_an_indexed_one_is_found_in_exactly_one()
     }
 }
 
-/// On a replicated member that knows no closed bound yet, a word already
-/// visible is found by a search of one property and stays found when a second
-/// one is searched with it; a read that asks for a snapshot is still refused.
-/// Bug prevented: a search of several properties was held to the closed
-/// bound, so naming one more property refused it or answered an older state.
+/// On a replicated member a word its settled view holds is found by a search
+/// of one property and stays found when a second one is searched with it, and
+/// a read that asks for a snapshot finds it too.
+/// Bug prevented: a search of several properties took another view than one of
+/// a single property, so naming one more property refused it or answered an
+/// older state.
 #[test]
-fn a_second_property_changes_no_text_answer_on_a_member_with_no_closed_bound() {
+fn a_second_property_changes_no_text_answer_on_a_member() {
     let (db, _dir, id) = indexed_post();
     db.engine().register_raft_fence(Arc::new(LogApplied));
-    assert_eq!(db.engine().closure_frontier(), 0, "no closed bound yet");
+    db.engine()
+        .raise_closure_frontier(db.oracle.current().as_raw() + 1, 1)
+        .expect("the first closed bound");
 
     assert_eq!(posts_with(&db, &["title"], "fox"), [vec![id]]);
     assert_eq!(
@@ -4773,10 +4888,7 @@ fn a_second_property_changes_no_text_answer_on_a_member_with_no_closed_bound() {
         None,
         None,
     );
-    assert!(
-        matches!(aligned, Err(DatabaseError::ReadNotReady { .. })),
-        "{aligned:?}"
-    );
+    assert_eq!(aligned.expect("the same view").rows.len(), 1);
 }
 
 /// A commit stamped below a search's view and applied while the search takes

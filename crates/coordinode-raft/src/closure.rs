@@ -42,6 +42,10 @@ type RaftInstance = openraft::Raft<TypeConfig, CoordinodeStateMachine>;
 /// to a quorum; a wait past this is a leader without its quorum.
 pub const LEADER_READY_WAIT: Duration = Duration::from_secs(5);
 
+/// How often the closer looks for a commit no withdrawal here announces: one
+/// another leader left uncovered.
+const CLOSER_LOOK: Duration = Duration::from_secs(1);
+
 /// The leadership one report shows this node ready to stamp under: running
 /// as the leader its granted vote names, and having applied an entry of that
 /// very leadership (term and node), so every entry of an earlier leadership
@@ -352,6 +356,11 @@ pub(crate) async fn close_base(
 /// entry of a burst carries a bound at or below its own commit, so without
 /// this an idle group never tells its members the commit landed.
 ///
+/// A leader closes, too, while its store has no settled view for want of a
+/// bound, at once when it takes the lead of a group that has closed nothing:
+/// no read is answered before the first bound, so it must not wait for a
+/// write.
+///
 /// Wakes on each withdrawal, waits `settle` for a following entry to cover
 /// it, and appends one entry for all that is still uncovered. A closing
 /// entry carries no timestamp, so it makes no further one due.
@@ -363,21 +372,36 @@ pub(crate) fn spawn_closer(
     let engine = crate::engine_hold::EngineHold::new(engine, "closure closer");
     tokio::spawn(async move {
         let mut seen = 0u64;
+        // Uncovered: a commit a lost leader confirmed but never covered, which
+        // is in no withdrawal here, or no bound to read at.
+        let uncovered =
+            |engine: &StorageEngine| engine.effects_past_closure() || engine.owes_first_bound();
+        // Until this node may close the first bound, or another did.
+        let mut patience = if engine.settled_view().is_none() {
+            let settled = engine.pending_commits().settled_above(0);
+            let reports = raft.wait(None);
+            tokio::select! {
+                () = settled => {}
+                _ = reports.metrics(
+                    |m| ready_leadership(m).is_some() || m.running_state.is_err(),
+                    "the leader applies its leadership's first entry",
+                ) => {}
+            }
+            Duration::ZERO
+        } else {
+            CLOSER_LOOK
+        };
         loop {
+            let wait = std::mem::replace(&mut patience, CLOSER_LOOK);
             // Only the table waits on the blocking pool, so an aborted closer
             // leaves no hold on the store behind it.
             let pending = Arc::clone(engine.pending_commits());
-            let woke = tokio::task::spawn_blocking(move || {
-                pending.await_withdrawal(seen, Duration::from_secs(1))
-            })
-            .await;
+            let woke =
+                tokio::task::spawn_blocking(move || pending.await_withdrawal(seen, wait)).await;
             let Ok(count) = woke else {
                 return;
             };
-            // A committed entry here whose commit is not covered is closed
-            // too: one a lost leader confirmed but never covered is in no
-            // withdrawal here.
-            if count == seen && !engine.effects_past_closure() {
+            if count == seen && !uncovered(&engine) {
                 continue;
             }
             if count != seen {
@@ -400,7 +424,7 @@ pub(crate) fn spawn_closer(
             let due = engine
                 .pending_commits()
                 .closure_due(Some(leadership(&leader)), || oracle.current().as_raw());
-            if due.is_none() && !engine.effects_past_closure() {
+            if due.is_none() && !uncovered(&engine) {
                 continue;
             }
             let mut request = Request::closing(0);

@@ -230,6 +230,10 @@ pub struct Deployment {
     /// this open): the closure ledger in memory is not the tree's, so no
     /// commit ceiling is answered until the rebuild installs one.
     ledger_owed: std::sync::atomic::AtomicBool,
+    /// The log position from which the trees replaced last can serve a view
+    /// with the others, once [`Self::serve_replaced_trees`] runs there;
+    /// `u64::MAX` when they do. No view is settled before.
+    trees_owed_at: std::sync::atomic::AtomicU64,
     /// What keeps new views below a snapshot install under way
     /// ([`Self::begin_install`]).
     pub(super) install_hold: crate::engine::install_room::InstallHold,
@@ -1292,6 +1296,12 @@ impl Deployment {
             oracle.is_some(),
             retention_window_to_us(std::time::Duration::from_secs(config.retention_window_secs)),
         );
+        // Until the trees tell whether a group's log applies to them, as if
+        // one did that has closed nothing: collected now, history below its
+        // first bound would be gone before a view stands there.
+        if oracle.is_some() {
+            gc_controller.hold_closed_bound(0);
+        }
 
         // The footprints start with what the endpoints already hold. Opening
         // raises no limit: a store that fits its limit opens within it, and
@@ -1398,7 +1408,7 @@ impl Deployment {
         }
         .settle()?;
         let deployment_verified = settled.verified;
-        {
+        let closed_below = {
             let head = deployment_tree
                 .get(crate::engine::closure_ledger::HEAD_KEY, seqno.get())
                 .map_err(|e| StorageError::Io(format!("schema get closed bound: {e}")))?;
@@ -1409,11 +1419,15 @@ impl Deployment {
                 );
                 // A capture of the store reads at its closed bound: nothing
                 // the open or its maintenance collects goes past it.
-                gc_controller.hold_closed_bound(
-                    crate::engine::closure_ledger::ClosureLedger::stored_below(&head)?,
-                );
+                let below = crate::engine::closure_ledger::ClosureLedger::stored_below(&head)?;
+                if below > 0 {
+                    gc_controller.hold_closed_bound(below);
+                }
+                below
+            } else {
+                0
             }
-        }
+        };
 
         // Intents live as files of the data directory itself: a store whose
         // directory is not one on disk (a memory filesystem) keeps none.
@@ -1737,6 +1751,10 @@ impl Deployment {
             Ok(endpoint) => group_history_evidence(&endpoint.path, &trees)?.is_some(),
             Err(_) => false,
         };
+        // No group's log: the store's own clock bounds what it collects.
+        if closed_below == 0 && !group_history {
+            gc_controller.hold_closed_bound(u64::MAX);
+        }
         // A rebuild of the deployment's records still owed after the open (a
         // transfer from a peer cut short) leaves the tree without the ledger
         // it is to install.
@@ -1789,6 +1807,7 @@ impl Deployment {
             tree_sync: config.oplog_sync_method.tree_sync_mode(),
             deployment_verified,
             ledger_owed: std::sync::atomic::AtomicBool::new(schema_owed),
+            trees_owed_at: std::sync::atomic::AtomicU64::new(u64::MAX),
             install_hold: Default::default(),
             maintenance,
             write_slowdown,
@@ -6909,6 +6928,42 @@ impl Deployment {
     ) -> (lsm_tree::SeqNo, Option<SnapshotPin>) {
         let hold = self.coordinator.hold_watermark();
         let snapshot = choose();
+        self.pin_chosen(hold, snapshot)
+    }
+
+    /// Pin a view nothing can land under while it is read, chosen and pinned
+    /// in one step. `landed` names the latest one below every commit in
+    /// flight here; on a member applying a group's log the view is also at or
+    /// below the one its log settled ([`Self::settled_view`]). That bound is
+    /// the log's, not the leadership's: it holds on a leader and on a
+    /// follower, and across a change of either while the view is read.
+    ///
+    /// `None` on a member with no settled view: nothing there proves any
+    /// state whole, and the caller waits for one or refuses.
+    pub fn pin_settled_view(
+        &self,
+        landed: impl FnOnce() -> lsm_tree::SeqNo,
+    ) -> Option<(lsm_tree::SeqNo, Option<SnapshotPin>)> {
+        let hold = self.coordinator.hold_watermark();
+        let landed = landed();
+        // Read under the hold. The watermark held stands at or below the
+        // collection floor it was computed with, and a bound is published as
+        // the settled view before it becomes that floor, so the view read
+        // here is at or above it and its pin is granted.
+        let view = match self.pending_commits.settled_view() {
+            0 if self.raft_fence().is_some() => return None,
+            0 => landed,
+            settled => landed.min(settled),
+        };
+        Some(self.pin_chosen(hold, view))
+    }
+
+    /// Pin `snapshot`, chosen under `hold`, and let the hold go.
+    fn pin_chosen(
+        &self,
+        hold: crate::engine::coordinator::WatermarkHold,
+        snapshot: lsm_tree::SeqNo,
+    ) -> (lsm_tree::SeqNo, Option<SnapshotPin>) {
         let pin = self.coordinator.pin_snapshot_at(snapshot);
         debug_assert!(
             pin.is_some(),
@@ -10400,16 +10455,63 @@ impl Deployment {
 
     /// The latest snapshot no entry still to apply here lands under, whoever
     /// leads now or later: the closed bound of the entries applied. `None`
-    /// for a store no Raft log applies to, and for a member that holds no
-    /// bound: one that has applied no entry carrying it, or reopened before
-    /// the entries whose bound it had not flushed were applied again. Nothing
-    /// proves a view stable there.
+    /// for a store no Raft log applies to, and for a member where nothing
+    /// proves a view stable: one that has applied no entry carrying a bound,
+    /// or reopened before the entries whose bound it had not flushed were
+    /// applied again; one whose bound a tree does not serve, its content
+    /// replaced since ([`Self::serve_replaced_trees`]); one a snapshot is
+    /// being installed on.
     pub fn settled_view(&self) -> Option<lsm_tree::SeqNo> {
-        self.raft_fence()?;
-        match self.closure_frontier() {
+        match self.pending_commits.settled_view() {
             0 => None,
-            closed => Some(closed),
+            settled => Some(settled),
         }
+    }
+
+    /// Whether a view here can miss a commit at or below `bound` that an
+    /// entry of the group's log still has to bring or to close; for 0,
+    /// whether a member has no settled view at all. Never on a store no log
+    /// applies to.
+    pub fn is_unsettled_at(&self, bound: u64) -> bool {
+        self.pending_commits.settled_view() <= bound && self.raft_fence().is_some()
+    }
+
+    /// Whether a leader has to close a later bound for this member to have a
+    /// settled view: its log has closed nothing, or less than its trees
+    /// still serve.
+    pub fn owes_first_bound(&self) -> bool {
+        if self.settled_view().is_some() {
+            return false;
+        }
+        let closed = self.closure_frontier();
+        closed == 0 || self.oldest_readable_seqno() > closed
+    }
+
+    /// Publish the closed bound as the settled view if every tree serves it,
+    /// else withdraw the one there was.
+    pub(crate) fn settle_view(&self) {
+        use std::sync::atomic::Ordering;
+        let closed = self.closure_frontier();
+        let serves = closed > 0
+            && self.raft_fence().is_some()
+            && !self.install_unfinished()
+            && !self.ledger_owed.load(Ordering::Acquire)
+            && self.trees_owed_at.load(Ordering::Acquire) == u64::MAX
+            && self.oldest_readable_seqno() <= closed;
+        self.pending_commits
+            .note_settled(if serves { closed } else { 0 });
+    }
+
+    /// Hold the collection of history at the closed bound `below`, 0 for
+    /// none: a member collects nothing before its first bound.
+    fn hold_history_from(&self, below: u64) {
+        let member = self.group_history || self.raft_fence().is_some();
+        let floor = if below > 0 || (member && self.oracle().is_some()) {
+            below
+        } else {
+            u64::MAX
+        };
+        self.coordinator.hold_closed_bound(floor);
     }
 
     /// The Schema writes entry `index` makes after its proposals, with the
@@ -10545,11 +10647,20 @@ impl Deployment {
         drop(state);
         // Entries apply one at a time: nothing else raises it meanwhile.
         if below > self.closure_frontier() {
-            // Held before it is shown: a view taken at the bound is granted
-            // its pin.
-            self.coordinator.hold_closed_bound(below);
             self.closure_frontier
                 .store(below, std::sync::atomic::Ordering::Release);
+            if self.settled_view().is_some() {
+                // Shown before collection may follow it: a reader that finds
+                // the watermark moved up to the bound finds the view there
+                // too, never the one before, whose pin would be refused.
+                self.pending_commits.note_settled(below);
+                self.coordinator.hold_closed_bound(below);
+            } else {
+                // The first one is shown only once every tree is known to
+                // serve it, the watermark included.
+                self.coordinator.hold_closed_bound(below);
+                self.settle_view();
+            }
             self.applied_feed.closed(index, below - 1);
         }
         Ok(())
@@ -10731,9 +10842,11 @@ impl Deployment {
     /// Make `ledger` the one the closed bound and the commit ceilings are
     /// answered from.
     fn answer_closure_ledger(&self, ledger: crate::engine::closure_ledger::ClosureLedger) {
+        // The bound can be another history's, below the one shown so far.
+        self.pending_commits.note_settled(0);
         self.closure_frontier
             .store(ledger.below(), std::sync::atomic::Ordering::Release);
-        self.coordinator.hold_closed_bound(ledger.below());
+        self.hold_history_from(ledger.below());
         self.raft_effects_ceiling.store(
             ledger.applied_ceiling(),
             std::sync::atomic::Ordering::Release,
@@ -10747,6 +10860,8 @@ impl Deployment {
             installation,
             ..ClosureState::default()
         };
+        drop(state);
+        self.settle_view();
     }
 
     /// The ledger the deployment tree holds: its head with the newest

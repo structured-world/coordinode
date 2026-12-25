@@ -851,15 +851,13 @@ impl Database {
                 options.cancel.clone(),
             )
         });
-        let causal_after_ts = self.prepare_causal_read(
-            &super::CausalBound {
-                after_ts: options.after_ts,
-                after_position: None,
-                readiness: options.readiness,
-            },
-            budget.as_deref(),
-            read_concern.is_durable(),
-        )?;
+        let causal = super::CausalBound {
+            after_ts: options.after_ts,
+            after_position: None,
+            readiness: options.readiness,
+        };
+        let causal_after_ts =
+            self.prepare_causal_read(&causal, budget.as_deref(), read_concern.is_durable())?;
         let read_ts = self.oracle.next();
         // The view is the engine's complete snapshot, not the timestamp just
         // allocated: a fresh number from the clock can already cover a commit
@@ -867,33 +865,18 @@ impl Database {
         // neither that write nor any sign of it. `read_ts` stays the
         // allocated value because it identifies this attempt. A read concern
         // that must not see a write a crash can still take back reads the
-        // durable view. On a replicated member it is also under the closed
-        // bound, past which a lower-stamped commit can still be on its way:
-        // one view for every statement, so it is chosen complete once here.
+        // durable view. On a replicated member it is also under the bound its
+        // log settled, past which a lower-stamped commit can still be on its
+        // way: one view for every statement, so it is chosen whole once here.
         let mut txn = if self.engine.raft_fence().is_some() {
-            // The view of this database's namespace: a commit in flight
-            // confined to another namespace changes nothing it reads.
-            let latest = if read_concern.is_durable() {
-                self.engine
-                    .namespace_durable_view(self.engine.view_snapshot())
-            } else {
-                self.engine.view_snapshot()
-            };
-            let view = self.complete_below(latest, read_concern.is_durable())?;
             // Held until the transaction pins the view itself.
-            let Some(_held) = self.engine.pin_snapshot_at(view) else {
-                return Err(DatabaseError::OutsideRetention {
-                    // Both clamped at the bottom of the timestamp domain: an
-                    // empty view and horizon zero name no timestamp below it.
-                    requested: view.saturating_sub(1),
-                    oldest_readable: self.engine.oldest_readable_seqno().saturating_sub(1),
-                });
-            };
+            let view =
+                self.pin_whole_view(read_concern.is_durable(), &causal, budget.as_deref())?;
             coordinode_storage::engine::transaction::Transaction::new(
                 &self.engine,
                 Some(&self.oracle),
                 read_ts,
-                Some(view),
+                Some(view.seqno),
             )
         } else if read_concern.is_durable() {
             coordinode_storage::engine::transaction::Transaction::begin_durable(

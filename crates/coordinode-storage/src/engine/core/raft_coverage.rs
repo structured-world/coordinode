@@ -291,6 +291,98 @@ impl RaftCoverage {
 }
 
 impl Deployment {
+    /// Let the trees replaced since the last call serve the views this
+    /// member's log settles, once the applies stand at `next`; returns at
+    /// once when none waits for that. Call with the applies paused.
+    ///
+    /// A tree replaced whole (an installed snapshot, a peer's copy) refuses
+    /// every view up to the moment it was replaced, by this member's clock.
+    /// The group's closed bound can stay below that moment for as long as
+    /// nobody writes, and no view would be served until then. A tree that
+    /// holds exactly the entries below `next` holds one state for every view
+    /// above their last commit and at or above the closed bound: its floor
+    /// comes down to that. One that holds later entries is left until the
+    /// applies reach them, and no view is settled meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// A coverage record cannot be read, or a floor cannot be persisted.
+    pub fn serve_replaced_trees(&self, next: u64) -> StorageResult<()> {
+        if self.has_trees_to_serve(next) {
+            self.settle_trees(next)?;
+        }
+        Ok(())
+    }
+
+    /// Whether [`Self::serve_replaced_trees`] at `next` has anything to do.
+    /// One load: asked with every applied entry, before any work that may
+    /// block.
+    #[inline]
+    pub fn has_trees_to_serve(&self, next: u64) -> bool {
+        let owed_at = self
+            .trees_owed_at
+            .load(std::sync::atomic::Ordering::Acquire);
+        // The sentinel of nothing owed is past every position.
+        next >= owed_at && owed_at != u64::MAX
+    }
+
+    /// [`Self::serve_replaced_trees`] when a state machine opens over the
+    /// store at `next`: the trees themselves record which of them a crash
+    /// left replaced and not served.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::serve_replaced_trees`].
+    pub fn serve_reopened_trees(&self, next: u64) -> StorageResult<()> {
+        self.settle_trees(next)
+    }
+
+    /// Bring down the floors of the replaced trees and settle the closed
+    /// bound, or note from which position that can be done.
+    ///
+    /// Only a tree that records its replacement is touched, and only while
+    /// its floor is the one the replacement left: a floor the collection of
+    /// history raised since is never lowered.
+    fn settle_trees(&self, next: u64) -> StorageResult<()> {
+        use lsm_tree::AbstractTree as _;
+        use std::sync::atomic::Ordering;
+
+        let closed = self.closure_frontier();
+        let mut owed_at = u64::MAX;
+        if closed == 0 || self.ledger_owed.load(Ordering::Acquire) {
+            // Nothing says yet which commits the trees hold: a store's own
+            // data from before its group is above every entry's.
+            owed_at = 0;
+        } else {
+            // Timestamps, far below the top of their domain.
+            let past_last_commit = self.raft_effects_ceiling.load(Ordering::Acquire) + 1;
+            let whole_at = closed.max(past_last_commit);
+            let mut ahead = None;
+            for (_, tree) in self.coordinator.trees() {
+                let Some(left) = coverage::replaced_floor(&tree)? else {
+                    continue;
+                };
+                let holds_to = TreeCoverage::read(&tree, Domain::Raft)?.next_uncovered();
+                if holds_to > next {
+                    ahead = ahead.max(Some(holds_to));
+                    continue;
+                }
+                if tree.retention_floor() == left && left >= whole_at {
+                    tree.lower_retention_floor(whole_at - 1)?;
+                }
+                // After the floor: a crash between the two finds the record
+                // beside another floor, and only drops it.
+                coverage::clear_replaced(&tree, self.next_seqno());
+            }
+            if let Some(holds_to) = ahead {
+                owed_at = holds_to;
+            }
+        }
+        self.trees_owed_at.store(owed_at, Ordering::Release);
+        self.settle_view();
+        Ok(())
+    }
+
     /// Read the Raft coverage record of every partition tree.
     ///
     /// # Errors
@@ -529,8 +621,11 @@ impl Deployment {
 
     /// Make `fence` the one that pauses this node's Raft applies, replacing
     /// any registered before (a state machine reopened over the engine).
+    /// From here on a read stands on a view the log settled.
     pub fn register_raft_fence(&self, fence: Arc<dyn RaftApplyFence>) {
         *self.raft_fence.write() = Some(fence);
+        self.hold_history_from(self.closure_frontier());
+        self.settle_view();
     }
 
     /// The fence pausing this node's Raft applies, when a Raft state machine
@@ -767,7 +862,13 @@ impl StorageEngine {
             }
             ingestion.write(key.as_ref(), *value)?;
         }
+        // From the replacement on the tree serves no view the log settled,
+        // until [`Deployment::serve_replaced_trees`] says from where it does.
+        self.trees_owed_at
+            .store(0, std::sync::atomic::Ordering::Release);
+        self.pending_commits().note_settled(0);
         ingestion.finish()?;
+        coverage::write_replaced(tree, self.next_seqno());
         self.partition_tree_replaced(partition, tree)?;
         Ok(repair)
     }
@@ -990,7 +1091,7 @@ impl StorageEngine {
             }
             self.install_raft_partition(partition, &copy.rows, position.next, &position.payload)?;
             applies.raise_floor(self.tree_id(partition), position.next);
-            Ok(())
+            self.serve_replaced_trees(applies.next())
         })
     }
 

@@ -642,11 +642,12 @@ impl GcWatermarkController {
         self.tick();
     }
 
-    /// Hold every partition's collection at the closed bound `below` of the
-    /// group log the store holds (`0`: none closed, nothing to hold), and
-    /// recompute.
-    pub(crate) fn hold_closed_bound(&self, below: u64) {
-        let floor = if below == 0 { u64::MAX } else { below };
+    /// Hold every partition's collection at `floor`, and recompute: the closed
+    /// bound of the group log the store holds, 0 for a member whose log has
+    /// carried none yet (its first reader stands at the first one, wherever
+    /// that is, so nothing may be collected before), `u64::MAX` for a store
+    /// no log applies to.
+    pub(crate) fn hold_closed_bound(&self, floor: u64) {
         self.closed_floor.store(floor, Ordering::Release);
         self.tick();
     }
@@ -914,8 +915,8 @@ impl LocalMultiModalCoordinator {
 
     /// Hold every partition's collection at the closed bound of the group
     /// log the store holds. See [`GcWatermarkController::hold_closed_bound`].
-    pub(crate) fn hold_closed_bound(&self, below: u64) {
-        self.gc_controller.hold_closed_bound(below);
+    pub(crate) fn hold_closed_bound(&self, floor: u64) {
+        self.gc_controller.hold_closed_bound(floor);
     }
 
     /// Set the MVCC time-travel retention window (seqno units, HLC

@@ -691,7 +691,8 @@ pub fn rebuild_partition_from_checkpoint(
                     )?;
                 }
             }
-            engine.finish_raft_rebuild(repair, to, payload)
+            engine.finish_raft_rebuild(repair, to, payload)?;
+            engine.serve_replaced_trees(to)
         })
         .map_err(|e| io::Error::other(format!("rebuild {}: {e}", partition.name())))
 }
@@ -2735,6 +2736,10 @@ impl CoordinodeStateMachine {
         if let (Some(oracle), Some(at)) = (&oracle, engine.closure_frontier().checked_sub(1)) {
             oracle.advance_to(coordinode_core::txn::timestamp::Timestamp::from_raw(at));
         }
+        // A tree replaced just before a crash may still refuse that bound.
+        engine
+            .serve_reopened_trees(last_applied.map_or(0, |id| id.index + 1))
+            .map_err(|e| io::Error::other(format!("serve the replaced trees: {e}")))?;
         // A snapshot a crash left half received installs nowhere.
         crate::snapshot::clear_snapshot_dir(&engine)
             .map_err(|e| io::Error::other(format!("clear the snapshot directory: {e}")))?;
@@ -3538,6 +3543,12 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
                 }
                 _ => Response::applied(0),
             };
+            // A tree installed ahead of the applies serves again from the
+            // entry it stood at.
+            if self.engine.has_trees_to_serve(index + 1) {
+                in_place(|| self.engine.serve_replaced_trees(index + 1))
+                    .map_err(|e| io::Error::other(format!("serve the replaced trees: {e}")))?;
+            }
 
             self.note_applied(gate, entry.log_id)?;
 

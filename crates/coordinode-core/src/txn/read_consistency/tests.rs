@@ -37,13 +37,6 @@ fn roundtrip_as_str_parse() {
 }
 
 #[test]
-fn requires_aligned_view_semantics() {
-    assert!(!ReadConsistencyMode::Current.requires_aligned_view());
-    assert!(ReadConsistencyMode::Snapshot.requires_aligned_view());
-    assert!(ReadConsistencyMode::Exact.requires_aligned_view());
-}
-
-#[test]
 fn display_matches_as_str() {
     assert_eq!(format!("{}", ReadConsistencyMode::Snapshot), "snapshot");
     assert_eq!(format!("{}", ReadConsistencyMode::Current), "current");

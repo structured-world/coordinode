@@ -90,9 +90,6 @@ pub struct Checked {
     operation: Option<OperationDescriptor>,
     /// The statement writes, so only the leader can take it.
     writes: bool,
-    /// The statement reads a view every modality resolves at one timestamp,
-    /// which stands on the member's closed bound.
-    aligned: bool,
     /// The statement reports this member's own live operations: it runs
     /// here, unfenced and never routed.
     inspects_member: bool,
@@ -381,12 +378,10 @@ impl Admitter {
         // A query that does not parse is none of these.
         let crate::db::StatementTraits {
             writes,
-            aligned,
             inspects_this_member: inspects_member,
             index_point_shape,
         } = traits.unwrap_or(crate::db::StatementTraits {
             writes: false,
-            aligned: false,
             inspects_this_member: false,
             index_point_shape: false,
         });
@@ -463,7 +458,6 @@ impl Admitter {
             cancel: requested.cancel.clone(),
             operation: requested.operation,
             writes,
-            aligned,
             inspects_member,
             index_point_shape,
         })
@@ -573,16 +567,20 @@ impl Admitter {
             }
         }
         // A member whose log has carried no closed bound yet proves nothing
-        // complete: a read of an aligned view, which stands on that bound,
-        // waits for one within the same budget. Any other read is answered
-        // from what is applied here.
-        if checked.aligned {
-            #[cfg(feature = "stage-timing")]
-            let bounding = std::time::Instant::now();
-            await_closed_bound(&mut fence, waited, checked.cancel.as_ref()).await?;
-            #[cfg(feature = "stage-timing")]
-            coordinode_storage::stage_timing::record("admit.closed_bound", bounding);
-        }
+        // complete, not even an empty store: every statement stands on a view
+        // under that bound, and waits for the first one within the same
+        // budget.
+        #[cfg(feature = "stage-timing")]
+        let bounding = std::time::Instant::now();
+        self.await_closed_bound(
+            &mut fence,
+            waited,
+            checked.cancel.as_ref(),
+            checked.read_concern.after_ts,
+        )
+        .await?;
+        #[cfg(feature = "stage-timing")]
+        coordinode_storage::stage_timing::record("admit.closed_bound", bounding);
         let mut read_concern = checked.read_concern;
         // The caller's own minimum: the bound its token names, before the
         // causal wait turns a position into the bound its prefix needs.
@@ -710,7 +708,9 @@ impl Admitter {
     /// a causal read's: met at once, after waiting as its `readiness` says,
     /// or refused as not ready. The wait ends with the start's `deadline` or
     /// `cancel`, as a read's does; an ordinary start with neither only
-    /// checks, never waiting without an end.
+    /// checks its bound, never waiting for it without an end. For the first
+    /// closed bound of a member, which its group closes by itself, it does
+    /// wait.
     ///
     /// # Errors
     ///
@@ -724,6 +724,9 @@ impl Admitter {
         deadline: Option<Instant>,
         cancel: Option<&CancelFlag>,
     ) -> Result<(), DatabaseError> {
+        // The group closes its first bound by itself, so this wait has an end
+        // without a deadline too.
+        let settling = WaitEnd::of(readiness, deadline)?;
         let readiness = match (readiness, deadline, cancel) {
             (Readiness::Await, None, None) => Readiness::Immediate,
             (readiness, ..) => readiness,
@@ -749,7 +752,8 @@ impl Admitter {
         let mut fence = self.read_fence(node)?;
         // The view a start takes stands on the closed bound: a member whose
         // log has carried none yet waits for one first.
-        await_closed_bound(&mut fence, waited, cancel).await?;
+        self.await_closed_bound(&mut fence, settling, cancel, after_ts)
+            .await?;
         let Some(after_ts) = after_ts else {
             return Ok(());
         };
@@ -766,6 +770,46 @@ impl Admitter {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Wait, holding no thread, until `fence`'s member has a closed bound its
+    /// trees serve, within `waited` and until `cancel` is thrown: what every
+    /// view of data stands on. `after_ts` is the read's own bound, for the
+    /// refusal to name.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError::Budget`] when the operation's deadline or its cancel
+    /// ends the wait; [`DatabaseError::ReadNotReady`] for an immediate read
+    /// with no bound held.
+    async fn await_closed_bound(
+        &self,
+        fence: &mut coordinode_raft::read_fence::ReadFence,
+        waited: Option<WaitEnd>,
+        cancel: Option<&CancelFlag>,
+        after_ts: Option<u64>,
+    ) -> Result<(), DatabaseError> {
+        if fence.closed_bound_held() {
+            return Ok(());
+        }
+        let Some(waited) = waited else {
+            return Ok(());
+        };
+        let held =
+            within_deadline_and_cancel(None, cancel, fence.await_closed_bound(waited.at)).await?;
+        if held {
+            return Ok(());
+        }
+        if waited.cut {
+            return Err(DatabaseError::Budget(BudgetStop::Deadline));
+        }
+        Err(DatabaseError::ReadNotReady {
+            requested: match after_ts {
+                Some(after_ts) => after_ts,
+                None => self.database()?.read().causal_receipt(),
+            },
+            ready_through: None,
+        })
     }
 
     /// Whether a view chosen at this member's closed bound has one to stand
@@ -1012,29 +1056,6 @@ where
         }
         outcome => outcome.map_err(fence_error),
     }
-}
-
-/// Wait, holding no thread, until `fence`'s member has a closed bound, within
-/// `waited` and until `cancel` is thrown. A wait the operation's deadline
-/// cut ends as the deadline does; an immediate read's end refuses nothing
-/// here, a view chosen at the bound being refused where it is chosen.
-async fn await_closed_bound(
-    fence: &mut coordinode_raft::read_fence::ReadFence,
-    waited: Option<WaitEnd>,
-    cancel: Option<&CancelFlag>,
-) -> Result<(), DatabaseError> {
-    if fence.closed_bound_held() {
-        return Ok(());
-    }
-    let Some(waited) = waited else {
-        return Ok(());
-    };
-    let held =
-        within_deadline_and_cancel(None, cancel, fence.await_closed_bound(waited.at)).await?;
-    if !held && waited.cut {
-        return Err(DatabaseError::Budget(BudgetStop::Deadline));
-    }
-    Ok(())
 }
 
 /// The member a read this member is behind for goes to, from what the group

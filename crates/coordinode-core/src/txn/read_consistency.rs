@@ -23,9 +23,9 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReadConsistencyMode {
     /// The statement reads one view, the latest one nothing still landing can
-    /// change under it, taken with no wait; also on a replicated member that
-    /// knows no closed bound yet, where the aligned modes are not ready.
-    /// Lowest latency.
+    /// change under it, taken as it stands. A replicated member that knows no
+    /// closed bound yet has none, in this mode as in the others. Lowest
+    /// latency.
     /// Default for single-modality reads (e.g. pure vector KNN, pure graph
     /// traversal).
     #[default]
@@ -65,12 +65,6 @@ impl ReadConsistencyMode {
             Self::Snapshot => "snapshot",
             Self::Exact => "exact",
         }
-    }
-
-    /// Whether this mode needs the read's timestamp to be one every commit
-    /// below is applied at, so every modality reads the same complete state.
-    pub fn requires_aligned_view(&self) -> bool {
-        matches!(self, Self::Snapshot | Self::Exact)
     }
 }
 
