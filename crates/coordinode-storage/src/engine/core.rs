@@ -2094,15 +2094,20 @@ impl Deployment {
         &self,
         mutations: &[Mutation],
     ) -> StorageResult<crate::engine::footprint::Admitted> {
-        self.admit_proposal(mutations, crate::engine::footprint::Admit::Client)
+        self.admit_by(
+            mutations,
+            crate::engine::footprint::Admit::Client,
+            |bytes, class| self.footprints.admit(bytes, class),
+        )
     }
 
-    /// Admit `mutations` as a write of `class` before it is proposed to the
-    /// group's log: the free-space reserve, then the owned footprint of every
-    /// endpoint with a hard limit, reclaiming once before a refusal. The
-    /// returned admission holds the room until it drops, which the leader
-    /// keeps until the entry is in its log: a log append that met a limit
-    /// inside its write would stop consensus on this member.
+    /// Admit `proposal` as a write of `class` before it is handed to the
+    /// group's log, whose record of it takes at most `record` bytes: the
+    /// free-space reserve, then the owned footprint of every endpoint with a
+    /// hard limit, the log's by what the log grows by, reclaiming once before
+    /// a refusal. The returned admission holds the room until it drops, which
+    /// the leader keeps until the log answers for the entry: a log append
+    /// that met a limit inside its write would stop consensus on this member.
     ///
     /// # Errors
     ///
@@ -2111,8 +2116,35 @@ impl Deployment {
     /// footprint.
     pub fn admit_proposal(
         &self,
+        proposal: &coordinode_core::txn::proposal::RaftProposal,
+        record: u64,
+        class: crate::engine::footprint::Admit,
+    ) -> StorageResult<crate::engine::footprint::Admitted> {
+        self.admit_by(&proposal.mutations, class, |bytes, class| {
+            match self.space.log_room() {
+                Some(room) => self.footprints.admit_to_log(
+                    bytes,
+                    class,
+                    &room,
+                    &[(crate::oplog::LogWrite::Proposal(proposal.id), record)],
+                    false,
+                ),
+                None => self.footprints.admit(bytes, class),
+            }
+        })
+    }
+
+    /// The free-space reserve, then the footprints as `admit` asks them for
+    /// the size of `mutations` and the class it is admitted as, reclaiming
+    /// once when they refuse.
+    fn admit_by(
+        &self,
         mutations: &[Mutation],
         class: crate::engine::footprint::Admit,
+        admit: impl Fn(
+            u64,
+            crate::engine::footprint::Admit,
+        ) -> StorageResult<crate::engine::footprint::Admitted>,
     ) -> StorageResult<crate::engine::footprint::Admitted> {
         let class = class.on_this_thread();
         match class {
@@ -2128,7 +2160,7 @@ impl Deployment {
         // also spends the free-space headroom then.
         let bytes = crate::engine::footprint::write_footprint(mutations);
         self.space.spend(bytes);
-        self.admit_footprint(bytes, class)
+        self.admit_or_reclaim(|| admit(bytes, class))
     }
 
     /// Admit, on the owned footprint, a write of the partitions `parts` that
@@ -2168,13 +2200,22 @@ impl Deployment {
         bytes: u64,
         class: crate::engine::footprint::Admit,
     ) -> StorageResult<crate::engine::footprint::Admitted> {
-        if let Ok(admitted) = self.footprints.admit(bytes, class) {
+        self.admit_or_reclaim(|| self.footprints.admit(bytes, class))
+    }
+
+    /// What `admit` answers, asked again after one reclamation when it
+    /// refuses.
+    fn admit_or_reclaim(
+        &self,
+        admit: impl Fn() -> StorageResult<crate::engine::footprint::Admitted>,
+    ) -> StorageResult<crate::engine::footprint::Admitted> {
+        if let Ok(admitted) = admit() {
             return Ok(admitted);
         }
         self.reclaim_footprint();
         // What the reclamation freed admits the write at once; what it could
         // not leaves the refusal standing, with the footprint as it is now.
-        self.footprints.admit(bytes, class)
+        admit()
     }
 
     /// The cached write-pressure verdict (two relaxed atomic loads): the

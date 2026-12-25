@@ -716,6 +716,12 @@ impl Footprint {
         }
     }
 
+    /// An admission holding nothing yet, for a caller that holds more or
+    /// less as it goes ([`Admission::join`], [`Admission::give_back`]).
+    pub(crate) fn nothing_admitted(&self) -> Admission {
+        self.admission(0)
+    }
+
     fn admission(&self, bytes: u64) -> Admission {
         Admission {
             footprint: self.this.clone(),
@@ -1333,6 +1339,29 @@ pub struct Admission {
     bytes: u64,
 }
 
+impl Admission {
+    /// The bytes held.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Hold what `other`, an admission of the same endpoint, held too.
+    pub(crate) fn join(&mut self, mut other: Admission) {
+        debug_assert!(self.footprint.ptr_eq(&other.footprint));
+        self.bytes += std::mem::take(&mut other.bytes);
+    }
+
+    /// Give back `bytes` of those held.
+    pub(crate) fn give_back(&mut self, bytes: u64) {
+        debug_assert!(bytes <= self.bytes);
+        self.bytes -= bytes;
+        drop(Admission {
+            footprint: self.footprint.clone(),
+            bytes,
+        });
+    }
+}
+
 impl std::fmt::Debug for Admission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Admission")
@@ -1395,13 +1424,17 @@ pub fn footprint_of(data: u64, count: usize) -> u64 {
 
 /// A write's admissions on every capped endpoint, given back when it drops:
 /// held across the journal append, by when what the write added is charged
-/// to the journal.
+/// to the journal. A write to a log that accounts for its coming writes
+/// holds its share of that account on the log's endpoint instead
+/// ([`crate::oplog::room`]).
 #[derive(Debug, Default)]
 #[must_use = "an admission holds its bytes until it drops"]
 pub struct Admitted {
     /// Held for their drop, which gives the bytes back. Inline for the one
     /// or two capped endpoints a store has: a write allocates nothing here.
     held: smallvec::SmallVec<[Admission; 2]>,
+    /// Held for its drop too.
+    _log: Option<crate::oplog::room::LogHold>,
 }
 
 impl Admitted {
@@ -1812,7 +1845,44 @@ impl Footprints {
             .iter()
             .map(|footprint| footprint.admit(bytes, class))
             .collect::<Result<smallvec::SmallVec<_>, _>>()
-            .map(|held| Admitted { held });
+            .map(|held| Admitted { held, _log: None });
+        if admitted.is_err() {
+            self.squeeze();
+        }
+        admitted
+    }
+
+    /// [`Self::admit`] for writes to the log `room` accounts for: its
+    /// endpoint admits what the log grows by to hold `writes`, the others
+    /// the write's own `bytes`. `cuts` as for [`LogRoom::reserve`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::admit`].
+    ///
+    /// [`LogRoom::reserve`]: crate::oplog::LogRoom
+    pub fn admit_to_log(
+        &self,
+        bytes: u64,
+        class: Admit,
+        room: &Arc<crate::oplog::LogRoom>,
+        writes: &[(crate::oplog::LogWrite, u64)],
+        cuts: bool,
+    ) -> Result<Admitted, StorageError> {
+        let admit = || {
+            let held = self
+                .endpoints
+                .iter()
+                .filter(|footprint| !Arc::ptr_eq(footprint, room.footprint()))
+                .map(|footprint| footprint.admit(bytes, class))
+                .collect::<Result<_, _>>()?;
+            let log = room.reserve(writes, class, cuts)?;
+            Ok(Admitted {
+                held,
+                _log: Some(log),
+            })
+        };
+        let admitted = admit();
         if admitted.is_err() {
             self.squeeze();
         }

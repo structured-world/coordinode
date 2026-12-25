@@ -611,13 +611,14 @@ fn put_operation_id(op: &OperationId, out: &mut Vec<u8>) {
 }
 
 /// Whether `proposal` encodes as a frame, checked without encoding it far
-/// from the frame bound. A pipeline runs this before handing a unit to the
-/// log: the log store encodes the unit and has no way to refuse it there.
+/// from the frame bound, and the most bytes its frame takes. A pipeline runs
+/// this before handing a unit to the log: the log store encodes the unit and
+/// has no way to refuse it there.
 ///
 /// # Errors
 ///
 /// The [`FrameError`] [`encode_proposal`] would return.
-pub fn check_proposal(proposal: &RaftProposal) -> Result<(), FrameError> {
+pub fn check_proposal(proposal: &RaftProposal) -> Result<usize, FrameError> {
     check_within(proposal, &DecodeLimits::DEFAULT)
 }
 
@@ -631,7 +632,10 @@ const FRAME_HEADER_MAX: usize = 1 + 3 * 10 + 1 + 10 + 4;
 const MAX_OP_OVERHEAD: usize = 1 + 3 * 10 + 10 + 1 + 8 + 1 + 10;
 
 /// [`check_proposal`] against `limits`.
-fn check_within<'a>(unit: impl Into<UnitRef<'a>>, limits: &DecodeLimits) -> Result<(), FrameError> {
+fn check_within<'a>(
+    unit: impl Into<UnitRef<'a>>,
+    limits: &DecodeLimits,
+) -> Result<usize, FrameError> {
     let unit = unit.into();
     let ops = unit.mutations.len();
     if ops > limits.max_ops {
@@ -722,8 +726,8 @@ fn check_within<'a>(unit: impl Into<UnitRef<'a>>, limits: &DecodeLimits) -> Resu
         .and_then(|fixed| fixed.checked_add(entries))
         .and_then(|fixed| fixed.checked_add(expanded));
     match most {
-        Some(most) if most <= limits.max_frame_bytes => Ok(()),
-        _ => encode_within(unit, limits).map(drop),
+        Some(most) if most <= limits.max_frame_bytes => Ok(most),
+        _ => encode_within(unit, limits).map(|frame| frame.len()),
     }
 }
 

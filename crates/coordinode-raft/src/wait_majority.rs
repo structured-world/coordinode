@@ -81,9 +81,11 @@ impl Default for BatchConfig {
 struct BatchEntry {
     proposal: RaftProposal,
     response_tx: oneshot::Sender<Result<(), ProposalError>>,
-    /// The room its write was admitted for on this member, held until it
-    /// is answered: held for its drop.
-    _room: coordinode_storage::engine::footprint::Admitted,
+    /// The most bytes its frame takes.
+    frame: usize,
+    /// The room its write was admitted for on this member, until the attempt
+    /// that hands it to the log takes it.
+    room: Option<coordinode_storage::engine::footprint::Admitted>,
     /// The hand-over of its proposal, taken while its submitter still held
     /// the commit: a queued entry goes to the log whether or not the
     /// submitter waits for it. `None` without a store to hold it in.
@@ -97,6 +99,41 @@ type HandedOver = Arc<Vec<Unlogged>>;
 /// Take the hand-overs out of `batch`.
 fn take_handed(batch: &mut [BatchEntry]) -> HandedOver {
     Arc::new(batch.iter_mut().filter_map(|e| e.handed.take()).collect())
+}
+
+/// The room each write of `batch` holds for attempt `attempt` at it: what it
+/// was admitted for, and for an attempt after the one that took that, as much
+/// again, since each may put a copy of the entry in the log.
+fn take_rooms(
+    batch: &mut [BatchEntry],
+    closure: Option<&coordinode_storage::engine::core::StorageEngine>,
+) -> Result<Vec<coordinode_storage::engine::footprint::Admitted>, ProposalError> {
+    batch
+        .iter_mut()
+        .map(|entry| match (entry.room.take(), closure) {
+            (Some(room), _) => Ok(room),
+            (None, Some(engine)) => admit(engine, &entry.proposal, entry.frame),
+            (None, None) => Ok(coordinode_storage::engine::footprint::Admitted::default()),
+        })
+        .collect()
+}
+
+/// Admit `proposal`, whose frame takes at most `frame` bytes, against the
+/// hard limits of `engine`'s store.
+fn admit(
+    engine: &coordinode_storage::engine::core::StorageEngine,
+    proposal: &RaftProposal,
+    frame: usize,
+) -> Result<coordinode_storage::engine::footprint::Admitted, ProposalError> {
+    use coordinode_storage::engine::footprint::Admit;
+    let class = if proposal.bypass_rate_limiter {
+        Admit::Recovery
+    } else {
+        Admit::Client
+    };
+    engine
+        .admit_proposal(proposal, crate::log_room::record_bytes(frame), class)
+        .map_err(crate::proposal::storage_to_proposal_err)
 }
 
 /// Batched proposal service for concurrent `w:majority` writers.
@@ -192,7 +229,7 @@ impl WaitForMajorityService {
     pub async fn submit(&self, proposal: RaftProposal) -> Result<(), ProposalError> {
         // Refused here, alone: in a batch it would fail the log write of
         // every proposal it shares an entry with.
-        coordinode_core::txn::frame::check_proposal(&proposal)?;
+        let frame = coordinode_core::txn::frame::check_proposal(&proposal)?;
         if let Some(space) = &self.space {
             space
                 .admit()
@@ -200,20 +237,11 @@ impl WaitForMajorityService {
         }
         // Admitted alone too: the hard limit refuses this write, not the
         // batch it would share an entry with.
-        let room = match &self.admission {
-            Some(engine) => {
-                use coordinode_storage::engine::footprint::Admit;
-                let class = if proposal.bypass_rate_limiter {
-                    Admit::Recovery
-                } else {
-                    Admit::Client
-                };
-                engine
-                    .admit_proposal(&proposal.mutations, class)
-                    .map_err(crate::proposal::storage_to_proposal_err)?
-            }
-            None => coordinode_storage::engine::footprint::Admitted::default(),
-        };
+        let room = self
+            .admission
+            .as_ref()
+            .map(|engine| admit(engine, &proposal, frame))
+            .transpose()?;
         // Owned by the entry from here: dropped with it if it never gets into
         // the queue.
         let handed = self.admission.as_ref().map(|engine| {
@@ -227,7 +255,8 @@ impl WaitForMajorityService {
             .send(BatchEntry {
                 proposal,
                 response_tx,
-                _room: room,
+                frame,
+                room,
                 handed,
             })
             .await
@@ -378,11 +407,20 @@ async fn submit_batch(
             },
             None => crate::closure::StampedUnder::UNSTAMPED,
         };
+        let rooms = match take_rooms(&mut batch, closure) {
+            Ok(rooms) => rooms,
+            // Only a retry asks for room here.
+            Err(refused) => {
+                let refused = crate::proposal::retry_refused(&refused, attempt);
+                refuse_all(batch, handed, &refused);
+                return;
+            }
+        };
 
         let leading = crate::authority::leading_term(raft);
         let write = tokio::time::timeout(
             timeout,
-            stamped.client_write(raft, request, Arc::clone(&handed)),
+            stamped.client_write(raft, request, (Arc::clone(&handed), rooms)),
         );
         let result = match leading {
             // A definite answer wins a tie with the loss of authority.

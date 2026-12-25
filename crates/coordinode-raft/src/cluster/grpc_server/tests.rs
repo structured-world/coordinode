@@ -210,3 +210,40 @@ async fn an_entry_with_room_for_its_segments_growth_is_written() {
     // 16 KiB and its framing, with 64 KiB ahead of a segment this short.
     assert!(offer(Some(1 << 10), 16 << 10, 256 << 10).await, "refused");
 }
+
+/// Entries this member's log holds already are taken again at its limit: the
+/// leader sends them again when it had no answer, and they write nothing.
+/// An entry of another term at such an index replaces what the log holds, so
+/// it needs room.
+#[tokio::test]
+async fn entries_the_log_holds_take_no_room_and_replacing_ones_do() {
+    use openraft::storage::{IOFlushed, RaftLogStorage as _};
+    use openraft::type_config::TypeConfigExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine(dir.path(), Some(256 << 20));
+    let footprint = Arc::clone(engine.space().footprints().get("default").unwrap());
+    let mut log = crate::storage::LogStore::open(Arc::clone(&engine)).unwrap();
+    let held = vec![client_entry(1, 64 << 10), client_entry(2, 64 << 10)];
+    let (tx, rx) = TypeConfig::oneshot();
+    log.append(held.clone(), IOFlushed::signal(tx))
+        .await
+        .unwrap();
+    rx.await.unwrap().unwrap();
+    footprint.set_limit(footprint.committed(), 0);
+
+    let _again = reserve_entries(engine.space(), &append(held.clone(), None))
+        .expect("the log holds both already");
+    assert_eq!(footprint.admitted(), 0);
+
+    let mut other = client_entry(2, 64 << 10);
+    let leader = crate::storage::CommittedLeaderId {
+        term: 2,
+        node_id: 2,
+    };
+    other.log_id = crate::storage::LogId::new(leader, 2);
+    let refused = reserve_entries(engine.space(), &append(vec![other], Some(2)))
+        .err()
+        .expect("no room for another segment");
+    assert_eq!(refused.code(), tonic::Code::Unavailable, "{refused}");
+}

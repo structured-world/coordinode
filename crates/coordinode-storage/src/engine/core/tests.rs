@@ -2406,8 +2406,7 @@ fn admitted_write(
         key: format!("node:1:w{index}").into_bytes(),
         value,
     }]);
-    let Ok(admitted) = engine.admit_proposal(&write, crate::engine::footprint::Admit::Client)
-    else {
+    let Ok(admitted) = engine.admit_write(&write) else {
         return false;
     };
     let ts = oracle.next().as_raw();

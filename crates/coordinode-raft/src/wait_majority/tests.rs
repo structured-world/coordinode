@@ -167,7 +167,8 @@ async fn a_batch_stamped_while_its_node_does_not_lead_is_refused() {
     let entry = BatchEntry {
         proposal: make_proposal(&ProposalIdGenerator::new(), "node:1:batched", "v", ts),
         response_tx,
-        _room: coordinode_storage::engine::footprint::Admitted::default(),
+        frame: 0,
+        room: None,
         handed: None,
     };
     submit_batch(&raft, Some(&engine), vec![entry], "normal").await;

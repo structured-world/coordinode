@@ -415,6 +415,9 @@ pub struct OplogManager {
     floor: RetainedFloor,
     /// The owned footprints the segments are charged to.
     footprints: crate::engine::footprint::Footprints,
+    /// The account of the writes coming to this log, once its owner asked
+    /// for one ([`Self::account_coming_writes`]).
+    room: Option<std::sync::Arc<super::LogRoom>>,
     /// The failure the log stopped at: after a write, flush, seal or sync
     /// fails, every later append, flush and rotation is refused, so nothing
     /// is written or acknowledged past an entry that may be lost. Cleared
@@ -546,6 +549,7 @@ impl OplogManager {
             sealed: paths,
             sync: SyncMethod::default(),
             footprints: crate::engine::footprint::Footprints::default(),
+            room: None,
             stopped: None,
             synced_by_owner: false,
             #[cfg(test)]
@@ -632,6 +636,21 @@ impl OplogManager {
         }
         self.footprints = footprints;
         Ok(self)
+    }
+
+    /// Account from here on for the room of the writes coming to this log,
+    /// so they are admitted by what its segments grow by
+    /// ([`super::room`]). Asked for after [`Self::with_footprints`]; `None`
+    /// on an endpoint without a hard limit.
+    pub fn account_coming_writes(&mut self) -> Option<std::sync::Arc<super::LogRoom>> {
+        let footprint = self.footprints.for_path(&self.dir)?;
+        let room = super::LogRoom::new(
+            std::sync::Arc::clone(footprint),
+            self.max_bytes,
+            self.max_entries,
+        );
+        self.room = Some(std::sync::Arc::clone(&room));
+        Some(room)
     }
 
     /// Remove the segment file at `path` and give back what it was charged.
@@ -750,6 +769,17 @@ impl OplogManager {
         // A refusal that wrote nothing leaves the log running; a write that
         // failed part way stops it.
         let broken = writer.is_broken();
+        if let Some(room) = &self.room
+            && appended.is_ok()
+            && let Some(charge) = writer.charge()
+        {
+            room.written(
+                entry.index,
+                writer.total_bytes(),
+                writer.entry_count(),
+                charge,
+            );
+        }
         self.stop_on(appended, broken)
     }
 
@@ -843,6 +873,9 @@ impl OplogManager {
                 return self.stop_on(Err(e), true);
             }
         };
+        if let Some(room) = &self.room {
+            room.sealed();
+        }
         if let Some(idx) = parse_first_index(&path) {
             self.sealed.push((idx, path));
             self.sealed.sort_by_key(|&(idx, _)| idx);

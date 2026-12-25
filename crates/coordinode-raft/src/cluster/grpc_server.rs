@@ -18,6 +18,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use coordinode_core::group::GroupId;
+use coordinode_storage::oplog::{LogPosition, LogRoom, LogWrite};
 use coordinode_wire::peer::PeerConnectInfo;
 use futures_util::{Stream, StreamExt};
 use tonic::metadata::MetadataMap;
@@ -104,47 +105,74 @@ struct Rooms {
 /// The rooms a request's entries take, by whose room pays: the group's own
 /// work with the client entries already committed, and the client entries
 /// not committed yet ([`entries_footprint`]).
+#[derive(Default)]
 struct EntryRooms {
-    recovery: u64,
-    client: u64,
+    recovery: EntryRoom,
+    client: EntryRoom,
+    /// The entries replace some this member's log holds.
+    cuts: bool,
+}
+
+/// The room some of a request's entries take.
+#[derive(Default)]
+struct EntryRoom {
+    /// The bytes of their writes.
+    bytes: u64,
+    /// What they write to the log and the most each takes there, for a log
+    /// that accounts for its room.
+    writes: Vec<(LogWrite, u64)>,
+}
+
+impl EntryRoom {
+    fn is_empty(&self) -> bool {
+        self.bytes == 0 && self.writes.is_empty()
+    }
 }
 
 /// Reserve the room the entries of `req` take: the client entries not
 /// committed yet as client writes, the group's own work and the entries
-/// already committed from the recovery reserve.
+/// already committed from the recovery reserve. On the endpoint of a log
+/// with a hard limit that is what the log grows by to hold them, so the log
+/// does not meet the limit once the consensus has taken them.
 fn reserve_entries(
     space: &coordinode_storage::engine::space::SpaceGuard,
     req: &openraft::raft::AppendEntriesRequest<TypeConfig>,
 ) -> Reserved {
-    reserve_rooms(space, &entries_footprint(req))
+    let log = space.log_room();
+    reserve_rooms(
+        space,
+        log.as_ref(),
+        &entries_footprint(req, log.as_deref())?,
+    )
 }
 
 /// [`reserve_entries`] for the rooms [`entries_footprint`] took apart. By
 /// the free-space monitor's last reading: it never reads the filesystem.
 fn reserve_rooms(
     space: &coordinode_storage::engine::space::SpaceGuard,
+    log: Option<&Arc<LogRoom>>,
     rooms: &EntryRooms,
 ) -> Reserved {
     use coordinode_storage::engine::footprint::{Admit, Admitted};
+    let reserve = |room: &EntryRoom, class, cuts| {
+        if room.is_empty() {
+            return Ok(Admitted::default());
+        }
+        match log {
+            Some(log) => space.reserve_in_log(room.bytes, class, log, &room.writes, cuts),
+            None => space.reserve(room.bytes, class),
+        }
+        .map_err(|e| Status::unavailable(e.to_string()))
+    };
     // Client entries are client writes to the disk: below its free-space
     // reserve or at its hard limit it takes none, and the leader sends them
     // again once room comes back.
-    let client = if rooms.client == 0 {
-        Admitted::default()
-    } else {
-        space
-            .reserve(rooms.client, Admit::Client)
-            .map_err(|e| Status::unavailable(e.to_string()))?
-    };
+    let client = reserve(&rooms.client, Admit::Client, rooms.cuts)?;
     // Committed entries are acknowledged history the member takes as its own
     // work, out of the recovery reserve.
-    let recovery = if rooms.recovery == 0 {
-        Admitted::default()
-    } else {
-        space
-            .reserve(rooms.recovery, Admit::Recovery)
-            .map_err(|e| Status::unavailable(e.to_string()))?
-    };
+    // The log is cut once for the request.
+    let cuts = rooms.cuts && rooms.client.is_empty();
+    let recovery = reserve(&rooms.recovery, Admit::Recovery, cuts)?;
     Ok(Rooms {
         _recovery: recovery,
         _client: client,
@@ -242,24 +270,78 @@ fn entry_room(entry: &crate::storage::Entry) -> (u64, u64) {
 /// client proposals of entries already committed take the recovery
 /// reserve, since a committed entry is acknowledged history the group holds
 /// and refusing it would only leave this member behind; the client
-/// proposals of entries not committed yet are client writes.
-fn entries_footprint(req: &openraft::raft::AppendEntriesRequest<TypeConfig>) -> EntryRooms {
+/// proposals of entries not committed yet are client writes. Entries `log`
+/// holds already take none: a leader sends again what it had no answer for.
+fn entries_footprint(
+    req: &openraft::raft::AppendEntriesRequest<TypeConfig>,
+    log: Option<&LogRoom>,
+) -> Result<EntryRooms, Status> {
     let committed = req.leader_commit.as_ref().map(|id| id.index);
-    let mut rooms = EntryRooms {
-        recovery: 0,
-        client: 0,
-    };
+    let mut rooms = EntryRooms::default();
+    let last = log.and_then(LogRoom::last);
+    let held = last.and_then(|last| held_through(&req.entries, last));
     for entry in &req.entries {
+        if held.is_some_and(|held| entry.log_id.index <= held) {
+            continue;
+        }
+        rooms.cuts |= last.is_some_and(|last| entry.log_id.index <= last.index);
+        let is_committed = committed.is_some_and(|c| entry.log_id.index <= c);
         let (own, client) = entry_room(entry);
         // Bounded by the size of a message received.
-        rooms.recovery += own;
-        if committed.is_some_and(|c| entry.log_id.index <= c) {
-            rooms.recovery += client;
+        rooms.recovery.bytes += own;
+        if is_committed {
+            rooms.recovery.bytes += client;
         } else {
-            rooms.client += client;
+            rooms.client.bytes += client;
+        }
+        if log.is_some() {
+            log_writes(entry, is_committed, &mut rooms)?;
         }
     }
+    Ok(rooms)
+}
+
+/// The last of `entries` a log ending at `last` surely holds, with every one
+/// before it. Logs that agree on one entry agree up to it, and the leader of
+/// a term only appends: an entry of the term the log ends in, not past that
+/// end, is the one the log holds there.
+fn held_through(entries: &[crate::storage::Entry], last: LogPosition) -> Option<u64> {
+    entries
+        .iter()
+        .rev()
+        .map(|entry| crate::log_room::position(&entry.log_id))
+        .find(|at| at.index <= last.index && at.term == last.term)
+        .map(|at| at.index)
+}
+
+/// Add to `rooms` what `entry` writes to the log.
+fn log_writes(
+    entry: &crate::storage::Entry,
+    committed: bool,
+    rooms: &mut EntryRooms,
+) -> Result<(), Status> {
+    let unfit = |e: &dyn std::fmt::Display| Status::internal(format!("an entry for the log: {e}"));
+    if let openraft::entry::EntryPayload::Normal(request) = &entry.payload
+        && !request.proposals.is_empty()
+    {
+        for proposal in &request.proposals {
+            let bytes = crate::log_room::proposal_bytes(proposal).map_err(|e| unfit(&e))?;
+            let room = if committed || proposal.bypass_rate_limiter {
+                &mut rooms.recovery
+            } else {
+                &mut rooms.client
+            };
+            room.writes.push((LogWrite::Proposal(proposal.id), bytes));
+        }
+        return Ok(());
+    }
+    let bytes = crate::log_room::bare_entry_bytes(entry).map_err(|e| unfit(&e))?;
+    rooms.recovery.bytes += bytes;
     rooms
+        .recovery
+        .writes
+        .push((LogWrite::Entry(entry.log_id.index), bytes));
+    Ok(())
 }
 
 /// Why a replica could not be added to a server.
@@ -627,31 +709,35 @@ impl RaftService for RaftGrpcHandler {
         // reaches the consensus until its answer, which the consensus gives
         // in order, one per request.
         let space = Arc::clone(&replica.space);
-        let cut = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let cut: Arc<parking_lot::Mutex<Option<Status>>> = Arc::default();
         let cut_in = Arc::clone(&cut);
         let owed: Arc<parking_lot::Mutex<std::collections::VecDeque<Rooms>>> = Arc::default();
         let owed_in = Arc::clone(&owed);
         // One request at a time: the next is not taken before this one's
         // room is held, so the rooms queue in the order of the answers.
         let input_stream = input_stream.take_while(move |req| {
-            let rooms = (!req.entries.is_empty()).then(|| entries_footprint(req));
+            let rooms = (!req.entries.is_empty()).then(|| {
+                let log = space.log_room();
+                let rooms = entries_footprint(req, log.as_deref());
+                (log, rooms)
+            });
             let (space, owed_in, cut_in) = (
                 Arc::clone(&space),
                 Arc::clone(&owed_in),
                 Arc::clone(&cut_in),
             );
             async move {
-                let Some(rooms) = rooms else {
+                let Some((log, rooms)) = rooms else {
                     owed_in.lock().push_back(Rooms::default());
                     return true;
                 };
-                match reserve_rooms(&space, &rooms) {
+                match rooms.and_then(|rooms| reserve_rooms(&space, log.as_ref(), &rooms)) {
                     Ok(room) => {
                         owed_in.lock().push_back(room);
                         true
                     }
-                    Err(_) => {
-                        cut_in.store(true, core::sync::atomic::Ordering::Release);
+                    Err(refused) => {
+                        *cut_in.lock() = Some(refused);
                         false
                     }
                 }
@@ -659,17 +745,8 @@ impl RaftService for RaftGrpcHandler {
         });
         let catch_up = replica.catch_up.clone();
         let input_stream = input_stream.inspect(move |req| catch_up.note(req));
-        let no_space =
-            futures_util::stream::once(
-                async move { cut.load(core::sync::atomic::Ordering::Acquire) },
-            )
-            .filter_map(|cut| async move {
-                cut.then(|| {
-                    Err(Status::unavailable(
-                        "no space: this member takes no entries until disk space is freed",
-                    ))
-                })
-            });
+        let no_space = futures_util::stream::once(async move { cut.lock().take() })
+            .filter_map(|refused| async move { refused.map(Err) });
         let wrong_group = futures_util::stream::once(async move {
             foreign.load(core::sync::atomic::Ordering::Acquire)
         })

@@ -1473,6 +1473,11 @@ impl SegmentWriter {
         self.entry_count
     }
 
+    /// What the segment is charged to, on an endpoint with a hard limit.
+    pub(crate) fn charge(&self) -> Option<&std::sync::Arc<crate::engine::footprint::FileCharge>> {
+        self.charge.as_ref()
+    }
+
     /// Total bytes written to the entries section.
     pub fn total_bytes(&self) -> u64 {
         self.total_bytes

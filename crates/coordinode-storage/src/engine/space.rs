@@ -41,6 +41,7 @@ use coordinode_core::txn::wake::Wake;
 use crate::engine::config::{Durability, StorageConfig};
 use crate::engine::footprint::{Admit, Admitted, Footprints};
 use crate::error::{StorageError, StorageResult};
+use crate::oplog::{LogRoom, LogWrite};
 
 /// How often the monitor reads free space with nothing else waking it.
 pub const DEFAULT_FREE_SPACE_CHECK_MS: u64 = 10_000;
@@ -76,6 +77,10 @@ pub struct SpaceGuard {
     wake: Arc<Wake>,
     /// The endpoints' hard limits, answered for with the free space.
     footprints: Footprints,
+    /// The account of the store's consensus log, while one is open on an
+    /// endpoint with a hard limit. Read only to admit a write to that log.
+    // no-std: spin::RwLock
+    log: parking_lot::RwLock<Weak<LogRoom>>,
     /// Test builds only: how many times free space was read.
     #[cfg(test)]
     readings: AtomicU64,
@@ -126,6 +131,7 @@ impl SpaceGuard {
             check_ms: AtomicU64::new(config.free_space_check_ms.max(1)),
             wake: Arc::new(Wake::default()),
             footprints: Footprints::default(),
+            log: parking_lot::RwLock::new(Weak::new()),
             #[cfg(test)]
             readings: AtomicU64::new(0),
         };
@@ -218,6 +224,21 @@ impl SpaceGuard {
         self
     }
 
+    /// Admit writes to the consensus log by `room`, its account, for as long
+    /// as the log is open.
+    pub fn admit_log_by(&self, room: &Arc<LogRoom>) {
+        *self.log.write() = Arc::downgrade(room);
+    }
+
+    /// The account of the open consensus log; `None` without a hard limit on
+    /// its endpoint.
+    pub fn log_room(&self) -> Option<Arc<LogRoom>> {
+        if self.footprints.is_empty() {
+            return None;
+        }
+        self.log.read().upgrade()
+    }
+
     /// The endpoints' hard limits the guard answers for.
     pub fn footprints(&self) -> &Footprints {
         &self.footprints
@@ -275,12 +296,41 @@ impl SpaceGuard {
     /// As [`Self::admit`], and [`StorageError::CapacityExhausted`] when the
     /// write does not fit.
     pub fn reserve(&self, bytes: u64, class: Admit) -> StorageResult<Admitted> {
+        self.reserve_by(bytes, class, |class| self.footprints.admit(bytes, class))
+    }
+
+    /// [`Self::reserve`] for writes to the log `room` accounts for
+    /// ([`Footprints::admit_to_log`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::reserve`].
+    pub fn reserve_in_log(
+        &self,
+        bytes: u64,
+        class: Admit,
+        room: &Arc<LogRoom>,
+        writes: &[(LogWrite, u64)],
+        cuts: bool,
+    ) -> StorageResult<Admitted> {
+        self.reserve_by(bytes, class, |class| {
+            self.footprints
+                .admit_to_log(bytes, class, room, writes, cuts)
+        })
+    }
+
+    fn reserve_by(
+        &self,
+        bytes: u64,
+        class: Admit,
+        admit: impl FnOnce(Admit) -> StorageResult<Admitted>,
+    ) -> StorageResult<Admitted> {
         let class = class.on_this_thread();
         match class {
             Admit::Client => self.admit()?,
             Admit::Recovery => self.admit_recovery()?,
         }
-        let admitted = self.footprints.admit(bytes, class)?;
+        let admitted = admit(class)?;
         self.spend(bytes);
         Ok(admitted)
     }

@@ -258,12 +258,15 @@ impl RaftProposalPipeline {
     /// does not run its group's version, a disk below its reserve, an
     /// endpoint's hard limit without room for it. The returned admission
     /// holds the write's room until it drops, which the caller keeps until
-    /// the entry is in this leader's log: an append that met the limit inside
-    /// its write would stop consensus here. Control records (membership,
+    /// the log answers for the entry, however long it waits itself: an append
+    /// that met the limit inside its write would stop consensus here. The
+    /// proposal's frame takes at most `frame` bytes ([`check_proposal`]).
+    /// Control records (membership,
     /// commit decisions) are the group's own work and may use the reserve.
     fn check_admission(
         &self,
         proposal: &RaftProposal,
+        frame: usize,
     ) -> Result<coordinode_storage::engine::footprint::Admitted, ProposalError> {
         use crate::cluster::version::MemberState;
         use coordinode_storage::engine::footprint::{Admit, Admitted, write_footprint};
@@ -279,7 +282,7 @@ impl RaftProposalPipeline {
         match (&self.closure, &self.space) {
             // The engine reclaims room before it refuses.
             (Some(engine), _) => engine
-                .admit_proposal(&proposal.mutations, class)
+                .admit_proposal(proposal, crate::log_room::record_bytes(frame), class)
                 .map_err(storage_to_proposal_err),
             (None, Some(space)) => space
                 .reserve(write_footprint(&proposal.mutations), class)
@@ -355,8 +358,8 @@ impl RaftProposalPipeline {
         &self,
         proposal: &RaftProposal,
     ) -> Result<ProposalOutcome, ProposalError> {
-        check_proposal(proposal)?;
-        let room = self.check_admission(proposal)?;
+        let frame = check_proposal(proposal)?;
+        let room = self.check_admission(proposal, frame)?;
         {
             use openraft::rt::watch::WatchReceiver;
             let rx = self.raft.metrics();
@@ -404,8 +407,8 @@ impl RaftProposalPipeline {
     ) -> Result<ProposalOutcome, ProposalError> {
         use openraft::rt::watch::WatchReceiver;
 
-        check_proposal(proposal)?;
-        let room = self.check_admission(proposal)?;
+        let frame = check_proposal(proposal)?;
+        let room = self.check_admission(proposal, frame)?;
         let mut metrics_rx = self.raft.metrics();
         let (members, majority, term) = {
             let m = metrics_rx.borrow_watched();
@@ -551,11 +554,10 @@ impl RaftProposalPipeline {
         &self,
         proposal: &RaftProposal,
     ) -> Result<ProposalOutcome, ProposalError> {
-        check_proposal(proposal)?;
+        let frame = check_proposal(proposal)?;
         #[cfg(feature = "stage-timing")]
         let admitting = std::time::Instant::now();
-        // Held across every attempt: each may put the entry in the log.
-        let _room = self.check_admission(proposal)?;
+        let mut admitted = Some(self.check_admission(proposal, frame)?);
         #[cfg(feature = "stage-timing")]
         coordinode_storage::stage_timing::record("raft.admission", admitting);
         let start = std::time::Instant::now();
@@ -574,11 +576,21 @@ impl RaftProposalPipeline {
             #[cfg(feature = "stage-timing")]
             let stamping = std::time::Instant::now();
             let (request, stamped, handed) = self.entry(proposal, attempt).await?;
+            // Each attempt may put a copy of the entry in the log, and holds
+            // its room until the log answers for that copy.
+            let room = match admitted.take() {
+                Some(room) => room,
+                None => self
+                    .check_admission(proposal, frame)
+                    .map_err(|refused| retry_refused(&refused, attempt))?,
+            };
             #[cfg(feature = "stage-timing")]
             coordinode_storage::stage_timing::record("raft.stamp", stamping);
             let leading = crate::authority::leading_term(&self.raft);
-            let write =
-                tokio::time::timeout(timeout, stamped.client_write(&self.raft, request, handed));
+            let write = tokio::time::timeout(
+                timeout,
+                stamped.client_write(&self.raft, request, (handed, room)),
+            );
             let result = match leading {
                 // A definite answer wins a tie with the loss of authority.
                 Some(term) => tokio::select! {
@@ -668,6 +680,14 @@ impl RaftProposalPipeline {
 /// happen rather than infer it from time passing.
 #[cfg(test)]
 pub(crate) static ATTEMPT_TIMED_OUT: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// The answer to a proposer whose attempt `attempt`, past the first, was
+/// refused before it reached the log: the refusal speaks for that attempt
+/// alone, an earlier one is in the log, where it may commit.
+pub(crate) fn retry_refused(refused: &ProposalError, attempt: u32) -> ProposalError {
+    tracing::warn!(attempt, %refused, "a retried proposal was refused");
+    ProposalError::Timeout { retries: attempt }
+}
 
 /// The answer to a proposer whose unit the log left out: definite, nothing
 /// of it applied.

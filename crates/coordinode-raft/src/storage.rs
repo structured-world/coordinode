@@ -947,6 +947,9 @@ pub struct LogStore {
     engine: crate::engine_hold::EngineHold,
     /// Oplog manager for log entry segments.
     oplog: Arc<Mutex<OplogManager>>,
+    /// The room of the entries coming to this log, on an endpoint with a
+    /// hard limit: told what the log took and where it ends.
+    room: Option<Arc<coordinode_storage::oplog::LogRoom>>,
     /// Waiters for "my proposal is durable in this log", see [`AppendNotifier`].
     append_notifier: Arc<AppendNotifier>,
     /// Writes appends and makes them durable off the Raft core, and answers
@@ -1314,7 +1317,7 @@ impl LogStore {
         // at a time, as the member-local journal is.
         let footprints = engine.footprints().clone();
         let limit = footprints.for_path(&active_dir).map_or(0, |f| f.limit());
-        let oplog = OplogManager::open_multi(
+        let mut oplog = OplogManager::open_multi(
             &active_dir,
             &recovery_dirs,
             shard_id,
@@ -1337,6 +1340,7 @@ impl LogStore {
         // The store's change feeds read this log: they learn where it starts
         // and when a cut rewrites its segments from the log itself.
         engine.register_log(&recovery_dirs, oplog.retained_floor());
+        let room = oplog.account_coming_writes();
 
         let last_purged = promises.purged;
         // The last entry in the segments; its recovery reads the last segment
@@ -1403,6 +1407,12 @@ impl LogStore {
             }
         }
 
+        // Entries are admitted by it from here on, whoever hands them over.
+        if let Some(room) = &room {
+            room.ends_at(last_log_id.as_ref().map(crate::log_room::position));
+            engine.space().admit_log_by(room);
+        }
+
         let append_notifier = Arc::new(AppendNotifier::default());
         let oplog = Arc::new(Mutex::new(oplog));
         let tail = Arc::new(parking_lot::Mutex::new(crate::log_sync::Tail::default()));
@@ -1427,6 +1437,7 @@ impl LogStore {
             engine: crate::engine_hold::EngineHold::new(engine, "raft log store"),
             purge: LogPurge::new(Arc::clone(&oplog), last_purged, incarnation),
             oplog,
+            room,
             append_notifier,
             sync,
             tail,
@@ -1474,6 +1485,7 @@ impl LogStore {
         LogStore {
             engine: self.engine.share(name),
             oplog: Arc::clone(&self.oplog),
+            room: self.room.clone(),
             last_log_id: Arc::clone(&self.last_log_id),
             purge: self.purge.clone(),
             append_notifier: Arc::clone(&self.append_notifier),
@@ -1995,6 +2007,9 @@ impl RaftLogStorage<TypeConfig> for LogStore {
                 .last_log_id
                 .lock()
                 .map_err(|_| io::Error::other("last_log_id mutex poisoned"))? = Some(log_id);
+            if let Some(room) = &store.room {
+                room.ends_at(Some(crate::log_room::position(&log_id)));
+            }
             Ok(())
         })
         .await
@@ -2091,6 +2106,15 @@ impl LogStore {
             .last_log_id
             .lock()
             .map_err(|_| io::Error::other("last_log_id mutex poisoned"))? = Some(last);
+        // Before the writer can have written them.
+        if let Some(room) = &self.room {
+            for entry in &entries {
+                room.taken(
+                    crate::log_room::position(&entry.log_id),
+                    crate::log_room::writes(entry),
+                );
+            }
+        }
         // In this log now, each before every entry its leader appends later:
         // a bound that leadership stamps from here on need not stay below
         // them (see `PendingCommits::stamp_closed_below_sealing`).
@@ -2140,6 +2164,9 @@ impl LogStore {
             .last_log_id
             .lock()
             .map_err(|_| io::Error::other("last_log_id mutex poisoned"))? = last_log_id;
+        if let Some(room) = &self.room {
+            room.ends_at(last_log_id.as_ref().map(crate::log_room::position));
+        }
 
         tracing::debug!(
             keep_through = last_log_id.map(|id| id.index),

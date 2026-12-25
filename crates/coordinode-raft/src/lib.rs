@@ -5,6 +5,7 @@ pub mod engine_hold;
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod limited_store;
+mod log_room;
 mod log_sync;
 pub mod member;
 pub mod proposal;
