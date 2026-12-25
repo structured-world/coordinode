@@ -31,6 +31,7 @@ use coordinode_core::txn::proposal::{
     MetadataCommand, Mutation, PartitionId, ProposalError, ProposalIdGenerator, ProposalPipeline,
     RaftProposal,
 };
+use coordinode_core::txn::sought::SoughtNode;
 use coordinode_core::txn::timestamp::{Timestamp, TimestampOracle};
 use coordinode_core::txn::write_concern::{Journal, WriteConcern};
 
@@ -181,6 +182,20 @@ pub enum CommitError {
         expected: Option<u64>,
         /// The version the record has now. `None` means it is absent.
         current: Option<u64>,
+    },
+    /// The attempt creates a node because it found none of a pattern, and one
+    /// was committed past its view. Nothing was applied. A new attempt gets
+    /// past it once its view holds that commit.
+    #[error(
+        "node {node} of the pattern this transaction found no node of was committed at \
+         {commit_ts}, past its view. Nothing was applied; retry the whole transaction.",
+        node = node.as_raw()
+    )]
+    SoughtNodeCommitted {
+        /// The node.
+        node: coordinode_core::graph::node::NodeId,
+        /// The commit that wrote it.
+        commit_ts: u64,
     },
     /// A condition this attempt's result depends on no longer holds, or
     /// another attempt in flight holds an incompatible one. Nothing was
@@ -493,6 +508,9 @@ pub struct Transaction<'a> {
     /// commit is refused when any was written from there on, before the read
     /// or after it.
     protected_reads: rustc_hash::FxHashMap<(Partition, Vec<u8>), StorageSnapshot>,
+    /// The patterns this attempt found no node of and creates one for
+    /// ([`Self::depend_on_absence`]).
+    sought_absent: Vec<SoughtNode>,
     /// Whether the statement running now reads for update.
     reading_for_update: bool,
     /// The schema generation as it stood when this attempt began. Every claim
@@ -682,6 +700,8 @@ pub struct TransactionState {
     /// Parked: a record read for update by one statement stays protected
     /// until the commit, after that statement's result is closed.
     protected_reads: rustc_hash::FxHashMap<(Partition, Vec<u8>), StorageSnapshot>,
+    /// Parked for the same reason as the claims.
+    sought_absent: Vec<SoughtNode>,
     /// Whether the next statement reads for update
     /// ([`TransactionState::read_for_update`]).
     reading_for_update: bool,
@@ -825,7 +845,8 @@ impl TransactionState {
 
     /// Approximate size in bytes of the buffered, uncommitted mutations —
     /// the point write buffer (keys + values) plus the adjacency and node
-    /// merge buffers — and of the records read for update it protects. An
+    /// merge buffers — of the records read for update it protects, and of the
+    /// patterns it found no node of. An
     /// interactive transaction caps this against a configured ceiling so a
     /// client that buffers without committing cannot grow leader memory
     /// unbounded.
@@ -846,7 +867,13 @@ impl TransactionState {
             .keys()
             .map(|(_, k)| k.len() + size_of::<StorageSnapshot>())
             .sum();
-        writes + adj_ops + node_deltas + protected
+        // Sizes of memory that exists: each fits in usize.
+        let sought: usize = self
+            .sought_absent
+            .iter()
+            .map(|pattern| pattern.held_bytes() as usize)
+            .sum();
+        writes + adj_ops + node_deltas + protected + sought
     }
 }
 
@@ -988,6 +1015,7 @@ impl<'a> Transaction<'a> {
             expected_versions: Vec::new(),
             accepted_writes: Vec::new(),
             protected_reads: rustc_hash::FxHashMap::default(),
+            sought_absent: Vec::new(),
             reading_for_update: false,
             schema_generation: engine.schema_generation(),
             schema_changed: false,
@@ -1293,6 +1321,7 @@ impl<'a> Transaction<'a> {
             expected_versions: self.expected_versions,
             accepted_writes: self.accepted_writes,
             protected_reads: self.protected_reads,
+            sought_absent: self.sought_absent,
             reading_for_update: self.reading_for_update,
             schema_generation: self.schema_generation,
             schema_changed: self.schema_changed,
@@ -1335,6 +1364,7 @@ impl<'a> Transaction<'a> {
             expected_versions: std::mem::take(&mut self.expected_versions),
             accepted_writes: std::mem::take(&mut self.accepted_writes),
             protected_reads: std::mem::take(&mut self.protected_reads),
+            sought_absent: std::mem::take(&mut self.sought_absent),
             reading_for_update: self.reading_for_update,
             schema_generation: self.schema_generation,
             schema_changed: std::mem::take(&mut self.schema_changed),
@@ -1385,6 +1415,7 @@ impl<'a> Transaction<'a> {
             expected_versions: state.expected_versions,
             accepted_writes: state.accepted_writes,
             protected_reads: state.protected_reads,
+            sought_absent: state.sought_absent,
             reading_for_update: state.reading_for_update,
             schema_generation: state.schema_generation,
             schema_changed: state.schema_changed,
@@ -2509,6 +2540,54 @@ impl<'a> Transaction<'a> {
         Ok(())
     }
 
+    /// Commit only while no node of `pattern` is committed past this
+    /// attempt's view: it found none, and creates one.
+    ///
+    /// The node created shares no key with another of the pattern, so the
+    /// write set cannot tell the two apart. The pattern alone keeps no other
+    /// attempt in flight out; a claim on
+    /// [`ClaimScope::SoughtNode`](coordinode_core::txn::invariant::ClaimScope::SoughtNode)
+    /// does.
+    ///
+    /// # Errors
+    ///
+    /// The budget's refusal of what the pattern holds, after which every
+    /// later write is refused too.
+    pub fn depend_on_absence(
+        &mut self,
+        pattern: SoughtNode,
+    ) -> Result<(), coordinode_core::budget::BudgetStop> {
+        // A size of memory that exists fits in usize.
+        self.admit_staged(pattern.held_bytes() as usize)?;
+        self.sought_absent.push(pattern);
+        Ok(())
+    }
+
+    /// Refuse the commit when a node this attempt found absent
+    /// ([`Self::depend_on_absence`]) was committed past its view.
+    fn check_sought_absent(&self) -> Result<(), CommitError> {
+        use crate::engine::claims::evaluate::sought::{UnseenNode, committed_since};
+
+        if self.sought_absent.is_empty() {
+            return Ok(());
+        }
+        // As for the claims: from the oldest commit that could still land
+        // under the view when it was chosen.
+        let view = self.snapshot.unwrap_or_else(|| self.engine.view_snapshot());
+        let unseen_from = self.validate_from.unwrap_or(view);
+        match committed_since(
+            self.engine,
+            &self.sought_absent,
+            (view, unseen_from),
+            &self.write_buffer,
+        )? {
+            Some(UnseenNode { node, commit_ts }) => {
+                Err(CommitError::SoughtNodeCommitted { node, commit_ts })
+            }
+            None => Ok(()),
+        }
+    }
+
     /// Write this record only while its version is still `expected`.
     ///
     /// `None` means the record must not exist: the create-if-absent form,
@@ -3169,6 +3248,10 @@ impl<'a> Transaction<'a> {
                 Err(reason) => return Err(CommitError::InvariantRefused { reason }),
             }
         }
+
+        // Before the claims: a node the attempt did not see can hold a unique
+        // value it takes too, and what it has to do then is find that node.
+        self.check_sought_absent()?;
 
         // Both halves of the condition check, now that the protection is
         // installed: the registry saw the attempts in flight beside this one,

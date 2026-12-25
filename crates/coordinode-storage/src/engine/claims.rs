@@ -267,6 +267,12 @@ impl ClaimRegistry {
     pub fn attempts(&self) -> usize {
         self.inner.lock().by_attempt.len()
     }
+
+    /// Attempts asleep until a claim incompatible with theirs is released.
+    #[cfg(any(test, feature = "test-faults"))]
+    pub fn waiting(&self) -> usize {
+        self.inner.lock().waiters.len()
+    }
 }
 
 /// One attempt's live reservation. Releases it on drop.

@@ -6419,9 +6419,9 @@ async fn reads_at_times_no_wait_brings(installing: bool) {
 }
 
 /// A view a leader proved of one namespace, past a commit it holds in flight
-/// in another, stays whole when it stops leading: a cursor opened on it
-/// reads the same rows after the next leader wrote and those writes applied
-/// here, and a read begun then sees them.
+/// in another, stays whole when it stops leading: read again at the same time
+/// after the next leader wrote and those writes applied here, it gives the
+/// same rows, and a read begun then sees the new ones.
 /// Bug prevented: a view chosen as the leader and read as a follower took in
 /// the next leader's writes part by part.
 #[cfg(feature = "tenancy")]

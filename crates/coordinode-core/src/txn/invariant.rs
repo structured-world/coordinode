@@ -169,6 +169,16 @@ pub enum ClaimScope {
         /// The value's encoded tuple.
         tuple: Vec<u8>,
     },
+    /// The nodes of one pattern, looked for by labels and property values:
+    /// one that would be created if none is there has no identity to claim
+    /// yet. Nodes of one pattern in two namespaces are apart.
+    SoughtNode {
+        /// The namespace searched.
+        namespace: NamespaceId,
+        /// The pattern, by its
+        /// [`pattern_key`](crate::txn::sought::SoughtNode::pattern_key).
+        pattern: Vec<u8>,
+    },
 }
 
 /// The stored nodes a unique index's build has not reached yet, which a
@@ -309,6 +319,11 @@ pub enum ClaimPredicate {
         /// where those overlap. `None` holds every owner to every instant.
         timeline: Option<OwnerTimeline>,
     },
+    /// The attempt found no node of the pattern its scope names and creates
+    /// one, as one step: no two attempts do that at once. Whether one was
+    /// committed past the attempt's view is decided at the commit apart from
+    /// this, from the nodes themselves.
+    FoundOrCreated,
 }
 
 impl ClaimPredicate {
@@ -566,6 +581,10 @@ impl Claim {
             // answer the same race earlier, without the holder.
             (UniqueHolder { .. }, UniqueHolder { .. }) => true,
 
+            // The one that lands second would create a node beside the one it
+            // did not see: it waits, and finds it.
+            (FoundOrCreated, FoundOrCreated) => false,
+
             // An overlap this function does not recognise is not permission
             // to proceed.
             _ => false,
@@ -629,6 +648,16 @@ impl ClaimScope {
                     tuple: t2,
                 },
             ) => g1 == g2 && t1 == t2,
+            (
+                SoughtNode {
+                    namespace: n1,
+                    pattern: p1,
+                },
+                SoughtNode {
+                    namespace: n2,
+                    pattern: p2,
+                },
+            ) => n1 == n2 && p1 == p2,
 
             // A pair's edge is incident to both its endpoints, so it is
             // inside the incident scope of either one under the same type

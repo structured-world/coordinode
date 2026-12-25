@@ -550,6 +550,19 @@ struct StatementRun<'r> {
     ended: Option<coordinode_query::executor::catalog_wait::WaitEnded>,
 }
 
+/// Why an attempt that applied nothing runs again, and from what view.
+enum RunAgain {
+    /// From one chosen once an entry of this term, the one this member leads
+    /// in, applied here.
+    AppliedTerm(u64),
+    /// From one that holds the commit of this node, which the attempt looked
+    /// for and did not see.
+    HoldingCommit {
+        node: coordinode_core::graph::node::NodeId,
+        commit_ts: u64,
+    },
+}
+
 /// The view one attempt of a statement reads.
 struct StatementView {
     /// The timestamp identifying the attempt.
@@ -4697,12 +4710,15 @@ impl Database {
     ) -> Result<Attempt, DatabaseError> {
         let mut attempt = 1;
         let mut backoff = self.autocommit_backoff;
+        // The latest commit an attempt did not see and has to.
+        let mut unseen = None;
         loop {
             // Only an auto-commit statement runs again.
             let mode = std::mem::replace(&mut txn_mode, TxnMode::AutoCommit);
             #[cfg(feature = "stage-timing")]
             let attempting = Instant::now();
-            let outcome = self.attempt_statement(run, mode, scan_paging, read_hold.as_deref_mut());
+            let outcome =
+                self.attempt_statement(run, mode, unseen, scan_paging, read_hold.as_deref_mut());
             #[cfg(feature = "stage-timing")]
             coordinode_storage::stage_timing::record("embed.attempt", attempting);
             match outcome {
@@ -4720,10 +4736,27 @@ impl Database {
                     backoff *= 2;
                     attempt += 1;
                 }
-                Ok(ControlFlow::Continue(term)) if run.waits_at_caller => {
+                // The write is contended, so the run counts; the commit it
+                // met is known, so it waits for that one and not for a time.
+                Ok(ControlFlow::Continue(RunAgain::HoldingCommit { node, commit_ts })) => {
+                    if attempt >= self.autocommit_attempts.get()
+                        || !self.await_view_holding(commit_ts, run.session)?
+                    {
+                        return Err(ExecutionError::SoughtNodeCommitted { node, commit_ts }.into());
+                    }
+                    tracing::debug!(
+                        attempt,
+                        commit_ts,
+                        "auto-commit statement runs again to find a node committed past its view"
+                    );
+                    // Later than the one before: the view held that one.
+                    unseen = Some((node, commit_ts));
+                    attempt += 1;
+                }
+                Ok(ControlFlow::Continue(RunAgain::AppliedTerm(term))) if run.waits_at_caller => {
                     return Ok(Attempt::UnappliedTerm(term));
                 }
-                Ok(ControlFlow::Continue(term)) => {
+                Ok(ControlFlow::Continue(RunAgain::AppliedTerm(term))) => {
                     tracing::debug!(
                         term,
                         "auto-commit statement runs again once the leader's term applies here"
@@ -4734,6 +4767,45 @@ impl Database {
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// Wait until a view chosen here for `session` holds the commit at
+    /// `commit_ts`: until no commit its namespace can see at or below it is
+    /// in flight, for a durable read none unsynced either, and on a
+    /// replicated member until its log brings nothing more there. A later
+    /// commit in flight, or one confined to another namespace, holds nothing
+    /// up. `false` for a session that waits for nothing, when no such view
+    /// is there yet.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError::Budget`] when the statement's deadline or
+    /// cancellation ends the wait.
+    fn await_view_holding(
+        &self,
+        commit_ts: u64,
+        session: &QuerySession,
+    ) -> Result<bool, DatabaseError> {
+        use coordinode_core::txn::read_concern::Readiness;
+
+        let durable = session.read_concern.is_durable();
+        let scope = self.engine.view_scope();
+        // Only a member applying a log can lack the proof.
+        let (blocked, unproved) = (
+            self.causal_blocked(commit_ts, durable),
+            self.engine.is_unsettled_at(commit_ts, scope),
+        );
+        if session.causal.readiness == Readiness::Immediate {
+            return Ok(!(blocked || unproved));
+        }
+        if blocked {
+            wait_in_budget(self.causal_bound_met(commit_ts, durable), &session.budget)?;
+        }
+        if unproved {
+            let proved = self.engine.pending_commits().whole_above(commit_ts, scope);
+            wait_in_budget(proved, &session.budget)?;
+        }
+        Ok(true)
     }
 
     /// The view an attempt in `txn_mode` reads; one that `reads_no_data` (it
@@ -5010,16 +5082,18 @@ impl Database {
     }
 
     /// Run the statement's plan once: choose its view, execute, and commit
-    /// unless it belongs to an interactive transaction. `Continue` names the
-    /// term this member leads in and has applied nothing of yet, for a
-    /// statement that proposed nothing and may run again once it has.
+    /// unless it belongs to an interactive transaction. `unseen` is a node
+    /// an earlier attempt did not see, with the commit its view has to hold.
+    /// `Continue` is for a statement that proposed nothing and may run
+    /// again, with what it runs again for.
     fn attempt_statement(
         &self,
         run: &StatementRun<'_>,
         mut txn_mode: TxnMode,
+        unseen: Option<(coordinode_core::graph::node::NodeId, u64)>,
         scan_paging: &mut Option<ScanPaging>,
         read_hold: Option<&mut ReadHold>,
-    ) -> Result<ControlFlow<Attempt, u64>, DatabaseError> {
+    ) -> Result<ControlFlow<Attempt, RunAgain>, DatabaseError> {
         let &StatementRun { plan, session, .. } = run;
         // A first step stops before a read of history: its rest waits.
         if !run.first_step
@@ -5038,6 +5112,16 @@ impl Database {
         } = self.statement_view(&mut txn_mode, session, plan.root.inspects_this_member())?;
         if let Some(bound) = run.causal_after_ts {
             self.check_view_holds_bound(bound, snapshot, session.read_concern.is_durable())?;
+        }
+        // The view is exclusive. One this side of the commit, withdrawn below
+        // it since the wait, would only miss the node again.
+        if let Some((node, commit_ts)) = unseen
+            && snapshot <= commit_ts
+        {
+            return Ok(ControlFlow::Continue(RunAgain::HoldingCommit {
+                node,
+                commit_ts,
+            }));
         }
         // Held to the end of the statement, or by the caller that asked
         // for it, which keeps it at least that long.
@@ -5261,7 +5345,13 @@ impl Database {
             Err(ExecutionError::LeadershipChanged { term })
                 if run.reexecutable && self.engine.pending_commits().applied_term() < term =>
             {
-                return Ok(ControlFlow::Continue(term));
+                return Ok(ControlFlow::Continue(RunAgain::AppliedTerm(term)));
+            }
+            Err(ExecutionError::SoughtNodeCommitted { node, commit_ts }) if run.reexecutable => {
+                return Ok(ControlFlow::Continue(RunAgain::HoldingCommit {
+                    node,
+                    commit_ts,
+                }));
             }
             ran => ran?,
         };
@@ -6585,6 +6675,9 @@ mod client_ops;
 mod consumers;
 mod error;
 mod fields;
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod find_or_create_tests;
 mod id_lease;
 mod index_builds;
 mod index_maintenance;

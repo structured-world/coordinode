@@ -703,6 +703,10 @@ ATTACH (a:Address)-[:HAS_ADDRESS]->(u:User) INTO u.address
 
 Atomic match-or-create. Avoids the TOCTOU race condition inherent in `MERGE`.
 
+Of two `UPSERT`s of the same key running at once, one creates the node and the other matches it, on any member and without a unique index. The key is the pattern: its labels, its property names and their values, in whatever order they are written, within one namespace. `UPSERT`s of different keys do not exclude each other by this key; they can still meet on a unique index covering both, or on a node both write. Two `UPSERT`s that look for one node by different properties (`{email: $e}` and `{email: $e, tenant: $t}`) have different keys: running at once, both can create it. Look the node up by the same properties everywhere, or declare the value unique. A relationship pattern is one key as a whole. An `UPSERT` of one is not told of a relationship that another statement creates, at the same time, between two nodes that both existed before.
+
+`MERGE` and `UPSERT` both create only while no node of the pattern has been committed since the state they read. When one has, a statement run on its own runs again and matches it (see [Conflict Semantics](../guide/transactions.md#conflict-semantics)). Two `MERGE`s still running side by side can each create a node, unless a unique index covers the value.
+
 ```cypher
 UPSERT MATCH (u:User {email: $email})
 ON MATCH  SET u.login_count = u.login_count + 1, u.last_login = now()

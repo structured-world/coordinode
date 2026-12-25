@@ -3369,7 +3369,7 @@ fn an_ordinary_read_does_not_wait_for_a_commit_in_flight() {
 
 /// Two namespaces of one store: `reader`, a session in the first, and the
 /// id of the second, `other`.
-fn reader_and_other(
+pub(super) fn reader_and_other(
     dir: &tempfile::TempDir,
 ) -> (
     Database,
@@ -3394,7 +3394,7 @@ fn reader_and_other(
 
 /// A commit held in flight, owned by `owner`: it stays registered until the
 /// returned admission is dropped.
-fn hold_in_flight(
+pub(super) fn hold_in_flight(
     db: &Database,
     owner: coordinode_storage::engine::pending::EffectOwner,
 ) -> (u64, coordinode_storage::engine::pending::Admission<'_>) {
@@ -3652,23 +3652,21 @@ fn a_causal_receipt_covers_a_commit_above_one_in_flight() {
 }
 
 /// Two statements that each find a node or create it, one after the other,
-/// leave one node, also while an unrelated commit is held in flight below the
-/// first. The first is acknowledged above the commit held, and a second
-/// reading below that commit finds nothing; its write of a node of its own
-/// overlaps no key of the first, so only a check of what it did not find can
-/// tell it.
+/// leave one node, also while a commit that may be of their namespace is held
+/// in flight below the first. The first is acknowledged above the commit
+/// held, and a second reading below that commit finds nothing; its write of a
+/// node of its own overlaps no key of the first, so only a check of what it
+/// did not find can tell it. It then waits for the commit held, below which
+/// no view can show it the node, and matches.
 #[test]
 fn a_repeated_merge_beside_a_commit_in_flight_creates_one_node() {
-    find_or_create_twice_beside_a_commit_in_flight("MERGE (u:User {email: 'a@x'})");
+    find_or_create_twice_beside_a_commit_in_flight(super::find_or_create_tests::MERGE);
 }
 
 /// As above for the statement documented as one atomic find-or-create.
 #[test]
 fn a_repeated_upsert_beside_a_commit_in_flight_creates_one_node() {
-    find_or_create_twice_beside_a_commit_in_flight(
-        "UPSERT MATCH (u:User {email: 'a@x'}) ON MATCH SET u.seen = 1 \
-         ON CREATE CREATE (u:User {email: 'a@x'})",
-    );
+    find_or_create_twice_beside_a_commit_in_flight(super::find_or_create_tests::UPSERT);
 }
 
 fn find_or_create_twice_beside_a_commit_in_flight(statement: &str) {
@@ -3683,8 +3681,15 @@ fn find_or_create_twice_beside_a_commit_in_flight(statement: &str) {
             .expect(statement)
             .commit_ts()
     };
-    let (first, second) = (run(), run());
-    drop(admission);
+    // Not held up by the commit in flight.
+    let first = run();
+    let sleeps = super::CAUSAL_WAIT_SLEEPS.load(std::sync::atomic::Ordering::SeqCst);
+    let (second, waited) = std::thread::scope(|scope| {
+        let second = scope.spawn(run);
+        let waited = sleeps_in_a_wait(&second, sleeps);
+        drop(admission);
+        (second.join().expect("the second statement"), waited)
+    });
 
     let stored = stored_users(&db);
     assert_eq!(
@@ -3692,6 +3697,15 @@ fn find_or_create_twice_beside_a_commit_in_flight(statement: &str) {
         1,
         "held at {in_flight}, acknowledged at {first:?} and {second:?}; \
          stored as (node, committed at): {stored:?}"
+    );
+    assert!(
+        waited,
+        "no view held the first's node before {in_flight} ended"
+    );
+    assert_eq!(
+        super::find_or_create_tests::seen(&db),
+        [1],
+        "created by the first, matched once by the second"
     );
 }
 
@@ -3805,7 +3819,7 @@ fn replicated_read_bounded_at_a_commit_in_flight_waits_for_it(
 
 /// A Raft fence that never pauses anything: marks the store as one whose
 /// commits arrive through a consensus log, as a replicated member's is.
-struct LogApplied;
+pub(super) struct LogApplied;
 
 impl coordinode_storage::engine::core::RaftApplyFence for LogApplied {
     fn with_applies_paused(
@@ -4002,7 +4016,10 @@ fn a_member_with_no_closed_bound_answers_no_read() {
 
 /// Until a statement of `reader` sleeps in a wait of the store, counted from
 /// `sleeps` before it began, or ends without one: whether it waits.
-fn sleeps_in_a_wait<T>(reader: &std::thread::ScopedJoinHandle<'_, T>, sleeps: usize) -> bool {
+pub(super) fn sleeps_in_a_wait<T>(
+    reader: &std::thread::ScopedJoinHandle<'_, T>,
+    sleeps: usize,
+) -> bool {
     use std::sync::atomic::Ordering;
 
     let asleep_by = Instant::now() + Duration::from_secs(30);

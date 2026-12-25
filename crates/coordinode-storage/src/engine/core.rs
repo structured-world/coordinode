@@ -10106,6 +10106,24 @@ impl StorageEngine {
         ))
     }
 
+    /// Whether anything of `part` may have been written at or after
+    /// `since_seqno`, by the highest write the tree holds: read without
+    /// looking at a key.
+    ///
+    /// # Errors
+    ///
+    /// The partition's tree is not open.
+    pub(crate) fn may_have_changed_since(
+        &self,
+        part: Partition,
+        since_seqno: u64,
+    ) -> StorageResult<bool> {
+        Ok(self
+            .tree(part)?
+            .get_highest_seqno()
+            .is_some_and(|highest| highest >= since_seqno))
+    }
+
     /// Keys touched (written, merged, or deleted) at or after `since_seqno`
     /// (inclusive), deduplicated and sorted. Inclusive pairs with the snapshot
     /// convention (a snapshot at `S` sees versions strictly below `S`): the
@@ -10134,11 +10152,7 @@ impl StorageEngine {
     ) -> StorageResult<Vec<Vec<u8>>> {
         use lsm_tree::{AnyTree, ScanSinceEvent};
 
-        if self
-            .tree(part)?
-            .get_highest_seqno()
-            .is_none_or(|highest| highest < since_seqno)
-        {
+        if !self.may_have_changed_since(part, since_seqno)? {
             return Ok(Vec::new());
         }
         #[cfg(any(test, feature = "test-faults"))]

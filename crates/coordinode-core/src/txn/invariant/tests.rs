@@ -842,6 +842,29 @@ fn a_claim_set_keeps_one_of_each_and_grows_only_into_its_room() {
     assert_eq!(claims.room_for(0), 0);
 }
 
+/// Two attempts creating a node of one pattern each did not find exclude each
+/// other; one of another pattern, or of the same pattern in another
+/// namespace, is no concern of theirs.
+#[test]
+fn a_node_found_or_created_is_claimed_by_its_pattern_in_its_namespace() {
+    use crate::namespace::NamespaceId;
+
+    let created = |namespace, pattern: &[u8]| {
+        set(vec![Claim::new(
+            ClaimScope::SoughtNode {
+                namespace: NamespaceId::from_raw(namespace),
+                pattern: pattern.to_vec(),
+            },
+            ClaimPredicate::FoundOrCreated,
+            GEN,
+        )])
+    };
+    let conflicts = |other: ClaimSet| created(1, b"a").first_conflict(&other).is_some();
+    assert!(conflicts(created(1, b"a")));
+    assert!(!conflicts(created(1, b"b")));
+    assert!(!conflicts(created(2, b"a")));
+}
+
 /// Restating predicates in place keeps one of each: two bounds over one
 /// scope stated with different trends become one claim once both are given
 /// the trend the writes show, the first stated stays, and the set still

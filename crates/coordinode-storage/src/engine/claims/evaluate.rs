@@ -26,6 +26,8 @@ use crate::engine::core::StorageEngine;
 use crate::engine::partition::Partition;
 use crate::error::StorageResult;
 
+pub mod sought;
+
 /// The attempt's own staged adjacency mutations, in the order they were
 /// staged, so the evaluation sees the post-state rather than the state before
 /// the attempt ran.
@@ -425,6 +427,11 @@ impl<'a> Evaluation<'a> {
                     node_deltas,
                 ),
             },
+
+            // A footprint: it keeps a second creation of the pattern out
+            // while this one is in flight. What was committed before is
+            // decided by [`sought::committed_since`].
+            (ClaimScope::SoughtNode { .. }, ClaimPredicate::FoundOrCreated) => Ok(Verdict::Holds),
 
             // An overlap this evaluator has no evidence for stays undecided, and
             // a caller treats that as a refusal rather than a pass.
