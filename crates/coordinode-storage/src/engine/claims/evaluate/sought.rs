@@ -413,14 +413,14 @@ impl<'e> Search<'e> {
         {
             // A copy of a temporal node's state is no node row.
             Some(bytes) if !is_node_copy(&bytes) => {
-                records.push(decoded_under(&bytes, &mut paid)?);
+                push_row(&mut records, &bytes, &mut paid)?;
             }
             _ => {
                 let versions = temporal_node_id_prefix(shard, node);
                 for guard in self.engine.prefix_scan(Partition::NodeHistory, &versions)? {
                     let (_, bytes) = guard.into_inner()?;
                     self.work(1)?;
-                    records.push(decoded_under(&bytes, &mut paid)?);
+                    push_row(&mut records, &bytes, &mut paid)?;
                 }
             }
         }
@@ -589,6 +589,41 @@ fn decoded_under(bytes: &[u8], paid: &mut Option<MemoryCharge<'_>>) -> StorageRe
         StorageError::Serialization("a node record holds more than its decoding takes".into())
     })?);
     Ok(record)
+}
+
+/// Add the node row `bytes` to `rows`, with `paid` covering the room of the
+/// list and what each row holds outside it.
+fn push_row(
+    rows: &mut Vec<NodeRecord>,
+    bytes: &[u8],
+    paid: &mut Option<MemoryCharge<'_>>,
+) -> StorageResult<()> {
+    let row = decoded_under(bytes, paid)?;
+    make_room(rows, paid)?;
+    if let Some(paid) = paid {
+        // Paid for as a place of the list from here on.
+        paid.shrink(size_of::<NodeRecord>() as u64);
+    }
+    rows.push(row);
+    Ok(())
+}
+
+/// Make room in `list` for one more: one place at first, then as many again
+/// as it has. Under a budget `paid` grows by the whole new room before it is
+/// taken, since a list that moves holds both rooms at once.
+fn make_room<T>(list: &mut Vec<T>, paid: &mut Option<MemoryCharge<'_>>) -> StorageResult<()> {
+    let Some(paid) = paid else {
+        return Ok(());
+    };
+    let places = list.capacity();
+    if list.len() < places {
+        return Ok(());
+    }
+    let more = places.max(1);
+    paid.grow(((places + more) * size_of::<T>()) as u64)?;
+    list.reserve_exact(more);
+    paid.shrink((places * size_of::<T>()) as u64);
+    Ok(())
 }
 
 /// Whether `value` is compared by what it holds.

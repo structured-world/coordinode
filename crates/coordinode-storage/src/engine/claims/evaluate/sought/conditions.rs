@@ -17,7 +17,7 @@ use coordinode_core::txn::sought::{
 };
 
 use super::paths::{Route, Step};
-use super::{NodeRows, Search};
+use super::{NodeRows, Search, make_room};
 use crate::engine::partition::Partition;
 use crate::error::{StorageError, StorageResult};
 
@@ -33,11 +33,25 @@ enum Part {
 /// of a temporal one.
 enum States<'s, 'e> {
     Node(NodeId, NodeRows<'e>, Vec<usize>),
-    Crossed(&'s Step, Vec<Record<'e>>),
+    Crossed(&'s Step, Records<'e>),
 }
 
-/// A relationship's record: the property its key tells it by, and those
-/// stored.
+/// The records of one relationship, and what pays for the list of them.
+struct Records<'e> {
+    list: Vec<Record<'e>>,
+    paid: Option<MemoryCharge<'e>>,
+}
+
+impl<'e> Records<'e> {
+    fn push(&mut self, record: Record<'e>) -> StorageResult<()> {
+        make_room(&mut self.list, &mut self.paid)?;
+        self.list.push(record);
+        Ok(())
+    }
+}
+
+/// A relationship's record: the property its key tells it by, those stored,
+/// and what pays for the two.
 struct Record<'e> {
     identity: Option<(String, Value)>,
     stored: Vec<(u32, Value)>,
@@ -63,7 +77,7 @@ impl States<'_, '_> {
     fn len(&self) -> usize {
         match self {
             Self::Node(.., matching) => matching.len(),
-            Self::Crossed(_, records) => records.len(),
+            Self::Crossed(_, records) => records.list.len(),
         }
     }
 }
@@ -132,15 +146,20 @@ impl<'e> Search<'e> {
         &mut self,
         wanted: &SoughtRelationship,
         step: &Step,
-    ) -> StorageResult<Vec<Record<'e>>> {
+    ) -> StorageResult<Records<'e>> {
         let (of, engine) = (&step.of, self.engine);
-        let mut records = Vec::new();
+        let mut records = Records {
+            list: Vec::new(),
+            paid: self.budget.map(QueryBudget::empty_charge),
+        };
         if of.has_versions {
             let pair = temporal_edgeprop_pair_prefix(&of.name, step.source, step.target);
             for guard in engine.prefix_scan(Partition::EdgeProp, &pair)? {
                 let (key, stored) = guard.into_inner()?;
                 self.work(1)?;
-                records.extend(self.record_of(wanted, step, &key, &stored)?);
+                if let Some(record) = self.record_of(wanted, step, &key, &stored)? {
+                    records.push(record)?;
+                }
             }
             return Ok(records);
         }
@@ -150,13 +169,17 @@ impl<'e> Search<'e> {
             key.extend_from_slice(identity);
         }
         match engine.get(Partition::EdgeProp, &key)? {
-            Some(stored) => records.extend(self.record_of(wanted, step, &key, &stored)?),
+            Some(stored) => {
+                if let Some(record) = self.record_of(wanted, step, &key, &stored)? {
+                    records.push(record)?;
+                }
+            }
             None if step.instance.is_none() && wanted.properties.is_empty() => {
                 records.push(Record {
                     identity: None,
                     stored: Vec::new(),
                     _paid: None,
-                });
+                })?;
             }
             None => {}
         }
@@ -178,10 +201,10 @@ impl<'e> Search<'e> {
             return Ok(None);
         }
         if let Some(paid) = &mut paid {
-            // The list of them grows to twice what it holds at most. The key
-            // spells the value it tells the record by in no fewer bytes.
+            // The key spells the value it tells the record by in no fewer
+            // bytes.
             let named = step.of.identity.as_ref().map_or(0, |i| i.column.len());
-            paid.grow((2 * size_of::<Record<'_>>() + named + key.len()) as u64)?;
+            paid.grow((named + key.len()) as u64)?;
         }
         let identity = step.of.identity.as_ref().and_then(|identity| {
             // A version is bound by its start as a number.
@@ -263,7 +286,7 @@ impl<'e> Search<'e> {
             States::Crossed(step, records) => {
                 let Record {
                     identity, stored, ..
-                } = &records[chosen];
+                } = &records.list[chosen];
                 SoughtElement::Relationship(SoughtCrossed {
                     edge_type: &step.of.name,
                     source: step.source,

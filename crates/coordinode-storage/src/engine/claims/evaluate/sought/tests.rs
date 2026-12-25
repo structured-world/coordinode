@@ -1114,3 +1114,32 @@ fn a_row_that_does_not_decode_is_an_error() {
         Err(StorageError::Serialization(_))
     ));
 }
+
+/// The room of a list is paid for before the list takes it, together with the
+/// room it moves out of, and is all that stays paid for once it moved: an
+/// item that holds nothing of its own is no free one.
+#[test]
+fn the_room_of_a_list_is_paid_for_before_it_is_taken() {
+    let place = size_of::<Option<String>>() as u64;
+    let budget = QueryBudget::new(6 * place);
+    let mut paid = Some(budget.empty_charge());
+    let mut list: Vec<Option<String>> = Vec::new();
+    // Moving from two places to four holds six at once.
+    for held in [1, 2, 4, 4] {
+        make_room(&mut list, &mut paid).expect("room");
+        list.push(None);
+        assert_eq!(budget.memory_used(), held * place);
+        assert_eq!(list.capacity() as u64, held);
+    }
+    let refused = make_room(&mut list, &mut paid);
+    assert!(
+        matches!(
+            refused,
+            Err(StorageError::Budget(BudgetStop::Memory { .. }))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(list.capacity(), 4, "refused before it moved");
+    drop(paid);
+    assert_eq!(budget.memory_used(), 0, "given back");
+}
