@@ -3651,6 +3651,102 @@ fn a_causal_receipt_covers_a_commit_above_one_in_flight() {
     );
 }
 
+/// Two statements that each find a node or create it, one after the other,
+/// leave one node, also while an unrelated commit is held in flight below the
+/// first. The first is acknowledged above the commit held, and a second
+/// reading below that commit finds nothing; its write of a node of its own
+/// overlaps no key of the first, so only a check of what it did not find can
+/// tell it.
+#[test]
+fn a_repeated_merge_beside_a_commit_in_flight_creates_one_node() {
+    find_or_create_twice_beside_a_commit_in_flight("MERGE (u:User {email: 'a@x'})");
+}
+
+/// As above for the statement documented as one atomic find-or-create.
+#[test]
+fn a_repeated_upsert_beside_a_commit_in_flight_creates_one_node() {
+    find_or_create_twice_beside_a_commit_in_flight(
+        "UPSERT MATCH (u:User {email: 'a@x'}) ON MATCH SET u.seen = 1 \
+         ON CREATE CREATE (u:User {email: 'a@x'})",
+    );
+}
+
+fn find_or_create_twice_beside_a_commit_in_flight(statement: &str) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(dir.path()).expect("open");
+    let pending = Arc::clone(db.engine().pending_commits());
+    let (in_flight, admission) = pending
+        .admit_allocated(|| db.oracle.next().as_raw(), Vec::new(), Vec::new(), None)
+        .expect("admit an unrelated commit");
+    let run = || {
+        db.execute_cypher_shared(statement, None, None, None, None)
+            .expect(statement)
+            .commit_ts()
+    };
+    let (first, second) = (run(), run());
+    drop(admission);
+
+    let stored = stored_users(&db);
+    assert_eq!(
+        stored.len(),
+        1,
+        "held at {in_flight}, acknowledged at {first:?} and {second:?}; \
+         stored as (node, committed at): {stored:?}"
+    );
+}
+
+/// Every `User` node the store holds, with the commit that wrote it.
+fn stored_users(db: &Database) -> Vec<(u64, Option<u64>)> {
+    db.execute_cypher_shared("MATCH (u:User) RETURN id(u) AS id", None, None, None, None)
+        .expect("the stored users")
+        .rows
+        .iter()
+        .map(|row| {
+            let id = created_id(std::slice::from_ref(row));
+            let node = coordinode_core::graph::node::NodeId::from_raw(id);
+            (id, db.node_version(node).expect("the node's version"))
+        })
+        .collect()
+}
+
+/// A MERGE carrying the receipt of the one before it is not answered below
+/// it: refused as not ready while a commit under the receipt is in flight,
+/// and finding the node once that commit is gone.
+#[test]
+fn a_merge_bounded_by_the_receipt_of_another_finds_its_node() {
+    use coordinode_core::txn::read_concern::{ReadConcern, Readiness};
+
+    const MERGE: &str = "MERGE (u:User {email: 'a@x'})";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(dir.path()).expect("open");
+    let pending = Arc::clone(db.engine().pending_commits());
+    let (_, admission) = pending
+        .admit_allocated(|| db.oracle.next().as_raw(), Vec::new(), Vec::new(), None)
+        .expect("admit an unrelated commit");
+    let receipt = db
+        .execute_cypher_shared(MERGE, None, None, None, None)
+        .expect("the first merge")
+        .commit_ts()
+        .expect("its receipt");
+    let bounded = ReadConcern {
+        after_ts: Some(receipt),
+        readiness: Readiness::Immediate,
+        ..ReadConcern::default()
+    };
+
+    let refused = db.execute_cypher_shared(MERGE, None, None, Some(&bounded), None);
+    assert!(
+        matches!(refused, Err(DatabaseError::ReadNotReady { requested, .. }) if requested == receipt),
+        "a commit under the receipt is in flight: {refused:?}"
+    );
+    drop(admission);
+    db.execute_cypher_shared(MERGE, None, None, Some(&bounded), None)
+        .expect("met once the commit is gone");
+    let stored = stored_users(&db);
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    assert_eq!(stored[0].1, Some(receipt), "written by the first alone");
+}
+
 /// On a replicated member a read bounded at a commit still registered in
 /// flight waits for it within the read's wait, as on a standalone store: the
 /// commit is applied through the log, and only its writer has not withdrawn
