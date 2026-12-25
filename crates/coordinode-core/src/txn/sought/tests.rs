@@ -67,6 +67,7 @@ fn path(start: SoughtNode, hops: Vec<(SoughtRelationship, SoughtNode)>) -> Sough
                 end,
             })
             .collect(),
+        conditions: Vec::new(),
     })
 }
 
@@ -262,22 +263,36 @@ fn a_path_back_to_its_start_is_a_pattern_of_its_own() {
     );
 }
 
-/// A relationship lacking a property matches NULL asked for it, so NULL
-/// decides nothing by itself; NaN no relationship matches.
+/// No stored value equals NULL or NaN: one lacking the property is asked for
+/// by a condition.
 #[test]
-fn a_null_of_a_relationship_is_not_judged() {
-    let of = |value| {
-        SoughtRelationship::new(
-            vec!["R".into()],
-            Crossing::Along,
-            vec![property("w", value)],
-            Vec::new(),
-        )
+fn a_relationship_nothing_equals_is_not_sought() {
+    for value in [Value::Null, Value::Float(f64::NAN)] {
+        let properties = vec![property("w", value.clone())];
+        let sought =
+            SoughtRelationship::new(vec!["R".into()], Crossing::Along, properties, Vec::new());
+        assert_eq!(sought, None, "{value:?}");
+    }
+}
+
+/// A condition goes with a node sought alone only when it reads nothing but
+/// that node, which is then at the start.
+#[test]
+fn a_condition_of_one_node_goes_with_it() {
+    let of = |place, name: &str| SoughtRead::OfNode {
+        place,
+        name: name.into(),
+        field: None,
     };
-    let null = of(Value::Null).expect("a relationship without the property matches");
-    assert!(null.properties.is_empty());
-    assert_eq!(null.unjudged, ["w"]);
-    assert_eq!(of(Value::Float(f64::NAN)), None);
+    let equal =
+        |reads| SoughtCondition::new(of(1, "n"), reads, 0, |read: &[Value]| read.first().cloned());
+    let own = equal(vec![of(1, "m"), SoughtRead::NodeId { place: 1 }]);
+    assert!(own.clone().of_node_alone(0).is_none());
+    let alone = own.of_node_alone(1).expect("it reads the node alone");
+    assert_eq!(alone.property, of(0, "n"));
+    assert_eq!(alone.reads, [of(0, "m"), SoughtRead::NodeId { place: 0 }]);
+    assert_eq!(alone.asked(&[Value::Int(3)]), Some(Value::Int(3)));
+    assert!(equal(vec![of(0, "n")]).of_node_alone(1).is_none());
 }
 
 /// An integer and a float property are different values, as `=` has it, and

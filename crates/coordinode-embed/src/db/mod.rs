@@ -5288,7 +5288,8 @@ impl Database {
         } else {
             execute(plan, &mut ctx)
         };
-        if ran.is_err() && ctx.txn.has_landed_rows() {
+        let rows_stay = ran.is_err() && ctx.txn.has_landed_rows();
+        if rows_stay {
             run.reexecutable.set(false);
         }
         let results = match ran {
@@ -5360,7 +5361,15 @@ impl Database {
                     commit_ts,
                 }));
             }
-            ran => ran?,
+            Err(e) => {
+                let refused = DatabaseError::from(e);
+                return Err(if rows_stay {
+                    refused.with_landed_rows()
+                } else {
+                    refused
+                });
+            }
+            Ok(results) => results,
         };
         // Park the (uncommitted) transaction state so the caller can re-hold it
         // for the next statement of an interactive transaction. `take_state`

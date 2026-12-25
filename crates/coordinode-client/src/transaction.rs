@@ -264,7 +264,7 @@ impl Transaction {
     /// Run a statement inside the transaction that reads for update: every
     /// node it reads stays protected until the commit, after its rows are
     /// returned. The commit is then refused with
-    /// [`Reason::TransactionConflict`], nothing of the transaction applied,
+    /// [`Reason::TransactionConflict`], no node or relationship changed,
     /// when another transaction updated or deleted one of those nodes after
     /// the transaction's view, whether before this read or after it. The
     /// version protected is the one this statement saw: no version, timestamp
@@ -355,7 +355,8 @@ impl Transaction {
     ///
     /// # Errors
     ///
-    /// - [`ClientError::Server`]: refused, nothing applied. A
+    /// - [`ClientError::Server`]: refused, nothing applied but the rows
+    ///   written to `STORAGE COLUMNAR` tables, which stay. A
     ///   [`Reason::RevisionMismatch`] names the versions of the node that
     ///   moved; a [`Reason::TransactionConflict`] asks for the whole
     ///   transaction again under a new one.

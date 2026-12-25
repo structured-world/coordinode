@@ -8,7 +8,9 @@ use coordinode_core::graph::edge::{
 use coordinode_core::graph::intern::{encode_field_id, field_id_key, field_name_key};
 use coordinode_core::index::encoding::{encode_entry_key, encode_tuple};
 use coordinode_core::index::identity::GenerationId;
-use coordinode_core::txn::sought::{Crossing, SoughtHop, SoughtPath, SoughtRelationship};
+use coordinode_core::txn::sought::{
+    Crossing, SoughtCondition, SoughtHop, SoughtPath, SoughtRead, SoughtRelationship,
+};
 use tempfile::TempDir;
 
 use super::*;
@@ -223,6 +225,10 @@ type Hop = (
 );
 
 fn path(start: SoughtNode, hops: Vec<Hop>) -> SoughtMatch {
+    path_where(start, hops, Vec::new())
+}
+
+fn path_where(start: SoughtNode, hops: Vec<Hop>, conditions: Vec<SoughtCondition>) -> SoughtMatch {
     SoughtMatch::Path(SoughtPath {
         shard_id: 0,
         start,
@@ -234,6 +240,7 @@ fn path(start: SoughtNode, hops: Vec<Hop>) -> SoughtMatch {
                 end,
             })
             .collect(),
+        conditions,
     })
 }
 
@@ -434,6 +441,228 @@ fn a_walk_returns_over_another_relationship_of_the_pair() {
         instance(2);
         assert_eq!(unseen_path(&engine, &two, view).is_some(), found, "two");
     }
+}
+
+/// What holds within one hop holds across the hops of a pattern: the
+/// relationship one crossed is not crossed by another, whichever is of
+/// several, and one of another type is no such relationship.
+#[test]
+fn a_path_crosses_no_relationship_in_two_hops() {
+    let a = || pattern(&["A"], &[]);
+    let either = |edge_type| related(&[edge_type], Crossing::Either, &[]);
+    let two = path(
+        a(),
+        vec![(either("R"), 1..=1, a()), (either("R"), 1..=1, a())],
+    );
+    let walk_first = path(
+        a(),
+        vec![(either("R"), 1..=2, a()), (either("R"), 1..=1, a())],
+    );
+    let turned = path(
+        a(),
+        vec![
+            (related(&["R"], Crossing::Along, &[]), 1..=1, a()),
+            (related(&["R"], Crossing::Against, &[]), 1..=1, a()),
+        ],
+    );
+    let any_then_r = path(
+        a(),
+        vec![
+            (related(&[], Crossing::Either, &[]), 1..=1, a()),
+            (either("R"), 1..=1, a()),
+        ],
+    );
+    let of_two_types = path(
+        a(),
+        vec![(either("R"), 1..=1, a()), (either("S"), 1..=1, a())],
+    );
+
+    let (engine, _dir) = engine();
+    super::super::tests::define(&engine, "R", false, false);
+    super::super::tests::define(&engine, "S", false, false);
+    write(&engine, 1, &["A"], &[]);
+    write(&engine, 2, &["A"], &[]);
+    let view = engine.snapshot();
+    link(&engine, "R", 1, 2);
+    write(&engine, 1, &["A"], &[("n", Value::Int(1))]);
+    for sought in [&two, &walk_first, &turned, &any_then_r, &of_two_types] {
+        assert_eq!(unseen_path(&engine, sought, view), None, "{sought:?}");
+    }
+    link(&engine, "S", 1, 2);
+    for sought in [&any_then_r, &of_two_types] {
+        assert!(unseen_path(&engine, sought, view).is_some(), "{sought:?}");
+    }
+    for sought in [&two, &walk_first, &turned] {
+        assert_eq!(unseen_path(&engine, sought, view), None, "{sought:?}");
+    }
+    write(&engine, 3, &["A"], &[]);
+    link(&engine, "R", 3, 2);
+    for sought in [&two, &walk_first, &turned] {
+        assert!(unseen_path(&engine, sought, view).is_some(), "{sought:?}");
+    }
+}
+
+/// Two hops there and back over a pair with two relationships need one each:
+/// when one relationship alone has what both ask for, there is no path.
+#[test]
+fn two_hops_need_a_relationship_each() {
+    let of = |name: &str, field, value: &str| {
+        related(&["R"], Crossing::Either, &[(name, field, text(value))])
+    };
+    let a = || pattern(&["A"], &[]);
+    let there_and_back = |one, other| path(a(), vec![(one, 1..=1, a()), (other, 1..=1, a())]);
+    let (engine, _dir) = engine();
+    super::super::tests::define(&engine, "R", true, false);
+    write(&engine, 1, &["A"], &[]);
+    write(&engine, 2, &["A"], &[]);
+    let view = engine.snapshot();
+    link(&engine, "R", 1, 2);
+    for (context, color) in [("x", "red"), ("y", "blue")] {
+        let key = encode_discriminated_edgeprop_key("R", node(1), node(2), &text(context))
+            .expect("a value that tells relationships apart");
+        let record = encode_edge_props(&[(7, text(color))]).expect("encode");
+        engine
+            .put(Partition::EdgeProp, &key, &record)
+            .expect("the instance");
+    }
+    let by_context = |value| of("context", 9, value);
+    let by_color = |value| of("color", 7, value);
+    let same = there_and_back(by_context("x"), by_color("red"));
+    assert_eq!(unseen_path(&engine, &same, view), None);
+    let apart = there_and_back(by_context("x"), by_color("blue"));
+    assert!(unseen_path(&engine, &apart, view).is_some());
+}
+
+/// The condition that `property` equals `read`.
+fn equals(property: SoughtRead, read: SoughtRead) -> SoughtCondition {
+    SoughtCondition::new(property, vec![read], 0, |read: &[Value]| {
+        read.first().cloned()
+    })
+}
+
+fn of_node(place: usize, name: &str) -> SoughtRead {
+    SoughtRead::OfNode {
+        place,
+        name: name.to_owned(),
+        field: None,
+    }
+}
+
+/// A property asked for by another of the match is judged by the values of
+/// one route: `(a:A)-[:R]->(b:B {n: a.n})`, also when a write of either
+/// property, or of a node the pattern asks nothing else of, completes it.
+#[test]
+fn a_property_asked_for_by_another_is_judged_by_both() {
+    let by = |end| {
+        path_where(
+            pattern(&["A"], &[]),
+            vec![(related(&["R"], Crossing::Along, &[]), 1..=1, end)],
+            vec![equals(of_node(1, "n"), of_node(0, "n"))],
+        )
+    };
+    let sought = by(pattern(&["B"], &[]));
+    let of_any = by(pattern(&[], &[]));
+    let n = |n| [("n", Value::Int(n))];
+    let (engine, _dir) = engine();
+    write(&engine, 1, &["A"], &n(1));
+    write(&engine, 2, &["B"], &n(2));
+    write(&engine, 3, &["A"], &n(2));
+    let view = engine.snapshot();
+    link(&engine, "R", 1, 2);
+    assert_eq!(unseen_path(&engine, &sought, view), None, "1 is not 2");
+    let linked = engine.snapshot();
+    write(&engine, 2, &["B"], &n(1));
+    assert_eq!(unseen_path(&engine, &sought, linked), Some(2));
+    assert_eq!(unseen_path(&engine, &of_any, linked), Some(2));
+    write(&engine, 2, &["B"], &n(2));
+    link(&engine, "R", 3, 2);
+    assert_eq!(unseen_path(&engine, &sought, view), Some(3));
+
+    let (engine, _dir) = super::tests::engine();
+    write(&engine, 1, &["A"], &[]);
+    write(&engine, 2, &["B"], &[]);
+    let view = engine.snapshot();
+    link(&engine, "R", 1, 2);
+    assert_eq!(
+        unseen_path(&engine, &sought, view),
+        Some(1),
+        "neither holds it"
+    );
+}
+
+/// A node alone asked for by its own properties, or for lacking one, and a
+/// relationship by the node it leaves.
+#[test]
+fn a_condition_reads_whatever_the_match_holds() {
+    let own = path_where(
+        pattern(&["A"], &[]),
+        Vec::new(),
+        vec![equals(of_node(0, "n"), of_node(0, "m"))],
+    );
+    let lacks = SoughtCondition::new(of_node(0, "n"), Vec::new(), 0, |_: &[Value]| {
+        Some(Value::Null)
+    });
+    let lacking = path_where(pattern(&["A"], &[]), Vec::new(), vec![lacks]);
+    let (engine, _dir) = engine();
+    let view = engine.snapshot();
+    write(
+        &engine,
+        1,
+        &["A"],
+        &[("n", Value::Int(1)), ("m", Value::Int(2))],
+    );
+    assert_eq!(unseen_path(&engine, &own, view), None);
+    assert_eq!(unseen_path(&engine, &lacking, view), None);
+    write(
+        &engine,
+        1,
+        &["A"],
+        &[("n", Value::Int(2)), ("m", Value::Int(2))],
+    );
+    assert_eq!(unseen_path(&engine, &own, view), Some(1));
+    write(&engine, 1, &["A"], &[("m", Value::Int(2))]);
+    assert_eq!(unseen_path(&engine, &lacking, view), Some(1));
+
+    const WEIGHT: u32 = 7;
+    let weighing = path_where(
+        pattern(&["A"], &[]),
+        vec![(
+            related(&["R"], Crossing::Along, &[]),
+            1..=2,
+            pattern(&["B"], &[]),
+        )],
+        vec![equals(
+            SoughtRead::OfRelationship {
+                hop: 0,
+                name: "w".to_owned(),
+                field: Some(WEIGHT),
+            },
+            of_node(0, "m"),
+        )],
+    );
+    let weigh = |source, target, w| {
+        let record = encode_edge_props(&[(WEIGHT, Value::Int(w))]).expect("encode");
+        let key = encode_edgeprop_key("R", node(source), node(target));
+        engine
+            .put(Partition::EdgeProp, &key, &record)
+            .expect("properties");
+    };
+    write(&engine, 2, &["C"], &[]);
+    write(&engine, 3, &["B"], &[]);
+    let view = engine.snapshot();
+    link(&engine, "R", 1, 2);
+    link(&engine, "R", 2, 3);
+    weigh(1, 2, 2);
+    assert_eq!(
+        unseen_path(&engine, &weighing, view),
+        None,
+        "one of the two"
+    );
+    weigh(2, 3, 2);
+    let found = unseen_path(&engine, &weighing, view);
+    assert!(found.is_some(), "each one crossed weighs it");
+    weigh(1, 2, 3);
+    assert_eq!(unseen_path(&engine, &weighing, view), None);
 }
 
 /// A name at two places of a path is one node: a relationship to another

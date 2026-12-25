@@ -336,8 +336,10 @@ pub enum Reason {
     RevisionMismatch,
     /// The record holds no version to compare against.
     RevisionUnavailable,
-    /// The transaction conflicted with a concurrent commit; nothing of it
-    /// was applied, and the retry is the whole transaction.
+    /// The transaction, or the statement outside one, conflicted with a
+    /// concurrent commit, and the retry is all of it. Nothing of it was
+    /// applied but the rows it wrote to a `STORAGE COLUMNAR` table: those
+    /// stay, the message says so, and a retry writes them once more.
     TransactionConflict,
     /// A guarded invariant refused the transaction; nothing was applied.
     InvariantRefused,

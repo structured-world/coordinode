@@ -4,10 +4,10 @@
 //! something written since: a node row, a relationship or its properties.
 //! Those are the only places looked at, and from each of them the whole
 //! pattern is checked as it stands, by the rules a match goes by. A match told
-//! of here can be one the pattern itself would leave out only by a property
-//! that cannot be judged apart from the match: the statement then runs once
-//! more on a view holding the write, and nothing written before that view
-//! tells again.
+//! of here can be one the pattern itself would leave out only by a value that
+//! is not kept (a computed property) or that the statement named no way to
+//! tell: the statement then runs once more on a view holding the write, and
+//! nothing written before that view tells again.
 
 use coordinode_core::budget::QueryBudget;
 use coordinode_core::graph::intern::FieldInterner;
@@ -16,7 +16,7 @@ use coordinode_core::graph::node::{
     temporal_node_id_prefix,
 };
 use coordinode_core::graph::types::Value;
-use coordinode_core::schema::definition::LabelSchema;
+use coordinode_core::schema::definition::{LabelSchema, PropertyDef};
 use coordinode_core::schema::label_id::LabelId;
 use coordinode_core::txn::sought::{SoughtEntries, SoughtMatch, SoughtNode, SoughtProperty};
 use rustc_hash::FxHashMap;
@@ -26,9 +26,10 @@ use crate::engine::core::StorageEngine;
 use crate::engine::partition::Partition;
 use crate::error::StorageResult;
 
+mod conditions;
 mod paths;
 
-use paths::Paths;
+use paths::{KnownType, Paths};
 
 /// A match committed since the attempt's view that it looked for and did not
 /// find.
@@ -62,7 +63,7 @@ pub fn committed_since(
         types: FxHashMap::default(),
         dictionary: None,
         edge_types: None,
-        several_per_pair: FxHashMap::default(),
+        known_types: FxHashMap::default(),
         read: Vec::new(),
         budget,
         latest: None,
@@ -104,10 +105,16 @@ pub fn committed_since(
                 })
             });
             // Written, a node in hand or any node at all becomes no other
-            // one of the path.
-            by_row.extend(
-                places.filter(|place| place.pattern.itself().is_none() && !place.pattern.is_any()),
-            );
+            // one of the path, unless a condition reads what it holds.
+            let read = |place| {
+                let named = path.first_named(place);
+                let mut reads = path.conditions.iter().flat_map(|c| c.read());
+                reads.any(|read| read.place() == Some(named))
+            };
+            by_row.extend(places.filter(|at| {
+                at.pattern.itself().is_none()
+                    && (!at.pattern.is_any() || at.on_path.is_some_and(|(_, place)| read(place)))
+            }));
         }
         if !by_row.is_empty() {
             search.by_written_rows(&by_row, &mut paths)?;
@@ -150,9 +157,8 @@ struct Search<'e> {
     dictionary: Option<FieldInterner>,
     /// Every relationship type, once a pattern names none.
     edge_types: Option<std::rc::Rc<[String]>>,
-    /// Of the relationship types a route met one pair of twice, whether a
-    /// pair has several of the type.
-    several_per_pair: FxHashMap<String, bool>,
+    /// The relationship types a route met, by name.
+    known_types: FxHashMap<String, std::rc::Rc<KnownType>>,
     /// The last [`ROWS_KEPT`] nodes read, the latest last.
     read: Vec<((u16, NodeId), NodeRows)>,
     budget: Option<&'e QueryBudget>,
@@ -311,8 +317,14 @@ impl Search<'_> {
     /// The id `property` is stored under. One the statement did not know, as
     /// no node had carried it, may have been given since.
     fn field_of(&mut self, property: &SoughtProperty) -> StorageResult<Option<u32>> {
-        if property.field.is_some() {
-            return Ok(property.field);
+        self.field_named(&property.name, property.field)
+    }
+
+    /// As [`Self::field_of`], of the property `name` the statement knew the
+    /// id `known` of.
+    fn field_named(&mut self, name: &str, known: Option<u32>) -> StorageResult<Option<u32>> {
+        if known.is_some() {
+            return Ok(known);
         }
         let dictionary = match &mut self.dictionary {
             Some(loaded) => loaded,
@@ -320,7 +332,7 @@ impl Search<'_> {
                 .dictionary
                 .insert(crate::engine::metadata::load_field_dictionary(self.engine)?),
         };
-        Ok(dictionary.lookup(&property.name))
+        Ok(dictionary.lookup(name))
     }
 
     /// The node row under `key` as it stands, with the commit that wrote it.
@@ -415,30 +427,29 @@ impl Search<'_> {
         value: &Value,
         wanted: &Value,
     ) -> StorageResult<bool> {
-        let structured =
-            |v: &Value| matches!(v, Value::Map(_) | Value::Array(_) | Value::Document(_));
         if !(structured(value) && structured(wanted)) {
             return Ok(value == wanted);
         }
-        let Some(&primary) = record.labels.first() else {
-            return Ok(value.same_value(wanted));
-        };
-        if !self.types.contains_key(&primary) {
-            let definition = self.definition_of(primary)?;
-            self.types.insert(primary, definition);
-        }
-        let declared = self
-            .types
-            .get(&primary)
-            .and_then(Option::as_ref)
-            .and_then(|definition| definition.get_property(name));
-        Ok(match declared {
+        Ok(match self.declared(record, name)? {
             Some(property) => {
                 let sets: Vec<&[String]> = property.unordered.iter().map(Vec::as_slice).collect();
                 value.same_value_under(wanted, &sets)
             }
             None => value.same_value(wanted),
         })
+    }
+
+    /// What the type of `record` declares of its property `name`.
+    fn declared(&mut self, record: &NodeRecord, name: &str) -> StorageResult<Option<&PropertyDef>> {
+        let Some(&primary) = record.labels.first() else {
+            return Ok(None);
+        };
+        if !self.types.contains_key(&primary) {
+            let definition = self.definition_of(primary)?;
+            self.types.insert(primary, definition);
+        }
+        let definition = self.types.get(&primary).and_then(Option::as_ref);
+        Ok(definition.and_then(|definition| definition.get_property(name)))
     }
 
     fn definition_of(&self, label: LabelId) -> StorageResult<Option<LabelSchema>> {
@@ -452,6 +463,11 @@ impl Search<'_> {
             Some(revision) => label_body(self.engine, &name, revision, staged_points),
         }
     }
+}
+
+/// Whether `value` is compared by what it holds.
+fn structured(value: &Value) -> bool {
+    matches!(value, Value::Map(_) | Value::Array(_) | Value::Document(_))
 }
 
 /// `next`, unless `known` was committed after it.

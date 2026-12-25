@@ -13,8 +13,10 @@ use crate::graph::node::NodeId;
 use crate::graph::types::Value;
 use crate::index::identity::GenerationId;
 
+mod condition;
 mod key;
 
+pub use condition::{SoughtCondition, SoughtRead};
 use key::{Keyed, LEN_BYTES, append_bytes, append_len, append_value};
 
 /// One property a sought node or relationship had to hold.
@@ -66,8 +68,8 @@ pub struct SoughtNode {
     itself: Option<NodeId>,
     labels: Vec<String>,
     properties: Vec<SoughtProperty>,
-    /// Properties the pattern asks for by what the match itself binds, by
-    /// name: what they equal is not known apart from it.
+    /// The names of the properties asked for by a [`SoughtCondition`], which
+    /// the key of the pattern is made with.
     dependent: Vec<String>,
     /// The earlier place of the path this is the same node as.
     same_as: Option<usize>,
@@ -140,8 +142,8 @@ impl SoughtNode {
         self
     }
 
-    /// The same pattern asking for the properties `names` too, by values the
-    /// match itself binds: whether a node holds them is not judged, and the
+    /// The same pattern asking for the properties `names` too, by a
+    /// [`SoughtCondition`] each or by a value there is no telling: the
     /// pattern is another one than without them.
     #[must_use]
     pub fn depending_on_match(mut self, mut names: Vec<String>) -> Self {
@@ -259,40 +261,33 @@ pub struct SoughtRelationship {
     pub crossing: Crossing,
     /// The properties it has to hold.
     pub properties: Vec<SoughtProperty>,
-    /// The properties asked for whose values do not tell by themselves
-    /// whether a relationship holds them: NULL, which one lacking the
-    /// property matches, and values the match itself binds. They are not
-    /// judged.
-    pub unjudged: Vec<String>,
+    /// The names of the properties asked for by a [`SoughtCondition`], or by
+    /// a value there is no telling.
+    pub dependent: Vec<String>,
 }
 
 impl SoughtRelationship {
     /// The relationship of `types` crossed `crossing` with every one of
-    /// `properties`; `unjudged` as [`Self::unjudged`]. `None` when none can
-    /// match it: nothing equals NaN.
+    /// `properties`; `dependent` as [`Self::dependent`]. `None` when none can
+    /// match it: nothing equals NULL or NaN.
     pub fn new(
         mut types: Vec<String>,
         crossing: Crossing,
-        properties: Vec<SoughtProperty>,
-        mut unjudged: Vec<String>,
+        mut properties: Vec<SoughtProperty>,
+        mut dependent: Vec<String>,
     ) -> Option<Self> {
+        if properties.iter().any(SoughtProperty::equals_nothing) {
+            return None;
+        }
         types.sort_unstable();
         types.dedup();
-        let mut judged = Vec::with_capacity(properties.len());
-        for property in properties {
-            match &property.value {
-                Value::Null => unjudged.push(property.name),
-                _ if property.equals_nothing() => return None,
-                _ => judged.push(property),
-            }
-        }
-        judged.sort_by(|a, b| a.name.cmp(&b.name));
-        unjudged.sort_unstable();
+        properties.sort_by(|a, b| a.name.cmp(&b.name));
+        dependent.sort_unstable();
         Some(Self {
             types,
             crossing,
-            properties: judged,
-            unjudged,
+            properties,
+            dependent,
         })
     }
 
@@ -303,14 +298,14 @@ impl SoughtRelationship {
 
     fn held_bytes(&self) -> u64 {
         let properties: u64 = self.properties.iter().map(SoughtProperty::held_bytes).sum();
-        (names_bytes(&self.types) + names_bytes(&self.unjudged)) as u64 + properties
+        (names_bytes(&self.types) + names_bytes(&self.dependent)) as u64 + properties
     }
 
     fn claim_key_bytes(&self) -> u64 {
         3 * LEN_BYTES as u64
             + 1
             + named_bytes(&self.types)
-            + named_bytes(&self.unjudged)
+            + named_bytes(&self.dependent)
             + properties_key_bytes(&self.properties)
     }
 
@@ -323,7 +318,7 @@ impl SoughtRelationship {
             (Crossing::Against, false) | (Crossing::Along, true) => 1,
             (Crossing::Either, _) => 2,
         });
-        append_names(&self.unjudged, out);
+        append_names(&self.dependent, out);
         append_properties(&self.properties, |_| Vec::new(), out);
     }
 }
@@ -347,8 +342,10 @@ pub struct SoughtPath {
     pub shard_id: u16,
     /// The node it starts at.
     pub start: SoughtNode,
-    /// Its hops, in order; at least one.
+    /// Its hops, in order; none for a node alone that a condition is on.
     pub hops: Vec<SoughtHop>,
+    /// What its nodes and relationships have to hold by each other.
+    pub conditions: Vec<SoughtCondition>,
 }
 
 impl SoughtPath {
@@ -361,6 +358,13 @@ impl SoughtPath {
         }
     }
 
+    /// The first place the path names the node at `place` at.
+    pub fn first_named(&self, place: usize) -> usize {
+        self.node_at(place)
+            .and_then(|node| node.same_as)
+            .unwrap_or(place)
+    }
+
     /// Append the bytes naming the path, read from its start or
     /// `backwards`.
     fn append_claim_key<'d>(
@@ -371,15 +375,10 @@ impl SoughtPath {
     ) {
         let last = self.hops.len();
         let turned = |at: usize| if backwards { last - at } else { at };
-        let named = |place: usize| {
-            self.node_at(place)
-                .and_then(|node| node.same_as)
-                .unwrap_or(place)
-        };
         let append_node = |at: usize, out: &mut Vec<u8>| {
             let place = turned(at);
             let first_at = (0..at)
-                .find(|&earlier| named(turned(earlier)) == named(place))
+                .find(|&earlier| self.first_named(turned(earlier)) == self.first_named(place))
                 .unwrap_or(at);
             if let Some(node) = self.node_at(place) {
                 node.append_claim_key(first_at, unordered, out);
@@ -417,7 +416,11 @@ impl SoughtMatch {
                         + hop.relationship.held_bytes()
                         + hop.end.held_bytes()
                 });
-                path.start.held_bytes() + hops.sum::<u64>()
+                let conditions = path
+                    .conditions
+                    .iter()
+                    .map(|condition| size_of::<SoughtCondition>() as u64 + condition.held_bytes());
+                path.start.held_bytes() + hops.sum::<u64>() + conditions.sum::<u64>()
             }
         }
     }

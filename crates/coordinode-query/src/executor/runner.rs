@@ -212,11 +212,11 @@ pub enum ExecutionError {
 
     /// This member leads in `term`, and the statement's view was chosen
     /// before everything the earlier leaders committed had applied here.
-    /// Nothing was applied; run again from a view chosen once the term began
+    /// Nothing it staged was applied; run again from a view chosen once the term began
     /// applying, the statement gets past it.
     #[error(
         "the leadership changed after the statement's view was taken: this member leads in \
-         term {term}, and nothing was applied"
+         term {term}"
     )]
     LeadershipChanged {
         /// The term this member leads in.
@@ -224,11 +224,11 @@ pub enum ExecutionError {
     },
 
     /// The statement creates a node because it found none of a pattern, and
-    /// one was committed past its view. Nothing was applied; run again from a
-    /// view holding `commit_ts`, the statement finds it.
+    /// one was committed past its view. Nothing it staged was applied; run
+    /// again from a view holding `commit_ts`, the statement finds it.
     #[error(
         "write conflict: a match of the pattern this statement found none of was committed at \
-         {commit_ts}, past its view, at node {node}; nothing was applied",
+         {commit_ts}, past its view, at node {node}",
         node = node.as_raw()
     )]
     SoughtMatchCommitted {
@@ -253,10 +253,7 @@ pub enum ExecutionError {
     /// A write conditioned on a record's version found a different one.
     /// Nothing was applied. The version that is there now travels with the
     /// error so the caller can decide without reading the record again.
-    #[error(
-        "record version mismatch: expected {expected:?}, found {current:?}; \
-         nothing was applied"
-    )]
+    #[error("record version mismatch: expected {expected:?}, found {current:?}")]
     RevisionMismatch {
         /// The version the write was conditioned on; `None` required absence.
         expected: Option<u64>,

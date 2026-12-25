@@ -624,7 +624,7 @@ fn an_upsert_during_a_unique_build_matches_the_node_it_missed() {
 
 /// A row of a columnar table lands as it is made, so a statement that wrote
 /// one is not run again by the server: it would write the row once more. The
-/// conflict goes to the caller.
+/// conflict goes to the caller, and does not say that nothing was applied.
 #[test]
 fn a_statement_that_landed_columnar_rows_is_not_run_again() {
     const WITH_TRADE: &str = "UPSERT MATCH (u:User {email: 'a@x'}) \
@@ -634,17 +634,20 @@ fn a_statement_that_landed_columnar_rows_is_not_run_again() {
     let (_, held) = hold_in_flight(&db, EffectOwner::Shared);
     run(&db, WITH_TRADE).expect("the first");
     let asleep = sleeps();
-    let refused = run(&db, WITH_TRADE);
+    let refused = run(&db, WITH_TRADE).expect_err("refused");
     assert!(
         matches!(
             refused,
-            Err(DatabaseError::TransactionConflict {
+            DatabaseError::TransactionConflict {
                 transaction: None,
                 ..
-            })
+            }
         ),
         "{refused:?}"
     );
+    let told = refused.to_string();
+    assert!(!told.to_lowercase().contains("nothing"), "{told}");
+    assert!(told.contains("STORAGE COLUMNAR tables stay"), "{told}");
     assert_eq!(sleeps(), asleep, "it did not wait to run again");
     drop(held);
     assert_eq!(seen(&db), [0], "one node, matched by nobody");
@@ -653,6 +656,67 @@ fn a_statement_that_landed_columnar_rows_is_not_run_again() {
         [1, 1],
         "the row of each run"
     );
+}
+
+/// A conflict over a key says the same of the rows that landed, of a
+/// statement by itself and of a transaction refused at its commit, and gives
+/// no advice that goes against it. Without such rows it says nothing of them.
+#[test]
+fn a_conflict_over_a_key_tells_of_the_columnar_rows_that_stay() {
+    const COUNT: &str = "MATCH (u:User) SET u.seen = u.seen + 1";
+    const COUNT_AND_TRADE: &str =
+        "MATCH (u:User) SET u.seen = u.seen + 1 CREATE (t:Trade {qty: 1})";
+    let assert_told = |refused: &DatabaseError, stay: bool| {
+        assert!(
+            matches!(refused, DatabaseError::TransactionConflict { message, .. }
+                if message.contains("was also written by")),
+            "{refused:?}"
+        );
+        let told = refused.to_string();
+        assert!(!told.to_lowercase().contains("nothing"), "{told}");
+        assert!(!told.contains("retry"), "{told}");
+        assert_eq!(
+            told.contains("STORAGE COLUMNAR tables stay"),
+            stay,
+            "{told}"
+        );
+    };
+    let open = || {
+        let (db, dir) = open();
+        run(&db, "CREATE TABLE Trade (qty INT) STORAGE COLUMNAR").expect("the table");
+        run(&db, "CREATE (:User {email: 'a@x', seen: 0})").expect("the node");
+        (Arc::new(db), dir)
+    };
+
+    for (statement, trades) in [(COUNT_AND_TRADE, &[1][..]), (COUNT, &[])] {
+        let (db, _dir) = open();
+        let id = db.begin_transaction().expect("begin");
+        db.execute_in_transaction(id, statement, None)
+            .expect("the statement");
+        run(&db, COUNT).expect("the one beside it");
+        let refused = db.commit_transaction(id).expect_err("refused");
+        assert_told(&refused, !trades.is_empty());
+        assert_eq!(seen(&db), [1], "the one beside it alone");
+        assert_eq!(numbers(&db, "MATCH (t:Trade) RETURN t.qty AS n"), trades);
+    }
+
+    // By itself, with the other commit between its view and its reads.
+    let (db, _dir) = open();
+    let beside = Arc::downgrade(&db);
+    db.engine().set_snapshot_pinned_hook(Some(Box::new(move || {
+        let db = beside.upgrade().expect("open");
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| run(&db, COUNT));
+            other
+                .join()
+                .expect("its thread")
+                .expect("the one beside it");
+        });
+    })));
+    let refused = run(&db, COUNT_AND_TRADE).expect_err("not run again");
+    assert_told(&refused, true);
+    assert_eq!(seen(&db), [1]);
+    assert_eq!(numbers(&db, "MATCH (t:Trade) RETURN t.qty AS n"), [1]);
 }
 
 /// An UPSERT that found no path is refused exactly when a MATCH of the same
@@ -670,6 +734,10 @@ fn an_upsert_of_a_path_is_refused_by_what_a_match_finds() {
     for (pattern, finds) in [
         ("(a:A)-[:R*2..2]-(b:A)", [false, false, true, false, true]),
         ("(a:A)-[:R*1..2]-(b:A)", [true, true, true, true, true]),
+        (
+            "(a:A)-[:R]-(b:A)-[:R]-(c:A)",
+            [false, false, true, false, true],
+        ),
         ("(a:A)-[:R]->(a)", [false, false, false, true, false]),
         ("(a:A)-[:R*2..3]->(a)", [false, false, true, false, false]),
         (
@@ -680,6 +748,67 @@ fn an_upsert_of_a_path_is_refused_by_what_a_match_finds() {
         for (meanwhile, found) in [LINK, TOUCH, BACK, LOOP, ONWARD].into_iter().zip(finds) {
             let (db, _dir) = open();
             run(&db, "CREATE (:A {n: 1}), (:A {n: 2})").expect("the ends");
+            let id = db.begin_transaction().expect("begin");
+            let upsert = format!("UPSERT MATCH {pattern} ON CREATE CREATE (:Made {{n: 1}})");
+            db.execute_in_transaction(id, &upsert, None).expect(&upsert);
+            run(&db, meanwhile).expect(meanwhile);
+            let matches = numbers(&db, &format!("MATCH {pattern} RETURN count(*) AS n"));
+            assert_eq!(matches != [0], found, "MATCH {pattern} after {meanwhile}");
+            let rows = numbers(&db, &format!("MATCH {pattern} RETURN a.n AS n"));
+            assert_eq!(matches, [rows.len() as i64], "MATCH {pattern}, its rows");
+            let committed = db.commit_transaction(id);
+            assert_eq!(
+                matches!(&committed, Err(DatabaseError::TransactionConflict { .. })),
+                found,
+                "{pattern} beside {meanwhile}: {committed:?}"
+            );
+            assert_eq!(committed.is_err(), found, "{pattern}: {committed:?}");
+        }
+    }
+}
+
+/// A property a pattern asks for by another value of the match, or for being
+/// NULL, goes by the values of the match committed beside: one that holds
+/// others refuses nothing.
+#[test]
+fn an_upsert_asking_by_the_match_itself_goes_by_its_values() {
+    const SEED: &str = "CREATE (:A {n: 1, m: 2}), (:B {n: 1}), (:B {n: 2, k: 0})";
+    const LINK: &str = "MATCH (a:A), (b:B {n: 1}) CREATE (a)-[:R {w: 1}]->(b)";
+    const LINK_OTHER: &str = "MATCH (a:A), (b:B {n: 2}) CREATE (a)-[:R {w: 1}]->(b)";
+    const LINK_BOTH: &str = "MATCH (a:A), (b:B) CREATE (a)-[:R {w: 2}]->(b)";
+    const TOUCH: &str = "MATCH (a:A) SET a.m = 3";
+    const EVEN: &str = "MATCH (a:A) SET a.m = 1";
+    for (pattern, finds) in [
+        (
+            "(a:A)-[:R]->(b:B {n: a.n})",
+            [true, false, true, false, false],
+        ),
+        (
+            "(a:A)-[:R]->(b:B {n: a.n + 1})",
+            [false, true, true, false, false],
+        ),
+        (
+            "(a:A)-[r:R]->(b:B {n: r.w})",
+            [true, false, true, false, false],
+        ),
+        (
+            "(a:A)-[:R {w: a.m}]->(b:B {n: a.n})",
+            [false, false, true, false, false],
+        ),
+        (
+            "(a:A)-[:R]->(b:B {k: null})",
+            [true, false, true, false, false],
+        ),
+        (
+            "(a:A)-[:R {w: null}]->(b:B)",
+            [false, false, false, false, false],
+        ),
+        ("(a:A {n: a.m})", [false, false, false, false, true]),
+    ] {
+        let writes = [LINK, LINK_OTHER, LINK_BOTH, TOUCH, EVEN];
+        for (meanwhile, found) in writes.into_iter().zip(finds) {
+            let (db, _dir) = open();
+            run(&db, SEED).expect("the nodes");
             let id = db.begin_transaction().expect("begin");
             let upsert = format!("UPSERT MATCH {pattern} ON CREATE CREATE (:Made {{n: 1}})");
             db.execute_in_transaction(id, &upsert, None).expect(&upsert);

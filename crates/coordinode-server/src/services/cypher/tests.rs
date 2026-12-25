@@ -3907,7 +3907,7 @@ fn an_auto_commit_write_conflict_is_aborted_like_an_interactive_one() {
     let status = db_error_to_status(DatabaseError::from(
         coordinode_query::executor::runner::ExecutionError::Conflict(
             "write conflict: a key in the Node partition is already being written by a \
-             transaction committing at 7. Nothing was applied; retry the whole transaction."
+             transaction committing at 7"
                 .to_string(),
         ),
     ));

@@ -413,8 +413,10 @@ pub enum DatabaseError {
     },
 
     /// A write refused by OCC validation: a key it read was modified by a
-    /// concurrent writer after its snapshot was pinned. Nothing was applied;
-    /// running the whole transaction (or the statement, outside one) again is
+    /// concurrent writer after its snapshot was pinned. Nothing of it was
+    /// applied but the rows it wrote to a `STORAGE COLUMNAR` table, which land
+    /// as they are written and stay; the message says so where there are any.
+    /// Running the whole transaction (or the statement, outside one) again is
     /// the intended response.
     #[error("{}", conflict_text(transaction.as_ref(), message))]
     TransactionConflict {
@@ -840,6 +842,21 @@ fn constraint_problem(kind: &ConstraintKind) -> &'static str {
     }
 }
 
+impl DatabaseError {
+    /// This error of a statement or transaction that wrote rows of a
+    /// `STORAGE COLUMNAR` table: a conflict, which calls for another run,
+    /// says that they stay.
+    pub(super) fn with_landed_rows(mut self) -> Self {
+        if let Self::TransactionConflict { message, .. } = &mut self {
+            message.push_str(
+                "; the rows written to STORAGE COLUMNAR tables stay, and another run writes \
+                 them once more",
+            );
+        }
+        self
+    }
+}
+
 fn conflict_text(transaction: Option<&TransactionId>, message: &str) -> String {
     match transaction {
         Some(id) => format!("transaction {id} conflicts with a concurrent write: {message}"),
@@ -859,9 +876,7 @@ fn revision_text(
     expected: Option<u64>,
     current: Option<u64>,
 ) -> String {
-    let refusal = format!(
-        "record version mismatch, expected {expected:?}, found {current:?}; nothing was applied"
-    );
+    let refusal = format!("record version mismatch, expected {expected:?}, found {current:?}");
     match transaction {
         Some(id) => format!("transaction {id}: {refusal}"),
         None => refusal,
@@ -903,7 +918,7 @@ impl From<StorageError> for DatabaseError {
             },
             StorageError::Conflict => Self::TransactionConflict {
                 transaction: None,
-                message: "a record read is being changed concurrently; retry".into(),
+                message: "a record read is being changed concurrently".into(),
             },
             StorageError::IndexEntry(entry) => Self::IndexEntry(entry),
             StorageError::AccessRefused(refusal) => Self::AccessRefused(refusal),

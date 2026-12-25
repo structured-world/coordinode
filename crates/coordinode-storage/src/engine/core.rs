@@ -10190,10 +10190,13 @@ impl StorageEngine {
                 None => Vec::new(),
             };
             if let Some(paid) = &mut paid {
-                // A list is no longer than its bytes, each member one at
-                // least; an operand adds fewer still.
-                let over = written.len().saturating_sub(members.capacity());
-                paid.shrink((over * size_of::<u64>()) as u64);
+                // What was paid before the list was made, against what it takes.
+                let (expected, taken) = (written.len(), members.capacity());
+                if taken < expected {
+                    paid.shrink(((expected - taken) * size_of::<u64>()) as u64);
+                } else {
+                    paid.grow(((taken - expected) * size_of::<u64>()) as u64)?;
+                }
             }
             if members.is_empty() {
                 return Ok(());

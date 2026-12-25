@@ -8,8 +8,8 @@ use coordinode_core::graph::types::Value;
 use coordinode_core::schema::definition::LabelSchema;
 use coordinode_core::txn::invariant::{Claim, ClaimPredicate, ClaimScope};
 use coordinode_core::txn::sought::{
-    Crossing, SoughtEntries, SoughtHop, SoughtMatch, SoughtNode, SoughtPath, SoughtProperty,
-    SoughtRelationship,
+    Crossing, SoughtCondition, SoughtEntries, SoughtHop, SoughtMatch, SoughtNode, SoughtPath,
+    SoughtProperty, SoughtRead, SoughtRelationship,
 };
 
 use super::{
@@ -21,6 +21,10 @@ use crate::plan::expr::Expr;
 use crate::plan::{Direction, LengthBound};
 use crate::planner::builder::{for_each_child, repeatable};
 use crate::planner::logical::LogicalOp;
+
+mod conditions;
+
+use conditions::{Element, condition};
 
 /// A property a pattern asks for, with the value asked for.
 type Filter<'p> = (&'p str, &'p Expr);
@@ -42,6 +46,7 @@ struct AskedNode<'p> {
 }
 
 struct AskedHop<'p> {
+    variable: Option<&'p str>,
     types: &'p [String],
     direction: Direction,
     length: core::ops::RangeInclusive<u32>,
@@ -63,15 +68,46 @@ struct Values<'v> {
 #[derive(Default)]
 struct AskedProperties {
     known: Vec<SoughtProperty>,
-    /// The names of those the match itself gives a value.
+    /// The names of those the match itself gives a value, and of those it is
+    /// to lack (NULL).
     dependent: Vec<String>,
+}
+
+impl<'p> Asked<'p> {
+    /// The node at `place`, as [`SoughtPath::node_at`] counts them.
+    fn node_at(&self, place: usize) -> &AskedNode<'p> {
+        match place.checked_sub(1) {
+            None => &self.start,
+            Some(hop) => &self.hops[hop].end,
+        }
+    }
+
+    /// What the pattern binds to `variable`; `None` for the relationships of
+    /// a walk or a path.
+    fn element(&self, variable: &str) -> Option<Element> {
+        let nodes = core::iter::once(&self.start).chain(self.hops.iter().map(|hop| &hop.end));
+        let place = nodes.map(|node| node.variable).position(|n| n == variable);
+        place.map(Element::Node).or_else(|| {
+            let mut hops = self.hops.iter();
+            hops.position(|hop| hop.variable == Some(variable) && hop.length == (1..=1))
+                .map(Element::Relationship)
+        })
+    }
+}
+
+/// What is built for a pattern beside its nodes and relationships.
+struct Building<'b, 'm> {
+    /// The conditions on what the match binds.
+    conditions: Vec<SoughtCondition>,
+    /// Pays for all of it before it is built.
+    paid: &'b mut MemoryCharge<'m>,
 }
 
 impl ExecutionContext<'_> {
     /// State that the statement found no match of `pattern`, a node or a
     /// path, and creates one for it: the commit is refused when one was
     /// committed past the statement's view. A pattern nothing can equal (a
-    /// NULL) states nothing.
+    /// NaN) states nothing.
     pub(super) fn depend_on_absence(&mut self, pattern: &LogicalOp) -> Result<(), ExecutionError> {
         let budget = std::sync::Arc::clone(&self.budget);
         let mut building = budget.empty_charge();
@@ -144,6 +180,7 @@ impl ExecutionContext<'_> {
         let budget = std::sync::Arc::clone(&self.budget);
         let mut building = budget.empty_charge();
         let hop = AskedHop {
+            variable: None,
             types: edge_types,
             direction: *direction,
             length: hops_within(*length),
@@ -157,18 +194,34 @@ impl ExecutionContext<'_> {
         };
         let bound = std::collections::HashSet::new();
         let values = Values { row, bound: &bound };
-        let Some(relationship) = self.sought_relationship(&hop, values, &mut building)? else {
+        let length = hop.length.clone();
+        let asked = Asked {
+            start: AskedNode {
+                variable: "",
+                labels: &[],
+                filters: Vec::new(),
+                index: None,
+            },
+            hops: vec![hop],
+            ends_alone: false,
+        };
+        let mut building = Building {
+            conditions: Vec::new(),
+            paid: &mut building,
+        };
+        let Some(relationship) = self.sought_relationship(&asked, 0, values, &mut building)? else {
             return Ok(());
         };
-        building.grow(size_of::<SoughtHop>() as u64)?;
+        building.paid.grow(size_of::<SoughtHop>() as u64)?;
         let path = SoughtPath {
             shard_id: self.shard_id,
             start: SoughtNode::in_hand(from),
             hops: vec![SoughtHop {
                 relationship,
-                length: hop.length,
+                length,
                 end: SoughtNode::in_hand(to),
             }],
+            conditions: building.conditions,
         };
         self.keep_absent(SoughtMatch::Path(path), false)
     }
@@ -183,10 +236,15 @@ impl ExecutionContext<'_> {
         };
         match sought {
             SoughtMatch::Path(path) if ends_alone => {
-                keep(SoughtMatch::Node(path.start))?;
-                path.hops
-                    .into_iter()
-                    .try_for_each(|hop| keep(SoughtMatch::Node(hop.end)))
+                let ends = core::iter::once(path.start)
+                    .chain(path.hops.into_iter().map(|hop| hop.end))
+                    .enumerate();
+                for (place, end) in ends {
+                    let of_it = path.conditions.iter().cloned();
+                    let of_it = of_it.filter_map(|condition| condition.of_node_alone(place));
+                    keep(node_alone(path.shard_id, end, of_it.collect()))?;
+                }
+                Ok(())
             }
             sought => keep(sought),
         }
@@ -221,22 +279,31 @@ impl ExecutionContext<'_> {
         values: Values<'_>,
         building: &mut MemoryCharge<'_>,
     ) -> Result<Option<SoughtMatch>, ExecutionError> {
-        let Some(start) = self.sought_node(&asked.start, values, building)? else {
+        let mut building = Building {
+            conditions: Vec::new(),
+            paid: building,
+        };
+        let building = &mut building;
+        let Some(start) = self.sought_node(asked, 0, values, building)? else {
             return Ok(None);
         };
         if asked.hops.is_empty() {
-            return Ok(Some(SoughtMatch::Node(match asked.start.index {
-                Some(index) => self.found_by_index(start, index, building)?,
+            let start = match asked.start.index {
+                Some(index) => self.found_by_index(start, index, building.paid)?,
                 None => start,
-            })));
+            };
+            let conditions = std::mem::take(&mut building.conditions);
+            return Ok(Some(node_alone(self.shard_id, start, conditions)));
         }
-        building.grow((asked.hops.len() * size_of::<SoughtHop>()) as u64)?;
+        building
+            .paid
+            .grow((asked.hops.len() * size_of::<SoughtHop>()) as u64)?;
         let mut hops = Vec::with_capacity(asked.hops.len());
         for (at, hop) in asked.hops.iter().enumerate() {
-            let Some(relationship) = self.sought_relationship(hop, values, building)? else {
+            let Some(relationship) = self.sought_relationship(asked, at, values, building)? else {
                 return Ok(None);
             };
-            let Some(mut end) = self.sought_node(&hop.end, values, building)? else {
+            let Some(mut end) = self.sought_node(asked, at + 1, values, building)? else {
                 return Ok(None);
             };
             // One name at two places is one node.
@@ -256,70 +323,90 @@ impl ExecutionContext<'_> {
             shard_id: self.shard_id,
             start,
             hops,
+            conditions: std::mem::take(&mut building.conditions),
         })))
     }
 
+    /// The node `asked` has at `place`.
     fn sought_node(
         &self,
-        asked: &AskedNode<'_>,
+        asked: &Asked<'_>,
+        place: usize,
         values: Values<'_>,
-        building: &mut MemoryCharge<'_>,
+        building: &mut Building<'_, '_>,
     ) -> Result<Option<SoughtNode>, ExecutionError> {
         let AskedProperties { known, dependent } =
-            self.asked_properties(&asked.filters, values, building)?;
-        building.grow(SoughtNode::building_bytes(known.iter().map(|p| &p.value)))?;
-        let labels = copied(asked.labels, building)?;
+            self.asked_properties(asked, Element::Node(place), values, building)?;
+        let paid = &mut *building.paid;
+        paid.grow(SoughtNode::building_bytes(known.iter().map(|p| &p.value)))?;
+        let labels = copied(asked.node_at(place).labels, paid)?;
         Ok(SoughtNode::new(labels, known).map(|sought| sought.depending_on_match(dependent)))
     }
 
+    /// The relationship `asked` has in hop `at`.
     fn sought_relationship(
         &self,
-        asked: &AskedHop<'_>,
+        asked: &Asked<'_>,
+        at: usize,
         values: Values<'_>,
-        building: &mut MemoryCharge<'_>,
+        building: &mut Building<'_, '_>,
     ) -> Result<Option<SoughtRelationship>, ExecutionError> {
         let AskedProperties { known, dependent } =
-            self.asked_properties(&asked.filters, values, building)?;
-        let crossing = match asked.direction {
+            self.asked_properties(asked, Element::Relationship(at), values, building)?;
+        let hop = &asked.hops[at];
+        let crossing = match hop.direction {
             Direction::Outgoing => Crossing::Along,
             Direction::Incoming => Crossing::Against,
             Direction::Both => Crossing::Either,
         };
-        let types = copied(asked.types, building)?;
+        let types = copied(hop.types, building.paid)?;
         Ok(SoughtRelationship::new(types, crossing, known, dependent))
     }
 
-    /// The values `filters` ask for, with `building` paying for them. A
-    /// constant is paid for before it is copied.
+    /// The values the filters of `on` ask for, with `building` paying for
+    /// them. A constant is paid for before it is copied.
     fn asked_properties(
         &self,
-        filters: &[Filter<'_>],
+        asked: &Asked<'_>,
+        on: Element,
         values: Values<'_>,
-        building: &mut MemoryCharge<'_>,
+        building: &mut Building<'_, '_>,
     ) -> Result<AskedProperties, ExecutionError> {
-        let mut asked = AskedProperties::default();
+        let filters = match on {
+            Element::Node(place) => &asked.node_at(place).filters,
+            Element::Relationship(hop) => &asked.hops[hop].filters,
+        };
+        let Building { conditions, paid } = building;
+        let mut properties = AskedProperties::default();
         for &(name, expr) in filters {
-            building.grow((name.len() + size_of::<SoughtProperty>()) as u64)?;
+            paid.grow((name.len() + size_of::<SoughtCondition>()) as u64)?;
             if reads_any(expr, values.bound) {
-                asked.dependent.push(name.to_owned());
+                properties.dependent.push(name.to_owned());
+                let filter = (name, expr);
+                conditions.extend(condition(asked, on, filter, values, self.interner, paid)?);
                 continue;
             }
             let constant = match expr {
                 Expr::Literal(value) => value.held_bytes(),
                 _ => 0,
             };
-            building.grow(constant)?;
+            paid.grow(constant)?;
             let value = eval_neutral(expr, values.row)?;
             if constant == 0 {
-                building.grow(value.held_bytes())?;
+                paid.grow(value.held_bytes())?;
             }
-            asked.known.push(SoughtProperty {
-                name: name.to_owned(),
-                field: self.interner.lookup(name),
-                value,
-            });
+            let (name, field) = (name.to_owned(), self.interner.lookup(name));
+            if value.is_null() {
+                // One lacking the property matches, as one holding NULL.
+                properties.dependent.push(name.clone());
+                let property: SoughtRead = on.property(name, field);
+                let lacks = |_: &[Value]| Some(Value::Null);
+                conditions.push(SoughtCondition::new(property, Vec::new(), 0, lacks));
+                continue;
+            }
+            properties.known.push(SoughtProperty { name, field, value });
         }
-        Ok(asked)
+        Ok(properties)
     }
 
     /// `sought` with the entries index `id` holds its nodes under, when that
@@ -439,10 +526,12 @@ fn asked_of(pattern: &LogicalOp) -> Result<Asked<'_>, ExecutionError> {
                 target_labels,
                 length,
                 target_filters,
+                edge_variable,
                 edge_filters,
                 ..
             } => {
                 hops.push(AskedHop {
+                    variable: edge_variable.as_deref(),
                     types: edge_types,
                     direction: *direction,
                     length: hops_within(*length),
@@ -469,6 +558,7 @@ fn asked_of(pattern: &LogicalOp) -> Result<Asked<'_>, ExecutionError> {
                 return Ok(Asked {
                     start: asked_node(left)?,
                     hops: vec![AskedHop {
+                        variable: None,
                         types: edge_types,
                         direction: *direction,
                         length: hops_within(Some(LengthBound {
@@ -521,6 +611,19 @@ fn asked_node(scan: &LogicalOp) -> Result<AskedNode<'_>, ExecutionError> {
         }),
         _ => Err(not_stated()),
     }
+}
+
+/// `node` sought by itself, with the `conditions` on what it holds.
+fn node_alone(shard_id: u16, node: SoughtNode, conditions: Vec<SoughtCondition>) -> SoughtMatch {
+    if conditions.is_empty() {
+        return SoughtMatch::Node(node);
+    }
+    SoughtMatch::Path(SoughtPath {
+        shard_id,
+        start: node,
+        hops: Vec::new(),
+        conditions,
+    })
 }
 
 fn not_stated() -> ExecutionError {

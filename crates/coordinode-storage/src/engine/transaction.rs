@@ -83,8 +83,10 @@ pub struct CommitOutcome {
 pub enum CommitError {
     /// Write-write conflict: a key this transaction WROTE was also written by
     /// a transaction that committed after `read_ts` (first-committer-wins).
-    /// Nothing was applied; re-running the whole transaction is the intended
-    /// response, and the only commit failure for which that helps.
+    /// Nothing staged was applied, and re-running the whole transaction is the
+    /// intended response. The message names the cause alone: whether a run
+    /// again repeats rows that landed beside the commit
+    /// ([`Transaction::has_landed_rows`]) is for the caller to tell.
     #[error("{0}")]
     Conflict(String),
     /// This member leads in `term`, and the attempt's view was chosen before
@@ -94,7 +96,7 @@ pub enum CommitError {
     /// ([`PendingCommits::term_applied`](crate::engine::pending::PendingCommits::term_applied)).
     #[error(
         "the leadership changed after the transaction's view was taken: this member leads in \
-         term {term}. Nothing was applied; retry the whole transaction."
+         term {term}"
     )]
     LeadershipChanged {
         /// The term this member leads in.
@@ -172,10 +174,7 @@ pub enum CommitError {
     /// The version that is there now is carried here so the caller can
     /// decide what to do without reading the record again, and so that a
     /// retry starts from a fact rather than from another race.
-    #[error(
-        "record version mismatch: expected {expected:?}, found {current:?}; \
-         nothing was applied"
-    )]
+    #[error("record version mismatch: expected {expected:?}, found {current:?}")]
     RevisionMismatch {
         /// The version the caller wrote against. `None` means it required
         /// the record to be absent.
@@ -184,12 +183,11 @@ pub enum CommitError {
         current: Option<u64>,
     },
     /// The attempt creates a match of a pattern because it found none, and
-    /// one was committed past its view. Nothing was applied. A new attempt
-    /// gets past it once its view holds that commit.
+    /// one was committed past its view. Nothing it staged was applied. A new
+    /// attempt gets past it once its view holds that commit.
     #[error(
         "a match of the pattern this transaction found none of was committed at \
-         {commit_ts}, past its view, at node {node}. Nothing was applied; retry the whole \
-         transaction.",
+         {commit_ts}, past its view, at node {node}",
         node = node.as_raw()
     )]
     SoughtMatchCommitted {
@@ -359,8 +357,7 @@ fn admission_refusal_to_commit(refusal: crate::engine::pending::Refusal) -> Comm
             holder_ts,
         } => CommitError::Conflict(format!(
             "write conflict: a key in the {:?} partition ({}) is already \
-             being written by a transaction committing at {holder_ts}. \
-             Nothing was applied; retry the whole transaction.",
+             being written by a transaction committing at {holder_ts}",
             tree.part,
             crate::error::printable_key(&key)
         )),
@@ -368,8 +365,7 @@ fn admission_refusal_to_commit(refusal: crate::engine::pending::Refusal) -> Comm
             let partition = tree.part;
             CommitError::Conflict(format!(
                 "write conflict: a key in the {partition:?} partition is reserved by a \
-                 commit waiting its turn to commit. Nothing was applied; retry the whole \
-                 transaction, which then runs after it."
+                 commit waiting its turn to commit"
             ))
         }
         // The statement's own deadline or cancellation, met while it waited:
@@ -547,8 +543,7 @@ pub struct Transaction<'a> {
     /// ([`Self::hold_tree_set`]).
     tree_set: Option<crate::engine::tree_set::TreeSetHold>,
     /// Rows of this attempt landed in such a tree beside its commit
-    /// ([`Self::note_rows_landed`]). Not parked: only an attempt that is a
-    /// whole statement is ever run again.
+    /// ([`Self::note_rows_landed`]).
     rows_landed: bool,
     /// `STORAGE COLUMNAR` tables this transaction created, each with the
     /// stamp of the tree it made ([`Self::note_table_created`]): those trees
@@ -726,6 +721,9 @@ pub struct TransactionState {
     tree_set: Option<crate::engine::tree_set::TreeSetHold>,
     /// Parked: a later statement writes the tables an earlier one created.
     created_tables: Vec<(String, lsm_tree::SeqNo)>,
+    /// Parked: the rows one statement landed stay whatever becomes of the
+    /// commit, which says so when it is refused.
+    rows_landed: bool,
     /// Parked with the write buffer whose index entries it describes.
     derived: derived::DerivedLedger,
     /// Parked with the write buffer: the removals commit with its writes.
@@ -1340,6 +1338,7 @@ impl<'a> Transaction<'a> {
             open: self.open,
             tree_set: self.tree_set,
             created_tables: self.created_tables,
+            rows_landed: self.rows_landed,
             derived: self.derived,
             range_removals: self.range_removals,
             stamped: self.stamped,
@@ -1383,6 +1382,7 @@ impl<'a> Transaction<'a> {
             open: self.open.take(),
             tree_set: self.tree_set.take(),
             created_tables: std::mem::take(&mut self.created_tables),
+            rows_landed: self.rows_landed,
             derived: std::mem::take(&mut self.derived),
             range_removals: std::mem::take(&mut self.range_removals),
             stamped: std::mem::take(&mut self.stamped),
@@ -1433,7 +1433,7 @@ impl<'a> Transaction<'a> {
             opened_in: state.opened_in,
             open: state.open,
             tree_set: state.tree_set,
-            rows_landed: false,
+            rows_landed: state.rows_landed,
             created_tables: state.created_tables,
             derived: state.derived,
             range_removals: state.range_removals,
@@ -2532,9 +2532,7 @@ impl<'a> Transaction<'a> {
             // to that change and runs again under the one in force.
             if *part == Partition::Schema && derived.binds(key) {
                 return Err(CommitError::Conflict(
-                    "an index this transaction writes changed before it committed; \
-                     run it again"
-                        .into(),
+                    "an index this transaction writes changed before it committed".into(),
                 ));
             }
             return Err(CommitError::RevisionMismatch {
@@ -2553,7 +2551,7 @@ impl<'a> Transaction<'a> {
                 return Err(CommitError::Conflict(format!(
                     "read conflict: a record in the {part:?} partition this transaction read \
                      and depends on was written by a transaction that committed after it was \
-                     read from start_ts={from}. Nothing was applied; retry the whole transaction.",
+                     read from start_ts={from}",
                 )));
             }
         }
@@ -3719,8 +3717,7 @@ impl<'a> Transaction<'a> {
             {
                 return Err(CommitError::Conflict(format!(
                     "write conflict: key in {part:?} partition was also written by a \
-                     transaction that committed after start_ts={occ_read_ts}. Nothing \
-                     was applied; retry the whole transaction.",
+                     transaction that committed after start_ts={occ_read_ts}",
                 )));
             }
         }

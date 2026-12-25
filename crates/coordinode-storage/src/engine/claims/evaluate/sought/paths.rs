@@ -2,17 +2,18 @@
 
 use coordinode_core::budget::{MemoryCharge, QueryBudget};
 use coordinode_core::graph::edge::{
-    AdjDirection, decode_adj_key, decode_edge_props, decode_edgeprop_key, encode_adj_key_forward,
+    AdjDirection, decode_adj_key, decode_edgeprop_key, encode_adj_key_forward,
     encode_adj_key_reverse, encode_discriminated_edgeprop_key, encode_edgeprop_key,
-    encode_temporal_edgeprop_key, split_discriminated_edgeprop_key,
+    encode_temporal_edgeprop_key, split_discriminated_edgeprop_key, temporal_edgeprop_pair_prefix,
 };
 use coordinode_core::graph::node::NodeId;
 use coordinode_core::graph::types::Value;
-use coordinode_core::schema::definition::EDGE_TYPE_SCHEMA_KEY_PREFIX;
+use coordinode_core::schema::definition::{EDGE_TYPE_SCHEMA_KEY_PREFIX, EdgeDiscriminator};
 use coordinode_core::txn::sought::{Crossing, SoughtHop, SoughtPath, SoughtRelationship};
 use rustc_hash::FxHashMap;
 
 use super::super::decode_posting;
+use super::conditions::{Identities, decoded};
 use super::{Search, UnseenMatch, later};
 use crate::engine::partition::Partition;
 use crate::error::{StorageError, StorageResult};
@@ -48,13 +49,49 @@ enum Way {
 }
 
 /// The one route being followed along a path.
-struct Route {
+pub(super) struct Route {
     /// The node at each place named so far, under the first place of its
     /// name.
-    nodes: Vec<Option<NodeId>>,
-    /// The relationships crossed: the hop, the number of the type, the
-    /// source and the target.
-    crossed: Vec<(usize, usize, NodeId, NodeId)>,
+    pub(super) nodes: Vec<Option<NodeId>>,
+    /// The relationships crossed, each with its hop.
+    pub(super) crossed: Vec<(usize, Step)>,
+    /// Of each hop, whether the relationships of one pair are told apart in
+    /// it ([`tells_apart`]).
+    told_apart: Vec<bool>,
+}
+
+/// A relationship crossed.
+#[derive(Clone)]
+pub(super) struct Step {
+    pub(super) of: std::rc::Rc<KnownType>,
+    pub(super) source: NodeId,
+    pub(super) target: NodeId,
+    /// What tells it from the others of its pair and type, as its key ends;
+    /// `None` when the type keeps one between a pair, or it does not matter
+    /// which one is crossed.
+    pub(super) instance: Option<std::rc::Rc<[u8]>>,
+}
+
+impl Step {
+    pub(super) fn relationship(&self) -> Relationship<'_> {
+        (&self.of.name, self.source, self.target)
+    }
+
+    fn is(&self, other: &Self) -> bool {
+        // A type is loaded once.
+        std::rc::Rc::ptr_eq(&self.of, &other.of)
+            && (self.source, self.target) == (other.source, other.target)
+            && self.instance == other.instance
+    }
+}
+
+/// A relationship type as far as crossing one of it goes.
+pub(super) struct KnownType {
+    pub(super) name: String,
+    /// The property a key of the type ends with.
+    pub(super) identity: Option<EdgeDiscriminator>,
+    /// What the key tells apart are versions of one relationship.
+    pub(super) has_versions: bool,
 }
 
 /// The types a relationship can be of.
@@ -79,10 +116,11 @@ impl core::ops::Deref for Types<'_> {
 /// relationships within its reach, whatever number of routes they make.
 ///
 /// That a way leads to an end from each side decides a path whose nodes are
-/// all named apart and whose hops cross one relationship each. In any other
-/// ([`needs_route`]) the two ways can cross one relationship twice, or meet
-/// a name at two nodes: there it only rules out, and one route is followed
-/// to see that the path is there.
+/// all named apart, whose hops cross one relationship each and none another's,
+/// and that asks for no value of it by another. In any other
+/// ([`needs_route`]) the two ways can cross one relationship twice, meet a
+/// name at two nodes or hold values that do not go together: there it only
+/// rules out, and one route is followed to see that the path is there.
 pub(super) struct Paths<'s> {
     paths: Vec<(&'s SoughtPath, FxHashMap<Crossed, bool>)>,
     /// Pays for what is remembered.
@@ -90,7 +128,7 @@ pub(super) struct Paths<'s> {
 }
 
 /// A relationship that changed: its type, source and target.
-type Relationship<'a> = (&'a str, NodeId, NodeId);
+pub(super) type Relationship<'a> = (&'a str, NodeId, NodeId);
 
 impl<'s> Paths<'s> {
     pub(super) fn new(
@@ -183,8 +221,8 @@ impl<'s> Paths<'s> {
     }
 
     /// Whether `route` can go on by `way` and then by `rest`, as a match
-    /// goes: over no relationship twice within one hop, and with one node
-    /// for each name.
+    /// goes: over no relationship twice, with one node for each name, and
+    /// with values that meet the conditions.
     fn follows(
         &mut self,
         at: usize,
@@ -209,7 +247,7 @@ impl<'s> Paths<'s> {
                 let follows = match hop_after(path, side, place) {
                     None => match rest {
                         Some(rest) => self.follows(at, route, rest, None, search)?,
-                        None => true,
+                        None => search.meets_conditions(path, route)?,
                     },
                     Some((hop, next)) => {
                         let mut follows = false;
@@ -246,7 +284,8 @@ impl<'s> Paths<'s> {
         };
         let wanted = &path.hops[hop].relationship;
         let types = search.types_of(wanted)?;
-        for (number, edge_type) in types.iter().enumerate() {
+        for edge_type in types.iter() {
+            let known = search.known_type(edge_type)?;
             for &outgoing in directions(wanted.crossing, side) {
                 let key = if outgoing {
                     encode_adj_key_forward(edge_type, node)
@@ -266,22 +305,29 @@ impl<'s> Paths<'s> {
                         node: next,
                         ..from
                     };
-                    let relationship = (edge_type.as_str(), source, target);
-                    if !(self.crosses(at, to, search)?
-                        && search.holds_properties(wanted, relationship)?)
-                    {
+                    if !self.crosses(at, to, search)? {
                         continue;
                     }
-                    let step = (hop, number, source, target);
-                    let before = route.crossed.iter().filter(|&&other| other == step).count();
-                    if before > 0 && !search.has_more_than(before, wanted, relationship)? {
-                        continue;
+                    let pair = (source, target);
+                    let told_apart = route.told_apart[hop];
+                    let (instances, _instances) =
+                        search.instances(wanted, &known, pair, told_apart)?;
+                    for instance in instances {
+                        let step = Step {
+                            of: std::rc::Rc::clone(&known),
+                            source,
+                            target,
+                            instance,
+                        };
+                        if route.crossed.iter().any(|(_, crossed)| crossed.is(&step)) {
+                            continue;
+                        }
+                        route.crossed.push((hop, step));
+                        if self.follows(at, route, Way::Hop(to), rest, search)? {
+                            return Ok(true);
+                        }
+                        route.crossed.pop();
                     }
-                    route.crossed.push(step);
-                    if self.follows(at, route, Way::Hop(to), rest, search)? {
-                        return Ok(true);
-                    }
-                    route.crossed.pop();
                 }
             }
         }
@@ -298,7 +344,8 @@ impl<'s> Paths<'s> {
     ) -> StorageResult<()> {
         let path = self.paths[at].0;
         let since = search.unseen_from;
-        for hop in &path.hops {
+        for (number, hop) in path.hops.iter().enumerate() {
+            let asks_for_properties = asks_for_properties_of(path, number);
             let types = search.types_of(&hop.relationship)?;
             for edge_type in types.iter() {
                 for (source, target) in orientations(hop.relationship.crossing, from, to) {
@@ -325,7 +372,7 @@ impl<'s> Paths<'s> {
                             .map(|added| added.commit_ts)
                             .max();
                     }
-                    if !hop.relationship.properties.is_empty() {
+                    if asks_for_properties {
                         let prefix = encode_edgeprop_key(edge_type, source, target);
                         // The record of the pair, and those of its instances
                         // beneath its key.
@@ -344,7 +391,7 @@ impl<'s> Paths<'s> {
                         }
                     }
                     if let Some(commit_ts) = commit_ts
-                        && search.is_there(&hop.relationship, relationship)?
+                        && self.goes_through(at, number, relationship, search)?
                     {
                         search.found(UnseenMatch {
                             node: source,
@@ -524,19 +571,27 @@ impl<'s> Paths<'s> {
                     if !there || !needs_route(path) {
                         return Ok(there);
                     }
-                    let types = search.types_of(wanted)?;
-                    let Some(number) = types.iter().position(|name| name == relationship.0) else {
-                        return Ok(false);
-                    };
                     let _route = search.reserve_route(path)?;
                     let mut route = Route::along(path);
-                    route
-                        .crossed
-                        .push((hop, number, relationship.1, relationship.2));
-                    let back = Way::Hop(place(Side::Start, before, from));
-                    let on = Way::Hop(place(Side::End, after, to));
-                    if self.follows(at, &mut route, back, Some(on), search)? {
-                        return Ok(true);
+                    let known = search.known_type(relationship.0)?;
+                    let (_, source, target) = relationship;
+                    let told_apart = route.told_apart[hop];
+                    let (instances, _instances) =
+                        search.instances(wanted, &known, (source, target), told_apart)?;
+                    for instance in instances {
+                        let step = Step {
+                            of: std::rc::Rc::clone(&known),
+                            source,
+                            target,
+                            instance,
+                        };
+                        route.crossed.push((hop, step));
+                        let back = Way::Hop(place(Side::Start, before, from));
+                        let on = Way::Hop(place(Side::End, after, to));
+                        if self.follows(at, &mut route, back, Some(on), search)? {
+                            return Ok(true);
+                        }
+                        route.crossed.pop();
                     }
                 }
             }
@@ -706,42 +761,87 @@ impl<'e> Search<'e> {
         wanted: &SoughtRelationship,
         relationship: Relationship<'_>,
     ) -> StorageResult<bool> {
-        Ok(wanted.properties.is_empty() || self.records_holding(wanted, relationship, 1)? == 1)
-    }
-
-    /// Whether the pair of `relationship` has more than `crossed` of its
-    /// type that `wanted` asks for. Only a type that tells the relationships
-    /// of a pair apart keeps more than one; the versions of a temporal one
-    /// are one relationship.
-    fn has_more_than(
-        &mut self,
-        crossed: usize,
-        wanted: &SoughtRelationship,
-        relationship: Relationship<'_>,
-    ) -> StorageResult<bool> {
-        let edge_type = relationship.0;
-        let several = match self.several_per_pair.get(edge_type) {
-            Some(&several) => several,
-            None => {
-                let several = crate::engine::cardinality::load_edge_type(self.engine, edge_type)?
-                    .is_some_and(|definition| definition.discriminator().is_some());
-                self.several_per_pair.insert(edge_type.to_owned(), several);
-                several
+        if wanted.properties.is_empty() {
+            return Ok(true);
+        }
+        let (edge_type, source, target) = relationship;
+        let prefix = encode_edgeprop_key(edge_type, source, target);
+        for guard in self.engine.prefix_scan(Partition::EdgeProp, &prefix)? {
+            let (key, stored) = guard.into_inner()?;
+            self.work(1)?;
+            if self.record_holds(wanted, relationship, &key, &decoded(&stored)?)? {
+                return Ok(true);
             }
-        };
-        Ok(several && self.records_holding(wanted, relationship, crossed + 1)? > crossed)
+        }
+        Ok(false)
     }
 
-    /// How many of the records kept for the pair hold every property
-    /// `wanted` asks for by value, counted up to `enough`.
-    fn records_holding(
+    /// The relationships of the type `known` between the pair that `wanted`
+    /// asks for: each by itself when they are to be `told_apart` and the type
+    /// keeps several, else one for all of them. What is returned beside them
+    /// pays for them.
+    fn instances(
+        &mut self,
+        wanted: &SoughtRelationship,
+        known: &KnownType,
+        (source, target): (NodeId, NodeId),
+        told_apart: bool,
+    ) -> StorageResult<(Identities, Option<MemoryCharge<'e>>)> {
+        let relationship = (known.name.as_str(), source, target);
+        let mut paid = self.budget.map(QueryBudget::empty_charge);
+        // The versions of a temporal relationship are one.
+        if !told_apart || known.has_versions || known.identity.is_none() {
+            let there = self.holds_properties(wanted, relationship)?;
+            return Ok((there.then_some(None).into_iter().collect(), paid));
+        }
+        let mut found: Identities = Vec::new();
+        let pair = temporal_edgeprop_pair_prefix(&known.name, source, target);
+        for guard in self.engine.prefix_scan(Partition::EdgeProp, &pair)? {
+            let (key, stored) = guard.into_inner()?;
+            self.work(1)?;
+            if !(wanted.properties.is_empty()
+                || self.record_holds(wanted, relationship, &key, &decoded(&stored)?)?)
+            {
+                continue;
+            }
+            let identity = &key[pair.len()..];
+            if let Some(paid) = &mut paid {
+                // The list of them grows to twice what it holds at most.
+                let entry = 2 * size_of::<Option<std::rc::Rc<[u8]>>>() + identity.len();
+                paid.grow(entry as u64)?;
+            }
+            found.push(Some(identity.into()));
+        }
+        Ok((found, paid))
+    }
+
+    /// The relationship type `name`, loaded once.
+    fn known_type(&mut self, name: &str) -> StorageResult<std::rc::Rc<KnownType>> {
+        if let Some(known) = self.known_types.get(name) {
+            return Ok(std::rc::Rc::clone(known));
+        }
+        let definition = crate::engine::cardinality::load_edge_type(self.engine, name)?;
+        let known = std::rc::Rc::new(KnownType {
+            name: name.to_owned(),
+            identity: definition.as_ref().and_then(|d| d.discriminator().cloned()),
+            has_versions: definition.is_some_and(|d| d.is_start_identified()),
+        });
+        self.known_types
+            .insert(name.to_owned(), std::rc::Rc::clone(&known));
+        Ok(known)
+    }
+
+    /// Whether the record under `key`, with the properties `stored`, holds
+    /// every property `wanted` asks for by value.
+    pub(super) fn record_holds(
         &mut self,
         wanted: &SoughtRelationship,
         (edge_type, source, target): Relationship<'_>,
-        enough: usize,
-    ) -> StorageResult<usize> {
+        key: &[u8],
+        stored: &[(u32, Value)],
+    ) -> StorageResult<bool> {
         // One that tells it from the others of the pair is kept in its key.
-        let named_by = |name: &str, value: &Value, key: &[u8]| {
+        let named_by = |name: &str, value: &Value| {
             let version = match value {
                 Value::Int(at) | Value::Timestamp(at) if name == "valid_from" => {
                     Some(encode_temporal_edgeprop_key(edge_type, source, target, *at))
@@ -752,38 +852,24 @@ impl<'e> Search<'e> {
                 || encode_discriminated_edgeprop_key(edge_type, source, target, value)
                     .is_some_and(|named| named == key)
         };
-        let prefix = encode_edgeprop_key(edge_type, source, target);
-        let engine = self.engine;
-        let mut holding = 0;
-        for guard in engine.prefix_scan(Partition::EdgeProp, &prefix)? {
-            let (key, stored) = guard.into_inner()?;
-            self.work(1)?;
-            let stored = decode_edge_props(&stored).map_err(|e| {
-                StorageError::Serialization(format!("relationship properties: {e}"))
-            })?;
-            let mut all = true;
-            for property in &wanted.properties {
-                let field = self.field_of(property)?;
-                all = match stored.iter().rev().find(|(id, _)| Some(*id) == field) {
-                    Some((_, value)) => value.same_value(&property.value),
-                    None => named_by(&property.name, &property.value, &key),
-                };
-                if !all {
-                    break;
-                }
-            }
-            holding += usize::from(all);
-            if holding == enough {
-                break;
+        for property in &wanted.properties {
+            let field = self.field_of(property)?;
+            let holds = match stored.iter().rev().find(|(id, _)| Some(*id) == field) {
+                Some((_, value)) => value.same_value(&property.value),
+                None => named_by(&property.name, &property.value),
+            };
+            if !holds {
+                return Ok(false);
             }
         }
-        Ok(holding)
+        Ok(true)
     }
 
     /// Pay for the [`Route`] along `path`.
     fn reserve_route(&self, path: &SoughtPath) -> StorageResult<Option<MemoryCharge<'e>>> {
         let bytes = (path.hops.len() + 1) * size_of::<Option<NodeId>>()
-            + most_crossed(path) * size_of::<(usize, usize, NodeId, NodeId)>();
+            + most_crossed(path) * size_of::<(usize, Step)>()
+            + path.hops.len();
         self.budget
             .map(|budget| budget.reserve(bytes as u64))
             .transpose()
@@ -814,6 +900,9 @@ impl Route {
         Self {
             nodes: vec![None; path.hops.len() + 1],
             crossed: Vec::with_capacity(most_crossed(path)),
+            told_apart: (0..path.hops.len())
+                .map(|hop| tells_apart(path, hop))
+                .collect(),
         }
     }
 }
@@ -824,12 +913,41 @@ fn most_crossed(path: &SoughtPath) -> usize {
 }
 
 /// Whether the ways from a place to both ends of `path` can be there with no
-/// match through it: a hop of several relationships crosses none of them
-/// twice, and a name given at two places is one node.
+/// match through it: no relationship is crossed twice, a name given at two
+/// places is one node, and a value asked for by another is that of the same
+/// match.
 fn needs_route(path: &SoughtPath) -> bool {
-    path.hops
-        .iter()
-        .any(|hop| *hop.length.end() > 1 || hop.end.earlier_place().is_some())
+    !path.conditions.is_empty()
+        || path
+            .hops
+            .iter()
+            .enumerate()
+            .any(|(number, hop)| hop.end.earlier_place().is_some() || can_meet_again(path, number))
+}
+
+/// Whether a relationship crossed in hop `hop` can be met again on the way.
+fn can_meet_again(path: &SoughtPath, hop: usize) -> bool {
+    let types = |hop: usize| &path.hops[hop].relationship.types;
+    *path.hops[hop].length.end() > 1
+        || (0..path.hops.len()).any(|other| {
+            // No type named is any type.
+            other != hop
+                && (types(hop).is_empty()
+                    || types(other).is_empty()
+                    || types(hop).iter().any(|name| types(other).contains(name)))
+        })
+}
+
+/// Whether it matters which of the relationships of one pair and type hop
+/// `hop` crosses.
+fn tells_apart(path: &SoughtPath, hop: usize) -> bool {
+    can_meet_again(path, hop) || is_read(path, hop)
+}
+
+/// Whether a condition reads the relationships of hop `hop`.
+fn is_read(path: &SoughtPath, hop: usize) -> bool {
+    let mut reads = path.conditions.iter().flat_map(|c| c.read());
+    reads.any(|read| read.hop() == Some(hop))
 }
 
 /// The hop of `path` that leaves `place` towards `side`, with its number.
@@ -860,9 +978,11 @@ fn directions(crossing: Crossing, side: Side) -> &'static [bool] {
 }
 
 fn asks_for_properties(path: &SoughtPath) -> bool {
-    path.hops
-        .iter()
-        .any(|hop| !hop.relationship.properties.is_empty())
+    (0..path.hops.len()).any(|hop| asks_for_properties_of(path, hop))
+}
+
+fn asks_for_properties_of(path: &SoughtPath, hop: usize) -> bool {
+    !path.hops[hop].relationship.properties.is_empty() || is_read(path, hop)
 }
 
 /// The pairs `(a, b)` can be when it is crossed `crossing`: each the first

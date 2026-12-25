@@ -1281,9 +1281,15 @@ impl Database {
             pipeline: Some(self.pipeline.as_ref()),
             id_gen: Some(&self.proposal_id_gen),
         };
-        let outcome = txn
-            .commit(&commit_ctx)
-            .map_err(|e| self.commit_error(id, e))?;
+        let rows_stay = txn.has_landed_rows();
+        let outcome = txn.commit(&commit_ctx).map_err(|e| {
+            let refused = self.commit_error(id, e);
+            if rows_stay {
+                refused.with_landed_rows()
+            } else {
+                refused
+            }
+        })?;
         // An interactive transaction is always opened against the oracle, so
         // the storage commit always carries a commit timestamp. A missing one
         // is an engine invariant violation, surfaced as an error rather than

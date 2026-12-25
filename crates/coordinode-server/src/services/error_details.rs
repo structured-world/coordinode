@@ -104,8 +104,10 @@ pub enum Reason {
     /// Metadata carries `transaction`. Terminal for that ID: resolve the
     /// operation its start named, never run it again blindly.
     TransactionOutcomeUnknown,
-    /// A commit lost to a concurrent write. Nothing of the transaction was
-    /// applied; retrying the whole transaction is the intended response.
+    /// A commit lost to a concurrent write; retrying the whole transaction is
+    /// the intended response. Nothing of it was applied but the rows it wrote
+    /// to a `STORAGE COLUMNAR` table: those stay, the message says so, and a
+    /// retry writes them once more.
     TransactionConflict,
     /// A declared condition the write depends on no longer holds, or a
     /// concurrent transaction holds an incompatible claim on it. Nothing was
