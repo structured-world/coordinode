@@ -1687,16 +1687,22 @@ fn undefined_edges_dump(edge_type: &str, first: &str) -> Vec<u8> {
     undefined_edges_dump_among(&[1, 2, 200], edge_type, first)
 }
 
-/// The node records stored, whether or not a query can name their labels.
+/// The records stored in `part` under `prefix`, whether or not a query can
+/// name the labels of their nodes.
+fn records_under(
+    db: &Database,
+    part: coordinode_storage::engine::partition::Partition,
+    prefix: &[u8],
+) -> usize {
+    let engine = db.engine();
+    let records = engine.snapshot_prefix_scan(&engine.snapshot(), part, prefix);
+    records.unwrap().len()
+}
+
+/// The node records stored.
 fn node_rows(db: &Database) -> usize {
-    db.engine()
-        .snapshot_prefix_scan(
-            &db.engine().snapshot(),
-            coordinode_storage::engine::partition::Partition::Node,
-            b"node:",
-        )
-        .unwrap()
-        .len()
+    use coordinode_storage::engine::partition::Partition;
+    records_under(db, Partition::Node, b"node:")
 }
 
 /// [`undefined_edges_dump`] of a database of the nodes `ids`.
@@ -2308,6 +2314,7 @@ impl std::io::BufRead for After<'_> {
 #[test]
 fn a_binary_load_writes_no_posting_under_a_definition_it_was_not_checked_against() {
     use coordinode_core::schema::definition::{EdgeTypeSchema, PropertyDef, PropertyType};
+    use coordinode_storage::engine::partition::Partition;
     let definition = |property: PropertyDef| {
         let mut schema = EdgeTypeSchema::new("KNOWS");
         schema.add_property(property);
@@ -2352,9 +2359,14 @@ fn a_binary_load_writes_no_posting_under_a_definition_it_was_not_checked_against
             restore::RestoreError::definition_changed("KNOWS").to_string(),
             "{nodes}"
         );
-        assert_eq!(edges_of(&mut db, "KNOWS"), [], "{nodes}");
-        // The names of their labels come with the catalog, after them, so no
-        // query answers for them yet.
+        // The names of the nodes' labels come with the catalog, after them,
+        // so no query answers for the nodes or between them yet.
+        for (part, prefix) in [
+            (Partition::Adj, &b"adj:KNOWS:"[..]),
+            (Partition::EdgeProp, b"edgeprop:KNOWS:"),
+        ] {
+            assert_eq!(records_under(&db, part, prefix), 0, "{nodes}: {part:?}");
+        }
         assert_eq!(
             node_rows(&db),
             restore::BATCH_RECORDS,
@@ -2382,6 +2394,17 @@ fn a_binary_load_writes_no_posting_under_a_definition_it_was_not_checked_against
             [(1, 2, Some(1)), (1, 200, None)],
             "{nodes}"
         );
+        for (part, prefix, stored) in [
+            // From either end of each.
+            (Partition::Adj, &b"adj:KNOWS:"[..], 3),
+            (Partition::EdgeProp, b"edgeprop:KNOWS:", 1),
+        ] {
+            assert_eq!(
+                records_under(&db, part, prefix),
+                stored,
+                "{nodes}: {part:?}"
+            );
+        }
     }
 }
 
