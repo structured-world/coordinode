@@ -162,6 +162,9 @@ async fn a_change_in_a_transaction_waiting_for_a_fold_serves_others() {
     session
         .rollback_transaction(id)
         .expect("the transaction is still open");
+    // The change committed in a transaction of its own while the statement
+    // ran: read anew after the rollback, it is there.
+    assert_changed(&svc);
 }
 
 /// A unary change whose client leaves while it waits for a fold ends with the
