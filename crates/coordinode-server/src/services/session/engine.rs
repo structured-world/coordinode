@@ -590,7 +590,7 @@ impl CursorEngine for DatabaseCursorEngine {
             .start
             .as_ref()
             .map(|start| transaction_start(&start.settings, start.operation.as_ref()))
-            .filter(|start| self.executor.start_waits(start.after_ts))?;
+            .filter(|start| self.start_is_awaited(start))?;
         if !matches!(self.transaction_leader(), Ok(None)) {
             return None;
         }
@@ -644,24 +644,19 @@ impl CursorEngine for DatabaseCursorEngine {
             // the closed bound its view stands on, is waited for here, and the
             // start then meets it at once. Standalone there is nothing to
             // establish for a start refusing at once.
-            Ok(None)
-                if self.executor.start_waits(start.after_ts)
-                    || (start.after_ts.is_some() && start.readiness != Readiness::Immediate) =>
-            {
-                Some(Box::pin(async move {
-                    executor
-                        .await_start_bound(
-                            start.after_ts,
-                            start.read_concern,
-                            start.readiness,
-                            until,
-                            Some(&cancel),
-                        )
-                        .await
-                        .map_err(engine_error)?;
-                    Ok(BeginStep::Ready)
-                }))
-            }
+            Ok(None) if self.start_is_awaited(&start) => Some(Box::pin(async move {
+                executor
+                    .await_start_bound(
+                        start.after_ts,
+                        start.read_concern,
+                        start.readiness,
+                        until,
+                        Some(&cancel),
+                    )
+                    .await
+                    .map_err(engine_error)?;
+                Ok(BeginStep::Ready)
+            })),
             _ => None,
         }
     }
@@ -923,6 +918,14 @@ impl DatabaseCursorEngine {
         Ok(opened(materialized(
             &result, &admitted, fenced, writes, start,
         )))
+    }
+
+    /// Whether `start` waits on the runtime before it opens here: for what
+    /// the log has to establish on a replicated member, and standalone for a
+    /// causal bound, unless it is refused at once with that bound not met.
+    fn start_is_awaited(&self, start: &RoutedStart) -> bool {
+        self.executor.start_waits(start.after_ts)
+            || (start.after_ts.is_some() && start.readiness != Readiness::Immediate)
     }
 
     /// Open `transaction` on this member, which leads, as `start` says; a
