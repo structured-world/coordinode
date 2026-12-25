@@ -230,9 +230,10 @@ fn an_immediate_definition_is_answered_with_its_receipt() {
 }
 
 /// A constraint its proof puts in force above a commit in flight, admitted
-/// after the constraint's own: the statement names the activation, which its
-/// receipt does not cover, and is answered once a view holds it unless it
-/// waits for nothing. Asked for again beside another commit in flight, the
+/// after the constraint's own: the statement names the activation and is
+/// answered once a view holds it, with a receipt that covers it. One that
+/// waits for nothing is answered at once, and its receipt does not cover the
+/// activation, which nobody told the caller it can use. Asked for again beside another commit in flight, the
 /// constraint is read in the statement's own view and nothing is waited for.
 #[test]
 fn a_constraint_activated_later_is_answered_by_its_activation() {
@@ -290,10 +291,12 @@ fn a_constraint_activated_later_is_answered_by_its_activation() {
         assert_eq!(waited, awaits, "{waits_for:?}");
         let activated = stats.in_force_ts.expect("in force");
         assert!(activated > held_at, "{stats:?}");
-        assert!(
-            stats.commit_ts.max(stats.read_ts) < Some(held_at),
-            "the receipt is below the activation: {stats:?}"
-        );
+        assert!(stats.commit_ts < Some(held_at), "its own commit: {stats:?}");
+        if awaits {
+            assert!(stats.read_ts >= Some(activated), "covered: {stats:?}");
+        } else {
+            assert!(stats.read_ts < Some(held_at), "not covered: {stats:?}");
+        }
 
         let settled = db.causal_receipt();
         let bounded = ReadConcern {

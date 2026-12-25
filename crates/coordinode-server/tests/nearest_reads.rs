@@ -126,6 +126,125 @@ async fn far_away(upstream: u16, delay: Duration) -> u16 {
     port
 }
 
+/// A client connected to the one member at `port`.
+async fn connected(
+    port: u16,
+    transport: coordinode_client::Transport,
+) -> coordinode_client::CoordinodeClient {
+    coordinode_client::CoordinodeClient::builder(format!("http://127.0.0.1:{port}"))
+        .namespace("default")
+        .transport(transport)
+        .build()
+        .await
+        .unwrap()
+}
+
+/// A change of a type answered as in force is so for the client's next
+/// statement wherever it arrives: a member that applied the publication of
+/// the change, but not yet the commit that put it in force, does not serve
+/// that statement from below it. Over a session and by unary calls, at the
+/// leader and passed to it by another member.
+/// Bug prevented: the receipt of the answer stopped at the statement's own
+/// view, which the member behind had reached, and it answered without the
+/// definition.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_answered_in_force_is_so_at_a_member_behind_it() {
+    use coordinode_client::{ReadPreference, Transport, Value};
+    use coordinode_core::txn::read_concern::{ReadConcern, ReadConcernLevel};
+    use coordinode_query::index::lifecycle::AFTER_PROOF;
+
+    let members = three_members().await;
+    let mut writer = connected(members[0].1, Transport::Unary).await;
+    for (case, (transport, entry)) in [
+        (Transport::Session, 0),
+        (Transport::Unary, 0),
+        (Transport::Session, 1),
+        (Transport::Unary, 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let what = format!("{transport:?} at member {}", entry + 1);
+        for statement in [
+            format!("CREATE NODE TYPE Thing{case} WITH (title: STRING)"),
+            format!("CREATE NODE TYPE Task{case} WITH (title: STRING)"),
+            format!("CREATE (:Task{case} {{title: 'x'}})"),
+        ] {
+            writer.execute_cypher(&statement).await.expect(&statement);
+        }
+
+        // The change is published and proved, and put in force only once the
+        // test lets it.
+        let (proved, is_proved) = tokio::sync::oneshot::channel();
+        let (conclude, concludes) = std::sync::mpsc::channel::<()>();
+        *AFTER_PROOF.lock() = Some(Box::new(move || {
+            proved.send(()).expect("the test waits for it");
+            // A test that failed lets it end too.
+            concludes.recv().unwrap_or_default();
+        }));
+        let mut definer = connected(members[entry].1, transport).await;
+        let defining = tokio::spawn(async move {
+            let change = format!("ALTER NODE TYPE Task{case} SET IMPLIES (Thing{case})");
+            let answered = definer.execute_cypher(change).await;
+            (definer, answered)
+        });
+        is_proved.await.expect("the change is proved");
+
+        // Member 3 holds a write made after the publication, so all that is
+        // before it, and is then cut off from what puts the change in force.
+        let (_, published) = writer
+            .execute_causal_write(format!("CREATE (:Published{case})"))
+            .await
+            .expect("a write after the publication");
+        let behind = std::sync::Arc::clone(&members[2].0.db);
+        let read = move |query: String| {
+            let holding = ReadConcern {
+                level: ReadConcernLevel::Majority,
+                after_ts: Some(published.as_u64()),
+                ..Default::default()
+            };
+            let db = behind.read();
+            let read = db.execute_cypher_shared(&query, None, None, Some(&holding), None);
+            read.expect("a read at member 3").rows.len()
+        };
+        let (written, implied) = tokio::task::spawn_blocking(move || {
+            (
+                read(format!("MATCH (n:Published{case}) RETURN n")),
+                read(format!("MATCH (n:Thing{case}) RETURN n")),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!((written, implied), (1, 0), "{what}: published alone");
+        nemesis::isolate(3, &[1, 2]);
+
+        conclude.send(()).expect("the proof waits for it");
+        let (definer, answered) = defining.await.unwrap();
+        let answered = answered.expect(&what);
+        assert_eq!(
+            answered[0].get("operation"),
+            Some(&Value::Null),
+            "{what}: in force, not still being proved: {answered:?}"
+        );
+
+        // The same logical client goes on at member 3, over a new connection.
+        let bookmark = definer.causal_bookmark();
+        drop(definer);
+        let mut again = connected(members[2].1, transport).await;
+        again.advance_causal_bookmark(bookmark);
+        let rows = again
+            .execute_cypher_with_read_preference(
+                format!("MATCH (n:Thing{case}) RETURN n.title AS title"),
+                std::collections::HashMap::new(),
+                ReadPreference::Nearest,
+            )
+            .await
+            .expect(&what);
+        assert_eq!(rows.len(), 1, "{what}: the change is in force: {rows:?}");
+        nemesis::heal();
+    }
+}
+
 /// Two clients reaching the same members in different latency orders each
 /// read from their own nearest; a refresh after a change at C, from a client
 /// whose nearest member is held below C, is answered in that one call, and

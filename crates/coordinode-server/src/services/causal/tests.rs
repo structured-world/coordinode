@@ -47,6 +47,21 @@ fn a_standalone_write_reports_its_commit() {
     assert!(r.position.is_none());
 }
 
+/// A write whose answer also covers a later commit, the one that put its
+/// definition in force, reports that one, in a group and outside; its
+/// position stays its own entry's. A write that may still be lost reports
+/// none, whatever else it saw.
+#[test]
+fn a_write_covers_the_later_commit_its_answer_rests_on() {
+    let r = receipt(Some(500), Some(42), Some(900), Some(history()));
+    assert_eq!(r.operation_time, 900);
+    assert_eq!(r.position.map(|p| p.index), Some(42));
+    let r = receipt(Some(500), None, Some(900), None);
+    assert_eq!(r.operation_time, 900);
+    let r = receipt(Some(500), None, Some(900), Some(history()));
+    assert_eq!(r.operation_time, 0);
+}
+
 /// A read reports the timestamp it read at and no position.
 #[test]
 fn a_read_reports_its_view() {
