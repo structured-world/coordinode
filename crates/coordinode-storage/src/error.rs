@@ -290,7 +290,8 @@ pub enum StorageError {
     },
 
     /// The cut's view is not held by this store: the store it was taken of
-    /// was closed since. The view is gone; a new cut is taken.
+    /// was closed since, or a tree of its scope was replaced. The view is
+    /// gone; a new cut is taken.
     #[error("the view of the cut below {bound} is no longer held; take a new cut")]
     CutLost {
         /// The cut's exclusive bound.

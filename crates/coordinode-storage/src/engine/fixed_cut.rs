@@ -89,6 +89,21 @@ impl CutScope {
             .ok_or_else(|| StorageError::InvalidConfig("a cut scope names no namespace".into()))
     }
 
+    /// Every tree its rows are read from: [`Self::tree`], and for node rows
+    /// the timeline their temporal versions live in.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::tree`].
+    pub(crate) fn trees(&self) -> StorageResult<impl Iterator<Item = TreeId>> {
+        let own = self.tree()?;
+        let versions = (self.partition == Partition::Node).then_some(TreeId {
+            part: Partition::NodeHistory,
+            ..own
+        });
+        Ok(core::iter::once(own).chain(versions))
+    }
+
     /// Whether operations under the namespace marker `named` may be in it.
     pub(crate) fn holds_namespace(&self, named: Option<NamespaceId>) -> bool {
         named.is_some() && named == self.namespace
@@ -513,6 +528,9 @@ pub struct FixedCut {
     pub(crate) join_end: u64,
     pub(crate) history: CutHistory,
     pub(crate) scope: CutScope,
+    /// The repairs of the scope's trees begun before the view was taken: one
+    /// more since, and the trees no longer hold the copy it was taken of.
+    pub(crate) repairs: u64,
     pub(crate) _pin: SnapshotPin,
 }
 

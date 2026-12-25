@@ -4475,6 +4475,7 @@ impl Deployment {
             )));
         }
         marks.under.insert(id);
+        *marks.begun.entry(id).or_default() += 1;
         Ok(PartitionRepair {
             engine: self,
             tree: id,
@@ -4486,6 +4487,27 @@ impl Deployment {
     /// only partly installed.
     pub(crate) fn is_under_repair(&self, id: TreeId) -> bool {
         self.repairs.lock().under.contains(&id)
+    }
+
+    /// Whether a tree of `scope` is under repair, and how many repairs of its
+    /// trees have begun since the store opened: every replacement of a tree's
+    /// content is made under one.
+    ///
+    /// # Errors
+    ///
+    /// `scope` names no namespace.
+    fn scope_repairs(
+        &self,
+        scope: &crate::engine::fixed_cut::CutScope,
+    ) -> StorageResult<(bool, u64)> {
+        let trees = scope.trees()?;
+        let marks = self.repairs.lock();
+        Ok(trees.fold((false, 0), |(under, begun), id| {
+            (
+                under || marks.under.contains(&id),
+                begun + marks.begun.get(&id).copied().unwrap_or(0),
+            )
+        }))
     }
 
     /// A tree under repair, if any is.
@@ -4979,6 +5001,7 @@ impl Deployment {
                 .map_err(|_| StorageError::Io("oplog journal mutex poisoned".into()))
         };
         let not_ready = |reason: String| StorageError::CutNotReady { reason };
+        let (_, repairs) = self.scope_repairs(&scope)?;
         let first = journal()?.next_index();
         // Drawn after `first` from the clock every commit takes its timestamp
         // from, and pinned in the same step: above every journalled commit
@@ -5018,6 +5041,7 @@ impl Deployment {
             join_end,
             history: self.known_cut_history()?,
             scope,
+            repairs,
             _pin: pin,
         })
     }
@@ -5041,6 +5065,7 @@ impl Deployment {
         timeout: std::time::Duration,
     ) -> StorageResult<crate::engine::fixed_cut::FixedCut> {
         let not_ready = |reason: String| StorageError::CutNotReady { reason };
+        let (_, repairs) = self.scope_repairs(&scope)?;
         // With no applies running nothing moves the closed bound: it is the
         // one the Schema tree records, read as a state machine opening over
         // the store reads it.
@@ -5087,6 +5112,7 @@ impl Deployment {
             join_end,
             history: self.known_cut_history()?,
             scope,
+            repairs,
             _pin: pin,
         })
     }
@@ -6107,10 +6133,14 @@ impl StorageEngine {
         )))
     }
 
-    /// Refuse `cut` once its scope's tree no longer holds the view: a repair
-    /// of the partition began (the tree is cleared or holds a copy partly
-    /// installed), or one replaced it, raising the tree's floor past the
-    /// view.
+    /// Refuse `cut` once a tree of its scope no longer holds the copy the view
+    /// was taken of: a repair of it began since, whether it still runs (the
+    /// tree is cleared or holds a copy partly installed) or replaced it. The
+    /// floor of a replaced tree does not tell: it comes down again once the
+    /// tree serves the views of the group's log
+    /// ([`Deployment::serve_replaced_trees`]), and pages of two copies are no
+    /// one view, whatever each copy serves. A floor past the view tells of
+    /// history collected.
     ///
     /// # Errors
     ///
@@ -6118,7 +6148,7 @@ impl StorageEngine {
     fn scope_view_intact(&self, cut: &crate::engine::fixed_cut::FixedCut) -> StorageResult<()> {
         use lsm_tree::AbstractTree as _;
         let partition = cut.scope.partition();
-        if self.is_under_repair(self.tree_id(partition))
+        if self.scope_repairs(&cut.scope)? != (false, cut.repairs)
             || self.tree(partition)?.oldest_retained_seqno() >= cut.bound
         {
             return Err(StorageError::CutLost { bound: cut.bound });
@@ -12640,12 +12670,13 @@ impl Drop for PartitionRepair<'_> {
     }
 }
 
-/// The trees under repair, and those whose repair runs now
-/// ([`Deployment::enter_repair`]).
+/// The trees under repair, those whose repair runs now, and how many repairs
+/// of each tree have begun ([`Deployment::enter_repair`]).
 #[derive(Debug, Default)]
 struct RepairMarks {
     under: rustc_hash::FxHashSet<TreeId>,
     running: rustc_hash::FxHashSet<TreeId>,
+    begun: rustc_hash::FxHashMap<TreeId, u64>,
 }
 
 /// Why one log entry of a cut's continuation was not taken.
