@@ -479,3 +479,260 @@ fn a_declaration_checks_stored_relationships_within_its_memory_limit() {
     db.execute_cypher(on_pad)
         .expect("the default limit has room");
 }
+
+// ---- the rules of a definition on ordinary writes ----
+
+/// A database with `KNOWS` defined to require an integer `w`, over the
+/// relationship `1 -> 2` stored with `w: 5` before it was.
+fn w_required() -> (Database, tempfile::TempDir) {
+    let (mut db, dir) = open_db();
+    db.execute_cypher(FOUR_NODES).expect("nodes");
+    db.execute_cypher("MATCH (a:N {k: 1}), (b:N {k: 2}) CREATE (a)-[:KNOWS {w: 5}]->(b)")
+        .expect("stored");
+    db.execute_cypher("CREATE EDGE TYPE KNOWS WITH (w: INT NOT NULL)")
+        .expect("what is stored fits");
+    (db, dir)
+}
+
+/// Every relationship as a read from either end finds it, by the type and by
+/// any type: the same pairs all four ways.
+fn seen_from_both_ends(db: &mut Database) -> Vec<(i64, i64)> {
+    let forward = pairs(db, KNOWS);
+    for query in [
+        ANY,
+        "MATCH (b:N)<-[:KNOWS]-(a:N) RETURN a.k AS a, b.k AS b",
+        "MATCH (b:N)<-[]-(a:N) RETURN a.k AS a, b.k AS b",
+    ] {
+        assert_eq!(pairs(db, query), forward, "{query}");
+    }
+    forward
+}
+
+/// `w` of the relationship from `1`.
+fn stored_w(db: &mut Database) -> Option<Value> {
+    db.execute_cypher("MATCH (:N {k: 1})-[r:KNOWS]->(:N {k: 2}) RETURN r.w AS w")
+        .expect("read")[0]
+        .get("w")
+        .cloned()
+}
+
+fn assert_breaks_definition<T: std::fmt::Debug>(refused: &Result<T, DatabaseError>, what: &str) {
+    assert!(
+        matches!(refused, Err(DatabaseError::SchemaViolation(m))
+            if m.contains("KNOWS") && m.contains("'w'")),
+        "{what}: {refused:?}"
+    );
+}
+
+/// A new relationship has to have what the definition of its type requires,
+/// of the type it declares, whichever statement creates it. One refused
+/// leaves nothing to be found from either end. Properties the definition
+/// does not declare are the writer's own.
+/// Bug prevented: a relationship without the required property, or with a
+/// value of another type, was stored under the definition that forbids it.
+#[test]
+fn a_new_relationship_has_what_its_definition_requires() {
+    let between = |clause: &str| format!("MATCH (a:N {{k: 3}}), (b:N {{k: 4}}) {clause}");
+    let (mut db, _dir) = w_required();
+    for clause in [
+        "CREATE (a)-[:KNOWS]->(b)",
+        "CREATE (a)-[:KNOWS {note: 'n'}]->(b)",
+        "CREATE (a)-[:KNOWS {w: null}]->(b)",
+        "CREATE (a)-[:KNOWS {w: 'text'}]->(b)",
+        "MERGE (a)-[:KNOWS]->(b)",
+        "MERGE (a)-[:KNOWS {w: 'text'}]->(b)",
+        "MERGE (a)-[r:KNOWS]->(b) ON CREATE SET r.note = 'n'",
+        "MERGE (a)-[r:KNOWS]->(b) ON CREATE SET r.w = 'text'",
+    ] {
+        let refused = db.execute_cypher(&between(clause));
+        assert_breaks_definition(&refused, clause);
+        assert_eq!(seen_from_both_ends(&mut db), [(1, 2)], "{clause}");
+    }
+    let upsert = |created: &str| {
+        format!("UPSERT MATCH (n:Fresh) ON CREATE CREATE (:Fresh)-[:KNOWS{created}]->(:Fresh)")
+    };
+    assert_breaks_definition(&db.execute_cypher(&upsert("")), "UPSERT");
+    let fresh = "MATCH (n:Fresh) RETURN n";
+    assert!(db.execute_cypher(fresh).expect("read").is_empty());
+
+    for clause in [
+        "CREATE (a)-[:KNOWS {w: 1, note: 'n'}]->(b)",
+        "MATCH (a)-[r:KNOWS]->(b) DELETE r",
+        "CREATE (a)-[r:KNOWS]->(b) SET r.w = 1",
+        "MATCH (a)-[r:KNOWS]->(b) DELETE r",
+        "MERGE (a)-[r:KNOWS]->(b) ON CREATE SET r.w = 1",
+    ] {
+        db.execute_cypher(&between(clause)).expect(clause);
+    }
+    assert_eq!(seen_from_both_ends(&mut db), [(1, 2), (3, 4)]);
+    db.execute_cypher(&upsert(" {w: 1}")).expect("with w");
+    assert_eq!(db.execute_cypher(fresh).expect("read").len(), 2);
+}
+
+/// A change of a stored relationship is held to the definition by what it
+/// leaves: the required property neither goes nor becomes NULL or another
+/// type, by one assignment, a map, or a removal. One refused leaves the
+/// value there was.
+/// Bug prevented: each of them stored a relationship its definition forbids.
+#[test]
+fn a_changed_relationship_keeps_what_its_definition_requires() {
+    let (mut db, _dir) = w_required();
+    for change in [
+        "SET r.w = 'text'",
+        "SET r.w = null",
+        "SET r = {note: 'n'}",
+        "SET r = {w: 'text'}",
+        "SET r += {w: null}",
+        "SET r += {w: 'text'}",
+        "REMOVE r.w",
+    ] {
+        let refused = db.execute_cypher(&format!(
+            "MATCH (:N {{k: 1}})-[r:KNOWS]->(:N {{k: 2}}) {change}"
+        ));
+        assert_breaks_definition(&refused, change);
+        assert_eq!(stored_w(&mut db), Some(Value::Int(5)), "{change}");
+        assert_eq!(seen_from_both_ends(&mut db), [(1, 2)], "{change}");
+    }
+    for (change, left) in [
+        ("SET r.w = 6", 6),
+        ("SET r += {note: 'n'}", 6),
+        ("SET r = {w: 7, other: 1}", 7),
+        ("REMOVE r.other", 7),
+        ("REMOVE r.w SET r.w = 8", 8),
+    ] {
+        db.execute_cypher(&format!(
+            "MATCH (:N {{k: 1}})-[r:KNOWS]->(:N {{k: 2}}) {change}"
+        ))
+        .expect(change);
+        assert_eq!(stored_w(&mut db), Some(Value::Int(left)), "{change}");
+    }
+    // Created again as it is, it keeps the record it has.
+    db.execute_cypher(&link(1, 2)).expect("already there");
+    assert_eq!(stored_w(&mut db), Some(Value::Int(8)));
+}
+
+/// A transaction is held to what all its statements leave: a relationship
+/// may get its property, or go, after the statement that created it. One
+/// left without is refused at the commit, with everything beside it.
+#[test]
+fn a_transaction_is_held_to_what_its_statements_leave_together() {
+    let (mut db, _dir) = w_required();
+    let run = |db: &mut Database, statements: &[&str]| {
+        let id = db.begin_transaction().expect("begin");
+        for statement in statements {
+            db.execute_in_transaction(id, statement, None)
+                .expect(statement);
+        }
+        db.commit_transaction(id)
+    };
+    let created = link(3, 4);
+    let given = "MATCH (:N {k: 3})-[r:KNOWS]->(:N {k: 4}) SET r.w = 1";
+    let deleted = "MATCH (:N {k: 3})-[r:KNOWS]->(:N {k: 4}) DELETE r";
+
+    let refused = run(&mut db, &["CREATE (:Beside)", &created]);
+    assert_breaks_definition(&refused, "left without");
+    assert_eq!(seen_from_both_ends(&mut db), [(1, 2)]);
+    let beside = db.execute_cypher("MATCH (n:Beside) RETURN n");
+    assert!(beside.expect("read").is_empty());
+
+    run(&mut db, &[&created, deleted]).expect("nothing is left");
+    assert_eq!(seen_from_both_ends(&mut db), [(1, 2)]);
+    run(&mut db, &[&created, given]).expect("given later");
+    assert_eq!(seen_from_both_ends(&mut db), [(1, 2), (3, 4)]);
+    run(&mut db, &["MATCH (n:N {k: 1}) DETACH DELETE n"]).expect("its node goes");
+    assert_eq!(seen_from_both_ends(&mut db), [(3, 4)]);
+}
+
+/// A relationship created over a stored one without naming its properties
+/// relies on the record that is there: when another transaction deletes that
+/// relationship first, the creation does not commit without the property.
+#[test]
+fn a_relationship_created_again_does_not_outlive_its_record() {
+    let (mut db, _dir) = w_required();
+    let id = db.begin_transaction().expect("begin");
+    db.execute_in_transaction(id, &link(1, 2), None)
+        .expect("already there");
+    db.execute_cypher("MATCH (:N {k: 1})-[r:KNOWS]->(:N {k: 2}) DELETE r")
+        .expect("deleted meanwhile");
+    let refused = db.commit_transaction(id);
+    assert!(
+        matches!(
+            &refused,
+            Err(DatabaseError::SchemaViolation(_) | DatabaseError::TransactionConflict { .. })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(seen_from_both_ends(&mut db), []);
+}
+
+/// The other properties of a type whose relationships are identified by a
+/// property, or by their start, are held to its definition the same way. The
+/// bounds of a validity interval are taken as integers under a definition
+/// that declares them TIMESTAMP, as they are written.
+#[test]
+fn every_kind_of_type_is_held_to_its_definition() {
+    for (ddl, key) in [
+        (
+            "CREATE EDGE TYPE KNOWS WITH (c: STRING NOT NULL, w: INT NOT NULL) DISCRIMINATED BY (c)",
+            "c: 'x'",
+        ),
+        (
+            "CREATE EDGE TYPE KNOWS TEMPORAL WITH (valid_from: TIMESTAMP NOT NULL, \
+             valid_to: TIMESTAMP, w: INT NOT NULL)",
+            "valid_from: 1000, valid_to: 2000",
+        ),
+    ] {
+        let (mut db, _dir) = open_db();
+        db.execute_cypher(FOUR_NODES).expect("nodes");
+        db.execute_cypher(ddl).expect(ddl);
+        let create = |given: &str| {
+            format!(
+                "MATCH (a:N {{k: 1}}), (b:N {{k: 2}}) CREATE (a)-[:KNOWS {{{key}{given}}}]->(b)"
+            )
+        };
+        for given in ["", ", w: null", ", w: 'text'"] {
+            assert_breaks_definition(&db.execute_cypher(&create(given)), given);
+        }
+        assert_eq!(pairs(&mut db, ANY), [], "{ddl}");
+        db.execute_cypher(&create(", w: 5")).expect("fits");
+        let refused = db.execute_cypher("MATCH (:N {k: 1})-[r:KNOWS]->() REMOVE r.w");
+        assert_breaks_definition(&refused, ddl);
+        assert_eq!(stored_w(&mut db), Some(Value::Int(5)), "{ddl}");
+    }
+}
+
+/// A map given to a relationship is stored in one form by every statement: a
+/// DOCUMENT property takes it from each, and a pattern giving the map finds
+/// the relationship again.
+#[test]
+fn a_map_is_a_document_whichever_statement_gives_it() {
+    let (mut db, _dir) = open_db();
+    db.execute_cypher(FOUR_NODES).expect("nodes");
+    db.execute_cypher("CREATE EDGE TYPE KNOWS WITH (d: DOCUMENT NOT NULL)")
+        .expect("define");
+    let between = |clause: &str| format!("MATCH (a:N {{k: 1}}), (b:N {{k: 2}}) {clause}");
+    let count = |db: &mut Database, d: &str| {
+        pairs(
+            db,
+            &format!("MATCH (a:N)-[:KNOWS {{d: {d}}}]->(b:N) RETURN a.k AS a, b.k AS b"),
+        )
+        .len()
+    };
+    db.execute_cypher(&between("MERGE (a)-[:KNOWS {d: {x: 1}}]->(b)"))
+        .expect("MERGE");
+    assert_eq!(count(&mut db, "{x: 1}"), 1);
+    assert_eq!(count(&mut db, "{x: 2}"), 0);
+    let again = between("MERGE (a)-[r:KNOWS {d: {x: 1}}]->(b) ON MATCH SET r.found = true");
+    db.execute_cypher(&again).expect("found again");
+    let found = db.execute_cypher("MATCH ()-[r:KNOWS]->() RETURN r.found AS n");
+    assert_eq!(found.expect("read")[0].get("n"), Some(&Value::Bool(true)));
+    for change in [
+        "SET r = {d: {x: 2}}",
+        "SET r += {d: {x: 3}}",
+        "SET r.d = {x: 4}",
+    ] {
+        db.execute_cypher(&format!("MATCH (:N)-[r:KNOWS]->(:N) {change}"))
+            .expect(change);
+    }
+    assert_eq!(count(&mut db, "{x: 4}"), 1);
+}
