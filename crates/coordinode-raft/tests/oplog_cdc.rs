@@ -836,6 +836,190 @@ async fn a_cut_of_nodes_is_lost_once_the_tree_of_their_versions_is_replaced() {
     node.shutdown().await.expect("shutdown");
 }
 
+/// Install a copy of the versions of temporal nodes standing `lead` entries
+/// ahead of `node`'s applies, then write until the closed bound has passed
+/// the install by the clock: the view at the bound is readable again, while
+/// the applies still stand short of the copy. Returns the copy's position.
+async fn install_versions_ahead(
+    node: &RaftNode,
+    engine: &Arc<StorageEngine>,
+    clock: &coordinode_core::txn::timestamp::TimestampOracle,
+    ids: &ProposalIdGenerator,
+    lead: u64,
+) -> u64 {
+    use coordinode_storage::engine::core::{PartitionCopy, RaftPosition};
+    use coordinode_storage::engine::partition::Partition;
+    let installing = Arc::clone(engine);
+    let next = tokio::task::spawn_blocking(move || {
+        let copy = installing
+            .copy_partition(Partition::NodeHistory)
+            .expect("copy the versions");
+        let at = copy.position.expect("a position");
+        let next = at.next + lead;
+        let ahead = PartitionCopy {
+            rows: copy.rows,
+            position: Some(RaftPosition {
+                next,
+                payload: at.payload,
+            }),
+        };
+        installing
+            .install_partition(Partition::NodeHistory, &ahead, true)
+            .expect("install ahead");
+        next
+    })
+    .await
+    .expect("join");
+    let mut writes = 0;
+    while engine.closure_frontier() < engine.oldest_readable_seqno() {
+        assert!(writes < lead / 2, "the bound never passed the install");
+        count_one(node, clock, ids);
+        writes += 1;
+    }
+    assert!(
+        engine.group_applied_through() + 1 < next,
+        "the applies are still short of the copy"
+    );
+    next
+}
+
+/// Commit one write outside every node tree: it moves the log on.
+fn count_one(
+    node: &RaftNode,
+    clock: &coordinode_core::txn::timestamp::TimestampOracle,
+    ids: &ProposalIdGenerator,
+) {
+    let ts = clock.next();
+    node.pipeline()
+        .propose_and_wait(&RaftProposal {
+            id: ids.next(),
+            mutations: unit![Mutation::Merge {
+                partition: PartitionId::Counter,
+                key: b"counter:degree:9".to_vec(),
+                operand: coordinode_storage::engine::merge::encode_counter_delta(1),
+            }],
+            commit_ts: ts,
+            start_ts: ts,
+            bypass_rate_limiter: false,
+        })
+        .expect("propose");
+}
+
+/// A cut of node rows reads the versions of temporal nodes too, so the tree
+/// that holds them installed ahead of the applies refuses the cut as the node
+/// tree itself would, until the applies pass the copy.
+/// Bug prevented: only the node tree was asked where it stands, and the cut
+/// showed versions of entries past its bound.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_of_nodes_waits_for_the_applies_to_pass_the_versions_installed_ahead() {
+    use coordinode_storage::engine::fixed_cut::CutScope;
+    use coordinode_storage::engine::partition::Partition;
+    use coordinode_storage::error::StorageError;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock = Arc::new(coordinode_core::txn::timestamp::TimestampOracle::new());
+    let engine = Arc::new(
+        StorageEngine::open_with_oracle(
+            &StorageConfig::with_endpoints(vec![EndpointConfig::new(
+                "default",
+                dir.path(),
+                Media::Hdd,
+                Durability::Durable,
+                Tier::Warm,
+            )]),
+            Arc::clone(&clock),
+        )
+        .expect("open engine"),
+    );
+    let node = RaftNode::single_node(Arc::clone(&engine))
+        .await
+        .expect("bootstrap");
+    let ids = ProposalIdGenerator::new();
+    count_one(&node, &clock, &ids);
+    let cut_of = || {
+        let engine = Arc::clone(&engine);
+        tokio::task::spawn_blocking(move || {
+            let scope = CutScope::rows(Partition::Node, b"node:".to_vec()).expect("scope");
+            engine.fixed_cut(scope, Duration::from_secs(10)).map(drop)
+        })
+    };
+
+    let next = install_versions_ahead(&node, &engine, &clock, &ids, 64).await;
+    let refused = cut_of().await.expect("join");
+    let Err(StorageError::CutNotReady { reason }) = &refused else {
+        unreachable!("no cut over versions ahead of the applies: {refused:?}");
+    };
+    assert!(
+        reason.contains(Partition::NodeHistory.name()),
+        "refused for the tree of versions: {reason}"
+    );
+
+    while engine.group_applied_through() + 1 < next {
+        count_one(&node, &clock, &ids);
+    }
+    cut_of()
+        .await
+        .expect("join")
+        .expect("a cut once the applies passed the copy");
+    node.shutdown().await.expect("shutdown");
+}
+
+/// The same with no applies running: the store is qualified by the durable
+/// coverage of every tree the cut reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_offline_cut_of_nodes_is_refused_while_their_versions_stand_ahead() {
+    use coordinode_core::txn::timestamp::TimestampOracle;
+    use coordinode_storage::engine::fixed_cut::CutScope;
+    use coordinode_storage::engine::partition::Partition;
+    use coordinode_storage::error::StorageError;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path(),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    {
+        let clock = Arc::new(TimestampOracle::new());
+        let engine = Arc::new(
+            StorageEngine::open_with_oracle(&config, Arc::clone(&clock)).expect("open engine"),
+        );
+        let node = RaftNode::single_node(Arc::clone(&engine))
+            .await
+            .expect("bootstrap");
+        let ids = ProposalIdGenerator::new();
+        count_one(&node, &clock, &ids);
+        install_versions_ahead(&node, &engine, &clock, &ids, 64).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while engine.effects_past_closure() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the writes were never closed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        node.shutdown().await.expect("shutdown");
+    }
+    let engine = Arc::new(
+        StorageEngine::open_with_oracle(&config, Arc::new(TimestampOracle::new())).expect("reopen"),
+    );
+    assert!(engine.raft_fence().is_none(), "no applies running");
+    let refused = tokio::task::spawn_blocking(move || {
+        engine.set_log_group(coordinode_core::group::GroupId(1));
+        let scope = CutScope::rows(Partition::Node, b"node:".to_vec()).expect("scope");
+        engine.fixed_cut(scope, Duration::from_secs(10)).map(drop)
+    })
+    .await
+    .expect("join");
+    let Err(StorageError::CutNotReady { reason }) = &refused else {
+        unreachable!("no offline cut over versions ahead: {refused:?}");
+    };
+    assert!(
+        reason.contains(Partition::NodeHistory.name()),
+        "refused for the tree of versions: {reason}"
+    );
+}
+
 /// A member's store opened with no applies running is qualified by its
 /// trees' durable coverage alone: its Schema tree's closed bound accounts
 /// for entries another tree is no longer shown to hold, so no cut of that
