@@ -23,6 +23,7 @@
 //! write-concern-aware flush) still lives in the query engine, which drains
 //! these buffers via the `take_*` accessors.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use coordinode_core::graph::edge::PostingList;
@@ -2503,7 +2504,7 @@ impl<'a> Transaction<'a> {
     /// from the staged writes, so every writer of a relationship states it
     /// and no reader does. A definition the attempt publishes itself is the
     /// one its writes are held to.
-    fn written_definitions(&self, written: &[&str]) -> Vec<Claim> {
+    fn written_definitions(&self, written: &[Cow<'_, str>]) -> Vec<Claim> {
         written
             .iter()
             .filter(|edge_type| !self.publishes_definition(edge_type))
@@ -2527,7 +2528,7 @@ impl<'a> Transaction<'a> {
     /// is concluded: [`Self::written_definitions`] refuses that attempt.
     fn hold_to_definitions<'b>(
         &self,
-        written: &[&str],
+        written: &[Cow<'_, str>],
         budget: Option<&'b coordinode_core::budget::QueryBudget>,
     ) -> Result<crate::engine::claims::evaluate::edge_type::RestsOn<'b>, CommitError> {
         use crate::engine::claims::evaluate::{Verdict, edge_type as judge};

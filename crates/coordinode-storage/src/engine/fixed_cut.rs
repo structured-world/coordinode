@@ -11,6 +11,8 @@
 //! decision is per unit, by the unit's own commit timestamp.
 
 use coordinode_core::budget::{BudgetStop, MemoryCharge, QueryBudget};
+use coordinode_core::graph::edge::encode_adj_key_forward;
+use coordinode_core::graph::node::NodeId;
 use coordinode_core::txn::operation::LogPosition;
 use coordinode_core::txn::proposal::{Mutation, PartitionId};
 
@@ -149,12 +151,13 @@ impl CutScope {
                 if self.partition != Partition::Adj {
                     return false;
                 }
-                let mut key = Vec::with_capacity(b"adj:".len() + edge_type.len() + 13);
-                key.extend_from_slice(b"adj:");
-                key.extend_from_slice(edge_type);
-                key.extend_from_slice(b":out:");
-                key.extend_from_slice(&source.to_be_bytes());
-                self.holds_key(&key)
+                // A target is built with the name a key held, always text.
+                core::str::from_utf8(edge_type).is_ok_and(|edge_type| {
+                    self.holds_key(&encode_adj_key_forward(
+                        edge_type,
+                        NodeId::from_raw(*source),
+                    ))
+                })
             }
             Target::Scope { .. } | Target::Label(_) => self.partition == Partition::Node,
             Target::BlobOwner(key) => self.partition == Partition::BlobRef && self.holds_key(key),

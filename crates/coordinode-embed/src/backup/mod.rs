@@ -16,6 +16,7 @@
 //! plugin that does not run correctly on a sharded cluster).
 
 pub mod export;
+mod incoming;
 pub mod restore;
 
 /// Backup output format.

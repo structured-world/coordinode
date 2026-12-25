@@ -277,7 +277,7 @@ fn relationship_writers_project_presence_and_properties_apart() {
     });
     let pair = encode_edgeprop_key("KNOWS", id(1), id(2));
     let presence = Target::Relationship {
-        edge_type: b"KNOWS",
+        edge_type: Cow::Borrowed(b"KNOWS"),
         source: 1,
         target: 2,
     };
@@ -371,12 +371,12 @@ fn a_detached_nodes_relationships_are_each_removed_once() {
         removed,
         vec![
             &Target::Relationship {
-                edge_type: b"KNOWS",
+                edge_type: Cow::Borrowed(b"KNOWS"),
                 source: 1,
                 target: 1,
             },
             &Target::Relationship {
-                edge_type: b"KNOWS",
+                edge_type: Cow::Borrowed(b"KNOWS"),
                 source: 1,
                 target: 2,
             },

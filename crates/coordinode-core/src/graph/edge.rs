@@ -9,7 +9,12 @@
 //!
 //! Both forward and reverse posting lists are maintained on every write/delete
 //! to enable efficient traversal in both directions.
+//!
+//! A type may have any name. In a key it stands as [`push_edge_type`] writes
+//! it, without a ':', so the first ':' after it ends it and no type's keys
+//! begin as another's do.
 
+use alloc::borrow::Cow;
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +23,60 @@ use super::node::{NodeId, PropertyValue, skip_msgpack_value};
 use crate::schema::definition::PropertyType;
 
 // -- Key encoding --
+
+/// Begins an escape in a type's name within a key. Its own escape and that of
+/// ':' follow it as one byte more, neither of them a ':'.
+const NAME_ESCAPE: u8 = 0x01;
+const ESCAPED_ESCAPE: u8 = 0x01;
+const ESCAPED_COLON: u8 = 0x02;
+
+fn is_escaped(byte: u8) -> bool {
+    byte == b':' || byte == NAME_ESCAPE
+}
+
+/// Append `edge_type` to `key` as keys hold it: the name itself, a ':' or a
+/// U+0001 in it escaped.
+pub fn push_edge_type(key: &mut Vec<u8>, edge_type: &str) {
+    let mut rest = edge_type.as_bytes();
+    while let Some(at) = rest.iter().position(|&b| is_escaped(b)) {
+        key.extend_from_slice(&rest[..at]);
+        let escaped = if rest[at] == b':' {
+            ESCAPED_COLON
+        } else {
+            ESCAPED_ESCAPE
+        };
+        key.extend_from_slice(&[NAME_ESCAPE, escaped]);
+        rest = &rest[at + 1..];
+    }
+    key.extend_from_slice(rest);
+}
+
+/// The bytes [`push_edge_type`] appends for `edge_type`.
+pub fn edge_type_key_len(edge_type: &str) -> usize {
+    edge_type.len() + edge_type.bytes().filter(|&b| is_escaped(b)).count()
+}
+
+/// The name [`push_edge_type`] wrote as `in_key`; `None` for bytes it writes
+/// for no name. Borrowed unless the name has something escaped.
+pub fn decode_edge_type_name(in_key: &[u8]) -> Option<Cow<'_, str>> {
+    if !in_key.iter().any(|&b| is_escaped(b)) {
+        return core::str::from_utf8(in_key).ok().map(Cow::Borrowed);
+    }
+    let mut name = Vec::with_capacity(in_key.len());
+    let mut bytes = in_key.iter().copied();
+    while let Some(byte) = bytes.next() {
+        name.push(match byte {
+            b':' => return None,
+            NAME_ESCAPE => match bytes.next()? {
+                ESCAPED_ESCAPE => NAME_ESCAPE,
+                ESCAPED_COLON => b':',
+                _ => return None,
+            },
+            byte => byte,
+        });
+    }
+    String::from_utf8(name).ok().map(Cow::Owned)
+}
 
 /// Write a forward adjacency key into `buf`, clearing it first.
 ///
@@ -33,7 +92,7 @@ pub fn write_adj_key_forward(edge_type: &str, source_id: NodeId, buf: &mut Vec<u
     buf.clear();
     buf.reserve(4 + edge_type.len() + 5 + 8);
     buf.extend_from_slice(b"adj:");
-    buf.extend_from_slice(edge_type.as_bytes());
+    push_edge_type(buf, edge_type);
     buf.extend_from_slice(b":out:");
     buf.extend_from_slice(&source_id.as_raw().to_be_bytes());
 }
@@ -52,7 +111,7 @@ pub fn write_adj_key_reverse(edge_type: &str, target_id: NodeId, buf: &mut Vec<u
     buf.clear();
     buf.reserve(4 + edge_type.len() + 4 + 8);
     buf.extend_from_slice(b"adj:");
-    buf.extend_from_slice(edge_type.as_bytes());
+    push_edge_type(buf, edge_type);
     buf.extend_from_slice(b":in:");
     buf.extend_from_slice(&target_id.as_raw().to_be_bytes());
 }
@@ -77,6 +136,19 @@ pub fn encode_adj_key_reverse(edge_type: &str, target_id: NodeId) -> Vec<u8> {
     key
 }
 
+/// What the adjacency keys of every node on one side of `edge_type` begin
+/// with: `adj:<edge_type>:out:` or `adj:<edge_type>:in:`. The node's id
+/// follows it.
+pub fn adj_key_prefix(edge_type: &str, direction: AdjDirection) -> Vec<u8> {
+    let node = NodeId::from_raw(0);
+    let mut prefix = match direction {
+        AdjDirection::Out => encode_adj_key_forward(edge_type, node),
+        AdjDirection::In => encode_adj_key_reverse(edge_type, node),
+    };
+    prefix.truncate(prefix.len() - size_of::<u64>());
+    prefix
+}
+
 /// Encode a split adjacency key: `adj_split:<edge_type>:<dir>:<node_id BE>:<start_uid BE>`.
 ///
 /// Split keys reference a specific part of a super-node's posting list.
@@ -93,7 +165,7 @@ pub fn encode_adj_split_key(
     };
     let mut key = Vec::with_capacity(10 + edge_type.len() + dir_str.len() + 8 + 8);
     key.extend_from_slice(b"adj_split:");
-    key.extend_from_slice(edge_type.as_bytes());
+    push_edge_type(&mut key, edge_type);
     key.extend_from_slice(dir_str.as_bytes());
     key.extend_from_slice(&node_id.as_raw().to_be_bytes());
     key.push(b':');
@@ -103,6 +175,14 @@ pub fn encode_adj_split_key(
 
 // -- Edge property key encoding --
 
+/// The edge type a record's key names, whatever shape of record it is: the
+/// one of its pair, or one of several.
+pub fn edgeprop_key_type(key: &[u8]) -> Option<Cow<'_, str>> {
+    let rest = key.strip_prefix(b"edgeprop:")?;
+    let end = rest.iter().position(|&b| b == b':')?;
+    decode_edge_type_name(&rest[..end])
+}
+
 /// Encode an edge property key: `edgeprop:<edge_type>:<source_id BE>:<target_id BE>`.
 ///
 /// Edge properties (facets) are stored separately from the posting list,
@@ -111,7 +191,7 @@ pub fn encode_adj_split_key(
 pub fn encode_edgeprop_key(edge_type: &str, source_id: NodeId, target_id: NodeId) -> Vec<u8> {
     let mut key = Vec::with_capacity(9 + edge_type.len() + 1 + 8 + 1 + 8);
     key.extend_from_slice(b"edgeprop:");
-    key.extend_from_slice(edge_type.as_bytes());
+    push_edge_type(&mut key, edge_type);
     key.push(b':');
     key.extend_from_slice(&source_id.as_raw().to_be_bytes());
     key.push(b':');
@@ -143,12 +223,12 @@ pub fn decode_edgeprop_key(key: &[u8]) -> Option<(String, NodeId, NodeId)> {
         return None;
     }
 
-    let edge_type = std::str::from_utf8(&key[9..edge_type_end]).ok()?;
+    let edge_type = decode_edge_type_name(&key[9..edge_type_end])?;
     let source_id = u64::from_be_bytes(key[src_start..src_start + 8].try_into().ok()?);
     let target_id = u64::from_be_bytes(key[tgt_start..tgt_start + 8].try_into().ok()?);
 
     Some((
-        edge_type.to_string(),
+        edge_type.into_owned(),
         NodeId::from_raw(source_id),
         NodeId::from_raw(target_id),
     ))
@@ -189,7 +269,7 @@ pub fn encode_temporal_edgeprop_key(
 ) -> Vec<u8> {
     let mut key = Vec::with_capacity(9 + edge_type.len() + 1 + 8 + 1 + 8 + 1 + 8);
     key.extend_from_slice(b"edgeprop:");
-    key.extend_from_slice(edge_type.as_bytes());
+    push_edge_type(&mut key, edge_type);
     key.push(b':');
     key.extend_from_slice(&source_id.as_raw().to_be_bytes());
     key.push(b':');
@@ -220,14 +300,14 @@ pub fn decode_temporal_edgeprop_key(key: &[u8]) -> Option<(String, NodeId, NodeI
         return None;
     }
 
-    let edge_type = std::str::from_utf8(&key[9..edge_type_end]).ok()?;
+    let edge_type = decode_edge_type_name(&key[9..edge_type_end])?;
     let source_id = u64::from_be_bytes(key[src_start..src_start + 8].try_into().ok()?);
     let target_id = u64::from_be_bytes(key[tgt_start..tgt_start + 8].try_into().ok()?);
     let valid_from_bytes: [u8; 8] = key[vf_start..vf_start + 8].try_into().ok()?;
     let valid_from = decode_valid_from_sortable(valid_from_bytes);
 
     Some((
-        edge_type.to_string(),
+        edge_type.into_owned(),
         NodeId::from_raw(source_id),
         NodeId::from_raw(target_id),
         valid_from,
@@ -247,7 +327,7 @@ pub fn temporal_edgeprop_pair_prefix(
 /// The length of the key [`encode_edgeprop_instance_key`] makes for a suffix
 /// of `suffix_len` bytes.
 pub fn edgeprop_instance_key_len(edge_type: &str, suffix_len: usize) -> usize {
-    9 + edge_type.len() + 1 + 8 + 1 + 8 + 1 + suffix_len
+    9 + edge_type_key_len(edge_type) + 1 + 8 + 1 + 8 + 1 + suffix_len
 }
 
 /// The key of the instance an already encoded discriminator `suffix`
@@ -260,7 +340,7 @@ pub fn encode_edgeprop_instance_key(
 ) -> Vec<u8> {
     let mut key = Vec::with_capacity(edgeprop_instance_key_len(edge_type, suffix.len()));
     key.extend_from_slice(b"edgeprop:");
-    key.extend_from_slice(edge_type.as_bytes());
+    push_edge_type(&mut key, edge_type);
     key.push(b':');
     key.extend_from_slice(&source_id.as_raw().to_be_bytes());
     key.push(b':');
@@ -451,7 +531,7 @@ pub fn discriminated_edgeprop_key_len(
 /// Decode a discriminated edge property key into
 /// `(edge_type, src, tgt, discriminator)`, given the discriminator's declared type.
 ///
-/// Forward-parses (edge type names are colon-free identifiers) so a variable-length
+/// Forward-parses (a type's name in a key has no ':') so a variable-length
 /// `String`, `Binary` or `Blob` discriminator decodes unambiguously, one holding
 /// ':' included.
 pub fn decode_discriminated_edgeprop_key(
@@ -460,18 +540,19 @@ pub fn decode_discriminated_edgeprop_key(
 ) -> Option<(String, NodeId, NodeId, PropertyValue)> {
     let (edge_type, source, target, encoded) = split_discriminated_edgeprop_key(key)?;
     let discriminator = decode_discriminator_value(encoded, kind)?;
-    Some((edge_type.to_string(), source, target, discriminator))
+    Some((edge_type.into_owned(), source, target, discriminator))
 }
 
 /// The parts of an instance key, `edgeprop:<type>:<src>:<tgt>:<identity>`,
 /// without decoding the identity: the type, the pair and the encoded
-/// discriminator. Edge type names carry no ':', so the type ends at the
-/// first one. A plain edge's facet key, which has no identity part, and keys
-/// of other families are `None`.
-pub fn split_discriminated_edgeprop_key(key: &[u8]) -> Option<(&str, NodeId, NodeId, &[u8])> {
+/// discriminator. A plain edge's facet key, which has no identity part, and
+/// keys of other families are `None`.
+pub fn split_discriminated_edgeprop_key(
+    key: &[u8],
+) -> Option<(Cow<'_, str>, NodeId, NodeId, &[u8])> {
     let rest = key.strip_prefix(b"edgeprop:")?;
     let type_end = rest.iter().position(|&b| b == b':')?;
-    let edge_type = std::str::from_utf8(&rest[..type_end]).ok()?;
+    let edge_type = decode_edge_type_name(&rest[..type_end])?;
     let tail = &rest[type_end + 1..];
     // src(8) ':' tgt(8) ':' <discriminator>
     if tail.len() < 8 + 1 + 8 + 1 {
@@ -690,39 +771,28 @@ pub struct AdjKeyParts {
 ///
 /// Returns `None` if the key doesn't match the expected format.
 pub fn decode_adj_key(key: &[u8]) -> Option<AdjKeyParts> {
-    if !key.starts_with(b"adj:") {
-        return None;
-    }
-    // Key must end with 8 bytes of node ID
-    if key.len() < 4 + 1 + 4 + 8 {
-        return None;
-    }
+    let (edge_type, direction, node_id) = split_adj_key(key)?;
+    Some(AdjKeyParts {
+        edge_type: edge_type.into_owned(),
+        direction,
+        node_id,
+    })
+}
 
-    // The last 8 bytes are the node ID (binary, big-endian)
-    let id_bytes = &key[key.len() - 8..];
-    let node_id = u64::from_be_bytes(id_bytes.try_into().ok()?);
-
-    // The middle part (between "adj:" and the 8-byte ID) contains edge_type + direction
-    let middle = &key[4..key.len() - 8];
-    let middle_str = std::str::from_utf8(middle).ok()?;
-
-    if let Some(edge_type) = middle_str.strip_suffix(":out:") {
-        return Some(AdjKeyParts {
-            edge_type: edge_type.to_string(),
-            direction: AdjDirection::Out,
-            node_id: NodeId::from_raw(node_id),
-        });
-    }
-
-    if let Some(edge_type) = middle_str.strip_suffix(":in:") {
-        return Some(AdjKeyParts {
-            edge_type: edge_type.to_string(),
-            direction: AdjDirection::In,
-            node_id: NodeId::from_raw(node_id),
-        });
-    }
-
-    None
+/// The type, side and node of an adjacency key, copying nothing of an
+/// ordinary name. The node's id is any eight bytes, a ':' among them
+/// included.
+pub fn split_adj_key(key: &[u8]) -> Option<(Cow<'_, str>, AdjDirection, NodeId)> {
+    let rest = key.strip_prefix(b"adj:")?;
+    let type_end = rest.iter().position(|&b| b == b':')?;
+    let edge_type = decode_edge_type_name(&rest[..type_end])?;
+    let tail = &rest[type_end..];
+    let (direction, id) = match tail.strip_prefix(b":out:") {
+        Some(id) => (AdjDirection::Out, id),
+        None => (AdjDirection::In, tail.strip_prefix(b":in:")?),
+    };
+    let id = u64::from_be_bytes(id.try_into().ok()?);
+    Some((edge_type, direction, NodeId::from_raw(id)))
 }
 
 // -- Posting list --

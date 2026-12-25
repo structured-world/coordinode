@@ -7,11 +7,13 @@
 //! load, kept until it is complete, lets a rerun of the same input finish a
 //! load a crash interrupted instead of refusing it as its own collision.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::{BufRead, Read};
 
 use coordinode_core::graph::edge::{
-    EdgeProperties, MAX_EDGEPROP_KEY_LEN, edgeprop_instance_key_len,
+    AdjDirection, EdgeProperties, MAX_EDGEPROP_KEY_LEN, PostingList, edgeprop_instance_key_len,
+    split_adj_key,
 };
 use coordinode_core::graph::intern::{FieldInterner, FieldRegistrar};
 use coordinode_core::graph::node::{
@@ -29,6 +31,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::BackupFormat;
 use super::export::BackupEntry;
+use super::incoming;
 
 /// Errors during restore.
 #[derive(Debug, thiserror::Error)]
@@ -342,6 +345,17 @@ pub(crate) fn run(
                 count: checked.issued_count,
                 first: checked.issued,
             });
+        }
+        // Whole postings and records say nothing of each other as they are
+        // written, so a binary dump is judged here. The commits of a text
+        // format judge what it brings.
+        if format == BackupFormat::Binary
+            && let Some(why) = incoming::contradiction(engine, source)?
+        {
+            if recorded.is_some() {
+                forget_load()?;
+            }
+            return Err(RestoreError::SchemaMismatch(why));
         }
         // Durable before the grant: a crash after it must find the load, or
         // the rerun would take the load's own sequences for issued ones.
@@ -763,13 +777,17 @@ fn restore_binary<R: Read>(
             }
             BackupEntry::Node { key, value } => restore_node(load, &key, &value)?,
             BackupEntry::Adj { key, value } => {
+                // Read in the survey too: one that does not decode is refused
+                // before anything is written.
+                let posting = Posting::decode(&key, &value)?;
+                let edges = match posting.direction {
+                    AdjDirection::Out => posting.neighbours.len() as u64,
+                    AdjDirection::In => 0,
+                };
                 if load.writes() {
                     // A whole posting list: it replaces what the key held.
                     load.stage(|_, txn| txn.put(Partition::Adj, &key, &value).map_err(storage))?;
-                    let key_str = std::str::from_utf8(&key).unwrap_or("");
-                    if key_str.contains(":out:") {
-                        load.stats.edges += 1;
-                    }
+                    load.stats.edges += edges;
                 }
             }
             BackupEntry::EdgeProp { key, value } => {
@@ -798,6 +816,36 @@ fn restore_binary<R: Read>(
     Ok(())
 }
 
+/// An adjacency entry of a dump: the neighbours of a node on one side of an
+/// edge type.
+pub(super) struct Posting<'k> {
+    pub(super) edge_type: Cow<'k, str>,
+    pub(super) direction: AdjDirection,
+    pub(super) node: NodeId,
+    pub(super) neighbours: PostingList,
+}
+
+impl<'k> Posting<'k> {
+    pub(super) fn decode(key: &'k [u8], value: &[u8]) -> Result<Self, RestoreError> {
+        let named = || coordinode_storage::error::printable_key(key);
+        let (edge_type, direction, node) = split_adj_key(key).ok_or_else(|| {
+            RestoreError::InvalidFormat(format!(
+                "the dump's adjacency key {} names no edge type and node",
+                named()
+            ))
+        })?;
+        let neighbours = PostingList::from_bytes(value).map_err(|e| {
+            RestoreError::InvalidFormat(format!("the dump's adjacency posting {}: {e}", named()))
+        })?;
+        Ok(Self {
+            edge_type,
+            direction,
+            node,
+            neighbours,
+        })
+    }
+}
+
 /// The refusal of a binary dump that does not lead with its manifest.
 fn missing_manifest() -> RestoreError {
     RestoreError::IncompatibleVersion(
@@ -807,13 +855,15 @@ fn missing_manifest() -> RestoreError {
     )
 }
 
-fn storage_error(e: coordinode_storage::error::StorageError) -> RestoreError {
+pub(super) fn storage_error(e: coordinode_storage::error::StorageError) -> RestoreError {
     RestoreError::Storage(e.to_string())
 }
 
 /// The next length-prefixed MessagePack entry of a binary dump, `None` at
 /// its end.
-fn read_binary_entry<R: Read>(reader: &mut R) -> Result<Option<BackupEntry>, RestoreError> {
+pub(super) fn read_binary_entry<R: Read>(
+    reader: &mut R,
+) -> Result<Option<BackupEntry>, RestoreError> {
     let mut len_buf = [0u8; 4];
     let first = loop {
         match reader.read(&mut len_buf) {
@@ -1611,7 +1661,8 @@ fn write_edge(
 
 /// Restore from a Cypher (OpenCypher `CREATE` statements) backup dump.
 ///
-/// Parses the statement form emitted by [`super::export::export_cypher`]:
+/// Parses the statement form emitted by [`super::export::export_cypher`], in
+/// which a label or type that is no plain identifier stands in backticks:
 ///
 /// ```text
 /// CREATE (n<id>:<L1>:<L2> {<props>});
@@ -1653,7 +1704,7 @@ fn restore_cypher<R: BufRead>(
             })?
             .trim();
 
-        if body.contains(")-[") {
+        if is_cypher_edge(body) {
             let (source, edge_type, target, props) = parse_cypher_edge(body)?;
             if let Some(suffix) = &discriminator {
                 check_instance_key(edgeprop_instance_key_len(&edge_type, suffix.len()))?;
@@ -1739,45 +1790,87 @@ type CypherNode = (u64, Vec<String>, Vec<(String, Value)>);
 /// Decoded `(source_id, edge_type, target_id, properties)` from a cypher edge.
 type CypherEdge = (u64, String, u64, Vec<(String, Value)>);
 
+/// Whether a statement's pattern goes on past its first node.
+fn is_cypher_edge(body: &str) -> bool {
+    body.strip_prefix("(n")
+        .map(|rest| rest.trim_start_matches(|c: char| c.is_ascii_digit()))
+        .is_some_and(|rest| rest.starts_with(")-["))
+}
+
+/// The names `text` begins with, each after a ':' and in backticks where the
+/// export quotes it, and what follows them.
+fn cypher_names(text: &str) -> Result<(Vec<String>, &str), RestoreError> {
+    let mut names = Vec::new();
+    let mut rest = text.trim();
+    while let Some(after) = rest.strip_prefix(':') {
+        let after = after.trim_start();
+        let (name, tail) = match after.strip_prefix('`') {
+            Some(quoted) => {
+                let mut name = String::new();
+                let mut quoted = quoted;
+                loop {
+                    let Some((part, tail)) = quoted.split_once('`') else {
+                        return Err(RestoreError::InvalidFormat(format!(
+                            "unterminated name: {text}"
+                        )));
+                    };
+                    name.push_str(part);
+                    // A backtick of the name is written twice.
+                    match tail.strip_prefix('`') {
+                        Some(more) => {
+                            name.push('`');
+                            quoted = more;
+                        }
+                        None => break (name, tail),
+                    }
+                }
+            }
+            None => {
+                let end = after
+                    .find(|c: char| c == ':' || c == '{' || c.is_whitespace())
+                    .unwrap_or(after.len());
+                (after[..end].to_owned(), &after[end..])
+            }
+        };
+        if !name.is_empty() {
+            names.push(name);
+        }
+        rest = tail.trim_start();
+    }
+    Ok((names, rest))
+}
+
+/// The properties that end a pattern's element: `{<props>}`, or nothing.
+fn cypher_tail(rest: &str) -> Result<Vec<(String, Value)>, RestoreError> {
+    if rest.is_empty() {
+        return Ok(Vec::new());
+    }
+    let props = rest
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+        .ok_or_else(|| RestoreError::InvalidFormat(format!("malformed properties: {rest}")))?;
+    parse_cypher_props(props)
+}
+
 /// Parse `(n<id>:<labels> {<props>})` or `(n<id>:<labels>)`.
 fn parse_cypher_node(body: &str) -> Result<CypherNode, RestoreError> {
     let inner = body
         .strip_prefix('(')
         .and_then(|s| s.strip_suffix(')'))
         .ok_or_else(|| RestoreError::InvalidFormat(format!("malformed node: {body}")))?;
-    // Split the variable+labels head from the optional ` {props}` tail.
-    let (head, props) = match inner.find(" {") {
-        Some(brace) => {
-            let head = inner[..brace].trim();
-            let props_block = inner[brace + 2..]
-                .trim_end()
-                .strip_suffix('}')
-                .ok_or_else(|| {
-                    RestoreError::InvalidFormat(format!("unterminated props: {inner}"))
-                })?;
-            (head, parse_cypher_props(props_block)?)
-        }
-        None => (inner.trim(), Vec::new()),
-    };
-    // head = `n<id>:<L1>:<L2>` (labels may be empty).
-    let head = head.strip_prefix('n').ok_or_else(|| {
-        RestoreError::InvalidFormat(format!("node var must start with n: {head}"))
+    let named = inner.trim().strip_prefix('n').ok_or_else(|| {
+        RestoreError::InvalidFormat(format!("node var must start with n: {inner}"))
     })?;
-    let (id_str, label_str) = match head.find(':') {
-        Some(c) => (&head[..c], &head[c + 1..]),
-        None => (head, ""),
-    };
-    let id: u64 = id_str
-        .trim()
+    let id_end = named
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(named.len());
+    let (id, rest) = named.split_at(id_end);
+    let id: u64 = id
         .parse()
-        .map_err(|_| RestoreError::InvalidFormat(format!("bad node id: {id_str}")))?;
-    let labels: Vec<String> = label_str
-        .split(':')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-    Ok((id, labels, props))
+        .map_err(|_| RestoreError::InvalidFormat(format!("bad node id: {inner}")))?;
+    // Labels may be absent.
+    let (labels, rest) = cypher_names(rest)?;
+    Ok((id, labels, cypher_tail(rest)?))
 }
 
 /// Parse `(n<src>)-[:<TYPE> {<props>}]->(n<tgt>)`.
@@ -1785,8 +1878,9 @@ fn parse_cypher_edge(body: &str) -> Result<CypherEdge, RestoreError> {
     let rel_open = body
         .find(")-[")
         .ok_or_else(|| RestoreError::InvalidFormat(format!("malformed edge: {body}")))?;
+    // The last one: a name or a value may hold the text, the target does not.
     let rel_close = body
-        .find("]->(")
+        .rfind("]->(")
         .ok_or_else(|| RestoreError::InvalidFormat(format!("malformed edge: {body}")))?;
     let src = parse_node_ref(&body[..rel_open + 1])?;
     let tgt_str = body[rel_close + 4..]
@@ -1795,25 +1889,11 @@ fn parse_cypher_edge(body: &str) -> Result<CypherEdge, RestoreError> {
         .ok_or_else(|| RestoreError::InvalidFormat(format!("malformed edge target: {body}")))?;
     let tgt = parse_pid(tgt_str)?;
     // rel = `:<TYPE>` or `:<TYPE> {props}`.
-    let rel = body[rel_open + 3..rel_close]
-        .trim()
-        .strip_prefix(':')
-        .ok_or_else(|| RestoreError::InvalidFormat(format!("edge missing type: {body}")))?
-        .trim();
-    let (edge_type, props) = match rel.find(" {") {
-        Some(brace) => {
-            let props_block = rel[brace + 2..]
-                .trim_end()
-                .strip_suffix('}')
-                .ok_or_else(|| RestoreError::InvalidFormat(format!("unterminated props: {rel}")))?;
-            (
-                rel[..brace].trim().to_string(),
-                parse_cypher_props(props_block)?,
-            )
-        }
-        None => (rel.to_string(), Vec::new()),
-    };
-    Ok((src, edge_type, tgt, props))
+    let rel = body.get(rel_open + 3..rel_close).unwrap_or_default();
+    let (types, rest) = cypher_names(rel)?;
+    let [edge_type] = <[String; 1]>::try_from(types)
+        .map_err(|_| RestoreError::InvalidFormat(format!("edge without one type: {body}")))?;
+    Ok((src, edge_type, tgt, cypher_tail(rest)?))
 }
 
 /// Parse `(n<id>)` -> id.

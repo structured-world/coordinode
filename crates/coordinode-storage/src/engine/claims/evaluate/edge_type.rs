@@ -9,7 +9,8 @@ use std::ops::Bound;
 
 use coordinode_core::budget::{MemoryCharge, QueryBudget};
 use coordinode_core::graph::edge::{
-    PostingList, encode_adj_key_forward, encode_edgeprop_key, stored_edge_props,
+    AdjDirection, PostingList, adj_key_prefix, edge_type_key_len, encode_adj_key_forward,
+    encode_edgeprop_key, stored_edge_props,
 };
 use coordinode_core::graph::intern::{decode_field_id, field_name_key};
 use coordinode_core::graph::node::NodeId;
@@ -136,7 +137,7 @@ pub fn definition_contradiction(
     if let Some(why) = changed_identity(engine, current, next, budget)? {
         return Ok(Some(why));
     }
-    Rules::added(engine, current, next, budget)?.first_violation(engine, budget)
+    Rules::added(stored_field_id(engine), current, next, budget)?.first_violation(engine, budget)
 }
 
 /// What the relationships an attempt writes say of the definitions it leaves
@@ -197,7 +198,7 @@ struct NeedsRecord<'k> {
 /// A read failure, a record that does not decode, or the budget's refusal.
 pub(crate) fn judge_written<'k, 'b>(
     engine: &StorageEngine,
-    written: &[&'k str],
+    written: &'k [impl AsRef<str>],
     staged: StagedAdj<'_>,
     staged_points: StagedPoints<'_>,
     budget: Option<&'b QueryBudget>,
@@ -210,12 +211,12 @@ pub(crate) fn judge_written<'k, 'b>(
         },
     };
     let mut needing = Vec::new();
-    for &edge_type in written {
+    for edge_type in written.iter().map(AsRef::as_ref) {
         let Some(definition) = Definition::of(engine, Some(staged_points), edge_type, budget)?
         else {
             continue;
         };
-        let rules = Rules::added(engine, None, &definition.schema, budget)?;
+        let rules = Rules::added(stored_field_id(engine), None, &definition.schema, budget)?;
         if rules.rules.is_empty() {
             continue;
         }
@@ -275,7 +276,7 @@ fn find_without_record<'k>(
             if direction != Direction::Outgoing {
                 return None;
             }
-            let index = *at.get(edge_type)?;
+            let index = *at.get(&*edge_type)?;
             let (target, adjacent) = match op {
                 AdjOp::Add(target) => (*target, true),
                 AdjOp::Remove(target) => (*target, false),
@@ -447,29 +448,28 @@ fn changed_identity(
     }
     Ok(
         first_pair(engine, &next.name, budget)?.map(|(source, target)| {
-            let identity = match next.discriminator() {
-                Some(d) if !next.is_start_identified() => format!("by '{}'", d.column),
-                _ => "as TEMPORAL versions".to_string(),
-            };
             format!(
-                "the stored relationship {source} -> {target} is the only one of its pair, and the \
-             definition identifies relationships {identity}"
+                "the stored relationship {source} -> {target} is {}",
+                only_one_of_its_pair(next)
             )
         }),
     )
 }
 
-/// Key prefix of the outgoing adjacency of every node under `edge_type`.
-fn outgoing_prefix(edge_type: &str) -> Vec<u8> {
-    let mut prefix = encode_adj_key_forward(edge_type, NodeId::from_raw(0));
-    prefix.truncate(prefix.len() - core::mem::size_of::<u64>());
-    prefix
+/// What is wrong with a relationship stored as the only one of its pair
+/// under `definition`, which identifies them otherwise.
+fn only_one_of_its_pair(definition: &EdgeTypeSchema) -> String {
+    let identity = match definition.discriminator() {
+        Some(d) if !definition.is_start_identified() => format!("by '{}'", d.column),
+        _ => "as TEMPORAL versions".to_string(),
+    };
+    format!("the only one of its pair, and the definition identifies relationships {identity}")
 }
 
 /// Length of [`records_prefix`]: where the ends of a relationship stand in
 /// the key of its record.
 fn records_prefix_len(edge_type: &str) -> usize {
-    "edgeprop:".len() + edge_type.len() + 1
+    "edgeprop:".len() + edge_type_key_len(edge_type) + 1
 }
 
 /// Key prefix of every relationship record of `edge_type`.
@@ -530,13 +530,80 @@ fn first_pair(
     edge_type: &str,
     budget: Option<&QueryBudget>,
 ) -> StorageResult<Option<(NodeId, NodeId)>> {
-    for targets in outgoing(engine, &outgoing_prefix(edge_type), budget)? {
+    for targets in outgoing(
+        engine,
+        &adj_key_prefix(edge_type, AdjDirection::Out),
+        budget,
+    )? {
         let targets = targets?;
         if let Some(target) = targets.list.iter().next() {
             return Ok(Some((targets.source, NodeId::from_raw(target))));
         }
     }
     Ok(None)
+}
+
+/// The id a property name is stored under in `engine`.
+fn stored_field_id(engine: &StorageEngine) -> impl Fn(&str) -> StorageResult<Option<u32>> + '_ {
+    |name| {
+        Ok(engine
+            .get(Partition::Schema, &field_name_key(name))?
+            .and_then(|bytes| decode_field_id(&bytes)))
+    }
+}
+
+/// The definition in force as a judge of relationships that come as they were
+/// stored elsewhere, each record by itself and apart from its posting.
+pub struct IncomingRules<'s>(Rules<'s>);
+
+impl<'s> IncomingRules<'s> {
+    /// The rules of `definition` for records whose properties are stored
+    /// under the ids `field_id` gives their names.
+    ///
+    /// # Errors
+    ///
+    /// What `field_id` fails with.
+    pub fn of(
+        definition: &'s EdgeTypeSchema,
+        field_id: impl Fn(&str) -> StorageResult<Option<u32>>,
+    ) -> StorageResult<Self> {
+        Rules::added(field_id, None, definition, None).map(Self)
+    }
+
+    /// What the relationship whose `record` is stored at `key` breaks of the
+    /// definition, after its ends: how it is identified, or a property.
+    ///
+    /// # Errors
+    ///
+    /// A record that does not decode.
+    pub fn broken_by_record(&self, key: &[u8], record: &[u8]) -> StorageResult<Option<String>> {
+        let definition = self.0.definition;
+        let ends_at = records_prefix_len(&definition.name);
+        // Two ids and the ':' between them; what identifies one of several
+        // relationships of a pair follows.
+        let of_several = key.len() > ends_at + 17;
+        if of_several != self.0.has_records {
+            let ends = ends_of(key, ends_at);
+            return Ok(Some(if of_several {
+                format!(
+                    "{ends}: one of several relationships of its pair, and the definition has one \
+                     for each"
+                )
+            } else {
+                format!("{ends}: {}", only_one_of_its_pair(definition))
+            }));
+        }
+        self.0.judge(key, record, None)
+    }
+
+    /// What a relationship that has no record breaks; `None` when the definition admits one.
+    pub fn broken_without_record(&self) -> Option<String> {
+        if self.0.has_records {
+            Some(only_one_of_its_pair(self.0.definition))
+        } else {
+            self.0.broken_by_none()
+        }
+    }
 }
 
 /// The property rules a definition adds to the one in force.
@@ -556,9 +623,10 @@ struct Rules<'s> {
 
 impl<'s> Rules<'s> {
     /// The rules of `next` that `current` does not state already: all of
-    /// them when there is none.
+    /// them when there is none. `field_id` gives the id a property is stored
+    /// under.
     fn added(
-        engine: &StorageEngine,
+        field_id: impl Fn(&str) -> StorageResult<Option<u32>>,
         current: Option<&EdgeTypeSchema>,
         next: &'s EdgeTypeSchema,
         budget: Option<&'s QueryBudget>,
@@ -574,10 +642,7 @@ impl<'s> Rules<'s> {
             if in_key || in_force || def.is_computed() {
                 continue;
             }
-            let id = engine
-                .get(Partition::Schema, &field_name_key(name))?
-                .and_then(|bytes| decode_field_id(&bytes));
-            rules.push((def, id));
+            rules.push((def, field_id(name)?));
         }
         rules.sort_unstable_by_key(|(_, id)| *id);
         Ok(Self {
@@ -675,7 +740,7 @@ impl<'s> Rules<'s> {
         if !self.has_records
             && let Some(why) = self.broken_by_none()
         {
-            let prefix = outgoing_prefix(edge_type);
+            let prefix = adj_key_prefix(edge_type, AdjDirection::Out);
             let mut record = records.next().transpose()?;
             for targets in outgoing(engine, &prefix, budget)? {
                 let targets = targets?;

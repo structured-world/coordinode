@@ -1417,7 +1417,7 @@ fn event_to_proto(
     let relationship = |key: &[u8]| -> Result<RelationshipTarget, StorageError> {
         let parts = feed::edgeprop_parts(key).ok_or_else(|| malformed("edge property key"))?;
         Ok(RelationshipTarget {
-            edge_type: String::from_utf8_lossy(parts.edge_type).into_owned(),
+            edge_type: String::from_utf8_lossy(&parts.edge_type).into_owned(),
             source_id: parts.source,
             target_id: parts.target,
             instance: parts.instance.map(<[u8]>::to_vec).unwrap_or_default(),

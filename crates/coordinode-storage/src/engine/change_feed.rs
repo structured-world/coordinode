@@ -18,6 +18,7 @@
 
 use std::borrow::Cow;
 
+use coordinode_core::graph::edge::decode_edge_type_name;
 use coordinode_core::namespace::NamespaceId;
 use coordinode_core::schema::label_id::LabelId;
 use coordinode_core::txn::proposal::{
@@ -53,7 +54,7 @@ pub enum Target<'u> {
     /// The presence of a relationship: its type's name and its endpoints.
     Relationship {
         /// The relationship type's name.
-        edge_type: &'u [u8],
+        edge_type: Cow<'u, [u8]>,
         /// The source node's id.
         source: u64,
         /// The target node's id.
@@ -1273,6 +1274,7 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
         // frame has bytes: far below 2^64, past an event count of 2^32.
         let builds = self.taking && u64::from(self.count) + total > u64::from(self.first);
         if builds {
+            let name = type_name(edge_type)?;
             let uid_bytes = total * core::mem::size_of::<u64>() as u64;
             self.lend(uid_bytes)?;
             let uids = decode_uids(&pack);
@@ -1281,7 +1283,7 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
                     self.hand(
                         Action::Put,
                         Target::Relationship {
-                            edge_type,
+                            edge_type: name.clone(),
                             source,
                             target,
                         },
@@ -1560,7 +1562,7 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
                         self.hand(
                             action,
                             Target::Relationship {
-                                edge_type,
+                                edge_type: type_name(edge_type)?,
                                 source,
                                 target,
                             },
@@ -1647,7 +1649,7 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
                 self.hand(
                     Action::Remove,
                     Target::Relationship {
-                        edge_type,
+                        edge_type: type_name(edge_type)?,
                         source,
                         target,
                     },
@@ -1720,7 +1722,18 @@ fn is_blob_owner(partition: PartitionId, key: &[u8]) -> bool {
         .any(|p| key.starts_with(p))
 }
 
-/// The type name and source of a forward adjacency key
+/// The name of the relationship type a key holds as `in_key`.
+fn type_name(in_key: &[u8]) -> Result<Cow<'_, [u8]>, ProjectionError> {
+    match decode_edge_type_name(in_key) {
+        Some(Cow::Borrowed(name)) => Ok(Cow::Borrowed(name.as_bytes())),
+        Some(Cow::Owned(name)) => Ok(Cow::Owned(name.into_bytes())),
+        None => Err(ProjectionError::Malformed(
+            "a relationship's key names no type".into(),
+        )),
+    }
+}
+
+/// The type, as the key holds it, and source of a forward adjacency key
 /// `adj:<type>:out:<source BE>`; `None` for any other key.
 fn forward_adj_key(key: &[u8]) -> Option<(&[u8], u64)> {
     let rest = key.strip_prefix(b"adj:")?;
@@ -1730,10 +1743,10 @@ fn forward_adj_key(key: &[u8]) -> Option<(&[u8], u64)> {
 }
 
 /// An edge property key `edgeprop:<type>:<source BE>:<target BE>` with its
-/// optional `:<suffix>`: the pair, and the suffix when there is one. An empty
-/// suffix is an instance too, the one its discriminator's empty value
-/// identifies: the ':' tells it from the pair's own record. Type names carry
-/// no ':', so the type ends at the first one.
+/// optional `:<suffix>`: the pair, its type as the key holds it, and the
+/// suffix when there is one. An empty suffix is an instance too, the one its
+/// discriminator's empty value identifies: the ':' tells it from the pair's
+/// own record.
 fn edgeprop_key(key: &[u8]) -> Option<(Pair<'_>, Option<&[u8]>)> {
     let rest = key.strip_prefix(b"edgeprop:")?;
     let colon = rest.iter().position(|&b| b == b':')?;
@@ -1752,10 +1765,10 @@ fn edgeprop_key(key: &[u8]) -> Option<(Pair<'_>, Option<&[u8]>)> {
 }
 
 /// The parts of an edge property key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgePropParts<'k> {
     /// The relationship type's name.
-    pub edge_type: &'k [u8],
+    pub edge_type: Cow<'k, [u8]>,
     /// The source node's id.
     pub source: u64,
     /// The target node's id.
@@ -1767,8 +1780,9 @@ pub struct EdgePropParts<'k> {
 /// The parts of an edge property key; `None` for a key of no known shape.
 #[must_use]
 pub fn edgeprop_parts(key: &[u8]) -> Option<EdgePropParts<'_>> {
-    edgeprop_key(key).map(|((edge_type, source, target), instance)| EdgePropParts {
-        edge_type,
+    let ((edge_type, source, target), instance) = edgeprop_key(key)?;
+    Some(EdgePropParts {
+        edge_type: type_name(edge_type).ok()?,
         source,
         target,
         instance,
@@ -2021,9 +2035,9 @@ impl Interest {
             return (delivery != Delivery::None).then_some(delivery);
         }
         let edge_type = match &event.target {
-            Target::Relationship { edge_type, .. } => *edge_type,
+            Target::Relationship { edge_type, .. } => Cow::Borrowed(&**edge_type),
             Target::RelationshipProperties(key) | Target::RelationshipInstance(key) => {
-                edgeprop_key(key).map_or(&[][..], |((edge_type, _, _), _)| edge_type)
+                edgeprop_parts(key).map_or(Cow::Borrowed(&[][..]), |parts| parts.edge_type)
             }
             // Routed above: every node, scope and label event carries its
             // labels.
@@ -2034,7 +2048,7 @@ impl Interest {
         };
         let wanted = match &self.edge_types {
             None => true,
-            Some(types) => types.iter().any(|t| t.as_slice() == edge_type),
+            Some(types) => types.iter().any(|t| t.as_slice() == &*edge_type),
         };
         wanted.then_some(Delivery::Apply)
     }
@@ -2558,7 +2572,7 @@ impl ChangeEvent {
                 source,
                 target,
             } => Target::Relationship {
-                edge_type,
+                edge_type: Cow::Borrowed(edge_type),
                 source: *source,
                 target: *target,
             },

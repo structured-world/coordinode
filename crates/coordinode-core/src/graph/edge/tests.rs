@@ -895,3 +895,104 @@ fn unsupported_discriminator_type_is_none() {
     assert!(encode_discriminator_value(&PropertyValue::Null).is_none());
     assert!(encode_discriminator_value(&PropertyValue::Vector(vec![1.0_f32])).is_none());
 }
+
+// -- Type names in keys --
+
+/// Names that would end early, or run into what follows them, written as they
+/// are.
+const NAMES: [&str; 8] = [
+    "KNOWS",
+    "KNOWS:CLOSE",
+    "KNOWS:out",
+    "KNOWS:out:",
+    ":",
+    "KNOWS\u{1}",
+    "KNOWS\u{1}\u{2}CLOSE",
+    "ЗНАЕТ:ВСЕХ",
+];
+
+/// Every kind of key reads back as the type, ends and identity it was made
+/// of, whatever the name holds and whatever bytes of the ids and the identity
+/// are ':'.
+#[test]
+fn a_key_reads_back_whatever_the_name_of_its_type() {
+    let (source, target) = (NodeId::from_raw(0x3A01_3A02), NodeId::from_raw(u64::MAX));
+    for name in NAMES {
+        for (key, direction, node) in [
+            (
+                encode_adj_key_forward(name, source),
+                AdjDirection::Out,
+                source,
+            ),
+            (
+                encode_adj_key_reverse(name, target),
+                AdjDirection::In,
+                target,
+            ),
+        ] {
+            assert_eq!(split_adj_key(&key), Some((name.into(), direction, node)));
+            assert!(key.starts_with(&adj_key_prefix(name, direction)));
+        }
+        assert_eq!(
+            decode_edgeprop_key(&encode_edgeprop_key(name, source, target)),
+            Some((name.to_string(), source, target))
+        );
+        assert_eq!(
+            decode_temporal_edgeprop_key(&encode_temporal_edgeprop_key(name, source, target, -5)),
+            Some((name.to_string(), source, target, -5))
+        );
+        let identity = Value::String(":x:".into());
+        let key = encode_discriminated_edgeprop_key(name, source, target, &identity).expect("key");
+        assert_eq!(
+            decode_discriminated_edgeprop_key(&key, &PropertyType::String),
+            Some((name.to_string(), source, target, identity.clone()))
+        );
+        assert_eq!(
+            discriminated_edgeprop_key_len(name, &identity),
+            Some(key.len())
+        );
+    }
+}
+
+/// No type's keys begin with what another's do.
+#[test]
+fn the_keys_of_one_type_are_not_under_the_prefix_of_another() {
+    let node = NodeId::from_raw(1);
+    for one in NAMES {
+        let mut records = encode_edgeprop_key(one, node, node);
+        records.truncate(records.len() - 17);
+        let sides = [AdjDirection::Out, AdjDirection::In].map(|side| adj_key_prefix(one, side));
+        for other in NAMES.into_iter().filter(|&other| other != one) {
+            assert!(!encode_edgeprop_key(other, node, node).starts_with(&records));
+            for side in &sides {
+                assert!(!encode_adj_key_forward(other, node).starts_with(side));
+                assert!(!encode_adj_key_reverse(other, node).starts_with(side));
+            }
+        }
+    }
+}
+
+/// An ordinary name stands in a key as it is, and a ':' never does. Bytes no
+/// name is written as name no type.
+#[test]
+fn only_reserved_bytes_of_a_name_are_escaped() {
+    let mut key = Vec::new();
+    push_edge_type(&mut key, "KNOWS");
+    assert_eq!(key, b"KNOWS");
+    assert!(matches!(
+        decode_edge_type_name(&key),
+        Some(Cow::Borrowed("KNOWS"))
+    ));
+    key.clear();
+    push_edge_type(&mut key, "A:\u{1}B");
+    assert_eq!(key, b"A\x01\x02\x01\x01B");
+    assert_eq!(edge_type_key_len("A:\u{1}B"), key.len());
+
+    for never_written in [&b"A:B"[..], b"A\x01", b"A\x01B", b"\xFF", b"\xFF\x01\x02"] {
+        assert_eq!(
+            decode_edge_type_name(never_written),
+            None,
+            "{never_written:?}"
+        );
+    }
+}

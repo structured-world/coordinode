@@ -3,10 +3,11 @@
 //! Scans all partitions (Node, Adj, EdgeProp, Schema) and writes
 //! each entity to the output writer in the selected format.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Write;
 
-use coordinode_core::graph::edge::PostingList;
+use coordinode_core::graph::edge::{AdjDirection, PostingList, split_adj_key};
 use coordinode_core::graph::intern::FieldInterner;
 use coordinode_core::graph::node::{self, NodeId, NodeRecord};
 use coordinode_core::graph::types::Value;
@@ -311,15 +312,10 @@ fn for_each_edge(
         .snapshot_prefix_scan(snapshot, Partition::Adj, b"adj:")
         .map_err(|e| ExportError::Storage(e.to_string()))?;
     for (key_bytes, value_bytes) in &entries {
-        let Ok(key_str) = std::str::from_utf8(key_bytes) else {
+        let Some((edge_type, source)) = forward_adjacency(key_bytes)? else {
             continue;
         };
-        if !key_str.contains(":out:") {
-            continue;
-        }
-        let Some((edge_type, source)) = parse_adj_forward_key(key_str) else {
-            continue;
-        };
+        let source = source.as_raw();
         let posting_list = PostingList::from_bytes(value_bytes)
             .map_err(|e| ExportError::Serialization(e.to_string()))?;
         for target in posting_list.iter() {
@@ -384,7 +380,11 @@ pub fn export_cypher<W: Write>(
             .map_err(|e| ExportError::Serialization(e.to_string()))?;
 
         let props = resolve_properties(&record.props, interner)?;
-        let labels = name_labels(&label_names, node_id, &record.labels)?.join(":");
+        let labels = name_labels(&label_names, node_id, &record.labels)?
+            .into_iter()
+            .map(cypher_name)
+            .collect::<Result<Vec<_>, _>>()?
+            .join(":");
         let props_str = format_cypher_props(&props);
 
         let id = node_id.as_raw();
@@ -418,6 +418,7 @@ pub fn export_cypher<W: Write>(
             discriminator,
             properties,
         } = edge;
+        let edge_type = cypher_name(edge_type)?;
         let rel = if properties.is_empty() {
             format!(":{edge_type}")
         } else {
@@ -513,11 +514,10 @@ pub fn export_binary<W: Write>(
         writer.write_all(&(encoded.len() as u32).to_le_bytes())?;
         writer.write_all(&encoded)?;
 
-        let key_str = std::str::from_utf8(key_bytes).unwrap_or("");
-        if key_str.contains(":out:")
-            && let Ok(pl) = PostingList::from_bytes(value_bytes)
-        {
-            stats.edges += pl.len() as u64;
+        if forward_adjacency(key_bytes)?.is_some() {
+            let targets = PostingList::from_bytes(value_bytes)
+                .map_err(|e| ExportError::Serialization(e.to_string()))?;
+            stats.edges += targets.len() as u64;
         }
     }
 
@@ -740,6 +740,25 @@ fn rmpv_to_json(v: &rmpv::Value) -> serde_json::Value {
     }
 }
 
+/// `name` as a label or type of a statement: as it is when it is a plain
+/// identifier, else in backticks, one within it written twice. A statement
+/// takes one line of the dump, so a name with a line break has no form there.
+fn cypher_name(name: &str) -> Result<Cow<'_, str>, ExportError> {
+    let plain = !name.starts_with(|c: char| c.is_numeric())
+        && !name.is_empty()
+        && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+    if plain {
+        return Ok(Cow::Borrowed(name));
+    }
+    if name.contains('\n') {
+        return Err(ExportError::Serialization(format!(
+            "the name {name:?} has a line break, which a cypher dump cannot hold; export json or \
+             binary"
+        )));
+    }
+    Ok(Cow::Owned(format!("`{}`", name.replace('`', "``"))))
+}
+
 /// Format properties as Cypher property string: `name: "Alice", age: 30`
 fn format_cypher_props(props: &serde_json::Map<String, serde_json::Value>) -> String {
     props
@@ -749,18 +768,17 @@ fn format_cypher_props(props: &serde_json::Map<String, serde_json::Value>) -> St
         .join(", ")
 }
 
-/// Parse a forward adjacency key: `adj:<TYPE>:out:<src_id_be_bytes>`
-fn parse_adj_forward_key(key_str: &str) -> Option<(String, u64)> {
-    // Format: adj:<edge_type>:out:<8 bytes big-endian u64>
-    let stripped = key_str.strip_prefix("adj:")?;
-    let out_pos = stripped.find(":out:")?;
-    let edge_type = &stripped[..out_pos];
-    let id_bytes = &stripped.as_bytes()[out_pos + 5..];
-    if id_bytes.len() != 8 {
-        return None;
-    }
-    let source_id = u64::from_be_bytes(id_bytes.try_into().ok()?);
-    Some((edge_type.to_string(), source_id))
+/// The edge type and source a forward adjacency `key` names; `None` for the
+/// reverse of one. A key that is neither fails the export, which would leave
+/// its edges out otherwise.
+fn forward_adjacency(key: &[u8]) -> Result<Option<(Cow<'_, str>, NodeId)>, ExportError> {
+    let (edge_type, direction, source) = split_adj_key(key).ok_or_else(|| {
+        ExportError::Serialization(format!(
+            "adjacency key {} names no edge type and node",
+            coordinode_storage::error::printable_key(key)
+        ))
+    })?;
+    Ok((direction == AdjDirection::Out).then_some((edge_type, source)))
 }
 
 /// Lowercase hex for blobs, binaries and discriminators in the text formats.

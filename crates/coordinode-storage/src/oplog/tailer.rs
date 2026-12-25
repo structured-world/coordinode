@@ -53,13 +53,15 @@
 //! [`CdcFilters`] supports:
 //! - `is_migration`: include/exclude entries flagged as shard-migration traffic
 //! - `edge_types`: only deliver entries that touch adjacency keys (`adj:`) for
-//!   the given edge types — checked by key prefix (`adj:<TYPE>:`)
+//!   the given edge types, read from the key
 //!
 //! Note: label-based server-side filtering is not yet supported because node
 //! keys do not embed the label. Client-side filtering is recommended.
 
 use std::borrow::Cow;
 use std::path::PathBuf;
+
+use coordinode_core::graph::edge::decode_edge_type_name;
 
 use crate::error::{StorageError, StorageResult};
 use crate::oplog::convert::expand_units_decided;
@@ -584,14 +586,14 @@ fn passes_filter(entry: &OplogEntry, ops: &[OplogOp], filters: &CdcFilters) -> b
                 | OplogOp::Merge { key, .. } => key.as_slice(),
                 _ => return false,
             };
-            if !key.starts_with(b"adj:") {
+            let Some(edge_type) = key
+                .strip_prefix(b"adj:")
+                .and_then(|rest| rest.split(|&b| b == b':').next())
+                .and_then(decode_edge_type_name)
+            else {
                 return false;
-            }
-            // Check if the key starts with `adj:<TYPE>:` for any requested type.
-            filters.edge_types.iter().any(|et| {
-                let prefix = format!("adj:{et}:");
-                key.starts_with(prefix.as_bytes())
-            })
+            };
+            filters.edge_types.iter().any(|t| *t == edge_type)
         });
         if !matches {
             return false;

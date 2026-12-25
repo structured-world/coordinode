@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 
-use coordinode_core::graph::edge::encode_edgeprop_key;
+use coordinode_core::graph::edge::{encode_adj_key_forward, encode_edgeprop_key};
 use coordinode_core::graph::node::{NodeId, NodeRecord, encode_node_key};
 use coordinode_core::schema::label_id::LabelId;
 use coordinode_core::txn::proposal::{
@@ -91,7 +91,7 @@ fn pair(edge_type: &str, source: u64, target: u64) -> Vec<u8> {
 
 fn relationship(edge_type: &'static str, source: u64, target: u64) -> Target<'static> {
     Target::Relationship {
-        edge_type: edge_type.as_bytes(),
+        edge_type: Cow::Borrowed(edge_type.as_bytes()),
         source,
         target,
     }
@@ -509,7 +509,7 @@ fn an_instance_of_an_empty_discriminator_is_an_instance() {
     assert_eq!(
         edgeprop_parts(&instance),
         Some(EdgePropParts {
-            edge_type: b"ASSERTS",
+            edge_type: Cow::Borrowed(b"ASSERTS"),
             source: 1,
             target: 2,
             instance: Some(&[]),
@@ -1207,4 +1207,35 @@ fn a_selection_cut_short_by_its_room_is_not_made() {
     }
     assert!(refused > 1, "no room refused the selection");
     assert!(made > 0, "no room was enough for the selection");
+}
+
+/// An event names the type as it was given, a ':' in it included, and only
+/// readers of that name receive it.
+#[test]
+fn an_event_names_a_type_with_a_colon_as_it_was_given() {
+    const NAME: &str = "KNOWS:CLOSE";
+    let mut instance = pair(NAME, 1, 2);
+    instance.extend_from_slice(b":x:y");
+    let unit = vec![
+        Mutation::Merge {
+            partition: PartitionId::Adj,
+            key: encode_adj_key_forward(NAME, NodeId::from_raw(1)),
+            operand: encode_add(2),
+        },
+        put(PartitionId::EdgeProp, instance.clone(), vec![0x90]),
+        context(Vec::new(), Vec::new(), Vec::new()),
+    ];
+    let events = project_unit(&unit).expect("project");
+    let targets: Vec<_> = events.iter().map(|e| &e.target).collect();
+    assert_eq!(targets.len(), 2, "{targets:?}");
+    assert!(targets.contains(&&relationship(NAME, 1, 2)), "{targets:?}");
+    let parts = edgeprop_parts(&instance).expect("a record");
+    assert_eq!(&*parts.edge_type, NAME.as_bytes());
+    assert_eq!(parts.instance, Some(&b"x:y"[..]));
+
+    let reader = |name: &str| Interest::new(None, Some(vec![name.as_bytes().to_vec()]));
+    for event in &events {
+        assert_eq!(reader(NAME).delivery(event), Some(Delivery::Apply));
+        assert_eq!(reader("KNOWS").delivery(event), None);
+    }
 }

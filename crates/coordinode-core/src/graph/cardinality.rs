@@ -22,6 +22,7 @@ use alloc::vec::Vec;
 
 use serde::{Deserialize, Serialize};
 
+use crate::graph::edge::push_edge_type;
 use crate::graph::node::NodeId;
 pub use crate::txn::invariant::{CardinalityBound, CardinalityMeasure, Direction};
 
@@ -309,13 +310,13 @@ pub struct CardinalityDescriptor {
 
 impl CardinalityDescriptor {
     /// The key prefix of every count this descriptor keeps:
-    /// `card:<type>:<direction><measure><generation BE>`. Edge type names
-    /// carry no ':', so the type ends at the first one.
+    /// `card:<type>:<direction><measure><generation BE>`, the type as every
+    /// key holds it.
     pub fn counter_prefix(&self) -> Vec<u8> {
         let mut key =
             Vec::with_capacity(CARDINALITY_COUNTER_PREFIX.len() + self.edge_type.len() + 11);
         key.extend_from_slice(CARDINALITY_COUNTER_PREFIX);
-        key.extend_from_slice(self.edge_type.as_bytes());
+        push_edge_type(&mut key, &self.edge_type);
         key.push(b':');
         key.push(direction_byte(self.direction));
         key.push(measure_byte(self.measure));
@@ -345,7 +346,7 @@ impl CardinalityDescriptor {
         let mut key =
             Vec::with_capacity(CARDINALITY_COVERAGE_PREFIX.len() + self.edge_type.len() + 11);
         key.extend_from_slice(CARDINALITY_COVERAGE_PREFIX);
-        key.extend_from_slice(self.edge_type.as_bytes());
+        push_edge_type(&mut key, &self.edge_type);
         key.push(b':');
         key.push(direction_byte(self.direction));
         key.push(measure_byte(self.measure));

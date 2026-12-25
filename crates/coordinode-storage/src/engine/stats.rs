@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use coordinode_core::graph::edge::{AdjDirection, PostingList, decode_adj_key};
+use coordinode_core::graph::edge::{AdjDirection, PostingList, adj_key_prefix, split_adj_key};
 use coordinode_core::graph::stats::{LABEL_KEY_PREFIX, NODES_TOTAL_KEY, StorageStats};
 
 use crate::engine::core::StorageEngine;
@@ -155,29 +155,32 @@ fn sample_fan_out(
             // The inclusive bound itself; nothing under the prefix is left.
             break;
         }
-        let parts = decode_adj_key(&key)
+        let (edge_type, direction, _) = split_adj_key(&key)
             .ok_or_else(|| corrupt(Partition::Adj, &key, "not an adjacency key"))?;
-        if matches!(parts.direction, AdjDirection::In) {
-            iter.seek_to(&type_key(&parts.edge_type, ":out:"));
+        if matches!(direction, AdjDirection::In) {
+            iter.seek_to(&adj_key_prefix(&edge_type, AdjDirection::Out));
             continue;
         }
         let list = PostingList::from_bytes(&value)
             .map_err(|e| corrupt(Partition::Adj, &key, &format!("not a posting list: {e}")))?;
         let edges = list.len() as u64;
-        let sampled = match per_type.get_mut(&parts.edge_type) {
+        let sampled = match per_type.get_mut(&*edge_type) {
             Some(entry) => {
                 entry.0 += edges;
                 entry.1 += 1;
                 entry.1
             }
             None => {
-                per_type.insert(parts.edge_type.clone(), (edges, 1));
+                per_type.insert(edge_type.to_string(), (edges, 1));
                 1
             }
         };
         if sampled >= FAN_OUT_SAMPLE_PER_TYPE {
             // `;` follows `:`, so this sorts after every forward list of the type.
-            iter.seek_to(&type_key(&parts.edge_type, ":out;"));
+            let mut past = adj_key_prefix(&edge_type, AdjDirection::Out);
+            past.pop();
+            past.push(b';');
+            iter.seek_to(&past);
         }
     }
 
@@ -195,15 +198,6 @@ fn sample_fan_out(
         0.0
     };
     Ok((type_fan_outs, overall))
-}
-
-/// `adj:<edge_type><suffix>`: a seek target inside one type's key range.
-fn type_key(edge_type: &str, suffix: &str) -> Vec<u8> {
-    let mut key = Vec::with_capacity(ADJ_KEY_PREFIX.len() + edge_type.len() + suffix.len());
-    key.extend_from_slice(ADJ_KEY_PREFIX);
-    key.extend_from_slice(edge_type.as_bytes());
-    key.extend_from_slice(suffix.as_bytes());
-    key
 }
 
 /// Recompute the planner's node and label counters from the node rows.

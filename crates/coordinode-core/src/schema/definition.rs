@@ -1626,8 +1626,8 @@ pub fn encode_edge_type_name_key(name: &str) -> Vec<u8> {
 
 /// The relationship type a record under [`EDGE_TYPE_RECORDS_KEY_PREFIX`]
 /// names: a registered name, or a definition written at a key of
-/// [`encode_edge_type_schema_key`]. Names cannot contain ':' (DDL grammar),
-/// so the rightmost ':' splits a definition's name from its revision.
+/// [`encode_edge_type_schema_key`]. A revision holds no ':', so the last one
+/// splits it from the name, which may.
 pub fn decode_edge_type_record_name(key: &[u8]) -> Option<&str> {
     if let Some(name) = key.strip_prefix(EDGE_TYPE_NAME_KEY_PREFIX) {
         return core::str::from_utf8(name).ok();

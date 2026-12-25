@@ -1,12 +1,14 @@
 //! Paths of a sought pattern that changes committed since lie in.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use coordinode_core::budget::{MemoryCharge, QueryBudget};
 use coordinode_core::graph::edge::{
-    AdjDirection, decode_adj_key, decode_edgeprop_key, encode_adj_key_forward,
+    AdjDirection, adj_key_prefix, decode_edgeprop_key, encode_adj_key_forward,
     encode_adj_key_reverse, encode_discriminated_edgeprop_key, encode_edgeprop_key,
-    encode_temporal_edgeprop_key, split_discriminated_edgeprop_key, temporal_edgeprop_pair_prefix,
+    encode_temporal_edgeprop_key, split_adj_key, split_discriminated_edgeprop_key,
+    temporal_edgeprop_pair_prefix,
 };
 use coordinode_core::graph::node::NodeId;
 use coordinode_core::graph::types::Value;
@@ -427,18 +429,19 @@ impl<'s> Paths<'s> {
         types.sort_unstable();
         types.dedup();
         let prefixes = if any {
-            vec!["adj:".to_owned()]
+            vec![b"adj:".to_vec()]
         } else {
-            types.iter().map(|t| format!("adj:{t}:out:")).collect()
+            let prefix = |edge_type: &&str| adj_key_prefix(edge_type, AdjDirection::Out);
+            types.iter().map(prefix).collect()
         };
         for prefix in prefixes {
             // The first key past the prefix: ';' follows ':'.
-            let mut past = prefix.clone().into_bytes();
+            let mut past = prefix.clone();
             past.pop();
             past.push(b';');
             let mut paid = search.budget.map(QueryBudget::empty_charge);
             let range = (
-                core::ops::Bound::Included(prefix.into_bytes()),
+                core::ops::Bound::Included(prefix),
                 core::ops::Bound::Excluded(past),
             );
             let since = search.unseen_from;
@@ -446,19 +449,12 @@ impl<'s> Paths<'s> {
                 .engine
                 .adjacency_added_since(range, since, paid.as_mut())?;
             for added in &added {
-                let Some(from) = decode_adj_key(&added.key) else {
+                // Each relationship is kept in both directions.
+                let Some((edge_type, AdjDirection::Out, source)) = split_adj_key(&added.key) else {
                     continue;
                 };
-                // Each relationship is kept in both directions.
-                if from.direction != AdjDirection::Out {
-                    continue;
-                }
                 for &member in &added.members {
-                    let relationship = (
-                        from.edge_type.as_str(),
-                        from.node_id,
-                        NodeId::from_raw(member),
-                    );
+                    let relationship = (&*edge_type, source, NodeId::from_raw(member));
                     self.judge(among, relationship, added.commit_ts, search)?;
                 }
             }
@@ -478,17 +474,14 @@ impl<'s> Paths<'s> {
             .changed_keys_since(Partition::EdgeProp, search.unseen_from)?;
         for key in &keys {
             search.work(1)?;
-            let plain;
-            let relationship = match split_discriminated_edgeprop_key(key) {
+            let (edge_type, source, target) = match split_discriminated_edgeprop_key(key) {
                 Some((edge_type, source, target, _)) => (edge_type, source, target),
-                None => {
-                    plain = decode_edgeprop_key(key);
-                    match &plain {
-                        Some((edge_type, source, target)) => (edge_type.as_str(), *source, *target),
-                        None => continue,
-                    }
-                }
+                None => match decode_edgeprop_key(key) {
+                    Some((edge_type, source, target)) => (Cow::Owned(edge_type), source, target),
+                    None => continue,
+                },
             };
+            let relationship = (&*edge_type, source, target);
             // Of a type no path crosses: not read.
             let sought = among
                 .iter()

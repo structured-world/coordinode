@@ -19,12 +19,15 @@
 //! is not read and the bound is decided by enumeration, so a missing count
 //! never stands in for zero.
 
+use std::borrow::Cow;
+
 use coordinode_core::graph::cardinality::{
     CardinalityDescriptor, CardinalityMeasure, CardinalityProfile, IncidentCount, IncidentInstance,
     InstanceKey, PairInstances, encode_cardinality_profile_key,
 };
 use coordinode_core::graph::edge::{
-    PostingList, encode_adj_key_forward, encode_adj_key_reverse, split_discriminated_edgeprop_key,
+    AdjDirection, PostingList, adj_key_prefix, edgeprop_key_type, encode_adj_key_forward,
+    encode_adj_key_reverse, split_adj_key, split_discriminated_edgeprop_key,
     temporal_edgeprop_pair_prefix,
 };
 use coordinode_core::graph::node::NodeId;
@@ -127,7 +130,7 @@ impl CommitCounts {
                 claims.push(Claim::new(
                     ClaimScope::Incident {
                         node,
-                        edge_type: edge_type.to_string(),
+                        edge_type: edge_type.into_owned(),
                         direction,
                     },
                     ClaimPredicate::IncidentSetComplete,
@@ -140,24 +143,15 @@ impl CommitCounts {
 }
 
 /// The type, side and node of an adjacency key `adj:<type>:out:<node>` or
-/// `adj:<type>:in:<node>`. Edge type names carry no ':', so the type ends at
-/// the first one; nothing is allocated, since every staged operand of every
-/// commit is read through here.
-pub(crate) fn adj_parts(key: &[u8]) -> Option<(&str, Direction, NodeId)> {
-    let rest = key.strip_prefix(b"adj:")?;
-    let colon = rest.iter().position(|b| *b == b':')?;
-    let edge_type = core::str::from_utf8(&rest[..colon]).ok()?;
-    let tail = &rest[colon..];
-    let (direction, id) = match tail.strip_prefix(b":out:") {
-        Some(id) => (Direction::Outgoing, id),
-        None => (Direction::Incoming, tail.strip_prefix(b":in:")?),
+/// `adj:<type>:in:<node>`. Every staged operand of every commit is read
+/// through here, so an ordinary name is borrowed from the key.
+pub(crate) fn adj_parts(key: &[u8]) -> Option<(Cow<'_, str>, Direction, NodeId)> {
+    let (edge_type, direction, node) = split_adj_key(key)?;
+    let direction = match direction {
+        AdjDirection::Out => Direction::Outgoing,
+        AdjDirection::In => Direction::Incoming,
     };
-    let raw: [u8; 8] = id.try_into().ok()?;
-    Some((
-        edge_type,
-        direction,
-        NodeId::from_raw(u64::from_be_bytes(raw)),
-    ))
+    Some((edge_type, direction, node))
 }
 
 /// The ordered pair an adjacency member of `key` stands for.
@@ -237,21 +231,14 @@ pub(crate) fn post_posting(
     Ok(plist)
 }
 
-/// The edge type a relationship record's key names. A name holds no ':'.
-fn edgeprop_type(key: &[u8]) -> Option<&str> {
-    let rest = key.strip_prefix(b"edgeprop:")?;
-    let end = rest.iter().position(|&b| b == b':')?;
-    core::str::from_utf8(&rest[..end]).ok()
-}
-
 /// The edge types a commit's staged writes touch, each once, in the order
 /// first touched. A commit usually writes one or two types, so a short list
 /// beats a set.
 pub(crate) fn touched_types<'k>(
     staged: StagedAdj<'k>,
     staged_points: StagedPoints<'k>,
-) -> Vec<&'k str> {
-    let mut types: Vec<&str> = Vec::new();
+) -> Vec<Cow<'k, str>> {
+    let mut types: Vec<Cow<'k, str>> = Vec::new();
     for (key, _) in staged {
         if let Some((edge_type, _, _)) = adj_parts(key)
             && !types.contains(&edge_type)
@@ -264,7 +251,7 @@ pub(crate) fn touched_types<'k>(
             Partition::Adj => adj_parts(key).map(|(t, _, _)| t),
             // A record of any shape: a plain relationship's properties are
             // written under a definition as an instance is.
-            Partition::EdgeProp => edgeprop_type(key),
+            Partition::EdgeProp => edgeprop_key_type(key),
             _ => None,
         };
         if let Some(edge_type) = edge_type
@@ -288,7 +275,7 @@ fn note_posting_write(
     let Some((edge_type, direction, node)) = adj_parts(key) else {
         return Ok(());
     };
-    if !counts.profiles.contains_key(edge_type) {
+    if !counts.profiles.contains_key(&*edge_type) {
         return Ok(());
     }
     let held = committed_posting(engine, key)?;
@@ -299,7 +286,7 @@ fn note_posting_write(
     let grows = value.is_some();
     for member in held.iter().chain(written.iter()) {
         let (source, target) = pair_of(direction, node, member);
-        counts.note(edge_type, source, target, grows, true);
+        counts.note(&edge_type, source, target, grows, true);
     }
     counts.dropped.push((key.to_vec(), held));
     Ok(())
@@ -311,14 +298,14 @@ fn note_posting_write(
 /// nothing.
 pub(crate) fn plan(
     engine: &StorageEngine,
-    types: &[&str],
+    types: &[Cow<'_, str>],
     staged: StagedAdj<'_>,
     staged_points: StagedPoints<'_>,
 ) -> StorageResult<CommitCounts> {
     let mut counts = CommitCounts::default();
-    for &edge_type in types {
+    for edge_type in types {
         if let Some(profile) = load_profile(engine, edge_type)? {
-            counts.profiles.insert(edge_type.to_owned(), profile);
+            counts.profiles.insert(edge_type.to_string(), profile);
         }
     }
     if counts.profiles.is_empty() {
@@ -329,7 +316,7 @@ pub(crate) fn plan(
         let Some((edge_type, direction, node)) = adj_parts(key) else {
             continue;
         };
-        if !counts.profiles.contains_key(edge_type) {
+        if !counts.profiles.contains_key(&*edge_type) {
             continue;
         }
         let (member, grows) = match op {
@@ -337,7 +324,7 @@ pub(crate) fn plan(
             AdjOp::Remove(uid) => (*uid, false),
         };
         let (source, target) = pair_of(direction, node, member);
-        counts.note(edge_type, source, target, grows, !grows);
+        counts.note(&edge_type, source, target, grows, !grows);
     }
     for ((part, key), value) in staged_points {
         match part {
@@ -349,12 +336,12 @@ pub(crate) fn plan(
                 };
                 if counts
                     .profiles
-                    .get(edge_type)
+                    .get(&*edge_type)
                     .is_some_and(|profile| profile.discriminated)
                 {
                     // An instance written may be new or an upsert; one
                     // deleted may be the pair's last.
-                    counts.note(edge_type, source, target, value.is_some(), value.is_none());
+                    counts.note(&edge_type, source, target, value.is_some(), value.is_none());
                 }
             }
             _ => {}
@@ -879,12 +866,10 @@ pub fn rebuild(
     let (snapshot, _pin) = engine.pin_latest_snapshot();
 
     let side = match descriptor.direction {
-        Direction::Outgoing => ":out:",
-        Direction::Incoming => ":in:",
+        Direction::Outgoing => AdjDirection::Out,
+        Direction::Incoming => AdjDirection::In,
     };
-    let mut prefix = b"adj:".to_vec();
-    prefix.extend_from_slice(descriptor.edge_type.as_bytes());
-    prefix.extend_from_slice(side.as_bytes());
+    let prefix = adj_key_prefix(&descriptor.edge_type, side);
 
     let mut exact: FxHashMap<NodeId, u64> = FxHashMap::default();
     for guard in engine.snapshot_prefix_iter(&snapshot, Partition::Adj, &prefix)? {

@@ -29,7 +29,7 @@ use crate::error::StorageResult;
 pub(crate) mod edge_type;
 pub mod sought;
 
-pub use edge_type::{definition_contradiction, identity_contradiction};
+pub use edge_type::{IncomingRules, definition_contradiction, identity_contradiction};
 
 /// The attempt's own staged adjacency mutations, in the order they were
 /// staged, so the evaluation sees the post-state rather than the state before
