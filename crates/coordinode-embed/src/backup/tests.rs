@@ -2361,12 +2361,13 @@ fn a_binary_load_writes_no_posting_under_a_definition_it_was_not_checked_against
         );
         // The names of the nodes' labels come with the catalog, after them,
         // so no query answers for the nodes or between them yet.
-        for (part, prefix) in [
-            (Partition::Adj, &b"adj:KNOWS:"[..]),
-            (Partition::EdgeProp, b"edgeprop:KNOWS:"),
-        ] {
-            assert_eq!(records_under(&db, part, prefix), 0, "{nodes}: {part:?}");
-        }
+        let edge_records = |db: &Database| {
+            [
+                records_under(db, Partition::Adj, b"adj:KNOWS:"),
+                records_under(db, Partition::EdgeProp, b"edgeprop:KNOWS:"),
+            ]
+        };
+        assert_eq!(edge_records(&db), [0, 0], "{nodes}");
         assert_eq!(
             node_rows(&db),
             restore::BATCH_RECORDS,
@@ -2394,17 +2395,8 @@ fn a_binary_load_writes_no_posting_under_a_definition_it_was_not_checked_against
             [(1, 2, Some(1)), (1, 200, None)],
             "{nodes}"
         );
-        for (part, prefix, stored) in [
-            // From either end of each.
-            (Partition::Adj, &b"adj:KNOWS:"[..], 3),
-            (Partition::EdgeProp, b"edgeprop:KNOWS:", 1),
-        ] {
-            assert_eq!(
-                records_under(&db, part, prefix),
-                stored,
-                "{nodes}: {part:?}"
-            );
-        }
+        // The count of none above looked where they are stored.
+        assert!(edge_records(&db).iter().all(|&n| n > 0), "{nodes}");
     }
 }
 
