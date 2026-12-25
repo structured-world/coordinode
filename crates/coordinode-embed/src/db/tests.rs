@@ -670,16 +670,33 @@ fn a_statement_timeout_ends_an_ordinary_wait_with_no_caller_deadline() {
         "its own timeout ends it: {own:?}"
     );
 
-    // No limit of its own: only its cancel ends it.
+    // No limit of its own: only its cancel ends it, thrown once the read has
+    // been seen waiting for longer than the database's timeout.
     let cancel = CancelFlag::new();
     let thrower = cancel.clone();
+    let slept = CAUSAL_WAIT_SLEEPS.load(std::sync::atomic::Ordering::SeqCst);
     let (unlimited, took) = std::thread::scope(|scope| {
-        scope.spawn(move || {
+        let waiting_since = scope.spawn(move || {
+            let patience = Instant::now() + Duration::from_secs(20);
+            while CAUSAL_WAIT_SLEEPS.load(std::sync::atomic::Ordering::SeqCst) == slept
+                && Instant::now() < patience
+            {
+                std::thread::yield_now();
+            }
+            let since = Instant::now();
             std::thread::sleep(Duration::from_millis(400));
             thrower.cancel();
+            since
         });
-        read(&bounded(Some(StatementTimeout::Unlimited), Some(cancel)))
+        let (result, _) = read(&bounded(Some(StatementTimeout::Unlimited), Some(cancel)));
+        let ended = Instant::now();
+        let since = waiting_since.join().expect("the cancel is thrown");
+        (result, ended.saturating_duration_since(since))
     });
+    assert!(
+        CAUSAL_WAIT_SLEEPS.load(std::sync::atomic::Ordering::SeqCst) > slept,
+        "the read waited"
+    );
     assert!(
         matches!(unlimited, Err(DatabaseError::Budget(BudgetStop::Cancelled))),
         "with no limit the cancel ends it: {unlimited:?}"
