@@ -1687,6 +1687,18 @@ fn undefined_edges_dump(edge_type: &str, first: &str) -> Vec<u8> {
     undefined_edges_dump_among(&[1, 2, 200], edge_type, first)
 }
 
+/// The node records stored, whether or not a query can name their labels.
+fn node_rows(db: &Database) -> usize {
+    db.engine()
+        .snapshot_prefix_scan(
+            &db.engine().snapshot(),
+            coordinode_storage::engine::partition::Partition::Node,
+            b"node:",
+        )
+        .unwrap()
+        .len()
+}
+
 /// [`undefined_edges_dump`] of a database of the nodes `ids`.
 fn undefined_edges_dump_among(ids: &[u64], edge_type: &str, first: &str) -> Vec<u8> {
     let (source, _keep) = nodes_with_ids(ids);
@@ -2341,9 +2353,11 @@ fn a_binary_load_writes_no_posting_under_a_definition_it_was_not_checked_against
             "{nodes}"
         );
         assert_eq!(edges_of(&mut db, "KNOWS"), [], "{nodes}");
+        // The names of their labels come with the catalog, after them, so no
+        // query answers for them yet.
         assert_eq!(
-            node_count(&mut db),
-            restore::BATCH_RECORDS as i64,
+            node_rows(&db),
+            restore::BATCH_RECORDS,
             "{nodes}: the batch before the posting is in"
         );
         assert!(load_recorded(&db), "{nodes}");
@@ -2591,7 +2605,7 @@ fn a_binary_dump_lists_current_revisions_last() {
 }
 
 /// A dump whose current revision names nothing, or a body the dump does not
-/// hold, is refused before anything is written, and the target takes the
+/// hold or holds unreadable, is refused before anything is written, and the target takes the
 /// corrected dump: also a target that has the definition, whose body is none
 /// of the dump's.
 /// Bug prevented: a missing body was found once the nodes were in, and the
@@ -2671,6 +2685,18 @@ fn a_dump_missing_the_body_of_a_current_revision_leaves_the_target_as_it_was() {
             [&knows_body, &knows_pointer],
             true,
         ),
+        (
+            vec![malformed(&knows_body.0), knows_pointer.clone()],
+            "deserialization error: edge type",
+            [&knows_body, &knows_pointer],
+            false,
+        ),
+        (
+            vec![malformed(&city_body.0), city_pointer.clone()],
+            "deserialization error: label",
+            [&city_body, &city_pointer],
+            false,
+        ),
     ] {
         let with = |records: &[(Vec<u8>, Vec<u8>)]| {
             let entries: Vec<_> = records
@@ -2699,11 +2725,11 @@ fn a_dump_missing_the_body_of_a_current_revision_leaves_the_target_as_it_was() {
 
         let refused = db.restore(BackupFormat::Binary, &with(&records), &forced());
         assert!(
-            matches!(&refused, Err(restore::RestoreError::InvalidFormat(m)) if m.contains(why)),
-            "{refused:?}"
+            matches!(&refused, Err(e) if e.to_string().contains(why)),
+            "{why}: {refused:?}"
         );
         assert_eq!(db.edge_type_schemas().unwrap(), before);
-        assert_eq!(node_count(&mut db), 0, "{why}");
+        assert_eq!(node_rows(&db), 0, "{why}");
         assert!(!load_recorded(&db), "{why}");
 
         let corrected = with(&corrected.map(Clone::clone));
