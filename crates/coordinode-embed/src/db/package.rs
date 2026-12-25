@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use coordinode_core::access::PrincipalId;
 use coordinode_core::schema::definition::{
     ConstraintKind, ConstraintState, EdgeTypeSchema, LabelCandidate, LabelSchema, PropertyDef,
-    SchemaMode, encode_edge_type_current_revision_key,
+    SchemaMode,
 };
 use coordinode_core::txn::command::ActingContext;
 use coordinode_core::txn::operation::IntentDigest;
@@ -28,7 +28,6 @@ use coordinode_query::executor::constraint_plan::{
 use coordinode_query::executor::runner::{CatalogObject, ExecutionError};
 use coordinode_query::index::GenerationId;
 use coordinode_query::index::definition::PartialFilter;
-use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::transaction::Transaction;
 
 use super::catalog::{check_label_declaration, refused, resolve_edge_identity, unchanged_label};
@@ -1390,12 +1389,7 @@ fn stage_edge_type(
 ) -> Result<(Option<EdgeTypeSchema>, PublishedObject), DatabaseError> {
     resolve_edge_identity(&mut schema)?;
     let name = schema.name.clone();
-    let pointer = encode_edge_type_current_revision_key(&name);
-    // Version first, then the definition: a change landing between the two
-    // refuses this commit instead of passing under it.
-    let version = txn.record_condition(Partition::Schema, &pointer)?;
-    let current = store.load_edge_type(&name)?;
-    txn.expect_condition(Partition::Schema, &pointer, version)?;
+    let current = store.load_edge_type_for_update_txn(txn, &name)?;
     let object = |disposition, revision| PublishedObject {
         object: CatalogObject::EdgeType,
         name: name.clone(),

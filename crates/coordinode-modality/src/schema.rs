@@ -186,6 +186,13 @@ pub trait SchemaStore {
         name: &str,
     ) -> StoreResult<Option<EdgeTypeSchema>>;
 
+    /// As [`Self::load_label_for_update_txn`], for an edge type.
+    fn load_edge_type_for_update_txn(
+        &self,
+        txn: &mut Transaction,
+        name: &str,
+    ) -> StoreResult<Option<EdgeTypeSchema>>;
+
     /// Persist a label schema (body + current-revision pointer) on the
     /// transaction's write buffer; applied atomically at commit.
     fn save_label_txn(&self, txn: &mut Transaction, schema: &LabelSchema) -> StoreResult<()>;
@@ -803,14 +810,10 @@ impl<'a> LocalSchemaStore<'a> {
         key: &[u8],
         kind: &'static str,
     ) -> StoreResult<Option<u64>> {
-        let Some(bytes) = self.engine.snapshot_get(snapshot, Partition::Schema, key)? else {
-            return Ok(None);
-        };
-        let array: [u8; 8] = bytes.as_ref().try_into().map_err(|_| StoreError::Decode {
-            kind,
-            message: format!("revision pointer expected 8 bytes, got {}", bytes.len()),
-        })?;
-        Ok(Some(u64::from_be_bytes(array)))
+        self.engine
+            .snapshot_get(snapshot, Partition::Schema, key)?
+            .map(|bytes| decode_revision_pointer(kind, &bytes))
+            .transpose()
     }
 
     /// Transaction-threaded revision pointer read (tracked).
@@ -819,18 +822,27 @@ impl<'a> LocalSchemaStore<'a> {
         key: &[u8],
         kind: &'static str,
     ) -> StoreResult<Option<u64>> {
-        let Some(bytes) = txn.get(Partition::Schema, key)? else {
-            return Ok(None);
-        };
-        let array: [u8; 8] = bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| StoreError::Decode {
-                kind,
-                message: format!("revision pointer expected 8 bytes, got {}", bytes.len()),
-            })?;
-        Ok(Some(u64::from_be_bytes(array)))
+        txn.get(Partition::Schema, key)?
+            .map(|bytes| decode_revision_pointer(kind, &bytes))
+            .transpose()
     }
+}
+
+/// The revision a pointer's stored bytes name.
+fn decode_revision_pointer(kind: &'static str, bytes: &[u8]) -> StoreResult<u64> {
+    let revision = bytes.try_into().map_err(|_| StoreError::Decode {
+        kind,
+        message: format!("revision pointer expected 8 bytes, got {}", bytes.len()),
+    })?;
+    Ok(u64::from_be_bytes(revision))
+}
+
+/// The definition of edge type `name` from its stored body at `revision`.
+fn decode_edge_type_body(name: &str, revision: u64, body: &[u8]) -> StoreResult<EdgeTypeSchema> {
+    EdgeTypeSchema::from_msgpack(body).map_err(|e| StoreError::Decode {
+        kind: "edge type schema",
+        message: format!("decode failed for '{name}' rev {revision}: {e}"),
+    })
 }
 
 /// State that `txn` makes `revision` the schema of `label` (`0` removes it).
@@ -1145,12 +1157,7 @@ impl LocalSchemaStore<'_> {
                 message: format!("pointer for '{name}' references missing revision {revision}"),
             });
         };
-        EdgeTypeSchema::from_msgpack(&schema_bytes)
-            .map(Some)
-            .map_err(|e| StoreError::Decode {
-                kind: "edge type schema",
-                message: format!("decode failed for '{name}' rev {revision}: {e}"),
-            })
+        decode_edge_type_body(name, revision, &schema_bytes).map(Some)
     }
 }
 
@@ -1337,12 +1344,38 @@ impl SchemaStore for LocalSchemaStore<'_> {
                 message: format!("pointer for '{name}' references missing revision {revision}"),
             });
         };
-        EdgeTypeSchema::from_msgpack(&schema_bytes)
-            .map(Some)
-            .map_err(|e| StoreError::Decode {
-                kind: "edge type schema",
-                message: format!("decode failed for '{name}' rev {revision}: {e}"),
-            })
+        decode_edge_type_body(name, revision, &schema_bytes).map(Some)
+    }
+
+    fn load_edge_type_for_update_txn(
+        &self,
+        txn: &mut Transaction,
+        name: &str,
+    ) -> StoreResult<Option<EdgeTypeSchema>> {
+        const POINTER: &str = "edge type revision pointer";
+        let pointer_key = encode_edge_type_current_revision_key(name);
+        // The latest pointer with its version, as for a label: a view would
+        // give the definition before one already committed.
+        let read = self
+            .engine
+            .get_conditioned(Partition::Schema, &pointer_key)?;
+        let version = read.as_ref().map(|(_, version)| *version);
+        txn.expect_condition(Partition::Schema, &pointer_key, version)?;
+        let Some((pointer, _)) = read else {
+            return Ok(None);
+        };
+        let revision = decode_revision_pointer(POINTER, &pointer)?;
+        let schema_key = encode_edge_type_schema_key(name, revision);
+        if let Some(body) = self.engine.get(Partition::Schema, &schema_key)? {
+            return decode_edge_type_body(name, revision, &body).map(Some);
+        }
+        // A view holds only commits applied whole.
+        let (view, _pin) = self.pin_catalog_view();
+        if self.load_revision_pointer(&view, &pointer_key, POINTER)? == Some(revision) {
+            // Applied since the body was looked for, or damaged.
+            return self.load_edge_type_at(view, name);
+        }
+        Err(coordinode_storage::error::StorageError::Conflict.into())
     }
 
     fn save_label_txn(&self, txn: &mut Transaction, schema: &LabelSchema) -> StoreResult<()> {
