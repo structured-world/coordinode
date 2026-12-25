@@ -254,9 +254,15 @@ fn a_constraint_activated_later_is_answered_by_its_activation() {
             ..Default::default()
         };
         let engine = db.engine_shared();
-        let (admitted, admission) = channel::<u64>();
+        let (admitted, admission) = channel::<(u64, u64)>();
         let (end, ended) = channel::<()>();
         *coordinode_query::index::lifecycle::AFTER_PROOF.lock() = Some(Box::new(move || {
+            // Read before the proof goes on: its activation changes the label
+            // again.
+            let published = coordinode_modality::LocalSchemaStore::new(&engine)
+                .label_changed_at("Note")
+                .expect("read")
+                .expect("published before its proof");
             let (up, is_up) = channel::<()>();
             std::thread::spawn(move || {
                 let oracle = engine.oracle().expect("oracle");
@@ -264,7 +270,7 @@ fn a_constraint_activated_later_is_answered_by_its_activation() {
                     .pending_commits()
                     .admit_allocated(|| oracle.next().as_raw(), Vec::new(), Vec::new(), None)
                     .expect("hold a commit in flight");
-                admitted.send(at).expect("the test takes it");
+                admitted.send((published, at)).expect("the test takes it");
                 up.send(()).expect("the proof waits for it");
                 // A test that failed ends it too.
                 ended.recv().unwrap_or_default();
@@ -277,25 +283,19 @@ fn a_constraint_activated_later_is_answered_by_its_activation() {
         let ((published, held_at), waited, answered) = std::thread::scope(|scope| {
             let defining =
                 scope.spawn(|| db.execute_cypher_shared_with(define, None, None, &options));
-            let held_at = admission.recv().expect("the proof ran");
-            let published = coordinode_modality::LocalSchemaStore::new(&db.engine_shared())
-                .label_changed_at("Note")
-                .expect("read")
-                .expect("published before its proof");
+            let times = admission.recv().expect("the proof ran");
             let waited = sleeps_in_a_wait(&defining, asleep);
             end.send(()).expect("the holder waits");
-            (
-                (published, held_at),
-                waited,
-                defining.join().expect("the caller's thread"),
-            )
+            (times, waited, defining.join().expect("the caller's thread"))
         });
         let stats = answered.expect(define).write_stats;
         let awaits = waits_for == coordinode_core::txn::read_concern::Readiness::Await;
         assert_eq!(waited, awaits, "{waits_for:?}");
         let activated = stats.in_force_ts.expect("in force");
-        assert!(activated > held_at, "{stats:?}");
-        assert!(published < held_at, "published at {published}, {held_at}");
+        assert!(
+            0 < published && published < held_at && held_at < activated,
+            "published at {published}, held at {held_at}: {stats:?}"
+        );
         assert_eq!(
             stats.commit_ts, None,
             "the catalog commits the constraint, the statement nothing"
