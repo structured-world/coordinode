@@ -12,8 +12,10 @@
 use coordinode_core::graph::node::NodeId;
 use coordinode_core::graph::types::Value;
 use coordinode_core::index::encoding::{encode_entry_key, encode_tuple};
+use coordinode_core::txn::read_concern::{ReadConcern, ReadConcernLevel};
 use coordinode_embed::Database;
 use coordinode_modality::index::{IndexStore, LocalIndexStore};
+use coordinode_query::executor::Row;
 use coordinode_query::index::{CheckOutcome, CheckStatus, IndexSelector, Integrity};
 use coordinode_storage::engine::partition::Partition;
 
@@ -28,11 +30,22 @@ fn open_db() -> (Database, tempfile::TempDir) {
 /// The id of the one `:U` node whose email is `email`, read without any
 /// index: a scan of the label.
 fn id_of(db: &mut Database, email: &str) -> i64 {
-    let rows = db
-        .execute_cypher(&format!(
-            "MATCH (u:U) WHERE u.email + '' = '{email}' RETURN id(u) AS id"
-        ))
-        .expect("scan");
+    let rows = db.execute_cypher(&scan_for(email)).expect("scan");
+    one_id(&rows, email)
+}
+
+/// [`id_of`] in a view holding the commit at `after_ts`.
+fn id_of_after(db: &mut Database, email: &str, after_ts: u64) -> i64 {
+    one_id(&read_after(db, &scan_for(email), after_ts), email)
+}
+
+/// A read of the ids holding `email` that no index answers.
+fn scan_for(email: &str) -> String {
+    format!("MATCH (u:U) WHERE u.email + '' = '{email}' RETURN id(u) AS id")
+}
+
+/// The id in the one row of `rows`, the nodes holding `email`.
+fn one_id(rows: &[Row], email: &str) -> i64 {
     assert_eq!(rows.len(), 1, "one node holds {email}");
     match rows[0].get("id") {
         Some(Value::Int(id)) => *id,
@@ -40,13 +53,47 @@ fn id_of(db: &mut Database, email: &str) -> i64 {
     }
 }
 
+/// Run the write `statement`; the timestamp it committed at.
+fn commit(db: &mut Database, statement: &str) -> u64 {
+    let written = db
+        .execute_cypher_full(statement, None, None, None, None)
+        .expect(statement);
+    written.write_stats.commit_ts.expect("the write committed")
+}
+
+/// Read `query` in a view holding the commit at `after_ts`. A read that
+/// names no bound may answer from below a commit still landing beside it, as
+/// the one recording a disagreement found by an earlier lookup is, and so
+/// from before a write stamped after that one.
+fn read_after(db: &mut Database, query: &str, after_ts: u64) -> Vec<Row> {
+    let bounded = ReadConcern {
+        level: ReadConcernLevel::Majority,
+        after_ts: Some(after_ts),
+        ..ReadConcern::default()
+    };
+    db.execute_cypher_full(query, None, None, Some(bounded), None)
+        .expect(query)
+        .rows
+}
+
 /// The ids of the `:U` nodes the indexed equality on `email` finds.
 fn found(db: &mut Database, email: &str) -> Vec<i64> {
-    let mut ids: Vec<i64> = db
-        .execute_cypher(&format!(
-            "MATCH (u:U {{email: '{email}'}}) RETURN id(u) AS id"
-        ))
-        .expect("lookup")
+    ids(&db.execute_cypher(&lookup_of(email)).expect("lookup"))
+}
+
+/// [`found`] in a view holding the commit at `after_ts`.
+fn found_after(db: &mut Database, email: &str, after_ts: u64) -> Vec<i64> {
+    ids(&read_after(db, &lookup_of(email), after_ts))
+}
+
+/// The indexed equality on `email`.
+fn lookup_of(email: &str) -> String {
+    format!("MATCH (u:U {{email: '{email}'}}) RETURN id(u) AS id")
+}
+
+/// The ids in `rows`, sorted.
+fn ids(rows: &[Row]) -> Vec<i64> {
+    let mut ids: Vec<i64> = rows
         .iter()
         .map(|row| match row.get("id") {
             Some(Value::Int(id)) => *id,
@@ -150,10 +197,10 @@ fn a_value_whose_entry_names_a_node_that_never_held_it_can_be_taken() {
     db.execute_cypher("MATCH (u:U) WHERE u.email + '' = 'a@x' SET u.email = 'moved@x'")
         .expect("move a@x away");
 
-    db.execute_cypher("CREATE (:U {email: 'a@x'})")
-        .expect("a@x is free");
-    let taker = id_of(&mut db, "a@x");
-    assert_eq!(found(&mut db, "a@x"), vec![taker]);
+    // a@x is free.
+    let taken = commit(&mut db, "CREATE (:U {email: 'a@x'})");
+    let taker = id_of_after(&mut db, "a@x", taken);
+    assert_eq!(found_after(&mut db, "a@x", taken), vec![taker]);
 }
 
 /// A MERGE on a misattributed value matches the node that holds it, as the
@@ -170,11 +217,12 @@ fn a_merge_on_a_misattributed_value_matches_the_real_holder() {
     let wrong = id_of(&mut db, "z@x");
     misattribute(&db, "u_email", "a@x", wrong);
 
-    db.execute_cypher("MERGE (u:U {email: 'a@x'}) SET u.n = 2")
-        .expect("merge");
-    let rows = db
-        .execute_cypher("MATCH (u:U) WHERE u.email + '' = 'a@x' RETURN id(u) AS id, u.n AS n")
-        .expect("scan");
+    let merged = commit(&mut db, "MERGE (u:U {email: 'a@x'}) SET u.n = 2");
+    let rows = read_after(
+        &mut db,
+        "MATCH (u:U) WHERE u.email + '' = 'a@x' RETURN id(u) AS id, u.n AS n",
+        merged,
+    );
     assert_eq!(rows.len(), 1, "the merge created no second holder");
     assert_eq!(rows[0].get("id"), Some(&Value::Int(owner)));
     assert_eq!(rows[0].get("n"), Some(&Value::Int(2)));
