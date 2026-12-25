@@ -1714,30 +1714,42 @@ fn a_binary_dump_is_held_to_the_definitions_of_the_target() {
         &|s| s.add_property(PropertyDef::new("c", PropertyType::String).not_null());
     let temporal: &dyn Fn(&mut EdgeTypeSchema) = &|s| s.set_temporal(true);
 
-    for (definition, first, broken) in [
-        (defined("KNOWS", required, None), "{}", Some("1 -> 2")),
+    let cases: [(EdgeTypeSchema, &str, Option<&[&str]>); 10] = [
+        (
+            defined("KNOWS", required, None),
+            "{}",
+            Some(&["node:1 -> node:2:", "NOT NULL violation: 'w'"]),
+        ),
         (
             defined("KNOWS", required, None),
             r#"{"w":1}"#,
-            Some("1 -> 200"),
+            Some(&["node:1 -> node:200:", "NOT NULL violation: 'w'"]),
         ),
         (
             defined("KNOWS", required, None),
             r#"{"w":"x"}"#,
-            Some("1 -> 2"),
+            Some(&["node:1 -> node:2:", "type mismatch for 'w'"]),
         ),
         (
             defined("KNOWS", optional, None),
             r#"{"w":"x"}"#,
-            Some("1 -> 2"),
+            Some(&["node:1 -> node:2:", "type mismatch for 'w'"]),
         ),
-        (defined("KNOWS", by_c, Some("c")), "{}", Some("identifies")),
+        (
+            defined("KNOWS", by_c, Some("c")),
+            "{}",
+            Some(&["node:1 -> node:2:", "identifies relationships"]),
+        ),
         (
             defined("KNOWS", by_c, Some("c")),
             r#"{"c":"x"}"#,
-            Some("identifies"),
+            Some(&["node:1 -> node:2:", "identifies relationships"]),
         ),
-        (defined("KNOWS", temporal, None), "{}", Some("identifies")),
+        (
+            defined("KNOWS", temporal, None),
+            "{}",
+            Some(&["node:1 -> node:2:", "identifies relationships"]),
+        ),
         // What a definition admits, and what it says nothing of.
         (
             defined("KNOWS", optional, None),
@@ -1746,7 +1758,8 @@ fn a_binary_dump_is_held_to_the_definitions_of_the_target() {
         ),
         (defined("KNOWS:CLOSE", required, None), "{}", None),
         (defined("KNOW", by_c, Some("c")), "{}", None),
-    ] {
+    ];
+    for (definition, first, broken) in cases {
         let what = format!("{} {first} {:?}", definition.name, definition.properties);
         let input = undefined_edges_dump("KNOWS", first);
         let dir = tempfile::tempdir().unwrap();
@@ -1758,7 +1771,8 @@ fn a_binary_dump_is_held_to_the_definitions_of_the_target() {
             Some(broken) => {
                 assert!(
                     matches!(&outcome, Err(restore::RestoreError::SchemaMismatch(m))
-                        if m.contains("'KNOWS'") && m.contains(broken)),
+                        if m.contains("edge type 'KNOWS'")
+                            && broken.iter().all(|part| m.contains(part))),
                     "{what}: {outcome:?}"
                 );
                 assert_eq!((node_count(&mut db), edges.len()), (0, 0), "{what}");
