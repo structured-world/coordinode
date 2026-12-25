@@ -8,7 +8,7 @@
 //! load a crash interrupted instead of refusing it as its own collision.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Read};
 
 use coordinode_core::graph::edge::{
@@ -21,6 +21,7 @@ use coordinode_core::graph::node::{
     encode_node_key,
 };
 use coordinode_core::graph::types::Value;
+use coordinode_core::schema::definition::{LabelSchema, SchemaMode, TEMPORAL_ENGINE_FIELDS};
 use coordinode_core::txn::timestamp::TimestampOracle;
 use coordinode_modality::edge::{EdgeStore, LocalEdgeStore};
 use coordinode_storage::engine::core::StorageEngine;
@@ -538,6 +539,22 @@ struct Load<'t, 'a> {
     staged_records: usize,
     /// The relationship types the write pass made known.
     known_types: HashSet<String>,
+    /// The definitions the nodes of the batch are written under.
+    definitions: Definitions,
+}
+
+/// Label definitions as a batch read them, by name.
+type Definitions = HashMap<String, Option<LabelSchema>>;
+
+/// A node of a text format.
+struct TextNode {
+    shard_id: u16,
+    id: u64,
+    /// The instant a version of a temporal node is stored under.
+    valid_from: Option<i64>,
+    /// Its labels, its type first.
+    labels: Vec<String>,
+    props: Vec<(String, Value)>,
 }
 
 impl<'t, 'a> Load<'t, 'a> {
@@ -549,6 +566,7 @@ impl<'t, 'a> Load<'t, 'a> {
             staged: None,
             staged_records: 0,
             known_types: HashSet::new(),
+            definitions: Definitions::new(),
         }
     }
 
@@ -560,6 +578,7 @@ impl<'t, 'a> Load<'t, 'a> {
             staged: None,
             staged_records: 0,
             known_types: HashSet::new(),
+            definitions: Definitions::new(),
         }
     }
 
@@ -573,6 +592,8 @@ impl<'t, 'a> Load<'t, 'a> {
         &mut self,
         write: impl FnOnce(&RestoreTarget<'a>, &mut Transaction<'a>) -> Result<(), RestoreError>,
     ) -> Result<(), RestoreError> {
+        // The record can be a definition.
+        self.definitions.clear();
         let target = self.target;
         let txn = self.staged.get_or_insert_with(|| target.begin());
         write(target, txn)?;
@@ -674,20 +695,19 @@ impl<'t, 'a> Load<'t, 'a> {
 
     /// A node of a text format: checked in the survey, written in the write
     /// pass.
-    fn node(
-        &mut self,
-        shard_id: u16,
-        id: u64,
-        write: impl FnOnce(&RestoreTarget<'a>, &mut Transaction<'a>) -> Result<(), RestoreError>,
-    ) -> Result<(), RestoreError> {
-        let node_id = NodeId::from_raw(id);
-        if self.writes() {
-            self.stage(write)?;
-            self.stats.nodes += 1;
-            Ok(())
-        } else {
-            self.check_node(shard_id, node_id)
+    fn node(&mut self, node: TextNode) -> Result<(), RestoreError> {
+        if !self.writes() {
+            return self.check_node(node.shard_id, NodeId::from_raw(node.id));
         }
+        let mut definitions = std::mem::take(&mut self.definitions);
+        self.stage(|target, txn| write_node(target, txn, &mut definitions, node))?;
+        // Each commit answers for the definitions it was written under, so
+        // the next batch reads its own.
+        if self.staged.is_some() {
+            self.definitions = definitions;
+        }
+        self.stats.nodes += 1;
+        Ok(())
     }
 
     /// An edge of `edge_type`: written in the write pass only, its type made
@@ -1125,8 +1145,12 @@ fn restore_json<R: BufRead>(
                     })?),
                 };
                 let props = json_props(&obj)?;
-                load.node(shard_id, id, |t, txn| {
-                    write_node(t, txn, shard_id, id, valid_from, labels, props)
+                load.node(TextNode {
+                    shard_id,
+                    id,
+                    valid_from,
+                    labels,
+                    props,
                 })?;
             }
             "edge" => {
@@ -1391,9 +1415,7 @@ fn restore_apoc_json<R: BufRead>(
                     kept.insert(id);
                 }
                 let props = obj.get("properties").and_then(|v| v.as_object());
-                load.node(shard_id, id, |t, txn| {
-                    write_node_record(t, txn, shard_id, id, labels, props)
-                })?;
+                load.node(imported_node(shard_id, id, labels, props))?;
             }
             Some("relationship") => {
                 let source = apoc_id(
@@ -1450,25 +1472,20 @@ fn field_ids(fields: &dyn FieldRegistrar, names: &[&str]) -> Result<Vec<u32>, Re
         .map_err(|e| RestoreError::Storage(e.to_string()))
 }
 
-/// Stage one node of an import (labels + properties) in `txn`, registering its
-/// property names first.
-fn write_node_record(
-    target: &RestoreTarget<'_>,
-    txn: &mut Transaction<'_>,
+/// A node of an import.
+fn imported_node(
     shard_id: u16,
     id: u64,
     labels: Vec<String>,
     props: Option<&serde_json::Map<String, serde_json::Value>>,
-) -> Result<(), RestoreError> {
-    write_node(
-        target,
-        txn,
+) -> TextNode {
+    TextNode {
         shard_id,
         id,
-        None,
+        valid_from: None,
         labels,
-        imported_props(props),
-    )
+        props: imported_props(props),
+    }
 }
 
 /// The properties of a line of a `json` dump. Read in both passes: the survey
@@ -1494,17 +1511,22 @@ fn imported_props(
 }
 
 /// Stage a single fully-built node record in `txn`, the batch it commits
-/// with. Shared by every text restore path. A `valid_from` makes it the
-/// version of a temporal node stored under that instant.
+/// with, registering the names it stores under an id first. Shared by every
+/// text restore path. A `valid_from` makes it the version of a temporal node
+/// stored under that instant.
 fn write_node(
     target: &RestoreTarget<'_>,
     txn: &mut Transaction<'_>,
-    shard_id: u16,
-    id: u64,
-    valid_from: Option<i64>,
-    labels: Vec<String>,
-    props: Vec<(String, Value)>,
+    definitions: &mut Definitions,
+    node: TextNode,
 ) -> Result<(), RestoreError> {
+    let TextNode {
+        shard_id,
+        id,
+        valid_from,
+        labels,
+        props,
+    } = node;
     use coordinode_core::graph::node::NodeRecord;
     use coordinode_modality::{LocalNodeStore, LocalSchemaStore, NodeStore as _, SchemaStore as _};
 
@@ -1524,6 +1546,33 @@ fn write_node(
         auxiliary.sort_unstable();
     }
     let mut record = NodeRecord::with_labels(ids);
+    // The definition of the node's type, as the restored catalog has it.
+    let definition = match labels.first() {
+        Some(name) => {
+            if !definitions.contains_key(name) {
+                let read = store
+                    .load_label_txn(txn, name)
+                    .map_err(|e| RestoreError::Storage(e.to_string()))?;
+                definitions.insert(name.clone(), read);
+            }
+            definitions.get(name).and_then(Option::as_ref)
+        }
+        None => None,
+    };
+    // A VALIDATED label keeps by name what it does not declare; the bounds
+    // and marks of a version are read by their ids.
+    let by_name = |name: &str| {
+        definition
+            .is_some_and(|d| d.mode == SchemaMode::Validated && d.get_property(name).is_none())
+            && !(valid_from.is_some()
+                && (matches!(name, "valid_from" | "valid_to")
+                    || TEMPORAL_ENGINE_FIELDS.contains(&name)))
+    };
+    let (undeclared, props): (Vec<_>, Vec<_>) =
+        props.into_iter().partition(|(name, _)| by_name(name));
+    for (name, value) in undeclared {
+        record.set_extra(name, value);
+    }
     let names: Vec<&str> = props.iter().map(|(n, _)| n.as_str()).collect();
     let ids = field_ids(target.fields, &names)?;
     // The field ids of the version's valid end and deletion mark, by the
@@ -1549,16 +1598,10 @@ fn write_node(
         Some(valid_from) => {
             let bounds =
                 coordinode_core::graph::node::VersionBounds::of(&record, valid_to, deleted);
-            // The version's history goes to the layout of its type, as the
-            // restored catalog declares it.
-            let layout = match labels.first() {
-                Some(type_name) => store
-                    .load_label_txn(txn, type_name)
-                    .map_err(|e| RestoreError::Storage(e.to_string()))?
-                    .map(|schema| schema.history_layout())
-                    .unwrap_or_default(),
-                None => Default::default(),
-            };
+            // The version's history goes to the layout of its type.
+            let layout = definition
+                .map(LabelSchema::history_layout)
+                .unwrap_or_default();
             LocalNodeStore
                 .put_temporal(
                     txn,
@@ -1748,8 +1791,12 @@ fn restore_cypher<R: BufRead>(
             })?;
         } else {
             let (id, labels, props) = parse_cypher_node(body)?;
-            load.node(shard_id, id, |t, txn| {
-                write_node(t, txn, shard_id, id, valid_from, labels, props)
+            load.node(TextNode {
+                shard_id,
+                id,
+                valid_from,
+                labels,
+                props,
             })?;
         }
     }
@@ -2113,9 +2160,7 @@ fn apply_apoc_unwind(
                 .and_then(|v| v.as_u64())
                 .ok_or_else(|| RestoreError::InvalidFormat("UNWIND node row missing _id".into()))?;
             let props = row.get("properties").and_then(|v| v.as_object());
-            load.node(shard_id, id, |t, txn| {
-                write_node_record(t, txn, shard_id, id, labels.clone(), props)
-            })?;
+            load.node(imported_node(shard_id, id, labels.clone(), props))?;
         }
     }
     Ok(())
@@ -2158,9 +2203,7 @@ fn apply_apoc_plain_node(
                     .into(),
             )
         })?;
-    load.node(shard_id, id, |t, txn| {
-        write_node_record(t, txn, shard_id, id, labels, Some(&obj))
-    })
+    load.node(imported_node(shard_id, id, labels, Some(&obj)))
 }
 
 /// Apply a plain `MATCH (a{id:X}), (b{id:Y}) CREATE (a)-[:T {props}]->(b);`.
@@ -2696,9 +2739,12 @@ fn restore_hetio_json<R: BufRead>(
             props.insert("name".to_string(), name.clone());
         }
         props.insert("identifier".to_string(), n.identifier.clone());
-        load.node(shard_id, id, |t, txn| {
-            write_node_record(t, txn, shard_id, id, vec![n.kind.clone()], Some(&props))
-        })?;
+        load.node(imported_node(
+            shard_id,
+            id,
+            vec![n.kind.clone()],
+            Some(&props),
+        ))?;
     }
 
     for e in &doc.edges {

@@ -1458,7 +1458,9 @@ type and every version of a temporal node under its own discriminator or
   (`apoc-json`, `apoc-cypher`, `hetio-json`) read every map as a map. In a
   `cypher` dump a label, type or property that is no plain identifier stands
   in backticks; a name with a line break fails that export, and `json` or
-  `binary` holds it.
+  `binary` holds it. The properties a `VALIDATED` label does not declare are
+  dumped like the others, and stay undeclared where the target declares the
+  label the same way.
 - **Indexes cover the restored data when the restore returns.** Every B-tree,
   vector and full-text index is built from the loaded nodes as the last step of
   the restore. Restored data that breaks a unique index the target declared is

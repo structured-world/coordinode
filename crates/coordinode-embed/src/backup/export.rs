@@ -187,7 +187,7 @@ pub fn export_json<W: Write>(
         let record = NodeRecord::from_msgpack(value_bytes)
             .map_err(|e| ExportError::Serialization(e.to_string()))?;
 
-        let props = resolve_properties(&record.props, interner)?;
+        let props = node_properties(&record, interner)?;
         let labels = name_labels(&label_names, node_id, &record.labels)?;
 
         let mut json = serde_json::json!({
@@ -381,7 +381,7 @@ pub fn export_cypher<W: Write>(
         let record = NodeRecord::from_msgpack(value_bytes)
             .map_err(|e| ExportError::Serialization(e.to_string()))?;
 
-        let props = resolve_properties(&record.props, interner)?;
+        let props = node_properties(&record, interner)?;
         let labels = name_labels(&label_names, node_id, &record.labels)?
             .into_iter()
             .map(cypher_name)
@@ -655,6 +655,22 @@ fn resolve_properties(
             ExportError::Serialization(format!("stored field id {field_id} has no binding"))
         })?;
         map.insert(name.to_string(), text_value::encode(value));
+    }
+    Ok(map)
+}
+
+/// The properties of `record` by name, with those its VALIDATED label does
+/// not declare, which it keeps by name.
+fn node_properties(
+    record: &NodeRecord,
+    interner: &FieldInterner,
+) -> Result<serde_json::Map<String, serde_json::Value>, ExportError> {
+    let mut map = resolve_properties(&record.props, interner)?;
+    for (name, value) in record.extra.iter().flatten() {
+        // One held in both places is read by its id.
+        if !map.contains_key(name) {
+            map.insert(name.clone(), text_value::encode(value));
+        }
     }
     Ok(map)
 }
