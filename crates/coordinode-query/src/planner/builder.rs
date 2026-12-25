@@ -3970,7 +3970,10 @@ impl<'a> ProjectionOutputs<'a> {
 
 /// Call `f` on each direct child expression of `expr` that is evaluated in
 /// the same scope (local binders and subqueries are the caller's).
-fn for_each_child(expr: &crate::plan::expr::Expr, mut f: impl FnMut(&crate::plan::expr::Expr)) {
+pub(crate) fn for_each_child(
+    expr: &crate::plan::expr::Expr,
+    mut f: impl FnMut(&crate::plan::expr::Expr),
+) {
     use crate::plan::expr::{Expr as PExpr, MapProjItem};
     match expr {
         PExpr::Property { base, .. } => f(base),
@@ -4225,7 +4228,7 @@ fn substitute_aliases(
 /// Whether evaluating `expr` again over the same row gives the value the
 /// projection gave: no subquery (the sort evaluates without storage) and no
 /// function returning a new value per call.
-fn repeatable(expr: &crate::plan::expr::Expr) -> bool {
+pub(crate) fn repeatable(expr: &crate::plan::expr::Expr) -> bool {
     use crate::plan::expr::Expr as PExpr;
     match expr {
         PExpr::ExistsSubplan(_)

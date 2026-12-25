@@ -537,8 +537,9 @@ struct StatementRun<'r> {
     /// The causal bound the view must hold; `None` when there is none to
     /// check.
     causal_after_ts: Option<u64>,
-    /// A refusal at commit for contention runs the statement again.
-    reexecutable: bool,
+    /// A refusal at commit for contention runs the statement again. Cleared
+    /// by an attempt that left rows behind its refused commit.
+    reexecutable: std::cell::Cell<bool>,
     /// The statement runs as a first step, which can stop.
     first_step: bool,
     /// One that must wait for this member to apply the terms before its own
@@ -555,8 +556,8 @@ enum RunAgain {
     /// From one chosen once an entry of this term, the one this member leads
     /// in, applied here.
     AppliedTerm(u64),
-    /// From one that holds the commit of this node, which the attempt looked
-    /// for and did not see.
+    /// From one that holds the commit at this node of a match the attempt
+    /// looked for and did not see.
     HoldingCommit {
         node: coordinode_core::graph::node::NodeId,
         commit_ts: u64,
@@ -4498,7 +4499,7 @@ impl Database {
             build_wait: hinted_build_wait,
             text_searches,
             causal_after_ts,
-            reexecutable,
+            reexecutable: std::cell::Cell::new(reexecutable),
             first_step,
             waits_at_caller: matches!(
                 hand_back,
@@ -4725,7 +4726,7 @@ impl Database {
                 Err(DatabaseError::TransactionConflict {
                     transaction: None,
                     message: reason,
-                }) if run.reexecutable && attempt < self.autocommit_attempts.get() => {
+                }) if run.reexecutable.get() && attempt < self.autocommit_attempts.get() => {
                     #[cfg(feature = "stage-timing")]
                     let retrying = Instant::now();
                     tracing::debug!(attempt, %reason, "auto-commit statement refused at commit; running it again");
@@ -4742,12 +4743,12 @@ impl Database {
                     if attempt >= self.autocommit_attempts.get()
                         || !self.await_view_holding(commit_ts, run.session)?
                     {
-                        return Err(ExecutionError::SoughtNodeCommitted { node, commit_ts }.into());
+                        return Err(ExecutionError::SoughtMatchCommitted { node, commit_ts }.into());
                     }
                     tracing::debug!(
                         attempt,
                         commit_ts,
-                        "auto-commit statement runs again to find a node committed past its view"
+                        "auto-commit statement runs again to find a match committed past its view"
                     );
                     // Later than the one before: the view held that one.
                     unseen = Some((node, commit_ts));
@@ -5030,7 +5031,7 @@ impl Database {
                 // within the statement's time: refused by it, the statement
                 // would only run again to meet it. What that commit wrote is
                 // still checked at the commit.
-                if run.reexecutable {
+                if run.reexecutable.get() {
                     txn.wait_in_turn_for_overlapping_commits(UNLIMITED_WAIT);
                 }
                 (txn, None)
@@ -5287,6 +5288,9 @@ impl Database {
         } else {
             execute(plan, &mut ctx)
         };
+        if ran.is_err() && ctx.txn.has_landed_rows() {
+            run.reexecutable.set(false);
+        }
         let results = match ran {
             Err(ExecutionError::Suspended) => {
                 use coordinode_query::executor::catalog_wait::CatalogWait;
@@ -5343,11 +5347,14 @@ impl Database {
             // Only while the term is still to apply: an attempt it overtook
             // is refused as any contention, and runs again under that limit.
             Err(ExecutionError::LeadershipChanged { term })
-                if run.reexecutable && self.engine.pending_commits().applied_term() < term =>
+                if run.reexecutable.get()
+                    && self.engine.pending_commits().applied_term() < term =>
             {
                 return Ok(ControlFlow::Continue(RunAgain::AppliedTerm(term)));
             }
-            Err(ExecutionError::SoughtNodeCommitted { node, commit_ts }) if run.reexecutable => {
+            Err(ExecutionError::SoughtMatchCommitted { node, commit_ts })
+                if run.reexecutable.get() =>
+            {
                 return Ok(ControlFlow::Continue(RunAgain::HoldingCommit {
                     node,
                     commit_ts,

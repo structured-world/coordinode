@@ -1800,7 +1800,7 @@ fn edge_property_target(key: Cow<'_, [u8]>, instance: bool) -> Target<'_> {
 
 /// The members an adjacency operand adds (`true`) or removes (`false`), in
 /// order, read in place.
-enum AdjMembers<'o> {
+pub(crate) enum AdjMembers<'o> {
     One(Option<(bool, u64)>),
     Added(core::slice::Iter<'o, [u8; 8]>),
 }
@@ -1845,7 +1845,7 @@ impl Iterator for AdjMembers<'_> {
 
 impl ExactSizeIterator for AdjMembers<'_> {}
 
-fn adj_operand(operand: &[u8]) -> Result<AdjMembers<'_>, ProjectionError> {
+pub(crate) fn adj_operand(operand: &[u8]) -> Result<AdjMembers<'_>, ProjectionError> {
     let bad = || ProjectionError::Malformed("an adjacency operand of no known shape".into());
     let uid = |bytes: &[u8]| -> Result<u64, ProjectionError> {
         Ok(u64::from_be_bytes(bytes.try_into().map_err(|_| bad())?))

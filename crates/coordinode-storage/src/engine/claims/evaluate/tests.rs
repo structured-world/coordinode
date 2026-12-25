@@ -76,7 +76,7 @@ fn counted(
 
 /// Publish the definition of `name`, discriminated by a string `context`
 /// when `discriminated`, temporal when `temporal`, at revision 1.
-fn define(engine: &StorageEngine, name: &str, discriminated: bool, temporal: bool) {
+pub(super) fn define(engine: &StorageEngine, name: &str, discriminated: bool, temporal: bool) {
     use coordinode_core::schema::definition::{
         EdgeTypeSchema, PropertyDef, PropertyType, encode_edge_type_current_revision_key,
         encode_edge_type_schema_key,

@@ -1315,7 +1315,7 @@ impl Database {
                 message: detail,
             },
             e @ (CommitError::LeadershipChanged { .. }
-            | CommitError::SoughtNodeCommitted { .. }) => DatabaseError::TransactionConflict {
+            | CommitError::SoughtMatchCommitted { .. }) => DatabaseError::TransactionConflict {
                 transaction: Some(id),
                 message: e.to_string(),
             },

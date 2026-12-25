@@ -1,13 +1,21 @@
 use std::collections::BTreeMap;
 
+use coordinode_core::budget::{BudgetStop, CancelFlag};
+use coordinode_core::graph::edge::{
+    encode_adj_key_forward, encode_adj_key_reverse, encode_discriminated_edgeprop_key,
+    encode_edge_props, encode_edgeprop_key,
+};
 use coordinode_core::graph::intern::{encode_field_id, field_id_key, field_name_key};
 use coordinode_core::index::encoding::{encode_entry_key, encode_tuple};
 use coordinode_core::index::identity::GenerationId;
+use coordinode_core::txn::sought::{Crossing, SoughtHop, SoughtPath, SoughtRelationship};
 use tempfile::TempDir;
 
 use super::*;
 use crate::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
+use crate::engine::merge::{encode_add, encode_add_batch, encode_remove};
 use crate::engine::test_labels::bind;
+use crate::error::StorageError;
 
 const DEFINITION: &[u8] = b"schema:idx:00000001";
 
@@ -63,9 +71,19 @@ fn put(engine: &StorageEngine, id: u64, record: &NodeRecord) {
         .expect("node");
 }
 
+/// The match of the nodes `sought` committed since `view`.
+fn found(
+    engine: &StorageEngine,
+    sought: &[SoughtNode],
+    view: lsm_tree::SeqNo,
+) -> StorageResult<Option<UnseenMatch>> {
+    let sought: Vec<SoughtMatch> = sought.iter().cloned().map(SoughtMatch::Node).collect();
+    committed_since(engine, &sought, view, &BTreeMap::new(), None)
+}
+
 /// The id of the node of `sought` committed since `view`.
 fn unseen(engine: &StorageEngine, sought: &[SoughtNode], view: lsm_tree::SeqNo) -> Option<u64> {
-    committed_since(engine, sought, (view, view), &BTreeMap::new())
+    found(engine, sought, view)
         .expect("decide")
         .map(|unseen| unseen.node.as_raw())
 }
@@ -144,7 +162,7 @@ fn the_latest_unseen_commit_is_named() {
         pattern(&["User"], &[("email", text("a"))]),
         pattern(&["User"], &[("email", text("b"))]),
     ];
-    let found = committed_since(&engine, &sought, (view, view), &BTreeMap::new())
+    let found = found(&engine, &sought, view)
         .expect("decide")
         .expect("both are unseen");
     assert_eq!(found.node, NodeId::from_raw(3));
@@ -153,39 +171,434 @@ fn the_latest_unseen_commit_is_named() {
     assert_eq!(unseen(&engine, &sought, found.commit_ts + 1), None);
 }
 
-/// At an end of a path a node that was one of the pattern in the view tells
-/// nothing by being written again, whether an index answers or not. One that
-/// became one of the pattern since does, and so does one written by a commit
-/// the view may have missed.
-#[test]
-fn a_node_seen_at_an_end_of_a_path_is_not_unseen() {
-    let (engine, _dir) = engine();
-    let end = || pattern(&["User"], &[("email", text("a"))]).at_end_of_path();
-    let both = [end(), indexed(end())];
-    let before = engine.snapshot();
-    index(&engine, 1, &text("a"));
-    write(&engine, 1, &["User"], &[("email", text("a"))]);
-    write(&engine, 2, &["User"], &[("email", text("b"))]);
+fn node(id: u64) -> NodeId {
+    NodeId::from_raw(id)
+}
+
+/// Put `target` in the lists of the pair, both ways.
+fn link(engine: &StorageEngine, edge_type: &str, source: u64, target: u64) {
+    let (forward, reverse) = lists(edge_type, source, target);
+    engine
+        .merge(Partition::Adj, &forward, &encode_add(target))
+        .expect("forward");
+    engine
+        .merge(Partition::Adj, &reverse, &encode_add(source))
+        .expect("reverse");
+}
+
+fn lists(edge_type: &str, source: u64, target: u64) -> (Vec<u8>, Vec<u8>) {
+    (
+        encode_adj_key_forward(edge_type, node(source)),
+        encode_adj_key_reverse(edge_type, node(target)),
+    )
+}
+
+/// A relationship of `types`, any when there is none, holding `properties`,
+/// whose ids are given.
+fn related(
+    types: &[&str],
+    crossing: Crossing,
+    properties: &[(&str, u32, Value)],
+) -> SoughtRelationship {
+    SoughtRelationship::new(
+        types.iter().map(|t| (*t).to_owned()).collect(),
+        crossing,
+        properties
+            .iter()
+            .map(|(name, field, value)| SoughtProperty {
+                name: (*name).to_owned(),
+                field: Some(*field),
+                value: value.clone(),
+            })
+            .collect(),
+        Vec::new(),
+    )
+    .expect("a relationship there can be")
+}
+
+type Hop = (
+    SoughtRelationship,
+    core::ops::RangeInclusive<u32>,
+    SoughtNode,
+);
+
+fn path(start: SoughtNode, hops: Vec<Hop>) -> SoughtMatch {
+    SoughtMatch::Path(SoughtPath {
+        shard_id: 0,
+        start,
+        hops: hops
+            .into_iter()
+            .map(|(relationship, length, end)| SoughtHop {
+                relationship,
+                length,
+                end,
+            })
+            .collect(),
+    })
+}
+
+/// `(:A)-[relationship]-(:B)`.
+fn a_to_b(relationship: SoughtRelationship) -> SoughtMatch {
+    path(
+        pattern(&["A"], &[]),
+        vec![(relationship, 1..=1, pattern(&["B"], &[]))],
+    )
+}
+
+/// The id named for the path `sought`.
+fn unseen_path(engine: &StorageEngine, sought: &SoughtMatch, view: lsm_tree::SeqNo) -> Option<u64> {
+    let sought = std::slice::from_ref(sought);
+    committed_since(engine, sought, view, &BTreeMap::new(), None)
+        .expect("decide")
+        .map(|unseen| unseen.node.as_raw())
+}
+
+/// Nodes 1 of `A` and 2 of `B`, and the view after them.
+fn ends() -> (StorageEngine, TempDir, lsm_tree::SeqNo) {
+    let (engine, dir) = engine();
+    write(&engine, 1, &["A"], &[]);
+    write(&engine, 2, &["B"], &[]);
     let view = engine.snapshot();
-    write(
-        &engine,
-        1,
-        &["User"],
-        &[("email", text("a")), ("n", Value::Int(1))],
+    (engine, dir, view)
+}
+
+/// A relationship alone completes a path between nodes that were there. One
+/// of another type, the other way round or from another node does not, and
+/// neither does writing an end of a path that is still not one.
+#[test]
+fn a_relationship_between_known_nodes_completes_a_path() {
+    let (engine, _dir, view) = ends();
+    write(&engine, 3, &["C"], &[]);
+    let along = a_to_b(related(&["R"], Crossing::Along, &[]));
+    let against = a_to_b(related(&["R"], Crossing::Against, &[]));
+    let either = a_to_b(related(&["R"], Crossing::Either, &[]));
+    let any = a_to_b(related(&[], Crossing::Along, &[]));
+
+    write(&engine, 1, &["A"], &[("n", Value::Int(1))]);
+    link(&engine, "S", 1, 2);
+    link(&engine, "R", 2, 1);
+    link(&engine, "R", 3, 2);
+    assert_eq!(unseen_path(&engine, &along, view), None);
+    assert_eq!(unseen_path(&engine, &against, view), Some(2));
+    assert_eq!(unseen_path(&engine, &either, view), Some(2));
+
+    let after = engine.snapshot();
+    link(&engine, "R", 1, 2);
+    assert_eq!(unseen_path(&engine, &along, view), Some(1));
+    assert_eq!(unseen_path(&engine, &along, engine.snapshot()), None);
+    engine
+        .put(
+            Partition::Schema,
+            b"schema:edge_type:R:00000001",
+            b"a revision",
+        )
+        .expect("the type is known");
+    assert_eq!(unseen_path(&engine, &any, after), Some(1));
+}
+
+/// A path is completed as well by the node at one of its places, whichever
+/// it is: the relationships were there and the node became one of the
+/// pattern. A node that joins no such path completes none.
+#[test]
+fn a_node_completes_a_path_at_any_place() {
+    let hop = || related(&["R"], Crossing::Along, &[]);
+    let sought = path(
+        pattern(&["A"], &[]),
+        vec![
+            (hop(), 1..=1, pattern(&["M"], &[("on", Value::Bool(true))])),
+            (hop(), 1..=1, pattern(&["B"], &[])),
+        ],
     );
-    for sought in &both {
-        let sought = std::slice::from_ref(sought);
-        assert_eq!(unseen(&engine, sought, view), None);
-        let missed = committed_since(&engine, sought, (view, before), &BTreeMap::new())
-            .expect("decide")
-            .map(|unseen| unseen.node.as_raw());
-        assert_eq!(missed, Some(1), "written by a commit the view may miss");
+    let on = [("on", Value::Bool(true))];
+    type Written<'w> = (u64, &'w str, &'w [(&'w str, Value)]);
+    let last: [Written<'_>; 3] = [(1, "A", &[]), (2, "M", &on), (3, "B", &[])];
+    for (id, label, properties) in last {
+        let (engine, _dir) = engine();
+        for (other, label, properties) in last {
+            if other == id {
+                write(&engine, other, &["Unmade"], &[]);
+            } else {
+                write(&engine, other, &[label], properties);
+            }
+        }
+        link(&engine, "R", 1, 2);
+        link(&engine, "R", 2, 3);
+        let view = engine.snapshot();
+        write(&engine, 9, &[label], properties);
+        assert_eq!(unseen_path(&engine, &sought, view), None, "place of {id}");
+        write(&engine, id, &[label], properties);
+        assert_eq!(
+            unseen_path(&engine, &sought, view),
+            Some(id),
+            "place of {id}"
+        );
     }
-    index(&engine, 2, &text("a"));
-    write(&engine, 2, &["User"], &[("email", text("a"))]);
-    for sought in &both {
-        assert_eq!(unseen(&engine, std::slice::from_ref(sought), view), Some(2));
+}
+
+/// A walk of several relationships is completed by any of them, within its
+/// bounds and not beyond, a cycle on the way included.
+#[test]
+fn a_relationship_completes_a_walk_within_its_bounds() {
+    let walk = |length| {
+        path(
+            pattern(&["A"], &[]),
+            vec![(
+                related(&["R"], Crossing::Along, &[]),
+                length,
+                pattern(&["B"], &[]),
+            )],
+        )
+    };
+    for missing in [(1, 3), (3, 4), (4, 2)] {
+        let (engine, _dir, _) = ends();
+        write(&engine, 3, &["C"], &[]);
+        write(&engine, 4, &["C"], &[]);
+        link(&engine, "R", 3, 3);
+        for (source, target) in [(1, 3), (3, 4), (4, 2)] {
+            if (source, target) != missing {
+                link(&engine, "R", source, target);
+            }
+        }
+        let view = engine.snapshot();
+        link(&engine, "R", missing.0, missing.1);
+        assert_eq!(unseen_path(&engine, &walk(1..=2), view), None);
+        assert_eq!(unseen_path(&engine, &walk(1..=3), view), Some(missing.0));
+        assert_eq!(unseen_path(&engine, &walk(3..=3), view), Some(missing.0));
     }
+}
+
+/// `(:A)-[:R*length]-(:A)`, crossed either way.
+fn a_to_a_within(length: core::ops::RangeInclusive<u32>) -> SoughtMatch {
+    let r = related(&["R"], Crossing::Either, &[]);
+    path(
+        pattern(&["A"], &[]),
+        vec![(r, length, pattern(&["A"], &[]))],
+    )
+}
+
+/// A walk crosses no relationship twice: there and back over the only one
+/// between two nodes is no walk of two, from the node written as from the
+/// relationship. Over another relationship, or another one of the pair, it is.
+#[test]
+fn a_walk_does_not_return_over_the_relationship_it_came_by() {
+    let two = a_to_a_within(2..=2);
+    let (engine, _dir) = engine();
+    write(&engine, 1, &["A"], &[]);
+    write(&engine, 2, &["A"], &[]);
+    let view = engine.snapshot();
+    link(&engine, "R", 1, 2);
+    assert_eq!(unseen_path(&engine, &two, view), None);
+    write(&engine, 1, &["A"], &[("n", Value::Int(1))]);
+    assert_eq!(unseen_path(&engine, &two, view), None, "from the node");
+    assert_eq!(unseen_path(&engine, &a_to_a_within(1..=2), view), Some(1));
+
+    let view = engine.snapshot();
+    write(&engine, 3, &["A"], &[]);
+    link(&engine, "R", 2, 3);
+    assert_eq!(unseen_path(&engine, &two, view), Some(2));
+
+    let view = engine.snapshot();
+    link(&engine, "R", 2, 1);
+    assert!(unseen_path(&engine, &two, view).is_some(), "the way back");
+}
+
+/// Relationships of one pair that their type tells apart are each crossed
+/// once, so two of them lead there and back, and one with only versions of
+/// itself does not.
+#[test]
+fn a_walk_returns_over_another_relationship_of_the_pair() {
+    let two = a_to_a_within(2..=2);
+    for (discriminated, temporal, found) in [(true, false, true), (false, true, false)] {
+        let (engine, _dir) = engine();
+        super::super::tests::define(&engine, "R", discriminated, temporal);
+        write(&engine, 1, &["A"], &[]);
+        write(&engine, 2, &["A"], &[]);
+        let nothing = encode_edge_props(&[]).expect("encode");
+        let instance = |at: i64| {
+            let named = if temporal {
+                Value::Timestamp(at)
+            } else {
+                text(&at.to_string())
+            };
+            let key = encode_discriminated_edgeprop_key("R", node(1), node(2), &named)
+                .expect("a value that tells relationships apart");
+            engine
+                .put(Partition::EdgeProp, &key, &nothing)
+                .expect("the instance");
+        };
+        let view = engine.snapshot();
+        link(&engine, "R", 1, 2);
+        instance(1);
+        assert_eq!(unseen_path(&engine, &two, view), None, "one");
+        link(&engine, "R", 1, 2);
+        instance(2);
+        assert_eq!(unseen_path(&engine, &two, view).is_some(), found, "two");
+    }
+}
+
+/// A name at two places of a path is one node: a relationship to another
+/// node of the pattern is no loop, and neither is a triangle left open.
+#[test]
+fn a_name_at_two_places_of_a_path_is_one_node() {
+    let r = || related(&["R"], Crossing::Along, &[]);
+    let a = || pattern(&["A"], &[]);
+    let loops = path(a(), vec![(r(), 1..=1, a().same_as(0))]);
+    let triangle = path(
+        a(),
+        vec![
+            (r(), 1..=1, a()),
+            (r(), 1..=1, a()),
+            (r(), 1..=1, a().same_as(0)),
+        ],
+    );
+    let (engine, _dir) = engine();
+    for id in 1..=4 {
+        write(&engine, id, &["A"], &[]);
+    }
+    let view = engine.snapshot();
+    link(&engine, "R", 1, 2);
+    link(&engine, "R", 2, 3);
+    link(&engine, "R", 3, 4);
+    write(&engine, 2, &["A"], &[("n", Value::Int(1))]);
+    assert_eq!(unseen_path(&engine, &loops, view), None);
+    assert_eq!(unseen_path(&engine, &triangle, view), None);
+    link(&engine, "R", 3, 1);
+    assert_eq!(unseen_path(&engine, &loops, view), None);
+    assert!(unseen_path(&engine, &triangle, view).is_some());
+
+    let view = engine.snapshot();
+    link(&engine, "R", 4, 4);
+    assert_eq!(unseen_path(&engine, &loops, view), Some(4));
+}
+
+/// A relationship asked for by its properties is there once one of the pair
+/// holds them, by its own record or by the key that tells it from the
+/// others: the write of its properties completes the path.
+#[test]
+fn a_property_of_a_relationship_completes_a_path() {
+    const WEIGHT: u32 = 7;
+    let weighing = |w| related(&["R"], Crossing::Along, &[("w", WEIGHT, Value::Int(w))]);
+    let sought = a_to_b(weighing(1));
+    let in_hand = path(
+        SoughtNode::in_hand(node(1)),
+        vec![(weighing(1), 1..=1, SoughtNode::in_hand(node(2)))],
+    );
+    let both = [sought, in_hand];
+    let weigh = |engine: &StorageEngine, key: &[u8], w| {
+        let record = encode_edge_props(&[(WEIGHT, Value::Int(w))]).expect("encode");
+        engine
+            .put(Partition::EdgeProp, key, &record)
+            .expect("properties");
+    };
+    let (engine, _dir, _) = ends();
+    link(&engine, "R", 1, 2);
+    let view = engine.snapshot();
+    weigh(&engine, &encode_edgeprop_key("R", node(1), node(2)), 2);
+    weigh(&engine, &encode_edgeprop_key("R", node(1), node(20)), 1);
+    for sought in &both {
+        assert_eq!(unseen_path(&engine, sought, view), None);
+    }
+    weigh(&engine, &encode_edgeprop_key("R", node(1), node(2)), 1);
+    for sought in &both {
+        assert_eq!(unseen_path(&engine, sought, view), Some(1));
+    }
+
+    let view = engine.snapshot();
+    let instance = encode_discriminated_edgeprop_key("R", node(1), node(2), &Value::Int(3))
+        .expect("a value that tells relationships apart");
+    let nothing = encode_edge_props(&[]).expect("encode");
+    engine
+        .put(Partition::EdgeProp, &instance, &nothing)
+        .expect("the instance");
+    let third = a_to_b(weighing(3));
+    assert_eq!(unseen_path(&engine, &third, view), Some(1), "by its key");
+    assert_eq!(unseen_path(&engine, &a_to_b(weighing(4)), view), None);
+}
+
+/// Between two nodes in hand only their relationship is looked at: another
+/// one from the same node, and a node written, tell nothing.
+#[test]
+fn a_relationship_between_nodes_in_hand_is_looked_up() {
+    let between = |crossing| {
+        path(
+            SoughtNode::in_hand(node(1)),
+            vec![(
+                related(&["R"], crossing, &[]),
+                1..=1,
+                SoughtNode::in_hand(node(2)),
+            )],
+        )
+    };
+    let (engine, _dir, view) = ends();
+    write(&engine, 1, &["A"], &[("n", Value::Int(1))]);
+    link(&engine, "R", 1, 3);
+    link(&engine, "R", 2, 1);
+    assert_eq!(unseen_path(&engine, &between(Crossing::Along), view), None);
+    let against = between(Crossing::Against);
+    assert_eq!(unseen_path(&engine, &against, view), Some(2));
+    let before = engine.snapshot();
+    link(&engine, "R", 1, 2);
+    let along = between(Crossing::Along);
+    assert_eq!(unseen_path(&engine, &along, before), Some(1));
+    assert_eq!(unseen_path(&engine, &against, before), None, "seen before");
+}
+
+/// A relationship taken away again completes nothing, and one added in a
+/// batch, or folded into its list by the store, does.
+#[test]
+fn a_relationship_is_judged_as_it_stands() {
+    let sought = a_to_b(related(&["R"], Crossing::Along, &[]));
+    let (engine, _dir, view) = ends();
+    let (forward, reverse) = lists("R", 1, 2);
+    let merge = |key: &[u8], operand: &[u8]| {
+        engine.merge(Partition::Adj, key, operand).expect("merge");
+    };
+    link(&engine, "R", 1, 2);
+    merge(&forward, &encode_remove(2));
+    merge(&reverse, &encode_remove(1));
+    assert_eq!(unseen_path(&engine, &sought, view), None);
+
+    merge(&forward, &encode_add_batch(&[5, 2]));
+    merge(&reverse, &encode_add(1));
+    assert_eq!(unseen_path(&engine, &sought, view), Some(1));
+    engine.persist().expect("flush");
+    engine.major_compact(Partition::Adj).expect("compact");
+    assert_eq!(unseen_path(&engine, &sought, view), Some(1), "folded");
+}
+
+/// What is read to decide is the statement's: its cancellation stops the
+/// search and its memory limit bounds what the search remembers.
+#[test]
+fn the_search_is_paid_for_by_the_statement() {
+    let (engine, _dir, view) = ends();
+    let many: Vec<u64> = (100..4_100).collect();
+    let (forward, _) = lists("R", 1, 0);
+    engine
+        .merge(Partition::Adj, &forward, &encode_add_batch(&many))
+        .expect("merge");
+    let sought = [a_to_b(related(&["R"], Crossing::Along, &[]))];
+    let search = |budget: &QueryBudget| {
+        committed_since(&engine, &sought, view, &BTreeMap::new(), Some(budget))
+    };
+
+    let small = QueryBudget::new(16 << 10);
+    assert!(matches!(
+        search(&small),
+        Err(StorageError::Budget(BudgetStop::Memory { .. }))
+    ));
+    assert_eq!(small.memory_used(), 0, "given back");
+
+    let cancel = CancelFlag::new();
+    let cancelled = QueryBudget::new(64 << 20).with_cancel(cancel.clone());
+    cancel.cancel();
+    assert!(matches!(
+        search(&cancelled),
+        Err(StorageError::Budget(BudgetStop::Cancelled))
+    ));
+
+    let enough = QueryBudget::new(64 << 20);
+    assert_eq!(search(&enough).expect("decide"), None);
+    assert_eq!(enough.memory_used(), 0, "given back");
 }
 
 /// A property the statement knew no id of, bound and written by the commit it
@@ -277,5 +690,8 @@ fn a_row_that_does_not_decode_is_an_error() {
         )
         .expect("bytes that are no node");
     let sought = [pattern(&["User"], &[("email", text("a"))])];
-    assert!(committed_since(&engine, &sought, (view, view), &BTreeMap::new()).is_err());
+    assert!(matches!(
+        found(&engine, &sought, view),
+        Err(StorageError::Serialization(_))
+    ));
 }

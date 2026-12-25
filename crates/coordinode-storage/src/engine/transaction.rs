@@ -31,7 +31,7 @@ use coordinode_core::txn::proposal::{
     MetadataCommand, Mutation, PartitionId, ProposalError, ProposalIdGenerator, ProposalPipeline,
     RaftProposal,
 };
-use coordinode_core::txn::sought::SoughtNode;
+use coordinode_core::txn::sought::SoughtMatch;
 use coordinode_core::txn::timestamp::{Timestamp, TimestampOracle};
 use coordinode_core::txn::write_concern::{Journal, WriteConcern};
 
@@ -183,16 +183,18 @@ pub enum CommitError {
         /// The version the record has now. `None` means it is absent.
         current: Option<u64>,
     },
-    /// The attempt creates a node because it found none of a pattern, and one
-    /// was committed past its view. Nothing was applied. A new attempt gets
-    /// past it once its view holds that commit.
+    /// The attempt creates a match of a pattern because it found none, and
+    /// one was committed past its view. Nothing was applied. A new attempt
+    /// gets past it once its view holds that commit.
     #[error(
-        "node {node} of the pattern this transaction found no node of was committed at \
-         {commit_ts}, past its view. Nothing was applied; retry the whole transaction.",
+        "a match of the pattern this transaction found none of was committed at \
+         {commit_ts}, past its view, at node {node}. Nothing was applied; retry the whole \
+         transaction.",
         node = node.as_raw()
     )]
-    SoughtNodeCommitted {
-        /// The node.
+    SoughtMatchCommitted {
+        /// The node of it that was written, or the source of the
+        /// relationship.
         node: coordinode_core::graph::node::NodeId,
         /// The commit that wrote it.
         commit_ts: u64,
@@ -510,7 +512,7 @@ pub struct Transaction<'a> {
     protected_reads: rustc_hash::FxHashMap<(Partition, Vec<u8>), StorageSnapshot>,
     /// The patterns this attempt found no node of and creates one for
     /// ([`Self::depend_on_absence`]).
-    sought_absent: Vec<SoughtNode>,
+    sought_absent: Vec<SoughtMatch>,
     /// Whether the statement running now reads for update.
     reading_for_update: bool,
     /// The schema generation as it stood when this attempt began. Every claim
@@ -544,6 +546,10 @@ pub struct Transaction<'a> {
     /// to them outside its commit until its last state drops
     /// ([`Self::hold_tree_set`]).
     tree_set: Option<crate::engine::tree_set::TreeSetHold>,
+    /// Rows of this attempt landed in such a tree beside its commit
+    /// ([`Self::note_rows_landed`]). Not parked: only an attempt that is a
+    /// whole statement is ever run again.
+    rows_landed: bool,
     /// `STORAGE COLUMNAR` tables this transaction created, each with the
     /// stamp of the tree it made ([`Self::note_table_created`]): those trees
     /// are newer than its snapshot, and its own.
@@ -701,7 +707,7 @@ pub struct TransactionState {
     /// until the commit, after that statement's result is closed.
     protected_reads: rustc_hash::FxHashMap<(Partition, Vec<u8>), StorageSnapshot>,
     /// Parked for the same reason as the claims.
-    sought_absent: Vec<SoughtNode>,
+    sought_absent: Vec<SoughtMatch>,
     /// Whether the next statement reads for update
     /// ([`TransactionState::read_for_update`]).
     reading_for_update: bool,
@@ -1024,6 +1030,7 @@ impl<'a> Transaction<'a> {
             opened_in,
             open: Some(engine.open_transaction()),
             tree_set: None,
+            rows_landed: false,
             created_tables: Vec::new(),
             derived: derived::DerivedLedger::default(),
             range_removals: Vec::new(),
@@ -1426,6 +1433,7 @@ impl<'a> Transaction<'a> {
             opened_in: state.opened_in,
             open: state.open,
             tree_set: state.tree_set,
+            rows_landed: false,
             created_tables: state.created_tables,
             derived: state.derived,
             range_removals: state.range_removals,
@@ -1451,6 +1459,18 @@ impl<'a> Transaction<'a> {
     pub fn hold_tree_set(&mut self) -> &crate::engine::tree_set::TreeSetHold {
         let engine = self.engine;
         self.tree_set.get_or_insert_with(|| engine.hold_tree_set())
+    }
+
+    /// Record that a row landed in a `STORAGE COLUMNAR` table, where a
+    /// refused commit does not take it back.
+    pub fn note_rows_landed(&mut self) {
+        self.rows_landed = true;
+    }
+
+    /// Whether rows of this attempt stay whatever becomes of its commit: run
+    /// again, the statement would write them once more.
+    pub fn has_landed_rows(&self) -> bool {
+        self.rows_landed
     }
 
     /// Record that this transaction created the `STORAGE COLUMNAR` table
@@ -2540,13 +2560,13 @@ impl<'a> Transaction<'a> {
         Ok(())
     }
 
-    /// Commit only while no node of `pattern` is committed past this
+    /// Commit only while no match of `pattern` is committed past this
     /// attempt's view: it found none, and creates one.
     ///
-    /// The node created shares no key with another of the pattern, so the
-    /// write set cannot tell the two apart. The pattern alone keeps no other
-    /// attempt in flight out; a claim on
-    /// [`ClaimScope::SoughtNode`](coordinode_core::txn::invariant::ClaimScope::SoughtNode)
+    /// What it creates shares no key with another match of the pattern, so
+    /// the write set cannot tell the two apart. The pattern alone keeps no
+    /// other attempt in flight out; a claim on
+    /// [`ClaimScope::SoughtMatch`](coordinode_core::txn::invariant::ClaimScope::SoughtMatch)
     /// does.
     ///
     /// # Errors
@@ -2555,7 +2575,7 @@ impl<'a> Transaction<'a> {
     /// later write is refused too.
     pub fn depend_on_absence(
         &mut self,
-        pattern: SoughtNode,
+        pattern: SoughtMatch,
     ) -> Result<(), coordinode_core::budget::BudgetStop> {
         // A size of memory that exists fits in usize.
         self.admit_staged(pattern.held_bytes() as usize)?;
@@ -2563,28 +2583,34 @@ impl<'a> Transaction<'a> {
         Ok(())
     }
 
-    /// Refuse the commit when a node this attempt found absent
+    /// Refuse the commit when a match this attempt found absent
     /// ([`Self::depend_on_absence`]) was committed past its view.
     fn check_sought_absent(&self) -> Result<(), CommitError> {
-        use crate::engine::claims::evaluate::sought::{UnseenNode, committed_since};
+        use crate::engine::claims::evaluate::sought::{UnseenMatch, committed_since};
 
         if self.sought_absent.is_empty() {
             return Ok(());
         }
         // As for the claims: from the oldest commit that could still land
         // under the view when it was chosen.
-        let view = self.snapshot.unwrap_or_else(|| self.engine.view_snapshot());
-        let unseen_from = self.validate_from.unwrap_or(view);
-        match committed_since(
+        let unseen_from = self
+            .validate_from
+            .or(self.snapshot)
+            .unwrap_or_else(|| self.engine.view_snapshot());
+        let found = committed_since(
             self.engine,
             &self.sought_absent,
-            (view, unseen_from),
+            unseen_from,
             &self.write_buffer,
-        )? {
-            Some(UnseenNode { node, commit_ts }) => {
-                Err(CommitError::SoughtNodeCommitted { node, commit_ts })
+            self.write_budget.as_deref(),
+        );
+        match found {
+            Ok(None) => Ok(()),
+            Ok(Some(UnseenMatch { node, commit_ts })) => {
+                Err(CommitError::SoughtMatchCommitted { node, commit_ts })
             }
-            None => Ok(()),
+            Err(StorageError::Budget(stop)) => Err(CommitError::Budget(stop)),
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -3187,7 +3213,12 @@ impl<'a> Transaction<'a> {
         self.state_bound_trends();
         // Before the timestamp: every snapshot taken after it waits for this
         // commit to land, so a long read here would hold up all of them.
-        self.decide_uncovered_uniques()?;
+        if let Err(held) = self.decide_uncovered_uniques() {
+            // Held by a match the attempt missed, the value is no violation:
+            // what the attempt has to do is find that match.
+            self.check_sought_absent()?;
+            return Err(held);
+        }
         // One allowance for the whole turn: the time spent waiting on the
         // claims is not given again to the wait on the keys. An allowance past
         // the clock's range waits until the command's own stop.
@@ -3249,8 +3280,9 @@ impl<'a> Transaction<'a> {
             }
         }
 
-        // Before the claims: a node the attempt did not see can hold a unique
-        // value it takes too, and what it has to do then is find that node.
+        // Before the claims: a match the attempt did not see can hold a unique
+        // value it takes too, or be the pair it read as not adjacent, and what
+        // it has to do then is find that match.
         self.check_sought_absent()?;
 
         // Both halves of the condition check, now that the protection is

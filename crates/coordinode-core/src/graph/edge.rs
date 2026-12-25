@@ -727,6 +727,11 @@ impl PostingList {
         &self.uids
     }
 
+    /// The sorted UIDs themselves.
+    pub fn into_uids(self) -> Vec<u64> {
+        self.uids
+    }
+
     /// Serialize to compact binary format (StreamVByte UidPack encoding, V5).
     ///
     /// UIDs are delta-encoded in 256-UID blocks with StreamVByte Coder1234,

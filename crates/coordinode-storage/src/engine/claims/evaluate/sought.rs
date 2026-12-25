@@ -1,13 +1,24 @@
-//! Whether a node a find-or-create did not find was committed past its view.
+//! Whether a match a find-or-create did not find was committed past its view.
+//!
+//! The attempt found no match, so any match there is now goes through
+//! something written since: a node row, a relationship or its properties.
+//! Those are the only places looked at, and from each of them the whole
+//! pattern is checked as it stands, by the rules a match goes by. A match told
+//! of here can be one the pattern itself would leave out only by a property
+//! that cannot be judged apart from the match: the statement then runs once
+//! more on a view holding the write, and nothing written before that view
+//! tells again.
 
+use coordinode_core::budget::QueryBudget;
 use coordinode_core::graph::intern::FieldInterner;
 use coordinode_core::graph::node::{
     NodeId, NodeRecord, decode_written_node, encode_node_key, encode_temporal_node_key,
+    temporal_node_id_prefix,
 };
 use coordinode_core::graph::types::Value;
 use coordinode_core::schema::definition::LabelSchema;
 use coordinode_core::schema::label_id::LabelId;
-use coordinode_core::txn::sought::{SoughtEntries, SoughtNode, SoughtProperty};
+use coordinode_core::txn::sought::{SoughtEntries, SoughtMatch, SoughtNode, SoughtProperty};
 use rustc_hash::FxHashMap;
 
 use super::{Closures, StagedPoints, current_binding, decoded_node, is_node_copy, label_body};
@@ -15,83 +26,148 @@ use crate::engine::core::StorageEngine;
 use crate::engine::partition::Partition;
 use crate::error::StorageResult;
 
-/// A node committed since the attempt's view that it looked for and did not
+mod paths;
+
+use paths::Paths;
+
+/// A match committed since the attempt's view that it looked for and did not
 /// find.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UnseenNode {
-    /// The node.
+pub struct UnseenMatch {
+    /// The node of it that was written, or the source of the relationship.
     pub node: NodeId,
-    /// The commit that last wrote it: a view holding this commit finds it.
+    /// The commit that last wrote that: a view holding this commit finds it.
     pub commit_ts: u64,
 }
 
-/// The latest committed of the nodes matching any pattern of `sought` that
-/// was written at or past `unseen_from`, the first commit the attempt's
-/// `view` may not hold; `None` when every one of them is as absent as the
-/// attempt found it.
+/// The latest committed of the matches of any pattern of `sought` that came
+/// with a write at or past `unseen_from`, the first commit the attempt's
+/// view may not hold; `None` when every pattern is as absent as the attempt
+/// found it.
 ///
-/// A pattern an index answered is looked up in that index's entries as they
-/// stand; the others are decided together from the node rows written since.
-/// Nodes written before are not judged: the attempt's lookup did.
+/// A node an index answered for is looked up in that index's entries as they
+/// stand; the others are decided together from the rows written since.
+/// `budget` bounds the reading, and pays for what is remembered of it.
 pub fn committed_since(
     engine: &StorageEngine,
-    sought: &[SoughtNode],
-    (view, unseen_from): (lsm_tree::SeqNo, lsm_tree::SeqNo),
+    sought: &[SoughtMatch],
+    unseen_from: lsm_tree::SeqNo,
     staged_points: StagedPoints<'_>,
-) -> StorageResult<Option<UnseenNode>> {
-    // The ordinary case: no node was written since.
-    let mut written = false;
-    for part in super::NODE_ROW_PARTITIONS {
-        written |= engine.may_have_changed_since(part, unseen_from)?;
-    }
-    if !written {
-        return Ok(None);
-    }
+    budget: Option<&QueryBudget>,
+) -> StorageResult<Option<UnseenMatch>> {
     let mut search = Search {
         engine,
-        view,
         unseen_from,
         closures: Closures::new(engine, staged_points),
         types: FxHashMap::default(),
         dictionary: None,
+        edge_types: None,
+        several_per_pair: FxHashMap::default(),
+        read: Vec::new(),
+        budget,
         latest: None,
     };
-    let mut by_row: Vec<&SoughtNode> = Vec::new();
-    for pattern in sought {
-        let answered = match pattern.entries() {
-            Some(entries) => search.by_entries(pattern, entries)?,
-            None => false,
-        };
-        if !answered {
-            by_row.push(pattern);
+    let mut paths = Paths::new(
+        sought.iter().filter_map(|sought| match sought {
+            SoughtMatch::Path(path) => Some(path),
+            SoughtMatch::Node(_) => None,
+        }),
+        budget,
+    );
+    // The ordinary case: nothing was written since.
+    let mut written = false;
+    for part in super::NODE_ROW_PARTITIONS {
+        written |= engine.may_have_changed_since(part, unseen_from)?;
+    }
+    if written {
+        let mut by_row: Vec<Place<'_>> = Vec::new();
+        for pattern in sought {
+            let SoughtMatch::Node(pattern) = pattern else {
+                continue;
+            };
+            let answered = match pattern.entries() {
+                Some(entries) => search.by_entries(pattern, entries)?,
+                None => false,
+            };
+            if !answered {
+                by_row.push(Place {
+                    pattern,
+                    on_path: None,
+                });
+            }
+        }
+        for (at, path) in paths.iter() {
+            let places = (0..=path.hops.len()).filter_map(|place| {
+                Some(Place {
+                    pattern: path.node_at(place)?,
+                    on_path: Some((at, place)),
+                })
+            });
+            // Written, a node in hand or any node at all becomes no other
+            // one of the path.
+            by_row.extend(
+                places.filter(|place| place.pattern.itself().is_none() && !place.pattern.is_any()),
+            );
+        }
+        if !by_row.is_empty() {
+            search.by_written_rows(&by_row, &mut paths)?;
         }
     }
-    if !by_row.is_empty() {
-        search.by_written_rows(&by_row)?;
+    if !paths.is_empty() {
+        paths.by_written_relationships(&mut search)?;
     }
     Ok(search.latest)
+}
+
+/// A node pattern, alone or at a place of a path.
+#[derive(Clone, Copy)]
+struct Place<'s> {
+    pattern: &'s SoughtNode,
+    /// The number of the path and the place in it.
+    on_path: Option<(usize, usize)>,
 }
 
 /// The patterns naming the same properties, by the key of the values each
 /// one wants: a row is looked up in it once, however many there are.
 struct SameProperties<'s> {
     properties: Vec<(&'s str, Option<u32>)>,
-    wanted: FxHashMap<&'s [u8], Vec<&'s SoughtNode>>,
+    wanted: FxHashMap<&'s [u8], Vec<Place<'s>>>,
 }
+
+/// The node rows read last, kept for the next pattern to be judged by: the
+/// two ends of one relationship are read for every path it may be on.
+const ROWS_KEPT: usize = 4;
+
+type NodeRows = std::rc::Rc<[NodeRecord]>;
 
 struct Search<'e> {
     engine: &'e StorageEngine,
-    view: lsm_tree::SeqNo,
     unseen_from: lsm_tree::SeqNo,
     closures: Closures<'e>,
     /// The definition of each type met; `None` for one without.
     types: FxHashMap<LabelId, Option<LabelSchema>>,
     /// Loaded once a property is met whose id the statement did not know.
     dictionary: Option<FieldInterner>,
-    latest: Option<UnseenNode>,
+    /// Every relationship type, once a pattern names none.
+    edge_types: Option<std::rc::Rc<[String]>>,
+    /// Of the relationship types a route met one pair of twice, whether a
+    /// pair has several of the type.
+    several_per_pair: FxHashMap<String, bool>,
+    /// The last [`ROWS_KEPT`] nodes read, the latest last.
+    read: Vec<((u16, NodeId), NodeRows)>,
+    budget: Option<&'e QueryBudget>,
+    latest: Option<UnseenMatch>,
 }
 
 impl Search<'_> {
+    /// Count `units` of work, stopping where the statement has to.
+    fn work(&self, units: u64) -> StorageResult<()> {
+        if let Some(budget) = self.budget {
+            budget.work(units)?;
+        }
+        Ok(())
+    }
+
     /// Look `pattern` up by its index `entries`. `false` when they prove
     /// nothing: the index changed since the attempt's view, so entries it
     /// was answered from may be gone.
@@ -99,11 +175,12 @@ impl Search<'_> {
         use coordinode_core::index::encoding::{decode_entry, entry_value_prefix};
 
         // A common value has many entries: each is judged as it is read.
-        let mut named: Option<UnseenNode> = None;
+        let mut named: Option<UnseenMatch> = None;
         for &generation in &entries.generations {
             let prefix = entry_value_prefix(generation, &entries.tuple);
             for guard in self.engine.prefix_scan(Partition::Idx, &prefix)? {
                 let (key, _) = guard.into_inner()?;
+                self.work(1)?;
                 let Some((owner, valid_from)) = decode_entry(generation, &key) else {
                     continue;
                 };
@@ -115,14 +192,15 @@ impl Search<'_> {
                         encode_temporal_node_key(entries.shard_id, node, from),
                     ),
                 };
-                // An entry the attempt's view held names a node it judged.
+                // An entry the attempt's view held names a node it judged,
+                // and one of the pattern's as it stands is one it missed.
                 if self
                     .engine
                     .written_since_snapshot(part, &key, self.unseen_from)?
                     && let Some((record, commit_ts)) = self.row(part, &key)?
-                    && self.is_unseen(pattern, (part, &key), &record)?
+                    && self.matches(pattern, &record)?
                 {
-                    named = later(named, UnseenNode { node, commit_ts });
+                    named = later(named, UnseenMatch { node, commit_ts });
                 }
             }
         }
@@ -141,12 +219,19 @@ impl Search<'_> {
         Ok(true)
     }
 
-    /// Look all of `patterns` up in the node rows written since the view.
-    fn by_written_rows(&mut self, patterns: &[&SoughtNode]) -> StorageResult<()> {
+    /// Look all of `places` up in the node rows written since the view. A
+    /// node at a place of one of `paths` tells of a match when the path leads
+    /// both ways from it.
+    fn by_written_rows(
+        &mut self,
+        places: &[Place<'_>],
+        paths: &mut Paths<'_>,
+    ) -> StorageResult<()> {
         let mut groups: Option<Vec<SameProperties<'_>>> = None;
         let mut key_of_row = Vec::new();
         for part in super::NODE_ROW_PARTITIONS {
             for key in self.engine.changed_keys_since(part, self.unseen_from)? {
+                self.work(1)?;
                 if Partition::of_node_row(&key) != part {
                     continue;
                 }
@@ -159,26 +244,31 @@ impl Search<'_> {
                 // Built once a row is there to look up.
                 let groups = match &mut groups {
                     Some(groups) => groups,
-                    None => groups.insert(self.grouped(patterns)?),
+                    None => groups.insert(self.grouped(places)?),
                 };
                 for group in groups.iter() {
                     key_of_row.clear();
                     let whole = group.properties.iter().all(|&(name, field)| {
                         held(&record, name, field)
-                            .inspect(|value| SoughtNode::append_value_key(value, &mut key_of_row))
+                            .inspect(|value| SoughtNode::append_lookup_key(value, &mut key_of_row))
                             .is_some()
                     });
                     if !whole {
                         continue;
                     }
-                    for pattern in group
+                    for place in group
                         .wanted
                         .get(key_of_row.as_slice())
                         .into_iter()
                         .flatten()
                     {
-                        if self.is_unseen(pattern, (part, &key), &record)? {
-                            self.latest = later(self.latest, UnseenNode { node, commit_ts });
+                        let matches = self.matches(place.pattern, &record)?
+                            && match place.on_path {
+                                None => true,
+                                Some((at, place)) => paths.leads_through(at, place, node, self)?,
+                            };
+                        if matches {
+                            self.latest = later(self.latest, UnseenMatch { node, commit_ts });
                             break;
                         }
                     }
@@ -188,13 +278,11 @@ impl Search<'_> {
         Ok(())
     }
 
-    fn grouped<'s>(
-        &mut self,
-        patterns: &[&'s SoughtNode],
-    ) -> StorageResult<Vec<SameProperties<'s>>> {
+    fn grouped<'s>(&mut self, places: &[Place<'s>]) -> StorageResult<Vec<SameProperties<'s>>> {
         let mut at: FxHashMap<Vec<&'s str>, usize> = FxHashMap::default();
         let mut groups: Vec<SameProperties<'s>> = Vec::new();
-        for &pattern in patterns {
+        for &place in places {
+            let pattern = place.pattern;
             let names: Vec<&str> = pattern.properties().iter().map(|p| &*p.name).collect();
             let group = match at.get(&names) {
                 Some(&group) => group,
@@ -213,9 +301,9 @@ impl Search<'_> {
             };
             groups[group]
                 .wanted
-                .entry(pattern.values_key())
+                .entry(pattern.lookup_key())
                 .or_default()
-                .push(pattern);
+                .push(place);
         }
         Ok(groups)
     }
@@ -247,30 +335,57 @@ impl Search<'_> {
         Ok(Some((decoded_node(&bytes)?, commit_ts)))
     }
 
-    /// Whether `record`, written under `key` since the view, is a node of
-    /// `pattern` the attempt did not see. At an end of a path it may have
-    /// seen the node: as one of the pattern in its view, untouched since any
-    /// commit that view may have missed.
-    fn is_unseen(
+    /// Whether the node `node` of `shard` is one of `pattern` as it stands, a
+    /// temporal one in any of its versions.
+    fn is_node_of(
         &mut self,
         pattern: &SoughtNode,
-        (part, key): (Partition, &[u8]),
-        record: &NodeRecord,
+        shard: u16,
+        node: NodeId,
     ) -> StorageResult<bool> {
-        if !self.matches(pattern, record)? {
-            return Ok(false);
+        if let Some(itself) = pattern.itself() {
+            return Ok(itself == node);
         }
-        if !pattern.is_end_of_path()
-            || self
-                .engine
-                .written_between(part, key, self.unseen_from, self.view)?
+        if pattern.is_any() {
+            return Ok(true);
+        }
+        let rows = self.rows_of(shard, node)?;
+        for record in rows.iter() {
+            if self.matches(pattern, record)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The rows of `node`: its one row, or a version each.
+    fn rows_of(&mut self, shard: u16, node: NodeId) -> StorageResult<NodeRows> {
+        let named = (shard, node);
+        if let Some((_, rows)) = self.read.iter().find(|(read, _)| *read == named) {
+            return Ok(std::rc::Rc::clone(rows));
+        }
+        let mut rows = Vec::new();
+        match self
+            .engine
+            .get(Partition::Node, &encode_node_key(shard, node))?
         {
-            return Ok(true);
+            // A copy of a temporal node's state is no node row.
+            Some(bytes) if !is_node_copy(&bytes) => rows.push(decoded_node(&bytes)?),
+            _ => {
+                let versions = temporal_node_id_prefix(shard, node);
+                for guard in self.engine.prefix_scan(Partition::NodeHistory, &versions)? {
+                    let (_, bytes) = guard.into_inner()?;
+                    self.work(1)?;
+                    rows.push(decoded_node(&bytes)?);
+                }
+            }
         }
-        let Some(seen) = self.engine.snapshot_get(&self.view, part, key)? else {
-            return Ok(true);
-        };
-        Ok(is_node_copy(&seen) || !self.matches(pattern, &decoded_node(&seen)?)?)
+        let rows: NodeRows = rows.into();
+        if self.read.len() == ROWS_KEPT {
+            self.read.remove(0);
+        }
+        self.read.push((named, std::rc::Rc::clone(&rows)));
+        Ok(rows)
     }
 
     /// Whether `record` is a node of `pattern`, as a match judges it: a
@@ -340,7 +455,7 @@ impl Search<'_> {
 }
 
 /// `next`, unless `known` was committed after it.
-fn later(known: Option<UnseenNode>, next: UnseenNode) -> Option<UnseenNode> {
+fn later(known: Option<UnseenMatch>, next: UnseenMatch) -> Option<UnseenMatch> {
     Some(match known {
         Some(known) if known.commit_ts >= next.commit_ts => known,
         _ => next,

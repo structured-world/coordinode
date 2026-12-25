@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
 
-use coordinode_core::budget::{BatchedWork, MemoryCharge};
+use coordinode_core::budget::BatchedWork;
 use coordinode_core::graph::edge::{AdjDirection, AdjKeyParts, PostingList, decode_edge_props};
 use coordinode_core::graph::intern::{DictionaryError, FieldInterner};
 use coordinode_core::graph::node::NodeIdAllocator;
@@ -223,12 +223,13 @@ pub enum ExecutionError {
     /// one was committed past its view. Nothing was applied; run again from a
     /// view holding `commit_ts`, the statement finds it.
     #[error(
-        "write conflict: node {node} of the pattern this statement found no node of was \
-         committed at {commit_ts}, past its view; nothing was applied",
+        "write conflict: a match of the pattern this statement found none of was committed at \
+         {commit_ts}, past its view, at node {node}; nothing was applied",
         node = node.as_raw()
     )]
-    SoughtNodeCommitted {
-        /// The node.
+    SoughtMatchCommitted {
+        /// The node of it that was written, or the source of the
+        /// relationship.
         node: NodeId,
         /// The commit that wrote it.
         commit_ts: u64,
@@ -4687,6 +4688,7 @@ impl<'a> ExecutionContext<'a> {
             bytes,
             seqno,
         )?;
+        self.txn.note_rows_landed();
         Ok(())
     }
 
@@ -5647,251 +5649,6 @@ impl<'a> ExecutionContext<'a> {
     pub fn adj_merge_add_fwd(&mut self, edge_type: &str, src: NodeId, uid: u64) {
         use coordinode_modality::{EdgeStore as _, LocalEdgeStore};
         LocalEdgeStore.merge_add_fwd(&mut self.txn, edge_type, src, uid);
-    }
-
-    /// State that the statement found no node of the scan `pattern` and
-    /// creates one for it: the commit is refused when one was committed past
-    /// the statement's view. A pattern no node can equal (a NULL) states
-    /// nothing.
-    fn depend_on_absence(&mut self, pattern: &LogicalOp) -> Result<(), ExecutionError> {
-        let budget = std::sync::Arc::clone(&self.budget);
-        let mut building = budget.empty_charge();
-        let Some(sought) = self.sought_node(pattern, &mut building)? else {
-            return Ok(());
-        };
-        self.sync_txn_state();
-        self.txn
-            .depend_on_absence(sought)
-            .map_err(ExecutionError::Budget)
-    }
-
-    /// State that the statement found no match of `pattern`, a node or a
-    /// path, and creates one as one step: as [`Self::depend_on_absence`] for
-    /// its nodes, and no other statement doing the same for an equal pattern
-    /// commits beside this one.
-    fn depend_on_no_match(&mut self, pattern: &LogicalOp) -> Result<(), ExecutionError> {
-        use coordinode_core::txn::invariant::{Claim, ClaimPredicate, ClaimScope};
-
-        let budget = std::sync::Arc::clone(&self.budget);
-        // The key goes to the commit; the rest is paid again as it is kept.
-        let mut kept = budget.empty_charge();
-        let mut building = budget.empty_charge();
-        let mut nodes = Vec::new();
-        let charges = (&mut kept, &mut building);
-        let Some(key) = self.sought_along(pattern, &mut nodes, charges)? else {
-            return Ok(());
-        };
-        self.sync_txn_state();
-        self.txn.reserve_claims(1).map_err(ExecutionError::Budget)?;
-        self.txn.claim(Claim::new(
-            ClaimScope::SoughtNode {
-                namespace: self.engine.namespace(),
-                pattern: key,
-            },
-            ClaimPredicate::FoundOrCreated,
-            self.txn.schema_generation(),
-        ));
-        for sought in nodes {
-            self.txn
-                .depend_on_absence(sought)
-                .map_err(ExecutionError::Budget)?;
-        }
-        kept.keep_until_query_ends();
-        Ok(())
-    }
-
-    /// What names the unmatched `pattern`; `None` when nothing can match it.
-    /// `nodes` takes the nodes that would tell of a match committed since.
-    /// `kept` pays for the key and `building` for the nodes, both before
-    /// they grow.
-    fn sought_along(
-        &mut self,
-        pattern: &LogicalOp,
-        nodes: &mut Vec<coordinode_core::txn::sought::SoughtNode>,
-        (kept, building): (&mut MemoryCharge<'_>, &mut MemoryCharge<'_>),
-    ) -> Result<Option<Vec<u8>>, ExecutionError> {
-        use coordinode_core::txn::sought::SoughtNode;
-
-        // The hops of a path, last one first, and the scan of its first node.
-        let mut hops = smallvec::SmallVec::<[&LogicalOp; 2]>::new();
-        let mut start = pattern;
-        loop {
-            start = match start {
-                LogicalOp::Traverse { input, .. } => {
-                    hops.push(start);
-                    input
-                }
-                // It narrows the match; see `sought_node`.
-                LogicalOp::Filter { input, .. } => input,
-                _ => break,
-            };
-        }
-        let Some(first) = self.sought_node(start, building)? else {
-            return Ok(None);
-        };
-        kept.grow(first.pattern_key_len() as u64)?;
-        let mut key = first.pattern_key();
-        if hops.is_empty() {
-            nodes.push(first);
-            return Ok(Some(key));
-        }
-        nodes.extend(sought_end(first));
-        for hop in hops.into_iter().rev() {
-            let LogicalOp::Traverse {
-                edge_types,
-                direction,
-                target_variable,
-                target_labels,
-                length,
-                target_filters,
-                edge_filters,
-                ..
-            } = hop
-            else {
-                continue;
-            };
-            let filters = edge_filters.iter().map(|(name, value)| (name, value));
-            let filters = self.sought_properties(filters, building)?;
-            let Some(edge) = SoughtNode::new(edge_types.clone(), filters) else {
-                return Ok(None);
-            };
-            let end = LogicalOp::NodeScan {
-                variable: target_variable.clone(),
-                labels: target_labels.clone(),
-                property_filters: target_filters.clone(),
-            };
-            let Some(sought) = self.sought_node(&end, building)? else {
-                return Ok(None);
-            };
-            // Both keys, the direction and two bounds. A key that grows is
-            // at most twice as large as what it holds.
-            let hop = edge.pattern_key_len() + 1 + 2 * 9 + sought.pattern_key_len();
-            kept.grow(2 * hop as u64)?;
-            key.extend(edge.pattern_key());
-            key.push(match direction {
-                Direction::Outgoing => 0,
-                Direction::Incoming => 1,
-                Direction::Both => 2,
-            });
-            for bound in length.iter().flat_map(|length| [length.min, length.max]) {
-                key.push(u8::from(bound.is_some()));
-                key.extend(bound.unwrap_or(0).to_be_bytes());
-            }
-            key.extend(sought.pattern_key());
-            nodes.extend(sought_end(sought));
-        }
-        Ok(Some(key))
-    }
-
-    /// The values `filters` ask for, evaluated as the scan evaluated them,
-    /// with `building` paying for them and for the pattern made of them. A
-    /// constant is paid for before it is copied.
-    fn sought_properties<'f>(
-        &self,
-        filters: impl Iterator<Item = (&'f String, &'f crate::plan::expr::Expr)>,
-        building: &mut MemoryCharge<'_>,
-    ) -> Result<Vec<coordinode_core::txn::sought::SoughtProperty>, ExecutionError> {
-        use coordinode_core::txn::sought::{SoughtNode, SoughtProperty};
-
-        let none = Row::new();
-        let row = self.correlated_row.as_ref().unwrap_or(&none);
-        filters
-            .map(|(name, expr)| {
-                building.grow(name.len() as u64)?;
-                let constant = match expr {
-                    crate::plan::expr::Expr::Literal(value) => value.held_bytes(),
-                    _ => 0,
-                };
-                building.grow(constant)?;
-                let value = eval_neutral(expr, row)?;
-                if constant == 0 {
-                    building.grow(value.held_bytes())?;
-                }
-                building.grow(SoughtNode::building_bytes(core::iter::once(&value)))?;
-                Ok(SoughtProperty {
-                    name: name.clone(),
-                    field: self.interner.lookup(name),
-                    value,
-                })
-            })
-            .collect()
-    }
-
-    /// The node the scan `pattern` looks for, its values as the scan read
-    /// them, with the index entries it is found by when an index answers it.
-    fn sought_node(
-        &mut self,
-        pattern: &LogicalOp,
-        building: &mut MemoryCharge<'_>,
-    ) -> Result<Option<coordinode_core::txn::sought::SoughtNode>, ExecutionError> {
-        use coordinode_core::txn::sought::SoughtNode;
-
-        let (labels, properties, index) = match pattern {
-            // What else the match requires only narrows it: a node of the
-            // pattern left out by it is looked at again, and left out again.
-            LogicalOp::Filter { input, .. } => return self.sought_node(input, building),
-            LogicalOp::NodeScan {
-                labels,
-                property_filters,
-                ..
-            } => {
-                let filters = property_filters.iter().map(|(name, value)| (name, value));
-                (
-                    labels.clone(),
-                    self.sought_properties(filters, building)?,
-                    None,
-                )
-            }
-            LogicalOp::IndexScan {
-                label,
-                index,
-                property,
-                value_expr,
-                ..
-            } => (
-                vec![label.clone()],
-                self.sought_properties(core::iter::once((property, value_expr)), building)?,
-                Some(*index),
-            ),
-            _ => return Ok(None),
-        };
-        let Some(sought) = SoughtNode::new(labels, properties) else {
-            return Ok(None);
-        };
-        let entries = match (index, sought.properties()) {
-            // Its encoding is no longer than the value's own key twice over.
-            (Some(index), [property]) => {
-                building.grow(2 * property.value.held_bytes())?;
-                self.sought_entries(index, &property.value)?
-            }
-            _ => None,
-        };
-        Ok(Some(match entries {
-            Some(entries) => sought.found_by(entries),
-            None => sought,
-        }))
-    }
-
-    /// Where index `id` holds the nodes of `value`; `None` when it cannot
-    /// answer for them.
-    fn sought_entries(
-        &mut self,
-        id: crate::index::IndexId,
-        value: &Value,
-    ) -> Result<Option<coordinode_core::txn::sought::SoughtEntries>, ExecutionError> {
-        let Ok(index) = self.answering_index(id) else {
-            return Ok(None);
-        };
-        let Ok(tuple) = coordinode_core::index::encoding::encode_tuple(std::slice::from_ref(value))
-        else {
-            return Ok(None);
-        };
-        Ok(Some(coordinode_core::txn::sought::SoughtEntries {
-            shard_id: self.shard_id,
-            generations: self.index_scopes(&index)?.to_vec(),
-            tuple,
-            definition: crate::index::IndexDefinition::schema_key_of(id),
-        }))
     }
 
     /// State that this statement observed the pair as not adjacent, and built
@@ -17848,6 +17605,10 @@ fn execute_merge(
     multi: bool,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
+    let budget = Arc::clone(&ctx.budget);
+    let mut paid = budget.empty_charge();
+    let pattern = &*sought::settled(pattern, ctx, &mut paid)?;
+
     // MERGE (src)-[r:TYPE]->(tgt) — relationship pattern with correlated bindings.
     // When the pattern is a Traverse and ctx.correlated_row has src/tgt bound, use the
     // targeted match+create path instead of the generic execute_op + execute_create_from_pattern.
@@ -17896,6 +17657,9 @@ fn execute_merge(
             }
             return execute_update(&matches, on_match, &ViolationMode::Fail, ctx);
         }
+        // Beside what each step below states of its own: the path can also be
+        // there between other nodes than the ones this statement picks.
+        ctx.depend_on_absence(pattern)?;
         let created = execute_merge_relationship_standalone_create(traverse, ctx)?;
         if on_create.is_empty() {
             return Ok(created);
@@ -18668,6 +18432,7 @@ fn execute_merge_relationship_create(
     if edge_filters.is_empty() {
         ctx.claim_pair_observed_absent(et, from_id, to_id);
     }
+    ctx.depend_on_no_relationship(traverse, (source_id, target_id), correlated)?;
     ctx.adj_merge_add_fwd(et, from_id, to_id.as_raw());
     ctx.adj_merge_add_rev(et, to_id, from_id.as_raw());
     ctx.write_stats.edges_created += 1;
@@ -18817,19 +18582,22 @@ fn execute_merge_relationship_standalone_create(
 /// `on_create_patterns` when there are none, as one step.
 ///
 /// A found node written by a commit past the statement's view refuses this
-/// one, as any write of it does. A node not found is claimed by its labels
-/// and values until the commit lands, so no other UPSERT of the same creates
-/// one beside it, and one committed past the view refuses the commit; run
-/// again, the statement finds that node. A path is claimed as a whole, and a
-/// new node at a keyed end of it refuses the commit; a relationship that
-/// lands alone between nodes already there does not. Two UPSERTs whose
-/// patterns differ and that one node could match both are not kept apart.
+/// one, as any write of it does. A pattern not found, a node or a whole path,
+/// is claimed by what it asks for until the commit lands, so no other UPSERT
+/// of the same creates one beside it. A match of it committed past the view,
+/// whether a node, a relationship or a property completed it, refuses the
+/// commit; run again, the statement finds that match. Two UPSERTs whose
+/// patterns differ and that one match could be of both are not kept apart.
 fn execute_upsert(
     pattern: &LogicalOp,
     on_match: &[crate::plan::SetItem],
     on_create_patterns: &[Pattern],
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
+    let budget = Arc::clone(&ctx.budget);
+    let mut paid = budget.empty_charge();
+    let pattern = &*sought::settled(pattern, ctx, &mut paid)?;
+
     // Step 1: MATCH — find existing nodes
     let matches = execute_op(pattern, ctx)?;
 
@@ -18958,14 +18726,6 @@ fn create_upsert_edges(
         }
     }
     Ok(())
-}
-
-/// `sought` as an end of an unmatched path; `None` for one naming no property,
-/// which is any node of its labels and tells nothing of the path.
-fn sought_end(
-    sought: coordinode_core::txn::sought::SoughtNode,
-) -> Option<coordinode_core::txn::sought::SoughtNode> {
-    (!sought.properties().is_empty()).then(|| sought.at_end_of_path())
 }
 
 /// Create the node a MERGE found none of, from the scan `pattern` it looked
@@ -27936,8 +27696,8 @@ pub fn commit_err_to_execution(
     match err {
         CommitError::Conflict(msg) => ExecutionError::Conflict(msg),
         CommitError::LeadershipChanged { term } => ExecutionError::LeadershipChanged { term },
-        CommitError::SoughtNodeCommitted { node, commit_ts } => {
-            ExecutionError::SoughtNodeCommitted { node, commit_ts }
+        CommitError::SoughtMatchCommitted { node, commit_ts } => {
+            ExecutionError::SoughtMatchCommitted { node, commit_ts }
         }
         CommitError::Storage(e) => ExecutionError::Storage(e),
         CommitError::Serialization(msg) => ExecutionError::Serialization(msg),
@@ -27981,6 +27741,8 @@ pub fn commit_err_to_execution(
         },
     }
 }
+
+mod sought;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

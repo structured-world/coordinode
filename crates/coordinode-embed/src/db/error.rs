@@ -1008,7 +1008,7 @@ impl From<ExecutionError> for DatabaseError {
                 transaction: None,
                 message,
             },
-            conflict @ (E::LeadershipChanged { .. } | E::SoughtNodeCommitted { .. }) => {
+            conflict @ (E::LeadershipChanged { .. } | E::SoughtMatchCommitted { .. }) => {
                 Self::TransactionConflict {
                     transaction: None,
                     message: conflict.to_string(),

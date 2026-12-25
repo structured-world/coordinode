@@ -333,6 +333,67 @@ fn two_upserts_of_one_key_at_once_create_one_node_and_match_it() {
     assert_eq!(seen(&other), [0], "the other namespace's own node");
 }
 
+/// Two UPSERTs run side by side wait for each other exactly when they ask for
+/// the same: a list in another order is another value, while a MAP is one
+/// whatever order its fields are written in, and a path is one from
+/// whichever end it is written. The one that waited matches what the first
+/// created.
+#[test]
+fn upserts_side_by_side_wait_only_for_an_equal_pattern() {
+    const TAGS: [&str; 2] = [
+        "UPSERT MATCH (u:User {tags: [1, 2]}) ON MATCH SET u.seen = u.seen + 1 \
+         ON CREATE CREATE (u:User {tags: [1, 2], seen: 0})",
+        "UPSERT MATCH (u:User {tags: [2, 1]}) ON MATCH SET u.seen = u.seen + 1 \
+         ON CREATE CREATE (u:User {tags: [2, 1], seen: 0})",
+    ];
+    const PLACE: [&str; 2] = [
+        "UPSERT MATCH (u:User {place: {city: 'x', zip: 1}}) ON MATCH SET u.seen = u.seen + 1 \
+         ON CREATE CREATE (u:User {place: {city: 'x', zip: 1}, seen: 0})",
+        "UPSERT MATCH (u:User {place: {zip: 1, city: 'x'}}) ON MATCH SET u.seen = u.seen + 1 \
+         ON CREATE CREATE (u:User {place: {zip: 1, city: 'x'}, seen: 0})",
+    ];
+    const PATH: [&str; 2] = [
+        "UPSERT MATCH (u:User)-[:KNOWS]->(g:Group) ON MATCH SET u.seen = u.seen + 1 \
+         ON CREATE CREATE (u:User {seen: 0})-[:KNOWS]->(g:Group)",
+        "UPSERT MATCH (g:Group)<-[:KNOWS]-(u:User) ON MATCH SET u.seen = u.seen + 1 \
+         ON CREATE CREATE (u:User {seen: 0})-[:KNOWS]->(g:Group)",
+    ];
+    for ([first, second], waits, stored) in [
+        (TAGS, 0, vec![0, 0]),
+        (PLACE, 1, vec![1]),
+        (PATH, 1, vec![1]),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut db = Database::open(dir.path()).expect("open");
+        // Every name is bound before a proposal is held.
+        run(
+            &db,
+            "CREATE (:User {tags: [0], place: {city: 'z'}, seen: 0})-[:KNOWS]->(:Group)",
+        )
+        .expect("seed");
+        run(&db, "MATCH (n) DETACH DELETE n").expect("only the names stay");
+        let (held, release) = HoldsFirst::install(&mut db);
+        let registry = Arc::clone(db.engine().claim_registry());
+        let waited = std::thread::scope(|scope| {
+            let one = scope.spawn(|| run(&db, first));
+            held.recv_timeout(Duration::from_secs(30))
+                .expect("the first is held at its proposal");
+            let other = scope.spawn(|| run(&db, second));
+            let until = Instant::now() + Duration::from_secs(30);
+            while registry.waiting() == 0 && !other.is_finished() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let waited = registry.waiting();
+            release.send(()).expect("let the first go on");
+            one.join().expect("the first's thread").expect(first);
+            other.join().expect("the second's thread").expect(second);
+            waited
+        });
+        assert_eq!(waited, waits, "{second} beside {first}");
+        assert_eq!(seen(&db), stored, "{second} beside {first}");
+    }
+}
+
 /// A node of the pattern that lands under an interactive transaction which
 /// found none refuses its commit, whether it was created or became one of the
 /// pattern by a write; a node that is none of it does not.
@@ -432,13 +493,227 @@ fn a_repeated_relationship_pattern_is_created_once() {
     }
 }
 
-/// An UPSERT of a path whose ends exist without it is refused by a new node
-/// at an end, not by a write of the ones it saw there.
+/// Run `statement` once more while a commit below what it has to find is in
+/// flight: it waits for that commit and then succeeds.
+fn run_again_beside(
+    db: &Database,
+    statement: &str,
+    held: coordinode_storage::engine::pending::Admission<'_>,
+) {
+    let asleep = sleeps();
+    let (outcome, waited) = std::thread::scope(|scope| {
+        let again = scope.spawn(|| run(db, statement));
+        let waited = sleeps_in_a_wait(&again, asleep);
+        drop(held);
+        (again.join().expect("the statement's thread"), waited)
+    });
+    outcome.expect(statement);
+    assert!(waited, "no view held the match before: {statement}");
+}
+
+const UPSERT_PATH: &str = "UPSERT MATCH (a:A)-[:R]->(b:B) \
+     ON MATCH SET a.seen = a.seen + 1 \
+     ON CREATE CREATE (a:A {seen: 0})-[:R]->(b:B)";
+
+/// The `seen` of each `A`, and how many `B` and `R` there are.
+fn path_stored(db: &Database) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
+    (
+        numbers(db, "MATCH (a:A) RETURN a.seen AS n"),
+        numbers(db, "MATCH (b:B) RETURN count(b) AS n"),
+        numbers(db, "MATCH (:A)-[r:R]->(:B) RETURN count(r) AS n"),
+    )
+}
+
+/// A path whose ends ask for nothing but a label is found again as one: the
+/// second UPSERT creates no other ends and no other relationship.
 #[test]
-fn a_write_of_a_known_end_does_not_refuse_an_upsert_of_a_path() {
+fn a_repeated_upsert_of_a_path_without_properties_creates_it_once() {
+    let (db, _dir) = open();
+    let (_, held) = hold_in_flight(&db, EffectOwner::Shared);
+    run(&db, UPSERT_PATH).expect("the first");
+    run_again_beside(&db, UPSERT_PATH, held);
+    assert_eq!(path_stored(&db), (vec![1], vec![1], vec![1]));
+}
+
+/// Both ends stand in the view and only the relationship between them is
+/// past it: the UPSERT matches the path, once, and creates no ends.
+#[test]
+fn an_upsert_of_a_path_finds_a_relationship_past_its_view() {
+    let (db, _dir) = open();
+    run(&db, "CREATE (:A {seen: 0}), (:B)").expect("the ends");
+    let (_, held) = hold_in_flight(&db, EffectOwner::Shared);
+    run(&db, "MATCH (a:A), (b:B) CREATE (a)-[:R]->(b)").expect("the relationship");
+    run_again_beside(&db, UPSERT_PATH, held);
+    assert_eq!(path_stored(&db), (vec![1], vec![1], vec![1]));
+}
+
+/// A MERGE between nodes it has in hand creates their relationship once.
+/// Adding it twice leaves one all the same, so what tells is the trigger of
+/// its creation, which runs once, and the branch the second MERGE takes.
+#[test]
+fn a_repeated_merge_between_bound_nodes_creates_the_relationship_once() {
+    const MERGE_BOUND: &str = "MATCH (a:A), (b:B) MERGE (a)-[r:R]->(b) \
+         ON CREATE SET r.branch = 1 ON MATCH SET r.branch = 2";
+    let (db, _dir) = open();
+    run(
+        &db,
+        "CREATE TRIGGER made ON [:R] CREATE BEFORE COMMIT EXECUTE CREATE (l:Made {n: 1})",
+    )
+    .expect("the trigger");
+    run(&db, "CREATE (:A), (:B)").expect("the ends");
+    let (_, held) = hold_in_flight(&db, EffectOwner::Shared);
+    run(&db, MERGE_BOUND).expect("the first");
+    run_again_beside(&db, MERGE_BOUND, held);
+    assert_eq!(numbers(&db, "MATCH (l:Made) RETURN l.n AS n"), [1]);
+    assert_eq!(
+        numbers(&db, "MATCH (:A)-[r:R]->(:B) RETURN r.branch AS n"),
+        [2]
+    );
+}
+
+/// A value that is another one each time it is computed is computed once: the
+/// node MERGE creates is the one it looked for and returns.
+#[test]
+fn a_merge_by_a_computed_value_stores_the_value_it_returns() {
+    let (db, _dir) = open();
+    let of = |statement: &str| {
+        let result = run(&db, statement).expect(statement);
+        assert_eq!(result.rows.len(), 1, "{statement}");
+        result.rows[0].get("key").cloned()
+    };
+    let returned = of("MERGE (u:User {key: randomUUID()}) RETURN u.key AS key");
+    assert!(matches!(returned, Some(Value::String(_))), "{returned:?}");
+    assert_eq!(of("MATCH (u:User) RETURN u.key AS key"), returned);
+}
+
+/// While a unique index is being built, the value of the node an UPSERT
+/// missed is held by that very node: the statement runs again and matches
+/// it. A value held by a node that is none of its pattern is a violation and
+/// is reported as one, with no wait.
+#[test]
+fn an_upsert_during_a_unique_build_matches_the_node_it_missed() {
+    const OTHER: &str = "UPSERT MATCH (u:User {name: 'n'}) \
+         ON CREATE CREATE (u:User {name: 'n', email: 'a@x', seen: 0})";
+    let (db, _dir) = open();
+    let (_, held) = hold_in_flight(&db, EffectOwner::Shared);
+    run(&db, UPSERT).expect("the first");
+    let older = db.begin_transaction().expect("begin");
+    std::thread::scope(|scope| {
+        let built = scope.spawn(|| run(&db, "CREATE UNIQUE INDEX user_email ON :User(email)"));
+        let until = Instant::now() + Duration::from_secs(30);
+        while !db.index_build_status().expect("inspect").iter().any(|s| {
+            s.phase == Some(coordinode_query::index::BuildPhase::AwaitingOlderTransactions)
+        }) {
+            assert!(!built.is_finished(), "the build waits for `older`");
+            assert!(Instant::now() < until, "the build never waited");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        run_again_beside(&db, UPSERT, held);
+        let asleep = sleeps();
+        let refused = run(&db, OTHER);
+        assert!(
+            matches!(refused, Err(DatabaseError::UniqueViolation { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(sleeps(), asleep, "it did not wait");
+        db.rollback_transaction(older).expect("end it");
+        built.join().expect("the build's thread").expect("built");
+    });
+    assert_eq!(seen(&db), [1]);
+}
+
+/// A row of a columnar table lands as it is made, so a statement that wrote
+/// one is not run again by the server: it would write the row once more. The
+/// conflict goes to the caller.
+#[test]
+fn a_statement_that_landed_columnar_rows_is_not_run_again() {
+    const WITH_TRADE: &str = "UPSERT MATCH (u:User {email: 'a@x'}) \
+         ON CREATE CREATE (u:User {email: 'a@x', seen: 0}), (t:Trade {qty: 1})";
+    let (db, _dir) = open();
+    run(&db, "CREATE TABLE Trade (qty INT) STORAGE COLUMNAR").expect("the table");
+    let (_, held) = hold_in_flight(&db, EffectOwner::Shared);
+    run(&db, WITH_TRADE).expect("the first");
+    let asleep = sleeps();
+    let refused = run(&db, WITH_TRADE);
+    assert!(
+        matches!(
+            refused,
+            Err(DatabaseError::TransactionConflict {
+                transaction: None,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(sleeps(), asleep, "it did not wait to run again");
+    drop(held);
+    assert_eq!(seen(&db), [0], "one node, matched by nobody");
+    assert_eq!(
+        numbers(&db, "MATCH (t:Trade) RETURN t.qty AS n"),
+        [1, 1],
+        "the row of each run"
+    );
+}
+
+/// An UPSERT that found no path is refused exactly when a MATCH of the same
+/// pattern, run after the commit beside it, finds one: a way there and back
+/// over one relationship is no path of two, a relationship to another node is
+/// no loop, and the rest of the pattern goes by the same rules.
+#[test]
+fn an_upsert_of_a_path_is_refused_by_what_a_match_finds() {
+    const LINK: &str = "MATCH (a:A {n: 1}), (b:A {n: 2}) CREATE (a)-[:R]->(b)";
+    const TOUCH: &str = "MATCH (a:A {n: 1}), (b:A {n: 2}) CREATE (a)-[:R]->(b) SET a.seen = 1";
+    const BACK: &str = "MATCH (a:A {n: 1}), (b:A {n: 2}) CREATE (a)-[:R]->(b), (b)-[:R]->(a)";
+    const LOOP: &str = "MATCH (a:A {n: 1}) CREATE (a)-[:R]->(a)";
+    const ONWARD: &str = "MATCH (a:A {n: 1}), (b:A {n: 2}) \
+         CREATE (a)-[:R]->(b), (b)-[:R]->(:A {n: 3})";
+    for (pattern, finds) in [
+        ("(a:A)-[:R*2..2]-(b:A)", [false, false, true, false, true]),
+        ("(a:A)-[:R*1..2]-(b:A)", [true, true, true, true, true]),
+        ("(a:A)-[:R]->(a)", [false, false, false, true, false]),
+        ("(a:A)-[:R*2..3]->(a)", [false, false, true, false, false]),
+        (
+            "(a:A)-[:R]->(b:A {n: 2})-[:R]->(a)",
+            [false, false, true, false, false],
+        ),
+    ] {
+        for (meanwhile, found) in [LINK, TOUCH, BACK, LOOP, ONWARD].into_iter().zip(finds) {
+            let (db, _dir) = open();
+            run(&db, "CREATE (:A {n: 1}), (:A {n: 2})").expect("the ends");
+            let id = db.begin_transaction().expect("begin");
+            let upsert = format!("UPSERT MATCH {pattern} ON CREATE CREATE (:Made {{n: 1}})");
+            db.execute_in_transaction(id, &upsert, None).expect(&upsert);
+            run(&db, meanwhile).expect(meanwhile);
+            let matches = numbers(&db, &format!("MATCH {pattern} RETURN count(*) AS n"));
+            assert_eq!(matches != [0], found, "MATCH {pattern} after {meanwhile}");
+            let committed = db.commit_transaction(id);
+            assert_eq!(
+                matches!(&committed, Err(DatabaseError::TransactionConflict { .. })),
+                found,
+                "{pattern} beside {meanwhile}: {committed:?}"
+            );
+            assert_eq!(committed.is_err(), found, "{pattern}: {committed:?}");
+        }
+    }
+}
+
+/// An UPSERT of a path whose ends exist without it is refused by the
+/// relationship between them alone, or by a whole other path of the pattern;
+/// not by a write of an end it saw, by another node that could be an end, nor
+/// by a relationship of another type or the other way round.
+#[test]
+fn only_a_match_of_the_path_refuses_an_upsert_of_it() {
+    const ENDS: &str = "MATCH (a:User {email: 'a@x'}), (b:User {email: 'b@x'})";
     for (meanwhile, refused) in [
         ("MATCH (u:User {email: 'a@x'}) SET u.seen = 1", false),
-        ("CREATE (:User {email: 'b@x'})", true),
+        ("CREATE (:User {email: 'b@x'})", false),
+        (&*format!("{ENDS} CREATE (a)-[:LIKES]->(b)"), false),
+        (&*format!("{ENDS} CREATE (b)-[:KNOWS]->(a)"), false),
+        (&*format!("{ENDS} CREATE (a)-[:KNOWS]->(b)"), true),
+        (
+            "CREATE (:User {email: 'a@x'})-[:KNOWS]->(:User {email: 'b@x'})",
+            true,
+        ),
     ] {
         let (db, _dir) = open();
         run(&db, "CREATE (:User {email: 'a@x'}), (:User {email: 'b@x'})").expect("seed");

@@ -169,14 +169,14 @@ pub enum ClaimScope {
         /// The value's encoded tuple.
         tuple: Vec<u8>,
     },
-    /// The nodes of one pattern, looked for by labels and property values:
-    /// one that would be created if none is there has no identity to claim
-    /// yet. Nodes of one pattern in two namespaces are apart.
-    SoughtNode {
+    /// The matches of one pattern, a node's or a path's: one that would be
+    /// created if none is there has no identity to claim yet. Matches of one
+    /// pattern in two namespaces are apart.
+    SoughtMatch {
         /// The namespace searched.
         namespace: NamespaceId,
         /// The pattern, by its
-        /// [`pattern_key`](crate::txn::sought::SoughtNode::pattern_key).
+        /// [`claim_key`](crate::txn::sought::SoughtMatch::claim_key).
         pattern: Vec<u8>,
     },
 }
@@ -649,11 +649,11 @@ impl ClaimScope {
                 },
             ) => g1 == g2 && t1 == t2,
             (
-                SoughtNode {
+                SoughtMatch {
                     namespace: n1,
                     pattern: p1,
                 },
-                SoughtNode {
+                SoughtMatch {
                     namespace: n2,
                     pattern: p2,
                 },

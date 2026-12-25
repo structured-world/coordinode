@@ -36,6 +36,17 @@ use crate::engine::scope::{NamespaceId, Scope, TreeId};
 use crate::error::{StorageError, StorageResult};
 use crate::oplog::entry::{OplogEntry, OplogOp};
 
+/// Members one write added to an adjacency list
+/// ([`StorageEngine::adjacency_added_since`]).
+pub(crate) struct AddedMembers {
+    /// The list's key.
+    pub(crate) key: Vec<u8>,
+    /// The nodes added.
+    pub(crate) members: Vec<u64>,
+    /// The commit that added them.
+    pub(crate) commit_ts: u64,
+}
+
 /// Newtype wrapper that bridges coordinode-core's `TimestampOracle` to
 /// lsm-tree's `SequenceNumberGenerator` trait. Makes every write's LSM
 /// seqno equal to the HLC timestamp for native MVCC.
@@ -10122,6 +10133,99 @@ impl StorageEngine {
             .tree(part)?
             .get_highest_seqno()
             .is_some_and(|highest| highest >= since_seqno))
+    }
+
+    /// The members added to the adjacency lists of `range` at or after
+    /// `since_seqno` (inclusive), as they were written: whether one is still
+    /// a member is for the caller to read. Lists the store has folded
+    /// together since name every member they hold, with the last commit in
+    /// them. `paid` pays for what is returned.
+    ///
+    /// # Errors
+    ///
+    /// The scan failed, an operand is of no known shape, or the budget
+    /// refused.
+    pub(crate) fn adjacency_added_since(
+        &self,
+        range: (std::ops::Bound<Vec<u8>>, std::ops::Bound<Vec<u8>>),
+        since_seqno: u64,
+        mut paid: Option<&mut coordinode_core::budget::MemoryCharge<'_>>,
+    ) -> StorageResult<Vec<AddedMembers>> {
+        use lsm_tree::{AnyTree, ScanSinceEvent};
+
+        let part = Partition::Adj;
+        let mut added = Vec::new();
+        let mut collect = |ev: ScanSinceEvent| -> StorageResult<()> {
+            let (key, written, commit_ts) = match ev {
+                ScanSinceEvent::Insert { key, value, seqno } => (key, value, seqno),
+                ScanSinceEvent::MergeOperand {
+                    key,
+                    operand,
+                    seqno,
+                } => (key, operand, seqno),
+                // A list taken away adds nobody.
+                _ => return Ok(()),
+            };
+            if coverage::is_reserved(&key) {
+                return Ok(());
+            }
+            if let Some(paid) = &mut paid {
+                // The list of them grows to twice what it holds at most; a
+                // member takes at least a byte as written.
+                let entry = 2 * size_of::<AddedMembers>() + key.len();
+                paid.grow((entry + written.len() * size_of::<u64>()) as u64)?;
+            }
+            let members: Vec<u64> = match written.first() {
+                Some(
+                    &(super::merge::TAG_ADD
+                    | super::merge::TAG_REMOVE
+                    | super::merge::TAG_ADD_BATCH),
+                ) => super::change_feed::adj_operand(&written)
+                    .map_err(|e| StorageError::Serialization(e.to_string()))?
+                    .filter_map(|(is_added, member)| is_added.then_some(member))
+                    .collect(),
+                Some(_) => coordinode_core::graph::edge::PostingList::from_bytes(&written)
+                    .map_err(|e| StorageError::Serialization(format!("adjacency posting: {e}")))?
+                    .into_uids(),
+                None => Vec::new(),
+            };
+            if let Some(paid) = &mut paid {
+                // A list is no longer than its bytes, each member one at
+                // least; an operand adds fewer still.
+                let over = written.len().saturating_sub(members.capacity());
+                paid.shrink((over * size_of::<u64>()) as u64);
+            }
+            if members.is_empty() {
+                return Ok(());
+            }
+            added.push(AddedMembers {
+                key: key.to_vec(),
+                members,
+                commit_ts,
+            });
+            Ok(())
+        };
+        let failed =
+            |e| StorageError::Io(format!("scan_since_seqno_in_range {}: {e}", part.name()));
+        match self.tree(part)? {
+            AnyTree::Standard(t) => {
+                for ev in t
+                    .scan_since_seqno_in_range(since_seqno, range)
+                    .map_err(failed)?
+                {
+                    collect(ev)?;
+                }
+            }
+            AnyTree::Blob(bt) => {
+                for ev in bt
+                    .scan_since_seqno_in_range(since_seqno, range)
+                    .map_err(failed)?
+                {
+                    collect(ev)?;
+                }
+            }
+        }
+        Ok(added)
     }
 
     /// Keys touched (written, merged, or deleted) at or after `since_seqno`

@@ -431,7 +431,7 @@ impl<'a> Evaluation<'a> {
             // A footprint: it keeps a second creation of the pattern out
             // while this one is in flight. What was committed before is
             // decided by [`sought::committed_since`].
-            (ClaimScope::SoughtNode { .. }, ClaimPredicate::FoundOrCreated) => Ok(Verdict::Holds),
+            (ClaimScope::SoughtMatch { .. }, ClaimPredicate::FoundOrCreated) => Ok(Verdict::Holds),
 
             // An overlap this evaluator has no evidence for stays undecided, and
             // a caller treats that as a refusal rather than a pass.

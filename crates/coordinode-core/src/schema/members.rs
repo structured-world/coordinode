@@ -30,20 +30,20 @@ pub enum MemberError {
 
 /// The declared paths still leading somewhere below the value in hand, each
 /// cut down to what remains of it.
-type Remaining<'p, S> = Vec<&'p [S]>;
+pub(crate) type Remaining<'p, S> = Vec<&'p [S]>;
 
 /// Whether the value in hand is itself declared: a path ends at it.
-fn ends_here<S>(paths: &[&[S]]) -> bool {
+pub(crate) fn ends_here<S>(paths: &[&[S]]) -> bool {
     paths.iter().any(|p| p.is_empty())
 }
 
 /// The paths that go on below the value in hand.
-fn below<'p, S>(paths: &[&'p [S]]) -> Remaining<'p, S> {
+pub(crate) fn below<'p, S>(paths: &[&'p [S]]) -> Remaining<'p, S> {
     paths.iter().copied().filter(|p| !p.is_empty()).collect()
 }
 
 /// The paths that go on through field `key`, without it.
-fn through<'p, S: AsRef<str>>(paths: &[&'p [S]], key: &Value) -> Remaining<'p, S> {
+pub(crate) fn through<'p, S: AsRef<str>>(paths: &[&'p [S]], key: &Value) -> Remaining<'p, S> {
     let Some(key) = key.as_str() else {
         return Vec::new();
     };
