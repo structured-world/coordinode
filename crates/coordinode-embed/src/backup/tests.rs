@@ -1828,3 +1828,378 @@ fn a_binary_dump_with_unreadable_postings_is_refused() {
         assert!(!load_recorded(&db), "{what}");
     }
 }
+
+/// What a database of one node and one edge stores of each, by name, read
+/// from the records themselves.
+type StoredProperties = std::collections::BTreeMap<String, coordinode_core::graph::types::Value>;
+
+fn stored_properties(db: &Database) -> (StoredProperties, StoredProperties) {
+    use coordinode_core::graph::edge::decode_edge_props;
+    use coordinode_core::graph::node::NodeRecord;
+    use coordinode_storage::engine::partition::Partition;
+    let interner = db.interner().unwrap();
+    let only = |part, prefix: &[u8]| {
+        let mut rows: Vec<Vec<u8>> = db
+            .engine()
+            .prefix_scan(part, prefix)
+            .unwrap()
+            .map(|row| row.into_inner().unwrap().1.to_vec())
+            .collect();
+        assert_eq!(rows.len(), 1, "{part:?}");
+        rows.remove(0)
+    };
+    let name = |id: u32| interner.resolve(id).unwrap().to_string();
+    let node = NodeRecord::from_msgpack(&only(Partition::Node, b"node:")).unwrap();
+    let edge = decode_edge_props(&only(Partition::EdgeProp, b"edgeprop:")).unwrap();
+    (
+        node.props
+            .into_iter()
+            .map(|(id, v)| (name(id), v))
+            .collect(),
+        edge.into_iter().map(|(id, v)| (name(id), v)).collect(),
+    )
+}
+
+/// `source` through a dump in `format`, in a database of its own.
+fn through_dump(source: &Database, format: BackupFormat) -> (Database, tempfile::TempDir) {
+    let input = dump(source, format);
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    db.restore(format, &input, &RestoreOptions::default())
+        .unwrap_or_else(|e| panic!("{format:?}: {e:?}"));
+    (db, dir)
+}
+
+/// Every stored value comes through every format as the value it is, of a
+/// node and of an edge, by itself and within others.
+/// Bug prevented: a BINARY and a BLOB came back from a text dump as a MAP of
+/// their hex, a VECTOR as an ARRAY, an infinite FLOAT as nothing, and a MAP
+/// that merely has the field `_timestamp` as a TIMESTAMP.
+#[test]
+fn a_dump_keeps_the_type_and_the_bytes_of_every_value() {
+    use coordinode_core::graph::types::{GeoValue, Value};
+    const BYTES: [u8; 4] = [0x00, 0x80, 0xff, 0x3a];
+    let text = |s: &str| rmpv::Value::String(s.into());
+    let map = |fields: &[(&str, Value)]| {
+        Value::Map(
+            fields
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), value.clone()))
+                .collect(),
+        )
+    };
+    let hex = || Value::String("ff".into());
+    let values = [
+        ("binary", Value::Binary(BYTES.to_vec())),
+        ("binary_empty", Value::Binary(Vec::new())),
+        ("blob", Value::Blob(BYTES.to_vec())),
+        ("blob_empty", Value::Blob(Vec::new())),
+        ("vector", Value::Vector(vec![0.1, -2.0, f32::MAX])),
+        (
+            "multi_vector",
+            Value::MultiVector(vec![vec![0.1], vec![2.0]]),
+        ),
+        ("time", Value::Timestamp(-5)),
+        (
+            "place",
+            Value::Geo(GeoValue::Point {
+                lat: 1.5,
+                lon: -2.5,
+            }),
+        ),
+        ("whole_float", Value::Float(3.0)),
+        ("infinite", Value::Float(f64::NEG_INFINITY)),
+        (
+            "within_array",
+            Value::Array(vec![
+                Value::Binary(BYTES.to_vec()),
+                Value::Array(vec![Value::Blob(BYTES.to_vec()), Value::Binary(Vec::new())]),
+            ]),
+        ),
+        ("map_like_binary", map(&[("_binary", hex())])),
+        (
+            "map_beside",
+            map(&[("_binary", hex()), ("other", Value::Int(1))]),
+        ),
+        (
+            "map_like_time",
+            map(&[("_timestamp", Value::Int(1)), ("other", Value::Int(2))]),
+        ),
+        ("map_like_blob", map(&[("_blob_ref", hex())])),
+        (
+            "maps_within",
+            Value::Array(vec![
+                map(&[("_binary", hex())]),
+                map(&[("_map", map(&[("_document", Value::Int(1))]))]),
+            ]),
+        ),
+        (
+            "document",
+            Value::Document(rmpv::Value::Map(vec![
+                (text("z"), rmpv::Value::Binary(BYTES.to_vec())),
+                (text("a"), rmpv::Value::Binary(Vec::new())),
+                (text("large"), rmpv::Value::from(u64::MAX)),
+                (text("single"), rmpv::Value::F32(0.1)),
+                (text("infinite"), rmpv::Value::F64(f64::INFINITY)),
+                (rmpv::Value::from(7), text("by number")),
+                (
+                    text("like"),
+                    rmpv::Value::Array(vec![rmpv::Value::Map(vec![(text("_binary"), text("ff"))])]),
+                ),
+            ])),
+        ),
+    ];
+    let pattern = values
+        .iter()
+        .map(|(name, _)| format!("{name}: ${name}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = Database::open(dir.path()).unwrap();
+    source
+        .execute_cypher_with_params(
+            &format!("CREATE (n:N {{{pattern}}})-[:T {{{pattern}}}]->(n)"),
+            values
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), value.clone()))
+                .collect(),
+        )
+        .unwrap();
+    let written = stored_properties(&source);
+    for (kind, stored) in [("node", &written.0), ("edge", &written.1)] {
+        assert_eq!(stored.len(), values.len(), "{kind}");
+        for name in ["binary", "binary_empty", "blob", "blob_empty", "vector"] {
+            let value = values.iter().find(|(n, _)| *n == name).map(|(_, v)| v);
+            assert_eq!(stored.get(name), value, "{kind} {name}");
+        }
+    }
+
+    for format in OWN_FORMATS {
+        let (restored, _keep) = through_dump(&source, format);
+        let found = stored_properties(&restored);
+        for (kind, stored, written) in [
+            ("node", &found.0, &written.0),
+            ("edge", &found.1, &written.1),
+        ] {
+            let changed: Vec<_> = written
+                .iter()
+                .filter(|(name, value)| stored.get(*name) != Some(value))
+                .map(|(name, value)| (name, value, stored.get(name)))
+                .collect();
+            assert!(changed.is_empty(), "{format:?} {kind}: {changed:#?}");
+            assert_eq!(stored.len(), written.len(), "{format:?} {kind}");
+        }
+    }
+}
+
+/// A property keeps its exact name through every format, of a node and of an
+/// edge; a name a line of a cypher dump cannot hold fails that export.
+/// Bug prevented: a cypher dump wrote the names as they were, so `a:b` broke
+/// its restore and ` w ` came back as `w`.
+#[test]
+fn a_dump_keeps_the_name_of_every_property() {
+    use coordinode_core::graph::types::Value;
+    const NAMES: [&str; 14] = [
+        "w",
+        " w ",
+        "a:b",
+        "a,b",
+        "a`b",
+        "`",
+        "``",
+        "a}",
+        "{a",
+        "[",
+        "say \"a: 1, b\"",
+        "1st",
+        "имя",
+        "]->(n1)",
+    ];
+    let properties: serde_json::Map<String, serde_json::Value> = NAMES
+        .iter()
+        .zip(1i64..)
+        .map(|(name, i)| ((*name).to_owned(), serde_json::json!(["a, b: `", i])))
+        .collect();
+    let node = serde_json::json!(
+        {"type": "node", "id": 1, "labels": ["N"], "properties": properties}
+    );
+    let edge = serde_json::json!({
+        "type": "edge", "source": 1, "target": 1, "edge_type": "T", "properties": properties,
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let source = Database::open(dir.path()).unwrap();
+    let input = format!("{node}\n{edge}\n");
+    source
+        .restore(
+            BackupFormat::Json,
+            &input.as_bytes(),
+            &RestoreOptions::default(),
+        )
+        .unwrap();
+    let written: StoredProperties = NAMES
+        .iter()
+        .zip(1i64..)
+        .map(|(name, i)| {
+            let value = Value::Array(vec![Value::String("a, b: `".into()), Value::Int(i)]);
+            ((*name).to_owned(), value)
+        })
+        .collect();
+    let written = (written.clone(), written);
+    assert_eq!(stored_properties(&source), written);
+    for format in OWN_FORMATS {
+        let (restored, _keep) = through_dump(&source, format);
+        assert_eq!(stored_properties(&restored), written, "{format:?}");
+    }
+
+    let (db, _keep) = nodes_with_ids(&[1, 2]);
+    let edge =
+        r#"{"type":"edge","source":1,"target":2,"edge_type":"T","properties":{"two\nlines":1}}"#;
+    db.restore(
+        BackupFormat::Json,
+        &edge.as_bytes(),
+        &RestoreOptions::default(),
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    let snapshot = db.engine().snapshot();
+    let refused =
+        export::export_cypher(db.engine(), &db.interner().unwrap(), 1, &snapshot, &mut out);
+    assert!(
+        matches!(&refused, Err(export::ExportError::Serialization(m)) if m.contains("line break")),
+        "{refused:?}"
+    );
+}
+
+/// A text dump whose properties are no value a dump holds is refused before
+/// anything of it is written, by what is wrong with it.
+#[test]
+fn unreadable_properties_of_a_text_dump_are_refused() {
+    let json = |value: &str| {
+        let line = |id: u64, properties: &str| {
+            format!(r#"{{"type":"node","id":{id},"labels":["N"],"properties":{properties}}}"#)
+        };
+        // The first node is whole: it must not be written either.
+        line(1, "{}") + "\n" + &line(2, &format!(r#"{{"v":{value}}}"#))
+    };
+    let cypher = |properties: &str| format!("CREATE (n1:N);\nCREATE (n2:N {{{properties}}});\n");
+    for (format, input, why) in [
+        (BackupFormat::Json, json(r#"{"_binary":"abc"}"#), "_binary"),
+        (BackupFormat::Json, json(r#"{"_binary":7}"#), "_binary"),
+        (
+            BackupFormat::Json,
+            json(r#"{"_blob_ref":"zz"}"#),
+            "_blob_ref",
+        ),
+        (
+            BackupFormat::Json,
+            json(r#"{"_timestamp":"now"}"#),
+            "_timestamp",
+        ),
+        (
+            BackupFormat::Json,
+            json(r#"{"_vector":[1,"x"]}"#),
+            "_vector",
+        ),
+        (
+            BackupFormat::Json,
+            json(r#"{"_multi_vector":[[1],[1,2]]}"#),
+            "_multi_vector",
+        ),
+        (BackupFormat::Json, json(r#"{"_float":"many"}"#), "_float"),
+        (BackupFormat::Json, json(r#"{"_map":1}"#), "_map"),
+        (BackupFormat::Json, json(r#"{"_new_kind":1}"#), "_new_kind"),
+        (
+            BackupFormat::Json,
+            json(r#"[{"_document":{"_binary":"abc"}}]"#),
+            "_binary",
+        ),
+        (BackupFormat::Cypher, cypher("`open: 1"), "unterminated"),
+        (BackupFormat::Cypher, cypher("a 1"), "a 1"),
+        (BackupFormat::Cypher, cypher("a: 1 b: 2"), "b: 2"),
+        (BackupFormat::Cypher, cypher("a: 1,"), "a: 1,"),
+        (BackupFormat::Cypher, cypher("a: open"), "open"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(dir.path()).unwrap();
+        let refused = db.restore(format, &input.as_bytes(), &RestoreOptions::default());
+        assert!(
+            matches!(&refused, Err(restore::RestoreError::InvalidFormat(m)
+                | restore::RestoreError::Deserialization(m)) if m.contains(why)),
+            "{input}: {refused:?}"
+        );
+        assert_eq!(node_count(&mut db), 0, "{input}");
+        assert!(!load_recorded(&db), "{input}");
+    }
+}
+
+/// A map of another product's export is the map it says, whatever its fields
+/// are called: only a dump of this one writes the types of its values.
+#[test]
+fn a_map_of_an_import_is_no_value_of_another_type() {
+    use coordinode_core::graph::types::Value;
+    let input = concat!(
+        r#"{"type":"node","id":"1","labels":["N"],"properties":{"m":{"_timestamp":5}}}"#,
+        "\n",
+        r#"{"type":"relationship","id":"1","label":"T","start":{"id":"1"},"end":{"id":"1"},"#,
+        r#""properties":{"m":{"_binary":"ff"}}}"#,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    db.restore(
+        BackupFormat::ApocJson,
+        &input.as_bytes(),
+        &RestoreOptions::default(),
+    )
+    .unwrap();
+    let (node, edge) = stored_properties(&db);
+    let map = |name: &str, value| Value::Map([(name.to_owned(), value)].into());
+    assert_eq!(node.get("m"), Some(&map("_timestamp", Value::Int(5))));
+    assert_eq!(
+        edge.get("m"),
+        Some(&map("_binary", Value::String("ff".into())))
+    );
+}
+
+/// A definition activated while a binary load stands interrupted binds the
+/// edges the load has yet to write: its rerun is refused before it writes one
+/// and completes once the definition admits them.
+/// Bug prevented: a rerun did not ask the definitions, and whole postings are
+/// written past the check of a commit, so an edge without its required
+/// property became visible.
+#[test]
+fn a_resumed_binary_load_is_held_to_the_definitions_made_since() {
+    use coordinode_core::schema::definition::{EdgeTypeSchema, PropertyDef, PropertyType};
+    let input = undefined_edges_dump("KNOWS", r#"{"w":1}"#);
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    // Interrupted before the first posting: the record of the load is there.
+    record_load(&db, &input, 0);
+    let define = |property: PropertyDef| {
+        let mut schema = EdgeTypeSchema::new("KNOWS");
+        schema.add_property(property);
+        schema.resolve_identity(None).unwrap();
+        db.define_edge_type(schema).unwrap();
+    };
+    define(PropertyDef::new("w", PropertyType::Int).not_null());
+    let refused = db.restore(BackupFormat::Binary, &input, &RestoreOptions::default());
+    assert!(
+        matches!(&refused, Err(restore::RestoreError::SchemaMismatch(m))
+            if m.contains("'KNOWS': node:1 -> node:200: NOT NULL violation: 'w'")),
+        "{refused:?}"
+    );
+    assert!(
+        load_recorded(&db),
+        "what the load began is still unfinished"
+    );
+
+    define(PropertyDef::new("w", PropertyType::Int));
+    let restored = db
+        .restore(BackupFormat::Binary, &input, &RestoreOptions::default())
+        .unwrap();
+    assert_eq!((restored.nodes, restored.edges), (3, 2));
+    assert!(!load_recorded(&db));
+    assert_eq!(
+        edges_of(&mut db, "KNOWS"),
+        [(1, 2, Some(1)), (1, 200, None)]
+    );
+}
