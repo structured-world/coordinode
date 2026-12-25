@@ -359,15 +359,26 @@ impl Held {
     }
 }
 
-/// Run `query` while a commit of the fold lands in the middle of it, the one
-/// after `steps` others: it has its timestamp and waits for the journal when
-/// the query starts, and is applied whole at the step `pause` installs a hook
-/// in. The database holds two tasks and a thing.
+/// [`while_the_fold_lands_then`], answering what `query` returned.
 fn while_the_fold_lands(
     steps: usize,
     query: &str,
     pause: impl FnOnce(Box<dyn FnOnce() + Send>),
 ) -> Vec<coordinode_query::executor::row::Row> {
+    while_the_fold_lands_then(steps, query, pause, |_| ()).0
+}
+
+/// Run `query` while a commit of the fold lands in the middle of it, the one
+/// after `steps` others: it has its timestamp and waits for the journal when
+/// the query starts, and is applied whole at the step `pause` installs a hook
+/// in. The database holds two tasks and a thing. `then` looks at it once the
+/// query has ended.
+fn while_the_fold_lands_then<T>(
+    steps: usize,
+    query: &str,
+    pause: impl FnOnce(Box<dyn FnOnce() + Send>),
+    then: impl FnOnce(&Database) -> T,
+) -> (Vec<coordinode_query::executor::row::Row>, T) {
     use std::sync::mpsc::channel;
 
     // On disk: a database in memory keeps no journal to hold a commit at.
@@ -417,7 +428,7 @@ fn while_the_fold_lands(
         reached.send(()).unwrap_or_default();
         landed.recv().unwrap_or_default();
     }));
-    std::thread::scope(|scope| {
+    let rows = std::thread::scope(|scope| {
         let reading = scope.spawn(|| run(db, query));
         let paused = reaches.recv_timeout(PARKS_WITHIN);
         let latest = engine.oracle().expect("oracle").current().as_raw();
@@ -428,7 +439,8 @@ fn while_the_fold_lands(
             .unwrap_or_else(|at| panic!("the commit at {at} did not land"));
         land.send(()).expect("the reader waits");
         reading.join().expect("the query ends").expect(query)
-    })
+    });
+    (rows, then(db))
 }
 
 /// A scan of the label finds each carrier once while the fold of the change
@@ -444,6 +456,35 @@ fn a_scan_the_fold_lands_in_finds_every_carrier() {
             .expect("hook") = Some(hook);
     });
     assert_eq!(rows.len(), 3, "{rows:?}");
+}
+
+/// A write to every carrier of the label reaches each while the fold moves
+/// their entries.
+/// Bug prevented: the write chose its nodes as the scan did, and left the
+/// carriers moved unwritten without a conflict.
+#[test]
+fn a_write_the_fold_lands_in_reaches_every_carrier() {
+    let query = "MATCH (n:Thing) SET n.title = 'seen' RETURN n.title AS t";
+    let titles = |rows: Vec<coordinode_query::executor::row::Row>| -> Vec<_> {
+        rows.iter().map(|row| row.get("t").cloned()).collect()
+    };
+    let (rows, stored) = while_the_fold_lands_then(
+        0,
+        query,
+        |hook| {
+            *coordinode_modality::index::BETWEEN_LABEL_SCOPES
+                .lock()
+                .expect("hook") = Some(hook);
+        },
+        // Every node, not through the label the fold moves.
+        |db| {
+            await_folded(db);
+            let stored = "MATCH (n) RETURN n.title AS t";
+            titles(run(db, stored).expect(stored))
+        },
+    );
+    let every = vec![Some(Value::String("seen".into())); 3];
+    assert_eq!((titles(rows), stored), (every.clone(), every));
 }
 
 /// A count of the label counts each carrier once while the fold settles what

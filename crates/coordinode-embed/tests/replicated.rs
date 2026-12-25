@@ -5847,3 +5847,102 @@ async fn a_definition_changed_before_it_is_dated_is_not_written_over() {
     .await;
     assert!(result.is_ok(), "TIMED OUT");
 }
+
+/// A count answered by a follower counts each carrier once while the fold
+/// that settles the label's counter applies there in the middle of it.
+/// Bug prevented: the follower read at its clock, past a commit its log had
+/// still to bring it, and added what the change left pending to a counter
+/// that already held it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follower_count_a_fold_applies_in_counts_every_carrier_once() {
+    use std::sync::mpsc::channel;
+
+    const WITHIN: Duration = Duration::from_secs(30);
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (members, _ports) = group(&dirs, None).await;
+        followers_reach_the_leader(&members).await;
+        let (leader, follower) = (&members[0], &members[1]);
+        for setup in [
+            "CREATE NODE TYPE Thing WITH (title: STRING)",
+            "CREATE NODE TYPE Task WITH (title: STRING)",
+            "CREATE (:Task {title: 'x'}), (:Task {title: 'y'}), (:Thing {title: 'z'})",
+        ] {
+            leader.execute(Statement::new(setup)).await.expect(setup);
+        }
+
+        // The fold stops after its first step: the next one settles the
+        // counter.
+        let (stepped, steps) = channel();
+        let (go_on, goes_on) = channel::<()>();
+        let mut waits = true;
+        *coordinode_query::index::lifecycle::AFTER_FOLD_STEP.lock() = Some(Box::new(move |_| {
+            stepped.send(()).unwrap_or_default();
+            if std::mem::take(&mut waits) {
+                goes_on.recv().unwrap_or_default();
+            }
+            false
+        }));
+        leader
+            .execute(Statement::new("ALTER NODE TYPE Task SET IMPLIES (Thing)"))
+            .await
+            .expect("the change");
+        tokio::task::block_in_place(|| steps.recv_timeout(WITHIN)).expect("the first step");
+        // The entry after the step carries the bound that closes it.
+        leader
+            .execute(Statement::new("CREATE (:Marker)"))
+            .await
+            .expect("a write");
+        let stepped = leader.member().node().applied_index();
+        let node = follower.member().node();
+        wait_until("the follower applied the first step", || {
+            node.applied_index() >= stepped
+        })
+        .await;
+
+        // The follower stops applying; the fold's next step commits on the
+        // other two and waits in its log.
+        let (reached, release) = node.pause_apply_at(node.applied_index() + 1);
+        leader
+            .execute(Statement::new("CREATE (:Marker)"))
+            .await
+            .expect("a write");
+        reached.await.expect("the applies stopped");
+        go_on.send(()).expect("the fold waits");
+        tokio::task::block_in_place(|| steps.recv_timeout(WITHIN)).expect("the next step");
+        let settled = leader.member().node().applied_index();
+
+        let (reading, reads) = channel();
+        let (land, landed) = channel::<()>();
+        *coordinode_query::index::lifecycle::AFTER_PENDING_COUNT.lock() =
+            Some(Box::new(move || {
+                reading.send(()).unwrap_or_default();
+                landed.recv().unwrap_or_default();
+            }));
+        let database = Arc::clone(follower.database());
+        let counted = tokio::task::spawn_blocking(move || {
+            database.read().execute_cypher_shared(
+                "MATCH (n:Thing) RETURN count(n) AS c",
+                None,
+                None,
+                None,
+                None,
+            )
+        });
+        tokio::task::block_in_place(|| reads.recv_timeout(WITHIN)).expect("the count under way");
+        drop(release);
+        wait_until("the step applies on the follower", || {
+            node.applied_index() >= settled
+        })
+        .await;
+        land.send(()).expect("the count waits");
+        let counted = counted.await.expect("join").expect("the count");
+        assert_eq!(counted.rows[0].get("c"), Some(&Value::Int(3)));
+
+        for m in members.into_iter().rev() {
+            m.shutdown().await.unwrap();
+        }
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
