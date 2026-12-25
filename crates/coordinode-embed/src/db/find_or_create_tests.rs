@@ -46,6 +46,16 @@ fn run(db: &Database, statement: &str) -> Result<CypherResult, DatabaseError> {
     db.execute_cypher_shared(statement, None, None, None, None)
 }
 
+/// As [`run`], ended by its deadline should it never end by itself: a scope
+/// joins its threads, whatever the test has concluded.
+fn run_in_time(db: &Database, statement: &str) -> Result<CypherResult, DatabaseError> {
+    let options = StatementOptions {
+        deadline: Some(Instant::now() + Duration::from_secs(60)),
+        ..StatementOptions::default()
+    };
+    db.execute_cypher_shared_with(statement, None, None, &options)
+}
+
 fn open() -> (Database, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     (Database::open(dir.path()).expect("open"), dir)
@@ -238,7 +248,8 @@ struct HoldsFirst {
 
 impl HoldsFirst {
     /// Put in front of `db`'s pipeline: told when the first proposal is
-    /// held, and what lets it go on.
+    /// held, and what lets it go on, dropped if not used. Whatever else
+    /// writes, a session of a namespace opened first among it, comes before.
     fn install(db: &mut Database) -> (Receiver<()>, Sender<()>) {
         let (arrived, held) = channel();
         let (release, go_on) = channel();
@@ -300,21 +311,24 @@ fn two_upserts_of_one_key_at_once_create_one_node_and_match_it() {
     db.engine().create_namespace("other").expect("create other");
     // Its label and property names are bound before a proposal is held.
     run(&db, "CREATE (:User {email: 'z', tenant: 0, seen: 100})").expect("seed");
-    let (held, release) = HoldsFirst::install(&mut db);
+    // Its first open writes the catalog of its namespace.
     let other = db.session("other").expect("a session of other");
+    let (held, release) = HoldsFirst::install(&mut db);
     let registry = Arc::clone(db.engine().claim_registry());
 
     let outcomes = std::thread::scope(|scope| {
-        let first = scope.spawn(|| run(&db, FIRST));
+        // Dropped with a failed expectation, before the threads are joined.
+        let release = release;
+        let first = scope.spawn(|| run_in_time(&db, FIRST));
         held.recv_timeout(Duration::from_secs(30))
             .expect("the first is held at its proposal");
-        let second = scope.spawn(|| run(&db, SECOND));
+        let second = scope.spawn(|| run_in_time(&db, SECOND));
         let until = Instant::now() + Duration::from_secs(30);
         while registry.waiting() == 0 && !second.is_finished() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(1));
         }
         let waited = registry.waiting();
-        let beside = scope.spawn(|| (run(&db, OTHER_KEY), run(&other, FIRST)));
+        let beside = scope.spawn(|| (run_in_time(&db, OTHER_KEY), run_in_time(&other, FIRST)));
         let passed = ends(&beside);
         release.send(()).expect("let the first go on");
         let (other_key, other_namespace) = beside.join().expect("the others' thread");
@@ -324,13 +338,13 @@ fn two_upserts_of_one_key_at_once_create_one_node_and_match_it() {
         second.join().expect("the second's thread").expect("second");
         (waited, passed)
     });
-    assert_eq!(outcomes, (1, true), "(waiting for the key, others passed)");
     assert_eq!(
         seen(&db),
         [1, 10, 100],
         "one node of the key, matched once; the other key's and the seed"
     );
     assert_eq!(seen(&other), [0], "the other namespace's own node");
+    assert_eq!(outcomes, (1, true), "(waiting for the key, others passed)");
 }
 
 /// Two UPSERTs run side by side wait for each other exactly when they ask for
@@ -375,10 +389,11 @@ fn upserts_side_by_side_wait_only_for_an_equal_pattern() {
         let (held, release) = HoldsFirst::install(&mut db);
         let registry = Arc::clone(db.engine().claim_registry());
         let waited = std::thread::scope(|scope| {
-            let one = scope.spawn(|| run(&db, first));
+            let release = release;
+            let one = scope.spawn(|| run_in_time(&db, first));
             held.recv_timeout(Duration::from_secs(30))
                 .expect("the first is held at its proposal");
-            let other = scope.spawn(|| run(&db, second));
+            let other = scope.spawn(|| run_in_time(&db, second));
             let until = Instant::now() + Duration::from_secs(30);
             while registry.waiting() == 0 && !other.is_finished() && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(1));
@@ -389,8 +404,8 @@ fn upserts_side_by_side_wait_only_for_an_equal_pattern() {
             other.join().expect("the second's thread").expect(second);
             waited
         });
-        assert_eq!(waited, waits, "{second} beside {first}");
         assert_eq!(seen(&db), stored, "{second} beside {first}");
+        assert_eq!(waited, waits, "{second} beside {first}");
     }
 }
 
