@@ -566,7 +566,8 @@ async fn a_client_write_waits_for_follower_room_and_then_commits() {
 }
 
 /// Tells of each write a member refused for lack of room, by the bytes it
-/// asked for: the event the refusal itself is logged with.
+/// asked for: the event the refusal itself is logged with. The test's output
+/// keeps that event whole, its class and what it was judged on included.
 struct Refusals(tokio::sync::mpsc::UnboundedSender<u64>);
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Refusals {
@@ -579,12 +580,14 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Refusals {
         struct Refusal {
             write: bool,
             bytes: u64,
+            told: String,
         }
         impl tracing::field::Visit for Refusal {
             fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
                 if field.name() == "bytes" {
                     self.bytes = value;
                 }
+                self.record_debug(field, &value);
             }
             fn record_debug(
                 &mut self,
@@ -593,12 +596,15 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Refusals {
             ) {
                 if field.name() == "message" {
                     self.write = format!("{value:?}") == "footprint refused a write";
+                } else {
+                    self.told += &format!(" {}={value:?}", field.name());
                 }
             }
         }
         let mut refusal = Refusal::default();
         event.record(&mut refusal);
         if refusal.write {
+            eprintln!("refused:{}", refusal.told);
             // The test may be over.
             self.0.send(refusal.bytes).unwrap_or_default();
         }
