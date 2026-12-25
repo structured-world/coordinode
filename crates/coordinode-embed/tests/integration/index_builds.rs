@@ -7,9 +7,11 @@
 
 use std::time::{Duration, Instant};
 
+use coordinode_core::budget::BudgetStop;
 use coordinode_core::graph::types::Value;
 use coordinode_core::schema::definition::{ConstraintKind, ConstraintState};
-use coordinode_embed::{ConstraintDeclaration, Database};
+use coordinode_embed::db::StatementOptions;
+use coordinode_embed::{ConstraintDeclaration, Database, DatabaseError};
 use coordinode_modality::IndexState;
 use coordinode_query::index::{BuildPhase, BuildState, BuildStatus, IndexBuildConfig};
 
@@ -51,6 +53,41 @@ fn create_index(db: &Database, statement: &str) -> Result<(), String> {
     db.execute_cypher_shared(statement, None, None, None, None)
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+/// A statement of the embedding host that runs out of its own time while its
+/// index is being built is refused as late; the index stands and its build
+/// goes on.
+/// Bug prevented: waiting with the database in hand, it was answered
+/// BUILDING after its deadline.
+#[test]
+fn a_statement_out_of_time_before_its_index_is_built_is_late() {
+    let (db, _dir) = open_db();
+    let older = db.begin_transaction().expect("begin");
+    let options = StatementOptions {
+        deadline: Some(Instant::now() + Duration::from_secs(2)),
+        ..StatementOptions::default()
+    };
+    let late = db.execute_cypher_shared_with(
+        "CREATE INDEX user_email ON :User(email)",
+        None,
+        None,
+        &options,
+    );
+    assert!(
+        matches!(late, Err(DatabaseError::Budget(BudgetStop::Deadline))),
+        "{:?}",
+        late.map(|answered| answered.rows)
+    );
+
+    let held = await_held(&db, "user_email");
+    db.rollback_transaction(older)
+        .expect("end the older transaction");
+    let built = db
+        .index_build(held.generation, Duration::from_secs(20))
+        .expect("inspect")
+        .expect("the build is known");
+    assert_eq!(built.record.map(|r| r.state), Some(BuildState::Published));
 }
 
 fn holders(db: &mut Database, email: &str) -> usize {
