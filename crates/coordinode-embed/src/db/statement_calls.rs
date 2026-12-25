@@ -337,8 +337,9 @@ impl<'d> StatementCalls<'d> {
             let mut left = None;
             let ran = self.step(within, |database| {
                 // The statement may have ended while it waited, for the
-                // database last; what it has made already is answered all the
-                // same.
+                // database last: a change still to be made is not begun. One
+                // made already stands, and its plan checks the statement's
+                // end as it goes on.
                 if matches!(ended, WaitEnded::Folded(_)) {
                     budget.check()?;
                 }

@@ -106,13 +106,19 @@ pub struct ProofWait {
 
 impl ProofWait {
     /// Wait for the operation, up to the end of the statement's waits. It
-    /// goes on whatever ends the wait.
+    /// goes on whatever ends the wait. A statement with time left goes on
+    /// without the outcome; one out of time is refused.
     pub(super) fn outwait(self, budget: &QueryBudget) -> Result<ProvedChange, ExecutionError> {
         let outcome = self.builds.wait_until(
             self.change.operation(),
             Some(self.until),
             Some(budget.cancelled()),
         )?;
+        if outcome.is_none() {
+            // The statement's own end, when that ended the wait: it is
+            // refused as late, its change standing.
+            budget.check()?;
+        }
         Ok(ProvedChange {
             change: self.change,
             outcome,
