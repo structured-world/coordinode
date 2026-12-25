@@ -644,6 +644,64 @@ fn commit_identity(
     .map(drop)
 }
 
+/// Two first definitions of one relationship type, each made with the name
+/// still free, are a conflict for the one committed second, though they
+/// identify relationships differently: it was never judged against the first.
+/// Bug prevented: the second was refused as contradicting a definition its
+/// author had not seen, which no retry was said to help.
+#[test]
+fn a_definition_made_beside_another_conflicts_with_it() {
+    use coordinode_storage::engine::transaction::CommitError;
+
+    let fx = open_engine();
+    let engine = &fx.engine;
+    let oracle = coordinode_core::txn::timestamp::TimestampOracle::new();
+    let store = LocalSchemaStore::new(engine);
+    let mut temporal = EdgeTypeSchema::new("FOLLOWS");
+    temporal.temporal = true;
+
+    let mut one = identity_txn(engine, &oracle);
+    let mut other = identity_txn(engine, &oracle);
+    for (txn, schema) in [
+        (&mut one, &temporal),
+        (&mut other, &EdgeTypeSchema::new("FOLLOWS")),
+    ] {
+        assert_eq!(
+            store
+                .load_edge_type_for_update_txn(txn, "FOLLOWS")
+                .expect("read"),
+            None
+        );
+        store.save_edge_type_txn(txn, schema).expect("stage");
+    }
+    commit_identity(&mut one).expect("the first");
+    assert!(matches!(
+        commit_identity(&mut other),
+        Err(CommitError::RevisionMismatch {
+            expected: None,
+            current: Some(_)
+        })
+    ));
+
+    // Seen, the definition is what the change contradicts.
+    let mut again = identity_txn(engine, &oracle);
+    store
+        .load_edge_type_for_update_txn(&mut again, "FOLLOWS")
+        .expect("read")
+        .expect("defined");
+    let mut plain = EdgeTypeSchema::new("FOLLOWS");
+    plain.schema_revision = 2;
+    store.save_edge_type_txn(&mut again, &plain).expect("stage");
+    assert!(matches!(
+        commit_identity(&mut again),
+        Err(CommitError::DefinitionContradicted { edge_type, .. }) if edge_type == "FOLLOWS"
+    ));
+    assert_eq!(
+        store.load_edge_type("FOLLOWS").expect("load"),
+        Some(temporal)
+    );
+}
+
 /// A label's first use allocates its identity, and every later use, read or
 /// write, finds the same one; a name never used has none, and a read never
 /// allocates one.

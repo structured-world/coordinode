@@ -10,6 +10,18 @@ fn standalone(defaults: AdmissionDefaults) -> (Admitter, tempfile::TempDir) {
     )
 }
 
+/// What `call` answers when first polled, `None` when it waits for anything.
+async fn answered_at_once<T>(call: impl Future<Output = T>) -> Option<T> {
+    let mut call = std::pin::pin!(call);
+    std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(match call.as_mut().poll(cx) {
+            std::task::Poll::Ready(answer) => Some(answer),
+            std::task::Poll::Pending => None,
+        })
+    })
+    .await
+}
+
 /// An immediate read checks its state at once, with or without a deadline,
 /// and its end refuses as not ready rather than as the deadline.
 #[test]
@@ -409,22 +421,22 @@ async fn a_bound_admitter_waits_for_its_own_namespaces_commits_only() {
     let (own, own_held) = hold(session_id);
     let later = commit();
     assert!(later > own, "{later} is stamped above {own}");
-    let refused = bound.admit(read, &immediate(later), false).await;
+    let request = immediate(later);
+    let refused = answered_at_once(bound.admit(read, &request, false)).await;
     assert!(
-        matches!(refused, Err(DatabaseError::ReadNotReady { requested, .. }) if requested == later),
+        matches!(&refused, Some(Err(DatabaseError::ReadNotReady { requested, .. })) if *requested == later),
         "the session's own commit in flight holds its read: {refused:?}"
     );
-    let refused = bound
-        .await_start_bound(
-            Some(later),
-            Some(ReadConcernLevel::Majority),
-            Readiness::Immediate,
-            None,
-            None,
-        )
-        .await;
+    let refused = answered_at_once(bound.await_start_bound(
+        Some(later),
+        Some(ReadConcernLevel::Majority),
+        Readiness::Immediate,
+        None,
+        None,
+    ))
+    .await;
     assert!(
-        matches!(refused, Err(DatabaseError::ReadNotReady { requested, .. }) if requested == later),
+        matches!(&refused, Some(Err(DatabaseError::ReadNotReady { requested, .. })) if *requested == later),
         "the session's own commit in flight holds its start: {refused:?}"
     );
     let unbound = admitter.admit(read, &immediate(later), false).await;
