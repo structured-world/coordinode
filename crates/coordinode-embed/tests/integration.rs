@@ -61,6 +61,7 @@ mod integration {
     mod per_level_routing;
     mod procedures;
     mod projection;
+    mod relationship_types;
     mod relationship_uniqueness;
     mod retention;
     mod retype;

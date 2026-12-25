@@ -869,10 +869,8 @@ fn an_upsert_asking_by_the_match_itself_goes_by_its_values() {
 /// by a relationship of another type or the other way round.
 #[test]
 fn only_a_match_of_the_path_refuses_an_upsert_of_it() {
-    // The type exists before: two that create the first relationship of one
-    // conflict over the type, whatever they create it between.
-    const SEED: &str = "CREATE (:User {email: 'a@x'}), (:User {email: 'b@x'}), \
-         (:Other)-[:KNOWS]->(:Other)";
+    // Neither type is known before: a first use is no match of the path.
+    const SEED: &str = "CREATE (:User {email: 'a@x'}), (:User {email: 'b@x'})";
     const ENDS: &str = "MATCH (a:User {email: 'a@x'}), (b:User {email: 'b@x'})";
     for (meanwhile, refused) in [
         ("MATCH (u:User {email: 'a@x'}) SET u.seen = 1", false),
