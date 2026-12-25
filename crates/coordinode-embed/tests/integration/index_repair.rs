@@ -11,7 +11,7 @@
 
 use coordinode_core::graph::node::NodeId;
 use coordinode_core::graph::types::Value;
-use coordinode_core::index::encoding::{encode_entry_key, encode_tuple};
+use coordinode_core::index::encoding::{encode_entry_key, encode_tuple, encode_unique_claim_key};
 use coordinode_core::txn::read_concern::{ReadConcern, ReadConcernLevel};
 use coordinode_embed::Database;
 use coordinode_embed::db::{CypherResult, DatabaseError};
@@ -1193,12 +1193,28 @@ fn wrong_again(db: &Database, wrong: i64) {
     misattribute(db, "u_email", "a@x", wrong);
 }
 
+/// The commit that last changed who holds `value` in the unique index
+/// `name`. A repair putting the owner's entry back and the one removing the
+/// wrong entry are two commits, and each moves it.
+fn owner_changed_at(db: &Database, name: &str, value: &str) -> u64 {
+    let index = index_named(db.engine(), name).expect("index");
+    let tuple = encode_tuple(&[Value::String(value.into())]).expect("tuple");
+    db.engine()
+        .record_version(
+            Partition::Idx,
+            &encode_unique_claim_key(index.id.as_raw(), &tuple),
+        )
+        .expect("read the revision")
+        .expect("the value was taken")
+}
+
 /// Run the write `query` through a wrong entry, in a view holding the commit
 /// at `after_ts`. Its lookup starts a check
 /// that repairs the entry in the background, conditioned on the holder's
 /// record; a write to that node committing while the repair is in flight is
 /// refused as a conflict, and is run again, as a client retries a conflict,
-/// once the check has finished.
+/// once the check has finished: in a view holding the repair, which a commit
+/// of the background in flight beside it could otherwise leave out.
 fn write_through_wrong_entry(
     db: &mut Database,
     wrong: i64,
@@ -1211,8 +1227,25 @@ fn write_through_wrong_entry(
         Err(DatabaseError::TransactionConflict {
             transaction: None, ..
         }) => {
-            check(db, "u_email");
-            run_after(db, query, after_ts).unwrap_or_else(|e| panic!("{query}: {e:?}"))
+            let owner = id_of_after(db, "a@x", after_ts);
+            let (_, outcome) = check(db, "u_email");
+            assert!(
+                matches!(outcome, CheckOutcome::Verified { .. }),
+                "{query}: {outcome:?}"
+            );
+            assert_eq!(
+                holders(db, "u_email", "a@x"),
+                [u64::try_from(owner).expect("id")],
+                "{query}: the entry names the node holding the value"
+            );
+            let repaired = owner_changed_at(db, "u_email", "a@x");
+            run_after(db, query, repaired).unwrap_or_else(|e| {
+                // A later commit tells that the owner was written once more
+                // after the check ended; an equal one does not tell which
+                // key was refused, nor why.
+                let last = owner_changed_at(db, "u_email", "a@x");
+                panic!("{query}: {e:?}; the value's owner changed at {repaired}, last at {last}")
+            })
         }
         Err(e) => panic!("{query}: {e:?}"),
     }
