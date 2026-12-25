@@ -2736,9 +2736,25 @@ impl CoordinodeStateMachine {
         if let (Some(oracle), Some(at)) = (&oracle, engine.closure_frontier().checked_sub(1)) {
             oracle.advance_to(coordinode_core::txn::timestamp::Timestamp::from_raw(at));
         }
+        let next = last_applied.map_or(0, |id| id.index + 1);
+        // A tree that durably holds more than the others (installed from a
+        // peer further along, or alone in having its last fold flushed) is
+        // left alone until the applies pass it, as before the restart: a fold
+        // short of its base would lower it, and a later restart would apply
+        // the entries between a second time.
+        let mut applies = RaftApplyState::new(next);
+        if let Some(held) = &replay_skip {
+            for tree in held.trees() {
+                if let Some(base) = held.base_of(tree)
+                    && base > next
+                {
+                    applies.raise_floor(tree, base);
+                }
+            }
+        }
         // A tree replaced just before a crash may still refuse that bound.
         engine
-            .serve_reopened_trees(last_applied.map_or(0, |id| id.index + 1))
+            .serve_reopened_trees(next)
             .map_err(|e| io::Error::other(format!("serve the replaced trees: {e}")))?;
         // A snapshot a crash left half received installs nowhere.
         crate::snapshot::clear_snapshot_dir(&engine)
@@ -2755,7 +2771,7 @@ impl CoordinodeStateMachine {
 
         let gate = Arc::new(RaftApplyGate {
             state: tokio::sync::Mutex::new(GateState {
-                applies: RaftApplyState::new(last_applied.map_or(0, |id| id.index + 1)),
+                applies,
                 last: last_applied,
                 installing: false,
             }),
