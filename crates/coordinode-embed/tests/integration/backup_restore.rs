@@ -690,6 +690,58 @@ fn every_temporal_node_version_survives_every_format() {
     }
 }
 
+/// A version of a VALIDATED temporal type that declares no `valid_to` comes
+/// back ended where it was: its end is read by its field id, unlike the other
+/// properties the type does not declare, which are kept by name.
+#[test]
+fn a_version_of_a_validated_type_comes_back_ended() {
+    for format in OWN_FORMATS {
+        let define = |db: &mut Database| {
+            db.execute_cypher(
+                "CREATE NODE TYPE Person TEMPORAL WITH \
+                 (name: STRING NOT NULL, valid_from: INT NOT NULL)",
+            )
+            .unwrap();
+            db.execute_cypher("ALTER LABEL Person SET SCHEMA VALIDATED")
+                .unwrap();
+        };
+        let current = |db: &mut Database| {
+            db.execute_cypher("MATCH (p:Person) RETURN p.name AS name, p.note AS note")
+                .unwrap()
+        };
+        let versions = |db: &Database| {
+            super::helpers::temporal_versions(db, "Person")
+                .into_iter()
+                .map(|r| ["id", "valid_from", "valid_to", "name"].map(|c| r.get(c).cloned()))
+                .collect::<Vec<_>>()
+        };
+        let dir1 = tempfile::tempdir().unwrap();
+        let mut db1 = Database::open(dir1.path()).unwrap();
+        define(&mut db1);
+        db1.execute_cypher("CREATE (:Person {name: 'Alice', valid_from: 1000, note: 'a'})")
+            .unwrap();
+        db1.execute_cypher("CREATE (:Person {name: 'Bob', valid_from: 1000, note: 'b'})")
+            .unwrap();
+        db1.execute_cypher("MATCH (p:Person {name: 'Alice'}) SET p.valid_to = 2000")
+            .unwrap();
+        let open = current(&mut db1);
+        assert_eq!(open.len(), 1, "Alice's version has ended");
+        assert_eq!(open[0].get("note"), Some(&Value::String("b".into())));
+        let stored = versions(&db1);
+        assert_eq!(stored.len(), 2);
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut db2 = Database::open(dir2.path()).unwrap();
+        if format == BackupFormat::Cypher {
+            define(&mut db2);
+        }
+        db2.restore(format, &dump_of(&db1, format), &RestoreOptions::default())
+            .unwrap();
+        assert_eq!(current(&mut db2), open, "{format:?}");
+        assert_eq!(versions(&db2), stored, "{format:?}");
+    }
+}
+
 /// A restored database answers through its B-tree indexes and enforces their
 /// constraints for the restored nodes: the load writes node records directly,
 /// so the indexes are built from them before the restore returns, whether the
