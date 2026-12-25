@@ -869,6 +869,10 @@ fn an_upsert_asking_by_the_match_itself_goes_by_its_values() {
 /// by a relationship of another type or the other way round.
 #[test]
 fn only_a_match_of_the_path_refuses_an_upsert_of_it() {
+    // The type exists before: two that create the first relationship of one
+    // conflict over the type, whatever they create it between.
+    const SEED: &str = "CREATE (:User {email: 'a@x'}), (:User {email: 'b@x'}), \
+         (:Other)-[:KNOWS]->(:Other)";
     const ENDS: &str = "MATCH (a:User {email: 'a@x'}), (b:User {email: 'b@x'})";
     for (meanwhile, refused) in [
         ("MATCH (u:User {email: 'a@x'}) SET u.seen = 1", false),
@@ -882,7 +886,7 @@ fn only_a_match_of_the_path_refuses_an_upsert_of_it() {
         ),
     ] {
         let (db, _dir) = open();
-        run(&db, "CREATE (:User {email: 'a@x'}), (:User {email: 'b@x'})").expect("seed");
+        run(&db, SEED).expect("seed");
         let id = db.begin_transaction().expect("begin");
         db.execute_in_transaction(id, UPSERT_LINK, None)
             .expect("creates the path it did not find");
