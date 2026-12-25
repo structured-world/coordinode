@@ -2494,7 +2494,6 @@ async fn a_partition_installed_ahead_is_left_alone_until_the_applies_pass_it() {
 /// counted twice after the next one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_partition_installed_ahead_keeps_its_position_across_restarts() {
-    use coordinode_storage::engine::core::{PartitionCopy, RaftPosition};
     let dir = tempfile::tempdir().expect("tempdir");
     let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
         "default",
@@ -2508,39 +2507,11 @@ async fn a_partition_installed_ahead_keeps_its_position_across_restarts() {
         let sm = CoordinodeStateMachine::new(Arc::clone(&engine)).expect("state machine");
         (engine, sm)
     };
-    let key = b"counter:degree:1";
-    let counted = |engine: &StorageEngine| {
-        engine
-            .get(Partition::Counter, key)
-            .expect("get")
-            .map(|value| value.to_vec())
-    };
-    // From where the store resumes, as openraft delivers them again.
-    let resumed = |engine: &StorageEngine, through: u64| -> Vec<Entry> {
-        let coverage = engine.raft_coverage().expect("coverage");
-        let (next, _) = coverage.resume_point().expect("a resume point");
-        (next.max(1)..=through)
-            .map(|index| two_tree_merge_entry(index, 1000 * index))
-            .collect()
-    };
 
     {
         let (engine, mut sm) = open();
         apply_entries(&mut sm, vec![two_tree_merge_entry(1, 1000)]).await;
-        let copy = PartitionCopy {
-            rows: vec![(key.to_vec(), 6i64.to_le_bytes().to_vec())],
-            position: Some(RaftPosition {
-                next: 7,
-                payload: rmp_serde::to_vec(&log_id(1, 6)).expect("payload"),
-            }),
-        };
-        let installer = Arc::clone(&engine);
-        tokio::task::spawn_blocking(move || {
-            installer.install_partition(Partition::Counter, &copy, true)
-        })
-        .await
-        .expect("install task")
-        .expect("install");
+        install_counter_through(&engine, 6).await.expect("install");
         engine.persist().expect("persist");
     }
     {
@@ -2550,7 +2521,7 @@ async fn a_partition_installed_ahead_keeps_its_position_across_restarts() {
         apply_entries(&mut sm, entries).await;
         assert_eq!(
             counted(&engine),
-            Some(6i64.to_le_bytes().to_vec()),
+            6,
             "the copy holds every entry applied so far"
         );
         engine.persist().expect("persist");
@@ -2560,9 +2531,185 @@ async fn a_partition_installed_ahead_keeps_its_position_across_restarts() {
     apply_entries(&mut sm, entries).await;
     assert_eq!(
         counted(&engine),
-        Some(8i64.to_le_bytes().to_vec()),
+        8,
         "six from the copy, then entries 7 and 8"
     );
+}
+
+/// How many of the entries `two_tree_merge_entry` makes Counter holds.
+fn counted(engine: &StorageEngine) -> i64 {
+    let value = engine
+        .get(Partition::Counter, b"counter:degree:1")
+        .expect("get")
+        .expect("counted");
+    i64::from_le_bytes(value[..].try_into().expect("a counter"))
+}
+
+/// The entries through `through` from where the store resumes, as openraft
+/// delivers them again after a restart.
+fn resumed(engine: &StorageEngine, through: u64) -> Vec<Entry> {
+    let coverage = engine.raft_coverage().expect("coverage");
+    let (next, _) = coverage.resume_point().expect("a resume point");
+    (next.max(1)..=through)
+        .map(|index| two_tree_merge_entry(index, 1000 * index))
+        .collect()
+}
+
+/// Replace Counter with a peer's copy holding the entries through `last`.
+async fn install_counter_through(
+    engine: &Arc<StorageEngine>,
+    last: u64,
+) -> Result<(), coordinode_storage::error::StorageError> {
+    use coordinode_storage::engine::core::{PartitionCopy, RaftPosition};
+    let copy = PartitionCopy {
+        rows: vec![(b"counter:degree:1".to_vec(), last.to_le_bytes().to_vec())],
+        position: Some(RaftPosition {
+            next: last + 1,
+            payload: rmp_serde::to_vec(&log_id(1, last)).expect("payload"),
+        }),
+    };
+    let engine = Arc::clone(engine);
+    tokio::task::spawn_blocking(move || engine.install_partition(Partition::Counter, &copy, true))
+        .await
+        .expect("install task")
+}
+
+/// Install a copy through entry 6 while the applies stand past entry 1, then
+/// one through entry 4, the store reopened in between when `reopen`. The
+/// second is refused with the first left whole, and the applies end with
+/// every entry counted once.
+/// Bug prevented: the second copy was held to the applies only. It replaced
+/// the first, whose position went on skipping entries 5 and 6: they were
+/// lost.
+async fn a_copy_behind_the_one_installed_is_refused(reopen: bool) {
+    use coordinode_storage::error::StorageError;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let open = || {
+        let engine = open_dir(dir.path());
+        let sm = CoordinodeStateMachine::new(Arc::clone(&engine)).expect("state machine");
+        (engine, sm)
+    };
+    let (mut engine, mut sm) = open();
+    apply_entries(&mut sm, vec![two_tree_merge_entry(1, 1000)]).await;
+    install_counter_through(&engine, 6)
+        .await
+        .expect("the first copy");
+    let mut entries: Vec<Entry> = (2..=8).map(|i| two_tree_merge_entry(i, 1000 * i)).collect();
+    if reopen {
+        engine.persist().expect("persist");
+        drop(sm);
+        drop(engine);
+        (engine, sm) = open();
+        entries = resumed(&engine, 8);
+    }
+
+    let second = install_counter_through(&engine, 4).await;
+    let kept = counted(&engine);
+    apply_entries(&mut sm, entries).await;
+    assert_eq!(counted(&engine), 8, "every entry once; second: {second:?}");
+    assert!(
+        matches!(second, Err(StorageError::PositionBehind { .. })),
+        "a copy behind the tree it replaces: {second:?}"
+    );
+    assert_eq!(kept, 6, "the refusal left the first copy whole");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_behind_the_one_installed_is_refused_at_once() {
+    a_copy_behind_the_one_installed_is_refused(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_behind_the_one_installed_is_refused_after_a_restart() {
+    a_copy_behind_the_one_installed_is_refused(true).await;
+}
+
+/// A tree that flushed entries the others lost is skipped for exactly those
+/// when the log brings them again, so a copy that ends before them cannot
+/// take its place: they would be skipped over rows that lack them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_behind_the_entries_a_tree_flushed_alone_is_refused() {
+    use coordinode_storage::error::StorageError;
+    use lsm_tree::AbstractTree;
+    let rig = coordinode_test_fixtures::PowerRig::new();
+    let entries: Vec<Entry>;
+    {
+        let (engine, oracle) = open_rig_engine(&rig);
+        let mut sm = CoordinodeStateMachine::with_oracle(Arc::clone(&engine), Some(oracle.clone()))
+            .expect("open");
+        let ts = oracle.current().as_raw() + 1_000;
+        entries = (1..=3)
+            .map(|index| two_tree_merge_entry(index, ts + index))
+            .collect();
+        apply_entries(&mut sm, entries.clone()).await;
+        let counter = engine.tree(Partition::Counter).expect("tree");
+        counter.flush_active_memtable(0).expect("flush");
+        counter.persist_flushes().expect("persist the flush");
+        drop(sm);
+        rig.cut(engine);
+    }
+    let (engine, oracle) = open_rig_engine(&rig);
+    let mut sm =
+        CoordinodeStateMachine::with_oracle(Arc::clone(&engine), Some(oracle)).expect("reopen");
+    assert_eq!(counted(&engine), 3, "Counter kept what it flushed");
+    let (applied, _) = sm.applied_state().await.expect("state");
+    assert_eq!(applied, None, "the other trees lost the entries");
+
+    let copy = install_counter_through(&engine, 1).await;
+    apply_entries(&mut sm, entries).await;
+    assert_eq!(counted(&engine), 3, "every entry once; copy: {copy:?}");
+    assert!(
+        matches!(copy, Err(StorageError::PositionBehind { .. })),
+        "a copy behind the tree it replaces: {copy:?}"
+    );
+}
+
+/// A rebuild from a checkpoint and the local log ends where the applies
+/// stand, so a tree that holds more is not rebuilt until they pass it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partition_installed_ahead_is_not_rebuilt_from_a_checkpoint() {
+    use openraft::entry::RaftEntry;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = open_dir(dir.path());
+    let mut log = LogStore::open(Arc::clone(&engine)).expect("log");
+    let mut sm = CoordinodeStateMachine::new(Arc::clone(&engine)).expect("open");
+    // The rebuild reads the log from the checkpoint's base, 0: the group's
+    // initial membership.
+    let membership = openraft::Membership::new(
+        vec![std::collections::BTreeSet::from([1])],
+        std::collections::BTreeMap::from([(1, MemberNode::new("http://node-1".into(), None))]),
+    )
+    .expect("a uniform configuration");
+    let first = vec![
+        Entry::new_membership(log_id(1, 0), membership),
+        two_tree_merge_entry(1, 1000),
+    ];
+    append_durable(&mut log, first.clone()).await;
+    apply_entries(&mut sm, first).await;
+    let ckpt_root = tempfile::tempdir().expect("tempdir");
+    let ckpt = ckpt_root.path().join("c");
+    checkpoint_off_runtime(&engine, &ckpt).await;
+    install_counter_through(&engine, 6).await.expect("install");
+
+    let rebuilder = Arc::clone(&engine);
+    let oplog = log.oplog_handle();
+    let rebuilt = tokio::task::spawn_blocking(move || {
+        rebuild_partition_from_checkpoint(&rebuilder, &oplog, &ckpt, Partition::Counter)
+    })
+    .await
+    .expect("rebuild task");
+    let kept = counted(&engine);
+    let later: Vec<Entry> = (2..=8).map(|i| two_tree_merge_entry(i, 1000 * i)).collect();
+    append_durable(&mut log, later.clone()).await;
+    apply_entries(&mut sm, later).await;
+    assert_eq!(
+        counted(&engine),
+        8,
+        "every entry once; rebuilt: {rebuilt:?}"
+    );
+    let refused = rebuilt.expect_err("a rebuild behind the tree it replaces");
+    assert!(refused.to_string().contains("behind"), "{refused}");
+    assert_eq!(kept, 6, "the refusal left the copy whole");
 }
 
 /// A snapshot sent while a partition stands ahead of the applies carries
