@@ -497,6 +497,60 @@ async fn an_answer_does_not_outwait_the_call() {
     assert!(stored(&svc, "Errand").is_some(), "it had committed");
 }
 
+/// A publication cancelled while it waits for the database, its fold gone
+/// through, publishes nothing once it has the database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_publication_cancelled_while_it_waits_for_the_database_publishes_nothing() {
+    let held = FoldHeld::new().await;
+    let chore = held.chore;
+    let parsed = ParsedPublication::from_proto(chore_implies_thing(chore)).expect("a request");
+    let database = Arc::clone(held.svc.database());
+    let cancel = CancelFlag::new();
+    // Asked right before each attempt takes the database.
+    let (attempt, attempts) = channel();
+    let publishing = std::thread::spawn({
+        let cancel = cancel.clone();
+        move || {
+            publish_here(
+                &database,
+                ActingContext::Trusted,
+                parsed,
+                &ChangeBounds {
+                    decides: &|| {
+                        attempt.send(()).unwrap_or_default();
+                        Ok(())
+                    },
+                    deadline: None,
+                    cancel: &cancel,
+                },
+            )
+        }
+    });
+    held.waits.recv_timeout(PATIENCE).expect("it waits");
+    attempts.recv_timeout(PATIENCE).expect("the first attempt");
+
+    let database = Arc::clone(held.svc.database());
+    let (svc, _dir) = {
+        let exclusive = database.try_write_for(PATIENCE).expect("the database");
+        let released = held.release();
+        attempts.recv_timeout(PATIENCE).expect("the second attempt");
+        cancel.cancel();
+        drop(exclusive);
+        released
+    };
+    let answered = publishing.join().expect("the call ends");
+    assert!(
+        matches!(answered, Err(DatabaseError::Budget(BudgetStop::Cancelled))),
+        "{answered:?}"
+    );
+    let stands = stored(&svc, "Chore").expect("Chore");
+    assert_eq!(stands.schema_revision, chore);
+    assert!(
+        stands.implies().is_empty() && stands.candidate().is_none(),
+        "{stands:?}"
+    );
+}
+
 /// A publication that may no longer be made when its wait ends publishes
 /// nothing: cancelled or out of time it ends with the fold still held back,
 /// and one whose member stopped deciding meanwhile is refused at its next
