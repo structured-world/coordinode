@@ -6715,6 +6715,9 @@ mod projection;
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod readiness_wait_tests;
 mod schema_calls;
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod schema_use_tests;
 mod state_cut;
 mod statement_calls;
 #[cfg(feature = "tenancy")]
