@@ -37,9 +37,10 @@ fn number(row: &Row, column: &str) -> i64 {
     }
 }
 
-/// The `n` of `a` and `c` of each match of `matching`, sorted.
-fn ends(db: &mut Database, matching: &str) -> Vec<(i64, i64)> {
-    let rows = run(db, &format!("{matching} RETURN a.n AS a, c.n AS c"));
+/// The `n` of `a` and `c` in each row `returning` (`RETURN`, or `RETURN
+/// DISTINCT`) gives for `matching`, sorted.
+fn ends(db: &mut Database, matching: &str, returning: &str) -> Vec<(i64, i64)> {
+    let rows = run(db, &format!("{matching} {returning} a.n AS a, c.n AS c"));
     let mut ends: Vec<_> = rows
         .iter()
         .map(|row| (number(row, "a"), number(row, "c")))
@@ -55,18 +56,16 @@ fn assert_matches(db: &mut Database, matching: &str, expected: &[(i64, i64)]) {
     distinct.dedup();
     for threshold in [1_000_000, 1] {
         db.set_adaptive_parallel_threshold(threshold);
-        assert_eq!(ends(db, matching), expected, "{matching} at {threshold}");
+        let rows = ends(db, matching, "RETURN");
+        assert_eq!(rows, expected, "{matching} at {threshold}");
         let counted = run(db, &format!("{matching} RETURN count(*) AS n"));
         assert_eq!(
             number(&counted[0], "n"),
             expected.len() as i64,
             "{matching} counted at {threshold}"
         );
-        let once = run(
-            db,
-            &format!("{matching} RETURN DISTINCT a.n AS a, c.n AS c"),
-        );
-        assert_eq!(once.len(), distinct.len(), "{matching} at {threshold}");
+        let once = ends(db, matching, "RETURN DISTINCT");
+        assert_eq!(once, distinct, "{matching}, distinct at {threshold}");
     }
 }
 
