@@ -266,11 +266,10 @@ async fn a_constraint_refused_by_its_build_is_withdrawn() {
         .await
         .expect_err("two nodes hold the value");
     assert_eq!(refused.code(), tonic::Code::AlreadyExists, "{refused:?}");
+    // The host's own constraint stands, as it did before the call.
     let left = svc.database().read().constraints().expect("list");
-    assert!(
-        !left.iter().any(|c| c.constraint.name == "user_email"),
-        "{left:?}"
-    );
+    let left: Vec<_> = left.iter().map(|c| c.constraint.name.as_str()).collect();
+    assert_eq!(left, ["org_name"]);
 }
 
 /// A client leaving while its constraint is being built ends the call at
