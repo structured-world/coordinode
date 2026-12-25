@@ -47,7 +47,7 @@ fn label(
     }
 }
 
-fn unique(name: &str, label: &str, property: &str) -> schema::CreateConstraintRequest {
+pub(super) fn unique(name: &str, label: &str, property: &str) -> schema::CreateConstraintRequest {
     schema::CreateConstraintRequest {
         name: name.to_string(),
         target: Some(schema::create_constraint_request::Target::Label(

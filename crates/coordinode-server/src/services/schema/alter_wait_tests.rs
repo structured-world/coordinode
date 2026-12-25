@@ -28,7 +28,7 @@ use crate::services::statement::StatementExecutor;
 
 const CHORE_IMPLIES_THING: &str = "ALTER NODE TYPE Chore SET IMPLIES (Thing)";
 
-fn call(query: &str) -> tonic::Request<ExecuteCypherRequest> {
+pub(super) fn call(query: &str) -> tonic::Request<ExecuteCypherRequest> {
     Request::new(ExecuteCypherRequest {
         query: query.to_string(),
         ..Default::default()
@@ -36,7 +36,7 @@ fn call(query: &str) -> tonic::Request<ExecuteCypherRequest> {
 }
 
 /// A session over `database`.
-fn session(database: &Arc<RwLock<Database>>) -> DatabaseCursorEngine {
+pub(super) fn session(database: &Arc<RwLock<Database>>) -> DatabaseCursorEngine {
     DatabaseCursorEngine::from_executor(StatementExecutor::new(Arc::clone(database)))
 }
 
@@ -68,7 +68,7 @@ fn change_in_session(
 }
 
 /// A transaction begun in `session`.
-fn begin(session: &DatabaseCursorEngine) -> TransactionId {
+pub(super) fn begin(session: &DatabaseCursorEngine) -> TransactionId {
     let id = coordinode_embed::db::draw_transaction_id();
     session
         .begin_transaction(
