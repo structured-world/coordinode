@@ -2203,3 +2203,75 @@ fn a_resumed_binary_load_is_held_to_the_definitions_made_since() {
         [(1, 2, Some(1)), (1, 200, None)]
     );
 }
+
+/// A node of a VALIDATED label keeps its properties, the declared and those
+/// it does not declare, through every format; the undeclared ones stay by
+/// name, and give a target that has the definition no field id.
+/// Bug prevented: the text dumps left out what a VALIDATED label does not
+/// declare, without a word.
+#[test]
+fn a_dump_keeps_the_undeclared_properties_of_a_validated_label() {
+    use coordinode_core::graph::node::NodeRecord;
+    use coordinode_core::graph::types::Value;
+    use coordinode_core::schema::definition::{
+        LabelSchema, PlacementPolicy, PropertyDef, PropertyType, SchemaMode,
+    };
+    use coordinode_storage::engine::partition::Partition;
+    let define = |db: &Database| {
+        let mut schema = LabelSchema::new("Reading", PlacementPolicy::NodeId);
+        schema.set_mode(SchemaMode::Validated);
+        schema.add_property(PropertyDef::new("unit", PropertyType::String));
+        db.define_label(schema).unwrap();
+    };
+    let read = |db: &mut Database| {
+        let rows = db
+            .execute_cypher("MATCH (r:Reading) RETURN r.unit AS unit, r.raw AS raw, r.`a:b` AS odd")
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        ["unit", "raw", "odd"].map(|name| rows[0].get(name).cloned())
+    };
+    let raw = Value::Binary(vec![0x00, 0x80, 0xff, 0x3a]);
+    let written = [
+        Some(Value::String("bar".into())),
+        Some(raw.clone()),
+        Some(Value::Int(7)),
+    ];
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = Database::open(dir.path()).unwrap();
+    define(&source);
+    source
+        .execute_cypher_with_params(
+            "CREATE (:Reading {unit: 'bar', raw: $raw, `a:b`: 7})",
+            [("raw".to_owned(), raw.clone())].into(),
+        )
+        .unwrap();
+    assert_eq!(read(&mut source), written);
+
+    for format in OWN_FORMATS {
+        let input = dump(&source, format);
+        let dir = tempfile::tempdir().unwrap();
+        let mut restored = Database::open(dir.path()).unwrap();
+        // A cypher dump carries no definitions.
+        if format == BackupFormat::Cypher {
+            define(&restored);
+        }
+        restored
+            .restore(format, &input, &RestoreOptions::default())
+            .unwrap();
+        assert_eq!(read(&mut restored), written, "{format:?}");
+
+        let mut records = restored
+            .engine()
+            .prefix_scan(Partition::Node, b"node:")
+            .unwrap();
+        let (_, record) = records.next().unwrap().into_inner().unwrap();
+        let record = NodeRecord::from_msgpack(&record).unwrap();
+        assert_eq!(record.get_extra("raw"), Some(&raw), "{format:?}");
+        assert_eq!(record.props.len(), 1, "{format:?}");
+        for undeclared in ["raw", "a:b"] {
+            let id = restored.interner().unwrap().lookup(undeclared);
+            assert_eq!(id, None, "{format:?} {undeclared}");
+        }
+    }
+}
