@@ -1968,6 +1968,43 @@ fn a_publication_waits_for_the_fold_it_overlaps() {
     }
 }
 
+/// A definition whose label is defined by another between its staging and its
+/// commit is refused as a conflict to run again; run again it is refused as
+/// already defined, and the other definition stands.
+/// Bug prevented: definitions share the database, so the loser no longer
+/// meets the winner before its own commit; an untyped refusal there would
+/// read as a failure of the store.
+#[test]
+fn a_definition_meeting_another_of_its_label_at_the_commit_conflicts() {
+    let (db, _dir) = open();
+    let declared = super::Declarations {
+        labels: vec![(user(None), super::Existing::Refuse)],
+        ..super::Declarations::default()
+    };
+    let mut other = 0;
+    let lost = db.attempt_publication(&declared, || {
+        other = db.define_label(user(Some("age")))?;
+        Ok(())
+    });
+    match lost {
+        Err(DatabaseError::TransactionConflict {
+            transaction: None, ..
+        }) => {}
+        Err(refused) => panic!("refused as something else: {refused:?}"),
+        Ok(_) => panic!("both definitions were made"),
+    }
+    let stands = user_named(&db, "User");
+    assert_eq!(stands.schema_revision, other);
+    assert!(stands.properties.contains_key("age"));
+    match db.define_label(user(None)) {
+        Err(DatabaseError::CatalogObjectExists {
+            object: CatalogObject::Label,
+            name,
+        }) => assert_eq!(name, "User"),
+        answered => panic!("defined twice: {answered:?}"),
+    }
+}
+
 /// Equal packages published at once converge on one set of objects: each
 /// call either publishes, keeps what the other published, or meets a
 /// retriable conflict; the catalog ends with one label, one constraint

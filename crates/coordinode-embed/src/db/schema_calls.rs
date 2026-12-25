@@ -9,7 +9,7 @@ use core::time::Duration;
 use std::time::Instant;
 
 use coordinode_core::budget::{BudgetStop, CancelFlag, Thrown};
-use coordinode_core::schema::definition::{ConstraintState, LabelSchema};
+use coordinode_core::schema::definition::{ConstraintState, EdgeTypeSchema, LabelSchema};
 use coordinode_core::txn::command::ActingContext;
 use coordinode_modality::StoreError;
 use coordinode_query::executor::runner::{CatalogObject, ExecutionError};
@@ -112,6 +112,34 @@ where
         options: &CatalogOptions,
     ) -> Result<LabelSchema, DatabaseError> {
         self.publish_label_definition(options.actor.clone(), schema, Existing::Refuse)
+    }
+
+    /// [`Database::define_edge_type_with`], answering with the definition this
+    /// call's commit published: never one a later change made of it, nor one
+    /// a read of the catalog may not show yet.
+    ///
+    /// # Errors
+    ///
+    /// As there and as [`Self::publish_schema`].
+    pub fn define_edge_type(
+        &self,
+        schema: EdgeTypeSchema,
+        options: &CatalogOptions,
+    ) -> Result<EdgeTypeSchema, DatabaseError> {
+        let name = schema.name.clone();
+        let published = self.publish(
+            &Declarations {
+                actor: options.actor.clone(),
+                edge_types: vec![(schema, Existing::Refuse)],
+                ..Declarations::default()
+            },
+            None,
+        )?;
+        published
+            .edge_types
+            .into_iter()
+            .next()
+            .ok_or_else(|| left_no_definition("edge type", &name))
     }
 
     /// [`Database::await_schema`], for no longer than the call lasts.
@@ -243,7 +271,7 @@ where
         // One end for all the call waits for: the fold of an earlier change
         // it overlaps, then its own proof.
         let until = self.no_later(builds.statement_deadline()?);
-        let Published { report, labels } = self.publish(
+        let Published { report, labels, .. } = self.publish(
             &Declarations {
                 actor,
                 labels: vec![(schema, existing)],
@@ -260,12 +288,10 @@ where
                 return Ok(in_force);
             }
         }
-        labels.into_iter().next().ok_or_else(|| {
-            ExecutionError::from(StoreError::Invariant(format!(
-                "the publication of :{name} left no definition of it"
-            )))
-            .into()
-        })
+        labels
+            .into_iter()
+            .next()
+            .ok_or_else(|| left_no_definition("label", &name))
     }
 
     /// Resolves once the call is cancelled, when it can be.
@@ -288,4 +314,13 @@ where
         }
         Ok(())
     }
+}
+
+/// A publication that committed the definition of `what` `name` and left
+/// none to answer with: a broken catalog, not a refusal.
+fn left_no_definition(what: &str, name: &str) -> DatabaseError {
+    ExecutionError::from(StoreError::Invariant(format!(
+        "the publication of {what} '{name}' left no definition of it"
+    )))
+    .into()
 }

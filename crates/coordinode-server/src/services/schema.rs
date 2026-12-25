@@ -1350,21 +1350,15 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         )?;
 
         self.await_write_authority(deadline).await?;
-        let name = req.name;
-        let edge_type = super::blocking(|| -> Result<schema::EdgeType, Status> {
-            let db = super::write_by(&database, deadline).map_err(db_error_to_status)?;
-            db.define_edge_type_with(definition, &change_of(actor))
-                .map_err(db_error_to_status)?;
-            db.edge_type_schemas()
-                .map_err(db_error_to_status)?
-                .iter()
-                .find(|s| s.name == name)
-                .map(edge_type_to_proto)
-                .ok_or_else(|| {
-                    Status::internal(format!("edge type '{name}' vanished after its definition"))
-                })
-        })?;
-        Ok(Response::new(edge_type))
+        self.bounded(deadline, move |bounds| {
+            // Answered as this call left it, as a label is.
+            schema_calls(&database, bounds)
+                .define_edge_type(definition, &change_of(actor))
+                .map(|defined| edge_type_to_proto(&defined))
+                .map_err(db_error_to_status)
+        })
+        .await
+        .map(Response::new)
     }
 
     async fn list_edge_types(

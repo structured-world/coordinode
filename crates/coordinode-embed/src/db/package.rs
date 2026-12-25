@@ -295,6 +295,8 @@ pub(super) struct Published {
     /// The label definitions as its own commit published them, or, when it
     /// changed nothing, as it found them: whatever changes them next.
     pub(super) labels: Vec<LabelSchema>,
+    /// The edge type definitions its own commit published.
+    pub(super) edge_types: Vec<EdgeTypeSchema>,
 }
 
 /// What one attempt of a publication came to.
@@ -343,6 +345,8 @@ pub(super) struct StagedPackage {
     /// The label definitions the commit publishes, or, with nothing to
     /// commit, those found in place.
     labels: Vec<LabelSchema>,
+    /// The edge type definitions the commit publishes.
+    edge_types: Vec<EdgeTypeSchema>,
     /// The indexes the commit publishes building.
     published: Vec<coordinode_query::index::IndexDefinition>,
     /// The certifications the commit admits.
@@ -660,6 +664,7 @@ impl Database {
                 objects,
                 changes,
                 labels: staged.into_values().map(|l| l.schema).collect(),
+                edge_types: Vec::new(),
                 published: Vec::new(),
                 certifications: Vec::new(),
             });
@@ -723,6 +728,7 @@ impl Database {
                 .filter(|l| l.dirty)
                 .map(|l| l.schema)
                 .collect(),
+            edge_types: edge_writes,
             published,
             certifications: operation.into_iter().collect(),
         })
@@ -786,6 +792,7 @@ impl Database {
             objects,
             changes,
             labels,
+            edge_types,
             published,
             certifications,
         } = staged;
@@ -803,6 +810,7 @@ impl Database {
                     objects,
                 },
                 labels,
+                edge_types,
             });
         }
         if let Err(refused) = self.commit_catalog_txn(txn) {
@@ -838,6 +846,7 @@ impl Database {
                 objects,
             },
             labels,
+            edge_types,
         })
     }
 

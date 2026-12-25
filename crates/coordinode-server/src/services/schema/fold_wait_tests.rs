@@ -146,7 +146,8 @@ impl FoldHeld {
             self.svc.database().try_write_for(PATIENCE).is_some(),
             "the waiting call holds the database"
         );
-        self.svc
+        let follows = self
+            .svc
             .create_edge_type(Request::new(schema::CreateEdgeTypeRequest {
                 name: "FOLLOWS".to_string(),
                 properties: vec![],
@@ -154,7 +155,9 @@ impl FoldHeld {
                 discriminator: String::new(),
             }))
             .await
-            .expect("a change that shares nothing");
+            .expect("a change that shares nothing")
+            .into_inner();
+        assert_eq!((follows.name.as_str(), follows.declared), ("FOLLOWS", true));
     }
 
     /// End the commit in flight; the fold goes through.
@@ -267,17 +270,17 @@ async fn a_publication_waiting_for_a_fold_serves_others() {
     assert!(published.committed);
 }
 
-/// A definition waiting for a fold serves others as a publication does, and
-/// one whose client went away meanwhile defines nothing.
-/// Bug prevented: it held the database exclusively, and went on for a client
-/// that had left.
+/// A publication whose client went away while it waited for a fold serves
+/// others meanwhile, ends with the fold still held back and changes nothing.
+/// Bug prevented: a change went on for a client that had left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_definition_whose_client_left_the_wait_defines_nothing() {
+async fn a_publication_whose_client_left_the_wait_publishes_nothing() {
     let held = FoldHeld::new().await;
+    let revision = held.chore;
     let svc = Arc::clone(&held.svc);
-    let defining = ServedApart::new(async move {
+    let publishing = ServedApart::new(async move {
         let answered = svc
-            .create_label(Request::new(label("Errand", &["Thing"])))
+            .publish_schema(Request::new(chore_implies_thing(revision)))
             .await;
         panic!("answered with the fold held: {answered:?}");
     });
@@ -285,56 +288,63 @@ async fn a_definition_whose_client_left_the_wait_defines_nothing() {
     held.assert_serves_others().await;
 
     // The whole call has ended with the fold still held back.
-    defining.client_leaves().await;
-    assert!(held.stored("Errand").is_none());
+    publishing.client_leaves().await;
 
     let (svc, _dir) = held.release();
-    assert!(stored(&svc, "Errand").is_none());
-    let defined = svc
-        .create_label(Request::new(label("Errand", &["Thing"])))
+    let chore = stored(&svc, "Chore").expect("Chore");
+    assert!(chore.implies().is_empty() && chore.candidate().is_none());
+    assert_eq!(chore.schema_revision, revision);
+    let published = svc
+        .publish_schema(Request::new(chore_implies_thing(revision)))
         .await
-        .expect("nothing defined it")
+        .expect("still at the revision it was asked at")
         .into_inner();
-    assert_eq!(defined.implies, ["Thing"]);
+    assert!(published.committed);
 }
 
-/// Of two definitions of one label waiting for the same fold, one is made and
-/// the other is refused as what it is: the label defined meanwhile, or a
-/// conflict to retry. The winner's definition stands.
-/// Bug prevented: definitions no longer exclude each other through the
-/// database's lock, so the loser may meet the winner only at its commit.
+/// New definitions beside a held fold are made at once and answered as they
+/// were made: a type implying the label being folded too, since it has no
+/// stored nodes whose entries could move. A commit in flight holds back what
+/// a read of the catalog shows, not what the definition's commit made.
+/// Bug prevented: the answer was looked up by name afterwards, so a success
+/// came back as an internal error while any commit was in flight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_concurrent_definition_of_one_label_is_refused_by_type() {
+async fn definitions_beside_a_held_fold_are_answered_as_made() {
     let held = FoldHeld::new().await;
-    let define = |svc: Arc<SchemaServiceImpl>| {
-        tokio::spawn(async move {
-            svc.create_label(Request::new(label("Errand", &["Thing"])))
-                .await
-        })
-    };
-    let one = define(Arc::clone(&held.svc));
-    held.waits.recv_timeout(PATIENCE).expect("the first waits");
-    let waits = next_fold_wait();
-    let other = define(Arc::clone(&held.svc));
-    waits.recv_timeout(PATIENCE).expect("the second waits");
+    let errand = held
+        .svc
+        .create_label(Request::new(label("Errand", &["Thing"])))
+        .await
+        .expect("a type with no stored nodes")
+        .into_inner();
+    let follows = held
+        .svc
+        .create_edge_type(Request::new(schema::CreateEdgeTypeRequest {
+            name: "FOLLOWS".to_string(),
+            properties: vec![],
+            temporal: true,
+            discriminator: String::new(),
+        }))
+        .await
+        .expect("an edge type")
+        .into_inner();
+    assert!(
+        held.waits.try_recv().is_err(),
+        "neither waited for the fold"
+    );
+    assert_eq!(errand.implies, ["Thing"]);
+    assert!(follows.temporal);
 
     let (svc, _dir) = held.release();
-    let one = one.await.expect("the first call ends");
-    let other = other.await.expect("the second call ends");
-    let (made, refused) = match (one, other) {
-        (Ok(made), Err(refused)) | (Err(refused), Ok(made)) => (made.into_inner(), refused),
-        both => panic!("one is made and one refused: {both:?}"),
-    };
-    assert!(
-        matches!(
-            refused.code(),
-            tonic::Code::AlreadyExists | tonic::Code::Aborted
-        ),
-        "{refused:?}"
-    );
     let stands = stored(&svc, "Errand").expect("defined");
-    assert_eq!(stands.schema_revision, made.schema_revision);
-    assert_eq!(stands.implies(), ["Thing"]);
+    assert_eq!(stands.schema_revision, errand.schema_revision);
+    let types = svc
+        .list_edge_types(Request::new(schema::ListEdgeTypesRequest {}))
+        .await
+        .expect("list")
+        .into_inner()
+        .edge_types;
+    assert_eq!(types, [follows]);
 }
 
 /// A definition answers with what it defined, though the label was changed

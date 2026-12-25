@@ -209,15 +209,9 @@ impl Database {
         schema: EdgeTypeSchema,
         options: &CatalogOptions,
     ) -> Result<u64, DatabaseError> {
-        let published = SchemaCalls::on(self).publish(
-            &Declarations {
-                actor: options.actor.clone(),
-                edge_types: vec![(schema, Existing::Refuse)],
-                ..Declarations::default()
-            },
-            None,
-        )?;
-        Ok(only_revision(&published.report))
+        SchemaCalls::on(self)
+            .define_edge_type(schema, options)
+            .map(|defined| defined.schema_revision)
     }
 
     /// Define edge type `schema`, or replace its definition at the next
