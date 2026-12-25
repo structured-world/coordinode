@@ -658,7 +658,8 @@ fn a_definition_made_beside_another_conflicts_with_it() {
     let oracle = coordinode_core::txn::timestamp::TimestampOracle::new();
     let store = LocalSchemaStore::new(engine);
     let mut temporal = EdgeTypeSchema::new("FOLLOWS");
-    temporal.temporal = true;
+    temporal.set_temporal(true);
+    temporal.resolve_identity(None).expect("resolve");
 
     let mut one = identity_txn(engine, &oracle);
     let mut other = identity_txn(engine, &oracle);
