@@ -418,6 +418,63 @@ async fn an_index_whose_statement_ends_before_its_build_is_late() {
     the_build_goes_on(&svc, &session, older, building.generation.as_raw()).await;
 }
 
+/// The same of a called rebuild whose wait is longer than its statement has.
+/// Bug prevented: the call waited out its own waitMs, past the end of the
+/// statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_called_for_ends_with_its_statement() {
+    let (svc, session, older, _dir) = with_an_open_transaction(&[
+        "CREATE (:User {email: 'a@x'})",
+        "CREATE INDEX user_email ON :User(email)",
+    ])
+    .await;
+    let statement = format!("CALL db.reindex('user_email', {})", BUILD_WAIT.as_millis());
+    a_late_call_leaves_its_build_running(&svc, &session, older, statement).await;
+}
+
+/// The same of a call waiting for a build another statement left running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_called_for_ends_with_its_statement() {
+    let (svc, session, older, _dir) = with_an_open_transaction(&[
+        "CREATE (:User {email: 'a@x'})",
+        "CREATE INDEX user_email ON :User(email)",
+    ])
+    .await;
+    CypherServiceImpl::new(Arc::clone(svc.database()))
+        .execute_cypher(call("CALL db.reindex('user_email', 0)"))
+        .await
+        .expect("started");
+    until_a_build_awaits_older(&svc).await;
+    let statement = format!(
+        "CALL db.indexBuild({}, {})",
+        operation_awaiting_older(&svc),
+        BUILD_WAIT.as_millis()
+    );
+    a_late_call_leaves_its_build_running(&svc, &session, older, statement).await;
+}
+
+/// `statement` waits for a build that waits for `older` and is refused as
+/// late when its own time ends; the build then finishes once `older` has.
+async fn a_late_call_leaves_its_build_running(
+    svc: &Arc<SchemaServiceImpl>,
+    session: &DatabaseCursorEngine,
+    older: TransactionId,
+    statement: String,
+) {
+    let cypher = CypherServiceImpl::new(Arc::clone(svc.database()));
+    let mut request = call(&statement);
+    request.set_timeout(CALL_TIME);
+    let calling = tokio::spawn(async move { cypher.execute_cypher(request).await });
+    let late = tokio::time::timeout(COMMIT_WAIT, calling)
+        .await
+        .expect("it ends with its own time")
+        .expect("the statement ends")
+        .expect_err("out of time");
+    assert_eq!(late.code(), tonic::Code::DeadlineExceeded, "{late:?}");
+    let operation = u64::try_from(operation_awaiting_older(svc)).expect("an operation");
+    the_build_goes_on(svc, session, older, operation).await;
+}
+
 /// A presence constraint, which no index is built for, waits for the proof of
 /// the stored nodes the same way: a caller needing the database to itself
 /// gets it meanwhile.
