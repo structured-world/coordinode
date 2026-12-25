@@ -398,7 +398,10 @@ fn a_change_waits_for_the_fold_it_overlaps() {
 
         let changed = std::thread::scope(|scope| {
             let waiting = scope.spawn(|| run(&db, second));
-            waits.recv_timeout(PARKS_WITHIN).expect("it waits");
+            if waits.recv_timeout(PARKS_WITHIN).is_err() {
+                assert!(waiting.is_finished(), "{second}: neither waits nor ends");
+                panic!("{second} did not wait: {:?}", waiting.join());
+            }
             run(&db, "CREATE NODE TYPE Unrelated WITH (note: STRING)")
                 .expect("a change that shares nothing");
             assert!(!folded(&db), "the fold is still held back");
