@@ -143,7 +143,7 @@ impl CommitCounts {
 /// `adj:<type>:in:<node>`. Edge type names carry no ':', so the type ends at
 /// the first one; nothing is allocated, since every staged operand of every
 /// commit is read through here.
-fn adj_parts(key: &[u8]) -> Option<(&str, Direction, NodeId)> {
+pub(crate) fn adj_parts(key: &[u8]) -> Option<(&str, Direction, NodeId)> {
     let rest = key.strip_prefix(b"adj:")?;
     let colon = rest.iter().position(|b| *b == b':')?;
     let edge_type = core::str::from_utf8(&rest[..colon]).ok()?;
@@ -751,35 +751,81 @@ pub(crate) fn load_edge_type(
     engine: &StorageEngine,
     edge_type: &str,
 ) -> StorageResult<Option<coordinode_core::schema::definition::EdgeTypeSchema>> {
-    use coordinode_core::schema::definition::{
-        EdgeTypeSchema, encode_edge_type_current_revision_key, encode_edge_type_schema_key,
-    };
+    read_edge_type(engine, None, edge_type, decode_edge_type)
+}
 
-    let unreadable = |key: &[u8], detail: String| StorageError::UnreadableCatalog {
+/// Decode the definition of an edge type stored at `key`.
+pub(crate) fn decode_edge_type(
+    key: &[u8],
+    body: &[u8],
+) -> StorageResult<coordinode_core::schema::definition::EdgeTypeSchema> {
+    coordinode_core::schema::definition::EdgeTypeSchema::from_msgpack(body)
+        .map_err(|e| unreadable_edge_type(key, e.to_string()))
+}
+
+fn unreadable_edge_type(key: &[u8], detail: String) -> StorageError {
+    StorageError::UnreadableCatalog {
         kind: "edge type",
         key: crate::error::printable_key(key),
         detail,
+    }
+}
+
+/// What `decode` makes of the key and the body of `edge_type`'s definition:
+/// the committed one or, given the attempt's `staged` writes, the one it
+/// leaves. `None` for a type with none.
+pub(crate) fn read_edge_type<T>(
+    engine: &StorageEngine,
+    staged: Option<StagedPoints<'_>>,
+    edge_type: &str,
+    decode: impl FnOnce(&[u8], &[u8]) -> StorageResult<T>,
+) -> StorageResult<Option<T>> {
+    use coordinode_core::schema::definition::{
+        encode_edge_type_current_revision_key, encode_edge_type_schema_key,
     };
+
     let pointer_key = encode_edge_type_current_revision_key(edge_type);
-    let Some(pointer) = engine.get(Partition::Schema, &pointer_key)? else {
+    let revision = read_schema_record(engine, staged, pointer_key, |key, pointer| {
+        let revision = pointer.try_into().map_err(|_| {
+            unreadable_edge_type(
+                key,
+                format!("the pointer is {} bytes, not 8", pointer.len()),
+            )
+        })?;
+        Ok(u64::from_be_bytes(revision))
+    })?;
+    let Some(revision) = revision else {
         return Ok(None);
     };
-    let revision = u64::from_be_bytes((&pointer[..]).try_into().map_err(|_| {
-        unreadable(
-            &pointer_key,
-            format!("the pointer is {} bytes, not 8", pointer.len()),
-        )
-    })?);
     let body_key = encode_edge_type_schema_key(edge_type, revision);
-    let Some(body) = engine.get(Partition::Schema, &body_key)? else {
-        return Err(unreadable(
-            &pointer_key,
+    match read_schema_record(engine, staged, body_key, decode)? {
+        Some(read) => Ok(Some(read)),
+        None => Err(unreadable_edge_type(
+            &encode_edge_type_current_revision_key(edge_type),
             format!("it points at revision {revision}, which is not stored"),
-        ));
-    };
-    EdgeTypeSchema::from_msgpack(&body)
-        .map(Some)
-        .map_err(|e| unreadable(&body_key, e.to_string()))
+        )),
+    }
+}
+
+/// What `read` makes of the Schema record at `key`, the attempt's own
+/// `staged` write of it over the stored one; `None` when it is not there.
+fn read_schema_record<T>(
+    engine: &StorageEngine,
+    staged: Option<StagedPoints<'_>>,
+    key: Vec<u8>,
+    read: impl FnOnce(&[u8], &[u8]) -> StorageResult<T>,
+) -> StorageResult<Option<T>> {
+    let at = (Partition::Schema, key);
+    if let Some(written) = staged.and_then(|staged| staged.get(&at)) {
+        return written
+            .as_deref()
+            .map(|value| read(&at.1, value))
+            .transpose();
+    }
+    engine
+        .get(Partition::Schema, &at.1)?
+        .map(|value| read(&at.1, &value))
+        .transpose()
 }
 
 /// What a [`rebuild`] reconciled.

@@ -26,7 +26,7 @@ use crate::engine::core::StorageEngine;
 use crate::engine::partition::Partition;
 use crate::error::StorageResult;
 
-mod edge_type;
+pub(crate) mod edge_type;
 pub mod sought;
 
 pub use edge_type::{definition_contradiction, identity_contradiction};

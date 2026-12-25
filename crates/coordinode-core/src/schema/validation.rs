@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use crate::graph::types::Value;
 use crate::schema::definition::{
-    ConstraintKind, LabelSchema, NodeConstraint, PropertyDef, PropertyType,
+    ConstraintKind, EdgeTypeSchema, LabelSchema, NodeConstraint, PropertyDef, PropertyType,
 };
 use crate::schema::members::MemberError;
 
@@ -201,6 +201,25 @@ pub fn validate_one(
     def: &PropertyDef,
 ) -> Result<(), ValidationError> {
     validate_property(prop_name, value, def)
+}
+
+/// Validate the value a relationship of the type `schema` defines has, or
+/// NULL when it has none, against `def`, one of its declared properties:
+/// [`validate_one`], with a validity bound of a temporal type taken in either
+/// of the types a bound is written in.
+///
+/// # Errors
+///
+/// What the value breaks.
+pub fn validate_edge_property(
+    schema: &EdgeTypeSchema,
+    def: &PropertyDef,
+    value: &Value,
+) -> Result<(), ValidationError> {
+    if matches!(value, Value::Int(_) | Value::Timestamp(_)) && schema.is_validity_bound(&def.name) {
+        return Ok(());
+    }
+    validate_one(&def.name, value, def)
 }
 
 /// Check a property value against the unordered members its definition

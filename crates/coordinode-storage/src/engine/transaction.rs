@@ -276,6 +276,15 @@ pub enum CommitError {
         /// The identity or rule that does not fit, and where.
         reason: String,
     },
+    /// A relationship this attempt leaves breaks the definition of its type.
+    /// Nothing was applied; the same writes are refused the same way.
+    #[error("a relationship of type '{edge_type}' breaks its definition: {reason}")]
+    RelationshipViolation {
+        /// The relationship type.
+        edge_type: String,
+        /// The relationship, by its ends, and the rule it breaks.
+        reason: String,
+    },
 }
 
 /// Map a storage [`Partition`] to its wire [`PartitionId`] for Raft proposals.
@@ -1564,14 +1573,28 @@ impl<'a> Transaction<'a> {
         if !matches!(part, Partition::Node | Partition::EdgeProp) || self.oracle.is_none() {
             return;
         }
+        self.protect_key(part, key.to_vec());
+    }
+
+    /// Protect `key` from the view on; whether it was not protected before.
+    fn protect_key(&mut self, part: Partition, key: Vec<u8>) -> bool {
+        use std::collections::hash_map::Entry;
+
         let from = self
             .validate_from
             .or(self.snapshot)
             .unwrap_or_else(|| self.read_ts.as_raw());
-        self.protected_reads
-            .entry((part, key.to_vec()))
-            .and_modify(|earliest| *earliest = (*earliest).min(from))
-            .or_insert(from);
+        match self.protected_reads.entry((part, key)) {
+            Entry::Occupied(mut earliest) => {
+                let earliest = earliest.get_mut();
+                *earliest = (*earliest).min(from);
+                false
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(from);
+                true
+            }
+        }
     }
 
     /// Whether what this transaction's view shows under `key` of `part` is
@@ -2483,15 +2506,7 @@ impl<'a> Transaction<'a> {
     fn written_definitions(&self, written: &[&str]) -> Vec<Claim> {
         written
             .iter()
-            .filter(|edge_type| {
-                let pointer =
-                    coordinode_core::schema::definition::encode_edge_type_current_revision_key(
-                        edge_type,
-                    );
-                !self
-                    .write_buffer
-                    .contains_key(&(Partition::Schema, pointer))
-            })
+            .filter(|edge_type| !self.publishes_definition(edge_type))
             .map(|edge_type| {
                 Claim::new(
                     self.edge_type_schema_scope(edge_type),
@@ -2500,6 +2515,99 @@ impl<'a> Transaction<'a> {
                 )
             })
             .collect()
+    }
+
+    /// Hold the relationships this attempt writes of the types `written` to
+    /// the definitions it leaves in force, as all its writes together leave
+    /// them: a property set after the relationship was created counts, and
+    /// one removed since does not. Every writer of a relationship passes here.
+    ///
+    /// Returns the stored records the answer rests on, for the commit to
+    /// protect. Under a definition published since the attempt's view nothing
+    /// is concluded: [`Self::written_definitions`] refuses that attempt.
+    fn hold_to_definitions<'b>(
+        &self,
+        written: &[&str],
+        budget: Option<&'b coordinode_core::budget::QueryBudget>,
+    ) -> Result<crate::engine::claims::evaluate::edge_type::RestsOn<'b>, CommitError> {
+        use crate::engine::claims::evaluate::{Verdict, edge_type as judge};
+
+        let stopped = |error| match error {
+            StorageError::Budget(stop) => CommitError::Budget(stop),
+            error => error.into(),
+        };
+        let found = judge::judge_written(
+            self.engine,
+            written,
+            &self.merge_adj_ops,
+            &self.write_buffer,
+            budget,
+        )
+        .map_err(stopped)?;
+        for (edge_type, reason) in found.broken {
+            let unseen_from = self
+                .validate_from
+                .or(self.snapshot)
+                .unwrap_or_else(|| self.engine.view_snapshot());
+            let superseded = !self.publishes_definition(edge_type)
+                && judge::unchanged_since(self.engine, edge_type, unseen_from).map_err(stopped)?
+                    == Verdict::Broken;
+            if !superseded {
+                return Err(CommitError::RelationshipViolation {
+                    edge_type: edge_type.to_owned(),
+                    reason,
+                });
+            }
+        }
+        Ok(found.rests_on)
+    }
+
+    /// Protect the stored records `rests_on` names, as [`Self::protect_read`]
+    /// does. The keys move with what pays for them, which then also pays for
+    /// the table they move into and the copy each has among the guards of the
+    /// admission.
+    fn protect_records(
+        &mut self,
+        rests_on: crate::engine::claims::evaluate::edge_type::RestsOn<'_>,
+    ) -> Result<(), coordinode_core::budget::BudgetStop> {
+        use crate::engine::claims::evaluate::edge_type::RestsOn;
+
+        let count = rests_on.records.len();
+        if count == 0 {
+            return Ok(());
+        }
+        let mut paid = rests_on.paid;
+        if self.protected_reads.capacity() - self.protected_reads.len() < count {
+            if let Some(paid) = &mut paid {
+                // Fewer than three slots for each entry, and four at least.
+                let slots = 3 * (self.protected_reads.len() + count) + 4;
+                paid.grow((slots * size_of::<((Partition, Vec<u8>), StorageSnapshot)>()) as u64)?;
+            }
+            self.protected_reads.reserve(count);
+        }
+        let (mut dropped, mut guards) = (0, 0);
+        for key in rests_on.records {
+            let len = key.len();
+            if self.protect_key(Partition::EdgeProp, key) {
+                guards += RestsOn::SLOT + len;
+            } else {
+                dropped += len;
+            }
+        }
+        if let Some(mut paid) = paid {
+            paid.shrink((count * RestsOn::SLOT + dropped) as u64);
+            paid.grow(guards as u64)?;
+            paid.keep_until_query_ends();
+        }
+        Ok(())
+    }
+
+    /// Whether this attempt publishes a definition of `edge_type` itself.
+    fn publishes_definition(&self, edge_type: &str) -> bool {
+        let pointer =
+            coordinode_core::schema::definition::encode_edge_type_current_revision_key(edge_type);
+        self.write_buffer
+            .contains_key(&(Partition::Schema, pointer))
     }
 
     /// Replace the trend each bound claim was stated with by the one this
@@ -3286,6 +3394,10 @@ impl<'a> Transaction<'a> {
             &self.write_buffer,
         )?;
         let under = self.written_definitions(&types);
+        // Before the timestamp, as the unique values below: the walk over a
+        // large write holds up no snapshot.
+        let budget = self.write_budget.clone();
+        let rests_on = self.hold_to_definitions(&types, budget.as_deref())?;
         for claim in counts
             .claims(self.schema_generation)
             .into_iter()
@@ -3293,6 +3405,8 @@ impl<'a> Transaction<'a> {
         {
             self.claims.insert(claim);
         }
+        self.protect_records(rests_on)
+            .map_err(CommitError::Budget)?;
         self.state_bound_trends();
         // Before the timestamp: every snapshot taken after it waits for this
         // commit to land, so a long read here would hold up all of them.
@@ -3747,10 +3861,20 @@ impl<'a> Transaction<'a> {
             .filter(|(tree, key)| !scope.iter().any(|(t, k)| t == tree && k == *key))
             .map(|(tree, key)| (tree, key.clone()))
             .collect();
-        for (part, key) in self.protected_reads.keys() {
+        // The protected keys differ from one another, so only the conditioned
+        // ones can repeat them. A large write protects many: each is looked
+        // up among the writes rather than compared with all of them.
+        let conditioned = guards.len();
+        for protected in self.protected_reads.keys() {
+            let (part, key) = protected;
             let tree = self.tree_of(*part);
-            if !scope.iter().any(|(t, k)| *t == tree && k == key)
-                && !guards.iter().any(|(t, k)| *t == tree && k == key)
+            let written = self.write_buffer.contains_key(protected)
+                || (*part == Partition::Node
+                    && self.merge_node_deltas.iter().any(|(node, _)| node == key));
+            if !written
+                && !guards[..conditioned]
+                    .iter()
+                    .any(|(t, k)| *t == tree && k == key)
             {
                 guards.push((tree, key.clone()));
             }

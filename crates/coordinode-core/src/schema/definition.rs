@@ -1481,6 +1481,13 @@ impl EdgeTypeSchema {
         self.temporal = temporal;
     }
 
+    /// Whether `name` is a bound of a temporal type's validity: written as
+    /// a TIMESTAMP or as an INT of Unix microseconds, whichever of the two
+    /// it is declared with.
+    pub fn is_validity_bound(&self, name: &str) -> bool {
+        self.temporal && matches!(name, VALID_FROM | VALID_TO)
+    }
+
     /// Serialize to MessagePack.
     pub fn to_msgpack(&self) -> Result<Vec<u8>, rmp_serde::encode::Error> {
         rmp_serde::to_vec(self)
@@ -1489,6 +1496,27 @@ impl EdgeTypeSchema {
     /// Deserialize from MessagePack.
     pub fn from_msgpack(data: &[u8]) -> Result<Self, rmp_serde::decode::Error> {
         rmp_serde::from_slice(data)
+    }
+
+    /// The most memory [`Self::from_msgpack`] allocates for `data`, known
+    /// from its length alone, so it can be paid for before the decoding.
+    pub fn decode_bound(data: &[u8]) -> usize {
+        // A list of empty strings holds a `String` for each byte, in a
+        // buffer that doubles as it grows with the one it is copied from
+        // beside it.
+        const STRINGS: usize = 3 * size_of::<String>();
+        // A declared property takes seven bytes at least: its name twice and
+        // its five fields behind a header. The tree keeps its entries in
+        // nodes of eleven, half full at least but for the first, which is
+        // allocated whole for one entry.
+        const PROPERTY: usize = size_of::<(String, PropertyDef)>();
+        const PROPERTIES: usize = (3 * PROPERTY).div_ceil(7);
+        const PER_BYTE: usize = if STRINGS > PROPERTIES {
+            STRINGS
+        } else {
+            PROPERTIES
+        };
+        data.len() * PER_BYTE + 12 * PROPERTY
     }
 }
 

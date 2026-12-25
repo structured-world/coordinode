@@ -494,6 +494,19 @@ CREATE EDGE TYPE CITES WITH (
   - The definition is refused, naming what does not fit, when it is `TEMPORAL` or `DISCRIMINATED BY` and any edge of the type is stored, even one without properties: those edges were stored without that identity. It is also refused when a stored value is not of the declared type, or when an edge lacks a `NOT NULL` property. A refusal changes neither the catalog nor the data. Edges already deleted do not count.
   - A write of that type committed at the same time is met by the declaration. Whichever commits second gives way: the declaration is checked against the edges the write added, and a transaction that wrote edges of the type before the definition was published is refused at its commit and can be run again under it.
   - Checking reads the stored edges of the type, so declaring over a large type takes time in proportion to them. A definition without property rules or an identity reads none.
+- Every write of an edge is held to the properties its type declares, whichever statement makes it (`CREATE`, `MERGE`, `UPSERT`, `SET`, `REMOVE`, an edge moved to another node) and through every API:
+
+  ```cypher
+  CREATE EDGE TYPE RATED WITH (stars: INT NOT NULL)
+  MATCH (a:Person {name: 'Ann'}), (b:Person {name: 'Bo'}) CREATE (a)-[:RATED]->(b)                          -- refused: no stars
+  MATCH (a:Person {name: 'Ann'}), (b:Person {name: 'Bo'}) CREATE (a)-[:RATED {stars: 'five'}]->(b)          -- refused: not an INT
+  MATCH (a:Person {name: 'Ann'}), (b:Person {name: 'Bo'}) CREATE (a)-[:RATED {stars: 5, note: 'ok'}]->(b)   -- accepted
+  MATCH (:Person {name: 'Ann'})-[r:RATED]->() REMOVE r.stars                                                -- refused, the edge keeps it
+  ```
+
+  - A `NOT NULL` property has to be there and not be `NULL`; a value has to be of the declared type. Properties the type does not declare are accepted as they are.
+  - What counts is what the transaction leaves: an edge created without a required property may get it from a later `SET` of the same transaction, or be deleted again. A transaction that leaves an edge breaking the definition is refused at its commit with a schema violation that names the edge and the property, and nothing it wrote is applied.
+  - Only the edges the transaction wrote are checked. No other edge is read.
 - What identifies an edge is fixed when the type is created; migration is "create new type, copy data, drop old".
 - Edges of a type that is not `TEMPORAL` and names a discriminator are created, matched, changed and deleted one by one, whether the pattern names the type or ranges over every type:
 

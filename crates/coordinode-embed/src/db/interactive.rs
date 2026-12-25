@@ -1382,8 +1382,10 @@ impl Database {
                     ),
                 },
             },
-            // Not retryable: the node written breaks a rule being certified.
-            e @ CommitError::CandidateViolation { .. } => {
+            // Not retryable: the node written breaks a rule being certified,
+            // or the relationship written one of its type's definition.
+            e @ (CommitError::CandidateViolation { .. }
+            | CommitError::RelationshipViolation { .. }) => {
                 DatabaseError::SchemaViolation(e.to_string())
             }
             // Not retryable: the stored relationships stand.

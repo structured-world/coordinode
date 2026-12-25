@@ -10362,12 +10362,12 @@ fn traversal_filter_matches(
     };
     if let Some(expected) = named_value(expr, row, outer) {
         let actual = super::row::property(row, variable, prop).unwrap_or(NULL);
-        return Ok(actual == expected);
+        return Ok(actual.same_value(expected));
     }
     let (Some(outer), Some(reads)) = (outer, reads) else {
         let expected = eval_neutral(expr, row)?;
         let actual = super::row::property(row, variable, prop).unwrap_or(NULL);
-        return Ok(*actual == expected);
+        return Ok(actual.same_value(&expected));
     };
     // How many of the outer names the candidate lacks, counted in place: the
     // common cases (none, or all of them) need no list.
@@ -10413,7 +10413,7 @@ fn traversal_filter_matches(
         }
     };
     let actual = super::row::property(row, variable, prop).unwrap_or(NULL);
-    Ok(*actual == expected)
+    Ok(actual.same_value(&expected))
 }
 
 /// Serve a scan of one row-stored table whose key columns `key_filters` all
@@ -18127,7 +18127,8 @@ fn edge_holds(
             .lookup(name)
             .and_then(|field| stored.iter().rev().find(|(id, _)| *id == field))
             .map_or(&Value::Null, |(_, value)| value);
-        if *actual != eval_neutral(expr, row)? {
+        // A map stored as a document is still the map the pattern gives.
+        if !actual.same_value(&eval_neutral(expr, row)?) {
             return Ok(false);
         }
     }
@@ -18534,7 +18535,8 @@ fn execute_merge_relationship_create(
         let field_ids = ctx.field_ids(&names)?;
         let mut prop_map: Vec<(u32, Value)> = Vec::with_capacity(edge_filters.len());
         for ((prop_name, expr), field_id) in edge_filters.iter().zip(field_ids) {
-            let value = eval_neutral(expr, correlated)?;
+            // A map is stored as a document, as CREATE stores it.
+            let value = eval_neutral(expr, correlated)?.map_to_document();
             prop_map.push((field_id, value.clone()));
             resolved_props.push((prop_name.clone(), value.clone()));
             if let Some(ev) = edge_variable {
@@ -24385,9 +24387,11 @@ fn update_edge_properties_from_map(
     let names: Vec<&str> = map.keys().map(String::as_str).collect();
     let field_ids = ctx.field_ids(&names)?;
     for (value, field_id) in map.values().zip(field_ids) {
+        // A map is stored as a document, as SET of one property stores it.
+        let value = value.clone().map_to_document();
         match prop_map.iter_mut().find(|entry| entry.0 == field_id) {
-            Some(entry) => entry.1 = value.clone(),
-            None => prop_map.push((field_id, value.clone())),
+            Some(entry) => entry.1 = value,
+            None => prop_map.push((field_id, value)),
         }
         ctx.write_stats.properties_set += 1;
     }
@@ -27646,8 +27650,10 @@ pub fn commit_err_to_execution(
         // Named by generation here; an executor that holds the claim names
         // the index and the value before this is reached.
         e @ CommitError::UniqueValueHeld { .. } => ExecutionError::InvariantRefused(e.to_string()),
-        // The written node breaks a rule; the same write is refused again.
-        e @ CommitError::CandidateViolation { .. } => {
+        // The written node or relationship breaks a rule; the same write is
+        // refused again.
+        e
+        @ (CommitError::CandidateViolation { .. } | CommitError::RelationshipViolation { .. }) => {
             ExecutionError::SchemaViolation(e.to_string())
         }
         // The stored relationships stand; the definition has to change.
