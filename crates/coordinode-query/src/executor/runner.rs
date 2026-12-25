@@ -4497,7 +4497,7 @@ impl<'a> ExecutionContext<'a> {
         let Some(registry) = self.btree_index_registry else {
             return Ok(());
         };
-        let Some((lookup, version)) = registry.label_lookup_published() else {
+        let Some((lookup, version)) = registry.label_lookup_to_write(self.engine)? else {
             return Ok(());
         };
         let key = coordinode_core::graph::node::encode_node_key(shard_id, node_id);
@@ -4856,7 +4856,7 @@ impl<'a> ExecutionContext<'a> {
         }
         self.sync_txn_state();
         if let Some(registry) = self.btree_index_registry
-            && let Some((lookup, version)) = registry.label_lookup_published()
+            && let Some((lookup, version)) = registry.label_lookup_to_write(self.engine)?
             && !record.labels.is_empty()
         {
             // Every label the version carries, its type's implied ones

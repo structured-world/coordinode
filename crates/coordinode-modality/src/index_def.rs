@@ -1194,17 +1194,27 @@ impl IndexDefinition {
             && self.descriptor == other.descriptor
     }
 
-    /// Whether this definition is `read`, a building one, published ready by
-    /// its own build and changed in nothing else: the same identity,
-    /// generation, rest of its descriptor and parts. The one write a change
-    /// of what a type implies, proposing parts on `read`, may build on.
-    pub fn is_ready_publication_of(&self, read: &Self) -> bool {
-        if !matches!(read.state, IndexState::Building { .. })
-            || self.state != IndexState::Ready
-            || self.id != read.id
+    /// Whether this definition is `read` moved on by the index's own
+    /// executors and changed in nothing else: published ready by its build,
+    /// or without parts of concluded changes that were folded back, the same
+    /// in its identity, generation, rest of its descriptor and other parts.
+    /// The writes a change of what a type implies, proposing parts on
+    /// `read`, may build on.
+    pub fn is_upkeep_of(&self, read: &Self) -> bool {
+        let published =
+            matches!(read.state, IndexState::Building { .. }) && self.state == IndexState::Ready;
+        if self.id != read.id
             || self.generation != read.generation
-            || self.selection != read.selection
+            || !(published || self.state == read.state)
         {
+            return false;
+        }
+        let mut standing = self.selection.iter().peekable();
+        let kept_or_folded = read
+            .selection
+            .iter()
+            .all(|part| standing.next_if_eq(&part).is_some() || part.state != PartState::Proposed);
+        if !kept_or_folded || standing.next().is_some() {
             return false;
         }
         let mut descriptor = self.descriptor.clone();

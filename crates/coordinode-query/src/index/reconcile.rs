@@ -666,12 +666,21 @@ impl Fold<'_> {
                 store.put_definition_txn(&mut txn, &folded)?;
                 next_def = Some(folded);
             }
+            // Until the registry holds the definition this commit writes,
+            // whoever writes the index reads the stored one: a transaction
+            // begun once the commit shows would otherwise be refused for a
+            // change made before it.
+            let committing = match (self.registry, &next_def) {
+                (Some(registry), Some(folded)) => Some(registry.fold_committing(folded.id)),
+                _ => None,
+            };
             let view = txn.snapshot();
             let committed = commit(&mut txn);
             let refused_for_a_write = matches!(committed, Err(CommitError::Conflict(_)));
             if !landed(committed)? {
                 // The step's view is not held through the wait.
                 drop(txn);
+                drop(committing);
                 // The definition's write may be above several commits in
                 // flight, any other only shows that the view is held. Nothing
                 // in flight below either: another writer won, or the leader
@@ -694,6 +703,7 @@ impl Fold<'_> {
                     .register_published(self.engine, folded)
                     .map_err(StoreError::from)?;
             }
+            drop(committing);
             if empty && let Some(dropped) = self.dropped {
                 dropped();
             }
@@ -756,6 +766,21 @@ fn stored_owner(key: &[u8]) -> Option<EntryOwner> {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// What a test runs once [`propose_parts_txn`] has listed the indexes on
+    /// the affected labels and before it reads each, taken by the next one.
+    static AFTER_PARTS_LISTED: core::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn after_parts_listed() {
+    if let Some(hook) = AFTER_PARTS_LISTED.take() {
+        hook();
+    }
+}
+
 /// Stage, in the commit publishing the candidates of certification
 /// `operation`, a gained and a retired part for each label of `affected`
 /// (with its name) in the label lookup and in every B-tree index on it,
@@ -769,9 +794,8 @@ fn stored_owner(key: &[u8]) -> Option<EntryOwner> {
 /// concluded and its parts not folded yet, which
 /// [`super::IndexBuildService::outwait_fold`] waits for;
 /// [`StoreError::Invariant`] for a label another change is certified for,
-/// for an index on an affected label of a kind that does not take moved
-/// carriers, or for an index record that moved meanwhile; a storage
-/// failure.
+/// or for an index on an affected label of a kind that does not take moved
+/// carriers; a storage failure.
 pub fn propose_parts_txn(
     engine: &StorageEngine,
     txn: &mut Transaction<'_>,
@@ -793,7 +817,9 @@ pub fn propose_parts_txn(
         },
         budget.get(),
     )?;
-    for mut def in on_affected {
+    #[cfg(test)]
+    after_parts_listed();
+    for def in on_affected {
         let labels: Vec<&(LabelId, String)> = match def.index_type {
             IndexType::Labels => affected.iter().collect(),
             _ => affected
@@ -818,40 +844,23 @@ pub fn propose_parts_txn(
                 )));
             }
         }
-        // The definition as it stands: the one read, or the lookup read
-        // building and published ready by its own build since, which the
-        // parts are proposed on as it is now. Any other change of it is a
-        // change the publication did not read.
-        let version = match indexes.definition_versioned(def.id)? {
-            Some((stored, version)) if stored == def => version,
-            Some((stored, version))
-                if def.index_type == IndexType::Labels && stored.is_ready_publication_of(&def) =>
-            {
-                def = stored;
-                version
-            }
-            _ => {
-                return Err(StoreError::Invariant(format!(
-                    "an index on :{name} changed while the change was being published; retry it"
-                )));
-            }
+        // The definition the parts are proposed on is the one read here with
+        // its version: a build or a fold may have moved it since the listing,
+        // which only named it. One dropped since keeps no parts.
+        let Some((mut def, version)) = indexes.definition_versioned(def.id)? else {
+            continue;
         };
+        // The commit rewrites the definition as read here while that version
+        // stands, even when it was written after the snapshot, as the lookup
+        // the same publication provisioned before it drew from the allocator
+        // is, or an index a fold has just finished with. The lookup is every
+        // label's: its build may publish it ready, or a fold take back the
+        // parts of another label, before the commit, which the rewrite stands
+        // on. Any other change after this read refuses the commit.
         if def.index_type == IndexType::Labels {
-            // The namespace's label lookup, read whole as it stands now and
-            // rewritten with the parts: the commit builds on it while its
-            // version stands, even when it was written after the snapshot,
-            // as the lookup the same publication provisioned before it drew
-            // from the allocator is. One still building may be published
-            // ready by its own build before the commit, which the rewrite
-            // stands on; any other change of it after this read still
-            // refuses the commit.
-            if matches!(def.state, coordinode_modality::IndexState::Building { .. }) {
-                indexes.build_on_definition_past_readiness_txn(txn, &def, version)?;
-            } else {
-                indexes.build_on_definition_txn(txn, def.id, version)?;
-            }
+            indexes.build_on_definition_past_upkeep_txn(txn, &def, version)?;
         } else {
-            indexes.expect_definition_txn(txn, def.id, Some(version))?;
+            indexes.build_on_definition_txn(txn, def.id, version)?;
         }
         for &(label, ref name) in labels {
             // An earlier change keeps parts until its fold brings them back

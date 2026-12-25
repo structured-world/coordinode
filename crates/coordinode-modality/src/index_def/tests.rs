@@ -567,6 +567,70 @@ fn the_scopes_read_alone_are_the_scopes_of_the_definition() {
     }
 }
 
+/// Upkeep of a definition is what its own executors do to it: its build
+/// publishes it ready, a fold drops parts of concluded changes. A part added,
+/// a proposed one gone, another generation or descriptor, or a ready index
+/// building again is another change.
+#[test]
+fn upkeep_is_a_ready_publication_or_a_fold_and_nothing_else() {
+    use coordinode_core::schema::label_id::LabelId;
+    let (first, second) = (LabelId::new(2).unwrap(), LabelId::new(7).unwrap());
+    let generation = GenerationId::from_raw;
+    let mut read =
+        IndexDescriptor::btree("thing_a", "Thing", "a").bind(IndexId::from_raw(3), generation(4));
+    read.state = IndexState::Ready;
+    read.propose_parts(first, generation(9), generation(10), generation(11));
+    read.conclude_parts(generation(9), PartState::InForce);
+    read.propose_parts(second, generation(19), generation(20), generation(21));
+    let changed = |change: &dyn Fn(&mut IndexDefinition)| {
+        let mut def = read.clone();
+        change(&mut def);
+        def
+    };
+
+    assert!(read.is_upkeep_of(&read));
+    for folded in [&[10][..], &[11], &[10, 11]] {
+        let def = changed(&|d| folded.iter().for_each(|p| d.drop_part(generation(*p))));
+        assert!(def.is_upkeep_of(&read), "{folded:?}");
+        assert!(!read.is_upkeep_of(&def), "{folded:?} put back");
+    }
+    let others: [(&str, IndexDefinition); 5] = [
+        (
+            "a proposed part gone",
+            changed(&|d| d.drop_part(generation(20))),
+        ),
+        (
+            "a proposal concluded",
+            changed(&|d| assert!(d.conclude_parts(generation(19), PartState::InForce))),
+        ),
+        (
+            "another generation",
+            changed(&|d| d.generation = generation(5)),
+        ),
+        (
+            "another descriptor",
+            changed(&|d| d.descriptor.unique = true),
+        ),
+        (
+            "failed",
+            changed(&|d| d.state = IndexState::Failed { reason: "x".into() }),
+        ),
+    ];
+    for (what, def) in others {
+        assert!(!def.is_upkeep_of(&read), "{what}");
+    }
+
+    let ready =
+        IndexDescriptor::btree("thing_a", "Thing", "a").bind(IndexId::from_raw(3), generation(4));
+    let mut building = ready.clone();
+    building.state = IndexState::Building {
+        written: 0,
+        estimated_total: 5,
+    };
+    assert!(ready.is_upkeep_of(&building));
+    assert!(!building.is_upkeep_of(&ready));
+}
+
 /// A check is pending until it reaches an outcome.
 #[test]
 fn a_check_is_pending_until_its_outcome() {

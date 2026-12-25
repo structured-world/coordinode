@@ -213,13 +213,8 @@ impl Unfolded {
         meanwhile: &dyn Fn(),
     ) -> Result<u64, BackfillError> {
         Fold {
-            engine: &self.engine,
-            oracle: Some(&self.oracle),
             stop,
-            registry: None,
-            dropped: None,
-            page: 16,
-            page_bytes: 1 << 20,
+            ..self.whole_fold()
         }
         .run(&mut |txn| {
             let view = txn.snapshot();
@@ -234,6 +229,97 @@ impl Unfolded {
                 });
             })
         })
+    }
+
+    /// A fold nothing stops, telling nobody of what it changes.
+    fn whole_fold(&self) -> Fold<'_> {
+        Fold {
+            engine: &self.engine,
+            oracle: Some(&self.oracle),
+            stop: None,
+            registry: None,
+            dropped: None,
+            page: 16,
+            page_bytes: 1 << 20,
+        }
+    }
+
+    /// Record a ready B-tree index on `:Thing(title)`, with the parts of a
+    /// change put in force when `concluded`.
+    fn with_title_index(&self, concluded: bool) -> IndexDefinition {
+        let mut index = IndexDescriptor::btree("thing_title", "Thing", "title").bind(
+            coordinode_modality::index_def::IndexId::from_raw(900),
+            GenerationId::from_raw(900),
+        );
+        index.state = coordinode_modality::IndexState::Ready;
+        if concluded {
+            let change = GenerationId::from_raw(3_000);
+            index.propose_parts(
+                self.label("Thing"),
+                change,
+                GenerationId::from_raw(3_001),
+                GenerationId::from_raw(3_002),
+            );
+            index.conclude_parts(change, PartState::InForce);
+        }
+        self.put(&index);
+        index
+    }
+
+    fn label(&self, name: &str) -> LabelId {
+        LocalSchemaStore::new(&self.engine)
+            .bind_label(name)
+            .expect("bind label")
+    }
+
+    fn put(&self, def: &IndexDefinition) {
+        let mut txn = self.begin();
+        LocalIndexStore::new(&self.engine)
+            .put_definition_txn(&mut txn, def)
+            .expect("stage the definition");
+        commit(&mut txn).expect("commit the definition");
+    }
+
+    fn begin(&self) -> Transaction<'_> {
+        Transaction::begin(&self.engine, Some(&self.oracle), self.oracle.next())
+    }
+
+    fn stored(&self, id: coordinode_modality::index_def::IndexId) -> Option<IndexDefinition> {
+        LocalIndexStore::new(&self.engine)
+            .load_definition(id)
+            .expect("read")
+    }
+
+    /// Stage in `txn` what a write of a new `:Thing` does to its indexes.
+    fn write_thing(&self, registry: &crate::index::IndexRegistry, txn: &mut Transaction<'_>) {
+        use coordinode_core::graph::types::Value;
+        let thing = [self.label("Thing")];
+        let node = coordinode_core::graph::node::NodeId::from_raw(self.oracle.next().as_raw());
+        let lookup = registry.label_lookup_to_write(&self.engine).expect("read");
+        let (lookup, version) = lookup.expect("the lookup is registered");
+        let held = coordinode_modality::LabelMembership {
+            in_force: &thing,
+            candidate: &thing,
+        };
+        registry
+            .on_labels_held(&self.engine, txn, (&lookup, version), 1, node, held)
+            .expect("stage the posting");
+        registry
+            .on_node_created(
+                &self.engine,
+                txn,
+                1,
+                &crate::index::registry::NodeState {
+                    node_id: node,
+                    valid_from: None,
+                    label: "Thing",
+                    value_of: &|_| Some(Value::String("a".into())),
+                    carried: crate::index::registry::Carried::SETTLED,
+                },
+                &|_| None,
+                &mut Vec::new(),
+            )
+            .expect("stage the entry");
     }
 
     /// Whether a thread waits for a commit in flight, asked until one does or
@@ -462,5 +548,207 @@ fn a_fold_passes_commits_that_change_nothing_it_reads() {
         assert_eq!(unfolded.parts(), []);
         assert_eq!(unfolded.engine.pending_commits().in_flight(), 1);
         holder.end();
+    }
+}
+
+/// A write begun once a fold's commit shows binds to the definitions that
+/// commit wrote, before the fold has registered them, and commits. Bug
+/// prevented: it was bound to the registered definition the commit had
+/// replaced and refused for a change made before it began.
+#[test]
+fn a_write_begun_after_a_folds_commit_is_not_refused_for_it() {
+    let (unfolded, holder) = Unfolded::above(unknown);
+    holder.end();
+    unfolded.with_title_index(true);
+    let registry = crate::index::IndexRegistry::new();
+    registry.load_all(&unfolded.engine).expect("register");
+    let mut written = 0;
+
+    let folded = Fold {
+        registry: Some(&registry),
+        ..unfolded.whole_fold()
+    }
+    .run(&mut |step| {
+        commit(step)?;
+        let mut writer = unfolded.begin();
+        unfolded.write_thing(&registry, &mut writer);
+        commit(&mut writer).expect("the write began after the fold's commit");
+        written += 1;
+        Ok(())
+    })
+    .expect("folded");
+
+    assert_eq!((folded, written), (4, 4));
+    let (lookup, version) = registry.label_lookup_published().expect("the lookup");
+    assert_eq!(
+        (lookup.selection, version),
+        (vec![], Some(unfolded.written_at()))
+    );
+}
+
+/// A write bound to an index before a fold's commit changes its definition
+/// is refused, so it never lands under parts that are gone.
+#[test]
+fn a_write_bound_before_a_folds_commit_is_refused() {
+    let (unfolded, holder) = Unfolded::above(unknown);
+    holder.end();
+    unfolded.with_title_index(true);
+    let registry = crate::index::IndexRegistry::new();
+    registry.load_all(&unfolded.engine).expect("register");
+    let mut refused = 0;
+
+    Fold {
+        registry: Some(&registry),
+        ..unfolded.whole_fold()
+    }
+    .run(&mut |step| {
+        let mut writer = unfolded.begin();
+        unfolded.write_thing(&registry, &mut writer);
+        commit(step)?;
+        let outcome = commit(&mut writer);
+        assert!(
+            matches!(outcome, Err(CommitError::Conflict(_))),
+            "{outcome:?}"
+        );
+        refused += 1;
+        Ok(())
+    })
+    .expect("folded");
+
+    assert_eq!(refused, 4);
+}
+
+/// A change is published over indexes whose earlier parts a fold took back
+/// after the publication listed them, and after its transaction began. Bug
+/// prevented: it was refused as changed meanwhile, an internal error to the
+/// caller, or lost its commit to the fold.
+#[test]
+fn a_change_is_proposed_on_indexes_folded_since_they_were_listed() {
+    let (unfolded, holder) = Unfolded::above(unknown);
+    holder.end();
+    let title = unfolded.with_title_index(true);
+    let thing = unfolded.label("Thing");
+    let change = GenerationId::from_raw(2_000);
+    let unfolded = std::rc::Rc::new(unfolded);
+    let folding = std::rc::Rc::clone(&unfolded);
+    AFTER_PARTS_LISTED.set(Some(Box::new(move || {
+        let refused = parking_lot::Mutex::new(Vec::new());
+        assert_eq!(folding.fold(None, &refused).expect("folded"), 4);
+    })));
+
+    let mut txn = unfolded.begin();
+    propose_parts_txn(
+        &unfolded.engine,
+        &mut txn,
+        change,
+        &[(thing, "Thing".to_string())],
+    )
+    .expect("propose");
+    commit(&mut txn).expect("nothing changed since the indexes were read");
+
+    for id in [unfolded.lookup.id, title.id] {
+        let def = unfolded.stored(id).expect("the index");
+        assert_eq!(def.selection.len(), 2, "{def:?}");
+        assert!(
+            def.selection
+                .iter()
+                .all(|p| p.operation == change && p.state == PartState::Proposed),
+            "{def:?}"
+        );
+    }
+}
+
+/// A fold taking back the parts of one label leaves a change proposed on
+/// another label in the same lookup to commit: the parts folded are gone and
+/// the proposed ones stand. Bug prevented: the change lost its commit to the
+/// fold of a change it has nothing to do with.
+#[test]
+fn a_proposed_change_stands_on_the_fold_of_another_label() {
+    let (unfolded, holder) = Unfolded::above(unknown);
+    holder.end();
+    let other = unfolded.label("Other");
+    let change = GenerationId::from_raw(2_000);
+    let mut txn = unfolded.begin();
+    propose_parts_txn(
+        &unfolded.engine,
+        &mut txn,
+        change,
+        &[(other, "Other".to_string())],
+    )
+    .expect("propose");
+
+    let refused = parking_lot::Mutex::new(Vec::new());
+    assert_eq!(unfolded.fold(None, &refused).expect("folded"), 2);
+    commit(&mut txn).expect("the fold changed nothing the proposal reads");
+
+    let parts = unfolded.parts();
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    assert!(
+        parts
+            .iter()
+            .all(|p| p.label == other && p.operation == change),
+        "{parts:?}"
+    );
+}
+
+/// A real change of an index between the publication's read of it and its
+/// commit refuses the publication, for the lookup and for a B-tree index
+/// alike, and that change stands.
+#[test]
+fn a_proposed_change_is_refused_by_another_change_of_its_index() {
+    for of_lookup in [true, false] {
+        let (unfolded, holder) = Unfolded::above(unknown);
+        holder.end();
+        let refused = parking_lot::Mutex::new(Vec::new());
+        unfolded.fold(None, &refused).expect("folded");
+        let title = unfolded.with_title_index(false);
+        let thing = unfolded.label("Thing");
+        let id = if of_lookup {
+            unfolded.lookup.id
+        } else {
+            title.id
+        };
+        let read = unfolded.stored(id).expect("the index");
+        let mut rebuilt = read.clone();
+        rebuilt.generation = GenerationId::from_raw(4_000);
+        let mut proposed = read.clone();
+        proposed.propose_parts(
+            thing,
+            GenerationId::from_raw(4_000),
+            GenerationId::from_raw(4_001),
+            GenerationId::from_raw(4_002),
+        );
+        for change in [Some(rebuilt), Some(proposed), None] {
+            unfolded.put(&read);
+            let mut txn = unfolded.begin();
+            propose_parts_txn(
+                &unfolded.engine,
+                &mut txn,
+                GenerationId::from_raw(2_000),
+                &[(thing, "Thing".to_string())],
+            )
+            .expect("propose");
+            match &change {
+                Some(changed) => unfolded.put(changed),
+                None => {
+                    let mut drops = unfolded.begin();
+                    LocalIndexStore::new(&unfolded.engine)
+                        .delete_definition_txn(&mut drops, &read)
+                        .expect("stage the drop");
+                    commit(&mut drops).expect("drop");
+                }
+            }
+
+            let outcome = commit(&mut txn);
+
+            assert!(
+                matches!(
+                    outcome,
+                    Err(CommitError::Conflict(_) | CommitError::RevisionMismatch { .. })
+                ),
+                "{change:?}: {outcome:?}"
+            );
+            assert_eq!(unfolded.stored(id), change);
+        }
     }
 }

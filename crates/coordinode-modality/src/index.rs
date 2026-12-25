@@ -1303,18 +1303,23 @@ where
 }
 
 /// `staged`, a rewrite of the definition `read` that changes only its
-/// parts, written over `standing` when `standing` is `read` published ready
-/// by its own build and nothing else: ready, with the parts `staged` adds.
-/// `None` for any other change on either side.
-fn past_readiness(
+/// parts, written over `standing` when `standing` is `read` moved on by the
+/// index's own executors alone ([`IndexDefinition::is_upkeep_of`]): in the
+/// state standing there, without the parts folded since and with the parts
+/// `staged` adds. `None` for any other change on either side.
+fn past_upkeep(
     read: &IndexDefinition,
     standing: &IndexDefinition,
     mut staged: IndexDefinition,
 ) -> StoreResult<Option<Vec<u8>>> {
-    if !standing.is_ready_publication_of(read) || !staged.same_except_parts(read) {
+    if !standing.is_upkeep_of(read) || !staged.same_except_parts(read) {
         return Ok(None);
     }
-    staged.state = crate::index_def::IndexState::Ready;
+    staged.state = standing.state.clone();
+    // The parts folded since are gone from the rewrite too.
+    staged
+        .selection
+        .retain(|part| standing.selection.contains(part) || !read.selection.contains(part));
     encode("index definition", &staged).map(Some)
 }
 
@@ -1443,17 +1448,17 @@ impl LocalIndexStore<'_> {
 
     /// [`IndexStore::build_on_definition_txn`] for a rewrite of `read`, the
     /// definition of `read.id` as read whole at `version`, that the index's
-    /// own build may publish ready before this commit: a commit finding the
-    /// definition moved by exactly that transition (the building definition
-    /// read, now ready, its identity, generation, rest of its descriptor and
-    /// every part unchanged) writes its rewrite over the ready one, still
-    /// ready and with the parts it adds, instead of being refused. Any other
+    /// own executors may move on before this commit: a commit finding the
+    /// definition published ready by its build, or without parts of concluded
+    /// changes a fold took back ([`IndexDefinition::is_upkeep_of`]), writes
+    /// its rewrite over the one standing, in its state, without the folded
+    /// parts and with those it adds, instead of being refused. Any other
     /// change of the definition refuses it as the condition would.
     ///
     /// # Errors
     ///
     /// A storage failure.
-    pub fn build_on_definition_past_readiness_txn(
+    pub fn build_on_definition_past_upkeep_txn(
         &self,
         txn: &mut Transaction,
         read: &IndexDefinition,
@@ -1473,7 +1478,7 @@ impl LocalIndexStore<'_> {
                     decode("index definition", standing).map_err(unreadable)?;
                 let staged: IndexDefinition =
                     decode("index definition", staged).map_err(unreadable)?;
-                past_readiness(&read, &standing, staged).map_err(unreadable)
+                past_upkeep(&read, &standing, staged).map_err(unreadable)
             }),
         )?;
         Ok(())

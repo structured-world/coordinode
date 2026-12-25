@@ -194,6 +194,22 @@ struct Catalog {
     /// is not known here: what a member asks after every applied entry
     /// before it looks for them, answered without walking the indexes.
     unknown_revision: usize,
+    /// The index whose definition a fold is committing: its writers take the
+    /// stored definition, the one registered being behind it from the commit
+    /// until it is registered.
+    folding: Option<IndexId>,
+}
+
+/// Marks an index whose definition a fold is committing, until dropped
+/// ([`IndexRegistry::fold_committing`]).
+pub(crate) struct FoldCommitting<'r> {
+    registry: &'r IndexRegistry,
+}
+
+impl Drop for FoldCommitting<'_> {
+    fn drop(&mut self) {
+        self.registry.indexes.write().folding = None;
+    }
 }
 
 /// Whether `def` is a B-tree index with a change of what a type implies
@@ -236,6 +252,15 @@ impl Catalog {
         if self.labels == Some(id) {
             self.labels = None;
         }
+    }
+
+    /// The B-tree indexes on `label`, as registered.
+    fn btree_for_label(&self, label: &str) -> Vec<Registered> {
+        self.by_id
+            .values()
+            .filter(|r| r.def.label == label && r.def.index_type == IndexType::BTree)
+            .cloned()
+            .collect()
     }
 
     /// The label lookup, as registered.
@@ -1170,6 +1195,15 @@ impl IndexRegistry {
         Ok(())
     }
 
+    /// Have the writers of index `id` take its stored definition instead of
+    /// the registered one until the returned mark is dropped: held by the
+    /// fold, one at a time, from before the commit that changes the
+    /// definition until the changed one is registered.
+    pub(crate) fn fold_committing(&self, id: IndexId) -> FoldCommitting<'_> {
+        self.indexes.write().folding = Some(id);
+        FoldCommitting { registry: self }
+    }
+
     fn insert(&self, def: IndexDefinition, version: Option<u64>) {
         let registered = self.registered(def, version);
         self.indexes.write().insert(registered);
@@ -1226,7 +1260,9 @@ impl IndexRegistry {
             };
             loaded.insert(self.registered(def, Some(version)));
         }
-        *self.indexes.write() = loaded;
+        let mut indexes = self.indexes.write();
+        loaded.folding = indexes.folding;
+        *indexes = loaded;
         Ok(())
     }
 
@@ -1256,13 +1292,29 @@ impl IndexRegistry {
     /// The B-tree indexes on `label`: the ones whose entries this registry
     /// maintains.
     fn btree_for_label(&self, label: &str) -> Vec<Registered> {
-        self.indexes
-            .read()
-            .by_id
-            .values()
-            .filter(|r| r.def.label == label && r.def.index_type == IndexType::BTree)
-            .cloned()
-            .collect()
+        self.indexes.read().btree_for_label(label)
+    }
+
+    /// [`Self::btree_for_label`] for a write, which binds to what it gets:
+    /// an index a fold is committing is taken as stored.
+    fn btree_to_write(
+        &self,
+        engine: &StorageEngine,
+        label: &str,
+    ) -> Result<Vec<Registered>, StoreError> {
+        let (mut found, folding) = {
+            let catalog = self.indexes.read();
+            (catalog.btree_for_label(label), catalog.folding)
+        };
+        if let Some(id) = folding
+            && let Some(at) = found.iter().position(|r| r.def.id == id)
+        {
+            match LocalIndexStore::new(engine).definition_versioned(id)? {
+                Some((def, version)) => found[at] = self.registered(def, Some(version)),
+                None => drop(found.remove(at)),
+            }
+        }
+        Ok(found)
     }
 
     /// The indexes matching `keep` (owned clones).
@@ -1433,7 +1485,7 @@ impl IndexRegistry {
             def: index,
             version,
             armed,
-        } in self.btree_for_label(node.label)
+        } in self.btree_to_write(engine, node.label)?
         {
             let Some(values) = entry_values(&index, node.value_of) else {
                 continue;
@@ -1478,7 +1530,7 @@ impl IndexRegistry {
             def: index,
             version,
             armed,
-        } in self.btree_for_label(change.label)
+        } in self.btree_to_write(engine, change.label)?
         {
             let changed = |p: &str| change.properties.contains(&p);
             let reads = index.properties.iter().any(|p| changed(p))
@@ -1543,7 +1595,7 @@ impl IndexRegistry {
             def: index,
             version,
             armed,
-        } in self.btree_for_label(node.label)
+        } in self.btree_to_write(engine, node.label)?
         {
             if !index.unique {
                 continue;
@@ -1593,7 +1645,7 @@ impl IndexRegistry {
             def: index,
             version,
             ..
-        } in self.btree_for_label(node.label)
+        } in self.btree_to_write(engine, node.label)?
         {
             if let Some(values) = entry_values(&index, node.value_of) {
                 Self::bind(txn, &index, version)?;
@@ -1649,9 +1701,37 @@ impl IndexRegistry {
         Some((IndexDefinition::clone(&registered.def), registered.version))
     }
 
+    /// [`Self::label_lookup_published`] for a write, which binds to what it
+    /// gets: a lookup a fold is committing is taken as stored.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure reading the stored definition.
+    pub fn label_lookup_to_write(
+        &self,
+        engine: &StorageEngine,
+    ) -> Result<Option<(IndexDefinition, Option<u64>)>, StoreError> {
+        let folding = {
+            let catalog = self.indexes.read();
+            let Some(registered) = catalog.label_lookup() else {
+                return Ok(None);
+            };
+            if catalog.folding != Some(registered.def.id) {
+                return Ok(Some((
+                    IndexDefinition::clone(&registered.def),
+                    registered.version,
+                )));
+            }
+            registered.def.id
+        };
+        Ok(LocalIndexStore::new(engine)
+            .definition_versioned(folding)?
+            .map(|(def, version)| (def, Some(version))))
+    }
+
     /// Stage node `node` of shard `shard` moving from the labels `before` to
     /// `after` in the namespace's label lookup `lookup` (as
-    /// [`Self::label_lookup_published`] gave it, with the version of its
+    /// [`Self::label_lookup_to_write`] gave it, with the version of its
     /// record), bound to that definition: a building lookup is maintained as
     /// a ready one is, so its build misses no write, and a change of its
     /// selection before the commit refuses the write, to be retried under
