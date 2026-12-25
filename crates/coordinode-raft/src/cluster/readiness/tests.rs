@@ -123,17 +123,27 @@ mod forming {
     /// and tells the same causes as one without: it leads, and its log is not
     /// applied. The next open of its store finds it whole and founds the
     /// deployment.
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn one_out_of_time_tells_what_it_lacked() {
         let dir = tempfile::tempdir().expect("tempdir");
         let pki = TestPki::new();
         let engine = member_engine_at(dir.path());
         let (reached, release) = ApplyPause::at_term_of_next_opened();
-        let given = Duration::from_millis(300);
-        let refused = form((1, Arc::clone(&engine)), &pki, given)
-            .await
-            .map(|_| ());
-        reached.await.expect("the entry that opens its term");
+        let given = Duration::from_secs(60);
+        let opening = form((1, Arc::clone(&engine)), &pki, given);
+        tokio::pin!(opening);
+        tokio::select! {
+            ended = &mut opening => {
+                panic!("the open ended before the entry of its term: {:?}", ended.map(|_| ()));
+            }
+            held = reached => held.expect("the entry that opens its term"),
+        }
+        // The time runs out only now that the apply is held, however long the
+        // host took to get there: a paused clock goes on by itself to the next
+        // timer once nothing else is left to do.
+        tokio::time::pause();
+        let refused = opening.await.map(|_| ());
+        tokio::time::resume();
         assert!(
             matches!(
                 refused,

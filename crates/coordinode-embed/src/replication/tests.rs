@@ -339,11 +339,28 @@ async fn reopening(
     options.sole_voter_ready_timeout = ready_within;
     let opening =
         tokio::spawn(async move { ReplicatedDatabase::open(&storage, options, None).await });
-    tokio::time::timeout(Duration::from_secs(60), reached)
+    let reached = tokio::time::timeout(Duration::from_secs(60), reached)
         .await
-        .expect("the member comes to the entry that opens its term")
-        .unwrap();
+        .expect("the member comes to the entry that opens its term");
+    if reached.is_err() {
+        // The member is gone, and what its open came to tells why.
+        let ended = opening.await.unwrap().err().map(|e| e.to_string());
+        panic!("the open ended before the entry that opens the term: {ended:?}");
+    }
     (opening, release)
+}
+
+/// Runs `work` on a runtime of its own with worker threads, which a statement
+/// run from async code needs.
+async fn on_workers<F: Future<Output = ()>>(work: impl FnOnce() -> F + Send + 'static) {
+    let run = move || {
+        let workers = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        workers.block_on(work());
+    };
+    tokio::task::spawn_blocking(run).await.unwrap();
 }
 
 /// Reopens the store of [`filled`] with a minute to get ready, holds the
@@ -387,14 +404,21 @@ async fn a_reopen_outlasts_the_default_wait_when_given_more() {
 /// store that opens whole once the delay is over.
 /// Bug prevented: a member that led and only lagged behind its log was
 /// reported as one that did not become the leader.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_reopen_out_of_time_tells_the_apply_from_the_election() {
     let dir = tempfile::tempdir().unwrap();
-    filled(dir.path()).await;
-    let given = Duration::from_millis(300);
+    let store = dir.path().to_owned();
+    on_workers(move || async move { filled(&store).await }).await;
+    let given = Duration::from_secs(60);
     let (opening, release) = reopening(dir.path(), given).await;
 
-    match opening.await.unwrap() {
+    // The time runs out only now that the apply is held, however long the
+    // host took to get there: a paused clock goes on by itself to the next
+    // timer once nothing else is left to do.
+    tokio::time::pause();
+    let ended = opening.await.unwrap();
+    tokio::time::resume();
+    match ended {
         Err(ReplicationError::Consensus(RaftNodeError::NotReady {
             waited,
             cause: NotReady::LogUnapplied { applied, last_log },
@@ -405,8 +429,7 @@ async fn a_reopen_out_of_time_tells_the_apply_from_the_election() {
         other => panic!("not a member behind its log: {:?}", other.err()),
     }
     // The apply under way still holds the store, which is not taken from it.
-    let options = || MemberOptions::new(1);
-    let refused = ReplicatedDatabase::open(&storage(dir.path()), options(), None).await;
+    let refused = ReplicatedDatabase::open(&storage(dir.path()), MemberOptions::new(1), None).await;
     assert!(
         matches!(
             refused,
@@ -419,20 +442,25 @@ async fn a_reopen_out_of_time_tells_the_apply_from_the_election() {
     );
 
     release.send(()).unwrap();
-    let reopened = async {
-        loop {
-            match ReplicatedDatabase::open(&storage(dir.path()), options(), None).await {
-                // Let go of by the member that ran out of time in a moment.
-                Err(ReplicationError::Storage(
-                    coordinode_storage::error::StorageError::StoreInUse { .. },
-                )) => tokio::time::sleep(Duration::from_millis(5)).await,
-                opened => return opened.unwrap(),
+    let store = dir.path().to_owned();
+    on_workers(move || async move {
+        let reopened = async {
+            loop {
+                match ReplicatedDatabase::open(&storage(&store), MemberOptions::new(1), None).await
+                {
+                    // Let go of by the member that ran out of time in a moment.
+                    Err(ReplicationError::Storage(
+                        coordinode_storage::error::StorageError::StoreInUse { .. },
+                    )) => tokio::time::sleep(Duration::from_millis(5)).await,
+                    opened => return opened.unwrap(),
+                }
             }
-        }
-    };
-    let db = tokio::time::timeout(Duration::from_secs(30), reopened)
-        .await
-        .expect("the store is let go of once the apply ends");
-    assert_serves(&db);
-    db.shutdown().await.unwrap();
+        };
+        let db = tokio::time::timeout(Duration::from_secs(30), reopened)
+            .await
+            .expect("the store is let go of once the apply ends");
+        assert_serves(&db);
+        db.shutdown().await.unwrap();
+    })
+    .await;
 }

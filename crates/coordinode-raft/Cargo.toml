@@ -58,7 +58,8 @@ lsm-tree = { workspace = true }
 tempfile = { workspace = true }
 # The version report's JSON form, as the server's ops surface renders it.
 serde_json = { workspace = true }
-tokio = { workspace = true }
+# A test holds the clock an open is given its time by.
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # The unit tests' allocator, so a test counts what a piece of work held.
 tracking-allocator = { version = "0.4", default-features = false }
