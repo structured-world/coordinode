@@ -715,7 +715,7 @@ ON CREATE CREATE (u:User {email: $email, login_count: 1, created: now()})
 
 `ON CREATE CREATE` takes any pattern list a `CREATE` does and creates the same: relationships with their properties and direction, between named or unnamed nodes. It runs because nothing matched, so a name that only the `UPSERT MATCH` pattern gives stands for no node in it. The whole statement is one step: when a relationship is refused, none of the pattern's nodes stay. Nodes and relationships of `TEMPORAL` types, and relationships `DISCRIMINATED BY` a property, are refused here; use a `CREATE`.
 
-After a clause that gives rows (`MATCH`, `UNWIND`, `WITH`), and at the head of a `FOREACH` body, `UPSERT` runs once for each row, in their order, and not at all when there is none. Its pattern, `ON MATCH` and `ON CREATE` read the values of the row; a node the row binds is that very node in the pattern, so the key holds it too: `UPSERT`s of one pattern for different nodes do not exclude each other. A row matches what the rows before it created. A row that is refused fails the statement, and nothing of the other rows stays.
+After a clause that gives rows (`MATCH`, `UNWIND`, `WITH`), `UPSERT` runs once for each row, in their order, and not at all when there is none. Its pattern, `ON MATCH` and `ON CREATE` read the values of the row; a node the row binds is that very node in the pattern, so the key holds it too: `UPSERT`s of one pattern for different nodes do not exclude each other. A row matches what the rows before it created. A row that is refused fails the statement, and nothing of the other rows stays.
 
 ```cypher
 UNWIND $visits AS visit

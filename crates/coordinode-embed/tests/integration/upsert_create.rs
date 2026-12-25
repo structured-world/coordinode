@@ -30,8 +30,8 @@ fn read<const N: usize>(db: &mut Database, query: &str, names: [&str; N]) -> Vec
 
 /// Every `Item` as its key, what created it and how often it was matched.
 fn items(db: &mut Database) -> Vec<[Value; 3]> {
-    let all = "MATCH (i:Item) RETURN i.k AS k, i.by AS by, i.seen AS seen";
-    read(db, all, ["k", "by", "seen"])
+    let all = "MATCH (i:Item) RETURN i.k AS k, i.src AS src, i.seen AS seen";
+    read(db, all, ["k", "src", "seen"])
 }
 
 fn ints<const N: usize>(row: [i64; N]) -> [Value; N] {
@@ -165,13 +165,13 @@ fn an_upsert_after_no_rows_writes_nothing() {
         "MATCH (s:Item) WHERE s.k = 9",
     ] {
         let (mut db, _dir) = open_db();
-        db.execute_cypher("CREATE (:Item {k: 1, by: 0, seen: 0})")
+        db.execute_cypher("CREATE (:Item {k: 1, src: 0, seen: 0})")
             .expect("an item");
         for key in [1, 2] {
             let upsert = format!(
                 "{source} UPSERT MATCH (i:Item {{k: {key}}}) \
                  ON MATCH SET i.seen = i.seen + 1 \
-                 ON CREATE CREATE (:Item {{k: {key}, by: 7, seen: 0}}) \
+                 ON CREATE CREATE (:Item {{k: {key}, src: 7, seen: 0}}) \
                  RETURN 1 AS one"
             );
             let returned = db.execute_cypher(&upsert).expect(&upsert);
@@ -191,16 +191,16 @@ fn an_upsert_runs_for_each_row() {
         if let Some(index) = index {
             db.execute_cypher(index).expect(index);
         }
-        db.execute_cypher("CREATE (:Item {k: 3, by: 0, seen: 0})")
+        db.execute_cypher("CREATE (:Item {k: 3, src: 0, seen: 0})")
             .expect("an item");
         let returned = read(
             &mut db,
-            "UNWIND [{k: 1, by: 10}, {k: 2, by: 20}, {k: 1, by: 30}, {k: 3, by: 40}] AS row \
+            "UNWIND [{k: 1, src: 10}, {k: 2, src: 20}, {k: 1, src: 30}, {k: 3, src: 40}] AS row \
              UPSERT MATCH (i:Item {k: row.k}) \
-             ON MATCH SET i.seen = i.seen + row.by \
-             ON CREATE CREATE (i:Item {k: row.k, by: row.by, seen: 0}) \
-             RETURN row.by AS row, i.k AS k, i.seen AS seen",
-            ["row", "k", "seen"],
+             ON MATCH SET i.seen = i.seen + row.src \
+             ON CREATE CREATE (i:Item {k: row.k, src: row.src, seen: 0}) \
+             RETURN row.src AS src, i.k AS k, i.seen AS seen",
+            ["src", "k", "seen"],
         );
         let expected = [[10, 1, 0], [20, 2, 0], [30, 1, 30], [40, 3, 40]];
         assert_eq!(returned, expected.map(ints), "{index:?}");
@@ -258,49 +258,31 @@ fn an_upsert_joins_the_nodes_its_row_binds() {
     );
 }
 
-/// The elements of a FOREACH are the rows of the UPSERT in it.
-#[test]
-fn an_upsert_in_a_foreach_runs_for_each_element() {
-    let (mut db, _dir) = open_db();
-    db.execute_cypher(
-        "FOREACH (x IN [1, 2, 1] | \
-         UPSERT MATCH (i:Item {k: x}) \
-         ON MATCH SET i.seen = i.seen + x \
-         ON CREATE CREATE (:Item {k: x, by: x, seen: 0}))",
-    )
-    .expect("each element");
-    assert_eq!(items(&mut db), [[1, 1, 1], [2, 2, 0]].map(ints));
-    db.execute_cypher(
-        "FOREACH (x IN [] | \
-         UPSERT MATCH (i:Item {k: 5}) \
-         ON CREATE CREATE (:Item {k: 5, by: 5, seen: 0}))",
-    )
-    .expect("no element");
-    assert_eq!(items(&mut db), [[1, 1, 1], [2, 2, 0]].map(ints));
-}
-
 /// A row refused takes what the rows before it wrote with it, created and
 /// matched alike, whichever branch refuses it.
 #[test]
 fn a_row_refused_leaves_nothing_of_the_rows_before_it() {
     for (rows, refused_in) in [
         (
-            "[{k: 1, by: 10}, {k: 2, by: 20}, {k: 3, by: 'x'}]",
+            "[{k: 1, src: 10}, {k: 2, src: 20}, {k: 3, src: 'x'}]",
             "create",
         ),
-        ("[{k: 1, by: 10}, {k: 2, by: 20}, {k: 1, by: 'x'}]", "match"),
+        (
+            "[{k: 1, src: 10}, {k: 2, src: 20}, {k: 1, src: 'x'}]",
+            "match",
+        ),
     ] {
         let (mut db, _dir) = open_db();
-        db.execute_cypher("CREATE NODE TYPE Item WITH (k: INT, by: INT, seen: INT)")
+        db.execute_cypher("CREATE NODE TYPE Item WITH (k: INT, src: INT, seen: INT)")
             .expect("the type");
-        db.execute_cypher("CREATE (:Item {k: 1, by: 0, seen: 0})")
+        db.execute_cypher("CREATE (:Item {k: 1, src: 0, seen: 0})")
             .expect("an item");
         let refused = db
             .execute_cypher(&format!(
                 "UNWIND {rows} AS row \
                  UPSERT MATCH (i:Item {{k: row.k}}) \
-                 ON MATCH SET i.seen = row.by \
-                 ON CREATE CREATE (:Item {{k: row.k, by: row.by, seen: 0}})"
+                 ON MATCH SET i.seen = row.src \
+                 ON CREATE CREATE (:Item {{k: row.k, src: row.src, seen: 0}})"
             ))
             .expect_err(refused_in);
         assert!(
@@ -364,11 +346,11 @@ fn an_upsert_is_kept_apart_by_the_node_its_row_binds() {
             "{first} beside {second}: {committed:?}"
         );
         assert_eq!(committed.is_err(), conflicts, "{second}: {committed:?}");
-        let made = "MATCH (n) WHERE n:T OR n:Log RETURN count(n) AS n";
+        // Each UPSERT that committed made one node, beside the three.
         let firsts = i64::from(first.contains("ON CREATE"));
         assert_eq!(
-            count(&mut db, made),
-            Value::Int(firsts + i64::from(!conflicts)),
+            count(&mut db, "MATCH (n) RETURN count(n) AS n"),
+            Value::Int(3 + firsts + i64::from(!conflicts)),
             "{first} beside {second}"
         );
     }
