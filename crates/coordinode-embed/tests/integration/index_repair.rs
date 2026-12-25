@@ -14,6 +14,7 @@ use coordinode_core::graph::types::Value;
 use coordinode_core::index::encoding::{encode_entry_key, encode_tuple};
 use coordinode_core::txn::read_concern::{ReadConcern, ReadConcernLevel};
 use coordinode_embed::Database;
+use coordinode_embed::db::{CypherResult, DatabaseError};
 use coordinode_modality::index::{IndexStore, LocalIndexStore};
 use coordinode_query::executor::Row;
 use coordinode_query::index::{CheckOutcome, CheckStatus, IndexSelector, Integrity};
@@ -66,14 +67,18 @@ fn commit(db: &mut Database, statement: &str) -> u64 {
 /// the one recording a disagreement found by an earlier lookup is, and so
 /// from before a write stamped after that one.
 fn read_after(db: &mut Database, query: &str, after_ts: u64) -> Vec<Row> {
+    run_after(db, query, after_ts).expect(query).rows
+}
+
+/// Run `query`, a read or a write, in a view holding the commit at
+/// `after_ts`: what a write matches is read as any read is.
+fn run_after(db: &mut Database, query: &str, after_ts: u64) -> Result<CypherResult, DatabaseError> {
     let bounded = ReadConcern {
         level: ReadConcernLevel::Majority,
         after_ts: Some(after_ts),
         ..ReadConcern::default()
     };
     db.execute_cypher_full(query, None, None, Some(bounded), None)
-        .expect(query)
-        .rows
 }
 
 /// The ids of the `:U` nodes the indexed equality on `email` finds.
@@ -1188,7 +1193,8 @@ fn wrong_again(db: &Database, wrong: i64) {
     misattribute(db, "u_email", "a@x", wrong);
 }
 
-/// Run the write `query` through a wrong entry. Its lookup starts a check
+/// Run the write `query` through a wrong entry, in a view holding the commit
+/// at `after_ts`. Its lookup starts a check
 /// that repairs the entry in the background, conditioned on the holder's
 /// record; a write to that node committing while the repair is in flight is
 /// refused as a conflict, and is run again, as a client retries a conflict,
@@ -1197,17 +1203,16 @@ fn write_through_wrong_entry(
     db: &mut Database,
     wrong: i64,
     query: &str,
-) -> Vec<coordinode_query::executor::Row> {
-    use coordinode_embed::db::DatabaseError;
+    after_ts: u64,
+) -> CypherResult {
     wrong_again(db, wrong);
-    match db.execute_cypher(query) {
-        Ok(rows) => rows,
+    match run_after(db, query, after_ts) {
+        Ok(result) => result,
         Err(DatabaseError::TransactionConflict {
             transaction: None, ..
         }) => {
             check(db, "u_email");
-            db.execute_cypher(query)
-                .unwrap_or_else(|e| panic!("{query}: {e:?}"))
+            run_after(db, query, after_ts).unwrap_or_else(|e| panic!("{query}: {e:?}"))
         }
         Err(e) => panic!("{query}: {e:?}"),
     }
@@ -1227,7 +1232,7 @@ fn a_lookup_answered_by_the_records_runs_under_every_accounted_operator() {
         .expect("index");
     db.execute_cypher("CREATE (:U {email: 'a@x'})-[:R]->(:T {n: 1})")
         .expect("a");
-    db.execute_cypher("CREATE (:U {email: 'z@x'})").expect("z");
+    let stored = commit(&mut db, "CREATE (:U {email: 'z@x'})");
     let optional = "MATCH (u:U {email: 'a@x'}) OPTIONAL MATCH (u)-[:R]->(t:T) RETURN t.n AS n";
     let traverse = "MATCH (u:U {email: 'a@x'})-[:R]->(t:T) RETURN t.n AS n";
     let exists = "MATCH (u:U {email: 'a@x'}) WHERE EXISTS { MATCH (u)-[:R]->(:T) } \
@@ -1239,10 +1244,10 @@ fn a_lookup_answered_by_the_records_runs_under_every_accounted_operator() {
     let procedure = "MATCH (u:U {email: 'a@x'}) CALL dbms.procedures() YIELD name \
                      RETURN count(DISTINCT u) AS n";
 
-    let wrong = id_of(&mut db, "z@x");
+    let wrong = id_of_after(&mut db, "z@x", stored);
     for query in [optional, traverse, exists, count, shortest, procedure] {
         wrong_again(&db, wrong);
-        let rows = db.execute_cypher(query).expect("accounted");
+        let rows = read_after(&mut db, query, stored);
         assert_eq!(rows.len(), 1, "{query}");
         assert_eq!(rows[0].get("n"), Some(&Value::Int(1)), "{query}");
     }
@@ -1265,11 +1270,15 @@ fn a_lookup_answered_by_the_records_runs_under_every_accounted_operator() {
         wrong,
         "UPSERT MATCH (u:U {email: 'a@x'}) ON MATCH SET u.seen = 1 \
          ON CREATE CREATE (u:U {email: 'a@x', seen: 0})",
+        stored,
     );
-    assert_eq!(upserted.len(), 1);
-    let seen = db
-        .execute_cypher("MATCH (u:U) WHERE u.seen = 1 RETURN u.email AS e")
-        .expect("seen");
+    assert_eq!(upserted.rows.len(), 1);
+    let updated = upserted.write_stats.commit_ts.expect("updated");
+    let seen = read_after(
+        &mut db,
+        "MATCH (u:U) WHERE u.seen = 1 RETURN u.email AS e",
+        updated,
+    );
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].get("e"), Some(&Value::String("a@x".into())));
 
@@ -1277,25 +1286,36 @@ fn a_lookup_answered_by_the_records_runs_under_every_accounted_operator() {
     // existing edge is matched, a new one is created once.
     let merge = "MATCH (u:U {email: 'a@x'}), (t:T) MERGE (u)-[:R]->(t) RETURN t.n AS n";
     for _ in 0..2 {
-        let rows = write_through_wrong_entry(&mut db, wrong, merge);
+        let rows = write_through_wrong_entry(&mut db, wrong, merge, updated).rows;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("n"), Some(&Value::Int(1)));
     }
-    db.execute_cypher("CREATE (:T {n: 2})")
-        .expect("second target");
-    write_through_wrong_entry(&mut db, wrong, merge);
-    let edges = db
-        .execute_cypher("MATCH (u:U {email: 'a@x'})-[:R]->(t:T) RETURN count(t) AS n")
-        .expect("edges");
+    // The merge itself has to read the second target, or it has no edge to it
+    // to create.
+    let targeted = commit(&mut db, "CREATE (:T {n: 2})");
+    let merged = write_through_wrong_entry(&mut db, wrong, merge, targeted);
+    assert_eq!(merged.rows.len(), 2, "both targets are matched");
+    let merged = merged.write_stats.commit_ts.expect("the new edge");
+    let edges = read_after(
+        &mut db,
+        "MATCH (u:U {email: 'a@x'})-[:R]->(t:T) RETURN count(t) AS n",
+        merged,
+    );
     assert_eq!(edges[0].get("n"), Some(&Value::Int(2)));
 
-    write_through_wrong_entry(&mut db, wrong, "MATCH (u:U {email: 'a@x'}) DETACH DELETE u");
+    let delete = "MATCH (u:U {email: 'a@x'}) DETACH DELETE u";
+    let deleted = write_through_wrong_entry(&mut db, wrong, delete, merged);
+    let deleted = deleted.write_stats.commit_ts.expect("deleted");
     assert_eq!(
-        found(&mut db, "a@x"),
+        found_after(&mut db, "a@x", deleted),
         Vec::<i64>::new(),
         "the holder is gone"
     );
-    assert_eq!(id_of(&mut db, "z@x"), wrong, "the wrongly named node stays");
+    assert_eq!(
+        id_of_after(&mut db, "z@x", deleted),
+        wrong,
+        "the wrongly named node stays"
+    );
 }
 
 /// A detaching delete right after relationship MERGEs on the same node
