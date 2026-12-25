@@ -733,14 +733,17 @@ fn dump(db: &Database, format: BackupFormat) -> Vec<u8> {
     dump_at(db, format, db.engine().snapshot())
 }
 
-/// The database as it stood at `snapshot`.
+/// The database as it stood at `snapshot`, its dictionary included, as a
+/// backup reads it.
 fn dump_at(
     db: &Database,
     format: BackupFormat,
     snapshot: coordinode_storage::engine::StorageSnapshot,
 ) -> Vec<u8> {
     let mut buf = Vec::new();
-    let interner = db.interner().unwrap();
+    let interner =
+        coordinode_storage::engine::metadata::load_field_dictionary_at(db.engine(), snapshot)
+            .unwrap();
     match format {
         BackupFormat::Json => export::export_json(db.engine(), &interner, 1, &snapshot, &mut buf),
         BackupFormat::Cypher => {
@@ -2497,18 +2500,23 @@ fn a_dump_is_of_its_snapshot_in_every_format() {
     db.execute_cypher("CREATE (:City {name: 'a'})-[:KNOWS]->(:City {name: 'b'})")
         .unwrap();
     let snapshot = db.engine().snapshot();
-    let before = OWN_FORMATS.map(|format| dump(&db, format));
+    let before = OWN_FORMATS.map(|format| dump_at(&db, format, snapshot));
 
     db.define_edge_type(EdgeTypeSchema::new("LATER")).unwrap();
     db.execute_cypher("CREATE NODE TYPE Town WITH (name: STRING)")
         .unwrap();
-    db.execute_cypher("CREATE INDEX later FOR (c:City) ON (c.name)")
+    db.execute_cypher("CREATE INDEX later ON :City(name)")
+        .unwrap();
+    db.execute_cypher("CREATE (:Town {name: 'c', later: 1})")
         .unwrap();
     for (format, before) in OWN_FORMATS.into_iter().zip(before) {
-        assert_ne!(dump(&db, format), before, "{format:?}: the catalog changed");
+        assert!(
+            dump(&db, format) != before,
+            "{format:?}: the database changed"
+        );
         assert!(
             dump_at(&db, format, snapshot) == before,
-            "{format:?}: the dump of the snapshot changed with the catalog"
+            "{format:?}: the dump of the snapshot changed with it"
         );
     }
 }
@@ -2624,7 +2632,7 @@ fn a_dump_missing_the_body_of_a_current_revision_leaves_the_target_as_it_was() {
     let malformed = |key: &[u8]| (key.to_vec(), vec![1, 2]);
     let mut nameless = knows_body.clone();
     nameless.1.clear();
-    let holds_none = "names a definition the dump does not hold";
+    let holds_none = "names a revision the dump does not hold";
     for (records, why, corrected, defined_in_target) in [
         (
             vec![malformed(&knows_pointer.0)],
