@@ -659,3 +659,37 @@ fn a_unit_frame_streams_as_its_operations() {
         .expect("read");
     assert!(batch.is_empty());
 }
+
+/// A filter on a type delivers what names it and nothing of a type whose name
+/// goes on past a ':'.
+#[test]
+fn a_type_filter_tells_a_name_from_a_longer_one() {
+    use coordinode_core::graph::edge::encode_adj_key_forward;
+    use coordinode_core::graph::node::NodeId;
+
+    let of = |edge_type: &str| {
+        let mut entry = make_adj_entry(1, "");
+        entry.ops = vec![OplogOp::Merge {
+            partition: 2,
+            key: encode_adj_key_forward(edge_type, NodeId::from_raw(1)),
+            operand: Vec::new(),
+        }];
+        entry
+    };
+    let wanting = |edge_type: &str| CdcFilters {
+        edge_types: vec![edge_type.to_string()],
+        is_migration: None,
+    };
+    for (written, wanted, passes) in [
+        ("KNOWS", "KNOWS", true),
+        ("KNOWS:CLOSE", "KNOWS:CLOSE", true),
+        ("KNOWS:CLOSE", "KNOWS", false),
+        ("KNOWS", "KNOWS:CLOSE", false),
+    ] {
+        assert_eq!(
+            entry_passes(&of(written), &wanting(wanted)),
+            passes,
+            "{written} for {wanted}"
+        );
+    }
+}

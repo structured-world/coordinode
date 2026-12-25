@@ -1483,3 +1483,334 @@ fn a_restored_definition_the_stored_edges_do_not_fit_is_refused() {
         assert_eq!(db.execute_cypher(any).unwrap().len(), 1, "{format:?}");
     }
 }
+
+/// The edges of a database as rows of ends and `w`, for one type.
+fn edges_of(db: &mut Database, edge_type: &str) -> Vec<(i64, i64, Option<i64>)> {
+    use coordinode_core::graph::types::Value;
+    let rows = db
+        .execute_cypher(&format!(
+            "MATCH (a)-[r:`{edge_type}`]->(b) RETURN id(a) AS a, id(b) AS b, r.w AS w"
+        ))
+        .unwrap();
+    let mut found: Vec<_> = rows
+        .iter()
+        .map(|row| match (row.get("a"), row.get("b"), row.get("w")) {
+            (Some(Value::Int(a)), Some(Value::Int(b)), w) => {
+                let w = match w {
+                    Some(Value::Int(w)) => Some(*w),
+                    _ => None,
+                };
+                (*a, *b, w)
+            }
+            other => panic!("{edge_type}: {other:?}"),
+        })
+        .collect();
+    found.sort_unstable();
+    found
+}
+
+/// A database of the nodes `ids`, loaded under those ids.
+fn nodes_with_ids(ids: &[u64]) -> (Database, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let nodes: String = ids
+        .iter()
+        .map(|id| format!(r#"{{"type":"node","id":{id},"labels":["N"],"properties":{{}}}}"#) + "\n")
+        .collect();
+    db.restore(
+        BackupFormat::Json,
+        &nodes.as_bytes(),
+        &RestoreOptions::default(),
+    )
+    .unwrap();
+    (db, dir)
+}
+
+/// Every edge comes through every format, whatever bytes the id of its source
+/// has and whatever its type is named, and each is counted, as the edge it is
+/// and not as the list it is stored in.
+/// Bug prevented: an edge whose source id had a byte over 127 was left out of
+/// a text dump without a word, and no count told it.
+#[test]
+fn a_dump_holds_every_edge_whatever_its_source_and_type() {
+    use coordinode_core::graph::types::Value;
+    const TYPES: [&str; 5] = ["KNOWS", "KNOWS:CLOSE", "to {x} ]->(n1)", "a`b", ")-["];
+    let (mut source, _keep) = nodes_with_ids(&[1, 128, 200, 0x3A3A]);
+    for (w, edge_type) in TYPES.into_iter().enumerate() {
+        let edge = |from: u64, to: u64, properties: &str| {
+            format!(
+                r#"{{"type":"edge","source":{from},"target":{to},"edge_type":{},"properties":{properties}}}"#,
+                serde_json::Value::from(edge_type)
+            ) + "\n"
+        };
+        let dump = edge(128, 1, &format!(r#"{{"w":{w}}}"#))
+            + &edge(128, 200, "{}")
+            + &edge(0x3A3A, 1, "{}")
+            + &edge(1, 128, r#"{"note":"]->(n1) {x} )-["}"#);
+        source
+            .restore(
+                BackupFormat::Json,
+                &dump.as_bytes(),
+                &RestoreOptions::default(),
+            )
+            .unwrap();
+    }
+    source
+        .execute_cypher("MATCH (n:N) WHERE id(n) = 1 SET n.note = ')-[ ]->(n1) {x}'")
+        .unwrap();
+
+    for format in OWN_FORMATS {
+        let mut buf = Vec::new();
+        let snapshot = source.engine().snapshot();
+        let interner = source.interner().unwrap();
+        let export = match format {
+            BackupFormat::Json => export::export_json,
+            BackupFormat::Cypher => export::export_cypher,
+            _ => export::export_binary,
+        };
+        let exported = export(source.engine(), &interner, 1, &snapshot, &mut buf).unwrap();
+        assert_eq!(exported.edges, 20, "{format:?}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(dir.path()).unwrap();
+        let restored = db
+            .restore(format, &buf, &RestoreOptions::default())
+            .unwrap();
+        assert_eq!((restored.nodes, restored.edges), (4, 20), "{format:?}");
+        let mut names = db.edge_type_names().unwrap();
+        names.sort_unstable();
+        let mut used = TYPES;
+        used.sort_unstable();
+        assert_eq!(names, used, "{format:?}");
+        let note = db
+            .execute_cypher("MATCH (n:N) WHERE id(n) = 1 RETURN n.note AS note")
+            .unwrap();
+        assert_eq!(
+            note[0].get("note"),
+            Some(&Value::String(")-[ ]->(n1) {x}".into())),
+            "{format:?}"
+        );
+        for (w, edge_type) in ["KNOWS", "KNOWS:CLOSE"].into_iter().enumerate() {
+            let expected = [
+                (1, 128, None),
+                (128, 1, Some(w as i64)),
+                (128, 200, None),
+                (0x3A3A, 1, None),
+            ];
+            assert_eq!(edges_of(&mut db, edge_type), expected, "{format:?}");
+        }
+    }
+}
+
+/// A label that is no plain identifier is one label after a cypher dump too;
+/// a name a line of it cannot hold fails the export.
+#[test]
+fn a_cypher_dump_quotes_the_names_that_need_it() {
+    let (mut db, _keep, _) = people(&["Ada"]);
+    db.execute_cypher("CREATE (:`Two:Parts` {k: 1})").unwrap();
+    let buf = dump(&db, BackupFormat::Cypher);
+    let text = String::from_utf8(buf.clone()).unwrap();
+    assert!(
+        text.contains(":`Two:Parts` {") && text.contains(":Person {"),
+        "{text}"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let mut restored = Database::open(dir.path()).unwrap();
+    restored
+        .restore(BackupFormat::Cypher, &buf, &RestoreOptions::default())
+        .unwrap();
+    for (label, count) in [("`Two:Parts`", 1), ("Two", 0), ("Parts", 0), ("Person", 1)] {
+        let found = restored
+            .execute_cypher(&format!("MATCH (n:{label}) RETURN n"))
+            .unwrap();
+        assert_eq!(found.len(), count, "{label}");
+    }
+
+    let (db, _keep) = nodes_with_ids(&[1, 2]);
+    let edge = r#"{"type":"edge","source":1,"target":2,"edge_type":"two\nlines","properties":{}}"#;
+    db.restore(
+        BackupFormat::Json,
+        &edge.as_bytes(),
+        &RestoreOptions::default(),
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    let snapshot = db.engine().snapshot();
+    let refused =
+        export::export_cypher(db.engine(), &db.interner().unwrap(), 1, &snapshot, &mut out);
+    assert!(
+        matches!(&refused, Err(export::ExportError::Serialization(m)) if m.contains("line break")),
+        "{refused:?}"
+    );
+}
+
+/// Pieces of a cypher dump that name no edge or no node are refused whole.
+#[test]
+fn malformed_cypher_names_are_refused() {
+    for line in [
+        "CREATE (n1)-[:`OPEN]->(n2);",
+        "CREATE (n1)-[:A:B]->(n2);",
+        "CREATE (n1)-[]->(n2);",
+        "CREATE (n1)-[:A {w: 1]->(n2);",
+        "CREATE (n1:`Open {w: 1});",
+        "CREATE (n:User);",
+        "CREATE (n1:User w: 1});",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let refused = db.restore(
+            BackupFormat::Cypher,
+            &line.as_bytes(),
+            &RestoreOptions::default(),
+        );
+        assert!(
+            matches!(refused, Err(restore::RestoreError::InvalidFormat(_))),
+            "{line}: {refused:?}"
+        );
+    }
+}
+
+/// The binary dump of `1 -> 2` and `1 -> 200` under a type known only by its
+/// use, only the first with the properties `first`.
+fn undefined_edges_dump(edge_type: &str, first: &str) -> Vec<u8> {
+    let (source, _keep) = nodes_with_ids(&[1, 2, 200]);
+    let edges: String = [(2, first), (200, "{}")]
+        .map(|(to, properties)| {
+            format!(
+                r#"{{"type":"edge","source":1,"target":{to},"edge_type":"{edge_type}","properties":{properties}}}"#
+            ) + "\n"
+        })
+        .concat();
+    source
+        .restore(
+            BackupFormat::Json,
+            &edges.as_bytes(),
+            &RestoreOptions::default(),
+        )
+        .unwrap();
+    dump(&source, BackupFormat::Binary)
+}
+
+/// A binary dump whose edges do not fit the definition their type has in the
+/// target is refused before anything of it is written, forced too: an edge
+/// without the property every one must have, a value of another type, and an
+/// edge that is the only one of its pair where the definition tells several
+/// apart.
+/// Bug prevented: the postings and the records were written as they were and
+/// the target held edges its own definition forbids.
+#[test]
+fn a_binary_dump_is_held_to_the_definitions_of_the_target() {
+    use coordinode_core::schema::definition::{EdgeTypeSchema, PropertyDef, PropertyType};
+    let defined = |name: &str, change: &dyn Fn(&mut EdgeTypeSchema), by: Option<&str>| {
+        let mut schema = EdgeTypeSchema::new(name);
+        change(&mut schema);
+        schema.resolve_identity(by).unwrap();
+        schema
+    };
+    let int = || PropertyDef::new("w", PropertyType::Int);
+    let required: &dyn Fn(&mut EdgeTypeSchema) = &|s| s.add_property(int().not_null());
+    let optional: &dyn Fn(&mut EdgeTypeSchema) = &|s| s.add_property(int());
+    let by_c: &dyn Fn(&mut EdgeTypeSchema) =
+        &|s| s.add_property(PropertyDef::new("c", PropertyType::String).not_null());
+    let temporal: &dyn Fn(&mut EdgeTypeSchema) = &|s| s.set_temporal(true);
+
+    for (definition, first, broken) in [
+        (defined("KNOWS", required, None), "{}", Some("1 -> 2")),
+        (
+            defined("KNOWS", required, None),
+            r#"{"w":1}"#,
+            Some("1 -> 200"),
+        ),
+        (
+            defined("KNOWS", required, None),
+            r#"{"w":"x"}"#,
+            Some("1 -> 2"),
+        ),
+        (
+            defined("KNOWS", optional, None),
+            r#"{"w":"x"}"#,
+            Some("1 -> 2"),
+        ),
+        (defined("KNOWS", by_c, Some("c")), "{}", Some("identifies")),
+        (
+            defined("KNOWS", by_c, Some("c")),
+            r#"{"c":"x"}"#,
+            Some("identifies"),
+        ),
+        (defined("KNOWS", temporal, None), "{}", Some("identifies")),
+        // What a definition admits, and what it says nothing of.
+        (
+            defined("KNOWS", optional, None),
+            r#"{"w":1,"note":"n"}"#,
+            None,
+        ),
+        (defined("KNOWS:CLOSE", required, None), "{}", None),
+        (defined("KNOW", by_c, Some("c")), "{}", None),
+    ] {
+        let what = format!("{} {first} {:?}", definition.name, definition.properties);
+        let input = undefined_edges_dump("KNOWS", first);
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(dir.path()).unwrap();
+        db.define_edge_type(definition).unwrap();
+        let outcome = db.restore(BackupFormat::Binary, &input, &forced());
+        let edges = db.execute_cypher("MATCH ()-[r]->() RETURN r").unwrap();
+        match broken {
+            Some(broken) => {
+                assert!(
+                    matches!(&outcome, Err(restore::RestoreError::SchemaMismatch(m))
+                        if m.contains("'KNOWS'") && m.contains(broken)),
+                    "{what}: {outcome:?}"
+                );
+                assert_eq!((node_count(&mut db), edges.len()), (0, 0), "{what}");
+                assert!(!load_recorded(&db), "{what}");
+            }
+            None => {
+                assert_eq!(outcome.expect(&what).edges, 2, "{what}");
+                assert_eq!((node_count(&mut db), edges.len()), (3, 2), "{what}");
+            }
+        }
+    }
+}
+
+/// A dump whose postings do not decode, or are out of the order an export
+/// writes, is refused before anything of it is written.
+#[test]
+fn a_binary_dump_with_unreadable_postings_is_refused() {
+    use coordinode_core::graph::edge::{PostingList, encode_adj_key_forward};
+    use coordinode_core::graph::node::NodeId;
+    use coordinode_core::schema::definition::{EdgeTypeSchema, PropertyDef, PropertyType};
+    let posting = |source: u64| export::BackupEntry::Adj {
+        key: encode_adj_key_forward("KNOWS", NodeId::from_raw(source)),
+        value: PostingList::from_sorted(vec![9]).to_bytes().unwrap(),
+    };
+    let unnamed = export::BackupEntry::Adj {
+        key: b"adj:KNOWS".to_vec(),
+        value: PostingList::new().to_bytes().unwrap(),
+    };
+    let garbled = export::BackupEntry::Adj {
+        key: encode_adj_key_forward("KNOWS", NodeId::from_raw(1)),
+        value: b"\xc1".to_vec(),
+    };
+    for (what, entries) in [
+        ("names no edge type", vec![unnamed]),
+        ("adjacency posting", vec![garbled]),
+        ("key order", vec![posting(2), posting(1)]),
+    ] {
+        let mut input = one_node_dump();
+        input.extend(encode_dump(&entries));
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(dir.path()).unwrap();
+        // Of another type: the order is that of the whole dump.
+        let mut schema = EdgeTypeSchema::new("LIKES");
+        schema.add_property(PropertyDef::new("w", PropertyType::Int).not_null());
+        schema.resolve_identity(None).unwrap();
+        db.define_edge_type(schema).unwrap();
+        let refused = db.restore(BackupFormat::Binary, &input, &forced());
+        assert!(
+            matches!(&refused, Err(restore::RestoreError::InvalidFormat(m)) if m.contains(what)),
+            "{what}: {refused:?}"
+        );
+        assert_eq!(node_count(&mut db), 0, "{what}");
+        assert!(!load_recorded(&db), "{what}");
+    }
+}

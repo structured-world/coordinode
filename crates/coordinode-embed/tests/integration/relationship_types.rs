@@ -736,3 +736,135 @@ fn a_map_is_a_document_whichever_statement_gives_it() {
     }
     assert_eq!(count(&mut db, "{x: 4}"), 1);
 }
+
+// ---- names with a ':' ----
+
+/// A type whose name continues another's past a ':', or ends as a key does,
+/// is a type of its own: neither is read, deleted, held to a definition or
+/// declared over as the other.
+/// Bug prevented: the type of a relationship was read from its key up to the
+/// first ':', so `KNOWS:CLOSE` was judged by the definition of `KNOWS` and
+/// never by its own.
+#[test]
+fn a_type_is_not_another_whose_name_it_begins_with() {
+    for other in ["KNOWS:CLOSE", "KNOWS:out", "KNOWS:in:", "KNOWS\u{1}", ":"] {
+        let (mut db, _dir) = open_db();
+        db.execute_cypher(FOUR_NODES).expect("nodes");
+        let required = |name: &str| {
+            let mut schema = EdgeTypeSchema::new(name);
+            schema.add_property(PropertyDef::new("w", PropertyType::Int).not_null());
+            schema.resolve_identity(None).expect("identity");
+            schema
+        };
+        let others = format!("MATCH (a:N)-[:`{other}`]->(b:N) RETURN a.k AS a, b.k AS b");
+        db.define_edge_type(required("KNOWS")).expect("KNOWS");
+
+        // Written together, each is held to its own definition or none.
+        db.execute_cypher(&format!(
+            "MATCH (a:N {{k: 1}}), (b:N {{k: 2}}), (c:N {{k: 3}}) \
+             CREATE (a)-[:KNOWS {{w: 1}}]->(b), (a)-[:`{other}` {{note: 'n'}}]->(c)"
+        ))
+        .unwrap_or_else(|refused| panic!("{other}: {refused:?}"));
+        assert_eq!(pairs(&mut db, KNOWS), [(1, 2)], "{other}");
+        assert_eq!(pairs(&mut db, &others), [(1, 3)], "{other}");
+        assert_eq!(pairs(&mut db, ANY), [(1, 2), (1, 3)], "{other}");
+        let mut names = db.edge_type_names().expect("names");
+        names.sort_unstable();
+        let mut used = ["KNOWS", other];
+        used.sort_unstable();
+        assert_eq!(names, used);
+
+        // Declared over its own relationships, and then in force for them.
+        let refused = db.define_edge_type(required(other));
+        assert!(
+            matches!(&refused, Err(DatabaseError::CatalogRefused(m)) if m.contains("'w'")),
+            "{other}: {refused:?}"
+        );
+        db.execute_cypher(&format!("MATCH ()-[r:`{other}`]->() SET r.w = 2"))
+            .expect("w");
+        db.define_edge_type(required(other)).expect("now it fits");
+        let without = db.execute_cypher(&format!(
+            "MATCH (a:N {{k: 3}}), (b:N {{k: 4}}) CREATE (a)-[:`{other}`]->(b)"
+        ));
+        assert!(
+            matches!(&without, Err(DatabaseError::SchemaViolation(m)) if m.contains("'w'")),
+            "{other}: {without:?}"
+        );
+        let merge = format!(
+            "MATCH (a:N {{k: 1}}), (c:N {{k: 3}}) MERGE (a)-[r:`{other}` {{w: 2}}]->(c) \
+             ON CREATE SET r.made = true RETURN r.made AS made"
+        );
+        let found = db.execute_cypher(&merge).expect("MERGE");
+        assert_eq!(found[0].get("made"), Some(&Value::Null), "{other}");
+
+        db.execute_cypher("MATCH ()-[r:KNOWS]->() DELETE r")
+            .expect("delete KNOWS");
+        assert_eq!(pairs(&mut db, KNOWS), [], "{other}");
+        assert_eq!(pairs(&mut db, &others), [(1, 3)], "{other}");
+        db.execute_cypher("MATCH (n:N {k: 3}) DETACH DELETE n")
+            .expect("detach");
+        assert_eq!(pairs(&mut db, ANY), [], "{other}");
+    }
+}
+
+/// A ':' in what identifies a relationship and in the name of its type are
+/// told apart: each instance is found, changed and deleted by its own value.
+#[test]
+fn a_colon_in_the_identity_is_not_one_of_the_type() {
+    let (mut db, _dir) = open_db();
+    db.execute_cypher(FOUR_NODES).expect("nodes");
+    for name in ["SAID", "SAID:TO"] {
+        let mut schema = EdgeTypeSchema::new(name);
+        schema.add_property(PropertyDef::new("c", PropertyType::String).not_null());
+        schema.add_property(PropertyDef::new("w", PropertyType::Int).not_null());
+        schema.resolve_identity(Some("c")).expect("identity");
+        db.define_edge_type(schema).expect(name);
+    }
+    let read = |db: &mut Database, name: &str| {
+        let mut found: Vec<(String, i64)> = db
+            .execute_cypher(&format!(
+                "MATCH ()-[r:`{name}`]->() RETURN r.c AS c, r.w AS w"
+            ))
+            .expect("read")
+            .iter()
+            .map(|row| match (row.get("c"), row.get("w")) {
+                (Some(Value::String(c)), Some(Value::Int(w))) => (c.clone(), *w),
+                other => panic!("{name}: {other:?}"),
+            })
+            .collect();
+        found.sort_unstable();
+        found
+    };
+    let on = |name: &str, c: &str, change: &str| {
+        format!("MATCH (:N {{k: 1}})-[r:`{name}` {{c: '{c}'}}]->(:N {{k: 2}}) {change}")
+    };
+    for name in ["SAID", "SAID:TO"] {
+        for (w, c) in [":", "TO:x", "x", "x:y"].into_iter().enumerate() {
+            db.execute_cypher(&format!(
+                "MATCH (a:N {{k: 1}}), (b:N {{k: 2}}) \
+                 CREATE (a)-[:`{name}` {{c: '{c}', w: {w}}}]->(b)"
+            ))
+            .expect(name);
+        }
+    }
+    let all = |ws: [i64; 4]| {
+        let named = [":", "TO:x", "x", "x:y"].map(str::to_owned);
+        named.into_iter().zip(ws).collect::<Vec<_>>()
+    };
+    assert_eq!(read(&mut db, "SAID"), all([0, 1, 2, 3]));
+    assert_eq!(read(&mut db, "SAID:TO"), all([0, 1, 2, 3]));
+
+    let refused = db.execute_cypher(&on("SAID:TO", "x:y", "REMOVE r.w"));
+    assert!(
+        matches!(&refused, Err(DatabaseError::SchemaViolation(m)) if m.contains("'w'")),
+        "{refused:?}"
+    );
+    db.execute_cypher(&on("SAID:TO", "x:y", "SET r.w = 9"))
+        .expect("SET");
+    db.execute_cypher(&on("SAID", "TO:x", "DELETE r"))
+        .expect("DELETE");
+    assert_eq!(read(&mut db, "SAID:TO"), all([0, 1, 2, 9]));
+    let mut left = all([0, 1, 2, 3]);
+    left.remove(1);
+    assert_eq!(read(&mut db, "SAID"), left);
+}

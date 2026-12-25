@@ -364,10 +364,35 @@ fn instance_keys_read_back_as_their_pair() {
     // A target whose bytes are ':' does not move where the type ends.
     let mut key = temporal_edgeprop_pair_prefix("KNOWS", n(1), n(0x3A3A));
     key.extend_from_slice(b"work");
-    assert_eq!(split(&key), Some(("KNOWS", n(1), n(0x3A3A), &b"work"[..])));
+    assert_eq!(
+        split(&key),
+        Some(("KNOWS".into(), n(1), n(0x3A3A), &b"work"[..]))
+    );
     assert_eq!(split(&encode_edgeprop_key("KNOWS", n(1), n(2))), None);
     assert_eq!(split(b"adj:KNOWS:out:12345678"), None);
     assert_eq!(split(b"edgeprop:KNOWS"), None);
+}
+
+/// The counts of a type are not under the prefix of one whose name begins
+/// with its own and a ':'.
+#[test]
+fn counts_of_a_type_are_apart_from_those_of_a_longer_name() {
+    let of = |edge_type: &str| CardinalityDescriptor {
+        edge_type: edge_type.into(),
+        direction: Direction::Outgoing,
+        measure: CardinalityMeasure::EdgeInstances,
+        bound: CardinalityBound::AtLeastOne,
+        schema_generation: 1,
+    };
+    let (short, long) = (of("OWNS"), of("OWNS:HALF"));
+    assert!(!long.counter_prefix().starts_with(b"card:OWNS:"));
+    assert!(
+        !long
+            .coverage_key()
+            .starts_with(b"schema:cardinality_covered:OWNS:")
+    );
+    assert_eq!(short.counter_node(&long.counter_key(n(1))), None);
+    assert_eq!(long.counter_node(&long.counter_key(n(1))), Some(n(1)));
 }
 
 /// The profile survives its encoding.
