@@ -1076,11 +1076,8 @@ impl LocalSchemaStore<'_> {
         &self,
         view: coordinode_storage::engine::StorageSnapshot,
     ) -> StoreResult<Vec<LabelSchema>> {
-        // Enumerate via the current-revision pointer prefix —
-        // pointers point at the active revision body, so this
-        // surfaces exactly one schema per declared label (vs the
-        // bare `schema:label:` prefix which yields one row per
-        // historical revision).
+        // The pointers name one body per declared label; the bodies' own
+        // prefix holds every past revision too.
         const POINTER_PREFIX: &[u8] = b"schema:current_revision:label:";
         let iter = self
             .engine
