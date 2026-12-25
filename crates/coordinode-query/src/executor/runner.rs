@@ -44,7 +44,7 @@ use super::eval_neutral::{eval_neutral, eval_neutral_in};
 use super::row::Row;
 use crate::index::{IndexDelta, IndexState, OnlineDuringBuild};
 use crate::plan::ViolationMode;
-use crate::plan::{Direction, LengthBound, Pattern, PatternElement};
+use crate::plan::{Direction, LengthBound};
 use crate::planner::logical::{AggregateItem, LogicalOp, LogicalPlan};
 use crate::planner::repeats::{PassedOn, RepeatGuard};
 use repeats::{crossed_before, crossed_the_pair, drop_passed_on, take_passed_on};
@@ -6584,22 +6584,14 @@ fn first_unaccounted_operator(op: &LogicalOp) -> Option<&'static str> {
                 .or_else(|| set_items_unaccounted(on_create))
                 .or_else(|| first_unaccounted_operator(pattern))
         }
-        // An UPSERT matches through its pattern's operators and creates its
-        // patterns into the transaction.
+        // An UPSERT matches through its pattern's operators and creates
+        // through those of a CREATE.
         LogicalOp::Upsert {
             pattern,
             on_match,
-            on_create_patterns,
+            on_create,
         } => set_items_unaccounted(on_match)
-            .or_else(|| {
-                on_create_patterns
-                    .iter()
-                    .flat_map(|p| &p.elements)
-                    .find_map(|element| match element {
-                        crate::plan::PatternElement::Node(node) => filters(&node.properties),
-                        crate::plan::PatternElement::Relationship(rel) => filters(&rel.properties),
-                    })
-            })
+            .or_else(|| first_unaccounted_operator(on_create))
             .or_else(|| first_unaccounted_operator(pattern)),
         LogicalOp::Traverse {
             input,
@@ -7433,11 +7425,9 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
         LogicalOp::Upsert {
             pattern,
             on_match,
-            on_create_patterns,
+            on_create,
         } => {
-            let rows = while_writing(ctx, |ctx| {
-                execute_upsert(pattern, on_match, on_create_patterns, ctx)
-            })?;
+            let rows = while_writing(ctx, |ctx| execute_upsert(pattern, on_match, on_create, ctx))?;
             charge_returned(ctx, 1, rows)
         }
 
@@ -18665,8 +18655,8 @@ fn execute_merge_relationship_standalone_create(
     execute_merge_relationship_create(traverse, &correlated, ctx)
 }
 
-/// UPSERT MATCH: find the nodes of `pattern` and SET on them, or CREATE the
-/// `on_create_patterns` when there are none, as one step.
+/// UPSERT MATCH: find the nodes of `pattern` and SET on them, or run the
+/// CREATE `on_create` when there are none, as one step.
 ///
 /// A found node written by a commit past the statement's view refuses this
 /// one, as any write of it does. A pattern not found, a node or a whole path,
@@ -18678,7 +18668,7 @@ fn execute_merge_relationship_standalone_create(
 fn execute_upsert(
     pattern: &LogicalOp,
     on_match: &[crate::plan::SetItem],
-    on_create_patterns: &[Pattern],
+    on_create: &LogicalOp,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
     let budget = Arc::clone(&ctx.budget);
@@ -18699,118 +18689,51 @@ fn execute_upsert(
         return execute_update(&matches, on_match, &ViolationMode::Fail, ctx);
     }
 
-    // Step 3: ON CREATE: create the patterns, each one's nodes before its
-    // edges, all in one row.
-    refuse_unkeyed_upsert(on_create_patterns, ctx)?;
+    // Step 3: ON CREATE, a CREATE as any other.
+    refuse_unkeyed_upsert(on_create, ctx)?;
     ctx.depend_on_no_match(pattern)?;
-    let mut row = Row::new();
-    for create_pattern in on_create_patterns {
-        for element in &create_pattern.elements {
-            let PatternElement::Node(np) = element else {
-                continue;
-            };
-            // A CREATE of the pattern node: every label, the schema checks,
-            // the index entries and the CREATE triggers of each label.
-            let created = execute_create_node(
-                std::slice::from_ref(&row),
-                Some(np.variable.as_deref().unwrap_or(ANONYMOUS_NODE_BINDING)),
-                &np.labels,
-                &np.properties,
-                ctx,
-            )?;
-            if let Some(created_row) = created.into_iter().next() {
-                row = created_row;
-            }
-        }
-        create_upsert_edges(&create_pattern.elements, &mut row, ctx)?;
-    }
-    Ok(vec![row])
+    execute_op(on_create, ctx)
 }
 
-/// Refuse an UPSERT that would create a node of a temporal label or an edge
-/// of a type identified by a property of its own: its create branch does not
-/// take the version or the property they are keyed by.
+/// Refuse an UPSERT whose create branch, the CREATE `on_create`, would make a
+/// node of a temporal label, or an edge of a type that keeps several between
+/// one pair: UPSERT does not find such a node or edge by the version or the
+/// property it is keyed by, so it cannot tell that there is none.
 fn refuse_unkeyed_upsert(
-    patterns: &[Pattern],
+    on_create: &LogicalOp,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<(), ExecutionError> {
-    for element in patterns.iter().flat_map(|pattern| &pattern.elements) {
-        if let PatternElement::Relationship(rp) = element
-            && let Some(edge_type) = rp.rel_types.first()
-        {
-            lookup_edge_type_temporal(edge_type, ctx)?;
-        }
-    }
-    let labels = patterns
-        .iter()
-        .flat_map(|pattern| &pattern.elements)
-        .filter_map(|element| match element {
-            PatternElement::Node(np) => Some(&np.labels),
-            PatternElement::Relationship(_) => None,
-        })
-        .flatten();
-    for lbl in labels {
-        if let Ok(Some(s)) = ctx.load_current_label_schema(lbl)
-            && s.temporal
-        {
-            return Err(ExecutionError::Unsupported(format!(
-                "UPSERT ON CREATE into temporal label '{lbl}' is not \
-                 yet supported. Use an explicit CREATE clause for \
-                 temporal labels."
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Create the edges of an UPSERT's create pattern between the nodes `row`
-/// binds; an edge with an end that names no bound node is not created.
-fn create_upsert_edges(
-    elements: &[PatternElement],
-    row: &mut Row,
-    ctx: &mut ExecutionContext<'_>,
-) -> Result<(), ExecutionError> {
-    let bound = |at: Option<usize>, row: &Row| match elements.get(at?)? {
-        PatternElement::Node(np) => match row.get(np.variable.as_deref()?) {
-            Some(Value::Int(id)) => Some(NodeId::from_raw(*id as u64)),
+    let mut creating = Some(on_create);
+    while let Some(op) = creating {
+        creating = match op {
+            LogicalOp::CreateEdge {
+                input, edge_type, ..
+            } => {
+                if lookup_edge_type_temporal(edge_type, ctx)? {
+                    return Err(ExecutionError::Unsupported(format!(
+                        "UPSERT ON CREATE of an edge of temporal type '{edge_type}' is not \
+                         yet supported. Use an explicit CREATE clause for temporal edges."
+                    )));
+                }
+                Some(input)
+            }
+            LogicalOp::CreateNode { input, labels, .. } => {
+                for label in labels {
+                    if ctx
+                        .load_current_label_schema(label)?
+                        .is_some_and(|schema| schema.temporal)
+                    {
+                        return Err(ExecutionError::Unsupported(format!(
+                            "UPSERT ON CREATE into temporal label '{label}' is not \
+                             yet supported. Use an explicit CREATE clause for \
+                             temporal labels."
+                        )));
+                    }
+                }
+                input.as_deref()
+            }
             _ => None,
-        },
-        PatternElement::Relationship(_) => None,
-    };
-    for (i, element) in elements.iter().enumerate() {
-        let PatternElement::Relationship(rp) = element else {
-            continue;
         };
-        let (Some(left), Some(right)) = (bound(i.checked_sub(1), row), bound(Some(i + 1), row))
-        else {
-            continue;
-        };
-        let (source_id, target_id) = match rp.direction {
-            Direction::Incoming => (right, left),
-            Direction::Outgoing | Direction::Both => (left, right),
-        };
-        let edge_type = rp.rel_types.first().cloned().unwrap_or_default();
-
-        // Forward + reverse posting lists (commutative merge, no read needed)
-        // via the typed Layer-4 store.
-        ctx.adj_merge_add_fwd(&edge_type, source_id, target_id.as_raw());
-        ctx.adj_merge_add_rev(&edge_type, target_id, source_id.as_raw());
-        ctx.write_stats.edges_created += 1;
-
-        // The same as `CREATE (a)-[:TYPE]->(b)`, so the same triggers fire;
-        // `$after` is empty, as no property is written here.
-        if !edge_type.is_empty() {
-            let params = trigger_params_for_edge_create(&edge_type, source_id, target_id, &[]);
-            fire_triggers_on(
-                &TriggerTargetSchema::edge_type(&edge_type),
-                "c",
-                &params,
-                ctx,
-            )?;
-        }
-        if let Some(ev) = &rp.variable {
-            row.insert(format!("{ev}.__type__"), Value::String(edge_type));
-        }
     }
     Ok(())
 }

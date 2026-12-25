@@ -7,9 +7,8 @@
 use super::logical::{AggregateItem, LogicalOp, LogicalPlan, ProjectItem, YieldColumn};
 use super::repeats::{RepeatGuard, repeat_guards};
 use crate::cypher::ast::{
-    BinaryOperator, CallYield, Clause, CreateClause, Direction, Expr, MapProjectionItem,
-    MatchClause, NodePattern, Pattern, PatternElement, Query, RelationshipPattern, ReturnClause,
-    WithClause,
+    BinaryOperator, CallYield, Clause, Direction, Expr, MapProjectionItem, MatchClause,
+    NodePattern, Pattern, PatternElement, Query, RelationshipPattern, ReturnClause, WithClause,
 };
 use crate::function::AggregateFn;
 use coordinode_core::graph::types::{Value, VectorConsistencyMode};
@@ -624,7 +623,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
             // Pass through the current plan unchanged.
             Ok(current.unwrap_or(LogicalOp::Empty))
         }
-        Clause::Create(cc) => build_create_op(current, cc),
+        Clause::Create(cc) => build_create_op(current, &cc.patterns),
         Clause::Merge(mc) => {
             let scan = build_pattern_scan(&mc.pattern, 0)?;
             let merge_op = LogicalOp::Merge {
@@ -650,11 +649,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
             let upsert_op = LogicalOp::Upsert {
                 pattern: Box::new(scan),
                 on_match: lower_set_items(&uc.on_match)?,
-                on_create_patterns: uc
-                    .on_create
-                    .iter()
-                    .map(lower_pattern)
-                    .collect::<Result<Vec<_>, _>>()?,
+                on_create: Box::new(build_create_op(None, &uc.on_create)?),
             };
             Ok(beside(current, upsert_op))
         }
@@ -1333,11 +1328,11 @@ pub fn optimize_index_selection(
         LogicalOp::Upsert {
             pattern,
             on_match,
-            on_create_patterns,
+            on_create,
         } => LogicalOp::Upsert {
             pattern: Box::new(optimize_index_selection(*pattern, registry)),
             on_match,
-            on_create_patterns,
+            on_create,
         },
         // Every other operator: the rewrite applies to each of its inputs,
         // writes included, so a MATCH feeding a SET, REMOVE or DELETE finds
@@ -1447,53 +1442,6 @@ fn lower_length_bound(l: crate::cypher::ast::LengthBound) -> crate::plan::Length
         min: l.min,
         max: l.max,
     }
-}
-
-/// Lower a cypher graph pattern into the neutral IR, lowering inline property
-/// expressions.
-fn lower_pattern(p: &crate::cypher::ast::Pattern) -> Result<crate::plan::Pattern, PlanError> {
-    let mut elements = Vec::with_capacity(p.elements.len());
-    for el in &p.elements {
-        elements.push(lower_pattern_element(el)?);
-    }
-    Ok(crate::plan::Pattern {
-        elements,
-        path_variable: p.path_variable.clone(),
-        shortest_path: p.shortest_path,
-    })
-}
-
-fn lower_pattern_element(
-    el: &crate::cypher::ast::PatternElement,
-) -> Result<crate::plan::PatternElement, PlanError> {
-    use crate::cypher::ast::PatternElement as C;
-    use crate::plan::PatternElement as N;
-    Ok(match el {
-        C::Node(n) => N::Node(lower_node_pattern(n)?),
-        C::Relationship(r) => N::Relationship(lower_relationship_pattern(r)?),
-    })
-}
-
-fn lower_node_pattern(
-    n: &crate::cypher::ast::NodePattern,
-) -> Result<crate::plan::NodePattern, PlanError> {
-    Ok(crate::plan::NodePattern {
-        variable: n.variable.clone(),
-        labels: n.labels.clone(),
-        properties: lower_property_filters(&n.properties)?,
-    })
-}
-
-fn lower_relationship_pattern(
-    r: &crate::cypher::ast::RelationshipPattern,
-) -> Result<crate::plan::RelationshipPattern, PlanError> {
-    Ok(crate::plan::RelationshipPattern {
-        variable: r.variable.clone(),
-        rel_types: r.rel_types.clone(),
-        direction: lower_direction(r.direction),
-        length: r.length.map(lower_length_bound),
-        properties: lower_property_filters(&r.properties)?,
-    })
 }
 
 /// Map a cypher trigger target to the neutral core schema descriptor.
@@ -4391,11 +4339,14 @@ fn node_column(elements: &[PatternElement], pattern_idx: usize, at: usize) -> Op
     }
 }
 
-/// Build CREATE operations.
-fn build_create_op(current: Option<LogicalOp>, cc: &CreateClause) -> Result<LogicalOp, PlanError> {
+/// Build the operations of a CREATE of `patterns`, for the rows of `current`.
+fn build_create_op(
+    current: Option<LogicalOp>,
+    patterns: &[Pattern],
+) -> Result<LogicalOp, PlanError> {
     let mut result = current.unwrap_or(LogicalOp::Empty);
 
-    for (pattern_idx, pattern) in cc.patterns.iter().enumerate() {
+    for (pattern_idx, pattern) in patterns.iter().enumerate() {
         let elements = &pattern.elements;
         let is_path = elements.len() > 1;
 

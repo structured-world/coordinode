@@ -713,6 +713,8 @@ ON MATCH  SET u.login_count = u.login_count + 1, u.last_login = now()
 ON CREATE CREATE (u:User {email: $email, login_count: 1, created: now()})
 ```
 
+`ON CREATE CREATE` takes any pattern list a `CREATE` does and creates the same: relationships with their properties and direction, between named or unnamed nodes. It runs because nothing matched, so a name that only the `UPSERT MATCH` pattern gives stands for no node in it. The whole statement is one step: when a relationship is refused, none of the pattern's nodes stay. Nodes and relationships of `TEMPORAL` types, and relationships `DISCRIMINATED BY` a property, are refused here; use a `CREATE`.
+
 ### MERGE ALL 🔷
 
 Creates relationships between ALL matching source-target pairs.

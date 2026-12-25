@@ -1889,24 +1889,21 @@ fn upsert_creates_when_not_found() {
                 )],
             }),
             on_match: vec![],
-            on_create_patterns: vec![Pattern {
-                elements: vec![PatternElement::Node(crate::plan::NodePattern {
-                    variable: Some("u".into()),
-                    labels: vec!["User".into()],
-                    properties: vec![
-                        (
-                            "email".into(),
-                            nx(Expr::Literal(Value::String("bob@test.com".into()))),
-                        ),
-                        (
-                            "name".into(),
-                            nx(Expr::Literal(Value::String("Bob".into()))),
-                        ),
-                    ],
-                })],
-                path_variable: None,
-                shortest_path: false,
-            }],
+            on_create: Box::new(LogicalOp::CreateNode {
+                input: Some(Box::new(LogicalOp::Empty)),
+                variable: Some("u".into()),
+                labels: vec!["User".into()],
+                properties: vec![
+                    (
+                        "email".into(),
+                        nx(Expr::Literal(Value::String("bob@test.com".into()))),
+                    ),
+                    (
+                        "name".into(),
+                        nx(Expr::Literal(Value::String("Bob".into()))),
+                    ),
+                ],
+            }),
         },
     };
 
@@ -1941,7 +1938,7 @@ fn upsert_updates_when_found() {
                 property: "age".into(),
                 expr: nx(Expr::Literal(Value::Int(31))),
             }],
-            on_create_patterns: vec![],
+            on_create: Box::new(LogicalOp::Empty),
         },
     };
 
@@ -1997,7 +1994,7 @@ fn upsert_cas_conflict_on_external_modification() {
                     property: "age".into(),
                     expr: nx(Expr::Literal(Value::Int(50))),
                 }],
-                on_create_patterns: vec![],
+                on_create: Box::new(LogicalOp::Empty),
             },
         };
         execute(&plan, &mut ctx).expect("first upsert");
@@ -2038,7 +2035,7 @@ fn upsert_cas_conflict_on_external_modification() {
                     property: "age".into(),
                     expr: nx(Expr::Literal(Value::Int(60))),
                 }],
-                on_create_patterns: vec![],
+                on_create: Box::new(LogicalOp::Empty),
             },
         };
         let result = execute(&plan, &mut ctx).expect("second upsert should succeed");

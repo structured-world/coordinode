@@ -44,7 +44,7 @@ fn upsert_plan(name: &str, age: i64) -> LogicalPlan {
                 property: "age".into(),
                 expr: nx(Expr::Literal(Value::Int(age))),
             }],
-            on_create_patterns: vec![],
+            on_create: Box::new(LogicalOp::Empty),
         },
     }
 }

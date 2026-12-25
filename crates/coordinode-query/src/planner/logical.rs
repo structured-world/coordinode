@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use crate::plan::{Direction, LengthBound, Pattern, PatternElement};
+use crate::plan::{Direction, LengthBound};
 use coordinode_core::graph::stats::StorageStats;
 use coordinode_core::graph::types::{Value, VectorConsistencyMode};
 
@@ -486,8 +486,9 @@ pub enum LogicalOp {
         pattern: Box<LogicalOp>,
         /// SET items to apply when pattern matches.
         on_match: Vec<crate::plan::SetItem>,
-        /// Patterns to create when no match found.
-        on_create_patterns: Vec<Pattern>,
+        /// What to create when no match is found: the operators a CREATE of
+        /// the same patterns has, or `Empty` when there is nothing to.
+        on_create: Box<LogicalOp>,
     },
 
     /// ALTER LABEL: change schema mode for a label.
@@ -1205,7 +1206,8 @@ impl LogicalOp {
     /// leaving the operator itself as it is: a rewrite pass applies itself to
     /// the whole tree through this, so no operator's input escapes it. The
     /// pattern of MERGE and UPSERT is not a child: it is the template their
-    /// execution matches and creates from, read in its written shape.
+    /// execution matches and creates from, read in its written shape. Nor is
+    /// what an UPSERT creates: it reads no rows but the one it runs for.
     #[must_use]
     pub fn map_inputs(mut self, mut f: impl FnMut(LogicalOp) -> LogicalOp) -> LogicalOp {
         let mut apply = |child: &mut LogicalOp| {
@@ -1446,13 +1448,11 @@ impl LogicalOp {
             LogicalOp::Upsert {
                 pattern,
                 on_match,
-                on_create_patterns,
+                on_create,
             } => {
                 pattern.for_each_expr_mut(f);
                 for_each_set_expr(on_match, f);
-                for pat in on_create_patterns {
-                    for_each_pattern_expr(pat, f);
-                }
+                on_create.for_each_expr_mut(f);
             }
             LogicalOp::Unwind { input, expr, .. } => {
                 input.for_each_expr_mut(f);
@@ -1626,19 +1626,6 @@ fn for_each_set_expr(
             | SetItem::MergeProperties { expr, .. } => f(expr),
             SetItem::DocFunction { value_expr, .. } => f(value_expr),
             SetItem::AddLabel { .. } => {}
-        }
-    }
-}
-
-/// Call `f` on a pattern's property expressions.
-fn for_each_pattern_expr(pattern: &mut Pattern, f: &mut impl FnMut(&mut crate::plan::expr::Expr)) {
-    for element in &mut pattern.elements {
-        let properties = match element {
-            PatternElement::Node(node) => &mut node.properties,
-            PatternElement::Relationship(rel) => &mut rel.properties,
-        };
-        for (_, expr) in properties {
-            f(expr);
         }
     }
 }
@@ -2818,14 +2805,13 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
         LogicalOp::Upsert {
             pattern,
             on_match,
-            on_create_patterns,
+            on_create,
         } => {
-            output.push_str(&format!(
-                "{prefix}Upsert(on_match={}, on_create={})\n",
-                on_match.len(),
-                on_create_patterns.len()
-            ));
+            output.push_str(&format!("{prefix}Upsert(on_match={})\n", on_match.len()));
             explain_op(pattern, indent + 1, output);
+            if !matches!(**on_create, LogicalOp::Empty) {
+                explain_op(on_create, indent + 1, output);
+            }
         }
         LogicalOp::VectorFilter {
             input,
