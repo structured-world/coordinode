@@ -592,9 +592,8 @@ fn member_with_a_replaced_tree(dir: &TempDir, next: u64) -> (StorageEngine, u64)
     let bound = ts + 1;
     apply_put(&engine, 1, ts, b"n", bound);
     assert_eq!(engine.settled_view(), Some(bound), "closed and served");
-    while oracle.current().as_raw() <= bound {
-        std::thread::yield_now();
-    }
+    // The clock moves only as it is asked for the next time.
+    while oracle.next().as_raw() <= bound {}
     engine
         .install_raft_image(
             &[Partition::Node],

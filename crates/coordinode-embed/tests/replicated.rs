@@ -6148,6 +6148,8 @@ async fn the_last_write_of_a_quiet_group_is_read_by_its_receipt() {
             ] {
                 let mut read = Statement::new(format!("MATCH (n:Last {{k: {k}}}) RETURN n.k AS k"));
                 read.requested.after_ts = receipt;
+                read.requested.read_concern =
+                    Some(coordinode_core::txn::read_concern::ReadConcernLevel::Majority);
                 read.requested.readiness = coordinode_core::txn::read_concern::Readiness::Await;
                 read.requested.read_preference = Some(preference);
                 read.requested.deadline = Some(Instant::now() + Duration::from_secs(30));

@@ -3969,16 +3969,16 @@ fn a_member_with_no_closed_bound_answers_no_read() {
         .map(drop),
     );
     let now = db.oracle.current().as_raw();
+    let named = format!("MATCH (p:Post) RETURN p.title AS t AS OF TIMESTAMP {now}");
     not_ready(
+        "a named time asked for at once",
+        db.execute_cypher_shared(&named, None, None, Some(&at_once), None)
+            .map(drop),
+    );
+    timed_out(
         "a named time",
-        db.execute_cypher_shared(
-            &format!("MATCH (p:Post) RETURN p.title AS t AS OF TIMESTAMP {now}"),
-            None,
-            None,
-            None,
-            None,
-        )
-        .map(drop),
+        db.execute_cypher_shared(&named, None, None, None, None)
+            .map(drop),
     );
 
     // It reads no data: it answers on any member, settled or not.
