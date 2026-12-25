@@ -20,7 +20,7 @@ use coordinode_core::graph::intern::{
     DictionaryError, FieldInterner, FieldRegistrar, MAX_REGISTRATION_BATCH, validate_registration,
 };
 use coordinode_core::schema::label_id::LabelId;
-use coordinode_core::schema::names::{GraphNameKind, GraphNameRegistrar};
+use coordinode_core::schema::names::{GraphNameKind, GraphNameRegistrar, validate_graph_names};
 use coordinode_core::txn::proposal::{
     MetadataCommand, Mutation, ProposalError, ProposalIdGenerator, ProposalPipeline, RaftProposal,
 };
@@ -525,15 +525,21 @@ impl FieldDictionary {
             }
             Ok::<_, DictionaryError>(missing)
         };
-        if missing_from(names)?.is_empty() {
+        let missing = missing_from(names)?;
+        if missing.is_empty() {
             return Ok(());
+        }
+        // All of them before the first is proposed: a name no catalog admits
+        // leaves none of the others registered.
+        for batch in missing.chunks(MAX_REGISTRATION_BATCH) {
+            let batch: Vec<&str> = batch.iter().map(String::as_str).collect();
+            validate_graph_names(&batch)?;
         }
         // One registration at a time: the names one waited for are known by
         // the time it runs, and are not proposed again.
         let _binding = lock_within(&self.binding, stop).map_err(DictionaryError::Stopped)?;
         for batch in missing_from(names)?.chunks(MAX_REGISTRATION_BATCH) {
             let mut left: Vec<&str> = batch.iter().map(String::as_str).collect();
-            validate_registration(&left)?;
             // A label refused because a retirement of the name carries a
             // later timestamp than the command is proposed again, at a fresh
             // one. A refusal for access is final: it is not proposed again.

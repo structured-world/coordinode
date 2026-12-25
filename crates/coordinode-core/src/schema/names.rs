@@ -10,7 +10,7 @@
 //! relationship type.
 
 use crate::budget::QueryBudget;
-use crate::graph::intern::DictionaryError;
+use crate::graph::intern::{DictionaryError, validate_registration};
 use crate::schema::label_id::LabelId;
 
 /// What a graph name names.
@@ -21,6 +21,20 @@ pub enum GraphNameKind {
     Label,
     /// A relationship type. Relationship keys carry the name itself.
     RelationshipType,
+}
+
+/// Check that a registration or a declaration may carry the graph `names` at
+/// all. Asked before one is proposed and again where the log applies it.
+///
+/// # Errors
+///
+/// As [`validate_registration`], and [`DictionaryError::EmptyGraphName`].
+pub fn validate_graph_names(names: &[&str]) -> Result<(), DictionaryError> {
+    validate_registration(names)?;
+    if names.iter().any(|name| name.is_empty()) {
+        return Err(DictionaryError::EmptyGraphName);
+    }
+    Ok(())
 }
 
 /// The authority that registers the graph names a write uses for the first

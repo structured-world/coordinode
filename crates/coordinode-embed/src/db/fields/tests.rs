@@ -101,15 +101,46 @@ fn concurrent_first_uses_of_a_name_make_one_proposal() {
     assert_eq!(used(&ids) - before - 1, 0);
 }
 
-/// A name no catalog admits is refused to whoever needs it, and is not known
-/// afterwards; a valid one beside it is not registered either.
+/// An empty label or relationship type is refused to whoever needs it, and no
+/// valid name beside it is registered, one a full batch ahead of it included.
+/// A definition of a type without a name is refused the same way. An empty
+/// document key stays a key.
 #[test]
-fn a_type_name_that_is_not_valid_is_refused_with_its_batch() {
+fn an_empty_graph_name_is_refused_with_every_name_beside_it() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = crate::Database::open(dir.path()).expect("open");
-    let refused = db.fields.register_relationship_types(&["FINE", ""], None);
-    assert!(refused.is_err(), "{refused:?}");
+    let many: Vec<String> = (0..MAX_REGISTRATION_BATCH)
+        .map(|i| format!("FINE_{i}"))
+        .collect();
+    let mut over_a_batch: Vec<&str> = many.iter().map(String::as_str).collect();
+    over_a_batch.push("");
+    let labels = || {
+        LocalSchemaStore::new(&db.engine)
+            .label_names()
+            .expect("labels")
+    };
+    let before = labels();
+    for names in [&["FINE", ""][..], &over_a_batch] {
+        assert_eq!(
+            db.fields.register_relationship_types(names, None),
+            Err(DictionaryError::EmptyGraphName)
+        );
+        assert_eq!(
+            db.fields.bind_labels(names, None),
+            Err(DictionaryError::EmptyGraphName)
+        );
+    }
+    let defined = db.define_edge_type(coordinode_core::schema::definition::EdgeTypeSchema::new(""));
+    assert!(
+        matches!(&defined, Err(crate::db::DatabaseError::CatalogRefused(why)) if why.contains("empty name")),
+        "{defined:?}"
+    );
     assert!(db.edge_type_names().expect("names").is_empty());
+    assert_eq!(labels(), before);
+
+    db.fields
+        .register(&["fine", ""], None)
+        .expect("an empty document key");
 }
 
 /// A budget of a statement ending `millis` from now.

@@ -222,29 +222,41 @@ fn a_change_is_held_to_what_it_changes() {
 }
 
 /// A property no rule names costs a check nothing, whatever its size and
-/// wherever it stands in the record. One a rule names is paid for before it
-/// is decoded: past the budget the check stops with its refusal, and what it
-/// took is given back.
+/// wherever it stands in the record: the same relationships without it take
+/// the same memory. One a rule names is paid for before it is decoded: past
+/// the budget the check stops with its refusal, and what it took is given
+/// back.
 #[test]
 fn a_check_pays_for_the_properties_its_rules_name() {
     const LARGE: usize = 1 << 20;
     let large = || Value::String("x".repeat(LARGE));
-    let (engine, _dir) = engine();
-    for (source, properties) in [
-        (1, vec![(W, Value::Int(1)), (W + 1, large())]),
-        (2, vec![(W - 1, large()), (W, Value::Int(1))]),
-    ] {
-        link(&engine, source, 9, Some(&properties));
-    }
-    let budget = QueryBudget::new(LARGE as u64 / 2);
-    let found =
-        |rule: PropertyDef| definition_contradiction(&engine, &knows(&[rule]), Some(&budget));
-    assert_eq!(found(required()).unwrap(), None);
-    assert!(budget.memory_peak() < 1 << 10, "{}", budget.memory_peak());
+    let stored = |beside: Option<Value>| {
+        let (engine, dir) = engine();
+        let beside = |field| beside.clone().map(|value| (field, value));
+        let before = beside(W - 1).into_iter().chain([(W, Value::Int(1))]);
+        let after = [(W, Value::Int(1))].into_iter().chain(beside(W + 1));
+        link(&engine, 1, 9, Some(&before.collect::<Vec<_>>()));
+        link(&engine, 2, 9, Some(&after.collect::<Vec<_>>()));
+        (engine, dir)
+    };
+    let checked = |engine: &StorageEngine| {
+        let budget = QueryBudget::new(LARGE as u64 / 2);
+        let found = definition_contradiction(engine, &knows(&[required()]), Some(&budget));
+        (found, budget)
+    };
+    let (small, _small_dir) = stored(None);
+    let (engine, _dir) = stored(Some(large()));
+    let peak = |engine| {
+        let (found, budget) = checked(engine);
+        assert_eq!(found.unwrap(), None);
+        budget.memory_peak()
+    };
+    assert_eq!(peak(&engine), peak(&small));
 
     link(&engine, 3, 9, Some(&[(W, large())]));
+    let (found, budget) = checked(&engine);
     assert!(matches!(
-        found(required()),
+        found,
         Err(StorageError::Budget(BudgetStop::Memory { requested, .. }))
             if requested >= LARGE as u64
     ));

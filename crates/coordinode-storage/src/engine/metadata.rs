@@ -41,7 +41,7 @@ use coordinode_core::schema::label_id::{
     BindingState, FIRST_LABEL_ID, LABEL_ID_KEY_PREFIX, LabelBinding, LabelId, decode_label_id_key,
     label_id_key,
 };
-use coordinode_core::schema::names::GraphNameKind;
+use coordinode_core::schema::names::{GraphNameKind, validate_graph_names};
 use coordinode_core::txn::proposal::{MetadataCommand, Mutation, PartitionId};
 use coordinode_core::version::{
     GROUP_PAIR_KEY_PREFIX, RecordedPair, VersionPair, decode_group_pair_key, decode_pair,
@@ -953,7 +953,7 @@ fn edge_type_name_effects(
     names: &[String],
 ) -> StorageResult<Vec<Mutation>> {
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    if let Err(e) = validate_registration(&refs) {
+    if let Err(e) = validate_graph_names(&refs) {
         tracing::warn!(error = %e, "relationship type registration refused");
         return Ok(Vec::new());
     }
@@ -1029,7 +1029,7 @@ pub fn label_binding_effects(
     commit_ts: u64,
 ) -> StorageResult<Vec<Mutation>> {
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    if let Err(e) = validate_registration(&refs) {
+    if let Err(e) = validate_graph_names(&refs) {
         tracing::warn!(error = %e, "label binding refused");
         return Ok(Vec::new());
     }

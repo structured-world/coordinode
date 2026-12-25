@@ -119,6 +119,10 @@ pub enum DictionaryError {
         /// The limit.
         max: usize,
     },
+    /// A label or relationship type without a name. An empty document key is
+    /// a key like any other.
+    #[error("a label or relationship type cannot have an empty name")]
+    EmptyGraphName,
     /// More names in one registration than [`MAX_REGISTRATION_BATCH`].
     #[error("registration of {len} names is larger than the {max}-name limit")]
     BatchTooLarge {

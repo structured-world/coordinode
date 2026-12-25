@@ -825,6 +825,12 @@ fn a_type_registration_writes_only_what_is_missing() {
     assert_eq!(effects(&["KNOWS", "DEFINED"]), 0);
     assert_eq!(effects(&["KNOWS", "NEW", "NEW"]), 1);
     assert_eq!(effects(&["NEW", ""]), 0);
+    let labels = ["New".to_owned(), String::new()];
+    assert!(
+        name_registration_effects(&engine, GraphNameKind::Label, &labels, 1)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// A namespace knows the types used in it alone.
