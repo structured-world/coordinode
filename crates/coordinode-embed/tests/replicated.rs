@@ -6292,11 +6292,13 @@ async fn a_time_given_as_a_parameter_is_routed_by_its_value() {
     assert!(result.is_ok(), "TIMED OUT");
 }
 
-/// A read at a time that no wait brings is refused at once by a member that
-/// has no view at all, whichever way it names the time and wherever its
-/// preference allows it to go: as gone when its history is collected, as not
-/// ready when the clock has not reached it.
-/// Bug prevented: the member waited for a view first, the read's whole time.
+/// A read at a time that no wait brings, kept on a member that has no view at
+/// all, is refused there at once, whichever way it names the time: as gone
+/// when its history is collected, as not ready when the clock has not reached
+/// it. One the leader may serve goes to it, which still holds the history
+/// this member collected.
+/// Bugs prevented: the member waited for a view first, the read's whole time;
+/// and it refused as gone a read the leader answers.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_time_no_wait_brings_is_refused_before_a_member_waits_for_a_view() {
     use coordinode_core::txn::read_concern::ReadConcernLevel;
@@ -6308,9 +6310,12 @@ async fn a_time_no_wait_brings_is_refused_before_a_member_waits_for_a_view() {
         let (members, _ports) = group(&dirs, None).await;
         followers_reach_the_leader(&members).await;
         let mut commits = [0_u64; 2];
-        for (k, at) in commits.iter_mut().enumerate() {
+        for (at, write) in commits.iter_mut().zip([
+            "CREATE (:Aged {k: 0})-[:CITES]->(:Aged {k: 1})",
+            "CREATE (:Aged {k: 2})",
+        ]) {
             *at = members[0]
-                .execute(Statement::new(format!("CREATE (:Aged {{k: {k}}})")))
+                .execute(Statement::new(write))
                 .await
                 .expect("write")
                 .value
@@ -6352,19 +6357,22 @@ async fn a_time_no_wait_brings_is_refused_before_a_member_waits_for_a_view() {
             follower.execute(read)
         };
         for by_clause in [false, true] {
-            for preference in [ReadPreference::Nearest, ReadPreference::Secondary] {
-                let case = format!("by clause {by_clause}, {preference:?}");
-                let refused = read(written, by_clause, preference).await;
-                assert!(
-                    matches!(refused, Err(DatabaseError::OutsideRetention { requested, .. }) if requested == written),
-                    "{case}: {refused:?}"
-                );
-                let refused = read(ahead, by_clause, preference).await;
-                assert!(
-                    matches!(refused, Err(DatabaseError::ReadNotReady { requested, .. }) if requested == ahead),
-                    "{case}: {refused:?}"
-                );
-            }
+            let case = format!("by clause {by_clause}");
+            let refused = read(written, by_clause, ReadPreference::Secondary).await;
+            assert!(
+                matches!(refused, Err(DatabaseError::OutsideRetention { requested, .. }) if requested == written),
+                "{case}: {refused:?}"
+            );
+            let refused = read(ahead, by_clause, ReadPreference::Secondary).await;
+            assert!(
+                matches!(refused, Err(DatabaseError::ReadNotReady { requested, .. }) if requested == ahead),
+                "{case}: {refused:?}"
+            );
+            let answered = read(written, by_clause, ReadPreference::Nearest)
+                .await
+                .expect("the leader holds the time");
+            assert_eq!(answered.forwarded_to, Some(1), "{case}");
+            assert_eq!(answered.value.rows, vec![vec![Value::Int(1)]], "{case}");
         }
         engine.deployment().finish_install();
         drop(engine);

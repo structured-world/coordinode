@@ -611,10 +611,10 @@ impl Admitter {
                 Err(refused) => refused,
             };
             if let ReadFenceError::NotReady { waited: spent, .. } = refused {
-                self.refuse_time_no_wait_brings(&checked)?;
                 if let Some(to) = unready_route(node, &fence, &checked, already_forwarded) {
                     return send_to(to);
                 }
+                self.refuse_time_no_wait_brings(&checked)?;
                 match waited {
                     Some(waited) if waited.passed_deadline() => {
                         return Err(DatabaseError::Budget(BudgetStop::Deadline));
@@ -651,7 +651,6 @@ impl Admitter {
         // within the same budget.
         #[cfg(feature = "stage-timing")]
         let bounding = std::time::Instant::now();
-        self.refuse_time_no_wait_brings(&checked)?;
         if !fence.closed_bound_held() {
             if let Some(to) = unready_route(node, &fence, &checked, already_forwarded) {
                 match fence.await_closed_bound(None).await {
@@ -662,6 +661,7 @@ impl Admitter {
                     Err(e) => return Err(fence_error(e)),
                 }
             } else {
+                self.refuse_time_no_wait_brings(&checked)?;
                 self.await_closed_bound(
                     &mut fence,
                     waited,
@@ -993,8 +993,10 @@ impl Admitter {
         }
     }
 
-    /// Refuse, before the fence waits for anything here, a read at exactly a
-    /// time that no wait brings to this member ([`Database::awaits_time`]).
+    /// Refuse, before a read kept here waits for this member's view, one at
+    /// exactly a time that no wait brings to it ([`Database::awaits_time`]).
+    /// A read another member may serve goes there first: what this member
+    /// collected, that one can still hold.
     fn refuse_time_no_wait_brings(&self, checked: &Checked) -> Result<(), DatabaseError> {
         if let Some(at) = checked.named_time {
             self.database()?.read().awaits_time(at)?;
