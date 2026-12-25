@@ -2178,7 +2178,7 @@ fn a_resumed_binary_load_is_held_to_the_definitions_made_since() {
         let mut schema = EdgeTypeSchema::new("KNOWS");
         schema.add_property(property);
         schema.resolve_identity(None).unwrap();
-        db.define_edge_type(schema).unwrap();
+        db.create_edge_type_schema(schema).unwrap();
     };
     define(PropertyDef::new("w", PropertyType::Int).not_null());
     let refused = db.restore(BackupFormat::Binary, &input, &RestoreOptions::default());
