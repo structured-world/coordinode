@@ -131,8 +131,7 @@ pub struct StatementTraits {
     /// [first step](Database::execute_cypher_shared_first_step) may answer it
     /// whole. Not a bound on its work: the step finds that as it reads.
     pub index_point_shape: bool,
-    /// The time its `AS OF TIMESTAMP` names, when the statement writes it out
-    /// rather than take it from a parameter.
+    /// The time its `AS OF TIMESTAMP` names, with the parameters it is given.
     pub named_time: Option<NamedTime>,
 }
 
@@ -529,6 +528,8 @@ struct StatementRun<'r> {
     /// The plan as it runs, its parameters bound.
     plan: &'r planner::logical::LogicalPlan,
     session: &'r QuerySession,
+    /// The time its `AS OF TIMESTAMP` names.
+    as_of: Option<NamedTime>,
     /// The bound a `vector_build_wait` hint named, if any.
     build_wait: Option<Duration>,
     /// What its text searches take their indexes for together.
@@ -3037,20 +3038,75 @@ impl Database {
 
     /// Whether a read at exactly `at` has something to wait for here: a commit
     /// of this namespace at or below it, or the sync of one, or on a member
-    /// the entry that proves none is missing. Not once that time is held, nor
-    /// when its history is gone, which no wait brings back, nor for a time still
-    /// ahead of the clock, which is refused rather than slept up to.
-    pub fn awaits_time(&self, at: NamedTime) -> bool {
+    /// the entry that proves none is missing. Not once that time is held.
+    ///
+    /// # Errors
+    ///
+    /// The refusal of a time not held that no wait brings, decided before
+    /// anything waits, a view the time does not need included:
+    /// [`DatabaseError::OutsideRetention`] when its history is gone;
+    /// [`DatabaseError::ReadNotReady`] for one still ahead of the clock, which is
+    /// refused rather than slept up to.
+    pub fn awaits_time(&self, at: NamedTime) -> Result<bool, DatabaseError> {
         let ts = at.ts;
         let member = self.engine.raft_fence().is_some();
         let pending = self.engine.pending_commits();
+        if pending.holds_time(ts, self.engine.view_scope(), member) {
+            return Ok(false);
+        }
         // The snapshot a read at `ts` is served from is one past it; at the
         // top of the domain there is none past it to be collected.
-        !pending.holds_time(ts, self.engine.view_scope(), member)
-            && (at.from_history || self.engine.oldest_readable_seqno() <= ts.saturating_add(1))
-            && (ts <= self.oracle.current().as_raw()
-                || i64::try_from(ts)
-                    .is_ok_and(|ts| ts < coordinode_query::executor::runner::wall_clock_us()))
+        let oldest = self.engine.oldest_readable_seqno();
+        if !at.from_history && oldest > ts.saturating_add(1) {
+            return Err(DatabaseError::OutsideRetention {
+                requested: ts,
+                // Above `ts` plus one, so at least 1.
+                oldest_readable: oldest - 1,
+            });
+        }
+        let reached = ts <= self.oracle.current().as_raw()
+            || i64::try_from(ts)
+                .is_ok_and(|ts| ts < coordinode_query::executor::runner::wall_clock_us());
+        if !reached {
+            return Err(self.time_not_ready(at));
+        }
+        Ok(true)
+    }
+
+    /// The refusal of a read at exactly `at`, not held here now.
+    fn time_not_ready(&self, at: NamedTime) -> DatabaseError {
+        let member = self.engine.raft_fence().is_some();
+        // At the top of the domain nothing is above the time to include.
+        let view = at.ts.saturating_add(1);
+        DatabaseError::ReadNotReady {
+            requested: at.ts,
+            ready_through: self
+                .engine
+                .pending_commits()
+                .complete_below(view, self.engine.view_scope(), member)
+                .checked_sub(1),
+        }
+    }
+
+    /// Refuse a read at exactly `at` that cannot be answered however long it
+    /// waits, or, for an immediate one, that is not ready now. Whether it is
+    /// left to wait.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::awaits_time`]; [`DatabaseError::ReadNotReady`] for an immediate
+    /// read of a time not held.
+    fn check_time(
+        &self,
+        at: NamedTime,
+        readiness: coordinode_core::txn::read_concern::Readiness,
+    ) -> Result<bool, DatabaseError> {
+        use coordinode_core::txn::read_concern::Readiness;
+        let awaits = self.awaits_time(at)?;
+        if awaits && readiness == Readiness::Immediate {
+            return Err(self.time_not_ready(at));
+        }
+        Ok(awaits)
     }
 
     /// Ready once a read at exactly `at` misses nothing it covers here. The
@@ -3065,12 +3121,12 @@ impl Database {
 
     /// Wait until a read at exactly `at` misses nothing it covers here, for
     /// as long as `budget` allows: asleep, woken by the commits, the syncs
-    /// and the entries that bring it. An immediate read waits for nothing,
-    /// and neither does one whose history is gone: the choice of its view
-    /// refuses it.
+    /// and the entries that bring it. A read that is not to wait for it is
+    /// refused at once.
     ///
     /// # Errors
     ///
+    /// As [`Self::check_time`];
     /// [`DatabaseError::Budget`] when the budget ends the wait;
     /// [`DatabaseError::SettingsRefused`] when its end cannot be represented.
     fn await_time(
@@ -3079,8 +3135,7 @@ impl Database {
         readiness: coordinode_core::txn::read_concern::Readiness,
         budget: &coordinode_core::budget::QueryBudget,
     ) -> Result<(), DatabaseError> {
-        use coordinode_core::txn::read_concern::Readiness;
-        if readiness == Readiness::Immediate || !self.awaits_time(at) {
+        if !self.check_time(at, readiness)? {
             return Ok(());
         }
         wait_in_budget(self.time_held(at), budget)
@@ -4073,8 +4128,14 @@ impl Database {
 
     /// What admitting `query` needs to know before it runs, from one lookup of
     /// its plan; `None` when the query does not parse, and it fails where it
-    /// runs.
-    pub fn statement_traits(&self, query: &str) -> Option<StatementTraits> {
+    /// runs. `value_of` answers the value a parameter is given by its name,
+    /// asked only for those that name the time the statement reads at; the
+    /// plan kept for the text stays unbound.
+    pub fn statement_traits(
+        &self,
+        query: &str,
+        value_of: &dyn Fn(&str) -> Option<coordinode_core::graph::types::Value>,
+    ) -> Option<StatementTraits> {
         let cached = self.cached_plan(query).ok()?;
         Some(StatementTraits {
             writes: cached
@@ -4082,7 +4143,7 @@ impl Database {
                 .resolve(&|name| self.procedures().writes(name)),
             inspects_this_member: cached.plan.root.inspects_this_member(),
             index_point_shape: cached.point.is_some(),
-            named_time: coordinode_query::executor::runner::named_time(&cached.plan),
+            named_time: coordinode_query::executor::runner::named_time(&cached.plan, value_of),
         })
     }
 
@@ -4374,6 +4435,12 @@ impl Database {
             && matches!(txn_mode, TxnMode::AutoCommit)
             && scan_paging.is_none()
             && read_hold.is_none();
+        // Before any other wait: a time no wait brings is refused at once,
+        // whatever else the statement would wait for.
+        let as_of = coordinode_query::executor::runner::named_time(&plan, &|_| None);
+        if let Some(at) = as_of {
+            self.check_time(at, session.causal.readiness)?;
+        }
         // The rest's causal bound was met when its first step took the view.
         let causal_after_ts = if matches!(txn_mode, TxnMode::Rest(_)) {
             None
@@ -4393,6 +4460,7 @@ impl Database {
         let run = StatementRun {
             plan: &plan,
             session,
+            as_of,
             build_wait: hinted_build_wait,
             text_searches,
             causal_after_ts,
@@ -4934,7 +5002,7 @@ impl Database {
         let &StatementRun { plan, session, .. } = run;
         // A first step stops before a read of history: its rest waits.
         if !run.first_step
-            && let Some(at) = coordinode_query::executor::runner::named_time(plan)
+            && let Some(at) = run.as_of
         {
             self.await_time(at, session.causal.readiness, &session.budget)?;
         }

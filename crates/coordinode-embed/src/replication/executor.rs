@@ -20,7 +20,7 @@ use coordinode_query::executor::runner::WriteStats;
 use coordinode_raft::read_fence::ReadPreference;
 use parking_lot::RwLock;
 
-use super::admission::{Admission, Admitted, Admitter, ReadForward, Requested};
+use super::admission::{Admission, Admitted, Admitter, ReadForward, Requested, Submitted};
 use super::routing::{
     AnswerWriter, CommandExecutor, PreparedRouted, RoutedAnswer, RoutedBegin, RoutedCommit,
     RoutedOperationAnswer, RoutedOperationCall, RoutedPreparing, RoutedRollback, RoutedSettings,
@@ -613,7 +613,9 @@ impl CommandExecutor for MemberCommandExecutor {
         let mut statement = statement;
         loop {
             let fenced = admitted_here(self.runtime.block_on(self.admitter.admit(
-                &statement.query,
+                Submitted::new(&statement.query, &|name| {
+                    statement.params.get(name).cloned()
+                }),
                 &requested,
                 true,
             ))?)?;
@@ -708,7 +710,17 @@ impl CommandExecutor for MemberCommandExecutor {
         let statement = slot.take()?;
         Some(Box::pin(async move {
             let requested = routed_requested(&statement, &cancel, deadline);
-            let fenced = admitted_here(admitter.admit(&statement.query, &requested, true).await?)?;
+            let fenced = admitted_here(
+                admitter
+                    .admit(
+                        Submitted::new(&statement.query, &|name| {
+                            statement.params.get(name).cloned()
+                        }),
+                        &requested,
+                        true,
+                    )
+                    .await?,
+            )?;
             Ok(Box::new(MemberFenced {
                 admitter,
                 statement,

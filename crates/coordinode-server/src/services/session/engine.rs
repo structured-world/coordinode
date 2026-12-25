@@ -47,7 +47,8 @@ use coordinode_embed::replication::routing::{
 use super::failure;
 use crate::services::cypher::{db_error_to_status, read_concern_level, read_preference};
 use crate::services::statement::{
-    Admission, Admitted, ReadForward, Requested, StatementExecutor, columns_and_values, leader_hint,
+    Admission, Admitted, ReadForward, Requested, StatementExecutor, Submitted, columns_and_values,
+    leader_hint,
 };
 use coordinode_embed::replication::executor::routed_settings;
 
@@ -103,10 +104,14 @@ impl DatabaseCursorEngine {
     /// the blocking pool, where waiting on the runtime is allowed. With the
     /// admission comes whether the statement writes, as its plan says: an
     /// admission naming another member does not tell.
-    fn admit(&self, query: &str, requested: &Requested) -> Result<(Admission, bool), EngineError> {
+    fn admit(
+        &self,
+        statement: Submitted<'_>,
+        requested: &Requested,
+    ) -> Result<(Admission, bool), EngineError> {
         let checked = self
             .executor
-            .check(query, requested)
+            .check(statement, requested)
             .map_err(engine_error)?;
         let writes = checked.writes();
         if !self.executor.needs_fence() {
@@ -398,7 +403,10 @@ impl CursorEngine for DatabaseCursorEngine {
         let requested = requested(settings, cancel, operation, deadline);
         let mut params = params;
         loop {
-            let (admission, writes) = self.admit(query, &requested)?;
+            let (admission, writes) = self.admit(
+                Submitted::new(query, &|name| params.as_ref()?.get(name).cloned()),
+                &requested,
+            )?;
             match self.run_admission(
                 query,
                 params,
@@ -486,7 +494,10 @@ impl CursorEngine for DatabaseCursorEngine {
                 );
                 let checked = engine
                     .executor
-                    .check(&call.query, &requested)
+                    .check(
+                        Submitted::new(&call.query, &|name| call.params.get(name).cloned()),
+                        &requested,
+                    )
                     .map_err(engine_error)?;
                 let writes = checked.writes();
                 let mut admission = engine
@@ -529,7 +540,13 @@ impl CursorEngine for DatabaseCursorEngine {
                         Err(DatabaseError::PeerUnreachable { .. } | DatabaseError::MemberBusy) => {
                             let admitted = engine
                                 .executor
-                                .admit_unsent(&call.query, &requested, &forward)
+                                .admit_unsent(
+                                    Submitted::new(&call.query, &|name| {
+                                        call.params.get(name).cloned()
+                                    }),
+                                    &requested,
+                                    &forward,
+                                )
                                 .await
                                 .map_err(engine_error)?;
                             requested.readiness = forward.readiness;
@@ -806,7 +823,11 @@ impl DatabaseCursorEngine {
                     // As above: not run there, served here.
                     Err(DatabaseError::PeerUnreachable { .. } | DatabaseError::MemberBusy) => {
                         runtime
-                            .block_on(self.executor.admit_unsent(query, requested, &forward))
+                            .block_on(self.executor.admit_unsent(
+                                Submitted::new(query, &|name| params.as_ref()?.get(name).cloned()),
+                                requested,
+                                &forward,
+                            ))
                             .map_err(engine_error)?
                     }
                     Err(e) => return Err(engine_error(e)),

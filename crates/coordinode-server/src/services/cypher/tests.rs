@@ -1620,6 +1620,27 @@ fn proto_to_value_null() {
     assert_eq!(proto_to_value(&pv), Ok(Value::Null));
 }
 
+/// Admission is given a parameter's value as the run will convert it; one not
+/// sent or malformed has none there, and the conversion of all refuses it.
+#[test]
+fn a_submitted_value_is_the_converted_parameter() {
+    let malformed = common::PropertyValue {
+        value: Some(common::property_value::Value::DocumentValue(vec![0xc1])),
+    };
+    assert!(proto_to_value(&malformed).is_err());
+    let request = query::ExecuteCypherRequest {
+        parameters: [
+            ("t".to_owned(), value_to_proto_pub(&Value::Int(42))),
+            ("broken".to_owned(), malformed),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    assert_eq!(submitted_value(&request, "t"), Some(Value::Int(42)));
+    assert_eq!(submitted_value(&request, "broken"), None);
+    assert_eq!(submitted_value(&request, "absent"), None);
+}
+
 #[test]
 fn proto_to_value_int() {
     let pv = common::PropertyValue {

@@ -10,7 +10,7 @@ use coordinode_core::txn::read_concern::Readiness;
 use coordinode_core::txn::transaction::CommitReceipt;
 use coordinode_embed::DatabaseError;
 use coordinode_embed::db::AdmittedRun;
-use coordinode_embed::replication::admission::await_write_authority;
+use coordinode_embed::replication::admission::{Submitted, await_write_authority};
 use coordinode_embed::replication::executor;
 use coordinode_embed::replication::routing::{
     AnswerWriter, CommandExecutor, PreparedRouted, RoutedBegin, RoutedCommit,
@@ -100,7 +100,9 @@ impl CommandExecutor for ServerCommandExecutor {
         let mut statement = statement;
         loop {
             let fenced = executor::admitted_here(runtime.block_on(bound.admit(
-                &statement.query,
+                Submitted::new(&statement.query, &|name| {
+                    statement.params.get(name).cloned()
+                }),
                 &requested,
                 true,
             ))?)?;
@@ -248,8 +250,17 @@ impl CommandExecutor for ServerCommandExecutor {
         let statement = slot.take()?;
         Some(Box::pin(async move {
             let requested = executor::routed_requested(&statement, &cancel, deadline);
-            let fenced =
-                executor::admitted_here(executor.admit(&statement.query, &requested, true).await?)?;
+            let fenced = executor::admitted_here(
+                executor
+                    .admit(
+                        Submitted::new(&statement.query, &|name| {
+                            statement.params.get(name).cloned()
+                        }),
+                        &requested,
+                        true,
+                    )
+                    .await?,
+            )?;
             Ok(Box::new(Fenced {
                 executor,
                 statement,

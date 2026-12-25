@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use coordinode_core::budget::{BudgetStop, CancelFlag};
-use coordinode_core::graph::types::VectorConsistencyMode;
+use coordinode_core::graph::types::{Value, VectorConsistencyMode};
 use coordinode_core::txn::operation::OperationDescriptor;
 use coordinode_core::txn::read_concern::{
     HistoryId, HistoryPosition, ReadConcern, ReadConcernLevel, Readiness,
@@ -75,6 +75,30 @@ pub struct Requested {
     /// The client operation the statement carries out; `None` runs it
     /// unbound.
     pub operation: Option<OperationDescriptor>,
+}
+
+/// A statement as its admission reads it: the text, and the value each of its
+/// parameters is given.
+#[derive(Clone, Copy)]
+pub struct Submitted<'a> {
+    query: &'a str,
+    value_of: &'a (dyn Fn(&str) -> Option<Value> + Sync),
+}
+
+impl<'a> Submitted<'a> {
+    /// `query` with its parameters answered by `value_of`, asked only for
+    /// those admission depends on: the time an `AS OF TIMESTAMP` names. One
+    /// it has no value for is left to the run, which says what is wrong.
+    pub fn new(query: &'a str, value_of: &'a (dyn Fn(&str) -> Option<Value> + Sync)) -> Self {
+        Self { query, value_of }
+    }
+}
+
+/// A statement that takes no parameters.
+impl<'a> From<&'a str> for Submitted<'a> {
+    fn from(query: &'a str) -> Self {
+        Self::new(query, &|_| None)
+    }
 }
 
 /// A statement whose settings are resolved and consistent, not yet fenced.
@@ -352,7 +376,12 @@ impl Admitter {
     /// # Errors
     ///
     /// [`DatabaseError::SettingsRefused`] naming the inconsistency.
-    pub fn check(&self, query: &str, requested: &Requested) -> Result<Checked, DatabaseError> {
+    pub fn check<'a>(
+        &self,
+        statement: impl Into<Submitted<'a>>,
+        requested: &Requested,
+    ) -> Result<Checked, DatabaseError> {
+        let Submitted { query, value_of } = statement.into();
         let refused = |reason: &str| DatabaseError::SettingsRefused(reason.to_owned());
         // A session SET changes the settings of the session that sends it.
         // A session takes it before it gets here; on this path there is no
@@ -370,7 +399,7 @@ impl Admitter {
         let (traits, deadline) = {
             let database = self.database()?.read();
             (
-                database.statement_traits(query),
+                database.statement_traits(query, value_of),
                 // Its time counts from its admission: every wait below is
                 // within it.
                 database.statement_deadline(
@@ -511,6 +540,7 @@ impl Admitter {
         // wait whose end the clock cannot represent is refused before any.
         let waited = WaitEnd::of(checked.read_concern.readiness, checked.deadline)?;
         let Some(node) = self.node.as_ref() else {
+            self.refuse_time_no_wait_brings(&checked)?;
             // A causal bound a read allows a wait for is waited for here,
             // holding no thread, as its level needs it met: a durable read
             // until the journal has synced it too. The store then finds it met.
@@ -581,6 +611,7 @@ impl Admitter {
                 Err(refused) => refused,
             };
             if let ReadFenceError::NotReady { waited: spent, .. } = refused {
+                self.refuse_time_no_wait_brings(&checked)?;
                 if let Some(to) = unready_route(node, &fence, &checked, already_forwarded) {
                     return send_to(to);
                 }
@@ -620,6 +651,7 @@ impl Admitter {
         // within the same budget.
         #[cfg(feature = "stage-timing")]
         let bounding = std::time::Instant::now();
+        self.refuse_time_no_wait_brings(&checked)?;
         if !fence.closed_bound_held() {
             if let Some(to) = unready_route(node, &fence, &checked, already_forwarded) {
                 match fence.await_closed_bound(None).await {
@@ -634,7 +666,10 @@ impl Admitter {
                     &mut fence,
                     waited,
                     checked.cancel.as_ref(),
-                    checked.read_concern.after_ts,
+                    checked
+                        .read_concern
+                        .after_ts
+                        .or(checked.named_time.map(|at| at.ts)),
                 )
                 .await?;
             }
@@ -645,7 +680,7 @@ impl Admitter {
         // to one that may, by the rule for a member with no view at all;
         // kept here, it waits. No causal bound comes with one.
         if let (Some(at), Some(waited)) = (checked.named_time, waited) {
-            if self.database()?.read().awaits_time(at)
+            if self.database()?.read().awaits_time(at)?
                 && let Some(to) = unready_route(node, &fence, &checked, already_forwarded)
             {
                 return send_to(to);
@@ -769,13 +804,13 @@ impl Admitter {
     /// As [`Self::admit`]; a read still not ready is refused as such.
     pub async fn admit_unsent(
         &self,
-        query: &str,
+        statement: impl Into<Submitted<'_>>,
         requested: &Requested,
         forward: &ReadForward,
     ) -> Result<Box<Admitted>, DatabaseError> {
         let mut requested = requested.clone();
         requested.readiness = forward.readiness;
-        match self.admit(query, &requested, true).await? {
+        match self.admit(statement, &requested, true).await? {
             Admission::Run(admitted) => Ok(admitted),
             Admission::Forward(to) | Admission::ForwardRead(ReadForward { to, .. }) => {
                 Err(DatabaseError::NotLeader {
@@ -958,14 +993,23 @@ impl Admitter {
         }
     }
 
+    /// Refuse, before the fence waits for anything here, a read at exactly a
+    /// time that no wait brings to this member ([`Database::awaits_time`]).
+    fn refuse_time_no_wait_brings(&self, checked: &Checked) -> Result<(), DatabaseError> {
+        if let Some(at) = checked.named_time {
+            self.database()?.read().awaits_time(at)?;
+        }
+        Ok(())
+    }
+
     /// Wait, holding no thread, until this member holds all that a read at
     /// exactly `at` covers, until `waited` ends or `cancel` is thrown. An
     /// immediate read is left to the choice of its view, which refuses it.
     ///
     /// # Errors
     ///
-    /// [`DatabaseError::Budget`] when the operation's deadline or its cancel
-    /// ends the wait.
+    /// The refusal of a time no wait brings; [`DatabaseError::Budget`] when the
+    /// operation's deadline or its cancel ends the wait.
     async fn await_named_time(
         &self,
         at: NamedTime,
@@ -977,7 +1021,7 @@ impl Admitter {
         }
         let held = {
             let database = self.database()?.read();
-            if !database.awaits_time(at) {
+            if !database.awaits_time(at)? {
                 return Ok(());
             }
             database.time_held(at)
@@ -992,13 +1036,13 @@ impl Admitter {
     /// As [`Admitter::check`] and [`Admitter::fence`].
     pub async fn admit(
         &self,
-        query: &str,
+        statement: impl Into<Submitted<'_>>,
         requested: &Requested,
         already_forwarded: bool,
     ) -> Result<Admission, DatabaseError> {
         #[cfg(feature = "stage-timing")]
         let checking = std::time::Instant::now();
-        let checked = self.check(query, requested)?;
+        let checked = self.check(statement, requested)?;
         #[cfg(feature = "stage-timing")]
         coordinode_storage::stage_timing::record("admit.check", checking);
         self.fence(checked, already_forwarded).await

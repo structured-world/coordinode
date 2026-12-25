@@ -6096,12 +6096,33 @@ pub struct NamedTime {
     pub from_history: bool,
 }
 
-/// The time `plan` reads at by its own `AS OF TIMESTAMP`, for a caller that
-/// waits until the store holds it before the plan runs. `None` without one,
-/// with its parameter still to bind, and for a time that is none: running the
-/// plan says what is wrong with it.
-pub fn named_time(plan: &LogicalPlan) -> Option<NamedTime> {
-    let (_, ts) = as_of_time(plan.snapshot_ts.as_ref()?).ok()?;
+/// The time `plan` reads at by its own `AS OF TIMESTAMP`, each parameter of
+/// it given the value `value_of` answers for its name, for a caller that waits
+/// until the store holds it before the plan runs. The plan stays unbound.
+/// `None` without one, with a parameter left without a value, and for a time
+/// that is none: running the plan says what is wrong with it.
+pub fn named_time(
+    plan: &LogicalPlan,
+    value_of: &dyn Fn(&str) -> Option<Value>,
+) -> Option<NamedTime> {
+    use crate::plan::expr::{Expr, ExprChild};
+    // A subquery names no time: running the plan refuses it.
+    fn bind(expr: &mut Expr, value_of: &dyn Fn(&str) -> Option<Value>) {
+        if let Expr::Parameter(name) = expr {
+            if let Some(value) = value_of(name) {
+                *expr = Expr::Literal(value);
+            }
+            return;
+        }
+        expr.for_each_child_mut(&mut |child| {
+            if let ExprChild::Expr(child) = child {
+                bind(child, value_of);
+            }
+        });
+    }
+    let mut at = plan.snapshot_ts.clone()?;
+    bind(&mut at, value_of);
+    let (_, ts) = as_of_time(&at).ok()?;
     Some(NamedTime {
         ts,
         from_history: reads_only_history(&plan.root),

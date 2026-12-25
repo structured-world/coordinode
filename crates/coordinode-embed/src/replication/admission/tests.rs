@@ -100,6 +100,57 @@ async fn a_fence_step_ends_with_its_operation() {
     assert!(matches!(done, Ok(7)), "{done:?}");
 }
 
+/// The time a statement names by a parameter is known to its admission as one
+/// written out is: from the value of each call, though the calls share one
+/// kept plan, and through an expression over it. One given no value, or a
+/// value that is no time, names none and is left for the run to refuse.
+/// Bug prevented: a read by a parameter was admitted as one naming no time,
+/// so a member that could not answer it kept it rather than send it on.
+#[test]
+fn a_time_given_as_a_parameter_is_named_at_admission() {
+    let (admitter, _dir) = standalone(AdmissionDefaults::default());
+    let named = |query: &str, value: Option<Value>| {
+        admitter
+            .check(
+                Submitted::new(query, &|name| value.clone().filter(|_| name == "t")),
+                &Requested::default(),
+            )
+            .expect("checked")
+            .named_time
+            .map(|at| at.ts)
+    };
+    let by_parameter = "MATCH (n:Kept) RETURN n AS OF TIMESTAMP $t";
+    for at in [1_700_000_000_000_000_u64, 42] {
+        let value = i64::try_from(at).expect("a time");
+        assert_eq!(named(by_parameter, Some(Value::Int(value))), Some(at));
+        assert_eq!(named(by_parameter, Some(Value::Timestamp(value))), Some(at));
+        let written = format!("MATCH (n:Kept) RETURN n AS OF TIMESTAMP {at}");
+        assert_eq!(named(&written, None), Some(at));
+        assert_eq!(
+            named(
+                "MATCH (n:Kept) RETURN n AS OF TIMESTAMP $t - 2",
+                Some(Value::Int(value))
+            ),
+            Some(at - 2)
+        );
+    }
+    assert_eq!(
+        named(
+            by_parameter,
+            Some(Value::String("1970-01-01T00:00:01Z".into()))
+        ),
+        Some(1_000_000)
+    );
+    for no_time in [
+        None,
+        Some(Value::Null),
+        Some(Value::Int(-1)),
+        Some(Value::String("noon".into())),
+    ] {
+        assert_eq!(named(by_parameter, no_time.clone()), None, "{no_time:?}");
+    }
+}
+
 /// What a statement leaves out comes from the defaults, what it names wins,
 /// and the write concern it leaves out stays unset for the database to fill.
 #[test]

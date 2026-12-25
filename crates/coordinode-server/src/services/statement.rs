@@ -16,7 +16,7 @@ use coordinode_core::graph::types::Value;
 use coordinode_core::txn::command::StatementTimeout;
 use coordinode_embed::db::{AdmittedRun, CypherResult};
 pub(crate) use coordinode_embed::replication::admission::{
-    Admission, Admitted, Checked, ReadForward, Requested, leader_hint,
+    Admission, Admitted, Checked, ReadForward, Requested, Submitted, leader_hint,
 };
 use coordinode_embed::replication::admission::{AdmissionDefaults, Admitter};
 pub(crate) use coordinode_embed::replication::executor::columns_and_values;
@@ -420,12 +420,12 @@ impl StatementExecutor {
 
     /// Resolve `requested` against the defaults and refuse a combination
     /// that cannot be served, before anything waits or runs.
-    pub(crate) fn check(
+    pub(crate) fn check<'a>(
         &self,
-        query: &str,
+        statement: impl Into<Submitted<'a>>,
         requested: &Requested,
     ) -> Result<Checked, DatabaseError> {
-        self.admitter.check(query, requested)
+        self.admitter.check(statement, requested)
     }
 
     /// Admit a checked statement without a fence: the standalone case.
@@ -447,12 +447,12 @@ impl StatementExecutor {
     /// Check and fence in one step.
     pub(crate) async fn admit(
         &self,
-        query: &str,
+        statement: impl Into<Submitted<'_>>,
         requested: &Requested,
         already_forwarded: bool,
     ) -> Result<Admission, DatabaseError> {
         self.admitter
-            .admit(query, requested, already_forwarded)
+            .admit(statement, requested, already_forwarded)
             .await
     }
 
@@ -460,11 +460,13 @@ impl StatementExecutor {
     /// left of its budget; never routed on.
     pub(crate) async fn admit_unsent(
         &self,
-        query: &str,
+        statement: impl Into<Submitted<'_>>,
         requested: &Requested,
         forward: &ReadForward,
     ) -> Result<Box<Admitted>, DatabaseError> {
-        self.admitter.admit_unsent(query, requested, forward).await
+        self.admitter
+            .admit_unsent(statement, requested, forward)
+            .await
     }
 
     /// Run an admitted statement to completion, or hand back its parameters

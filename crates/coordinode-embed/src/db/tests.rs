@@ -4099,7 +4099,7 @@ fn a_read_at_a_named_time_waits_for_exactly_that_time() {
 
         let refused = read(&options(Readiness::Immediate, None, None));
         assert!(
-            matches!(refused, Err(DatabaseError::ReadNotReady { .. })),
+            matches!(refused, Err(DatabaseError::ReadNotReady { requested, .. }) if requested == at),
             "{case}: {refused:?}"
         );
         let soon = Instant::now() + Duration::from_millis(100);

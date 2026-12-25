@@ -21,8 +21,8 @@ use coordinode_core::txn::command::TransactionId;
 use coordinode_embed::replication::routing::{RoutedAnswer, RoutedStatement};
 
 use super::statement::{
-    Admission, Admitted, HOPS_HEADER, ReadForward, Requested, StatementExecutor, leader_hint,
-    mismatch_metadata,
+    Admission, Admitted, HOPS_HEADER, ReadForward, Requested, StatementExecutor, Submitted,
+    leader_hint, mismatch_metadata,
 };
 use crate::config::StatementDefaults;
 use crate::proto::{common, query, replication};
@@ -271,6 +271,12 @@ fn convert_params(
             Ok((k.clone(), value))
         })
         .collect()
+}
+
+/// The value `req` gives its parameter `name`; `None` without one, and for a
+/// malformed one, which the conversion of them all refuses before the run.
+fn submitted_value(req: &query::ExecuteCypherRequest, name: &str) -> Option<Value> {
+    proto_to_value(req.parameters.get(name)?).ok()
 }
 
 /// The `ErrorInfo` metadata of a vector domain error: what is wrong, and the
@@ -1887,7 +1893,11 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
             #[cfg(feature = "stage-timing")]
             let admitting = std::time::Instant::now();
             let admission = executor
-                .admit(&req.query, &requested, false)
+                .admit(
+                    Submitted::new(&req.query, &|name| submitted_value(&req, name)),
+                    &requested,
+                    false,
+                )
                 .await
                 .map_err(db_error_to_status)?;
             #[cfg(feature = "stage-timing")]
@@ -1912,7 +1922,11 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
                         // and never routed on.
                         Err(DatabaseError::PeerUnreachable { .. } | DatabaseError::MemberBusy) => {
                             let admitted = executor
-                                .admit_unsent(&req.query, &requested, &forward)
+                                .admit_unsent(
+                                    Submitted::new(&req.query, &|name| submitted_value(&req, name)),
+                                    &requested,
+                                    &forward,
+                                )
                                 .await
                                 .map_err(db_error_to_status)?;
                             requested.readiness = forward.readiness;

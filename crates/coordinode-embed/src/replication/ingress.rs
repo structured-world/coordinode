@@ -20,7 +20,7 @@ use coordinode_query::advisor::source::SourceContext;
 // no-std: spin::RwLock (drop-in).
 use parking_lot::RwLock;
 
-use super::admission::{Admission, Admitter, ReadForward, Requested, leader_hint};
+use super::admission::{Admission, Admitter, ReadForward, Requested, Submitted, leader_hint};
 use super::executor;
 use super::routing::{
     CommandRouter, RoutedAnswer, RoutedBegin, RoutedCommit, RoutedOperationAnswer,
@@ -153,9 +153,12 @@ impl Ingress {
         {
             return Err(DatabaseError::Budget(BudgetStop::Deadline));
         }
-        let mut checked = self
-            .admitter
-            .check(&statement.query, &statement.requested)?;
+        let mut checked = self.admitter.check(
+            Submitted::new(&statement.query, &|name| {
+                statement.params.get(name).cloned()
+            }),
+            &statement.requested,
+        )?;
         if statement.placement == Placement::LeaderLocal {
             self.require_leading()?;
         }
@@ -175,7 +178,13 @@ impl Ingress {
                         // is left of its budget, never routed on.
                         Err(DatabaseError::PeerUnreachable { .. } | DatabaseError::MemberBusy) => {
                             self.admitter
-                                .admit_unsent(&statement.query, &statement.requested, &forward)
+                                .admit_unsent(
+                                    Submitted::new(&statement.query, &|name| {
+                                        statement.params.get(name).cloned()
+                                    }),
+                                    &statement.requested,
+                                    &forward,
+                                )
                                 .await?
                         }
                         other => return other,
@@ -211,7 +220,10 @@ impl Ingress {
                     back.params = params;
                     back.requested.deadline = deadline;
                     back.requested.statement_timeout = Some(StatementTimeout::Unlimited);
-                    checked = self.admitter.check(&back.query, &back.requested)?;
+                    checked = self.admitter.check(
+                        Submitted::new(&back.query, &|name| back.params.get(name).cloned()),
+                        &back.requested,
+                    )?;
                     statement = back;
                 }
                 (Err(e), Some(params)) => {

@@ -6230,6 +6230,152 @@ async fn a_time_after_a_quiet_groups_last_write_is_read_without_another() {
     assert!(result.is_ok(), "TIMED OUT");
 }
 
+/// The time of `AS OF TIMESTAMP $t` is each call's own, though the calls share
+/// one text: a follower answers at a time it holds, sends a time it cannot
+/// prove yet to the leader, as it would one written in the text, and answers
+/// at the first again.
+/// Bug prevented: a time given as a parameter was not known when the read was
+/// admitted, so the follower kept the read and waited for a write.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_time_given_as_a_parameter_is_routed_by_its_value() {
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (members, _ports) = group(&dirs, None).await;
+        followers_reach_the_leader(&members).await;
+        let (leader, follower) = (&members[0], &members[1]);
+        let mut written = [0_u64; 2];
+        for (k, at) in written.iter_mut().enumerate() {
+            *at = leader
+                .execute(Statement::new(format!("CREATE (:Timed {{k: {k}}})")))
+                .await
+                .expect("write")
+                .value
+                .stats
+                .commit_ts;
+        }
+        let engine = leader.database().read().engine_shared();
+        wait_until("the last write is closed past", || {
+            engine.closure_frontier() > written[1]
+        })
+        .await;
+        let held = follower.database().read().engine_shared();
+        wait_until("the follower holds both writes", || {
+            held.settled_view().is_some_and(|view| view > written[1])
+        })
+        .await;
+        let coming = engine.oracle().expect("an oracle").next().as_raw();
+        assert!(held.settled_view() <= Some(coming), "not proven there yet");
+
+        for (at, forwarded, rows) in [
+            (written[0], None, 1),
+            (coming, Some(1), 2),
+            (written[0], None, 1),
+        ] {
+            let mut read = Statement::new("MATCH (n:Timed) RETURN n.k AS k AS OF TIMESTAMP $t");
+            read.params
+                .insert("t".into(), Value::Int(i64::try_from(at).expect("a time")));
+            read.requested.read_preference = Some(ReadPreference::Nearest);
+            read.requested.deadline = Some(Instant::now() + Duration::from_secs(30));
+            let read = follower.execute(read).await.expect("the time is reached");
+            assert_eq!(
+                (read.forwarded_to, read.value.rows.len()),
+                (forwarded, rows),
+                "at {at} of {written:?} and {coming}"
+            );
+        }
+        drop((engine, held));
+        for m in members.into_iter().rev() {
+            m.shutdown().await.unwrap();
+        }
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
+/// A read at a time that no wait brings is refused at once by a member that
+/// has no view at all, whichever way it names the time and wherever its
+/// preference allows it to go: as gone when its history is collected, as not
+/// ready when the clock has not reached it.
+/// Bug prevented: the member waited for a view first, the read's whole time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_time_no_wait_brings_is_refused_before_a_member_waits_for_a_view() {
+    use coordinode_core::txn::read_concern::ReadConcernLevel;
+
+    // An edge is read from the row versions alone, which are collected.
+    const EDGES: &str = "MATCH (:Aged)-[:CITES]->(n:Aged) RETURN n.k AS k";
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (members, _ports) = group(&dirs, None).await;
+        followers_reach_the_leader(&members).await;
+        let mut commits = [0_u64; 2];
+        for (k, at) in commits.iter_mut().enumerate() {
+            *at = members[0]
+                .execute(Statement::new(format!("CREATE (:Aged {{k: {k}}})")))
+                .await
+                .expect("write")
+                .value
+                .stats
+                .commit_ts;
+        }
+        let [written, later] = commits;
+        let follower = &members[1];
+        let engine = follower.database().read().engine_shared();
+        wait_until("the follower settles both writes", || {
+            engine.settled_view().is_some_and(|view| view > later)
+        })
+        .await;
+        // With no window kept, all below its view is given up to collection.
+        wait_until("the follower gives up the first write's time", || {
+            engine.set_retention_window(Duration::ZERO);
+            engine.oldest_readable_seqno() > written + 1
+        })
+        .await;
+        engine.deployment().begin_install();
+        assert_eq!(engine.settled_view(), None, "no view while installing");
+        let now = engine.oracle().expect("an oracle").next().as_raw();
+        let ahead = now + 3_600_000_000;
+
+        let read = |at: u64, by_clause: bool, preference| {
+            let mut read = Statement::new(if by_clause {
+                format!("{EDGES} AS OF TIMESTAMP {at}")
+            } else {
+                EDGES.to_owned()
+            });
+            if !by_clause {
+                read.requested.read_concern = Some(ReadConcernLevel::Snapshot);
+                read.requested.at_timestamp = at;
+            }
+            read.requested.read_preference = Some(preference);
+            // A read that waits ends with the deadline, whose outcome is
+            // another.
+            read.requested.deadline = Some(Instant::now() + Duration::from_millis(500));
+            follower.execute(read)
+        };
+        for by_clause in [false, true] {
+            for preference in [ReadPreference::Nearest, ReadPreference::Secondary] {
+                let case = format!("by clause {by_clause}, {preference:?}");
+                let refused = read(written, by_clause, preference).await;
+                assert!(
+                    matches!(refused, Err(DatabaseError::OutsideRetention { requested, .. }) if requested == written),
+                    "{case}: {refused:?}"
+                );
+                let refused = read(ahead, by_clause, preference).await;
+                assert!(
+                    matches!(refused, Err(DatabaseError::ReadNotReady { requested, .. }) if requested == ahead),
+                    "{case}: {refused:?}"
+                );
+            }
+        }
+        engine.deployment().finish_install();
+        drop(engine);
+        for m in members.into_iter().rev() {
+            m.shutdown().await.unwrap();
+        }
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
 /// A view a leader proved of one namespace, past a commit it holds in flight
 /// in another, stays whole when it stops leading: a transaction begun on it
 /// reads the same rows after the next leader wrote and those writes applied
