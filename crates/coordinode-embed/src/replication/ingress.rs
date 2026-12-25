@@ -195,7 +195,7 @@ impl Ingress {
                 let mut statement = statement;
                 let params = std::mem::take(&mut statement.params);
                 let ran = executor::run_admitted(
-                    &db.read(),
+                    &db,
                     &statement.actor,
                     &statement.query,
                     params,
@@ -419,7 +419,7 @@ impl Ingress {
                 // Its end, fixed here, not again on the blocking pool.
                 let deadline = executor::deadline_after(statement.deadline);
                 let answer = blocking(move || {
-                    executor::run_in_transaction(&db.read(), statement, &cancel, deadline)
+                    executor::run_in_transaction(&db, statement, &cancel, deadline)
                 })
                 .await?;
                 (answer, None)
@@ -459,8 +459,7 @@ impl Ingress {
                 // Its end, fixed here, not again on the blocking pool.
                 let deadline = executor::deadline_after(commit.deadline);
                 (
-                    blocking(move || executor::commit(&db.read(), commit, &cancel, deadline))
-                        .await?,
+                    blocking(move || executor::commit(&db, commit, &cancel, deadline)).await?,
                     None,
                 )
             }
@@ -490,7 +489,7 @@ impl Ingress {
         let ran_at = match self.leader_for(placement)? {
             None => {
                 let db = self.database(&rollback.namespace)?;
-                blocking(move || executor::rollback(&db.read(), rollback)).await?;
+                blocking(move || executor::rollback(&db, rollback)).await?;
                 None
             }
             Some(leader) => {

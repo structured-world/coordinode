@@ -956,7 +956,9 @@ impl IndexBuildService {
 
     /// [`Self::wait`] up to `deadline` (`None`: until it has an outcome), a
     /// caller's proven end: several waits within one budget share it. Ended
-    /// as well once `cancelled` resolves, the build going on.
+    /// as well once `cancelled` resolves, the build going on: at once for a
+    /// build this service runs, at the next look at the record, some
+    /// milliseconds later, for one it does not.
     ///
     /// # Errors
     ///

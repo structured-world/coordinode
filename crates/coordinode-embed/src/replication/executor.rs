@@ -29,7 +29,7 @@ use super::routing::{
 use crate::db::{
     AdmittedRun, CommitOptions, CypherResult, RollbackOptions, StatementOptions, TransactionOptions,
 };
-use crate::{Database, DatabaseError};
+use crate::{Database, DatabaseError, StatementCalls};
 
 /// The column header and the rows in column order: the keys of the first row
 /// (every row has the same), and a missing value as `Null` so each row is as
@@ -268,12 +268,12 @@ pub fn deadline_after(left: Option<std::time::Duration>) -> Option<std::time::In
 /// What the statement failed with; a transaction this member does not hold
 /// is not found. It and its transaction's start end by `deadline`.
 pub fn run_in_transaction(
-    db: &Database,
+    database: &RwLock<Database>,
     statement: RoutedStatement,
     cancel: &CancelFlag,
     deadline: Option<std::time::Instant>,
 ) -> Result<RoutedAnswer, DatabaseError> {
-    let rows = rows_in_transaction(db, statement, cancel, deadline)?;
+    let rows = rows_in_transaction(database, statement, cancel, deadline)?;
     let (columns, rows) = columns_and_values(&rows);
     Ok(RoutedAnswer {
         columns,
@@ -296,13 +296,13 @@ pub fn write_in_transaction(
     answer: &mut AnswerWriter,
     deadline: Option<std::time::Instant>,
 ) -> Result<RoutedStats, DatabaseError> {
-    let rows = rows_in_transaction(&database.read(), statement, cancel, deadline)?;
+    let rows = rows_in_transaction(database, statement, cancel, deadline)?;
     write_rows(&rows, answer);
     Ok(RoutedStats::default())
 }
 
 fn rows_in_transaction(
-    db: &Database,
+    database: &RwLock<Database>,
     statement: RoutedStatement,
     cancel: &CancelFlag,
     deadline: Option<std::time::Instant>,
@@ -327,7 +327,7 @@ fn rows_in_transaction(
     // an open ID is refused before the statement runs.
     if let Some(start) = start {
         begin(
-            db,
+            &database.read(),
             RoutedBegin::new(namespace, id, actor.clone(), start),
             deadline,
             Some(cancel),
@@ -344,7 +344,7 @@ fn rows_in_transaction(
         ..StatementOptions::default()
     };
     let params = (!params.is_empty()).then_some(params);
-    db.execute_in_transaction_with(id, &query, params, &options)
+    StatementCalls::sharing(database, deadline).execute_in_transaction(id, &query, params, &options)
 }
 
 /// Open a transaction under the ID the client drew, its start ending by
@@ -392,12 +392,12 @@ pub fn begin(
 ///
 /// What the commit failed with.
 pub fn commit(
-    db: &Database,
+    database: &RwLock<Database>,
     commit: RoutedCommit,
     cancel: &CancelFlag,
     deadline: Option<std::time::Instant>,
 ) -> Result<CommitReceipt, DatabaseError> {
-    db.commit_transaction_with(
+    StatementCalls::sharing(database, deadline).commit_transaction(
         commit.transaction,
         &CommitOptions {
             operation: commit.operation.as_ref(),
@@ -418,8 +418,11 @@ pub fn commit(
 /// # Errors
 ///
 /// Why the rollback was refused.
-pub fn rollback(db: &Database, rollback: RoutedRollback) -> Result<(), DatabaseError> {
-    db.rollback_transaction_with(
+pub fn rollback(
+    database: &RwLock<Database>,
+    rollback: RoutedRollback,
+) -> Result<(), DatabaseError> {
+    StatementCalls::sharing(database, None).rollback_transaction(
         rollback.transaction,
         &RollbackOptions {
             actor: Some(&rollback.actor),
@@ -465,7 +468,7 @@ pub fn run_operation(
     })
 }
 
-/// Run an admitted autonomous statement on `db`, acting for `actor`, and
+/// Run an admitted autonomous statement on `database`, acting for `actor`, and
 /// answer with its result, or hand back its parameters when it must be
 /// admitted again.
 ///
@@ -473,7 +476,7 @@ pub fn run_operation(
 ///
 /// What the statement failed with.
 pub fn run_admitted(
-    db: &Database,
+    database: &RwLock<Database>,
     actor: &ActingContext,
     query: &str,
     params: HashMap<String, Value>,
@@ -481,12 +484,16 @@ pub fn run_admitted(
     admitted: &Admitted,
 ) -> Result<AdmittedRun<RoutedAnswer, HashMap<String, Value>>, DatabaseError> {
     let params = (!params.is_empty()).then_some(params);
-    Ok(
-        match db.execute_admitted_cypher(query, params, source, &acting(admitted, actor))? {
-            AdmittedRun::Done(result) => AdmittedRun::Done(answer(&result, admitted)),
-            AdmittedRun::AdmitAgain(params) => AdmittedRun::AdmitAgain(params.unwrap_or_default()),
-        },
-    )
+    let ran = StatementCalls::sharing(database, admitted.deadline).execute_admitted(
+        query,
+        params,
+        source,
+        &acting(admitted, actor),
+    )?;
+    Ok(match ran {
+        AdmittedRun::Done(result) => AdmittedRun::Done(answer(&result, admitted)),
+        AdmittedRun::AdmitAgain(params) => AdmittedRun::AdmitAgain(params.unwrap_or_default()),
+    })
 }
 
 /// The settings `admitted` runs under, acting for `actor`: every commit of
@@ -522,10 +529,12 @@ fn write_admitted(
         return write_paged(database, actor, query, params, source, admitted, answer)
             .map(AdmittedRun::Done);
     }
-    let ran =
-        database
-            .read()
-            .execute_admitted_cypher(query, params, source, &acting(admitted, actor))?;
+    let ran = StatementCalls::sharing(database, admitted.deadline).execute_admitted(
+        query,
+        params,
+        source,
+        &acting(admitted, actor),
+    )?;
     let result = match ran {
         AdmittedRun::Done(result) => result,
         AdmittedRun::AdmitAgain(params) => {
@@ -640,11 +649,11 @@ impl CommandExecutor for MemberCommandExecutor {
         cancel: &CancelFlag,
         deadline: Option<std::time::Instant>,
     ) -> Result<CommitReceipt, DatabaseError> {
-        commit(&self.admitter.database()?.read(), call, cancel, deadline)
+        commit(self.admitter.database()?, call, cancel, deadline)
     }
 
     fn rollback(&self, call: RoutedRollback) -> Result<(), DatabaseError> {
-        rollback(&self.admitter.database()?.read(), call)
+        rollback(self.admitter.database()?, call)
     }
 
     fn operation(

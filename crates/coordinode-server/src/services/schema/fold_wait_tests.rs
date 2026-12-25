@@ -20,10 +20,10 @@ use crate::proto::v2::graph::schema_service_server::SchemaService;
 use crate::services::namespace::NamedRequest as Request;
 
 /// How long a step that needs no fold may take before the test fails.
-const PATIENCE: Duration = Duration::from_secs(20);
+pub(super) const PATIENCE: Duration = Duration::from_secs(20);
 
 /// A type `name` implying `implies`.
-fn label(name: &str, implies: &[&str]) -> schema::CreateLabelRequest {
+pub(super) fn label(name: &str, implies: &[&str]) -> schema::CreateLabelRequest {
     schema::CreateLabelRequest {
         name: name.to_string(),
         properties: vec![schema::PropertyDefinition {
@@ -67,19 +67,19 @@ fn chore_implies_thing(revision: u64) -> schema::PublishSchemaRequest {
 
 /// A service whose type `Task` came to imply `Thing` with the fold of that
 /// change held back by a commit in flight.
-struct FoldHeld {
-    svc: Arc<SchemaServiceImpl>,
+pub(super) struct FoldHeld {
+    pub(super) svc: Arc<SchemaServiceImpl>,
     /// The revision `Chore` stands at.
-    chore: u64,
+    pub(super) chore: u64,
     /// Told when the first call to wait for the fold has parked.
-    waits: Receiver<()>,
+    pub(super) waits: Receiver<()>,
     end: Sender<()>,
     holder: std::thread::JoinHandle<()>,
     _dir: tempfile::TempDir,
 }
 
 impl FoldHeld {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let database = Database::open(dir.path()).expect("open database");
         let svc = Arc::new(SchemaServiceImpl::new(Arc::new(RwLock::new(database))));
@@ -141,7 +141,7 @@ impl FoldHeld {
 
     /// Everything a call waiting for the fold leaves to others: the database
     /// exclusively, and a change that shares nothing with it.
-    async fn assert_serves_others(&self) {
+    pub(super) async fn assert_serves_others(&self) {
         assert!(
             self.svc.database().try_write_for(PATIENCE).is_some(),
             "the waiting call holds the database"
@@ -158,7 +158,7 @@ impl FoldHeld {
     }
 
     /// End the commit in flight; the fold goes through.
-    fn release(self) -> (Arc<SchemaServiceImpl>, tempfile::TempDir) {
+    pub(super) fn release(self) -> (Arc<SchemaServiceImpl>, tempfile::TempDir) {
         self.end.send(()).expect("the holder waits");
         self.holder.join().expect("the commit ends");
         (self.svc, self._dir)
@@ -174,7 +174,7 @@ fn next_fold_wait() -> Receiver<()> {
 }
 
 /// The definition of `name` in the database of `svc`, when it has one.
-fn stored(svc: &SchemaServiceImpl, name: &str) -> Option<LabelSchema> {
+pub(super) fn stored(svc: &SchemaServiceImpl, name: &str) -> Option<LabelSchema> {
     svc.database()
         .read()
         .label_schemas()
@@ -184,7 +184,7 @@ fn stored(svc: &SchemaServiceImpl, name: &str) -> Option<LabelSchema> {
 }
 
 /// A service over a fresh database, with no label defined.
-fn service() -> (Arc<SchemaServiceImpl>, tempfile::TempDir) {
+pub(super) fn service() -> (Arc<SchemaServiceImpl>, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     let database = Database::open(dir.path()).expect("open database");
     let svc = Arc::new(SchemaServiceImpl::new(Arc::new(RwLock::new(database))));
@@ -193,7 +193,7 @@ fn service() -> (Arc<SchemaServiceImpl>, tempfile::TempDir) {
 
 /// Hold the next proof of a definition before it concludes anything: told
 /// once it is reached, it goes on when the sender is used or dropped.
-fn hold_next_proof() -> (Receiver<()>, Sender<()>) {
+pub(super) fn hold_next_proof() -> (Receiver<()>, Sender<()>) {
     let (reach, reached) = channel();
     let (resume, go_on) = channel::<()>();
     *coordinode_query::index::lifecycle::AFTER_PROOF.lock() = Some(Box::new(move || {
@@ -205,13 +205,13 @@ fn hold_next_proof() -> (Receiver<()>, Sender<()>) {
 
 /// A call served by a runtime of its own, so that the end of everything it
 /// started, the blocking part included, can be waited for.
-struct ServedApart {
+pub(super) struct ServedApart {
     runtime: tokio::runtime::Runtime,
     call: tokio::task::JoinHandle<()>,
 }
 
 impl ServedApart {
-    fn new(call: impl Future<Output = ()> + Send + 'static) -> Self {
+    pub(super) fn new(call: impl Future<Output = ()> + Send + 'static) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -223,7 +223,7 @@ impl ServedApart {
 
     /// Drop the call as its client leaving does, and wait until its blocking
     /// part has returned: closing a runtime waits for that.
-    async fn client_leaves(self) {
+    pub(super) async fn client_leaves(self) {
         self.call.abort();
         let gone = tokio::time::timeout(PATIENCE, self.call)
             .await

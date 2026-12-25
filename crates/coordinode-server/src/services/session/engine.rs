@@ -382,10 +382,8 @@ impl CursorEngine for DatabaseCursorEngine {
                 actor: Some(self.actor.clone()),
                 ..StatementOptions::default()
             };
-            let rows = self
-                .database()
-                .read()
-                .execute_in_transaction_with(transaction.id, query, params, &options)
+            let rows = coordinode_embed::StatementCalls::sharing(self.database(), deadline)
+                .execute_in_transaction(transaction.id, query, params, &options)
                 .map_err(engine_error)?;
             let (columns, rows) = columns_and_values(&rows);
             return Ok(Box::new(MaterializedCursor {
@@ -707,9 +705,8 @@ impl CursorEngine for DatabaseCursorEngine {
             // call, which cancels it there before submission.
             return self.block_on_routed(wait.cancel, router.commit(commit));
         }
-        self.database()
-            .read()
-            .commit_transaction_with(
+        coordinode_embed::StatementCalls::sharing(self.database(), None)
+            .commit_transaction(
                 transaction,
                 &CommitOptions {
                     operation,
@@ -967,9 +964,8 @@ impl DatabaseCursorEngine {
                 router.rollback(rollback),
             );
         }
-        self.database()
-            .read()
-            .rollback_transaction_with(
+        coordinode_embed::StatementCalls::sharing(self.database(), None)
+            .rollback_transaction(
                 transaction,
                 &RollbackOptions {
                     actor: Some(&self.actor),

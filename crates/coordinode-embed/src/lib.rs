@@ -70,8 +70,8 @@ pub use db::{
     LabelDeclaration, LentFor, MAX_SCHEMA_PACKAGE_DECLARATIONS, MissingRight, NamespaceRole,
     PackageConstraint, PeerFailure, Principal, PrincipalId, PublishOptions, PublishedObject,
     ReadFenceFailure, Readiness, ResumedIndexBuilds, SchemaCalls, SchemaPackage, SchemaPublication,
-    SchemaReadiness, StatementTraits, StorageFailure, TransactionEnd, TransactionId,
-    TransactionOptions, TriggerDispatchConfig,
+    SchemaReadiness, StatementCalls, StatementTraits, StorageFailure, TransactionEnd,
+    TransactionId, TransactionOptions, TriggerDispatchConfig,
 };
 #[cfg(feature = "tenancy")]
 pub use db::{DeploymentAdmin, GrantView, RoleView};

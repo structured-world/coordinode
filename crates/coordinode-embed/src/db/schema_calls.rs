@@ -71,6 +71,9 @@ where
     /// commit by then publishes nothing. One handed over is not taken back:
     /// it commits or is refused as if the call had no end, the proofs and
     /// builds it started go on, and only the call stops waiting for them.
+    /// How long the database itself is waited for is `lend`'s to bound: a
+    /// cancellation thrown meanwhile is heard once the database is lent,
+    /// before anything is published.
     #[must_use]
     pub fn ending(mut self, deadline: Option<Instant>, cancel: Option<CancelFlag>) -> Self {
         self.deadline = deadline;

@@ -68,7 +68,7 @@ fn operation(db: &Database) -> OperationDescriptor {
 /// Take `id`'s context as a command would, to hold it busy.
 fn hold(db: &Database, id: &TransactionId) -> CheckedOut {
     db.interactive
-        .check_out(id, &ActingContext::Trusted)
+        .check_out(id, &ActingContext::Trusted, None)
         .expect("hold the context")
 }
 
@@ -107,6 +107,118 @@ fn a_statement_waits_for_the_command_running_on_its_transaction() {
     });
     db.commit_transaction(id).expect("commit");
     assert_eq!(count(&db, "Queued"), 1);
+}
+
+/// How long a test waits for the shared database before it fails.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// Run `command` over a shared database while another command runs on its
+/// transaction: it waits for its turn with the database given back.
+fn queued_with_the_database_free<T: Send>(
+    command: impl FnOnce(&StatementCalls<'_>, TransactionId) -> Result<T, DatabaseError> + Send,
+) -> (Database, TransactionId, T, tempfile::TempDir) {
+    let (db, dir) = open();
+    let id = db.begin_transaction().expect("begin");
+    let running = hold(&db, &id);
+    let db = parking_lot::RwLock::new(db);
+    let done = std::thread::scope(|s| {
+        let next = s.spawn(|| command(&StatementCalls::sharing(&db, None), id));
+        until_waiting(&db.read(), &id, 1);
+        let free = db.try_write_for(PATIENCE).is_some();
+        // Before anything is asserted: the command is joined either way.
+        db.read()
+            .interactive
+            .check_in(&id, running.state, running.chain)
+            .expect("the running command is done");
+        let done = next.join().expect("join").expect("it has its turn");
+        assert!(free, "a command waiting for its turn holds the database");
+        done
+    });
+    (db.into_inner(), id, done, dir)
+}
+
+/// A statement behind another one of its transaction gives a shared database
+/// back until its turn, then runs.
+/// Bug prevented: the one before may itself be waiting to have the database
+/// again; behind a caller that needs it exclusively, the two waited for each
+/// other.
+#[test]
+fn a_statement_waiting_for_its_turn_leaves_the_database_free() {
+    let (db, id, _, _dir) = queued_with_the_database_free(|calls, id| {
+        calls.execute_in_transaction(
+            id,
+            "CREATE (:Queued {k: $k})",
+            Some(HashMap::from([(
+                "k".to_string(),
+                coordinode_core::graph::types::Value::Int(1),
+            )])),
+            &StatementOptions::default(),
+        )
+    });
+    db.commit_transaction(id).expect("commit");
+    assert_eq!(count(&db, "Queued"), 1);
+}
+
+/// So does a commit.
+#[test]
+fn a_commit_waiting_for_its_turn_leaves_the_database_free() {
+    let (db, id, _, _dir) = queued_with_the_database_free(|calls, id| {
+        calls.commit_transaction(id, &CommitOptions::default())
+    });
+    db.rollback_transaction(id)
+        .expect_err("the transaction is committed");
+}
+
+/// So does a rollback.
+#[test]
+fn a_rollback_waiting_for_its_turn_leaves_the_database_free() {
+    let (db, id, (), _dir) = queued_with_the_database_free(|calls, id| {
+        calls.rollback_transaction(id, &RollbackOptions::default())
+    });
+    assert!(matches!(
+        db.commit_transaction(id),
+        Err(DatabaseError::TransactionAborted {
+            end: TransactionEnd::RolledBack,
+            ..
+        })
+    ));
+}
+
+/// A command whose transaction ends while it waits for its turn over a shared
+/// database is told so and runs nothing.
+#[test]
+fn a_queued_command_is_told_its_transaction_ended() {
+    let (db, _dir) = open();
+    let id = db.begin_transaction().expect("begin");
+    let running = hold(&db, &id);
+    let db = parking_lot::RwLock::new(db);
+    let refused = std::thread::scope(|s| {
+        let next = s.spawn(|| {
+            StatementCalls::sharing(&db, None).execute_in_transaction(
+                id,
+                "CREATE (:Queued)",
+                None,
+                &StatementOptions::default(),
+            )
+        });
+        until_waiting(&db.read(), &id, 1);
+        db.read()
+            .interactive
+            .end(&id, TransactionEnd::StatementFailed);
+        next.join().expect("join").expect_err("nothing to run in")
+    });
+    drop(running);
+    assert!(
+        matches!(
+            refused,
+            DatabaseError::TransactionAborted {
+                end: TransactionEnd::StatementFailed,
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(count(&db.read(), "Queued"), 0);
 }
 
 /// Commands run in the order they reach the transaction, not in the order

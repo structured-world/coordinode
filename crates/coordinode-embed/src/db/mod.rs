@@ -72,6 +72,27 @@ impl ReadHold {
     }
 }
 
+/// Wait, within `budget` and by `until` when one is given, until an entry of
+/// the leader's `term` reached the apply here: a view chosen then holds what
+/// the leaders before it committed.
+fn await_term_applied(
+    engine: &StorageEngine,
+    term: u64,
+    budget: &coordinode_core::budget::QueryBudget,
+    until: Option<Instant>,
+) -> Result<(), DatabaseError> {
+    use coordinode_core::budget::BudgetStop;
+    let left = budget.time_left_nanos().map(Duration::from_nanos);
+    let budget_end = wait_end(left.unwrap_or(UNLIMITED_WAIT), left)?;
+    let until = until.map_or(budget_end, |until| until.min(budget_end));
+    let applied = engine.pending_commits().term_applied(term);
+    match wait_on_events(applied, Some(budget), until) {
+        WaitEnd::Ready => Ok(()),
+        WaitEnd::Cancelled => Err(DatabaseError::Budget(BudgetStop::Cancelled)),
+        WaitEnd::TimedOut => Err(DatabaseError::Budget(BudgetStop::Deadline)),
+    }
+}
+
 /// What admitting a statement needs to know before it runs
 /// ([`Database::statement_traits`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -341,10 +362,22 @@ enum TxnMode {
     /// back to the caller to re-park. Boxed so the enum stays small (the
     /// state is large; auto-commit is the common variant).
     Interactive(Box<coordinode_storage::engine::transaction::TransactionState>),
-    /// The rest of an auto-commit statement whose first step stopped: it
-    /// reads on the transaction, snapshot and pin the step took, and commits
-    /// as an auto-commit statement does.
+    /// The rest of a statement that stopped: it goes on with the transaction,
+    /// snapshot and pin it had, and commits only when that transaction is its
+    /// own.
     Rest(Box<RestState>),
+}
+
+impl TxnMode {
+    /// Whether the statement runs in an interactive transaction, which it
+    /// hands back instead of committing.
+    fn interactive(&self) -> bool {
+        match self {
+            Self::AutoCommit => false,
+            Self::Interactive(_) => true,
+            Self::Rest(rest) => rest.interactive,
+        }
+    }
 }
 
 /// What one run of a statement's plan came to.
@@ -363,10 +396,22 @@ enum Attempt {
     ),
     /// A first step stopped; the rest goes on from this.
     Stopped(Box<RestState>),
-    /// It proposed nothing and may run again once this member, leading, has
-    /// applied what the leaders before it committed. Only for a run that
-    /// [hands such a statement back](HandBack::UnappliedTerm).
-    UnappliedTerm,
+    /// It stopped before a wait its caller takes
+    /// ([`HandBack::Waits`]).
+    Waits(Box<StoppedAtWait>),
+    /// It proposed nothing and may run again once this member, leading in
+    /// this term, has applied what the leaders before it committed. Only for
+    /// a run that hands such a statement back ([`HandBack::UnappliedTerm`],
+    /// [`HandBack::Waits`]).
+    UnappliedTerm(u64),
+}
+
+/// A statement stopped before a wait: the wait, how it goes on after it, and
+/// how long it ran, in microseconds.
+struct StoppedAtWait {
+    wait: coordinode_query::executor::catalog_wait::CatalogWait,
+    goes_on: TxnMode,
+    ran_us: u64,
 }
 
 /// A statement's bound parameters by name; `None` when it has none.
@@ -384,6 +429,64 @@ enum HandBack<'h> {
     /// The parameters of a statement that must wait until this member has
     /// applied what the leaders before it committed: it proposed nothing.
     UnappliedTerm(&'h mut Option<Parameters>),
+    /// Every wait of a statement that may be long: the one above, and those
+    /// of a change of the catalog.
+    Waits {
+        /// What the statement's last wait ended with; `None` for its first
+        /// run.
+        ended: Option<coordinode_query::executor::catalog_wait::WaitEnded>,
+        slot: &'h mut Option<HandedBack>,
+    },
+}
+
+/// What a run given [`HandBack::Waits`] left to its caller.
+enum HandedBack {
+    /// The parameters of a statement to be admitted again, as
+    /// [`HandBack::UnappliedTerm`] leaves them.
+    UnappliedTerm(Parameters),
+    /// A statement that goes on after a wait.
+    Parked(Box<ParkedStatement>),
+}
+
+/// A statement stopped before a wait, to go on once it has ended.
+struct ParkedStatement {
+    wait: StatementWait,
+    rest: StatementRest,
+}
+
+/// What a parked statement waits for.
+enum StatementWait {
+    /// What its change of the catalog waits for.
+    Catalog(coordinode_query::executor::catalog_wait::CatalogWait),
+    /// This member applying what the leaders before `term` committed, for a
+    /// statement whose earlier wait fixed the end of all of them.
+    TermApplied {
+        engine: Arc<StorageEngine>,
+        term: u64,
+        until: Instant,
+    },
+}
+
+impl StatementWait {
+    /// Wait within `budget` and the statement's own end of its waits.
+    fn outwait(
+        self,
+        budget: &coordinode_core::budget::QueryBudget,
+    ) -> Result<coordinode_query::executor::catalog_wait::WaitEnded, DatabaseError> {
+        match self {
+            Self::Catalog(wait) => Ok(wait.outwait(budget)?),
+            Self::TermApplied {
+                engine,
+                term,
+                until,
+            } => {
+                await_term_applied(&engine, term, budget, Some(until))?;
+                Ok(coordinode_query::executor::catalog_wait::WaitEnded::Folded(
+                    until,
+                ))
+            }
+        }
+    }
 }
 
 /// What running a statement its caller admitted came to.
@@ -418,6 +521,10 @@ struct StatementRun<'r> {
     /// One that must wait for this member to apply the terms before its own
     /// goes back to its caller instead of waiting here.
     waits_at_caller: bool,
+    /// The waits of a change of the catalog go to its caller too.
+    catalog_waits_at_caller: bool,
+    /// What the last of those ended with.
+    ended: Option<coordinode_query::executor::catalog_wait::WaitEnded>,
 }
 
 /// The view one attempt of a statement reads.
@@ -435,23 +542,26 @@ struct StatementView {
 }
 
 /// Where the rest of a stopped statement goes on from: the scan its first
-/// step left, and the valid-time instant that step read at.
-type ResumedStep = (
-    Option<coordinode_query::executor::runner::SuspendedScan>,
-    i64,
-);
+/// step left, the valid-time instant it read at, and what it wrote.
+struct ResumedStep {
+    scan: Option<coordinode_query::executor::runner::SuspendedScan>,
+    valid_now: i64,
+    write_stats: WriteStats,
+}
 
-/// What the rest of a stopped statement reads on: what its first step took.
+/// What the rest of a stopped statement goes on with: what it had when it
+/// stopped.
 struct RestState {
+    /// The transaction is an interactive one, handed back uncommitted.
+    interactive: bool,
     state: coordinode_storage::engine::transaction::TransactionState,
     named_read_ts: Option<i64>,
     valid_now: i64,
     /// Held without a break from the first step to the end of the rest.
     retention_pin: Option<coordinode_storage::engine::coordinator::SnapshotPin>,
     scan: Option<coordinode_query::executor::runner::SuspendedScan>,
-    /// The plan before its parameters were bound, kept for the advisor.
-    advised: Option<planner::logical::LogicalPlan>,
-    /// How long the first step ran, counted into the statement's time.
+    write_stats: WriteStats,
+    /// How long it ran, in microseconds.
     ran_us: u64,
 }
 
@@ -460,7 +570,12 @@ struct RestState {
 /// snapshot, budget and slot-holding caller, from where the step stopped,
 /// through [`Database::run_rest`]; nothing it read is read again.
 pub struct StatementRest {
+    /// The plan that runs, its parameters bound.
     plan: planner::logical::LogicalPlan,
+    /// The plan before its parameters were bound, kept for the advisor.
+    advised: Option<planner::logical::LogicalPlan>,
+    /// How long the statement ran so far, counted into its time.
+    ran_before_us: u64,
     canonical: String,
     fingerprint: u64,
     build_wait: Option<Duration>,
@@ -468,7 +583,7 @@ pub struct StatementRest {
     /// The call site the statement is recorded at; `None` when not recorded.
     recorded: Option<Option<SourceContext>>,
     session: QuerySession,
-    rest: RestState,
+    goes_on: TxnMode,
 }
 
 impl std::fmt::Debug for StatementRest {
@@ -634,7 +749,7 @@ pub struct Database {
     /// Open interactive multi-statement transactions held by this member, and
     /// the leadership tenure they belong to. Ephemeral and never replicated:
     /// durability happens only at the commit.
-    interactive: interactive::Registry,
+    interactive: Arc<interactive::Registry>,
     /// Idle timeout for interactive transactions: an open
     /// transaction with no activity for this long is auto-rolled-back (it pins
     /// an MVCC snapshot + buffers memory). Set by the server from the
@@ -733,6 +848,11 @@ struct Statement<'q> {
     /// Where the statement's optimized form is kept when it is a point
     /// read through a B-tree index; `None` when it is not to be kept.
     point: Option<&'q PointSlot>,
+    /// The plan before its parameters were bound, of a statement going on
+    /// with them bound, kept for the advisor.
+    advised: Option<planner::logical::LogicalPlan>,
+    /// How long the statement ran before this run, in microseconds.
+    ran_before_us: u64,
 }
 
 /// The optimized form of a cached statement that reads through one B-tree
@@ -1917,7 +2037,9 @@ impl Database {
             // bound prevents unbounded growth on adversarial inputs
             // that produce a fresh query string per call.
             plan_cache: Arc::new(PlanCache::new(1024)),
-            interactive: interactive::Registry::new(Self::DEFAULT_INTERACTIVE_TXN_IDLE_TIMEOUT),
+            interactive: Arc::new(interactive::Registry::new(
+                Self::DEFAULT_INTERACTIVE_TXN_IDLE_TIMEOUT,
+            )),
             interactive_idle_timeout: Self::DEFAULT_INTERACTIVE_TXN_IDLE_TIMEOUT,
             autocommit_attempts: Self::DEFAULT_AUTOCOMMIT_ATTEMPTS,
             autocommit_backoff: Self::DEFAULT_AUTOCOMMIT_BACKOFF,
@@ -3435,7 +3557,9 @@ impl Database {
     /// [`Self::execute_cypher_shared_with`] for a caller that admitted the
     /// statement and can admit it again: where the statement would wait for
     /// this member to apply what the leaders before it committed, it goes
-    /// back with its parameters, so that wait keeps no database locked.
+    /// back with its parameters, so that wait keeps no database locked. A
+    /// change of the catalog takes its own waits here; a database shared
+    /// behind a lock is given back for them by [`StatementCalls::sharing`].
     ///
     /// # Errors
     ///
@@ -3450,19 +3574,7 @@ impl Database {
         AdmittedRun<CypherResult, Option<HashMap<String, coordinode_core::graph::types::Value>>>,
         DatabaseError,
     > {
-        let mut unapplied = None;
-        let result = self.shared_statement(
-            query,
-            params,
-            source,
-            options,
-            None,
-            HandBack::UnappliedTerm(&mut unapplied),
-        )?;
-        Ok(match unapplied {
-            Some(params) => AdmittedRun::AdmitAgain(params),
-            None => AdmittedRun::Done(result),
-        })
+        StatementCalls::on(self).execute_admitted(query, params, source, options)
     }
 
     /// [`Self::execute_cypher_shared_with`] run as a first step, for a caller
@@ -3506,15 +3618,35 @@ impl Database {
     ///
     /// As [`Self::execute_cypher_shared_with`].
     pub fn run_rest(&self, rest: StatementRest) -> Result<CypherResult, DatabaseError> {
+        self.go_on(rest, HandBack::Nothing)
+            .map(|(rows, write_stats, _)| CypherResult { rows, write_stats })
+    }
+
+    /// Run a stopped statement on, handing its caller what `hand_back` names.
+    #[allow(clippy::type_complexity)]
+    fn go_on(
+        &self,
+        rest: StatementRest,
+        hand_back: HandBack<'_>,
+    ) -> Result<
+        (
+            Vec<Row>,
+            WriteStats,
+            Option<coordinode_storage::engine::transaction::TransactionState>,
+        ),
+        DatabaseError,
+    > {
         let StatementRest {
             plan,
+            advised,
+            ran_before_us,
             canonical,
             fingerprint,
             build_wait,
             text_searches,
             recorded,
             session,
-            rest,
+            goes_on,
         } = rest;
         let advice = match &recorded {
             Some(source) => Advice::Record(source.as_ref()),
@@ -3529,16 +3661,17 @@ impl Database {
                 text_searches: text_searches.as_ref(),
                 optimized: true,
                 point: None,
+                advised,
+                ran_before_us,
             },
             advice,
             None,
             &session,
-            TxnMode::Rest(Box::new(rest)),
+            goes_on,
             &mut None,
             None,
-            HandBack::Nothing,
+            hand_back,
         )
-        .map(|(rows, write_stats, _)| CypherResult { rows, write_stats })
     }
 
     /// [`Self::execute_cypher_shared_with`], also returning the snapshot the
@@ -4053,6 +4186,8 @@ impl Database {
                 text_searches: cached.text_searches.as_ref(),
                 optimized,
                 point: cached.point.as_ref().filter(|_| !optimized),
+                advised: None,
+                ran_before_us: 0,
             },
             advice,
             params,
@@ -4081,10 +4216,10 @@ impl Database {
         advice: Advice<'_>,
         params: Option<std::collections::HashMap<String, coordinode_core::graph::types::Value>>,
         session: &QuerySession,
-        mut txn_mode: TxnMode,
+        txn_mode: TxnMode,
         scan_paging: &mut Option<ScanPaging>,
         read_hold: Option<&mut ReadHold>,
-        hand_back: HandBack<'_>,
+        mut hand_back: HandBack<'_>,
     ) -> Result<
         (
             Vec<Row>,
@@ -4103,6 +4238,8 @@ impl Database {
             text_searches,
             optimized,
             point,
+            mut advised,
+            ran_before_us,
         } = statement;
         let mut plan = if optimized {
             plan
@@ -4123,21 +4260,14 @@ impl Database {
         // Bind parameters: replace $name references with literal values,
         // once their vectors are checked. A recorded statement keeps the plan
         // before binding for the advisor, the one it runs with whatever
-        // values it is given; only then is the bound plan a copy.
-        let mut advised = None;
+        // values it is given; only then is the bound plan a copy. One that
+        // goes on has its parameters bound already.
         if let Some(ref p) = params {
             coordinode_query::executor::runner::check_parameters(p)?;
             if recorded.is_some() || kept.is_some() {
                 advised = Some(plan.clone());
             }
             plan.substitute_params(p);
-        }
-        // The rest of a stopped statement runs its bound plan: what the
-        // advisor keeps is the plan its first step kept.
-        let mut ran_before_us = 0;
-        if let TxnMode::Rest(rest) = &mut txn_mode {
-            advised = rest.advised.take();
-            ran_before_us = rest.ran_us;
         }
         #[cfg(feature = "stage-timing")]
         coordinode_storage::stage_timing::record("embed.plan", planning);
@@ -4150,7 +4280,7 @@ impl Database {
         let reexecutable = matches!(txn_mode, TxnMode::AutoCommit)
             && session.snapshot_read_ts.is_none()
             && scan_paging.is_none();
-        let interactive = matches!(txn_mode, TxnMode::Interactive(_));
+        let interactive = txn_mode.interactive();
         // Only an auto-commit statement whose rows go back whole runs as a
         // first step: a cursor page or a held snapshot carries on with its
         // caller.
@@ -4168,6 +4298,12 @@ impl Database {
                 session.read_concern.is_durable(),
             )?
         };
+        let (catalog_waits_at_caller, ended) = match &mut hand_back {
+            HandBack::Waits { ended, .. } => (true, ended.take()),
+            HandBack::Nothing | HandBack::FirstStep(_) | HandBack::UnappliedTerm(_) => {
+                (false, None)
+            }
+        };
         let run = StatementRun {
             plan: &plan,
             session,
@@ -4176,35 +4312,82 @@ impl Database {
             causal_after_ts,
             reexecutable,
             first_step,
-            waits_at_caller: matches!(hand_back, HandBack::UnappliedTerm(_)),
+            waits_at_caller: matches!(
+                hand_back,
+                HandBack::UnappliedTerm(_) | HandBack::Waits { .. }
+            ),
+            catalog_waits_at_caller,
+            ended,
         };
         let attempted = self.run_attempts(&run, txn_mode, scan_paging, read_hold)?;
+        // The end an earlier wait fixed for the waits still to come.
+        let waits_until = match run.ended {
+            Some(coordinode_query::executor::catalog_wait::WaitEnded::Folded(until)) => Some(until),
+            Some(coordinode_query::executor::catalog_wait::WaitEnded::Proved(_)) | None => None,
+        };
+        // The statement as it goes on: the plan bound here, recorded once,
+        // when it has run.
+        let going_on = |plan, advised, goes_on, ran_us: u64| StatementRest {
+            plan,
+            advised,
+            ran_before_us: ran_before_us + ran_us,
+            canonical: canonical.to_owned(),
+            fingerprint: fp,
+            build_wait: hinted_build_wait,
+            text_searches: text_searches.cloned(),
+            recorded: recorded.map(|source| source.cloned()),
+            session: session.clone(),
+            goes_on,
+        };
         let (results, write_stats, out_state, duration_us) = match attempted {
             Attempt::Ran(results, write_stats, out_state, duration_us) => {
                 // The rest of a stopped statement counts its first step's time.
                 (results, write_stats, out_state, duration_us + ran_before_us)
             }
-            Attempt::Stopped(mut rest) => {
-                // The rest runs the plan bound here and is recorded once, when
-                // it has run.
-                rest.advised = advised;
+            Attempt::Stopped(rest) => {
                 if let HandBack::FirstStep(slot) = hand_back {
-                    *slot = Some(Box::new(StatementRest {
+                    let ran_us = rest.ran_us;
+                    *slot = Some(Box::new(going_on(
                         plan,
-                        canonical: canonical.to_owned(),
-                        fingerprint: fp,
-                        build_wait: hinted_build_wait,
-                        text_searches: text_searches.cloned(),
-                        recorded: recorded.map(|source| source.cloned()),
-                        session: session.clone(),
-                        rest: *rest,
-                    }));
+                        advised,
+                        TxnMode::Rest(rest),
+                        ran_us,
+                    )));
                 }
                 return Ok((Vec::new(), WriteStats::default(), None));
             }
-            Attempt::UnappliedTerm => {
-                if let HandBack::UnappliedTerm(slot) = hand_back {
-                    *slot = Some(params);
+            Attempt::Waits(stopped) => {
+                if let HandBack::Waits { slot, .. } = hand_back {
+                    let StoppedAtWait {
+                        wait,
+                        goes_on,
+                        ran_us,
+                    } = *stopped;
+                    *slot = Some(HandedBack::Parked(Box::new(ParkedStatement {
+                        wait: StatementWait::Catalog(wait),
+                        rest: going_on(plan, advised, goes_on, ran_us),
+                    })));
+                }
+                return Ok((Vec::new(), WriteStats::default(), None));
+            }
+            Attempt::UnappliedTerm(term) => {
+                match (hand_back, waits_until) {
+                    (HandBack::UnappliedTerm(slot), _) => *slot = Some(params),
+                    // Admitted again, it would start its waits over.
+                    (HandBack::Waits { slot, .. }, Some(until)) => {
+                        *slot = Some(HandedBack::Parked(Box::new(ParkedStatement {
+                            wait: StatementWait::TermApplied {
+                                engine: Arc::clone(&self.engine),
+                                term,
+                                until,
+                            },
+                            rest: going_on(plan, advised, TxnMode::AutoCommit, 0),
+                        })));
+                    }
+                    (HandBack::Waits { slot, .. }, None) => {
+                        *slot = Some(HandedBack::UnappliedTerm(params));
+                    }
+                    (HandBack::Nothing | HandBack::FirstStep(_), _) => {}
                 }
                 return Ok((Vec::new(), WriteStats::default(), None));
             }
@@ -4322,25 +4505,6 @@ impl Database {
         }
     }
 
-    /// Wait, within `budget`, until an entry of the leader's `term` reached
-    /// the apply here: a view chosen then holds what the leaders before it
-    /// committed.
-    fn await_term_applied(
-        &self,
-        term: u64,
-        budget: &coordinode_core::budget::QueryBudget,
-    ) -> Result<(), DatabaseError> {
-        use coordinode_core::budget::BudgetStop;
-        let left = budget.time_left_nanos().map(Duration::from_nanos);
-        let until = wait_end(left.unwrap_or(UNLIMITED_WAIT), left)?;
-        let applied = self.engine.pending_commits().term_applied(term);
-        match wait_on_events(applied, Some(budget), until) {
-            WaitEnd::Ready => Ok(()),
-            WaitEnd::Cancelled => Err(DatabaseError::Budget(BudgetStop::Cancelled)),
-            WaitEnd::TimedOut => Err(DatabaseError::Budget(BudgetStop::Deadline)),
-        }
-    }
-
     /// Run the statement, again while it is refused at commit for contention
     /// and may run again, until it ran, stopped or failed.
     ///
@@ -4380,15 +4544,15 @@ impl Database {
                     backoff *= 2;
                     attempt += 1;
                 }
-                Ok(ControlFlow::Continue(_)) if run.waits_at_caller => {
-                    return Ok(Attempt::UnappliedTerm);
+                Ok(ControlFlow::Continue(term)) if run.waits_at_caller => {
+                    return Ok(Attempt::UnappliedTerm(term));
                 }
                 Ok(ControlFlow::Continue(term)) => {
                     tracing::debug!(
                         term,
                         "auto-commit statement runs again once the leader's term applies here"
                     );
-                    self.await_term_applied(term, &run.session.budget)?;
+                    await_term_applied(&self.engine, term, &run.session.budget, None)?;
                 }
                 Ok(ControlFlow::Break(attempt)) => return Ok(attempt),
                 Err(e) => return Err(e),
@@ -4583,11 +4747,16 @@ impl Database {
                     state,
                     scan,
                     valid_now,
+                    write_stats,
                     ..
                 } = *rest;
                 (
                     Transaction::resume(&self.engine, Some(&self.oracle), state),
-                    Some((scan, valid_now)),
+                    Some(ResumedStep {
+                        scan,
+                        valid_now,
+                        write_stats,
+                    }),
                 )
             }
             TxnMode::AutoCommit => {
@@ -4690,12 +4859,20 @@ impl Database {
         };
         // An interactive statement runs without committing and hands its
         // transaction back.
-        let interactive = matches!(txn_mode, TxnMode::Interactive(_));
+        let interactive = txn_mode.interactive();
         let (txn, resumed) = self.open_transaction(txn_mode, run, read_ts, term);
         // Every commit of the statement acts for the transaction's
         // principal, its catalog changes and DDL entries included.
         let actor = txn.actor().cloned();
-        self.admit_statement(&plan.root, actor.as_ref())?;
+        // A change made before its wait has only its answer left.
+        if !matches!(
+            run.ended,
+            Some(coordinode_query::executor::catalog_wait::WaitEnded::Proved(
+                _
+            ))
+        ) {
+            self.admit_statement(&plan.root, actor.as_ref())?;
+        }
         // The statement's view of the field dictionary: every binding
         // applied before it started, refreshed here when one has landed
         // since (a registration, a replica apply, a replay, a snapshot).
@@ -4708,14 +4885,20 @@ impl Database {
         // the cursor's first page, the time its snapshot was pinned at, so
         // pages read one timeline projection however long the client takes.
         let valid_now = match (&resumed, scan_paging.as_ref(), session.snapshot_read_ts) {
-            (Some((_, now)), _, _) => *now,
+            (Some(step), _, _) => step.valid_now,
             (None, Some(_), Some(pinned)) => i64::try_from(pinned).unwrap_or(i64::MAX),
             _ => coordinode_query::executor::runner::wall_clock_us(),
         };
-        let step = match resumed {
-            Some((scan, _)) => coordinode_query::executor::runner::StatementStep::Rest(scan),
-            None if run.first_step => coordinode_query::executor::runner::StatementStep::First,
-            None => coordinode_query::executor::runner::StatementStep::Whole,
+        use coordinode_query::executor::runner::StatementStep;
+        let (scan, write_stats) = match resumed {
+            Some(step) => (Some(step.scan), step.write_stats),
+            None => (None, WriteStats::default()),
+        };
+        let step = match scan {
+            _ if run.catalog_waits_at_caller => StatementStep::WaitsAtCaller(run.ended.clone()),
+            Some(scan) => StatementStep::Rest(scan),
+            None if run.first_step => StatementStep::First,
+            None => StatementStep::Whole,
         };
         // The names and labels the statement's writes need first are
         // registered acting for its principal: a registration lives apart
@@ -4736,7 +4919,7 @@ impl Database {
             scan_row_cap: None,
             bound_scans: Vec::new(),
             operations: self.operations.as_deref(),
-            transactions: Some(&self.interactive),
+            transactions: Some(self.interactive.as_ref()),
             adaptive: self.adaptive_config.clone(),
             dedup_varlen_targets: None,
             snapshot_ts: named_read_ts,
@@ -4745,7 +4928,7 @@ impl Database {
             snapshot_pin: None,
             history_at: None,
             warnings: Vec::new(),
-            write_stats: WriteStats::default(),
+            write_stats,
             key_claims: Default::default(),
             text_index: None,
             text_index_registry: Some(&self.text_index_registry),
@@ -4830,25 +5013,57 @@ impl Database {
             execute(plan, &mut ctx)
         };
         let results = match ran {
-            // A first step stopped before work it does not bound: its
-            // transaction, pin and the read it left go on in the rest,
-            // nothing of it read again. A read writes nothing to commit.
             Err(ExecutionError::Suspended) => {
-                let scan = match std::mem::take(&mut ctx.step) {
-                    coordinode_query::executor::runner::StatementStep::Stopped(scan) => scan,
-                    _ => None,
+                use coordinode_query::executor::catalog_wait::CatalogWait;
+                let ran_us = start.elapsed().as_micros() as u64;
+                let (scan, wait) = match std::mem::take(&mut ctx.step) {
+                    StatementStep::Stopped(scan) => (scan, None),
+                    StatementStep::Waits(wait) => (None, Some(wait)),
+                    _ => (None, None),
                 };
+                // A change not made yet is made again from its beginning: a
+                // statement of its own leaves neither its transaction nor
+                // its pin behind, one of an interactive transaction that
+                // transaction alone.
+                if let Some(wait @ CatalogWait::Fold(_)) = wait {
+                    let goes_on = if interactive {
+                        TxnMode::Interactive(Box::new(ctx.txn.take_state()))
+                    } else {
+                        TxnMode::AutoCommit
+                    };
+                    return Ok(ControlFlow::Break(Attempt::Waits(Box::new(
+                        StoppedAtWait {
+                            wait,
+                            goes_on,
+                            ran_us,
+                        },
+                    ))));
+                }
+                // A first step stopped before work it does not bound, or a
+                // change waits for its proof: the transaction, the pin and
+                // the read it left go on in the rest, nothing of it read or
+                // made again.
+                let write_stats = std::mem::take(&mut ctx.write_stats);
                 let state = ctx.txn.take_state();
                 drop(ctx);
-                return Ok(ControlFlow::Break(Attempt::Stopped(Box::new(RestState {
+                let rest = Box::new(RestState {
+                    interactive,
                     state,
                     named_read_ts,
                     valid_now,
                     retention_pin: retention_hold,
                     scan,
-                    advised: None,
-                    ran_us: start.elapsed().as_micros() as u64,
-                }))));
+                    write_stats,
+                    ran_us,
+                });
+                return Ok(ControlFlow::Break(match wait {
+                    Some(wait) => Attempt::Waits(Box::new(StoppedAtWait {
+                        wait,
+                        goes_on: TxnMode::Rest(rest),
+                        ran_us,
+                    })),
+                    None => Attempt::Stopped(rest),
+                }));
             }
             // Only while the term is still to apply: an attempt it overtook
             // is refused as any contention, and runs again under that limit.
@@ -6191,6 +6406,7 @@ mod projection;
 mod readiness_wait_tests;
 mod schema_calls;
 mod state_cut;
+mod statement_calls;
 #[cfg(feature = "tenancy")]
 pub use access::{CatalogScope, DeploymentAdmin, GrantView, RoleView};
 pub use after_commit::{AfterCommitDispatchReport, TriggerDispatchConfig};
@@ -6238,6 +6454,7 @@ pub use package::{
 pub use projection::{ProjectionProgress, ProjectionTransaction};
 pub use schema_calls::{LentFor, SchemaCalls};
 pub use state_cut::{CutBatch, CutHistory, CutPage, CutResume, CutRows, CutScope, StateCut};
+pub use statement_calls::StatementCalls;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

@@ -134,7 +134,7 @@ impl CommandExecutor for ServerCommandExecutor {
         deadline: Option<Instant>,
     ) -> Result<CommitReceipt, DatabaseError> {
         executor::commit(
-            &self.bound(&commit.namespace)?.database().read(),
+            self.bound(&commit.namespace)?.database(),
             commit,
             cancel,
             deadline,
@@ -151,10 +151,7 @@ impl CommandExecutor for ServerCommandExecutor {
     }
 
     fn rollback(&self, rollback: RoutedRollback) -> Result<(), DatabaseError> {
-        executor::rollback(
-            &self.bound(&rollback.namespace)?.database().read(),
-            rollback,
-        )
+        executor::rollback(self.bound(&rollback.namespace)?.database(), rollback)
     }
 
     fn publish_schema(

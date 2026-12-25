@@ -16,6 +16,7 @@
 //! told no such transaction is known, as the new leader tells it.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use coordinode_core::operations::{TransactionSnapshot, TransactionsView};
@@ -27,7 +28,10 @@ use coordinode_core::txn::write_concern::WriteConcern;
 use coordinode_storage::engine::transaction::TransactionState;
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
-use super::{Database, DatabaseError, QuerySession, Row, StatementOptions, TxnMode};
+use super::{
+    Database, DatabaseError, HandBack, HandedBack, ParkedStatement, QuerySession, Row,
+    StatementCalls, StatementOptions, TxnMode,
+};
 use crate::operation::{IntentDigest, OperationDescriptor};
 
 /// IDs of transactions that ended on this leader before their commit, kept
@@ -206,6 +210,28 @@ struct Tenure {
     leader: Option<u64>,
 }
 
+/// The open contexts, locked.
+type ContextsLocked<'a> = MutexGuard<'a, HashMap<TransactionId, Context>>;
+
+/// How a command finds its transaction when it comes.
+pub(super) enum Arrival<T> {
+    /// Its turn is due.
+    Due(T),
+    /// Commands before it are not finished; it holds this turn.
+    Queued(u64),
+}
+
+/// How a statement waits for its turn.
+#[derive(Clone, Copy)]
+pub(super) enum TurnWait {
+    /// Where it runs.
+    Here,
+    /// Not at all: it is queued for its caller to wait.
+    AtCaller,
+    /// Its caller waited for this turn.
+    Handed(u64),
+}
+
 /// The open transactions of a database, on the leader that holds them.
 pub(crate) struct Registry {
     contexts: Mutex<HashMap<TransactionId, Context>>,
@@ -320,32 +346,47 @@ impl Registry {
         self.end_locked(&mut contexts, id, end);
     }
 
-    /// Wait for the turn of a command for `id` acting for `actor`, in the
-    /// order commands reach the context: the command is handed the next
-    /// turn and runs once every command before it has finished. A context of
-    /// another actor is refused as if it did not exist: an ID grants nothing
-    /// by itself. Returns with the context lock held and the command's turn
-    /// due.
+    /// Hand a command for `id` acting for `actor` the next turn, in the order
+    /// commands reach the context. A context of another actor is refused as
+    /// if it did not exist: an ID grants nothing by itself. Returns with the
+    /// context lock held, the turn, and whether it is due.
+    fn arrive<'a>(
+        &'a self,
+        id: &TransactionId,
+        actor: &ActingContext,
+    ) -> Result<(ContextsLocked<'a>, u64, bool), DatabaseError> {
+        let mut contexts = self.contexts.lock();
+        let Some(context) = contexts
+            .get_mut(id)
+            .filter(|context| context.actor == *actor)
+        else {
+            drop(contexts);
+            return Err(self.missing(id));
+        };
+        if context.pending() > MAILBOX {
+            return Err(DatabaseError::TransactionBusy(*id));
+        }
+        let turn = context.next_turn;
+        context.next_turn += 1;
+        let due = context.serving == turn && context.state.is_some();
+        Ok((contexts, turn, due))
+    }
+
+    /// Wait for the turn of a command, the one it was `handed` or, for one
+    /// that has just come, the next: it runs once every command before it has
+    /// finished. Returns with the context lock held and the turn due.
     fn await_turn<'a>(
         &'a self,
         id: &TransactionId,
         actor: &ActingContext,
-    ) -> Result<MutexGuard<'a, HashMap<TransactionId, Context>>, DatabaseError> {
-        let mut contexts = self.contexts.lock();
-        let turn = {
-            let Some(context) = contexts
-                .get_mut(id)
-                .filter(|context| context.actor == *actor)
-            else {
-                drop(contexts);
-                return Err(self.missing(id));
-            };
-            if context.pending() > MAILBOX {
-                return Err(DatabaseError::TransactionBusy(*id));
+        handed: Option<u64>,
+    ) -> Result<ContextsLocked<'a>, DatabaseError> {
+        let (mut contexts, turn) = match handed {
+            Some(turn) => (self.contexts.lock(), turn),
+            None => {
+                let (contexts, turn, _) = self.arrive(id, actor)?;
+                (contexts, turn)
             }
-            let turn = context.next_turn;
-            context.next_turn += 1;
-            turn
         };
         loop {
             match contexts.get(id) {
@@ -361,14 +402,63 @@ impl Registry {
         }
     }
 
+    /// Hand a command its turn without waiting for it.
+    pub(super) fn queue(
+        &self,
+        id: &TransactionId,
+        actor: &ActingContext,
+    ) -> Result<Arrival<u64>, DatabaseError> {
+        let (_contexts, turn, due) = self.arrive(id, actor)?;
+        Ok(if due {
+            Arrival::Due(turn)
+        } else {
+            Arrival::Queued(turn)
+        })
+    }
+
+    /// Wait until the `turn` handed to a command of `id` is due; the turn, or
+    /// `None` when the transaction ended first. A due turn stays the
+    /// command's until it runs, so it must.
+    pub(super) fn await_queued(
+        &self,
+        id: &TransactionId,
+        actor: &ActingContext,
+        turn: u64,
+    ) -> Option<u64> {
+        self.await_turn(id, actor, Some(turn)).ok().map(|_| turn)
+    }
+
     /// Take `id`'s context for one command acting for `actor`, once it is
-    /// the command's turn.
+    /// the command's turn, the one it was `handed` if any.
     fn check_out(
         &self,
         id: &TransactionId,
         actor: &ActingContext,
+        handed: Option<u64>,
     ) -> Result<CheckedOut, DatabaseError> {
-        let mut contexts = self.await_turn(id, actor)?;
+        let mut contexts = self.await_turn(id, actor, handed)?;
+        Self::take_out(&mut contexts, id)
+    }
+
+    /// [`Self::check_out`] for a command that has just come, queued instead of
+    /// waiting when its turn is not due.
+    fn check_out_or_queue(
+        &self,
+        id: &TransactionId,
+        actor: &ActingContext,
+    ) -> Result<Arrival<CheckedOut>, DatabaseError> {
+        let (mut contexts, turn, due) = self.arrive(id, actor)?;
+        if !due {
+            return Ok(Arrival::Queued(turn));
+        }
+        Self::take_out(&mut contexts, id).map(Arrival::Due)
+    }
+
+    /// Take `id`'s context for the command whose turn is due.
+    fn take_out(
+        contexts: &mut ContextsLocked<'_>,
+        id: &TransactionId,
+    ) -> Result<CheckedOut, DatabaseError> {
         let context = contexts
             .get_mut(id)
             .ok_or_else(|| DatabaseError::Other("transaction context vanished".into()))?;
@@ -409,6 +499,66 @@ impl Registry {
         Ok(())
     }
 
+    /// Refuse a commit of `actor` naming an operation other than the one its
+    /// transaction was begun under.
+    pub(super) fn check_operation(
+        &self,
+        id: &TransactionId,
+        actor: &ActingContext,
+        named: Option<&OperationDescriptor>,
+    ) -> Result<(), DatabaseError> {
+        let Some(named) = named else {
+            return Ok(());
+        };
+        let started = self
+            .contexts
+            .lock()
+            .get(id)
+            .filter(|context| context.actor == *actor)
+            .and_then(|context| context.operation);
+        if started.is_some_and(|started| started != *named) {
+            return Err(DatabaseError::OperationDiffers(*id));
+        }
+        Ok(())
+    }
+
+    /// End a statement of `id` that answered `rows`: its transaction goes
+    /// back in `state`, with `chain` the statements it has run now, unless it
+    /// buffers more than `max_bytes`, which ends it.
+    fn finish_statement(
+        &self,
+        id: TransactionId,
+        chain: IntentDigest,
+        max_bytes: usize,
+        rows: Vec<Row>,
+        state: Option<TransactionState>,
+    ) -> Result<Vec<Row>, DatabaseError> {
+        let Some(mut state) = state else {
+            self.end(&id, TransactionEnd::StatementFailed);
+            return Ok(rows);
+        };
+        // What it protected stays protected; the next statement reads for
+        // update only when it says so.
+        state.read_for_update(false);
+        // Cap buffered (uncommitted) memory: a client that keeps writing
+        // without committing must not grow leader memory unbounded.
+        let buffered = state.buffered_bytes();
+        if buffered > max_bytes {
+            self.end(&id, TransactionEnd::StatementFailed);
+            // usize is at most 64 bits on every supported target.
+            return Err(DatabaseError::TransactionTooLarge {
+                id,
+                buffered: buffered as u64,
+                limit: max_bytes as u64,
+            });
+        }
+        // Done: the context goes back and the next command may run. Whether
+        // its answer reaches the client is the client's to know: one that
+        // has not got it whole does not continue the transaction.
+        self.check_in(&id, state, chain)?;
+        Ok(rows)
+    }
+
     /// Remove `id`'s context for `actor` to finish it, once every command
     /// that reached it before has finished. A rollback records why the
     /// transaction ended. `None` when no context of `actor` is held under
@@ -417,9 +567,10 @@ impl Registry {
         &self,
         id: &TransactionId,
         actor: &ActingContext,
+        handed: Option<u64>,
         rollback: Option<TransactionEnd>,
     ) -> Result<Option<Finished>, DatabaseError> {
-        let mut contexts = match self.await_turn(id, actor) {
+        let mut contexts = match self.await_turn(id, actor, handed) {
             Ok(contexts) => contexts,
             Err(
                 DatabaseError::UnknownTransaction(_) | DatabaseError::TransactionAborted { .. },
@@ -531,6 +682,48 @@ struct CheckedOut {
     write_concern: WriteConcern,
 }
 
+/// What the first step of a statement of a transaction came to.
+pub(super) enum StatementInTransaction {
+    /// It ran; the transaction is back.
+    Ran(Vec<Row>),
+    /// Commands before it are not finished: nothing of it ran, and it holds
+    /// this turn. Only for [`TurnWait::AtCaller`].
+    Queued(Arc<Registry>, u64),
+    /// It waits, its transaction still taken for it.
+    Parked {
+        parked: Box<ParkedStatement>,
+        taken: TakenTransaction,
+    },
+}
+
+/// A transaction taken for a statement, until the statement ends.
+pub(super) struct TakenTransaction {
+    registry: Arc<Registry>,
+    id: TransactionId,
+    /// The statements it has run once this one has.
+    chain: IntentDigest,
+    /// How much it may buffer.
+    max_bytes: usize,
+}
+
+impl TakenTransaction {
+    /// End it for `failed`, its statement's failure.
+    pub(super) fn fail(self, failed: DatabaseError) -> DatabaseError {
+        self.registry.end(&self.id, TransactionEnd::StatementFailed);
+        failed
+    }
+
+    /// Put it back in `state` after its statement answered `rows`.
+    pub(super) fn finish(
+        self,
+        rows: Vec<Row>,
+        state: Option<TransactionState>,
+    ) -> Result<Vec<Row>, DatabaseError> {
+        self.registry
+            .finish_statement(self.id, self.chain, self.max_bytes, rows, state)
+    }
+}
+
 /// A context removed to commit it.
 struct Finished {
     state: TransactionState,
@@ -540,7 +733,7 @@ struct Finished {
 }
 
 /// The host's own access: an embedding host is its own trust boundary.
-fn host_actor(actor: Option<&ActingContext>) -> ActingContext {
+pub(super) fn host_actor(actor: Option<&ActingContext>) -> ActingContext {
     actor.cloned().unwrap_or(ActingContext::Trusted)
 }
 
@@ -577,7 +770,7 @@ impl Database {
 
     /// The open transactions this database holds, for introspection.
     pub fn transactions_view(&self) -> &dyn TransactionsView {
-        &self.interactive
+        self.interactive.as_ref()
     }
 
     /// Whether this database holds an open interactive transaction, which
@@ -805,7 +998,7 @@ impl Database {
         ) -> Result<R, DatabaseError>,
     ) -> Result<R, DatabaseError> {
         let actor = host_actor(None);
-        let checked = self.interactive.check_out(&id, &actor)?;
+        let checked = self.interactive.check_out(&id, &actor, None)?;
         let mut txn = coordinode_storage::engine::transaction::Transaction::resume(
             &self.engine,
             Some(&self.oracle),
@@ -850,10 +1043,35 @@ impl Database {
         params: Option<HashMap<String, coordinode_core::graph::types::Value>>,
         options: &StatementOptions,
     ) -> Result<Vec<Row>, DatabaseError> {
+        StatementCalls::on(self).execute_in_transaction(id, query, params, options)
+    }
+
+    /// Run the statement up to its end or its first wait. `params` are taken
+    /// when it runs.
+    pub(super) fn start_in_transaction(
+        &self,
+        id: TransactionId,
+        turn: TurnWait,
+        query: &str,
+        params: &mut Option<HashMap<String, coordinode_core::graph::types::Value>>,
+        options: &StatementOptions,
+    ) -> Result<StatementInTransaction, DatabaseError> {
         let actor = host_actor(options.actor.as_ref());
-        let params = params.filter(|p| !p.is_empty());
+        let checked = match turn {
+            TurnWait::Here => self.interactive.check_out(&id, &actor, None)?,
+            TurnWait::Handed(turn) => self.interactive.check_out(&id, &actor, Some(turn))?,
+            TurnWait::AtCaller => match self.interactive.check_out_or_queue(&id, &actor)? {
+                Arrival::Due(checked) => checked,
+                Arrival::Queued(turn) => {
+                    return Ok(StatementInTransaction::Queued(
+                        Arc::clone(&self.interactive),
+                        turn,
+                    ));
+                }
+            },
+        };
+        let params = params.take().filter(|p| !p.is_empty());
         let intent = crate::operation::statement_intent(query, params.as_ref());
-        let checked = self.interactive.check_out(&id, &actor)?;
         let failed = |e: DatabaseError| {
             self.interactive.end(&id, TransactionEnd::StatementFailed);
             e
@@ -877,39 +1095,41 @@ impl Database {
         let chain = crate::operation::chain_intent(&checked.chain, &intent);
         let mut state = checked.state;
         state.read_for_update(options.for_update);
+        let mut left = None;
         let (rows, _stats, out_state) = self
-            .execute_cypher_impl(
+            .execute_cypher_held(
                 query,
                 super::Advice::Record(None),
                 params,
                 &session,
                 TxnMode::Interactive(Box::new(state)),
                 &mut None,
+                None,
+                HandBack::Waits {
+                    ended: None,
+                    slot: &mut left,
+                },
             )
             .map_err(failed)?;
-        let Some(mut state) = out_state else {
-            self.interactive.end(&id, TransactionEnd::StatementFailed);
-            return Ok(rows);
-        };
-        // What it protected stays protected; the next statement reads for
-        // update only when it says so.
-        state.read_for_update(false);
-        // Cap buffered (uncommitted) memory: a client that keeps writing
-        // without committing must not grow leader memory unbounded.
-        let buffered = state.buffered_bytes();
-        if buffered > self.max_interactive_txn_bytes {
-            // usize is at most 64 bits on every supported target.
-            return Err(failed(DatabaseError::TransactionTooLarge {
-                id,
-                buffered: buffered as u64,
-                limit: self.max_interactive_txn_bytes as u64,
-            }));
+        match left {
+            None => self
+                .interactive
+                .finish_statement(id, chain, self.max_interactive_txn_bytes, rows, out_state)
+                .map(StatementInTransaction::Ran),
+            Some(HandedBack::Parked(parked)) => Ok(StatementInTransaction::Parked {
+                parked,
+                taken: TakenTransaction {
+                    registry: Arc::clone(&self.interactive),
+                    id,
+                    chain,
+                    max_bytes: self.max_interactive_txn_bytes,
+                },
+            }),
+            // Only a statement that commits itself is admitted again.
+            Some(HandedBack::UnappliedTerm(_)) => Err(failed(DatabaseError::Other(
+                "a statement of a transaction was handed back to be admitted".into(),
+            ))),
         }
-        // Done: the context goes back and the next command may run. Whether
-        // its answer reaches the client is the client's to know: one that
-        // has not got it whole does not continue the transaction.
-        self.interactive.check_in(&id, state, chain)?;
-        Ok(rows)
     }
 
     /// Commit an interactive transaction: validate the accumulated write
@@ -967,25 +1187,27 @@ impl Database {
         id: TransactionId,
         options: &CommitOptions<'_>,
     ) -> Result<coordinode_core::txn::transaction::CommitReceipt, DatabaseError> {
+        self.interactive
+            .check_operation(&id, &host_actor(options.actor), options.operation)?;
         // The command's time counts from its call, the wait for its turn
         // behind earlier commands included.
         let until = options
             .deadline
             .and_then(|left| std::time::Instant::now().checked_add(left));
+        self.commit_at_turn(id, options, until, None)
+    }
+
+    /// Commit `id`, whose operation is checked, by `until`, at the turn it was
+    /// `handed` or, with none, at the next.
+    pub(super) fn commit_at_turn(
+        &self,
+        id: TransactionId,
+        options: &CommitOptions<'_>,
+        until: Option<Instant>,
+        handed: Option<u64>,
+    ) -> Result<coordinode_core::txn::transaction::CommitReceipt, DatabaseError> {
         let actor = host_actor(options.actor);
-        if let Some(named) = options.operation {
-            let started = self
-                .interactive
-                .contexts
-                .lock()
-                .get(&id)
-                .filter(|context| context.actor == actor)
-                .and_then(|context| context.operation);
-            if started.is_some_and(|started| started != *named) {
-                return Err(DatabaseError::OperationDiffers(id));
-            }
-        }
-        let Some(finished) = self.interactive.take(&id, &actor, None)? else {
+        let Some(finished) = self.interactive.take(&id, &actor, handed, None)? else {
             // A commit repeated after its reply was lost: the context is gone
             // with the attempt, and the operation's outcome is the answer.
             // The attempt's intent went with its buffer, so it is not
@@ -1232,9 +1454,20 @@ impl Database {
         id: TransactionId,
         options: &RollbackOptions<'_>,
     ) -> Result<(), DatabaseError> {
+        self.rollback_at_turn(id, options, None)
+    }
+
+    /// Roll `id` back at the turn it was `handed` or, with none, at the next.
+    pub(super) fn rollback_at_turn(
+        &self,
+        id: TransactionId,
+        options: &RollbackOptions<'_>,
+        handed: Option<u64>,
+    ) -> Result<(), DatabaseError> {
         match self.interactive.take(
             &id,
             &host_actor(options.actor),
+            handed,
             Some(TransactionEnd::RolledBack),
         )? {
             Some(_) => Ok(()),
@@ -1265,7 +1498,9 @@ impl Database {
     ) -> Result<(), DatabaseError> {
         let key = coordinode_core::graph::node::encode_node_key(self.shard_id, node_id);
         // Not a statement: it adds nothing to the chain.
-        let mut checked = self.interactive.check_out(&id, &ActingContext::Trusted)?;
+        let mut checked = self
+            .interactive
+            .check_out(&id, &ActingContext::Trusted, None)?;
         let stated = checked.state.expect_version(
             coordinode_storage::engine::partition::Partition::Node,
             &key,

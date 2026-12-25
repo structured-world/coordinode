@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use coordinode_core::graph::types::Value;
 use coordinode_embed::db::{AdmittedRun, CypherResult, FirstStep, StatementOptions, StatementRest};
-use coordinode_embed::{Database, DatabaseError};
+use coordinode_embed::{Database, DatabaseError, StatementCalls};
 use coordinode_query::advisor::source::SourceContext;
 use parking_lot::RwLock;
 
@@ -50,7 +50,8 @@ impl ReplicatedWriter {
     /// the database where every other client's statements would read it.
     ///
     /// A statement that must be admitted again comes back with its
-    /// parameters ([`Database::execute_admitted_cypher`]).
+    /// parameters. The database is given back for a wait of a change of the
+    /// catalog ([`StatementCalls::execute_admitted`]).
     pub(crate) fn execute(
         &self,
         query: &str,
@@ -58,8 +59,8 @@ impl ReplicatedWriter {
         source: Option<&SourceContext>,
         options: &StatementOptions,
     ) -> Result<AdmittedRun<CypherResult, Option<HashMap<String, Value>>>, DatabaseError> {
-        self.read_handle(options.deadline)?
-            .execute_admitted_cypher(query, params, source, options)
+        StatementCalls::sharing(&self.database, options.deadline)
+            .execute_admitted(query, params, source, options)
     }
 
     /// [`Self::execute`] as a first step

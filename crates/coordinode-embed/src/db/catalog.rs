@@ -496,6 +496,8 @@ impl Database {
                 text_searches: None,
                 optimized: false,
                 point: None,
+                advised: None,
+                ran_before_us: 0,
             },
             super::Advice::Record(None),
             None,

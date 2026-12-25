@@ -101,8 +101,11 @@ pub enum ExecutionError {
 
     /// A [first step](StatementStep::First) reached work it does not bound:
     /// it stopped there, and the context's [`StatementStep::Stopped`] holds
-    /// what the rest goes on from. Not an outcome: the caller runs the rest.
-    #[error("the statement's first step stopped before unbounded work")]
+    /// what the rest goes on from; or a statement whose
+    /// [caller takes its waits](StatementStep::WaitsAtCaller) reached one,
+    /// left in [`StatementStep::Waits`]. Not an outcome: the caller carries
+    /// the statement on.
+    #[error("the statement stopped for its caller to carry it on")]
     Suspended,
 
     /// An index cannot answer (its entries are not proved complete), and the
@@ -1384,6 +1387,14 @@ pub enum StatementStep {
     /// The rest of a statement a first step stopped, run whole: an index
     /// read the first step left goes on from it.
     Rest(Option<SuspendedScan>),
+    /// All of it but the waits of a change of the catalog, which its caller
+    /// takes with the database given back: before one the statement stops
+    /// with [`ExecutionError::Suspended`] and leaves it here
+    /// ([`Self::Waits`]). Holds what the last such wait ended with, `None`
+    /// before the first.
+    WaitsAtCaller(Option<super::catalog_wait::WaitEnded>),
+    /// The wait such a statement stopped before.
+    Waits(super::catalog_wait::CatalogWait),
 }
 
 /// An exact index read a first step left unfinished: the nodes it found and
@@ -3609,6 +3620,15 @@ impl<'a> ExecutionContext<'a> {
     /// Always [`ExecutionError::Suspended`].
     pub fn stop_first_step<T>(&mut self, scan: Option<SuspendedScan>) -> Result<T, ExecutionError> {
         self.step = StatementStep::Stopped(scan);
+        Err(ExecutionError::Suspended)
+    }
+
+    /// Stop the statement before `wait`, leaving it to the caller.
+    fn stop_before_wait<T>(
+        &mut self,
+        wait: super::catalog_wait::CatalogWait,
+    ) -> Result<T, ExecutionError> {
+        self.step = StatementStep::Waits(wait);
         Err(ExecutionError::Suspended)
     }
 
@@ -24676,7 +24696,9 @@ fn execute_alter_node_type_implies(
     implies: &[String],
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
-    use crate::index::{BuildError, IndexBuildOutcome};
+    use super::catalog_wait::{
+        CatalogWait, FoldWait, ImplicationChange, ProofWait, WaitEnded, implication_row,
+    };
     use coordinode_core::schema::definition::LabelCandidate;
     use coordinode_modality::{
         IndexStore as _, LabelCertificationRecord, LocalIndexStore, LocalSchemaStore,
@@ -24687,6 +24709,20 @@ fn execute_alter_node_type_implies(
             "changing what a type implies requires the engine's index builds".into(),
         )
     })?;
+    // Where the statement stands with its waits: which it takes here, or
+    // stops before for its caller, and what the last one ended with.
+    let (waits_at_caller, ended) = match std::mem::take(&mut ctx.step) {
+        StatementStep::WaitsAtCaller(ended) => (true, ended),
+        step => {
+            ctx.step = step;
+            (false, None)
+        }
+    };
+    let waits_end = match ended {
+        Some(WaitEnded::Proved(proved)) => return answer_proved_change(proved, ctx),
+        Some(WaitEnded::Folded(until)) => until,
+        None => builds.statement_deadline()?,
+    };
     let mut wanted: Vec<String> = Vec::with_capacity(implies.len());
     for implied in implies {
         if !wanted.contains(implied) {
@@ -24695,7 +24731,6 @@ fn execute_alter_node_type_implies(
     }
     // One end for all the statement waits for: the fold of an earlier change
     // it overlaps, then its own proof; no later than the statement's own.
-    let waits_end = builds.statement_deadline()?;
     let until = ctx
         .budget
         .time_left()
@@ -24705,8 +24740,6 @@ fn execute_alter_node_type_implies(
     for implied in &wanted {
         ctx.bind_label(implied)?;
     }
-    let implies_row =
-        |labels: &[String]| Value::Array(labels.iter().cloned().map(Value::String).collect());
     let engine = ctx.engine;
     // Everything the change rests on is read in the catalog transaction that
     // makes it, never at the statement's own view: that one may stand below
@@ -24777,13 +24810,13 @@ fn execute_alter_node_type_implies(
         });
         ctx.forget_label_schema(label);
         if let Some(current) = unchanged {
-            let mut row = Row::new();
-            row.insert("label".to_string(), Value::String(label.to_string()));
-            row.insert("implies".to_string(), implies_row(current.implies()));
-            row.insert("changed".to_string(), Value::Bool(false));
-            row.insert("operation".to_string(), Value::Null);
             ctx.sync_for_answer()?;
-            return Ok(vec![row]);
+            return Ok(vec![implication_row(
+                label.to_string(),
+                current.implies().to_vec(),
+                false,
+                Value::Null,
+            )]);
         }
         match (committed, staged) {
             (Ok(()), Some(staged)) => break staged,
@@ -24795,13 +24828,11 @@ fn execute_alter_node_type_implies(
             // Nothing of the attempt is left: its transaction ended with the
             // refusal, and the next one reads the catalog anew.
             (Err(refused), _) => {
-                if let Err(refused) =
-                    builds.outwait_fold(refused, until, Some(ctx.budget.cancelled()))
-                {
-                    // The statement's own end, when that ended the wait.
-                    ctx.budget.check()?;
-                    return Err(refused);
+                let wait = FoldWait::ending(refused, builds, until)?;
+                if waits_at_caller {
+                    return ctx.stop_before_wait(CatalogWait::Fold(wait));
                 }
+                wait.outwait(&ctx.budget)?;
             }
         }
     };
@@ -24819,42 +24850,31 @@ fn execute_alter_node_type_implies(
     builds
         .submit_certification(operation)
         .map_err(ExecutionError::Unsupported)?;
-    let outcome = builds.wait_until(operation, Some(until), None)?;
-    ctx.forget_label_schema(label);
-    let mut row = Row::new();
-    row.insert("label".to_string(), Value::String(label.to_string()));
-    row.insert("changed".to_string(), Value::Bool(true));
-    match outcome {
-        Some(IndexBuildOutcome::Published { .. }) => {
-            row.insert("implies".to_string(), implies_row(&wanted));
-            row.insert("operation".to_string(), Value::Null);
-        }
-        Some(IndexBuildOutcome::Failed(BuildError::Other(reason))) => {
-            return Err(ExecutionError::SchemaViolation(format!(
-                "cannot change what :{label} implies: {reason}"
-            )));
-        }
-        Some(IndexBuildOutcome::Failed(BuildError::IndexEntry(entry))) => {
-            return Err(coordinode_modality::StoreError::IndexEntry(entry).into());
-        }
-        Some(IndexBuildOutcome::Failed(BuildError::Budget(stop))) => {
-            return Err(ExecutionError::Budget(stop));
-        }
-        Some(IndexBuildOutcome::Failed(BuildError::Duplicate(v))) => return Err(v.into()),
-        Some(IndexBuildOutcome::Cancelled) => {
-            return Err(ExecutionError::CatalogRefused(format!(
-                "the change of what :{label} implies was cancelled"
-            )));
-        }
-        None => {
-            // Still being proved: the implication in force is the one before.
-            row.insert("implies".to_string(), implies_row(next.implies()));
-            row.insert(
-                "operation".to_string(),
-                Value::Int(operation_value(operation)),
-            );
-        }
+    let wait = ProofWait {
+        builds: builds.clone(),
+        until,
+        change: ImplicationChange {
+            label: label.to_string(),
+            wanted,
+            before: next.implies().to_vec(),
+            operation,
+        },
+    };
+    if waits_at_caller {
+        return ctx.stop_before_wait(CatalogWait::Proof(wait));
     }
+    let proved = wait.outwait(&ctx.budget)?;
+    answer_proved_change(proved, ctx)
+}
+
+/// The answer of a committed `ALTER NODE TYPE ... SET IMPLIES` whose wait for
+/// its proof has ended, as durable as the statement asked.
+fn answer_proved_change(
+    proved: super::catalog_wait::ProvedChange,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    ctx.forget_label_schema(proved.label());
+    let row = proved.row()?;
     ctx.sync_for_answer()?;
     Ok(vec![row])
 }
