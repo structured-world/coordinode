@@ -1162,16 +1162,7 @@ impl RaftNode {
             group: group.0,
             node: node_id,
         };
-        crate::storage::check_member(&engine, member).map_err(|e| match (&founding, e) {
-            // A joining node needs an empty store, and one that keeps another
-            // member's records is not: the join refusal names the fix (an
-            // empty data directory), which a new node id alone would not.
-            (Founding::Join, crate::storage::MemberCheckError::Another { held, member }) => {
-                tracing::warn!(%held, %member, "a joining node opened another member's store");
-                RaftNodeError::JoinWithLocalData
-            }
-            (_, e) => member_refused(e),
-        })?;
+        check_store_owner(&engine, member, &founding)?;
         let mut config = snap_config.raft_config(timing, preference);
         // Committed entries the disk lost are sent again by a leader when the
         // group has another voter to hold them; alone, nothing could.
@@ -4353,6 +4344,25 @@ impl RaftNodeError {
             None => Self::Init("the log could not be opened".to_owned()),
         }
     }
+}
+
+/// Refuse a store whose consensus records are not those of `member`, or
+/// cannot be read, before its log is opened.
+fn check_store_owner(
+    engine: &StorageEngine,
+    member: crate::storage::MemberBinding,
+    founding: &Founding,
+) -> Result<(), RaftNodeError> {
+    crate::storage::check_member(engine, member).map_err(|e| match (founding, e) {
+        // A joining node needs an empty store, and one that keeps another
+        // member's records is not: the join refusal names the fix (an
+        // empty data directory), which a new node id alone would not.
+        (Founding::Join, crate::storage::MemberCheckError::Another { held, member }) => {
+            tracing::warn!(%held, %member, "a joining node opened another member's store");
+            RaftNodeError::JoinWithLocalData
+        }
+        (_, e) => member_refused(e),
+    })
 }
 
 /// The refusal for a store whose consensus records are not this member's, or
