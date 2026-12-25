@@ -3026,10 +3026,14 @@ impl Database {
         hold: &mut Option<coordinode_storage::engine::coordinator::SnapshotPin>,
         durable: bool,
     ) -> Result<Timestamp, DatabaseError> {
-        let fresh = self.fresh_pinned_read_ts(hold, durable).as_raw();
-        let complete = self.complete_below(fresh, durable)?;
-        if complete == fresh {
-            return Ok(Timestamp::from_raw(fresh));
+        let ready = self.ready_pinned_read_ts(hold, durable);
+        // Standalone the ready view is complete already.
+        if self.engine.raft_fence().is_none() {
+            return Ok(ready);
+        }
+        let complete = self.complete_below(ready.as_raw(), durable)?;
+        if complete == ready.as_raw() {
+            return Ok(ready);
         }
         let Some(pin) = self.engine.pin_snapshot_at(complete) else {
             return Err(DatabaseError::OutsideRetention {
@@ -3078,19 +3082,28 @@ impl Database {
         Ok(floor.min(closed))
     }
 
-    fn fresh_pinned_read_ts(
+    /// The view of a read that names no time and no bound: the latest one no
+    /// commit in flight here can land under while it is read. It is taken as
+    /// it stands, with no wait, so it can be older than a commit already
+    /// acknowledged above one still in flight; a read that must hold such a
+    /// commit is bounded by it (`prepare_causal_read`).
+    ///
+    /// On a member applying a log, an entry stamped below the view can still
+    /// come: `aligned_pinned_read_ts` stops at the closed bound.
+    fn ready_pinned_read_ts(
         &self,
         hold: &mut Option<coordinode_storage::engine::coordinator::SnapshotPin>,
         durable: bool,
     ) -> Timestamp {
+        let pending = self.engine.pending_commits();
+        // The commits in flight this namespace can see: one confined to
+        // another adds nothing to the view.
+        let scope = self.engine.view_scope();
         let (seqno, pin) = self.engine.pin_new_snapshot(|| {
-            let fresh = self.oracle.next().as_raw();
             if durable {
-                // Below the commits in flight this namespace can see, not
-                // below one confined to another namespace.
-                self.engine.namespace_durable_view(fresh)
+                pending.durable_floor_in(scope, self.oracle.next().as_raw())
             } else {
-                fresh
+                pending.snapshot_floor_in(scope, || self.oracle.next().as_raw())
             }
         });
         *hold = pin;
@@ -4566,7 +4579,8 @@ impl Database {
     /// All reads use snapshot isolation at the view, and all writes are
     /// buffered and flushed atomically through the proposal pipeline at the
     /// commit timestamp. The read concern selects the snapshot:
-    /// - Local: the latest applied state, volatile writes included.
+    /// - Local: the latest state below every commit in flight here, volatile
+    ///   writes included.
     /// - Majority/Linearizable/Snapshot: the latest state a crash cannot take
     ///   back, below the oldest unsynced journal entry.
     /// - Snapshot with a timestamp: that timestamp, or refused as not ready
@@ -4616,7 +4630,7 @@ impl Database {
                 let read_ts = if aligned {
                     self.aligned_pinned_read_ts(&mut retention_pin, durable)?
                 } else {
-                    self.fresh_pinned_read_ts(&mut retention_pin, durable)
+                    self.ready_pinned_read_ts(&mut retention_pin, durable)
                 };
                 Ok(StatementView {
                     read_ts,
@@ -5892,7 +5906,7 @@ impl Database {
         };
         // Held until the transaction pins the view itself.
         let mut hold = None;
-        let view = self.fresh_pinned_read_ts(&mut hold, false);
+        let view = self.ready_pinned_read_ts(&mut hold, false);
         let read = coordinode_storage::engine::transaction::Transaction::new(
             &self.engine,
             Some(&self.oracle),
