@@ -4510,6 +4510,28 @@ impl Deployment {
         }))
     }
 
+    /// The repairs of `scope`'s trees begun before a cut of it is taken. One
+    /// running now could end before the cut's first page, which would then
+    /// read the installed copy with nothing to tell it by: no cut is taken
+    /// beside it. One beginning later is counted past these.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::CutNotReady`] while a tree of `scope` is under repair;
+    /// `scope` names no namespace.
+    fn repairs_before_cut(&self, scope: &crate::engine::fixed_cut::CutScope) -> StorageResult<u64> {
+        let (under, begun) = self.scope_repairs(scope)?;
+        if under {
+            return Err(StorageError::CutNotReady {
+                reason: format!(
+                    "a tree the {} rows are read from is under repair",
+                    scope.partition().name()
+                ),
+            });
+        }
+        Ok(begun)
+    }
+
     /// A tree under repair, if any is.
     pub(crate) fn any_under_repair(&self) -> Option<TreeId> {
         self.repairs.lock().under.iter().next().copied()
@@ -5001,7 +5023,7 @@ impl Deployment {
                 .map_err(|_| StorageError::Io("oplog journal mutex poisoned".into()))
         };
         let not_ready = |reason: String| StorageError::CutNotReady { reason };
-        let (_, repairs) = self.scope_repairs(&scope)?;
+        let repairs = self.repairs_before_cut(&scope)?;
         let first = journal()?.next_index();
         // Drawn after `first` from the clock every commit takes its timestamp
         // from, and pinned in the same step: above every journalled commit
@@ -5065,7 +5087,7 @@ impl Deployment {
         timeout: std::time::Duration,
     ) -> StorageResult<crate::engine::fixed_cut::FixedCut> {
         let not_ready = |reason: String| StorageError::CutNotReady { reason };
-        let (_, repairs) = self.scope_repairs(&scope)?;
+        let repairs = self.repairs_before_cut(&scope)?;
         // With no applies running nothing moves the closed bound: it is the
         // one the Schema tree records, read as a state machine opening over
         // the store reads it.
