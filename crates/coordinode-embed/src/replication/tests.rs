@@ -231,25 +231,54 @@ async fn a_member_reopened_before_its_log_closed_a_commit_shows_it() {
     db.shutdown().await.unwrap();
 }
 
+/// The `Round` nodes of `db`, by `k` with the id of each, in the view of
+/// [`read`].
+fn rounds(db: &ReplicatedDatabase, after_ts: Option<u64>) -> Vec<(i64, i64)> {
+    let query = "MATCH (r:Round) RETURN r.k AS k, id(r) AS id ORDER BY k";
+    read(db, query, after_ts)
+        .iter()
+        .map(|row| match (&row["k"], &row["id"]) {
+            (Value::Int(k), Value::Int(id)) => (*k, *id),
+            other => panic!("a round and its id: {other:?}"),
+        })
+        .collect()
+}
+
 /// A member that has shut down has let go of its store: the host reopens the
-/// same directory at once, every time, and finds what it wrote.
+/// same directory at once, every time, and finds what it wrote in the first
+/// read, before any new write.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_that_shut_down_has_released_its_store() {
     let dir = tempfile::tempdir().unwrap();
+    // The rounds written so far with their ids, and the last commit.
+    let mut kept: Vec<(i64, i64)> = Vec::new();
+    let mut last: Option<u64> = None;
     for round in 0..8 {
         let db = ReplicatedDatabase::open(&storage(dir.path()), MemberOptions::new(1), None)
             .await
             .unwrap_or_else(|e| panic!("round {round}: the store is still held: {e}"));
-        db.database()
-            .write()
-            .execute_cypher(&format!("CREATE (:Round {{k: {round}}})"))
-            .unwrap();
-        let rows = db
-            .database()
-            .write()
-            .execute_cypher("MATCH (r:Round) RETURN r")
-            .unwrap();
-        assert_eq!(rows.len(), round + 1, "round {round}");
+        let engine = &db.member.engine;
+        let reopened = format!(
+            "round {round}: reopened over the commit at {last:?}, applied through {:?}, settled \
+             view {:?}, closed bound {}",
+            engine.applied_commit_ceiling(),
+            engine.settled_view(),
+            engine.closure_frontier()
+        );
+        assert_eq!(rounds(&db, None), kept, "{reopened}");
+
+        let receipt = written(&db, &format!("CREATE (:Round {{k: {round}}})"));
+        let all = rounds(&db, Some(receipt));
+        let (new, earlier) = all.split_last().expect("the round just written");
+        assert_eq!(earlier, kept, "round {round}: the earlier rounds");
+        assert_eq!(new.0, round, "round {round}: the round just written");
+        assert!(
+            earlier.iter().all(|(_, id)| *id != new.1),
+            "round {round}: the id {} is handed out again",
+            new.1
+        );
+        kept = all;
+        last = Some(receipt);
         db.shutdown().await.unwrap();
     }
 }
