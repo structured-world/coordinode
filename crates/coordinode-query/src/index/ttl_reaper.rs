@@ -537,15 +537,14 @@ fn discover_ttl_targets(
     Ok(targets)
 }
 
-/// List all registered edge type names via the schema store. Versioned keys
-/// (`schema:edge_type:<name>:<version>`) dedup to one entry per name.
+/// List every relationship type the catalog knows, defined or not.
 ///
 /// Listed per page, after the page's view was taken: an edge of a type
 /// created since the pass began is one the page must find. Read at or after
 /// the view, the list holds every type the view can hold.
 fn list_edge_types(engine: &StorageEngine) -> Result<Vec<String>, String> {
     LocalSchemaStore::new(engine)
-        .list_edge_type_names_engine()
+        .list_edge_type_names()
         .map_err(|e| format!("edge type scan error: {e}"))
 }
 

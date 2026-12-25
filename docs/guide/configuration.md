@@ -1437,7 +1437,8 @@ type and every version of a temporal node under its own discriminator or
   restore may have written records, a different input is refused until then.
 - **A `json` or `binary` dump brings its schema.** Node types, edge types and
   indexes are declared in the target before the data. A target that already
-  declares one of them differently is refused before anything is written. A
+  declares one of them differently, or already stores edges that an edge type of
+  the dump does not fit, is refused before anything is written. A
   `cypher` dump is portable OpenCypher and holds nodes and edges only: declare
   its types and indexes in the target (`CREATE NODE TYPE ...`,
   `CREATE EDGE TYPE ...`, `CREATE INDEX ...`) before restoring it.

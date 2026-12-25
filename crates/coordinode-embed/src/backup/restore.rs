@@ -161,6 +161,8 @@ pub(crate) struct RestoreTarget<'a> {
     /// member, and a member that is not the leader refuses them.
     pub(crate) commit: &'a CommitWrites<'a>,
     pub(crate) fields: &'a dyn FieldRegistrar,
+    /// Registers the relationship types of the edges a text format writes.
+    pub(crate) names: &'a dyn coordinode_core::schema::names::GraphNameRegistrar,
     /// Take the node identifier sequences `(base, target]` through the log
     /// under the given token, while the granted ceiling is still `base`, so
     /// no allocator of the group issues them. `false` when another grant
@@ -325,6 +327,13 @@ pub(crate) fn run(
             // Its own records are in the store and its sequences are taken.
             break;
         }
+        // Not asked of a rerun: what it would meet are its own relationships.
+        if let Some(why) = checked.contradicted {
+            if recorded.is_some() {
+                forget_load()?;
+            }
+            return Err(RestoreError::SchemaMismatch(why));
+        }
         if checked.issued_count > 0 {
             if recorded.is_some() {
                 forget_load()?;
@@ -449,6 +458,9 @@ struct Survey {
     /// database then probes no key per node.
     holds_nodes: bool,
     manifest: Option<Manifest>,
+    /// Why a relationship type of the input does not fit the relationships
+    /// the target stores, the first one met.
+    contradicted: Option<String>,
 }
 
 impl Survey {
@@ -475,6 +487,7 @@ impl Survey {
             last_checked: None,
             holds_nodes,
             manifest: None,
+            contradicted: None,
         })
     }
 }
@@ -500,6 +513,8 @@ struct Load<'t, 'a> {
     staged: Option<Transaction<'a>>,
     /// Records staged in the batch.
     staged_records: usize,
+    /// The relationship types the write pass made known.
+    known_types: HashSet<String>,
 }
 
 impl<'t, 'a> Load<'t, 'a> {
@@ -510,6 +525,7 @@ impl<'t, 'a> Load<'t, 'a> {
             stats: RestoreStats::default(),
             staged: None,
             staged_records: 0,
+            known_types: HashSet::new(),
         }
     }
 
@@ -520,6 +536,7 @@ impl<'t, 'a> Load<'t, 'a> {
             stats: RestoreStats::default(),
             staged: None,
             staged_records: 0,
+            known_types: HashSet::new(),
         }
     }
 
@@ -604,6 +621,34 @@ impl<'t, 'a> Load<'t, 'a> {
         Ok(())
     }
 
+    /// Record that `schema` does not fit the relationships the target stores
+    /// under its type (survey pass): what identifies them and, when `rules`
+    /// says so, its property rules.
+    fn check_stored(
+        &mut self,
+        schema: &coordinode_core::schema::definition::EdgeTypeSchema,
+        rules: bool,
+    ) -> Result<(), RestoreError> {
+        use coordinode_storage::engine::claims::evaluate::{
+            definition_contradiction, identity_contradiction,
+        };
+        let engine = self.target.engine;
+        let Some(survey) = self.survey.as_mut() else {
+            return Ok(());
+        };
+        if survey.contradicted.is_none() {
+            let found = if rules {
+                definition_contradiction(engine, schema, None)
+            } else {
+                identity_contradiction(engine, schema, None)
+            };
+            survey.contradicted = found
+                .map_err(storage_error)?
+                .map(|why| format!("edge type '{}': {why}", schema.name));
+        }
+        Ok(())
+    }
+
     /// A node of a text format: checked in the survey, written in the write
     /// pass.
     fn node(
@@ -622,12 +667,21 @@ impl<'t, 'a> Load<'t, 'a> {
         }
     }
 
-    /// An edge: written in the write pass only.
+    /// An edge of `edge_type`: written in the write pass only, its type made
+    /// known first, as a statement writing one does.
     fn edge(
         &mut self,
+        edge_type: &str,
         write: impl FnOnce(&RestoreTarget<'a>, &mut Transaction<'a>) -> Result<(), RestoreError>,
     ) -> Result<(), RestoreError> {
         if self.writes() {
+            if !self.known_types.contains(edge_type) {
+                self.target
+                    .names
+                    .register_relationship_types(&[edge_type], None)
+                    .map_err(|e| RestoreError::Storage(e.to_string()))?;
+                self.known_types.insert(edge_type.to_owned());
+            }
             self.stage(write)?;
             self.stats.edges += 1;
         }
@@ -871,12 +925,16 @@ fn restore_schema_entry(
         }
         return Ok(());
     }
-    // An edge type's body, any revision of it; an empty one only marks that
-    // stored edges carry the name.
+    // An edge type's body, any revision of it; an empty one only names the
+    // type.
     if key.starts_with(EDGE_TYPE_SCHEMA_KEY_PREFIX) && !value.is_empty() {
         let schema = EdgeTypeSchema::from_msgpack(value)
             .map_err(|e| RestoreError::Deserialization(format!("edge type: {e}")))?;
         check_edge_type(&schema)?;
+        // Its rules were in force where the dump was made and a later
+        // revision may have relaxed them; what identifies its relationships
+        // is the same in every revision.
+        load.check_stored(&schema, false)?;
     }
     if load.writes() {
         load.stage(|_, txn| {
@@ -1043,7 +1101,7 @@ fn restore_json<R: BufRead>(
                     check_instance_key(edgeprop_instance_key_len(edge_type, suffix.len()))?;
                 }
                 let props = obj.get("properties").and_then(|v| v.as_object());
-                load.edge(|t, txn| {
+                load.edge(edge_type, |t, txn| {
                     write_edge_record(
                         t,
                         txn,
@@ -1134,7 +1192,10 @@ fn json_schema(
                     load.stage(|_, txn| schemas.save_edge_type_txn(txn, &schema).map_err(storage))?;
                     true
                 }
-                None => false,
+                None => {
+                    load.check_stored(&schema, true)?;
+                    false
+                }
             }
         }
         _ => {
@@ -1288,7 +1349,7 @@ fn restore_apoc_json<R: BufRead>(
                     continue;
                 }
                 let props = obj.get("properties").and_then(|v| v.as_object());
-                load.edge(|t, txn| {
+                load.edge(edge_type, |t, txn| {
                     write_edge_record(t, txn, source, target, edge_type, None, props)
                 })?;
             }
@@ -1597,7 +1658,7 @@ fn restore_cypher<R: BufRead>(
             if let Some(suffix) = &discriminator {
                 check_instance_key(edgeprop_instance_key_len(&edge_type, suffix.len()))?;
             }
-            load.edge(|t, txn| {
+            load.edge(&edge_type, |t, txn| {
                 write_edge(
                     t,
                     txn,
@@ -1973,7 +2034,9 @@ fn apply_apoc_unwind(
             let source = nested_id(row, "start")?;
             let target = nested_id(row, "end")?;
             let props = row.get("properties").and_then(|v| v.as_object());
-            load.edge(|t, txn| write_edge_record(t, txn, source, target, &edge_type, None, props))?;
+            load.edge(&edge_type, |t, txn| {
+                write_edge_record(t, txn, source, target, &edge_type, None, props)
+            })?;
         }
     } else {
         let labels = extract_create_labels(&rest)?;
@@ -2048,7 +2111,9 @@ fn apply_apoc_plain_rel(stmt: &str, load: &mut Load<'_, '_>) -> Result<(), Resto
     let edge_type = extract_reltype(create_part)?;
     let props = extract_rel_props(create_part)?;
     let (source, target) = (ids[0], ids[1]);
-    load.edge(|t, txn| write_edge_record(t, txn, source, target, &edge_type, None, props.as_ref()))
+    load.edge(&edge_type, |t, txn| {
+        write_edge_record(t, txn, source, target, &edge_type, None, props.as_ref())
+    })
 }
 
 /// Pull the relationship type out of a `-[var:`TYPE` {props}]->` pattern.
@@ -2668,7 +2733,9 @@ fn restore_hetio_json<R: BufRead>(
         } else {
             Some(&e.data)
         };
-        load.edge(|t, txn| write_edge_record(t, txn, src, tgt, &e.kind, None, props))?;
+        load.edge(&e.kind, |t, txn| {
+            write_edge_record(t, txn, src, tgt, &e.kind, None, props)
+        })?;
     }
     Ok(())
 }

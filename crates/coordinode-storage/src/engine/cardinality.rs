@@ -237,10 +237,20 @@ pub(crate) fn post_posting(
     Ok(plist)
 }
 
+/// The edge type a relationship record's key names. A name holds no ':'.
+fn edgeprop_type(key: &[u8]) -> Option<&str> {
+    let rest = key.strip_prefix(b"edgeprop:")?;
+    let end = rest.iter().position(|&b| b == b':')?;
+    core::str::from_utf8(&rest[..end]).ok()
+}
+
 /// The edge types a commit's staged writes touch, each once, in the order
 /// first touched. A commit usually writes one or two types, so a short list
 /// beats a set.
-fn touched_types<'k>(staged: StagedAdj<'k>, staged_points: StagedPoints<'k>) -> Vec<&'k str> {
+pub(crate) fn touched_types<'k>(
+    staged: StagedAdj<'k>,
+    staged_points: StagedPoints<'k>,
+) -> Vec<&'k str> {
     let mut types: Vec<&str> = Vec::new();
     for (key, _) in staged {
         if let Some((edge_type, _, _)) = adj_parts(key)
@@ -252,7 +262,9 @@ fn touched_types<'k>(staged: StagedAdj<'k>, staged_points: StagedPoints<'k>) -> 
     for (part, key) in staged_points.keys() {
         let edge_type = match part {
             Partition::Adj => adj_parts(key).map(|(t, _, _)| t),
-            Partition::EdgeProp => split_discriminated_edgeprop_key(key).map(|(t, _, _, _)| t),
+            // A record of any shape: a plain relationship's properties are
+            // written under a definition as an instance is.
+            Partition::EdgeProp => edgeprop_type(key),
             _ => None,
         };
         if let Some(edge_type) = edge_type
@@ -294,17 +306,19 @@ fn note_posting_write(
 }
 
 /// Plan what the commit counts: the pairs of counted types its staged writes
-/// touch. One schema read per distinct edge type touched; a commit writing
-/// only unconstrained types finds no profile and plans nothing.
+/// touch, `types` being the [`touched_types`] of them. One schema read per
+/// type; a commit writing only unconstrained types finds no profile and plans
+/// nothing.
 pub(crate) fn plan(
     engine: &StorageEngine,
+    types: &[&str],
     staged: StagedAdj<'_>,
     staged_points: StagedPoints<'_>,
 ) -> StorageResult<CommitCounts> {
     let mut counts = CommitCounts::default();
-    for edge_type in touched_types(staged, staged_points) {
+    for &edge_type in types {
         if let Some(profile) = load_profile(engine, edge_type)? {
-            counts.profiles.insert(edge_type.to_string(), profile);
+            counts.profiles.insert(edge_type.to_owned(), profile);
         }
     }
     if counts.profiles.is_empty() {
@@ -763,9 +777,6 @@ pub(crate) fn load_edge_type(
             format!("it points at revision {revision}, which is not stored"),
         ));
     };
-    if body.is_empty() {
-        return Ok(None);
-    }
     EdgeTypeSchema::from_msgpack(&body)
         .map(Some)
         .map_err(|e| unreadable(&body_key, e.to_string()))

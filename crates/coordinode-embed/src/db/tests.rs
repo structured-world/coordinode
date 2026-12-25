@@ -1372,6 +1372,7 @@ fn a_lease_granted_during_a_restore_sends_it_back_to_the_check() {
         oracle: &db.oracle,
         commit: &commit,
         fields: db.fields.as_ref(),
+        names: db.fields.as_ref(),
         raise_lease: &raise,
         build_indexes: &|| Ok(()),
         check_constraints: &|| Ok(()),

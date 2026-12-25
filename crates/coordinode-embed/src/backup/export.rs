@@ -92,7 +92,8 @@ pub fn schema_fingerprint(engine: &StorageEngine) -> Result<u64, ExportError> {
     }
     // The contract, not the catalog's bookkeeping: identity allocation,
     // builds, checks and repairs, and the built-in label lookup every store
-    // provisions for itself, differ between two stores holding one schema.
+    // provisions for itself, differ between two stores holding one schema,
+    // and so do the names of relationship types used without a definition.
     let lookup = pairs
         .iter()
         .find(|(k, _)| k.as_slice() == IndexDefinition::LABEL_LOOKUP_KEY)
@@ -108,6 +109,7 @@ pub fn schema_fingerprint(engine: &StorageEngine) -> Result<u64, ExportError> {
             && !k.starts_with(IndexBuildRecord::PREFIX)
             && !k.starts_with(IndexIntegrityRecord::PREFIX)
             && !k.starts_with(DuplicateRepairRecord::PREFIX)
+            && !k.starts_with(coordinode_core::schema::definition::EDGE_TYPE_NAME_KEY_PREFIX)
             && lookup.as_deref() != Some(k.as_slice())
     });
     pairs.sort_by(|a, b| a.0.cmp(&b.0));

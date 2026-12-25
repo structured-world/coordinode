@@ -149,36 +149,6 @@ pub fn decode_label_id_key(key: &[u8]) -> Option<LabelId> {
     LabelId::new(u32::from_be_bytes(raw))
 }
 
-/// The authority that publishes label identities a write uses for the first
-/// time.
-///
-/// A database implements this over its ordered write path: a binding is a
-/// proposal whose application assigns the identity, outside the transaction
-/// that needs it, so two transactions first using one label converge on one
-/// identity instead of one of them aborting. An identity bound for a write
-/// that later rolls back stays bound and empty, as a field binding does.
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` cannot publish label identities",
-    label = "not a label registrar",
-    note = "an embedded `Database` provides one beside its field registrar"
-)]
-pub trait LabelRegistrar: Send + Sync {
-    /// The live identities of `names`, in order, binding the ones that have
-    /// none, on behalf of the statement whose budget is `stop` when one
-    /// asks: its deadline or cancellation ends any wait for the binding.
-    /// Every returned binding is applied when this returns.
-    ///
-    /// # Errors
-    ///
-    /// The batch is invalid, the identity space is exhausted, the binding
-    /// could not be published, or the statement stopped.
-    fn bind_labels(
-        &self,
-        names: &[&str],
-        stop: Option<&crate::budget::QueryBudget>,
-    ) -> Result<alloc::vec::Vec<LabelId>, crate::graph::intern::DictionaryError>;
-}
-
 /// The first id a database hands out.
 pub const FIRST_LABEL_ID: LabelId = LabelId(NonZeroU32::MIN);
 

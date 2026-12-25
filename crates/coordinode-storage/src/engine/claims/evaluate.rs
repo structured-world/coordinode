@@ -26,7 +26,10 @@ use crate::engine::core::StorageEngine;
 use crate::engine::partition::Partition;
 use crate::error::StorageResult;
 
+mod edge_type;
 pub mod sought;
+
+pub use edge_type::{definition_contradiction, identity_contradiction};
 
 /// The attempt's own staged adjacency mutations, in the order they were
 /// staged, so the evaluation sees the post-state rather than the state before
@@ -71,6 +74,9 @@ pub enum Verdict {
     },
     /// A node the attempt writes breaks a rule the claim holds it to.
     Violates(LabelSchemaViolation),
+    /// Stored relationships do not fit the definition of their type the
+    /// attempt makes current, for the reason given.
+    Contradicts(String),
 }
 
 /// Decide `claim` against the engine's authoritative state plus the attempt's
@@ -104,6 +110,9 @@ pub struct Evaluation<'a> {
     /// or after it is one its reads missed. Below `read_ts` when commits were
     /// in flight under the view as it was taken.
     unseen_from: u64,
+    /// What pays for reading stored relationships against a definition, and
+    /// stops the reading.
+    budget: Option<&'a coordinode_core::budget::QueryBudget>,
     edge_types: core::cell::OnceCell<Vec<String>>,
     /// The attempt's document deltas in key order, a key's own in the order
     /// they were made, built on first use.
@@ -126,6 +135,7 @@ impl<'a> Evaluation<'a> {
             kept_counts: None,
             read_ts,
             unseen_from: read_ts,
+            budget: None,
             edge_types: core::cell::OnceCell::new(),
             deltas_by_key: core::cell::OnceCell::new(),
         }
@@ -169,27 +179,19 @@ impl<'a> Evaluation<'a> {
         self
     }
 
-    /// Every edge type the store has recorded, listed on first use.
-    fn edge_types(&self) -> StorageResult<&[String]> {
-        use coordinode_core::schema::definition::{
-            EDGE_TYPE_SCHEMA_KEY_PREFIX, decode_edge_type_schema_key_name,
-        };
+    /// The budget of the attempt: a definition's check over the stored
+    /// relationships takes its memory from it and ends with it.
+    pub fn with_budget(mut self, budget: Option<&'a coordinode_core::budget::QueryBudget>) -> Self {
+        self.budget = budget;
+        self
+    }
 
+    /// Every edge type the store knows by name, listed on first use.
+    fn edge_types(&self) -> StorageResult<&[String]> {
         if let Some(types) = self.edge_types.get() {
             return Ok(types);
         }
-        let mut types: Vec<String> = Vec::new();
-        for guard in self
-            .engine
-            .prefix_scan(Partition::Schema, EDGE_TYPE_SCHEMA_KEY_PREFIX)?
-        {
-            let (key, _) = guard.into_inner()?;
-            if let Some(name) = decode_edge_type_schema_key_name(&key)
-                && !types.iter().any(|t| t == name)
-            {
-                types.push(name.to_string());
-            }
-        }
+        let types = crate::engine::metadata::edge_type_names(self.engine)?;
         Ok(self.edge_types.get_or_init(|| types))
     }
 
@@ -374,6 +376,20 @@ impl<'a> Evaluation<'a> {
                 ClaimScope::LabelSchema { label, .. },
                 ClaimPredicate::SchemaActivated { revision },
             ) => label_schema_admits_stored_nodes(engine, label, *revision, staged_points),
+
+            // Relationships are stored in the shape their type's definition
+            // gives them, so they stand only under the one the view showed.
+            (
+                ClaimScope::EdgeTypeSchema { edge_type, .. },
+                ClaimPredicate::WrittenUnderDefinition,
+            ) => edge_type::unchanged_since(engine, edge_type, unseen_from),
+
+            // As for a label: the registry keeps writers under the old
+            // definition out, and those that committed before are read here.
+            (
+                ClaimScope::EdgeTypeSchema { edge_type, .. },
+                ClaimPredicate::SchemaActivated { revision },
+            ) => edge_type::admits_stored(engine, edge_type, *revision, staged_points, self.budget),
 
             // Publishing a candidate decides nothing over the data: its proof
             // does, after the commit. The registry is what keeps writers

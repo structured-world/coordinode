@@ -1,10 +1,10 @@
-//! Metadata the ordered application decides: field bindings, implicit label
-//! identities and NodeId leases.
+//! Metadata the ordered application decides: field bindings, the names of
+//! labels and relationship types, and NodeId leases.
 //!
 //! A [`MetadataCommand`] is decided against the state the engine holds when it
 //! applies, under the engine's decision lock, and turned into plain puts
-//! before anything else sees the proposal: field bindings and label
-//! identities in a namespace's Schema tree, NodeId leases and the group's
+//! before anything else sees the proposal: field bindings and graph names
+//! in a namespace's Schema tree, NodeId leases and the group's
 //! version and identity among the deployment's records. Every record it writes is
 //! write-once (one key per binding direction, one per lease), so which commit
 //! timestamp a record carries never changes what a reader finds; only the
@@ -33,12 +33,15 @@ use coordinode_core::namespace::{
     namespace_record_key, validate_namespace_name,
 };
 use coordinode_core::schema::definition::{
+    EDGE_TYPE_RECORDS_KEY_PREFIX, decode_edge_type_record_name,
+    encode_edge_type_current_revision_key, encode_edge_type_name_key,
     encode_label_binding_history_prefix, encode_label_current_revision_key,
 };
 use coordinode_core::schema::label_id::{
     BindingState, FIRST_LABEL_ID, LABEL_ID_KEY_PREFIX, LabelBinding, LabelId, decode_label_id_key,
     label_id_key,
 };
+use coordinode_core::schema::names::GraphNameKind;
 use coordinode_core::txn::proposal::{MetadataCommand, Mutation, PartitionId};
 use coordinode_core::version::{
     GROUP_PAIR_KEY_PREFIX, RecordedPair, VersionPair, decode_group_pair_key, decode_pair,
@@ -126,8 +129,8 @@ fn decide_unordered(
     match command {
         MetadataCommand::RegisterFields { names } => decide_registration(namespace()?, names),
         MetadataCommand::AdoptFields { bindings } => decide_adoption(namespace()?, bindings),
-        MetadataCommand::BindLabels { names } => {
-            label_binding_effects(namespace()?, names, commit_ts)
+        MetadataCommand::RegisterNames { kind, names } => {
+            name_registration_effects(namespace()?, *kind, names, commit_ts)
         }
         MetadataCommand::GrantNodeLease {
             base,
@@ -921,6 +924,90 @@ pub fn next_label_id(frontier: Option<LabelId>) -> StorageResult<LabelId> {
             StorageError::Serialization("the label identity space is exhausted".into())
         }),
     }
+}
+
+/// The records registering each of `names` the catalog does not know yet as a
+/// name of `kind`, committing at `commit_ts`. The two kinds have their own
+/// records: one spelling names a label and a relationship type apart.
+///
+/// # Errors
+///
+/// As [`label_binding_effects`] for labels; a catalog read failure.
+pub fn name_registration_effects(
+    engine: &StorageEngine,
+    kind: GraphNameKind,
+    names: &[String],
+    commit_ts: u64,
+) -> StorageResult<Vec<Mutation>> {
+    match kind {
+        GraphNameKind::Label => label_binding_effects(engine, names, commit_ts),
+        GraphNameKind::RelationshipType => edge_type_name_effects(engine, names),
+    }
+}
+
+/// The record of each of `names` that is no known relationship type. It is
+/// written once and holds nothing, so concurrent first uses write the same
+/// thing. An invalid batch publishes nothing.
+fn edge_type_name_effects(
+    engine: &StorageEngine,
+    names: &[String],
+) -> StorageResult<Vec<Mutation>> {
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    if let Err(e) = validate_registration(&refs) {
+        tracing::warn!(error = %e, "relationship type registration refused");
+        return Ok(Vec::new());
+    }
+    let mut seen = HashSet::with_capacity(refs.len());
+    let mut effects = Vec::new();
+    for name in refs {
+        if seen.insert(name) && !edge_type_known(engine, name)? {
+            effects.push(schema_put(encode_edge_type_name_key(name), Vec::new()));
+        }
+    }
+    Ok(effects)
+}
+
+/// Whether the catalog knows relationship type `name` now: registered on a
+/// first use, or defined. Knowing it says nothing of its definition or of
+/// relationships being stored.
+///
+/// # Errors
+///
+/// A catalog read failure.
+pub fn edge_type_known(engine: &StorageEngine, name: &str) -> StorageResult<bool> {
+    Ok(engine
+        .get(Partition::Schema, &encode_edge_type_name_key(name))?
+        .is_some()
+        || engine
+            .get(
+                Partition::Schema,
+                &encode_edge_type_current_revision_key(name),
+            )?
+            .is_some())
+}
+
+/// Every relationship type the catalog knows now, registered or defined, each
+/// once, in name order. A relationship is stored only after its type is
+/// known, so a list read after a view was taken names the type of every
+/// relationship the view holds.
+///
+/// # Errors
+///
+/// A catalog read failure.
+pub fn edge_type_names(engine: &StorageEngine) -> StorageResult<Vec<String>> {
+    let mut names: Vec<String> = Vec::new();
+    for guard in engine.prefix_scan(Partition::Schema, EDGE_TYPE_RECORDS_KEY_PREFIX)? {
+        let (key, _) = guard.into_inner()?;
+        // The revisions of one definition are beside each other.
+        if let Some(name) = decode_edge_type_record_name(&key)
+            && names.last().is_none_or(|last| last != name)
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort_unstable();
+    names.dedup();
+    Ok(names)
 }
 
 /// The records binding each of `names` that has no live binding to a new

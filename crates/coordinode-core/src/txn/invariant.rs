@@ -160,6 +160,15 @@ pub enum ClaimScope {
         /// The label.
         label: String,
     },
+    /// The definition of one relationship type: what its relationships must
+    /// satisfy and what tells two of one pair apart. It belongs to its
+    /// namespace's catalog, as a label's schema does.
+    EdgeTypeSchema {
+        /// The namespace whose catalog holds the definition.
+        namespace: NamespaceId,
+        /// The relationship type.
+        edge_type: String,
+    },
     /// One value of a unique index generation, as its entries encode it.
     /// Every attempt that gives a node this value claims it, whatever
     /// representation or maintenance epoch it writes through.
@@ -267,6 +276,11 @@ pub enum ClaimPredicate {
         /// The revision the attempt read.
         revision: u64,
     },
+    /// The attempt writes relationships of the type its scope names under the
+    /// definition its view shows, or under none. Writers do not depend on
+    /// each other; a definition that arrived or changed since the view admits
+    /// different writes and gives them different keys.
+    WrittenUnderDefinition,
     /// The attempt read the label's schema at this revision while it carried
     /// a candidate being proved, so every node it writes under the label
     /// must satisfy the candidate too: the proof scans only what was stored
@@ -284,10 +298,10 @@ pub enum ClaimPredicate {
         /// The revision being published.
         revision: u64,
     },
-    /// The attempt makes this revision the label's schema (`0` removes it).
-    /// Its result depends on every stored node of the label satisfying the
-    /// new schema, so no write validated under the old one may land beside
-    /// it.
+    /// The attempt makes this revision the schema of the label, or of the
+    /// relationship type, its scope names (`0` removes it). Its result
+    /// depends on every stored node or relationship satisfying the new
+    /// schema, so no write validated under the old one may land beside it.
     SchemaActivated {
         /// The revision being activated.
         revision: u64,
@@ -327,11 +341,14 @@ pub enum ClaimPredicate {
 }
 
 impl ClaimPredicate {
-    /// Whether this is a writer's read of its label's schema, plain or held
-    /// to a candidate: what each such claim depends on is that label's
+    /// Whether this is a writer's dependence on the schema its scope names,
+    /// plain or held to a candidate: what each such claim depends on is that
     /// schema alone, re-checked by its own evaluation at commit.
     fn is_writer_schema_read(&self) -> bool {
-        matches!(self, Self::SchemaRead { .. } | Self::CandidateAdmits { .. })
+        matches!(
+            self,
+            Self::SchemaRead { .. } | Self::CandidateAdmits { .. } | Self::WrittenUnderDefinition
+        )
     }
 }
 
@@ -563,6 +580,12 @@ impl Claim {
                 SchemaRead { .. } | CandidateAdmits { .. } | SchemaActivated { .. },
             ) => false,
 
+            // Relationships written under one definition do not depend on
+            // each other; one declared beside them would not have seen them.
+            (WrittenUnderDefinition, WrittenUnderDefinition) => true,
+            (SchemaActivated { .. }, WrittenUnderDefinition)
+            | (WrittenUnderDefinition, SchemaActivated { .. }) => false,
+
             // A candidate's proof reads the store once its publication is
             // in, so a write validated under the revision before must not be
             // on its way beside it; two publications of one label cannot
@@ -638,6 +661,16 @@ impl ClaimScope {
                     label: l2,
                 },
             ) => n1 == n2 && l1 == l2,
+            (
+                EdgeTypeSchema {
+                    namespace: n1,
+                    edge_type: t1,
+                },
+                EdgeTypeSchema {
+                    namespace: n2,
+                    edge_type: t2,
+                },
+            ) => n1 == n2 && t1 == t2,
             (
                 UniqueValue {
                     generation: g1,

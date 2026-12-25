@@ -326,11 +326,10 @@ fn an_edge_attached_before_the_page_commits_is_removed_with_the_node() {
             attached = true;
             // An edge of a type that did not exist when the pass began, so
             // the pass cannot have known to look for it.
-            use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
-            let mut link = Transaction::begin(&engine, Some(&oracle), oracle.next());
-            LocalSchemaStore::new(&engine)
-                .register_edge_type_marker(&mut link, "OWNS")
+            coordinode_modality::LocalSchemaStore::new(&engine)
+                .register_edge_type("OWNS")
                 .expect("register the type");
+            let mut link = Transaction::begin(&engine, Some(&oracle), oracle.next());
             LocalEdgeStore
                 .put_edge(
                     &mut link,
@@ -712,10 +711,9 @@ fn reap_node_scope_cleans_edges() {
     persist_schema(&engine, &schema);
 
     // Register edge type.
-    let et_key = coordinode_core::schema::definition::encode_edge_type_schema_key("OWNS", 1);
-    engine
-        .put(Partition::Schema, &et_key, &[])
-        .expect("put edge type");
+    coordinode_modality::LocalSchemaStore::new(&engine)
+        .register_edge_type("OWNS")
+        .expect("register edge type");
 
     let old_ts = now_us() - 2 * 3600 * 1_000_000;
 

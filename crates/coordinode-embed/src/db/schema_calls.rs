@@ -235,7 +235,14 @@ where
                 let database = (self.lend)(LentFor::Attempt)?;
                 // The wait for the database may have outlasted the call.
                 self.check()?;
-                match database.attempt_publication(declared, || self.check())? {
+                // Its commit may wait and read stored data: both end with the
+                // call.
+                let budget = super::statement_budget(
+                    database.query_memory_limit,
+                    self.deadline,
+                    self.cancel.clone(),
+                );
+                match database.attempt_publication(declared, budget, || self.check())? {
                     Attempt::Published(published) => return Ok(published),
                     Attempt::Overlaps(overlap) => (overlap, database.index_builds.clone()),
                 }

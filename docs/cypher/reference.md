@@ -482,6 +482,18 @@ CREATE EDGE TYPE CITES WITH (
 - A `BINARY` discriminator is any bytes, for example an application's own identifier. Two values are equal when they have the same length and the same bytes; the empty value is a value, not a missing one, and nothing is read into the bytes (eight of them are not a time, sixteen are not a UUID). Values are ordered as unsigned bytes, a prefix before what extends it. A value is stored whole, never shortened: the edge's stored key, which holds the type's name, the two endpoints and the value, takes at most 65535 bytes.
 - `valid_from` and `valid_to` of a `TEMPORAL` type, when declared, are each a `TIMESTAMP` or an `INT` of Unix microseconds, whichever property identifies its edges. In a type that is not `TEMPORAL` they are ordinary properties.
 - A `TEMPORAL` type that names no discriminator is identified by `valid_from`. The resolved discriminator is returned by the statement as `discriminator` and by the schema API.
+- An edge type does not have to be declared: the first edge written with a type makes its name known, and any number of transactions can be the first at once without conflicting over it. Rolling that edge back can leave the name known; it stores nothing and does not stop the type from being declared.
+- A type already in use can be declared when its stored edges fit the definition:
+
+  ```cypher
+  CREATE (:Person {name: 'Ann'})-[:LIKES {score: 5}]->(:Person {name: 'Bo'})
+  CREATE EDGE TYPE LIKES WITH (score: INT)                       -- accepted
+  CREATE EDGE TYPE LIKES                                         -- refused: already defined
+  ```
+
+  - The definition is refused, naming what does not fit, when it is `TEMPORAL` or `DISCRIMINATED BY` and any edge of the type is stored, even one without properties: those edges were stored without that identity. It is also refused when a stored value is not of the declared type, or when an edge lacks a `NOT NULL` property. A refusal changes neither the catalog nor the data. Edges already deleted do not count.
+  - A write of that type committed at the same time is met by the declaration. Whichever commits second gives way: the declaration is checked against the edges the write added, and a transaction that wrote edges of the type before the definition was published is refused at its commit and can be run again under it.
+  - Checking reads the stored edges of the type, so declaring over a large type takes time in proportion to them. A definition without property rules or an identity reads none.
 - What identifies an edge is fixed when the type is created; migration is "create new type, copy data, drop old".
 - Edges of a type that is not `TEMPORAL` and names a discriminator are created, matched, changed and deleted one by one, whether the pattern names the type or ranges over every type:
 

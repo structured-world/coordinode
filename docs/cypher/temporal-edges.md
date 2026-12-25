@@ -17,7 +17,7 @@ This is the model behind:
 
 ## Declaring a temporal edge type
 
-A regular edge type is created implicitly the first time you write an edge of that type. A **temporal** edge type must be declared first, so the storage layer knows to store one entry per version instead of one entry per pair:
+A regular edge type is created implicitly the first time you write an edge of that type. A **temporal** edge type must be declared before its first edge, so the storage layer knows to store one entry per version instead of one entry per pair. Declaring it over edges already stored is refused:
 
 ```cypher
 CREATE EDGE TYPE WORKS_AT TEMPORAL WITH (

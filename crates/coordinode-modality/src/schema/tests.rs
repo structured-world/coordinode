@@ -385,31 +385,22 @@ fn edge_type_revision_bump_preserves_history() {
 }
 
 #[test]
-fn legacy_zero_length_edge_marker_loads_as_none() {
-    // Pre-DDL deployments wrote a zero-length value at the
-    // revisioned key to mark "edge type exists, no schema body".
-    // The store must surface this as `None`, not a decode error.
+fn a_registered_edge_type_is_known_and_has_no_definition() {
     let fx = open_engine();
-    let engine = &fx.engine;
-    let store = LocalSchemaStore::new(engine);
-    engine
-        .put(
-            Partition::Schema,
-            &encode_edge_type_current_revision_key("LEGACY"),
-            &1u64.to_be_bytes(),
-        )
-        .expect("pointer");
-    engine
-        .put(
-            Partition::Schema,
-            &encode_edge_type_schema_key("LEGACY", 1),
-            b"",
-        )
-        .expect("empty marker");
+    let store = LocalSchemaStore::new(&fx.engine);
+    assert!(!store.edge_type_known("KNOWS").expect("ok"));
+    store.register_edge_type("KNOWS").expect("register");
+    store.register_edge_type("KNOWS").expect("again");
+    assert!(store.edge_type_known("KNOWS").expect("ok"));
     assert!(
-        store.load_edge_type("LEGACY").expect("ok").is_none(),
-        "legacy zero-length marker must decode as None",
+        !store.edge_type_known("KNOW").expect("ok"),
+        "a name, not a prefix"
     );
+    assert!(store.load_edge_type("KNOWS").expect("ok").is_none());
+    assert!(store.list_edge_types().expect("list").is_empty());
+    assert_eq!(store.list_edge_type_names().expect("names"), ["KNOWS"]);
+    // The same spelling as a label is another name.
+    assert!(store.label_id("KNOWS").expect("ok").is_none());
 }
 
 // ── list_labels / list_edge_types ─────────────────────────────
@@ -489,38 +480,22 @@ fn list_edge_types_skips_legacy_zero_length_markers() {
     real.name = "KNOWS".into();
     real.schema_revision = 1;
     store.save_edge_type(&real).expect("save");
-    // Legacy marker for LEGACY edge type — bare pointer + empty body.
-    engine
-        .put(
-            Partition::Schema,
-            &encode_edge_type_current_revision_key("LEGACY"),
-            &1u64.to_be_bytes(),
-        )
-        .expect("legacy pointer");
-    engine
-        .put(
-            Partition::Schema,
-            &encode_edge_type_schema_key("LEGACY", 1),
-            b"",
-        )
-        .expect("legacy empty body");
+    store.register_edge_type("USED").expect("register");
 
     let listed = store.list_edge_types().expect("list");
     assert_eq!(
         listed.len(),
         1,
-        "legacy marker must be skipped, only KNOWS surfaces",
+        "a type without a definition is skipped, only KNOWS surfaces",
     );
     assert_eq!(listed[0].name, "KNOWS");
 }
 
 #[test]
-fn list_edge_type_names_engine_includes_markers_and_dedups_versions() {
-    // The engine name lister parses names straight from
-    // `schema:edge_type:<name>:<version>` keys, so unlike
-    // `list_edge_types` it INCLUDES zero-length existence markers (a
-    // reaper must clean adjacency for every registered type) and dedups
-    // multiple versions of the same name to one entry.
+fn list_edge_type_names_covers_used_and_defined_types_once() {
+    // Unlike `list_edge_types` it includes the types only used: cleanup
+    // must reach the adjacency of every type. Each is listed once, whatever
+    // records name it, in name order.
     let fx = open_engine();
     let engine = &fx.engine;
     let store = LocalSchemaStore::new(engine);
@@ -533,21 +508,20 @@ fn list_edge_type_names_engine_includes_markers_and_dedups_versions() {
     knows_v2.name = "KNOWS".into();
     knows_v2.schema_revision = 2;
     store.save_edge_type(&knows_v2).expect("save v2");
-    // Legacy zero-length marker — present in keys, absent from decoded list.
-    engine
-        .put(
-            Partition::Schema,
-            &encode_edge_type_schema_key("LEGACY", 1),
-            b"",
-        )
-        .expect("legacy marker");
+    // Used only, and used before it was defined.
+    for name in ["USED", "ALSO", "KNOWS"] {
+        engine
+            .put(
+                Partition::Schema,
+                &coordinode_core::schema::definition::encode_edge_type_name_key(name),
+                b"",
+            )
+            .expect("name");
+    }
 
-    let mut names = store.list_edge_type_names_engine().expect("names");
-    names.sort();
     assert_eq!(
-        names,
-        vec!["KNOWS".to_string(), "LEGACY".to_string()],
-        "marker included, versions deduped to one KNOWS entry",
+        store.list_edge_type_names().expect("names"),
+        ["ALSO", "KNOWS", "USED"]
     );
 }
 

@@ -1982,7 +1982,7 @@ fn a_definition_meeting_another_of_its_label_at_the_commit_conflicts() {
         ..super::Declarations::default()
     };
     let mut other = 0;
-    let lost = db.attempt_publication(&declared, || {
+    let lost = db.attempt_publication(&declared, db.default_budget(), || {
         other = db.define_label(user(Some("age")))?;
         Ok(())
     });
@@ -2586,4 +2586,68 @@ fn a_label_being_certified_cannot_be_changed_until_it_ends() {
     let schema = user_schema(&db);
     assert!(schema.candidate().is_none());
     assert_eq!(schema.mode, SchemaMode::Flexible);
+}
+
+/// A relationship committed between the staging of its type's definition and
+/// the commit is met there: a definition it does not fit is refused and not
+/// published, one it fits is.
+#[test]
+fn a_definition_meets_a_relationship_committed_after_its_staging() {
+    for fits in [false, true] {
+        let (db, _dir) = open();
+        let mut schema = EdgeTypeSchema::new("KNOWS");
+        schema.set_temporal(!fits);
+        let declared = super::Declarations {
+            edge_types: vec![(schema, super::Existing::Ensure)],
+            ..super::Declarations::default()
+        };
+        let published = db.attempt_publication(&declared, db.default_budget(), || {
+            db.execute_cypher_shared("CREATE (:User)-[:KNOWS]->(:User)", None, None, None, None)
+                .map(|_| ())
+        });
+        let defined = db.edge_type_schemas().unwrap().len();
+        match published {
+            Ok(_) => assert!(fits && defined == 1, "published over it: {defined}"),
+            Err(DatabaseError::CatalogRefused(why)) => {
+                assert!(!fits && defined == 0, "{why}");
+                assert!(why.contains("KNOWS"), "{why}");
+            }
+            Err(refused) => panic!("refused as something else: {refused:?}"),
+        }
+        let read = db
+            .execute_cypher_shared("MATCH ()-[r]->() RETURN r", None, None, None, None)
+            .unwrap();
+        assert_eq!(read.rows.len(), 1, "fits: {fits}");
+    }
+}
+
+/// An attempt cancelled once everything is staged publishes nothing, though
+/// what it would check is over at once: its commit ends with the call.
+#[test]
+fn a_definition_cancelled_at_its_commit_is_not_published() {
+    use coordinode_core::budget::BudgetStop;
+    let (db, _dir) = open();
+    db.execute_cypher_shared("CREATE (:User)-[:KNOWS]->(:User)", None, None, None, None)
+        .unwrap();
+    let mut schema = EdgeTypeSchema::new("KNOWS");
+    schema.add_property(PropertyDef::new("w", PropertyType::Int));
+    let declared = super::Declarations {
+        edge_types: vec![(schema, super::Existing::Ensure)],
+        ..super::Declarations::default()
+    };
+    let budget = db.default_budget();
+    let cancelled = std::sync::Arc::clone(&budget);
+    let ended = db.attempt_publication(&declared, budget, || {
+        cancelled.cancel();
+        Ok(())
+    });
+    assert!(matches!(
+        ended,
+        Err(DatabaseError::Budget(BudgetStop::Cancelled))
+    ));
+    assert!(db.edge_type_schemas().unwrap().is_empty());
+    db.attempt_publication(&declared, db.default_budget(), || Ok(()))
+        .map(|_| ())
+        .expect("the same attempt, not cancelled");
+    assert_eq!(db.edge_type_schemas().unwrap().len(), 1);
 }

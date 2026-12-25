@@ -51,7 +51,6 @@ fn a_registration_asked_for_before_the_election_refuses_the_statement_for_its_te
 /// fresh label waited on in turn (16 writers, 13 of them 108 to 286 ms).
 #[test]
 fn concurrent_first_uses_of_a_name_make_one_proposal() {
-    use coordinode_core::schema::label_id::LabelRegistrar as _;
     let dir = tempfile::tempdir().expect("tempdir");
     let db = crate::Database::open(dir.path()).expect("open");
     // Its own id generator: what it hands out is what this dictionary
@@ -76,14 +75,41 @@ fn concurrent_first_uses_of_a_name_make_one_proposal() {
                     .register(&["fresh_a", "fresh_b"], None)
                     .expect("register");
                 dictionary.bind_labels(&["Fresh"], None).expect("bind");
+                dictionary
+                    .register_relationship_types(&["FRESH"], None)
+                    .expect("register the type");
             });
         }
     });
     let proposed = used(&ids) - before - 1;
     assert_eq!(
-        proposed, 2,
-        "one registration and one binding between {writers} writers"
+        proposed, 3,
+        "one proposal for each kind of name between {writers} writers"
     );
+
+    // Known by now, whichever way they became so, and asked for again among
+    // others: nothing is proposed for a known name.
+    db.define_edge_type(coordinode_core::schema::definition::EdgeTypeSchema::new(
+        "DEFINED",
+    ))
+    .expect("define");
+    let before = used(&ids);
+    dictionary
+        .register_relationship_types(&["FRESH", "DEFINED", "FRESH"], None)
+        .expect("both are known");
+    dictionary.bind_labels(&["Fresh"], None).expect("bound");
+    assert_eq!(used(&ids) - before - 1, 0);
+}
+
+/// A name no catalog admits is refused to whoever needs it, and is not known
+/// afterwards; a valid one beside it is not registered either.
+#[test]
+fn a_type_name_that_is_not_valid_is_refused_with_its_batch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = crate::Database::open(dir.path()).expect("open");
+    let refused = db.fields.register_relationship_types(&["FINE", ""], None);
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(db.edge_type_names().expect("names").is_empty());
 }
 
 /// A budget of a statement ending `millis` from now.
@@ -103,7 +129,6 @@ pub(crate) fn ending_in(millis: u64) -> QueryBudget {
 #[test]
 fn a_registration_behind_a_held_lock_ends_with_its_statement() {
     use coordinode_core::budget::CancelFlag;
-    use coordinode_core::schema::label_id::LabelRegistrar as _;
     let dir = tempfile::tempdir().expect("tempdir");
     let db = crate::Database::open(dir.path()).expect("open");
     let dictionary = &db.fields;

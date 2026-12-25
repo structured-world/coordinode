@@ -188,10 +188,10 @@ fn command_needs(
         })
     };
     Ok(match command {
-        // Names a write introduces, and the labels it uses first.
+        // Names a write introduces: its properties', labels' and types'.
         MetadataCommand::RegisterFields { .. }
         | MetadataCommand::AdoptFields { .. }
-        | MetadataCommand::BindLabels { .. } => vec![on(NamespaceRole::Writer)],
+        | MetadataCommand::RegisterNames { .. } => vec![on(NamespaceRole::Writer)],
         MetadataCommand::CreateNamespace { .. } => vec![MissingRight::CreateNamespace],
         MetadataCommand::DropNamespace { namespace }
         | MetadataCommand::SetNamespaceStorage { namespace, .. } => {

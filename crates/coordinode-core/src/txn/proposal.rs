@@ -489,13 +489,15 @@ pub enum MetadataCommand {
         /// `(name, id)` pairs to publish.
         bindings: Vec<(String, u32)>,
     },
-    /// Get-or-create label identities: each name without a live binding gets
-    /// the identity after the newest issued and an implicit binding, in the
-    /// order given. A name already bound keeps its identity, so concurrent
-    /// first uses of a label converge on one. Refused as a whole, publishing
-    /// nothing, when invalid.
-    BindLabels {
-        /// Label names to bind, at most
+    /// Get-or-register graph names of one kind, in the order given. A name
+    /// already known is left as it is, so concurrent first uses converge. A
+    /// label without a live binding gets the identity after the newest issued
+    /// and an implicit binding; a relationship type gets a record of its name
+    /// alone. Refused as a whole, publishing nothing, when invalid.
+    RegisterNames {
+        /// What the names name.
+        kind: crate::schema::names::GraphNameKind,
+        /// The names, at most
         /// [`MAX_REGISTRATION_BATCH`](crate::graph::intern::MAX_REGISTRATION_BATCH).
         names: Vec<String>,
     },
@@ -891,7 +893,7 @@ impl MetadataCommand {
     /// writes.
     pub fn partition(&self) -> PartitionId {
         match self {
-            Self::RegisterFields { .. } | Self::AdoptFields { .. } | Self::BindLabels { .. } => {
+            Self::RegisterFields { .. } | Self::AdoptFields { .. } | Self::RegisterNames { .. } => {
                 PartitionId::Schema
             }
             Self::GrantNodeLease { .. }
@@ -918,8 +920,9 @@ impl MetadataCommand {
     /// Approximate encoded size, for rate limiting and dedup.
     pub fn size_estimate(&self) -> usize {
         match self {
-            Self::RegisterFields { names } | Self::BindLabels { names } => {
-                names.iter().map(|n| n.len() + 2).sum()
+            Self::RegisterFields { names } => names.iter().map(|n| n.len() + 2).sum(),
+            Self::RegisterNames { names, .. } => {
+                1 + names.iter().map(|n| n.len() + 2).sum::<usize>()
             }
             Self::AdoptFields { bindings } => bindings.iter().map(|(n, _)| n.len() + 6).sum(),
             Self::GrantNodeLease { token, .. } => 16 + token.len(),

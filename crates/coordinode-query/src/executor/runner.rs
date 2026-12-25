@@ -1437,10 +1437,11 @@ pub struct ExecutionContext<'a> {
     /// encoded with them is written. `None` when `interner` is itself the
     /// only authority (a context over a bare engine, as in tests).
     pub field_registrar: Option<&'a dyn coordinode_core::graph::intern::FieldRegistrar>,
-    /// The authority a label a write uses for the first time is bound with,
-    /// outside the statement's transaction. `None` on an engine written
-    /// without a proposal pipeline, which binds it directly.
-    pub label_registrar: Option<&'a dyn coordinode_core::schema::label_id::LabelRegistrar>,
+    /// The authority a label or relationship type a write uses for the first
+    /// time is registered with, outside the statement's transaction. `None`
+    /// on an engine written without a proposal pipeline, which registers it
+    /// directly.
+    pub name_registrar: Option<&'a dyn coordinode_core::schema::names::GraphNameRegistrar>,
     /// Node ID allocator for CREATE operations.
     pub id_allocator: &'a NodeIdAllocator,
     /// Default shard ID for single-node deployment.
@@ -2196,7 +2197,7 @@ impl<'a> ExecutionContext<'a> {
     /// The identity of label `name` for a write that stores it, bound when
     /// the label has none: its first use makes it an implicit FLEXIBLE type.
     /// The binding is published outside the statement's transaction, through
-    /// the label registrar, so concurrent first uses converge on one
+    /// the name registrar, so concurrent first uses converge on one
     /// identity rather than conflict.
     ///
     /// # Errors
@@ -2206,7 +2207,7 @@ impl<'a> ExecutionContext<'a> {
         if let Some(id) = self.label_id(name)? {
             return Ok(id);
         }
-        let id = match self.label_registrar {
+        let id = match self.name_registrar {
             Some(registrar) => registrar
                 .bind_labels(&[name], Some(&self.budget))?
                 .first()
@@ -5778,30 +5779,30 @@ impl<'a> ExecutionContext<'a> {
         Ok(LocalEdgeStore.purge_adj(&mut self.txn, edge_type, node, dir == AdjDirection::Out)?)
     }
 
-    /// MVCC-aware idempotent edge-type registration. Writes the empty
-    /// existence marker at `schema:edge_type:<name>:1` only if it is not
-    /// already present — checking the transaction's write buffer (RYOW)
-    /// before the OCC-tracked snapshot read so a concurrent
-    /// `CREATE EDGE TYPE` body is never clobbered. Hides the
-    /// `Partition::Schema` key from Layer-5 call sites while keeping the
-    /// read on the Layer-3 OCC path (schema reads are not commutative, so
-    /// they must participate in conflict detection).
-    pub fn mvcc_register_edge_type(&mut self, edge_type: &str) -> Result<(), ExecutionError> {
+    /// Make relationship type `name` known for a write that stores one, as
+    /// [`Self::bind_label`] binds a label: outside the statement's
+    /// transaction, so concurrent first uses converge rather than conflict.
+    /// A known type costs one catalog lookup per statement and no write.
+    ///
+    /// # Errors
+    ///
+    /// A catalog read failure, or the name could not be registered.
+    pub fn register_edge_type(&mut self, name: &str) -> Result<(), ExecutionError> {
         use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
-        self.sync_txn_state();
-        Ok(LocalSchemaStore::new(self.engine)
-            .register_edge_type_marker(&mut self.txn, edge_type)?)
-    }
-
-    /// MVCC-aware existence probe for an edge type. `true` if either the
-    /// explicit `CREATE EDGE TYPE` revision pointer or the implicit
-    /// edge-create existence marker (revision 1) is present. Both reads go
-    /// through the OCC-tracked snapshot path. Hides `Partition::Schema`
-    /// from DDL call sites.
-    pub fn mvcc_edge_type_exists(&mut self, name: &str) -> Result<bool, ExecutionError> {
-        use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
-        self.sync_txn_state();
-        Ok(LocalSchemaStore::new(self.engine).edge_type_exists(&mut self.txn, name)?)
+        if self.labels.knows_relationship_type(name) {
+            return Ok(());
+        }
+        let store = LocalSchemaStore::new(self.engine);
+        if !store.edge_type_known(name)? {
+            match self.name_registrar {
+                Some(registrar) => {
+                    registrar.register_relationship_types(&[name], Some(&self.budget))?;
+                }
+                None => store.register_edge_type(name)?,
+            }
+        }
+        self.labels.learn_relationship_type(name);
+        Ok(())
     }
 
     /// Raw prefix scan on adj: partition (no MVCC timestamp filtering).
@@ -5814,17 +5815,15 @@ impl<'a> ExecutionContext<'a> {
         Ok(self.txn.adj_base_prefix_scan(prefix)?)
     }
 
-    /// Return all edge type names registered in the Schema partition.
+    /// The name of every relationship type the catalog knows, which covers
+    /// every relationship this statement's view holds or its transaction
+    /// staged: a type is known before one of it is written.
     ///
     /// Used by DETACH DELETE to build targeted adj key lookups instead of
     /// scanning every adj: key in the database.
-    pub(crate) fn list_edge_types(&mut self) -> Result<Vec<String>, ExecutionError> {
-        // Layer-4 SchemaStore owns the edge-type key shape; the tracked scan
-        // overlays this transaction's write buffer, so same-tx
-        // CREATE + DETACH DELETE sees freshly-registered types.
+    pub(crate) fn list_edge_types(&self) -> Result<Vec<String>, ExecutionError> {
         use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
-        self.sync_txn_state();
-        Ok(LocalSchemaStore::new(self.engine).list_edge_type_names(&mut self.txn)?)
+        Ok(LocalSchemaStore::new(self.engine).list_edge_type_names()?)
     }
 }
 
@@ -18509,13 +18508,10 @@ fn execute_merge_relationship_create(
         ctx.claim_pair_observed_absent(et, from_id, to_id);
     }
     ctx.depend_on_no_relationship(traverse, (source_id, target_id), correlated)?;
+    ctx.register_edge_type(et)?;
     ctx.adj_merge_add_fwd(et, from_id, to_id.as_raw());
     ctx.adj_merge_add_rev(et, to_id, from_id.as_raw());
     ctx.write_stats.edges_created += 1;
-
-    // Register edge type in schema (idempotent — never clobber an existing
-    // EdgeTypeSchema written by `CREATE EDGE TYPE`).
-    ctx.mvcc_register_edge_type(et)?;
 
     let mut row = correlated.clone();
     if let Some(ev) = edge_variable {
@@ -19452,18 +19448,14 @@ fn execute_create_edge(
             None => EdgeInstance::Sole,
         };
 
+        // Known before the first relationship of the type is staged, and only
+        // when a row creates one.
+        ctx.register_edge_type(edge_type)?;
+
         // Forward + reverse posting lists (commutative merge) via the store.
         ctx.adj_merge_add_fwd(edge_type, source_id, target_id.as_raw());
         ctx.adj_merge_add_rev(edge_type, target_id, source_id.as_raw());
         ctx.write_stats.edges_created += 1;
-
-        // Register edge type in schema (idempotent marker) ONLY if no entry
-        // already exists. Overwriting would clobber an `EdgeTypeSchema` written
-        // by `CREATE EDGE TYPE` (msgpack body carrying `temporal: true`) with
-        // an empty marker — breaking subsequent temporal lookups for this type.
-        // This enables O(edge_types) targeted lookup in DETACH DELETE instead
-        // of O(all_edges) full scan.
-        ctx.mvcc_register_edge_type(edge_type)?;
 
         if !properties.is_empty() {
             // The discriminator is in the record's key alone.
@@ -22953,13 +22945,11 @@ fn create_single_edge(
     edge_type: &str,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<(), ExecutionError> {
+    ctx.register_edge_type(edge_type)?;
     ctx.adj_merge_add_fwd(edge_type, src, tgt.as_raw());
     ctx.adj_merge_add_rev(edge_type, tgt, src.as_raw());
 
     ctx.write_stats.edges_created += 1;
-
-    // Register edge type in schema (idempotent — never clobber existing schema).
-    ctx.mvcc_register_edge_type(edge_type)?;
 
     // Fire BEFORE COMMIT CREATE triggers registered on this edge type.
     // `create_single_edge` is the bare-bones edge insertion path used by
@@ -24009,16 +23999,6 @@ fn cascade_delete_source_node(
     delete_node_record(source_id, ctx)
 }
 
-/// Build the Schema-partition key for a given edge type name (test fixtures
-/// that plant/inspect raw edge-type markers). Production code goes through
-/// [`coordinode_modality::SchemaStore`].
-///
-/// Format: `schema:edge_type:<name>:1`
-#[cfg(test)]
-fn edge_type_schema_key(edge_type: &str) -> Vec<u8> {
-    coordinode_core::schema::definition::encode_edge_type_schema_key(edge_type, 1)
-}
-
 /// How the edges of one type between one pair of nodes are told apart.
 #[derive(Debug, Clone, PartialEq)]
 enum EdgeShape {
@@ -24081,8 +24061,7 @@ fn served_edge_shape(
 /// a statement ranging over every type, rather than naming this one, passes
 /// it over without missing anything.
 ///
-/// An edge type without a definition, or with only the existence marker an
-/// edge create leaves, is single-edge.
+/// An edge type without a definition is single-edge.
 fn edge_type_shape(
     edge_type: &str,
     ctx: &mut ExecutionContext<'_>,
@@ -25258,13 +25237,9 @@ fn execute_create_edge_type(
     discriminated_by: Option<&str>,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
-    // Reject if the edge type was registered before (either via explicit DDL,
-    // which writes a pointer, or implicitly by a prior edge create, which
-    // writes a revisioned existence marker). Probe both:
-    //  1. current_revision pointer → set by explicit CREATE EDGE TYPE
-    //  2. legacy unparametrised existence marker at revision 1 → set by
-    //     implicit edge registration in `create_edges_for_correlated_row`.
-    if ctx.mvcc_edge_type_exists(name)? {
+    // Only a definition is refused as existing. Relationships already stored
+    // under the name are checked against this one at its commit.
+    if ctx.load_current_edge_type_schema(name)?.is_some() {
         return Err(ctx.object_exists(CatalogObject::EdgeType, name.to_string()));
     }
 
@@ -27674,6 +27649,10 @@ pub fn commit_err_to_execution(
         // The written node breaks a rule; the same write is refused again.
         e @ CommitError::CandidateViolation { .. } => {
             ExecutionError::SchemaViolation(e.to_string())
+        }
+        // The stored relationships stand; the definition has to change.
+        e @ CommitError::DefinitionContradicted { .. } => {
+            ExecutionError::CatalogRefused(e.to_string())
         }
         CommitError::UniquenessUnresolved { generation, limit } => {
             ExecutionError::UniquenessUnresolved {

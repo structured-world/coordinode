@@ -1386,6 +1386,10 @@ impl Database {
             e @ CommitError::CandidateViolation { .. } => {
                 DatabaseError::SchemaViolation(e.to_string())
             }
+            // Not retryable: the stored relationships stand.
+            e @ CommitError::DefinitionContradicted { .. } => {
+                DatabaseError::CatalogRefused(e.to_string())
+            }
             // Retryable once the build is done.
             CommitError::UniquenessUnresolved { generation, limit } => {
                 let index = self

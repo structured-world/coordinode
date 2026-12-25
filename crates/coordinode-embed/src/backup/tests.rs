@@ -1412,3 +1412,74 @@ fn binary_restore_refuses_a_dump_cut_inside_an_entry_length() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+/// The type of an edge a text dump brings is known in the target, defined or
+/// not: a read over any type finds the edge and deleting its node takes it.
+#[test]
+fn a_text_restore_makes_the_types_of_its_edges_known() {
+    let json = concat!(
+        r#"{"type":"node","id":1,"labels":["User"],"properties":{}}"#,
+        "\n",
+        r#"{"type":"node","id":2,"labels":["User"],"properties":{}}"#,
+        "\n",
+        r#"{"type":"edge","source":1,"target":2,"edge_type":"KNOWS","properties":{}}"#,
+        "\n",
+    );
+    let cypher = "CREATE (n1:User {});\nCREATE (n2:User {});\nCREATE (n1)-[:KNOWS {}]->(n2);\n";
+    for (format, dump) in [(BackupFormat::Json, json), (BackupFormat::Cypher, cypher)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(dir.path()).unwrap();
+        db.restore(format, &dump.as_bytes(), &RestoreOptions::default())
+            .unwrap();
+        assert_eq!(db.edge_type_names().unwrap(), ["KNOWS"], "{format:?}");
+        let any = "MATCH ()-[r]->() RETURN r";
+        assert_eq!(db.execute_cypher(any).unwrap().len(), 1, "{format:?}");
+        db.execute_cypher("MATCH (n:User) DETACH DELETE n").unwrap();
+        assert_eq!(db.execute_cypher(any).unwrap().len(), 0, "{format:?}");
+    }
+}
+
+/// A dump whose definition of a type identifies its edges otherwise than the
+/// target stores them is refused in both formats that carry a schema, forced
+/// too, before anything is written and with no load left recorded.
+#[test]
+fn a_restored_definition_the_stored_edges_do_not_fit_is_refused() {
+    use coordinode_core::schema::definition::{
+        EdgeTypeSchema, encode_edge_type_current_revision_key, encode_edge_type_schema_key,
+    };
+
+    let mut schema = EdgeTypeSchema::new("KNOWS");
+    schema.set_temporal(true);
+    schema.resolve_identity(None).unwrap();
+    let json = format!(
+        "{}\n",
+        serde_json::json!({ "type": "edge_type_schema", "schema": schema })
+    )
+    .into_bytes();
+    let mut binary = one_node_dump();
+    binary.extend(encode_dump(&[
+        export::BackupEntry::Schema {
+            key: encode_edge_type_schema_key("KNOWS", 1),
+            value: schema.to_msgpack().unwrap(),
+        },
+        export::BackupEntry::Schema {
+            key: encode_edge_type_current_revision_key("KNOWS"),
+            value: 1u64.to_be_bytes().to_vec(),
+        },
+    ]));
+    for (format, dump) in [(BackupFormat::Json, &json), (BackupFormat::Binary, &binary)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(dir.path()).unwrap();
+        db.execute_cypher("CREATE (:User)-[:KNOWS]->(:User)")
+            .unwrap();
+        let refused = db.restore(format, dump, &forced()).unwrap_err();
+        assert!(
+            matches!(&refused, restore::RestoreError::SchemaMismatch(m) if m.contains("KNOWS")),
+            "{format:?}: {refused:?}"
+        );
+        assert!(!load_recorded(&db), "{format:?}");
+        assert!(db.edge_type_schemas().unwrap().is_empty(), "{format:?}");
+        let any = "MATCH ()-[r:KNOWS]->() RETURN r";
+        assert_eq!(db.execute_cypher(any).unwrap().len(), 1, "{format:?}");
+    }
+}

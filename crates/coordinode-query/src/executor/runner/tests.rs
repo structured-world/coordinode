@@ -390,9 +390,8 @@ fn insert_edge(engine: &StorageEngine, edge_type: &str, source_id: u64, target_i
     use coordinode_storage::engine::merge::encode_add;
 
     // Register edge type in schema (required for targeted DETACH DELETE lookup).
-    let et_key = edge_type_schema_key(edge_type);
-    engine
-        .put(Partition::Schema, &et_key, b"")
+    coordinode_modality::LocalSchemaStore::new(engine)
+        .register_edge_type(edge_type)
         .expect("register edge type in schema");
 
     // Forward posting list: merge add (no read needed)
@@ -476,7 +475,7 @@ fn make_ctx<'a>(
         engine,
         interner,
         field_registrar: None,
-        label_registrar: None,
+        name_registrar: None,
         id_allocator: allocator,
         shard_id: 1,
         scan_paging: None,
@@ -4019,7 +4018,7 @@ fn list_edge_types_empty_schema() {
     let engine = test_engine(dir.path());
     let mut interner = FieldInterner::new();
     let allocator = NodeIdAllocator::resume_from(NodeId::from_raw(1000));
-    let mut ctx = make_ctx(&engine, &mut interner, &allocator);
+    let ctx = make_ctx(&engine, &mut interner, &allocator);
 
     let types = ctx.list_edge_types().expect("list_edge_types");
     assert!(types.is_empty(), "no edge types in empty schema");
@@ -4038,32 +4037,30 @@ fn list_edge_types_returns_registered() {
 
     let mut interner = FieldInterner::new();
     let allocator = NodeIdAllocator::resume_from(NodeId::from_raw(1000));
-    let mut ctx = make_ctx(&engine, &mut interner, &allocator);
+    let ctx = make_ctx(&engine, &mut interner, &allocator);
 
     let mut types = ctx.list_edge_types().expect("list_edge_types");
     types.sort();
     assert_eq!(types, vec!["FOLLOWS", "LIKES"]);
 }
 
-/// Edge type registered in mvcc_write_buffer (same-tx CREATE edge) is visible.
+/// A type a statement uses for the first time is known to the rest of it and
+/// of its transaction, before anything commits, and once asked it is not
+/// looked up again.
 #[test]
-fn list_edge_types_includes_write_buffer() {
+fn list_edge_types_includes_one_first_used_by_the_statement() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = test_engine(dir.path());
     let mut interner = FieldInterner::new();
     let allocator = NodeIdAllocator::resume_from(NodeId::from_raw(1000));
     let mut ctx = make_ctx(&engine, &mut interner, &allocator);
 
-    // Write edge type directly into write buffer (simulates execute_create_edge).
-    let et_key = edge_type_schema_key("WORKS_AT");
-    ctx.txn
-        .write_buffer_mut()
-        .insert((Partition::Schema, et_key), Some(b"".to_vec()));
-
-    let types = ctx.list_edge_types().expect("list_edge_types");
-    assert!(
-        types.contains(&"WORKS_AT".to_string()),
-        "write-buffer edge type must be visible"
+    ctx.register_edge_type("WORKS_AT").expect("register");
+    assert!(ctx.txn.write_buffer().is_empty(), "nothing in the commit");
+    assert!(ctx.labels.knows_relationship_type("WORKS_AT"));
+    assert_eq!(
+        ctx.list_edge_types().expect("list_edge_types"),
+        ["WORKS_AT"]
     );
 }
 

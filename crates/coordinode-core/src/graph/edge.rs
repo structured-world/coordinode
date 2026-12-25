@@ -598,9 +598,52 @@ pub fn decode_edge_props(
 ///
 /// `bytes` are no list of properties, or end before what they declare.
 pub fn edge_props_decode_bound(bytes: &[u8]) -> Result<usize, rmp_serde::decode::Error> {
-    let syntax = |what: &str, e: &dyn core::fmt::Display| {
+    let stored = stored_edge_props(bytes)?;
+    // A list longer than its decoder preallocates for grows by doubling.
+    let list = 2 * stored.len() * core::mem::size_of::<(u32, PropertyValue)>();
+    stored
+        .map(|p| p.map(|p| p.decode_bound))
+        .try_fold(list, |sum, bound| Ok(sum + bound?))
+}
+
+/// One property of a stored record, found without decoding its value.
+#[derive(Debug, Clone, Copy)]
+pub struct StoredEdgeProp<'b> {
+    /// The id its name is stored under.
+    pub field: u32,
+    /// An upper bound of the heap bytes [`Self::decode`] takes.
+    pub decode_bound: usize,
+    value: &'b [u8],
+}
+
+impl StoredEdgeProp<'_> {
+    /// Its value.
+    ///
+    /// # Errors
+    ///
+    /// The bytes are no property value.
+    pub fn decode(&self) -> Result<PropertyValue, rmp_serde::decode::Error> {
+        rmp_serde::from_slice(self.value)
+    }
+}
+
+/// The properties [`encode_edge_props`] stored in `bytes`, in their order,
+/// each found by markers and lengths alone: a reader of a few of them takes
+/// no memory for the others.
+///
+/// # Errors
+///
+/// `bytes` are no list of properties; each item, when it ends before what it
+/// declares.
+pub fn stored_edge_props(
+    bytes: &[u8],
+) -> Result<
+    impl ExactSizeIterator<Item = Result<StoredEdgeProp<'_>, rmp_serde::decode::Error>>,
+    rmp_serde::decode::Error,
+> {
+    fn syntax(what: &str, e: &dyn core::fmt::Display) -> rmp_serde::decode::Error {
         rmp_serde::decode::Error::Syntax(format!("relationship {what}: {e}"))
-    };
+    }
     let mut rest = bytes;
     let count = rmp::decode::read_array_len(&mut rest).map_err(|e| syntax("properties", &e))?;
     // Every property takes a byte at least: a list declaring more than the
@@ -611,17 +654,21 @@ pub fn edge_props_decode_bound(bytes: &[u8]) -> Result<usize, rmp_serde::decode:
             &format_args!("{count} declared, {} bytes left", rest.len()),
         ));
     }
-    // A list longer than its decoder preallocates for grows by doubling.
-    let mut bound = 2 * count as usize * core::mem::size_of::<(u32, PropertyValue)>();
-    for _ in 0..count {
+    Ok((0..count as usize).map(move |_| {
         let parts = rmp::decode::read_array_len(&mut rest).map_err(|e| syntax("property", &e))?;
         if parts != 2 {
             return Err(syntax("property", &format_args!("{parts} parts")));
         }
-        rmp::decode::read_int::<u32, _>(&mut rest).map_err(|e| syntax("property id", &e))?;
-        bound += skip_msgpack_value(&mut rest).map_err(|e| syntax("property", &e))?;
-    }
-    Ok(bound)
+        let field =
+            rmp::decode::read_int::<u32, _>(&mut rest).map_err(|e| syntax("property id", &e))?;
+        let from = rest;
+        let decode_bound = skip_msgpack_value(&mut rest).map_err(|e| syntax("property", &e))?;
+        Ok(StoredEdgeProp {
+            field,
+            decode_bound,
+            value: &from[..from.len() - rest.len()],
+        })
+    }))
 }
 
 /// Direction of an adjacency key.

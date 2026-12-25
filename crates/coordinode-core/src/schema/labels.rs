@@ -309,6 +309,8 @@ impl ImpliedCache {
 pub struct LabelView {
     ids: rustc_hash::FxHashMap<String, Option<LabelId>>,
     names: rustc_hash::FxHashMap<LabelId, String>,
+    /// The relationship types met that the catalog knows.
+    relationship_types: rustc_hash::FxHashSet<String>,
     implied: ImpliedCache,
     /// What each type met implies under the candidates published at the
     /// view: what a writer holds a label to while a change of it is proved.
@@ -328,6 +330,17 @@ impl LabelView {
         if let Some(id) = id {
             self.names.entry(id).or_insert_with(|| name.into());
         }
+    }
+
+    /// Whether relationship type `name` was met as one the catalog knows.
+    pub fn knows_relationship_type(&self, name: &str) -> bool {
+        self.relationship_types.contains(name)
+    }
+
+    /// Learn that the catalog knows relationship type `name`: it keeps
+    /// knowing it, whatever becomes of the writes that made it known.
+    pub fn learn_relationship_type(&mut self, name: &str) {
+        self.relationship_types.insert(name.into());
     }
 
     /// The name `id` was allocated for, when met.

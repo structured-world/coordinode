@@ -8429,7 +8429,7 @@ impl Deployment {
                 dictionary = match command {
                     MetadataCommand::RegisterFields { .. } => DictionaryChange::Extended,
                     MetadataCommand::AdoptFields { .. } => DictionaryChange::Replaced,
-                    MetadataCommand::BindLabels { .. }
+                    MetadataCommand::RegisterNames { .. }
                     | MetadataCommand::GrantNodeLease { .. }
                     | MetadataCommand::RecordGroupPair { .. }
                     | MetadataCommand::RecordDeployment { .. }

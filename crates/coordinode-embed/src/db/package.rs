@@ -484,7 +484,8 @@ impl Database {
     /// by the conflict its own commit now makes for it.
     ///
     /// `may_commit` is asked last, with everything staged: a refusal there
-    /// publishes nothing.
+    /// publishes nothing. `budget` pays for what the attempt stages and for
+    /// what its commit reads of the stored data, and ends both.
     ///
     /// # Errors
     ///
@@ -493,6 +494,7 @@ impl Database {
     pub(super) fn attempt_publication(
         &self,
         declared: &Declarations,
+        budget: std::sync::Arc<coordinode_core::budget::QueryBudget>,
         may_commit: impl FnOnce() -> Result<(), DatabaseError>,
     ) -> Result<Attempt, DatabaseError> {
         let principal = self.statement_principal(declared.actor.as_ref())?;
@@ -514,6 +516,7 @@ impl Database {
             declared.constraints.iter().map(|c| c.label.as_str()),
         )?;
         let mut txn = self.begin_catalog_txn();
+        txn.charge_writes_to(Some(budget));
         // The commit acts for the principal, checked where the log applies
         // it.
         if let Some(principal) = principal {
@@ -1387,15 +1390,6 @@ fn stage_edge_type(
 ) -> Result<(Option<EdgeTypeSchema>, PublishedObject), DatabaseError> {
     resolve_edge_identity(&mut schema)?;
     let name = schema.name.clone();
-    // Refused also when only stored edges carry the name: defining it then
-    // would declare a shape those edges never had to fit.
-    if existing == Existing::Refuse && store.edge_type_exists(txn, &name)? {
-        return Err(ExecutionError::CatalogObjectExists {
-            object: CatalogObject::EdgeType,
-            name,
-        }
-        .into());
-    }
     let pointer = encode_edge_type_current_revision_key(&name);
     // Version first, then the definition: a change landing between the two
     // refuses this commit instead of passing under it.
@@ -1411,6 +1405,8 @@ fn stage_edge_type(
         state: None,
         operation: None,
     };
+    // The first definition, whether or not edges are stored under the name:
+    // the commit checks those against it.
     let Some(current) = current else {
         if let Existing::Change(expected) = existing {
             return Err(ExecutionError::CatalogRevisionMismatch {

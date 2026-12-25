@@ -650,7 +650,8 @@ fn a_retired_identity_is_retired_alone() {
 }
 
 fn bind_labels(names: &[&str]) -> Mutation {
-    Mutation::Command(MetadataCommand::BindLabels {
+    Mutation::Command(MetadataCommand::RegisterNames {
+        kind: coordinode_core::schema::names::GraphNameKind::Label,
         names: names.iter().map(|n| (*n).to_owned()).collect(),
     })
 }
@@ -767,4 +768,76 @@ fn a_founder_landing_between_the_reads_is_not_a_lost_binding() {
         founding_candidate_from(|| Ok(true), || Ok(Some(founded))).unwrap(),
         founded
     );
+}
+
+fn register_types(names: &[&str]) -> Mutation {
+    Mutation::Command(MetadataCommand::RegisterNames {
+        kind: GraphNameKind::RelationshipType,
+        names: names.iter().map(|n| (*n).to_owned()).collect(),
+    })
+}
+
+/// Two first uses of one relationship type converge on one record, whatever
+/// the order of their timestamps, and neither registers a label of the name.
+/// The record is the name alone: no definition, no revision.
+#[test]
+fn concurrent_type_registrations_converge_on_the_name() {
+    let dir = TempDir::new().unwrap();
+    let (engine, oracle) = open(&dir);
+    let early = oracle.next().as_raw();
+    let late = oracle.next().as_raw();
+    apply(&engine, late, register_types(&["KNOWS", "LIKES", "KNOWS"]));
+    apply(&engine, early, register_types(&["LIKES", "OWNS"]));
+    assert_eq!(
+        edge_type_names(&engine).unwrap(),
+        ["KNOWS", "LIKES", "OWNS"]
+    );
+    assert!(edge_type_known(&engine, "OWNS").unwrap());
+    assert!(!edge_type_known(&engine, "OWN").unwrap());
+    assert!(label_binding(&engine, "KNOWS").is_none());
+    assert!(
+        crate::engine::cardinality::load_edge_type(&engine, "KNOWS")
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A known type is written nothing for, registered or defined; an invalid
+/// batch registers none of its names.
+#[test]
+fn a_type_registration_writes_only_what_is_missing() {
+    let dir = TempDir::new().unwrap();
+    let (engine, oracle) = open(&dir);
+    apply(&engine, oracle.next().as_raw(), register_types(&["KNOWS"]));
+    engine
+        .put(
+            Partition::Schema,
+            &encode_edge_type_current_revision_key("DEFINED"),
+            &1u64.to_be_bytes(),
+        )
+        .unwrap();
+    let effects = |names: &[&str]| {
+        let names: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+        name_registration_effects(&engine, GraphNameKind::RelationshipType, &names, 1)
+            .unwrap()
+            .len()
+    };
+    assert_eq!(effects(&["KNOWS", "DEFINED"]), 0);
+    assert_eq!(effects(&["KNOWS", "NEW", "NEW"]), 1);
+    assert_eq!(effects(&["NEW", ""]), 0);
+}
+
+/// A namespace knows the types used in it alone.
+#[test]
+fn a_type_is_known_to_its_namespace() {
+    let dir = TempDir::new().unwrap();
+    let (engine, oracle) = open(&dir);
+    let other = engine
+        .deployment()
+        .engine(engine.deployment().create_namespace("other").unwrap())
+        .unwrap();
+    apply(&engine, oracle.next().as_raw(), register_types(&["KNOWS"]));
+    assert!(edge_type_known(&engine, "KNOWS").unwrap());
+    assert!(!edge_type_known(&other, "KNOWS").unwrap());
+    assert!(edge_type_names(&other).unwrap().is_empty());
 }

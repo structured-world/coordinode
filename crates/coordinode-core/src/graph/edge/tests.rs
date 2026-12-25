@@ -86,6 +86,35 @@ fn the_decode_bound_covers_the_decoded_properties() {
     }
 }
 
+/// Each stored property is found under its id and decodes alone to its value,
+/// within its own bound.
+#[test]
+fn stored_properties_decode_one_by_one() {
+    let props = [
+        (3, Value::Null),
+        (5, Value::String("x".repeat(70_000))),
+        (300, Value::Array(vec![Value::Int(7); 40])),
+    ];
+    let bytes = encode_edge_props(&props).expect("encode");
+    let mut stored = stored_edge_props(&bytes).expect("list");
+    assert_eq!(stored.len(), 3);
+    for (field, value) in &props {
+        let property = stored.next().expect("a property").expect("whole");
+        assert_eq!(property.field, *field);
+        let decoded = property.decode().expect("decode");
+        assert_eq!(decoded, *value);
+        let held = decoded.held_bytes() - size_of::<Value>() as u64;
+        assert!(property.decode_bound as u64 >= held, "{held}");
+    }
+    assert!(stored.next().is_none());
+
+    // Cut inside the last one: those before it are still found.
+    let mut cut = stored_edge_props(&bytes[..bytes.len() - 1]).expect("list");
+    assert!(cut.next().expect("first").is_ok());
+    assert!(cut.next().expect("second").is_ok());
+    assert!(cut.next().expect("third").is_err());
+}
+
 /// Bytes that are no list of properties have no bound: neither a cut one, nor
 /// one declaring more than there is, nor a property of other than two parts.
 #[test]

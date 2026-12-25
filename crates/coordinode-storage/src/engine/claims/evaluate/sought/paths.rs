@@ -10,7 +10,7 @@ use coordinode_core::graph::edge::{
 };
 use coordinode_core::graph::node::NodeId;
 use coordinode_core::graph::types::Value;
-use coordinode_core::schema::definition::{EDGE_TYPE_SCHEMA_KEY_PREFIX, EdgeDiscriminator};
+use coordinode_core::schema::definition::EdgeDiscriminator;
 use coordinode_core::txn::sought::{Crossing, SoughtHop, SoughtPath, SoughtRelationship};
 use rustc_hash::FxHashMap;
 
@@ -725,24 +725,8 @@ impl<'e> Search<'e> {
         if let Some(known) = &self.edge_types {
             return Ok(Types::Every(std::rc::Rc::clone(known)));
         }
-        let mut names = Vec::new();
-        for guard in self
-            .engine
-            .prefix_scan(Partition::Schema, EDGE_TYPE_SCHEMA_KEY_PREFIX)?
-        {
-            let (key, _) = guard.into_inner()?;
-            // `<name>:<revision>`; a name holds no ':'.
-            let name = key[EDGE_TYPE_SCHEMA_KEY_PREFIX.len()..]
-                .split(|&b| b == b':')
-                .next()
-                .and_then(|name| core::str::from_utf8(name).ok());
-            if let Some(name) = name
-                && names.last().is_none_or(|last| last != name)
-            {
-                names.push(name.to_owned());
-            }
-        }
-        let names: std::rc::Rc<[String]> = names.into();
+        let names: std::rc::Rc<[String]> =
+            crate::engine::metadata::edge_type_names(self.engine)?.into();
         self.edge_types = Some(std::rc::Rc::clone(&names));
         Ok(Types::Every(names))
     }

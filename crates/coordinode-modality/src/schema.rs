@@ -20,13 +20,13 @@
 //! valid revision number, …).
 
 use coordinode_core::schema::definition::{
-    EDGE_TYPE_SCHEMA_KEY_PREFIX, EdgeTypeSchema, LabelSchema, decode_edge_type_schema_key_name,
-    decode_label_binding_history_commit, encode_constraint_name_key,
+    EdgeTypeSchema, LabelSchema, decode_label_binding_history_commit, encode_constraint_name_key,
     encode_edge_type_current_revision_key, encode_edge_type_schema_key,
     encode_label_binding_history_prefix, encode_label_current_revision_key,
     encode_label_schema_key,
 };
 use coordinode_core::schema::label_id::{BindingState, LabelBinding, LabelId, label_id_key};
+use coordinode_core::schema::names::GraphNameKind;
 use coordinode_storage::engine::batch::WriteBatch;
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::partition::Partition;
@@ -251,33 +251,25 @@ pub trait SchemaStore {
     /// without a transaction.
     fn label_name(&self, id: LabelId) -> StoreResult<Option<String>>;
 
-    /// Persist an edge type schema (body + pointer) on the transaction.
+    /// Persist an edge type schema (body + pointer) on the transaction, whose
+    /// commit checks the relationships already stored under the type against
+    /// it: a definition that would change what identifies them, or a property
+    /// rule they break, refuses the commit.
     fn save_edge_type_txn(&self, txn: &mut Transaction, schema: &EdgeTypeSchema)
     -> StoreResult<()>;
 
-    /// Idempotently write the implicit edge-type existence marker (empty body
-    /// at revision 1) — checks the write buffer (RYOW) then the OCC-tracked
-    /// snapshot before writing, so a concurrent `CREATE EDGE TYPE` body is
-    /// never clobbered. Edge-create paths call this for first-seen types.
-    fn register_edge_type_marker(&self, txn: &mut Transaction, name: &str) -> StoreResult<()>;
+    /// Whether the relationship type `name` is known now, defined or used
+    /// without a definition: what a write that stores one needs. Read at the
+    /// latest committed state, since a name is registered outside the
+    /// transaction that first uses it.
+    fn edge_type_known(&self, name: &str) -> StoreResult<bool>;
 
-    /// Whether an edge type exists: explicit current-revision pointer OR the
-    /// implicit existence marker (revision 1). Both reads are OCC-tracked.
-    fn edge_type_exists(&self, txn: &mut Transaction, name: &str) -> StoreResult<bool>;
-
-    /// Distinct names of every edge type registered in the schema partition,
-    /// including types created in this transaction's (not yet flushed) write
-    /// buffer. Enumerates the `schema:edge_type:<name>:<version>` family and
-    /// strips the version suffix.
-    fn list_edge_type_names(&self, txn: &mut Transaction) -> StoreResult<Vec<String>>;
-
-    /// Like [`Self::list_edge_type_names`] but reads straight from the engine at
-    /// the latest committed state, with no [`Transaction`]. For background
-    /// scanners (TTL reaper) that enumerate edge types without an MVCC
-    /// transaction. Includes existence markers (zero-length bodies): a
-    /// registered type with only a marker still has adjacency a reaper must
-    /// clean, so unlike [`Self::list_edge_types`] this does not drop them.
-    fn list_edge_type_names_engine(&self) -> StoreResult<Vec<String>>;
+    /// The name of every relationship type known now, defined or used without
+    /// a definition, each once, in name order. Read at the latest committed
+    /// state: a type is known before a relationship of it is stored, so the
+    /// list names the type of every relationship a view taken before holds,
+    /// and of every one a running transaction staged.
+    fn list_edge_type_names(&self) -> StoreResult<Vec<String>>;
 
     /// The label that holds the constraint `name`, read through the
     /// transaction; `None` when no label has a constraint of that name.
@@ -733,9 +725,36 @@ impl<'a> LocalSchemaStore<'a> {
         if let Some(id) = self.binding(name)?.and_then(|b| b.live_id()) {
             return Ok(id);
         }
+        self.register_name(GraphNameKind::Label, name)?;
+        self.binding(name)?
+            .and_then(|b| b.live_id())
+            .ok_or_else(|| {
+                StoreError::Invariant(format!(
+                    "label '{name}' was not bound: the binding was refused"
+                ))
+            })
+    }
+
+    /// Make relationship type `name` known, committed at once, as
+    /// [`Self::bind_label`] binds a label: for an engine written without a
+    /// proposal pipeline.
+    pub fn register_edge_type(&self, name: &str) -> StoreResult<()> {
+        self.register_name(GraphNameKind::RelationshipType, name)?;
+        if self.edge_type_known(name)? {
+            return Ok(());
+        }
+        Err(StoreError::Invariant(format!(
+            "relationship type '{name}' was not registered: the registration was refused"
+        )))
+    }
+
+    /// Commit the registration of `name` as the ordered application decides
+    /// it.
+    fn register_name(&self, kind: GraphNameKind, name: &str) -> StoreResult<()> {
         // Written at the engine's latest version, never below a retirement.
-        let effects = coordinode_storage::engine::metadata::label_binding_effects(
+        let effects = coordinode_storage::engine::metadata::name_registration_effects(
             self.engine,
+            kind,
             &[name.to_owned()],
             u64::MAX,
         )?;
@@ -745,14 +764,7 @@ impl<'a> LocalSchemaStore<'a> {
                 batch.put(Partition::Schema, key, value);
             }
         }
-        batch.commit()?;
-        self.binding(name)?
-            .and_then(|b| b.live_id())
-            .ok_or_else(|| {
-                StoreError::Invariant(format!(
-                    "label '{name}' was not bound: the binding was refused"
-                ))
-            })
+        Ok(batch.commit()?)
     }
 
     /// Every label identity allocated so far with the name it was allocated
@@ -1081,11 +1093,6 @@ impl LocalSchemaStore<'_> {
                 message: format!("pointer for '{name}' references missing revision {revision}"),
             });
         };
-        // A zero-length body is an existence marker with no declaration:
-        // callers see "no schema declared".
-        if schema_bytes.is_empty() {
-            return Ok(None);
-        }
         EdgeTypeSchema::from_msgpack(&schema_bytes)
             .map(Some)
             .map_err(|e| StoreError::Decode {
@@ -1233,10 +1240,7 @@ impl SchemaStore for LocalSchemaStore<'_> {
             };
             match self.load_edge_type_at(view, name) {
                 Ok(Some(schema)) => out.push(schema),
-                Ok(None) => {
-                    // An existence marker with a zero-length body: no
-                    // schema declared.
-                }
+                Ok(None) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -1331,10 +1335,6 @@ impl SchemaStore for LocalSchemaStore<'_> {
                 message: format!("pointer for '{name}' references missing revision {revision}"),
             });
         };
-        // Legacy zero-length idempotent existence marker → "no schema".
-        if schema_bytes.is_empty() {
-            return Ok(None);
-        }
         EdgeTypeSchema::from_msgpack(&schema_bytes)
             .map(Some)
             .map_err(|e| StoreError::Decode {
@@ -1450,6 +1450,7 @@ impl SchemaStore for LocalSchemaStore<'_> {
         schema: &EdgeTypeSchema,
     ) -> StoreResult<()> {
         use coordinode_core::graph::cardinality::encode_cardinality_profile_key;
+        use coordinode_core::txn::invariant::{Claim, ClaimPredicate};
 
         let body = edge_type_body(schema)?;
         let profile_key = encode_cardinality_profile_key(&schema.name);
@@ -1473,58 +1474,31 @@ impl SchemaStore for LocalSchemaStore<'_> {
             &schema.schema_revision.to_be_bytes(),
         )?;
         txn.note_schema_change();
+        // The definition governs the relationships already stored, and the
+        // commit checks them against it with no write under the old one
+        // beside it.
+        let claim = Claim::new(
+            txn.edge_type_schema_scope(&schema.name),
+            ClaimPredicate::SchemaActivated {
+                revision: schema.schema_revision,
+            },
+            txn.schema_generation(),
+        );
+        txn.claim(claim);
         Ok(())
     }
 
-    /// Records that a type has been seen, which declares nothing about the
-    /// shapes it admits, so it deliberately does not move the schema
-    /// generation: invalidating other attempts' evidence for a marker that
-    /// constrains nothing would cost refusals and buy nothing.
-    fn register_edge_type_marker(&self, txn: &mut Transaction, name: &str) -> StoreResult<()> {
-        let key = encode_edge_type_schema_key(name, 1);
-        let already = txn.buffered(Partition::Schema, &key).is_some()
-            || txn.get(Partition::Schema, &key)?.is_some();
-        if !already {
-            txn.put(Partition::Schema, &key, b"")?;
-        }
-        Ok(())
+    fn edge_type_known(&self, name: &str) -> StoreResult<bool> {
+        Ok(coordinode_storage::engine::metadata::edge_type_known(
+            self.engine,
+            name,
+        )?)
     }
 
-    fn edge_type_exists(&self, txn: &mut Transaction, name: &str) -> StoreResult<bool> {
-        let pointer_key = encode_edge_type_current_revision_key(name);
-        if txn.get(Partition::Schema, &pointer_key)?.is_some() {
-            return Ok(true);
-        }
-        let marker_key = encode_edge_type_schema_key(name, 1);
-        Ok(txn.get(Partition::Schema, &marker_key)?.is_some())
-    }
-
-    fn list_edge_type_names(&self, txn: &mut Transaction) -> StoreResult<Vec<String>> {
-        let mut types: Vec<String> = Vec::new();
-        for (k, _) in txn.prefix_scan(Partition::Schema, EDGE_TYPE_SCHEMA_KEY_PREFIX)? {
-            if let Some(name) = decode_edge_type_schema_key_name(&k)
-                && !types.iter().any(|t| t == name)
-            {
-                types.push(name.to_string());
-            }
-        }
-        Ok(types)
-    }
-
-    fn list_edge_type_names_engine(&self) -> StoreResult<Vec<String>> {
-        let mut types: Vec<String> = Vec::new();
-        for guard in self
-            .engine
-            .prefix_scan(Partition::Schema, EDGE_TYPE_SCHEMA_KEY_PREFIX)?
-        {
-            let (k, _) = guard.into_inner()?;
-            if let Some(name) = decode_edge_type_schema_key_name(&k)
-                && !types.iter().any(|t| t == name)
-            {
-                types.push(name.to_string());
-            }
-        }
-        Ok(types)
+    fn list_edge_type_names(&self) -> StoreResult<Vec<String>> {
+        Ok(coordinode_storage::engine::metadata::edge_type_names(
+            self.engine,
+        )?)
     }
 
     fn constraint_label_txn(

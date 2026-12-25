@@ -187,12 +187,18 @@ impl Database {
     }
 
     /// Define edge type `schema`. An edge type that already has a
-    /// definition, or that stored edges already carry, is refused. Returns
-    /// the published schema revision.
+    /// definition is refused. One that is only used, without a definition,
+    /// gets its first: the edges stored under it keep their identity and are
+    /// checked against the definition as it commits. Returns the published
+    /// schema revision.
     ///
     /// # Errors
     ///
-    /// The edge type already exists, or the catalog could not be written.
+    /// The edge type already has a definition;
+    /// [`DatabaseError::CatalogRefused`] when stored edges do not fit this
+    /// one, because it identifies edges otherwise or they break a property
+    /// rule: neither the catalog nor the edges changed; or the catalog could
+    /// not be written.
     pub fn define_edge_type(&self, schema: EdgeTypeSchema) -> Result<u64, DatabaseError> {
         self.define_edge_type_with(schema, &CatalogOptions::default())
     }
@@ -223,8 +229,9 @@ impl Database {
     /// # Errors
     ///
     /// The definition changes the temporal flag or the discriminator, its
-    /// properties no longer fit the discriminator it was resolved to, or the
-    /// catalog could not be written.
+    /// properties no longer fit the discriminator it was resolved to, stored
+    /// edges do not fit it as in [`Self::define_edge_type`], or the catalog
+    /// could not be written.
     pub fn create_edge_type_schema(&self, schema: EdgeTypeSchema) -> Result<u64, DatabaseError> {
         let published = SchemaCalls::on(self).publish(
             &Declarations {
@@ -262,19 +269,18 @@ impl Database {
         Ok(types)
     }
 
-    /// The name of every edge type the catalog knows, with a definition or
-    /// only carried by stored edges, ordered by name.
+    /// The name of every edge type the catalog knows, defined or only used,
+    /// ordered by name. A name is known from its first use on, also when the
+    /// transaction that used it rolled back, so it does not show that an edge
+    /// is stored.
     ///
     /// # Errors
     ///
     /// The catalog could not be read.
     pub fn edge_type_names(&self) -> Result<Vec<String>, DatabaseError> {
-        let mut names = LocalSchemaStore::new(&self.engine)
-            .list_edge_type_names_engine()
-            .map_err(ExecutionError::from)?;
-        names.sort();
-        names.dedup();
-        Ok(names)
+        Ok(LocalSchemaStore::new(&self.engine)
+            .list_edge_type_names()
+            .map_err(ExecutionError::from)?)
     }
 
     /// Create a constraint, as `CREATE CONSTRAINT` does. A uniqueness or key

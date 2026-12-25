@@ -19,10 +19,13 @@ use coordinode_core::budget::{BudgetStop, QueryBudget};
 use coordinode_core::graph::intern::{
     DictionaryError, FieldInterner, FieldRegistrar, MAX_REGISTRATION_BATCH, validate_registration,
 };
+use coordinode_core::schema::label_id::LabelId;
+use coordinode_core::schema::names::{GraphNameKind, GraphNameRegistrar};
 use coordinode_core::txn::proposal::{
     MetadataCommand, Mutation, ProposalError, ProposalIdGenerator, ProposalPipeline, RaftProposal,
 };
 use coordinode_core::txn::timestamp::{Timestamp, TimestampOracle};
+use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::metadata::{field_bindings_above, load_field_dictionary};
 use coordinode_storage::error::StorageError;
@@ -384,8 +387,8 @@ impl FieldDictionary {
     }
 }
 
-/// The dictionary as one statement registers through it: the field names and
-/// label identities its writes need for the first time are proposed acting
+/// The dictionary as one statement registers through it: the field names,
+/// labels and relationship types its writes need for the first time are proposed acting
 /// for the statement's principal, so the member applying them checks the
 /// registration against the principal's right to write there, as it checks
 /// the statement's own commit. The host's statement names no principal.
@@ -416,28 +419,49 @@ impl FieldRegistrar for ActingFields<'_> {
     }
 }
 
-impl coordinode_core::schema::label_id::LabelRegistrar for ActingFields<'_> {
+impl GraphNameRegistrar for ActingFields<'_> {
     fn bind_labels(
         &self,
         names: &[&str],
         stop: Option<&QueryBudget>,
-    ) -> Result<Vec<coordinode_core::schema::label_id::LabelId>, DictionaryError> {
+    ) -> Result<Vec<LabelId>, DictionaryError> {
         self.fields
             .bind_labels_acting(self.principal, names, stop, Some(self.fields.asked_in()))
     }
+
+    fn register_relationship_types(
+        &self,
+        names: &[&str],
+        stop: Option<&QueryBudget>,
+    ) -> Result<(), DictionaryError> {
+        self.fields.register_names_acting(
+            self.principal,
+            GraphNameKind::RelationshipType,
+            names,
+            stop,
+            Some(self.fields.asked_in()),
+        )
+    }
 }
 
-/// The label identities a write uses for the first time are published
-/// through the same ordered path as field bindings: each is a metadata
-/// command whose application decides the identity, so concurrent first uses
-/// converge on one.
-impl coordinode_core::schema::label_id::LabelRegistrar for FieldDictionary {
+/// The graph names a write uses for the first time are published through the
+/// same ordered path as field bindings: each is a metadata command whose
+/// application decides what it registers, so concurrent first uses converge.
+impl GraphNameRegistrar for FieldDictionary {
     fn bind_labels(
         &self,
         names: &[&str],
         stop: Option<&QueryBudget>,
-    ) -> Result<Vec<coordinode_core::schema::label_id::LabelId>, DictionaryError> {
+    ) -> Result<Vec<LabelId>, DictionaryError> {
         self.bind_labels_acting(None, names, stop, None)
+    }
+
+    fn register_relationship_types(
+        &self,
+        names: &[&str],
+        stop: Option<&QueryBudget>,
+    ) -> Result<(), DictionaryError> {
+        self.register_names_acting(None, GraphNameKind::RelationshipType, names, stop, None)
     }
 }
 
@@ -452,76 +476,111 @@ impl FieldDictionary {
         names: &[&str],
         stop: Option<&QueryBudget>,
         asked_in: Option<u64>,
-    ) -> Result<Vec<coordinode_core::schema::label_id::LabelId>, DictionaryError> {
-        use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
+    ) -> Result<Vec<LabelId>, DictionaryError> {
         let store = LocalSchemaStore::new(&self.engine);
-        let bound = |store: &LocalSchemaStore<'_>, name: &str| {
+        let bound = |name: &&str| {
             store
                 .label_id(name)
                 .map_err(|e| DictionaryError::Registration(e.to_string()))
         };
-        let missing_from = |store: &LocalSchemaStore<'_>| {
-            let mut missing: Vec<&str> = Vec::new();
-            for &name in names {
-                if bound(store, name)?.is_none() && !missing.contains(&name) {
-                    missing.push(name);
+        // Every one known already: read here, nothing is asked of the log.
+        if let Some(ids) = names.iter().map(bound).collect::<Result<_, _>>()? {
+            return Ok(ids);
+        }
+        self.register_names_acting(principal, GraphNameKind::Label, names, stop, asked_in)?;
+        names
+            .iter()
+            .map(|name| bound(name)?.ok_or_else(|| unregistered(GraphNameKind::Label, name)))
+            .collect()
+    }
+
+    /// Whether the catalog knows `name` as a name of `kind` now, read from
+    /// this member's own catalog.
+    fn knows(&self, kind: GraphNameKind, name: &str) -> Result<bool, DictionaryError> {
+        let store = LocalSchemaStore::new(&self.engine);
+        match kind {
+            GraphNameKind::Label => store.label_id(name).map(|id| id.is_some()),
+            GraphNameKind::RelationshipType => store.edge_type_known(name),
+        }
+        .map_err(|e| DictionaryError::Registration(e.to_string()))
+    }
+
+    /// Register the names of `kind` among `names` the catalog does not know,
+    /// acting for `principal` as [`Self::bind_labels_acting`] does. A known
+    /// name costs a local lookup and proposes nothing.
+    fn register_names_acting(
+        &self,
+        principal: Option<&coordinode_core::access::PrincipalId>,
+        kind: GraphNameKind,
+        names: &[&str],
+        stop: Option<&QueryBudget>,
+        asked_in: Option<u64>,
+    ) -> Result<(), DictionaryError> {
+        let missing_from = |asked: &[&'_ str]| {
+            let mut missing: Vec<String> = Vec::new();
+            for &name in asked {
+                if !missing.iter().any(|m| m == name) && !self.knows(kind, name)? {
+                    missing.push(name.to_owned());
                 }
             }
             Ok::<_, DictionaryError>(missing)
         };
-        if missing_from(&store)?.is_empty() {
-            return names
-                .iter()
-                .map(|name| {
-                    bound(&store, name)?.ok_or_else(|| {
-                        DictionaryError::Registration(format!("label {name:?} is not bound"))
-                    })
-                })
-                .collect();
+        if missing_from(names)?.is_empty() {
+            return Ok(());
         }
-        // One binding at a time: the labels one waited for are bound by the
-        // time it runs, and are not proposed again.
+        // One registration at a time: the names one waited for are known by
+        // the time it runs, and are not proposed again.
         let _binding = lock_within(&self.binding, stop).map_err(DictionaryError::Stopped)?;
-        let missing = missing_from(&store)?;
-        for batch in missing.chunks(MAX_REGISTRATION_BATCH) {
-            validate_registration(batch)?;
-            // A binding refused because a retirement of the name carries a
+        for batch in missing_from(names)?.chunks(MAX_REGISTRATION_BATCH) {
+            let mut left: Vec<&str> = batch.iter().map(String::as_str).collect();
+            validate_registration(&left)?;
+            // A label refused because a retirement of the name carries a
             // later timestamp than the command is proposed again, at a fresh
-            // one; anything else that leaves a name unbound is reported below.
-            // A refusal for access is final: it is not proposed again.
-            for _ in 0..MAX_BINDING_ATTEMPTS {
+            // one. A refusal for access is final: it is not proposed again.
+            for _ in 0..MAX_REGISTRATION_ATTEMPTS {
                 self.propose(
                     principal,
-                    MetadataCommand::BindLabels {
-                        names: batch.iter().map(|n| (*n).to_owned()).collect(),
+                    MetadataCommand::RegisterNames {
+                        kind,
+                        names: batch.to_vec(),
                     },
                     stop,
                     asked_in,
                 )?;
-                if batch.iter().try_fold(true, |all, name| {
-                    Ok::<_, DictionaryError>(all && bound(&store, name)?.is_some())
-                })? {
+                let mut unknown = Vec::new();
+                for name in left {
+                    if !self.knows(kind, name)? {
+                        unknown.push(name);
+                    }
+                }
+                left = unknown;
+                if left.is_empty() {
                     break;
                 }
             }
+            if let Some(name) = left.first() {
+                return Err(unregistered(kind, name));
+            }
         }
-        names
-            .iter()
-            .map(|name| {
-                bound(&store, name)?.ok_or_else(|| {
-                    DictionaryError::Registration(format!(
-                        "label {name:?} was not bound; the binding was refused"
-                    ))
-                })
-            })
-            .collect()
+        Ok(())
     }
 }
 
-/// Proposals of one label binding batch before its refusal is reported: a
-/// batch is refused only while a concurrent retirement of one of its names
-/// carries a later timestamp, which a fresh proposal moves past.
-const MAX_BINDING_ATTEMPTS: usize = 4;
+/// The refusal of a name whose registration was applied and changed nothing.
+fn unregistered(kind: GraphNameKind, name: &str) -> DictionaryError {
+    let what = match kind {
+        GraphNameKind::Label => "label",
+        GraphNameKind::RelationshipType => "relationship type",
+    };
+    DictionaryError::Registration(format!(
+        "{what} {name:?} was not registered; the registration was refused"
+    ))
+}
+
+/// Proposals of one batch of names before its refusal is reported: a label
+/// is refused only while a concurrent retirement of its name carries a later
+/// timestamp, which a fresh proposal moves past.
+const MAX_REGISTRATION_ATTEMPTS: usize = 4;
 
 /// Refuse an empty dictionary over stored properties: the bindings their ids
 /// need are gone. Nodes without properties need none, so the check reads node

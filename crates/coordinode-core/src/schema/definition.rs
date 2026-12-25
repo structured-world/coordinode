@@ -1576,13 +1576,34 @@ pub fn encode_edge_type_schema_key(name: &str, revision: u64) -> Vec<u8> {
     key
 }
 
-/// Key prefix of every edge type schema record and marker.
+/// Key prefix of every edge type definition.
 pub const EDGE_TYPE_SCHEMA_KEY_PREFIX: &[u8] = b"schema:edge_type:";
 
-/// The edge type name of a key written by [`encode_edge_type_schema_key`].
-/// Names cannot contain ':' (DDL grammar), so the rightmost ':' splits the
-/// name from the revision.
-pub fn decode_edge_type_schema_key_name(key: &[u8]) -> Option<&str> {
+/// Key prefix of the names of relationship types used without a definition.
+pub const EDGE_TYPE_NAME_KEY_PREFIX: &[u8] = b"schema:edge_type_name:";
+
+/// Key prefix covering every record that names a relationship type: its
+/// definitions and its registered name.
+pub const EDGE_TYPE_RECORDS_KEY_PREFIX: &[u8] = b"schema:edge_type";
+
+/// Key of the record that makes `name` a known relationship type:
+/// `schema:edge_type_name:<name>`. It holds nothing: a name declares neither
+/// a definition nor a revision, and proves no relationship is stored.
+pub fn encode_edge_type_name_key(name: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(EDGE_TYPE_NAME_KEY_PREFIX.len() + name.len());
+    key.extend_from_slice(EDGE_TYPE_NAME_KEY_PREFIX);
+    key.extend_from_slice(name.as_bytes());
+    key
+}
+
+/// The relationship type a record under [`EDGE_TYPE_RECORDS_KEY_PREFIX`]
+/// names: a registered name, or a definition written at a key of
+/// [`encode_edge_type_schema_key`]. Names cannot contain ':' (DDL grammar),
+/// so the rightmost ':' splits a definition's name from its revision.
+pub fn decode_edge_type_record_name(key: &[u8]) -> Option<&str> {
+    if let Some(name) = key.strip_prefix(EDGE_TYPE_NAME_KEY_PREFIX) {
+        return core::str::from_utf8(name).ok();
+    }
     let suffix = key.strip_prefix(EDGE_TYPE_SCHEMA_KEY_PREFIX)?;
     let (name, _revision) = core::str::from_utf8(suffix).ok()?.rsplit_once(':')?;
     Some(name)

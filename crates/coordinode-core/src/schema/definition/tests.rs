@@ -1136,3 +1136,26 @@ fn the_identity_shape_follows_the_definition() {
     temporal.resolve_identity(None).expect("temporal");
     assert_eq!(IdentityShape::of(Some(&temporal)), IdentityShape::Temporal);
 }
+
+/// Each record that names a relationship type decodes to that name, and no
+/// other catalog record does.
+#[test]
+fn a_record_names_its_relationship_type() {
+    for name in ["KNOWS", "name", "Тип"] {
+        for key in [
+            encode_edge_type_name_key(name),
+            encode_edge_type_schema_key(name, 12),
+        ] {
+            assert!(key.starts_with(EDGE_TYPE_RECORDS_KEY_PREFIX));
+            assert_eq!(decode_edge_type_record_name(&key), Some(name));
+        }
+    }
+    for other in [
+        encode_edge_type_current_revision_key("KNOWS"),
+        b"schema:edge_type:KNOWS".to_vec(),
+        b"schema:edge_type_name:\xff".to_vec(),
+        b"schema:edge_types".to_vec(),
+    ] {
+        assert_eq!(decode_edge_type_record_name(&other), None);
+    }
+}

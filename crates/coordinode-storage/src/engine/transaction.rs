@@ -264,6 +264,18 @@ pub enum CommitError {
         /// What it breaks.
         reason: String,
     },
+    /// The definition of a relationship type this attempt publishes does not
+    /// fit the relationships stored under it. Nothing was applied: neither
+    /// the definition nor the data changed.
+    #[error(
+        "the definition of relationship type '{edge_type}' does not fit what is stored: {reason}"
+    )]
+    DefinitionContradicted {
+        /// The relationship type.
+        edge_type: String,
+        /// The identity or rule that does not fit, and where.
+        reason: String,
+    },
 }
 
 /// Map a storage [`Partition`] to its wire [`PartitionId`] for Raft proposals.
@@ -2219,14 +2231,19 @@ impl<'a> Transaction<'a> {
             Evaluation::new(self.engine, &self.merge_adj_ops, &self.write_buffer, view)
                 .with_unseen_from(unseen_from)
                 .with_node_deltas(&self.merge_node_deltas)
-                .with_kept_counts(&self.kept_counts);
+                .with_kept_counts(&self.kept_counts)
+                .with_budget(self.write_budget.as_deref());
         for claim in self
             .claims
             .claims()
             .iter()
             .filter(|claim| !decided_before_admission(claim))
         {
-            match evaluation.decide(claim)? {
+            let verdict = evaluation.decide(claim).map_err(|error| match error {
+                StorageError::Budget(stop) => CommitError::Budget(stop),
+                error => error.into(),
+            })?;
+            match verdict {
                 Verdict::Holds => {}
                 Verdict::Broken => {
                     return Err(CommitError::InvariantRefused {
@@ -2255,6 +2272,20 @@ impl<'a> Transaction<'a> {
                         label,
                         node: violation.node,
                         reason: violation.reason,
+                    });
+                }
+                Verdict::Contradicts(reason) => {
+                    return Err(match &claim.scope {
+                        coordinode_core::txn::invariant::ClaimScope::EdgeTypeSchema {
+                            edge_type,
+                            ..
+                        } => CommitError::DefinitionContradicted {
+                            edge_type: edge_type.clone(),
+                            reason,
+                        },
+                        scope => CommitError::InvariantRefused {
+                            reason: format!("{:?} on {scope:?}: {reason}", claim.predicate),
+                        },
                     });
                 }
                 Verdict::HeldBy { holder, values } => {
@@ -2360,7 +2391,10 @@ impl<'a> Transaction<'a> {
                 }
                 Verdict::Holds => {}
                 // Not a verdict this read gives; not a pass either.
-                other @ (Verdict::Broken | Verdict::Undecidable | Verdict::Violates(_)) => {
+                other @ (Verdict::Broken
+                | Verdict::Undecidable
+                | Verdict::Violates(_)
+                | Verdict::Contradicts(_)) => {
                     return Err(CommitError::InvariantRefused {
                         reason: format!("unique values of {generation} decided {other:?}"),
                     });
@@ -2426,6 +2460,46 @@ impl<'a> Transaction<'a> {
             namespace: self.engine.namespace(),
             label: label.to_string(),
         }
+    }
+
+    /// The claim scope of the definition of relationship type `edge_type` in
+    /// the namespace this attempt reads and writes.
+    #[must_use]
+    pub fn edge_type_schema_scope(
+        &self,
+        edge_type: &str,
+    ) -> coordinode_core::txn::invariant::ClaimScope {
+        coordinode_core::txn::invariant::ClaimScope::EdgeTypeSchema {
+            namespace: self.engine.namespace(),
+            edge_type: edge_type.to_string(),
+        }
+    }
+
+    /// The dependence of this attempt's relationships on the definitions they
+    /// were written under, one claim for each of the types `written`. Taken
+    /// from the staged writes, so every writer of a relationship states it
+    /// and no reader does. A definition the attempt publishes itself is the
+    /// one its writes are held to.
+    fn written_definitions(&self, written: &[&str]) -> Vec<Claim> {
+        written
+            .iter()
+            .filter(|edge_type| {
+                let pointer =
+                    coordinode_core::schema::definition::encode_edge_type_current_revision_key(
+                        edge_type,
+                    );
+                !self
+                    .write_buffer
+                    .contains_key(&(Partition::Schema, pointer))
+            })
+            .map(|edge_type| {
+                Claim::new(
+                    self.edge_type_schema_scope(edge_type),
+                    coordinode_core::txn::invariant::ClaimPredicate::WrittenUnderDefinition,
+                    self.schema_generation,
+                )
+            })
+            .collect()
     }
 
     /// Replace the trend each bound claim was stated with by the one this
@@ -3203,9 +3277,20 @@ impl<'a> Transaction<'a> {
         self.fold_node_deltas_into_writes()?;
         // The pairs whose kept counts this commit changes, claimed with the
         // rest so no other count of them is decided beside it.
-        let counts =
-            crate::engine::cardinality::plan(self.engine, &self.merge_adj_ops, &self.write_buffer)?;
-        for claim in counts.claims(self.schema_generation) {
+        let types =
+            crate::engine::cardinality::touched_types(&self.merge_adj_ops, &self.write_buffer);
+        let counts = crate::engine::cardinality::plan(
+            self.engine,
+            &types,
+            &self.merge_adj_ops,
+            &self.write_buffer,
+        )?;
+        let under = self.written_definitions(&types);
+        for claim in counts
+            .claims(self.schema_generation)
+            .into_iter()
+            .chain(under)
+        {
             self.claims.insert(claim);
         }
         self.state_bound_trends();
@@ -3526,8 +3611,15 @@ impl<'a> Transaction<'a> {
         self.check_expected_versions()?;
         // Its point writes are already applied, so no state before them is
         // left to count a transition from.
-        if !crate::engine::cardinality::plan(self.engine, &self.merge_adj_ops, &self.write_buffer)?
-            .is_empty()
+        let types =
+            crate::engine::cardinality::touched_types(&self.merge_adj_ops, &self.write_buffer);
+        if !crate::engine::cardinality::plan(
+            self.engine,
+            &types,
+            &self.merge_adj_ops,
+            &self.write_buffer,
+        )?
+        .is_empty()
         {
             return Err(CommitError::InvariantRefused {
                 reason: "an edge type with kept cardinality counts is written only by a \
