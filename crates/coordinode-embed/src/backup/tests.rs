@@ -730,8 +730,16 @@ const OWN_FORMATS: [BackupFormat; 3] = [
 
 /// A dump of `db` in one of its own formats.
 fn dump(db: &Database, format: BackupFormat) -> Vec<u8> {
+    dump_at(db, format, db.engine().snapshot())
+}
+
+/// The database as it stood at `snapshot`.
+fn dump_at(
+    db: &Database,
+    format: BackupFormat,
+    snapshot: coordinode_storage::engine::StorageSnapshot,
+) -> Vec<u8> {
     let mut buf = Vec::new();
-    let snapshot = db.engine().snapshot();
     let interner = db.interner().unwrap();
     match format {
         BackupFormat::Json => export::export_json(db.engine(), &interner, 1, &snapshot, &mut buf),
@@ -2361,8 +2369,8 @@ fn a_binary_load_writes_no_posting_under_a_definition_it_was_not_checked_against
 }
 
 /// A binary load interrupted between the batches of its own definitions
-/// completes when it is rerun: a definition is made current only once its
-/// body is in.
+/// completes when it is rerun, in whichever order the input lists them: a
+/// definition is made current only once its body is in.
 /// Bug prevented: a dump names the current revisions ahead of the bodies, and
 /// a load cut between the two left a definition nobody could read, the rerun
 /// of the load included.
@@ -2376,51 +2384,56 @@ fn a_binary_load_interrupted_among_its_definitions_completes() {
     schema.add_property(PropertyDef::new("w", PropertyType::Int));
     schema.resolve_identity(None).unwrap();
     let body_key = encode_edge_type_schema_key("KNOWS", schema.schema_revision);
-    let mut entries = vec![export::BackupEntry::Schema {
-        key: encode_edge_type_current_revision_key("KNOWS"),
-        value: schema.schema_revision.to_be_bytes().to_vec(),
-    }];
-    // Enough records between the two for a batch to end there.
-    entries.extend(
-        (0..restore::BATCH_RECORDS).map(|n| export::BackupEntry::Schema {
-            key: [EDGE_TYPE_NAME_KEY_PREFIX, format!("T{n}").as_bytes()].concat(),
-            value: Vec::new(),
-        }),
+    let pointer_key = encode_edge_type_current_revision_key("KNOWS");
+    let pointer = (
+        pointer_key.clone(),
+        schema.schema_revision.to_be_bytes().to_vec(),
     );
-    entries.push(export::BackupEntry::Schema {
-        key: body_key.clone(),
-        value: schema.to_msgpack().unwrap(),
-    });
-    let mut input = one_node_dump();
-    input.extend(encode_dump(&entries));
+    let body = (body_key.clone(), schema.to_msgpack().unwrap());
+    for (first, second) in [(&pointer, &body), (&body, &pointer)] {
+        // Enough records between the two for a batch to end there.
+        let between = (0..restore::BATCH_RECORDS).map(|n| {
+            let name = [EDGE_TYPE_NAME_KEY_PREFIX, format!("T{n}").as_bytes()].concat();
+            (name, Vec::new())
+        });
+        let entries: Vec<_> = core::iter::once(first.clone())
+            .chain(between)
+            .chain([second.clone()])
+            .map(|(key, value)| export::BackupEntry::Schema { key, value })
+            .collect();
+        let mut input = one_node_dump();
+        input.extend(encode_dump(&entries));
 
-    let dir = tempfile::tempdir().unwrap();
-    let mut db = Database::open(dir.path()).unwrap();
-    let cut = db.restore(
-        BackupFormat::Binary,
-        &Interposed {
-            input: &input,
-            at: entry_offset(
-                &input,
-                |entry| matches!(entry, export::BackupEntry::Schema { key, .. } if *key == body_key),
-            ),
-            pass: 2,
-            opened: std::cell::Cell::new(0),
-            act: &|| Err(std::io::Error::other("cut")),
-        },
-        &forced(),
-    );
-    assert!(
-        matches!(&cut, Err(restore::RestoreError::Io(e)) if e.to_string() == "cut"),
-        "{cut:?}"
-    );
-    assert!(load_recorded(&db));
-    assert_eq!(node_count(&mut db), 1, "the batch before the cut is in");
-    assert_eq!(db.edge_type_schemas().unwrap(), [], "none is current yet");
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(dir.path()).unwrap();
+        let cut = db.restore(
+            BackupFormat::Binary,
+            &Interposed {
+                input: &input,
+                at: entry_offset(&input, |entry| {
+                    matches!(entry, export::BackupEntry::Schema { key, .. } if *key == second.0)
+                }),
+                pass: 2,
+                opened: std::cell::Cell::new(0),
+                act: &|| Err(std::io::Error::other("cut")),
+            },
+            &forced(),
+        );
+        assert!(
+            matches!(&cut, Err(restore::RestoreError::Io(e)) if e.to_string() == "cut"),
+            "{cut:?}"
+        );
+        assert!(load_recorded(&db));
+        assert_eq!(node_count(&mut db), 1, "the batch before the cut is in");
+        assert_eq!(db.edge_type_schemas().unwrap(), [], "none is current yet");
 
-    db.restore(BackupFormat::Binary, &input, &forced()).unwrap();
-    assert!(!load_recorded(&db));
-    assert_eq!(db.edge_type_schemas().unwrap(), [schema]);
+        db.restore(BackupFormat::Binary, &input, &forced()).unwrap();
+        assert!(!load_recorded(&db));
+        assert_eq!(
+            db.edge_type_schemas().unwrap(),
+            core::slice::from_ref(&schema)
+        );
+    }
 }
 
 /// A batch refused for a reservation of another commit in flight is no
@@ -2467,33 +2480,89 @@ fn a_binary_load_refused_beside_a_commit_in_flight_names_no_schema_mismatch() {
     );
 }
 
-/// A binary dump lists what makes the revisions of its definitions current
-/// after every other record of the catalog, and the catalog as it stood at
-/// its snapshot.
-/// Bug prevented: listed by key, a current revision led its body, and a
-/// definition made after the snapshot was in the dump.
+/// A dump is of one instant, in every format: definitions, indexes and names
+/// made after its snapshot are not in it, and its manifest is of the catalog
+/// it lists.
+/// Bug prevented: the records were of the snapshot and the schema, or the
+/// manifest over it, of the time of the export, so a target holding exactly
+/// the dumped schema was refused.
 #[test]
-fn a_binary_dump_lists_current_revisions_last_and_at_its_snapshot() {
+fn a_dump_is_of_its_snapshot_in_every_format() {
+    use coordinode_core::schema::definition::EdgeTypeSchema;
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.execute_cypher("CREATE NODE TYPE City WITH (name: STRING)")
+        .unwrap();
+    db.define_edge_type(EdgeTypeSchema::new("KNOWS")).unwrap();
+    db.execute_cypher("CREATE (:City {name: 'a'})-[:KNOWS]->(:City {name: 'b'})")
+        .unwrap();
+    let snapshot = db.engine().snapshot();
+    let before = OWN_FORMATS.map(|format| dump(&db, format));
+
+    db.define_edge_type(EdgeTypeSchema::new("LATER")).unwrap();
+    db.execute_cypher("CREATE NODE TYPE Town WITH (name: STRING)")
+        .unwrap();
+    db.execute_cypher("CREATE INDEX later FOR (c:City) ON (c.name)")
+        .unwrap();
+    for (format, before) in OWN_FORMATS.into_iter().zip(before) {
+        assert_ne!(dump(&db, format), before, "{format:?}: the catalog changed");
+        assert!(
+            dump_at(&db, format, snapshot) == before,
+            "{format:?}: the dump of the snapshot changed with the catalog"
+        );
+    }
+}
+
+/// A target holding exactly the schema a binary dump was made under takes it,
+/// whatever was defined in the source after the snapshot.
+#[test]
+fn a_target_of_the_dumped_schema_takes_a_dump_made_before_a_definition() {
+    use coordinode_core::schema::definition::EdgeTypeSchema;
+    let source_dir = tempfile::tempdir().unwrap();
+    let source = Database::open(source_dir.path()).unwrap();
+    source
+        .define_edge_type(EdgeTypeSchema::new("KNOWS"))
+        .unwrap();
+    let snapshot = source.engine().snapshot();
+    let schema_alone = dump(&source, BackupFormat::Binary);
+    source
+        .define_edge_type(EdgeTypeSchema::new("LATER"))
+        .unwrap();
+    let input = dump_at(&source, BackupFormat::Binary, snapshot);
+
+    let dir = tempfile::tempdir().unwrap();
+    let target = Database::open(dir.path()).unwrap();
+    let options = RestoreOptions::default();
+    target
+        .restore(BackupFormat::Binary, &schema_alone, &options)
+        .unwrap();
+    target
+        .restore(BackupFormat::Binary, &input, &options)
+        .unwrap();
+    let names: Vec<String> = target
+        .edge_type_schemas()
+        .unwrap()
+        .into_iter()
+        .map(|schema| schema.name)
+        .collect();
+    assert_eq!(names, ["KNOWS"]);
+}
+
+/// A binary dump lists what makes the revisions of its definitions current
+/// after every other record.
+/// Bug prevented: listed by key, a current revision led its body.
+#[test]
+fn a_binary_dump_lists_current_revisions_last() {
     use coordinode_core::schema::definition::{
         CURRENT_REVISION_KEY_PREFIX, EdgeTypeSchema, encode_edge_type_current_revision_key,
-        encode_edge_type_schema_key, encode_label_current_revision_key,
+        encode_label_current_revision_key,
     };
     let dir = tempfile::tempdir().unwrap();
     let mut db = Database::open(dir.path()).unwrap();
     db.execute_cypher("CREATE NODE TYPE City WITH (name: STRING)")
         .unwrap();
     db.define_edge_type(EdgeTypeSchema::new("KNOWS")).unwrap();
-    let snapshot = db.engine().snapshot();
-    db.define_edge_type(EdgeTypeSchema::new("LATER")).unwrap();
-    let mut input = Vec::new();
-    export::export_binary(
-        db.engine(),
-        &db.interner().unwrap(),
-        1,
-        &snapshot,
-        &mut input,
-    )
-    .unwrap();
+    let input = dump(&db, BackupFormat::Binary);
 
     let mut rest = input.as_slice();
     let mut keys = Vec::new();
@@ -2511,55 +2580,129 @@ fn a_binary_dump_lists_current_revisions_last_and_at_its_snapshot() {
     ] {
         assert_eq!(keys.iter().filter(|key| **key == name).count(), 1);
     }
-    let revision = db.edge_type_schemas().unwrap()[0].schema_revision;
-    for later in [
-        encode_edge_type_current_revision_key("LATER"),
-        encode_edge_type_schema_key("LATER", revision),
-    ] {
-        assert!(!keys.contains(&later), "made after the snapshot");
-    }
 }
 
-/// A dump whose current revision names nothing is refused: a record that is
-/// none before anything is written, one without a body without being made
-/// current.
+/// A dump whose current revision names nothing, or a body the dump does not
+/// hold, is refused before anything is written, and the target takes the
+/// corrected dump: also a target that has the definition, whose body is none
+/// of the dump's.
+/// Bug prevented: a missing body was found once the nodes were in, and the
+/// target then took neither that input again nor another.
 #[test]
-fn a_current_revision_of_nothing_is_never_made_current() {
+fn a_dump_missing_the_body_of_a_current_revision_leaves_the_target_as_it_was() {
     use coordinode_core::schema::definition::{
-        encode_edge_type_current_revision_key, encode_label_current_revision_key,
+        EdgeTypeSchema, LabelSchema, PlacementPolicy, encode_edge_type_current_revision_key,
+        encode_edge_type_schema_key, encode_label_current_revision_key, encode_label_schema_key,
     };
-    let revision = 7u64.to_be_bytes().to_vec();
-    for (key, value, why, nodes) in [
+    use coordinode_core::schema::label_id::{BindingState, LabelBinding, LabelId};
+
+    let mut knows = EdgeTypeSchema::new("KNOWS");
+    knows.resolve_identity(None).unwrap();
+    let knows_pointer = (
+        encode_edge_type_current_revision_key("KNOWS"),
+        knows.schema_revision.to_be_bytes().to_vec(),
+    );
+    let knows_body = (
+        encode_edge_type_schema_key("KNOWS", knows.schema_revision),
+        knows.to_msgpack().unwrap(),
+    );
+    let city = LabelSchema::new("City", PlacementPolicy::NodeId);
+    let city_id = LabelId::new(9).unwrap();
+    let city_binding = LabelBinding {
+        id: city_id,
+        revision: city.schema_revision,
+        state: BindingState::Declared,
+    };
+    let city_pointer = (
+        encode_label_current_revision_key("City"),
+        city_binding.encode().to_vec(),
+    );
+    let city_body = (
+        encode_label_schema_key(city_id, city.schema_revision),
+        city.to_msgpack().unwrap(),
+    );
+    let malformed = |key: &[u8]| (key.to_vec(), vec![1, 2]);
+    let mut nameless = knows_body.clone();
+    nameless.1.clear();
+    let holds_none = "names a definition the dump does not hold";
+    for (records, why, corrected, defined_in_target) in [
         (
-            encode_edge_type_current_revision_key("KNOWS"),
-            vec![1, 2],
+            vec![malformed(&knows_pointer.0)],
             "names no revision",
-            0,
+            [&knows_body, &knows_pointer],
+            false,
         ),
         (
-            encode_label_current_revision_key("City"),
-            vec![1, 2],
+            vec![malformed(&city_pointer.0)],
             "names no revision",
-            0,
+            [&city_body, &city_pointer],
+            false,
         ),
         (
-            encode_edge_type_current_revision_key("KNOWS"),
-            revision,
-            "names a revision the dump does not hold",
-            1,
+            vec![knows_pointer.clone()],
+            holds_none,
+            [&knows_body, &knows_pointer],
+            false,
+        ),
+        // A record that only names the type is no body.
+        (
+            vec![nameless, knows_pointer.clone()],
+            holds_none,
+            [&knows_body, &knows_pointer],
+            false,
+        ),
+        (
+            vec![city_pointer.clone()],
+            holds_none,
+            [&city_body, &city_pointer],
+            false,
+        ),
+        (
+            vec![knows_pointer.clone()],
+            holds_none,
+            [&knows_body, &knows_pointer],
+            true,
         ),
     ] {
-        let mut input = one_node_dump();
-        input.extend(encode_dump(&[export::BackupEntry::Schema { key, value }]));
+        let with = |records: &[(Vec<u8>, Vec<u8>)]| {
+            let entries: Vec<_> = records
+                .iter()
+                .cloned()
+                .map(|(key, value)| export::BackupEntry::Schema { key, value })
+                .collect();
+            let mut input = one_node_dump();
+            input.extend(encode_dump(&entries));
+            input
+        };
         let dir = tempfile::tempdir().unwrap();
         let mut db = Database::open(dir.path()).unwrap();
-        let refused = db.restore(BackupFormat::Binary, &input, &RestoreOptions::default());
+        if defined_in_target {
+            db.define_edge_type(EdgeTypeSchema::new("KNOWS")).unwrap();
+            let stored = db
+                .engine()
+                .get(
+                    coordinode_storage::engine::partition::Partition::Schema,
+                    &knows_pointer.0,
+                )
+                .unwrap();
+            assert_eq!(stored.as_deref(), Some(&*knows_pointer.1));
+        }
+        let before = db.edge_type_schemas().unwrap();
+
+        let refused = db.restore(BackupFormat::Binary, &with(&records), &forced());
         assert!(
             matches!(&refused, Err(restore::RestoreError::InvalidFormat(m)) if m.contains(why)),
             "{refused:?}"
         );
-        assert_eq!(db.edge_type_schemas().unwrap(), []);
-        assert!(node_count(&mut db) <= nodes, "{why}");
+        assert_eq!(db.edge_type_schemas().unwrap(), before);
+        assert_eq!(node_count(&mut db), 0, "{why}");
+        assert!(!load_recorded(&db), "{why}");
+
+        let corrected = with(&corrected.map(Clone::clone));
+        db.restore(BackupFormat::Binary, &corrected, &forced())
+            .unwrap();
+        assert_eq!(node_count(&mut db), 1);
+        assert!(!load_recorded(&db));
     }
 }
 
