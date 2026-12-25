@@ -86,6 +86,7 @@ tracing-subscriber = { workspace = true }
 tracing-appender = { workspace = true }
 thiserror = { workspace = true }
 rmpv = { workspace = true }
+rmp-serde = { workspace = true }
 sha2 = { workspace = true }
 hex = "0.4"
 tokio-stream = { version = "0.1", features = ["sync"] }

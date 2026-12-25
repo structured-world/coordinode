@@ -217,6 +217,14 @@ fn decode_document(bytes: &[u8]) -> Result<rmpv::Value, ClientError> {
             rest.len()
         )));
     }
+    // `rmpv` reads 0xc1, which begins no value, as nil. The same byte is data
+    // inside one, though never in UTF-8, so a document that holds it is read
+    // once more by a reader that refuses the marker.
+    if bytes.contains(&0xc1) {
+        rmp_serde::from_slice::<serde::de::IgnoredAny>(bytes).map_err(|e| {
+            ClientError::UnexpectedAnswer(format!("a document is not a MessagePack value: {e}"))
+        })?;
+    }
     Ok(value)
 }
 
