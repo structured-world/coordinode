@@ -274,14 +274,18 @@ fn a_constraint_activated_later_is_answered_by_its_activation() {
         }));
 
         let asleep = sleeps();
-        let (held_at, waited, answered) = std::thread::scope(|scope| {
+        let ((published, held_at), waited, answered) = std::thread::scope(|scope| {
             let defining =
                 scope.spawn(|| db.execute_cypher_shared_with(define, None, None, &options));
             let held_at = admission.recv().expect("the proof ran");
+            let published = coordinode_modality::LocalSchemaStore::new(&db.engine_shared())
+                .label_changed_at("Note")
+                .expect("read")
+                .expect("published before its proof");
             let waited = sleeps_in_a_wait(&defining, asleep);
             end.send(()).expect("the holder waits");
             (
-                held_at,
+                (published, held_at),
                 waited,
                 defining.join().expect("the caller's thread"),
             )
@@ -291,11 +295,16 @@ fn a_constraint_activated_later_is_answered_by_its_activation() {
         assert_eq!(waited, awaits, "{waits_for:?}");
         let activated = stats.in_force_ts.expect("in force");
         assert!(activated > held_at, "{stats:?}");
-        assert!(stats.commit_ts < Some(held_at), "its own commit: {stats:?}");
+        assert!(published < held_at, "published at {published}, {held_at}");
+        assert_eq!(
+            stats.commit_ts, None,
+            "the catalog commits the constraint, the statement nothing"
+        );
+        let covered = stats.read_ts.expect("its view");
         if awaits {
-            assert!(stats.read_ts >= Some(activated), "covered: {stats:?}");
+            assert!(covered >= activated, "covered: {stats:?}");
         } else {
-            assert!(stats.read_ts < Some(held_at), "not covered: {stats:?}");
+            assert!(covered < held_at, "not covered: {stats:?}");
         }
 
         let settled = db.causal_receipt();

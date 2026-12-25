@@ -229,6 +229,10 @@ async fn a_change_answered_in_force_is_so_at_a_member_behind_it() {
 
         // The same logical client goes on at member 3, over a new connection.
         let bookmark = definer.causal_bookmark();
+        assert!(
+            bookmark > published,
+            "{what}: its session is bounded past the publication"
+        );
         drop(definer);
         let mut again = connected(members[2].1, transport).await;
         again.advance_causal_bookmark(bookmark);
@@ -240,7 +244,12 @@ async fn a_change_answered_in_force_is_so_at_a_member_behind_it() {
             )
             .await
             .expect(&what);
-        assert_eq!(rows.len(), 1, "{what}: the change is in force: {rows:?}");
+        let titles: Vec<_> = rows.iter().map(|row| row.get("title")).collect();
+        assert_eq!(
+            titles,
+            [Some(&Value::String("x".into()))],
+            "{what}: the change is in force"
+        );
         nemesis::heal();
     }
 }
