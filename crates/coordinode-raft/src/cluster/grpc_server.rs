@@ -27,6 +27,7 @@ use tonic_types::{ErrorDetails, StatusExt};
 
 use super::admission::{Admission, MembersReply, Operation};
 use super::append_reply::AppendReply;
+use super::handed_append::{AnswersInOrder, answered};
 use super::version::{
     HandshakeService, VersionGate, read_handshake, refusal_status, write_handshake,
 };
@@ -83,36 +84,39 @@ impl GroupReplica {
 
 /// What this member's consensus answers an append with.
 type AppendAnswer =
-    Result<openraft::raft::AppendResult<TypeConfig>, openraft::error::Fatal<TypeConfig>>;
+    Result<openraft::raft::AppendResult<TypeConfig>, openraft::error::RaftError<TypeConfig>>;
 
 /// Hand `req` to the consensus and wait for its answer. The room its entries
 /// take is reserved first, or they are refused as unavailable: the leader
 /// admitted them against its own limit, and this member's log append must not
-/// meet its limit inside the write either. A heartbeat writes nothing and
-/// keeps this member following its leader, so it waits for no space.
+/// meet its limit inside the write either. The room is the entries' until the
+/// answer, whether or not this is still awaited. A heartbeat writes nothing
+/// and keeps this member following its leader, so it waits for no space.
 async fn append_one(
     raft: &Arc<RaftInstance>,
     space: &coordinode_storage::engine::space::SpaceGuard,
     catch_up: &super::catch_up::CatchUp,
     req: openraft::raft::AppendEntriesRequest<TypeConfig>,
 ) -> Result<openraft::raft::AppendResult<TypeConfig>, Status> {
-    let _room = if req.entries.is_empty() {
-        Rooms::default()
+    let answer = if req.entries.is_empty() {
+        catch_up.note(&req);
+        raft.append_entries(req).await
     } else {
-        reserve_entries(space, &req)?
+        let room = reserve_entries(space, &req)?;
+        catch_up.note(&req);
+        let raft = Arc::clone(raft);
+        answered(async move { raft.append_entries(req).await }, room).await
     };
-    catch_up.note(&req);
-    raft.append_entries(req)
-        .await
-        .map_err(|e| Status::internal(format!("append_entries: {e}")))
+    answer.map_err(|e| Status::internal(format!("append_entries: {e}")))
 }
 
 /// Hand the requests of `input` to the consensus as they come, without
 /// waiting for the answer to one before the next, and give its answers in
 /// order. Heartbeats pass while the disk is below its reserve; the first
 /// request carrying entries that do not fit ends the input and leaves the
-/// refusal in `cut`. A request's room is owned from before it reaches the
-/// consensus until its answer.
+/// refusal in `cut`. The first answer that is not a success ends the answers.
+/// A request's room is its own from before it reaches the consensus until the
+/// consensus answered it, whatever became of the stream by then.
 fn append_each(
     raft: &Arc<RaftInstance>,
     space: Arc<coordinode_storage::engine::space::SpaceGuard>,
@@ -120,33 +124,26 @@ fn append_each(
     input: impl Stream<Item = openraft::raft::AppendEntriesRequest<TypeConfig>> + Send + 'static,
     cut: Arc<parking_lot::Mutex<Option<Status>>>,
 ) -> impl Stream<Item = AppendAnswer> + Send + 'static {
-    let owed: Arc<parking_lot::Mutex<std::collections::VecDeque<Rooms>>> = Arc::default();
-    let owed_in = Arc::clone(&owed);
-    let input = input
-        .take_while(move |req| {
-            let room = if req.entries.is_empty() {
-                Ok(Rooms::default())
-            } else {
-                reserve_entries(&space, req)
-            };
-            let pass = match room {
-                Ok(room) => {
-                    owed_in.lock().push_back(room);
-                    true
-                }
+    let raft = Arc::clone(raft);
+    let appends = input.scan((), move |(), req| {
+        let room = if req.entries.is_empty() {
+            None
+        } else {
+            match reserve_entries(&space, &req) {
+                Ok(room) => Some(room),
                 Err(refused) => {
                     *cut.lock() = Some(refused);
-                    false
+                    return futures_util::future::ready(None);
                 }
-            };
-            futures_util::future::ready(pass)
-        })
-        .inspect(move |req| catch_up.note(req));
-    raft.stream_append(input).inspect(move |answer| {
-        if answer.is_ok() {
-            // The oldest request is answered: its room is given back.
-            drop(owed.lock().pop_front());
-        }
+            }
+        };
+        catch_up.note(&req);
+        let raft = Arc::clone(&raft);
+        let append = async move { raft.append_entries(req).await };
+        futures_util::future::ready(Some((append, room)))
+    });
+    AnswersInOrder::new(appends, |answer: &AppendAnswer| {
+        !matches!(answer, Ok(Ok(_)))
     })
 }
 
@@ -789,10 +786,10 @@ impl RaftService for RaftGrpcHandler {
             Err(fatal) => Err(Status::internal(format!("fatal: {fatal}"))),
         });
 
-        // openraft ends the reply stream only on the next request once its
-        // consensus has stopped: on a stream an idle leader sends nothing
-        // over, it never would, and the open stream keeps its connection,
-        // and the services that connection routes to, alive past the stop.
+        // A consensus that has stopped answers only the next request: on a
+        // stream an idle leader sends nothing over, it never would, and the
+        // open stream keeps its connection, and the services that
+        // connection routes to, alive past the stop.
         // So the stream also ends when the stop is published.
         let watched = Arc::clone(&replica.raft);
         let consensus_stopped = async move {
@@ -806,13 +803,11 @@ impl RaftService for RaftGrpcHandler {
         };
         let output_stream = output_stream.take_until(consensus_stopped);
 
-        // openraft ends the reply stream without a word once its consensus
-        // has stopped: the request it could not deliver goes unanswered. A
-        // leader reading a cleanly ended stream keeps waiting on that request
-        // and neither retries nor falls back to a snapshot, so such a stream
-        // ends with an error that makes the leader reconnect. The stop is
-        // already in the metrics by then: the core publishes it before it
-        // drops the queue whose closing ended the stream.
+        // Ended by the stop, the answers end without a word and may leave a
+        // request unanswered. A leader reading a cleanly ended stream keeps
+        // waiting on that request and neither retries nor falls back to a
+        // snapshot, so such a stream ends with an error that makes the leader
+        // reconnect.
         let raft = Arc::clone(&replica.raft);
         let stopped = futures_util::stream::once(async move {
             use openraft::async_runtime::watch::WatchReceiver;

@@ -347,3 +347,31 @@ async fn the_refusal_of_a_request_leaves_the_room_of_the_next_one_held() {
     drop(second_gate);
     member.ends_at(last.index + 1).await;
 }
+
+/// A dropped stream releases its input even while no request is coming: the
+/// input owns the caller's admission, so one kept waiting after the leader
+/// went away would hold it, and the Raft handle, for good.
+#[tokio::test]
+async fn a_dropped_append_stream_releases_its_input() {
+    let (_dir, engine) = limited_engine(u32::MAX);
+    let node = RaftNode::single_node(Arc::clone(&engine)).await.unwrap();
+    let owned = Arc::new(());
+    let watched = Arc::downgrade(&owned);
+    // Never yields: the leader opened the stream and sends nothing more.
+    let input = futures_util::stream::poll_fn(move |_| {
+        let _owned = &owned;
+        std::task::Poll::Pending
+    });
+    let mut answers = Box::pin(append_each(
+        node.raft(),
+        Arc::clone(engine.space()),
+        CatchUp::new(None),
+        input,
+        Arc::default(),
+    ));
+    assert!(futures_util::poll!(answers.next()).is_pending());
+    assert_eq!(watched.strong_count(), 1);
+    drop(answers);
+    assert_eq!(watched.strong_count(), 0, "the input was kept");
+    node.shutdown().await.unwrap();
+}

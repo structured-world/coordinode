@@ -30,6 +30,7 @@ pub mod admission;
 mod append_reply;
 mod catch_up;
 pub mod grpc_server;
+mod handed_append;
 mod log_release;
 pub mod nemesis;
 pub(crate) mod network;
