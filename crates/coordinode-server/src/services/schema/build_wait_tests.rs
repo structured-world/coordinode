@@ -33,6 +33,9 @@ const BUILD_WAIT: Duration = Duration::from_secs(10);
 /// and well inside [`BUILD_WAIT`].
 const COMMIT_WAIT: Duration = Duration::from_secs(4);
 
+/// The time of a call that ends before [`BUILD_WAIT`] does.
+const CALL_TIME: Duration = Duration::from_secs(2);
+
 /// Whether a build of `svc` waits for the transactions opened before it.
 fn a_build_awaits_older(svc: &SchemaServiceImpl) -> bool {
     svc.database()
@@ -277,6 +280,118 @@ async fn a_client_leaving_a_build_leaves_it_running() {
         .expect("inspect")
         .expect("the build is known");
     assert_eq!(state(), Some((ConstraintState::Active, operation)));
+}
+
+/// The state and the operation of constraint `user_email`.
+fn user_email(svc: &SchemaServiceImpl) -> (ConstraintState, u64) {
+    let constraints = svc.database().read().constraints().expect("list");
+    let stands = constraints
+        .iter()
+        .find(|c| c.constraint.name == "user_email")
+        .expect("it stands");
+    (
+        stands.constraint.state,
+        stands.operation.expect("its build").as_raw(),
+    )
+}
+
+/// Commit `older` and wait for the build of `operation`, published as if
+/// nobody had ever waited for it.
+async fn the_build_goes_on(
+    svc: &SchemaServiceImpl,
+    session: &DatabaseCursorEngine,
+    older: TransactionId,
+    operation: u64,
+) {
+    commit(session, older).expect("committed");
+    let built = svc
+        .get_index_build(Request::new(schema::GetIndexBuildRequest {
+            operation: Some(operation),
+            wait: Some(prost_types::Duration::try_from(PATIENCE).expect("a wait")),
+        }))
+        .await
+        .expect("inspect")
+        .into_inner();
+    assert_eq!(
+        built.state,
+        schema::IndexBuildState::Published as i32,
+        "{built:?}"
+    );
+}
+
+/// A constraint whose wait for its build ends while the call has time left
+/// is answered as it stands, validating, with the build going on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_constraint_outwaiting_its_build_is_answered_validating() {
+    let (svc, session, older, _dir) = with_an_open_transaction(&[]).await;
+    let mut request = Request::new(schema::CreateConstraintRequest {
+        wait: Some(prost_types::Duration::try_from(Duration::from_millis(200)).expect("a wait")),
+        ..unique("user_email", "User", "email")
+    });
+    request.set_timeout(PATIENCE);
+    let created = svc
+        .create_constraint(request)
+        .await
+        .expect("answered within its time")
+        .into_inner();
+    assert_eq!(
+        created.state,
+        schema::ConstraintState::Validating as i32,
+        "{created:?}"
+    );
+    let operation = created.build.expect("its build").operation;
+    the_build_goes_on(&svc, &session, older, operation).await;
+    assert_eq!(user_email(&svc), (ConstraintState::Active, operation));
+}
+
+/// A constraint whose call runs out of time before the wait for its build
+/// ends is refused as late; it stands, and its build makes it active.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_constraint_whose_call_ends_before_its_build_is_late() {
+    let (svc, session, older, _dir) = with_an_open_transaction(&[]).await;
+    let mut request = Request::new(unique("user_email", "User", "email"));
+    request.set_timeout(CALL_TIME);
+    let creating = tokio::spawn({
+        let svc = Arc::clone(&svc);
+        async move { svc.create_constraint(request).await }
+    });
+    until_a_build_awaits_older(&svc).await;
+    let late = tokio::time::timeout(COMMIT_WAIT, creating)
+        .await
+        .expect("it ends with its own time")
+        .expect("the call ends")
+        .expect_err("out of time");
+    assert_eq!(late.code(), tonic::Code::DeadlineExceeded, "{late:?}");
+    let (state, operation) = user_email(&svc);
+    assert_eq!(state, ConstraintState::Validating);
+    the_build_goes_on(&svc, &session, older, operation).await;
+    assert_eq!(user_email(&svc), (ConstraintState::Active, operation));
+}
+
+/// The same of a statement creating an index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_whose_statement_ends_before_its_build_is_late() {
+    let (svc, session, older, _dir) = with_an_open_transaction(&[]).await;
+    let cypher = CypherServiceImpl::new(Arc::clone(svc.database()));
+    let mut request = call("CREATE INDEX user_email ON :User(email)");
+    request.set_timeout(CALL_TIME);
+    let creating = tokio::spawn(async move { cypher.execute_cypher(request).await });
+    until_a_build_awaits_older(&svc).await;
+    let late = tokio::time::timeout(COMMIT_WAIT, creating)
+        .await
+        .expect("it ends with its own time")
+        .expect("the statement ends")
+        .expect_err("out of time");
+    assert_eq!(late.code(), tonic::Code::DeadlineExceeded, "{late:?}");
+    let building = svc
+        .database()
+        .read()
+        .index_build_status()
+        .expect("inspect")
+        .into_iter()
+        .find(|build| build.phase == Some(BuildPhase::AwaitingOlderTransactions))
+        .expect("the build goes on");
+    the_build_goes_on(&svc, &session, older, building.generation.as_raw()).await;
 }
 
 /// A presence constraint, which no index is built for, waits for the proof of
