@@ -10398,6 +10398,20 @@ impl Deployment {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// The latest snapshot no entry still to apply here lands under, whoever
+    /// leads now or later: the closed bound of the entries applied. `None`
+    /// for a store no Raft log applies to, and for a member that holds no
+    /// bound: one that has applied no entry carrying it, or reopened before
+    /// the entries whose bound it had not flushed were applied again. Nothing
+    /// proves a view stable there.
+    pub fn settled_view(&self) -> Option<lsm_tree::SeqNo> {
+        self.raft_fence()?;
+        match self.closure_frontier() {
+            0 => None,
+            closed => Some(closed),
+        }
+    }
+
     /// The Schema writes entry `index` makes after its proposals, with the
     /// timestamp to write them at, when the entry changes the ledger: the
     /// ledger's head with the closed bound `below` it carries (`0` for
@@ -10529,11 +10543,13 @@ impl Deployment {
         }
         let below = state.ledger.below();
         drop(state);
-        let previous = self
-            .closure_frontier
-            .fetch_max(below, std::sync::atomic::Ordering::AcqRel);
-        if below > previous {
+        // Entries apply one at a time: nothing else raises it meanwhile.
+        if below > self.closure_frontier() {
+            // Held before it is shown: a view taken at the bound is granted
+            // its pin.
             self.coordinator.hold_closed_bound(below);
+            self.closure_frontier
+                .store(below, std::sync::atomic::Ordering::Release);
             self.applied_feed.closed(index, below - 1);
         }
         Ok(())

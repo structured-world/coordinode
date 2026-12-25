@@ -329,6 +329,50 @@ async fn a_group_forms_around_existing_data_however_slow_its_snapshot() {
     node.shutdown().await.expect("shutdown");
 }
 
+/// A group formed around existing data has closed it by the time its first
+/// member serves: every commit the store held is below the bound, though no
+/// entry of the log carried one, and the base snapshot carries the bound to
+/// the members that start from it. Reopened, the member still holds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_formed_around_existing_data_has_closed_it() {
+    use coordinode_core::txn::timestamp::TimestampOracle;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = coordinode_storage::engine::config::StorageConfig::with_endpoints(vec![
+        coordinode_storage::engine::config::EndpointConfig::new(
+            "default",
+            dir.path(),
+            coordinode_storage::engine::config::Media::Hdd,
+            coordinode_storage::engine::config::Durability::Durable,
+            coordinode_storage::engine::config::Tier::Warm,
+        ),
+    ]);
+    let mut closed = 0;
+    for formed in [false, true] {
+        let oracle = Arc::new(TimestampOracle::new());
+        let engine = Arc::new(
+            StorageEngine::open_with_oracle(&config, Arc::clone(&oracle)).expect("open the store"),
+        );
+        if !formed {
+            engine
+                .put(Partition::Node, b"node:1:existing", b"v")
+                .expect("existing data");
+            closed = engine.current_seqno();
+        }
+        let node = RaftNode::open_with_oracle(1, Arc::clone(&engine), Some(oracle))
+            .await
+            .expect("open the member");
+        let bound = engine.closure_frontier();
+        assert!(
+            bound >= closed,
+            "formed before: {formed}; the bound {bound} leaves out what is below {closed}"
+        );
+        assert_eq!(engine.settled_view(), Some(bound));
+        closed = bound;
+        node.shutdown().await.expect("shutdown");
+    }
+}
+
 #[tokio::test]
 async fn single_node_bootstrap_becomes_leader() {
     let (_dir, engine) = test_engine();

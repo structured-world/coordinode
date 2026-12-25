@@ -4489,7 +4489,8 @@ async fn publish_existing_state_as_group_base(
         )
         .await
         .ok()
-        .and_then(|m| m.last_applied);
+        .and_then(|m| m.last_applied)
+        .map(|applied| applied.index);
     let Some(applied) = applied else {
         return Err(RaftNodeError::Init(
             "a group formed around existing data stopped before it applied its own membership \
@@ -4497,6 +4498,14 @@ async fn publish_existing_state_as_group_base(
                 .to_string(),
         ));
     };
+
+    // No entry carried the existing data, so none closed it: until one does,
+    // no member can tell what it holds from what the log has still to bring.
+    // In the snapshot, for whoever starts from it.
+    let applied = crate::closure::close_base(raft, engine)
+        .await
+        .map_err(|e| RaftNodeError::Init(format!("closing the existing state: {e}")))?
+        .unwrap_or(applied);
 
     raft.trigger()
         .snapshot()
@@ -4506,7 +4515,7 @@ async fn publish_existing_state_as_group_base(
     let waiting = raft.wait(None);
     let snapshot = tokio::select! {
         built = waiting.metrics(
-            |m| m.snapshot.is_some_and(|s| s.index >= applied.index) || m.running_state.is_err(),
+            |m| m.snapshot.is_some_and(|s| s.index >= applied) || m.running_state.is_err(),
             "the snapshot of the existing state completes",
         ) => built.ok().and_then(|m| m.snapshot),
         Ok(()) = put_off.changed() => {
@@ -4517,7 +4526,7 @@ async fn publish_existing_state_as_group_base(
             ));
         }
     };
-    let Some(snapshot) = snapshot.filter(|s| s.index >= applied.index) else {
+    let Some(snapshot) = snapshot.filter(|s| s.index >= applied) else {
         return Err(RaftNodeError::Init(
             "the node stopped before the snapshot carrying this store's existing data \
              completed, so the data could not be published as the group's base state"

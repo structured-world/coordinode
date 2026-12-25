@@ -3774,6 +3774,10 @@ fn replicated_read_bounded_at_a_commit_in_flight_waits_for_it(
     let (in_flight, admission) = pending
         .admit_allocated(|| db.oracle.next().as_raw(), Vec::new(), Vec::new(), None)
         .expect("admit a commit");
+    // Its entry applied and closed it; only the registration is left.
+    db.engine()
+        .raise_closure_frontier(in_flight + 1, 1)
+        .expect("close the commit");
     let bounded = ReadConcern {
         level: ReadConcernLevel::Majority,
         after_ts: Some(in_flight),
@@ -3812,6 +3816,50 @@ impl coordinode_storage::engine::core::RaftApplyFence for LogApplied {
         ) -> coordinode_storage::error::StorageResult<()>,
     ) -> coordinode_storage::error::StorageResult<()> {
         Ok(())
+    }
+}
+
+/// On a replicated member an ordinary read holds the state its log settled
+/// for as long as it runs: an entry stamped below the clock that applies once
+/// the read chose its view is not in it, and is read once a bound covers it.
+/// Bug prevented: the view was the clock's, above entries the log had still
+/// to bring, so one could apply between two reads of a statement.
+#[test]
+fn an_entry_applied_under_a_replicated_read_is_not_in_it() {
+    let (db, _dir, id) = indexed_post();
+    db.engine().register_raft_fence(Arc::new(LogApplied));
+    let title = || {
+        let rows = db
+            .execute_cypher_shared("MATCH (p:Post) RETURN p.title AS t", None, None, None, None)
+            .expect("an ordinary read is answered")
+            .rows;
+        assert_eq!(rows.len(), 1);
+        rows[0].get("t").cloned()
+    };
+    let held = |word: &str| Some(coordinode_core::graph::types::Value::String(word.into()));
+
+    db.engine()
+        .raise_closure_frontier(db.oracle.current().as_raw() + 1, 1)
+        .expect("close what the group was formed around");
+    let mut before = "fox";
+    for (index, word) in [(2, "owl"), (3, "elk")] {
+        let mut entry = Some(late_commit(&db, &[(id, &[("title", word)])]));
+        db.engine().set_snapshot_pinned_hook(Some(Box::new(move || {
+            if let Some(entry) = entry.take() {
+                entry();
+            }
+        })));
+        assert_eq!(
+            title(),
+            held(before),
+            "the entry of {word} applied under the read"
+        );
+        assert_eq!(title(), held(before), "{word} is applied and not closed");
+        db.engine()
+            .raise_closure_frontier(db.oracle.current().as_raw() + 1, index)
+            .expect("close the entry");
+        assert_eq!(title(), held(word), "closed");
+        before = word;
     }
 }
 

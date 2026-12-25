@@ -315,6 +315,38 @@ async fn wait_ready(raft: &RaftInstance) -> Result<CommittedLeaderId, ProposalEr
     ready_leadership(&ready).ok_or_else(not_ready)
 }
 
+/// Close everything the store held before its group formed, in an entry of
+/// the log: the group's first bound, which the base snapshot taken after it
+/// carries to every member. The entry's position; `None` for a store without
+/// a clock, whose entries carry no bound.
+///
+/// Called by the only voter while it forms the group, before it serves. It
+/// waits for its leadership without a clock, as the rest of the formation
+/// does: a slow disk makes forming slower, never makes it fail.
+///
+/// # Errors
+///
+/// The node stopped, lost its leadership, or the entry was not applied.
+pub(crate) async fn close_base(
+    raft: &RaftInstance,
+    engine: &StorageEngine,
+) -> Result<Option<u64>, ProposalError> {
+    raft.wait(None)
+        .metrics(
+            |m| ready_leadership(m).is_some() || m.running_state.is_err(),
+            "the forming leader applies its leadership's first entry",
+        )
+        .await
+        .map_err(|e| ProposalError::Raft(e.to_string()))?;
+    let mut request = Request::closing(0);
+    let stamped = stamp(raft, engine, &mut request).await?;
+    if request.closed_below == 0 {
+        return Ok(None);
+    }
+    let applied = stamped.client_write(raft, request, ()).await?;
+    Ok(Some(applied.log_id.index))
+}
+
 /// Append a closing entry whenever commits handed to the log are not yet
 /// covered by a bound and nothing else is coming to cover them: the last
 /// entry of a burst carries a bound at or below its own commit, so without

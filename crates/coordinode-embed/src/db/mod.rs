@@ -3082,14 +3082,18 @@ impl Database {
         Ok(floor.min(closed))
     }
 
-    /// The view of a read that names no time and no bound: the latest one no
-    /// commit in flight here can land under while it is read. It is taken as
-    /// it stands, with no wait, so it can be older than a commit already
-    /// acknowledged above one still in flight; a read that must hold such a
-    /// commit is bounded by it (`prepare_causal_read`).
+    /// The view of a read that names no time: the latest one nothing can land
+    /// under while it is read, neither a commit in flight here nor, on a
+    /// member applying a log, an entry still to come
+    /// ([`StorageEngine::settled_view`]). That bound is the log's, not the
+    /// leadership's: it holds on a leader and on a follower, and across a
+    /// change of either while the read runs. The view is taken as it stands,
+    /// with no wait, so it can be older than a commit already acknowledged;
+    /// a read that must hold one is bounded by it (`prepare_causal_read`).
     ///
-    /// On a member applying a log, an entry stamped below the view can still
-    /// come: `aligned_pinned_read_ts` stops at the closed bound.
+    /// A member that holds no closed bound is answered too, from the clock:
+    /// an entry can still land under that view. `aligned_pinned_read_ts`
+    /// refuses there.
     fn ready_pinned_read_ts(
         &self,
         hold: &mut Option<coordinode_storage::engine::coordinator::SnapshotPin>,
@@ -3100,10 +3104,14 @@ impl Database {
         // another adds nothing to the view.
         let scope = self.engine.view_scope();
         let (seqno, pin) = self.engine.pin_new_snapshot(|| {
-            if durable {
+            let landed = if durable {
                 pending.durable_floor_in(scope, self.oracle.next().as_raw())
             } else {
                 pending.snapshot_floor_in(scope, || self.oracle.next().as_raw())
+            };
+            match self.engine.settled_view() {
+                Some(settled) if settled < landed => settled,
+                _ => landed,
             }
         });
         *hold = pin;
@@ -4579,8 +4587,8 @@ impl Database {
     /// All reads use snapshot isolation at the view, and all writes are
     /// buffered and flushed atomically through the proposal pipeline at the
     /// commit timestamp. The read concern selects the snapshot:
-    /// - Local: the latest state below every commit in flight here, volatile
-    ///   writes included.
+    /// - Local: the latest state below every commit in flight here and, on a
+    ///   replicated member, below its closed bound; volatile writes included.
     /// - Majority/Linearizable/Snapshot: the latest state a crash cannot take
     ///   back, below the oldest unsynced journal entry.
     /// - Snapshot with a timestamp: that timestamp, or refused as not ready

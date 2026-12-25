@@ -22,8 +22,10 @@
 /// `/*+ read_consistency('mode') */` per-query hint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReadConsistencyMode {
-    /// Each modality reads its latest state independently. No alignment,
-    /// no HNSW post-filter, no FTS segment filter. Lowest latency.
+    /// The statement reads one view, the latest one nothing still landing can
+    /// change under it, taken with no wait; also on a replicated member that
+    /// knows no closed bound yet, where the aligned modes are not ready.
+    /// Lowest latency.
     /// Default for single-modality reads (e.g. pure vector KNN, pure graph
     /// traversal).
     #[default]

@@ -5848,6 +5848,59 @@ async fn a_definition_changed_before_it_is_dated_is_not_written_over() {
     assert!(result.is_ok(), "TIMED OUT");
 }
 
+/// The last write of a group that then goes quiet is read by its own
+/// receipt, on its leader and on a follower, with no later write to close it:
+/// neither when its entry closed it, nor when a commit stamped below it was
+/// still held in flight on the leader and went without an entry of its own.
+/// Bug prevented: a read waiting for a bound that only a next write brings.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_write_of_a_quiet_group_is_read_by_its_receipt() {
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (members, _ports) = group(&dirs, None).await;
+        followers_reach_the_leader(&members).await;
+        let leader = &members[0];
+        let engine = leader.database().read().engine_shared();
+        let oracle = engine.oracle().expect("an oracle");
+        for (k, held_below) in [(1, false), (2, true)] {
+            let held = held_below.then(|| {
+                engine
+                    .pending_commits()
+                    .admit_allocated(|| oracle.next().as_raw(), Vec::new(), Vec::new(), None)
+                    .expect("hold a commit in flight")
+            });
+            let written = leader
+                .execute(Statement::new(format!("CREATE (:Last {{k: {k}}})")))
+                .await
+                .expect("the last write");
+            let receipt = written.value.stats.commit_ts;
+            assert!(receipt > 0, "the write names its commit");
+            if let Some((low, _)) = &held {
+                assert!(*low < receipt, "{low} held below {receipt}");
+                assert!(engine.closure_frontier() <= *low, "not closed over it");
+            }
+            drop(held);
+            for (member, preference) in [
+                (leader, ReadPreference::Primary),
+                (&members[1], ReadPreference::Nearest),
+            ] {
+                let mut read = Statement::new(format!("MATCH (n:Last {{k: {k}}}) RETURN n.k AS k"));
+                read.requested.after_ts = receipt;
+                read.requested.readiness = coordinode_core::txn::read_concern::Readiness::Await;
+                read.requested.read_preference = Some(preference);
+                read.requested.deadline = Some(Instant::now() + Duration::from_secs(30));
+                let rows = member.execute(read).await.expect("the bound is reached");
+                assert_eq!(rows.value.rows.len(), 1, "write {k}, {preference:?}");
+            }
+        }
+        for m in members.into_iter().rev() {
+            m.shutdown().await.unwrap();
+        }
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
 /// A count answered by a follower counts each carrier once while the fold
 /// that settles the label's counter applies there in the middle of it.
 /// Bug prevented: the follower read at its clock, past a commit its log had
