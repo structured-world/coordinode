@@ -77,6 +77,7 @@ mod integration {
     mod tiered_cache;
     mod unique_admission;
     mod unordered_members;
+    mod upsert_create;
     mod validated_extra;
     mod vector_index_build_lifecycle;
     mod vector_index_ddl;
