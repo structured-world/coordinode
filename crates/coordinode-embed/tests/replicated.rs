@@ -6142,6 +6142,14 @@ async fn the_last_write_of_a_quiet_group_is_read_by_its_receipt() {
                 assert!(engine.closure_frontier() <= *low, "not closed over it");
             }
             drop(held);
+            // A follower behind the receipt would send the read on, so it is
+            // asked once it holds it, which no later write brings.
+            let follower = members[1].database().read().engine_shared();
+            wait_until("the follower holds the last write", || {
+                follower.settled_view().is_some_and(|view| view > receipt)
+            })
+            .await;
+            drop(follower);
             for (member, preference) in [
                 (leader, ReadPreference::Primary),
                 (&members[1], ReadPreference::Secondary),
@@ -6292,15 +6300,30 @@ async fn a_time_given_as_a_parameter_is_routed_by_its_value() {
     assert!(result.is_ok(), "TIMED OUT");
 }
 
-/// A read at a time that no wait brings, kept on a member that has no view at
-/// all, is refused there at once, whichever way it names the time: as gone
-/// when its history is collected, as not ready when the clock has not reached
-/// it. One the leader may serve goes to it, which still holds the history
-/// this member collected.
+/// A member with no view at all judges a time no wait brings before it waits
+/// for one ([`reads_at_times_no_wait_brings`]).
 /// Bugs prevented: the member waited for a view first, the read's whole time;
 /// and it refused as gone a read the leader answers.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_time_no_wait_brings_is_refused_before_a_member_waits_for_a_view() {
+    reads_at_times_no_wait_brings(true).await;
+}
+
+/// A follower whose view covers a time it has collected the history of sends
+/// the read to the leader ([`reads_at_times_no_wait_brings`]).
+/// Bug prevented: complete through the time, the follower kept the read, and
+/// refused as gone what the leader answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_time_collected_on_a_follower_alone_is_answered_by_the_leader() {
+    reads_at_times_no_wait_brings(false).await;
+}
+
+/// Reads through a follower, without a view while it is `installing`, at a
+/// time whose history it alone collected and at one the clock has not
+/// reached. Kept there, each is refused at once, whichever way it names the
+/// time: as gone, and as not ready. One the leader may serve goes to it: it
+/// still holds the history, and refuses the time ahead itself.
+async fn reads_at_times_no_wait_brings(installing: bool) {
     use coordinode_core::txn::read_concern::ReadConcernLevel;
 
     // An edge is read from the row versions alone, which are collected.
@@ -6335,8 +6358,12 @@ async fn a_time_no_wait_brings_is_refused_before_a_member_waits_for_a_view() {
             engine.oldest_readable_seqno() > written + 1
         })
         .await;
-        engine.deployment().begin_install();
-        assert_eq!(engine.settled_view(), None, "no view while installing");
+        if installing {
+            engine.deployment().begin_install();
+            assert_eq!(engine.settled_view(), None, "no view while installing");
+        } else {
+            assert!(engine.settled_view() > Some(later), "complete past both");
+        }
         let now = engine.oracle().expect("an oracle").next().as_raw();
         let ahead = now + 3_600_000_000;
 
@@ -6373,8 +6400,15 @@ async fn a_time_no_wait_brings_is_refused_before_a_member_waits_for_a_view() {
                 .expect("the leader holds the time");
             assert_eq!(answered.forwarded_to, Some(1), "{case}");
             assert_eq!(answered.value.rows, vec![vec![Value::Int(1)]], "{case}");
+            let refused = read(ahead, by_clause, ReadPreference::Nearest).await;
+            assert!(
+                matches!(refused, Err(DatabaseError::ReadNotReady { requested, .. }) if requested == ahead),
+                "{case}: {refused:?}"
+            );
         }
-        engine.deployment().finish_install();
+        if installing {
+            engine.deployment().finish_install();
+        }
         drop(engine);
         for m in members.into_iter().rev() {
             m.shutdown().await.unwrap();
@@ -6385,7 +6419,7 @@ async fn a_time_no_wait_brings_is_refused_before_a_member_waits_for_a_view() {
 }
 
 /// A view a leader proved of one namespace, past a commit it holds in flight
-/// in another, stays whole when it stops leading: a transaction begun on it
+/// in another, stays whole when it stops leading: a cursor opened on it
 /// reads the same rows after the next leader wrote and those writes applied
 /// here, and a read begun then sees them.
 /// Bug prevented: a view chosen as the leader and read as a follower took in
@@ -6422,17 +6456,18 @@ async fn a_leaders_view_of_a_namespace_outlives_its_leadership() {
         b.write()
             .execute_cypher("CREATE (:Item {k: 1})")
             .expect("a write in b");
-        let id = b
-            .read()
-            .begin_transaction_with(&coordinode_embed::db::TransactionOptions::trusted())
-            .expect("begin");
-        let rows = |id| {
-            b.read()
-                .execute_in_transaction(id, ITEMS, None)
-                .expect("read")
-                .len()
+        // An interactive transaction ends with the lead; a cursor's view does
+        // not.
+        let page = |read_ts| {
+            let page = b
+                .read()
+                .execute_cypher_paged_as(None, ITEMS, None, read_ts, None, None, 10, None)
+                .expect("read");
+            (page.rows.len(), page.read_ts)
         };
-        assert_eq!(rows(id), 1, "past a's commit in flight at {low}");
+        let (rows, view) = page(None);
+        assert_eq!(rows, 1, "past a's commit in flight at {low}");
+        assert!(view > low, "{view} is a view past {low}");
         assert!(engine.closure_frontier() <= low, "which holds the bound");
 
         members[0].transfer_leadership(2).await.expect("hand over");
@@ -6447,8 +6482,11 @@ async fn a_leaders_view_of_a_namespace_outlives_its_leadership() {
                 .is_ok_and(|read| read.rows.len() == 2)
         })
         .await;
-        assert_eq!(rows(id), 1, "the transaction's view is the one it began on");
-        b.read().rollback_transaction(id).expect("rollback");
+        assert_eq!(
+            page(Some(view)),
+            (1, view),
+            "the cursor's view is the one it opened on"
+        );
         drop((b, held));
         drop(engine);
         for m in members.into_iter().rev() {

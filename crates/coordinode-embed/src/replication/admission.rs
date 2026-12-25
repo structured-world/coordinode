@@ -676,13 +676,14 @@ impl Admitter {
         }
         #[cfg(feature = "stage-timing")]
         coordinode_storage::stage_timing::record("admit.closed_bound", bounding);
-        // A read at an exact time this member cannot prove complete yet goes
-        // to one that may, by the rule for a member with no view at all;
-        // kept here, it waits. No causal bound comes with one.
-        if let (Some(at), Some(waited)) = (checked.named_time, waited) {
-            if self.database()?.read().awaits_time(at)?
-                && let Some(to) = unready_route(node, &fence, &checked, already_forwarded)
-            {
+        // A read at an exact time this member does not answer now, for not
+        // holding all of it yet or having collected its history, goes to one
+        // that may, by the rule for a member with no view at all; kept here,
+        // it waits or is refused. No causal bound comes with one.
+        if let (Some(at), Some(waited)) = (checked.named_time, waited)
+            && !self.database()?.read().answers_time_now(at)
+        {
+            if let Some(to) = unready_route(node, &fence, &checked, already_forwarded) {
                 return send_to(to);
             }
             self.await_named_time(at, waited, checked.cancel.as_ref())

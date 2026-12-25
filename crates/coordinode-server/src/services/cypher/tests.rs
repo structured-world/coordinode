@@ -1625,7 +1625,10 @@ fn proto_to_value_null() {
 #[test]
 fn a_submitted_value_is_the_converted_parameter() {
     let malformed = common::PropertyValue {
-        value: Some(common::property_value::Value::DocumentValue(vec![0xc1])),
+        // An array of two values, cut after the first.
+        value: Some(common::property_value::Value::DocumentValue(vec![
+            0x92, 0x01,
+        ])),
     };
     assert!(proto_to_value(&malformed).is_err());
     let request = query::ExecuteCypherRequest {

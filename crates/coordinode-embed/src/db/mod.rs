@@ -3054,14 +3054,10 @@ impl Database {
         if pending.holds_time(ts, self.engine.view_scope(), member) {
             return Ok(false);
         }
-        // The snapshot a read at `ts` is served from is one past it; at the
-        // top of the domain there is none past it to be collected.
-        let oldest = self.engine.oldest_readable_seqno();
-        if !at.from_history && oldest > ts.saturating_add(1) {
+        if let Some(oldest_readable) = self.collected_past(at) {
             return Err(DatabaseError::OutsideRetention {
                 requested: ts,
-                // Above `ts` plus one, so at least 1.
-                oldest_readable: oldest - 1,
+                oldest_readable,
             });
         }
         let reached = ts <= self.oracle.current().as_raw()
@@ -3071,6 +3067,31 @@ impl Database {
             return Err(self.time_not_ready(at));
         }
         Ok(true)
+    }
+
+    /// The oldest timestamp readable here, when the history a read at exactly
+    /// `at` needs is collected here already. `None` while it is not.
+    fn collected_past(&self, at: NamedTime) -> Option<u64> {
+        let oldest = self.engine.oldest_readable_seqno();
+        // The snapshot a read at `ts` is served from is one past it; at the
+        // top of the domain there is none past it to be collected.
+        if at.from_history || oldest <= at.ts.saturating_add(1) {
+            return None;
+        }
+        // Above `ts` plus one, so at least 1.
+        Some(oldest - 1)
+    }
+
+    /// Whether this member answers a read at exactly `at` now: it holds all
+    /// the time covers, and has not collected its history. Another member may
+    /// answer one this member does not, each collecting its own.
+    pub fn answers_time_now(&self, at: NamedTime) -> bool {
+        let member = self.engine.raft_fence().is_some();
+        self.collected_past(at).is_none()
+            && self
+                .engine
+                .pending_commits()
+                .holds_time(at.ts, self.engine.view_scope(), member)
     }
 
     /// The refusal of a read at exactly `at`, not held here now.
