@@ -11,7 +11,7 @@ use coordinode_embed::db::Database;
 fn a_sql_structural_refusal_has_no_effect_and_the_database_remains_usable() {
     let dir = tempfile::tempdir().unwrap();
     {
-        let mut db = Database::open(dir.path()).expect("open db");
+        let db = Database::open(dir.path()).expect("open db");
         db.execute_sql("CREATE TABLE Account (id BIGINT PRIMARY KEY, name VARCHAR(64))")
             .expect("create through SQL");
         db.execute_sql("INSERT INTO Account (id, name) VALUES (1, 'original')")
@@ -31,7 +31,7 @@ fn a_sql_structural_refusal_has_no_effect_and_the_database_remains_usable() {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("name"), Some(&Value::String("original".into())));
     }
-    let mut db = Database::open(dir.path()).expect("reopen");
+    let db = Database::open(dir.path()).expect("reopen");
     let rows = db
         .execute_sql("SELECT name FROM Account WHERE id = 1")
         .expect("persisted row");
@@ -47,7 +47,7 @@ fn an_admitted_sql_chain_executes_on_the_minimum_host_stack() {
         .stack_size(2 * 1024 * 1024)
         .spawn(|| {
             let dir = tempfile::tempdir().unwrap();
-            let mut db = Database::open(dir.path()).expect("open");
+            let db = Database::open(dir.path()).expect("open");
             db.execute_sql("CREATE TABLE T (id BIGINT)")
                 .expect("create");
             db.execute_sql("INSERT INTO T (id) VALUES (1)")

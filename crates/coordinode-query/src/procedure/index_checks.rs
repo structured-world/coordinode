@@ -195,13 +195,7 @@ impl Procedure for IndexCheckProcedure {
                 }
                 let wait = wait_arg(name, args.get(1))?;
                 let def = builds.rebuild(def).map_err(ExecutionError::Unsupported)?;
-                // The rebuild waits for transactions older than it; this
-                // statement staged nothing, so it leaves that wait rather
-                // than wait for the build waiting for it.
-                if !wait.is_zero() {
-                    ctx.txn.release_from_schema_waits();
-                }
-                builds.wait(def.generation, Some(wait))?;
+                ctx.await_called_build(builds, def.generation, wait)?;
                 let state = builds
                     .status(def.generation, Duration::ZERO)?
                     .and_then(|s| s.record)

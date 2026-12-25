@@ -3685,6 +3685,34 @@ impl<'a> ExecutionContext<'a> {
             .map_or(end, |own| own.min(end))
     }
 
+    /// Wait up to `wait` for the build `operation` a call of this statement
+    /// names, no longer than the statement itself may run. A statement that
+    /// staged nothing first leaves the build's wait for older transactions,
+    /// or each would wait for the other. The build goes on whatever ends the
+    /// wait.
+    ///
+    /// # Errors
+    ///
+    /// [`ExecutionError::Budget`] for a statement cancelled or out of time;
+    /// the build record could not be read.
+    pub(crate) fn await_called_build(
+        &mut self,
+        builds: &crate::index::IndexBuildService,
+        operation: crate::index::GenerationId,
+        wait: std::time::Duration,
+    ) -> Result<(), ExecutionError> {
+        if wait.is_zero() {
+            return Ok(());
+        }
+        self.txn.release_from_schema_waits();
+        let until = self.no_later(crate::index::lifecycle::end_of_wait(wait)?);
+        let outcome = builds.wait_until(operation, Some(until), Some(self.budget.cancelled()))?;
+        if outcome.is_none() {
+            self.budget.check()?;
+        }
+        Ok(())
+    }
+
     /// Stop the statement before `wait`, leaving it to the caller.
     fn stop_before_wait<T>(
         &mut self,

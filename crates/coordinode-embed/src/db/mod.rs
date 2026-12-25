@@ -708,9 +708,6 @@ pub struct Database {
     statement_timeout: coordinode_core::txn::command::StatementTimeout,
     /// Session-level read concern. Default: Local.
     read_concern: coordinode_core::txn::read_concern::ReadConcernLevel,
-    /// One-shot snapshot timestamp for the next query (consumed on use).
-    /// Set by `execute_cypher_with_read_concern` with Snapshot level.
-    snapshot_read_ts: Option<u64>,
     /// Cached storage statistics for EXPLAIN cost estimation, with the time
     /// and the [`Self::stats_generation`] they were computed at. `None` =
     /// never computed. Refreshed when the TTL expires (see
@@ -1093,21 +1090,6 @@ impl PlanCache {
     }
 }
 
-/// Per-call read/write semantics for a single Cypher query.
-///
-/// Built once at the entry point of every `execute_cypher_*` method
-/// from the Database's session defaults plus any one-shot overrides
-/// the caller supplied (e.g. gRPC `ReadConcern` / `WriteConcern` on
-/// the wire). Passed by reference into `execute_cypher_impl`, which
-/// reads its values instead of mutating `self.*` to install them
-/// for the duration of the call.
-///
-/// Owning the per-call values in a small struct here serves the
-/// concurrency story: as the impl path stops touching `&mut self`
-/// for concerns/consistency, the lock granularity at the gRPC
-/// service layer can shrink from "one Database mutex per request"
-/// to "Database held shared, only the actual write-paths take an
-/// exclusive lock".
 /// A session setting a `SET` command changes. An embedded [`Database`] is one
 /// session and applies it to itself; a server holds it per client session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1177,12 +1159,13 @@ pub struct StatementOptions {
     pub for_update: bool,
 }
 
+/// The settings one statement runs with: the session's own, with what the
+/// caller named for this call in their place. The statement reads them here
+/// and changes nothing of the [`Database`], which others share meanwhile.
 #[derive(Debug, Clone)]
 struct QuerySession {
     read_concern: coordinode_core::txn::read_concern::ReadConcernLevel,
-    /// One-shot snapshot timestamp consumed by this query (already
-    /// taken out of `Database.snapshot_read_ts` when the session
-    /// was captured).
+    /// The snapshot timestamp the statement's read concern pins.
     snapshot_read_ts: Option<u64>,
     /// The statement's causal bounds, which its read must meet: refused as
     /// not ready otherwise, after a wait only when one is set.
@@ -2063,7 +2046,6 @@ impl Database {
             query_memory_limit: coordinode_core::budget::DEFAULT_QUERY_MEMORY_LIMIT,
             statement_timeout: coordinode_core::txn::command::StatementTimeout::Unlimited,
             read_concern: coordinode_core::txn::read_concern::ReadConcernLevel::default(),
-            snapshot_read_ts: None,
             cached_stats: Mutex::new(None),
             stats_generation: AtomicU64::new(0),
             stats_ttl: Duration::from_secs(STATS_CACHE_TTL_SECS),
@@ -2502,10 +2484,6 @@ impl Database {
         }
     }
 
-    /// Snapshot the current session defaults into a [`QuerySession`].
-    ///
-    /// Consumes any one-shot `snapshot_read_ts` so a second query in
-    /// the same session sees the default (latest) read timestamp.
     /// The principal a statement acting for `actor` commits as: `None` for
     /// the host's trusted access.
     ///
@@ -2621,10 +2599,11 @@ impl Database {
         }
     }
 
-    fn capture_session(&mut self) -> QuerySession {
+    /// The session defaults as they stand, for one statement.
+    fn capture_session(&self) -> QuerySession {
         QuerySession {
             read_concern: self.read_concern,
-            snapshot_read_ts: self.snapshot_read_ts.take(),
+            snapshot_read_ts: None,
             causal: CausalBound::default(),
             write_concern: self.write_concern,
             vector_consistency: self.vector_consistency,
@@ -2778,7 +2757,7 @@ impl Database {
     /// then run through the identical dialect-agnostic execute path. A schema
     /// statement answers, and ends out of time, as
     /// [`Self::execute_cypher_shared_with`] says.
-    pub fn execute_sql(&mut self, query: &str) -> Result<Vec<Row>, DatabaseError> {
+    pub fn execute_sql(&self, query: &str) -> Result<Vec<Row>, DatabaseError> {
         let deadline = self.statement_deadline(Instant::now(), None, None);
         let prepared = self.prepare_sql(query)?;
         self.run_sql(&prepared, deadline, HandBack::Nothing)
@@ -2818,7 +2797,7 @@ impl Database {
     /// As [`Self::execute_sql`]; [`DatabaseError::Budget`] once the deadline
     /// passes.
     pub fn execute_admitted_sql(
-        &mut self,
+        &self,
         statement: &PreparedSql,
         deadline: Option<Instant>,
     ) -> Result<AdmittedRun<Answered<Vec<Row>>>, DatabaseError> {
@@ -2838,7 +2817,7 @@ impl Database {
     }
 
     fn run_sql(
-        &mut self,
+        &self,
         statement: &PreparedSql,
         deadline: Option<Instant>,
         hand_back: HandBack<'_>,
@@ -3717,9 +3696,6 @@ impl Database {
     /// Rejects session-SET commands because mutating
     /// `self.vector_consistency` requires exclusive access — route
     /// SET through the `&mut self` `execute_cypher_full` API.
-    /// Likewise, the one-shot `snapshot_read_ts` field on Database
-    /// is not consulted here: the gRPC path always carries the
-    /// snapshot timestamp on the wire via `read_concern.at_timestamp`.
     pub fn execute_cypher_shared(
         &self,
         query: &str,
@@ -4889,9 +4865,7 @@ impl Database {
                 })
             }
             TxnMode::AutoCommit => {
-                // One-shot snapshot read; already captured into the session
-                // (Database.snapshot_read_ts was taken when the session was
-                // built).
+                // A read its concern pins to a snapshot.
                 if session.read_concern == ReadConcernLevel::Snapshot
                     && let Some(ts) = session.snapshot_read_ts
                 {

@@ -732,7 +732,9 @@ DROP CONSTRAINT user_handle   -- a unique index goes with its constraint
   Each build row has `operation`, `index`, `label`, `state` (`ACCEPTED`,
   `RUNNING`, `PUBLISHED`, `FAILED`, `CANCELLED`), `phase`
   (`AWAITING_SEAT`, `AWAITING_OLDER_TRANSACTIONS`, `INDEXING` while running
-  on this member), `indexed` and `failure`. Waiting cancels nothing. The
+  on this member), `indexed` and `failure`. Waiting cancels nothing.
+  A call out of its statement's own time fails with
+  `DEADLINE_EXCEEDED`, the build going on. The
   embedded API has the same calls (`Database::index_build_status`,
   `Database::index_build`, `Database::cancel_index_build`), and gRPC has
   `SchemaService.ListIndexBuilds`, `GetIndexBuild` and `CancelIndexBuild`; a
@@ -837,6 +839,10 @@ CALL db.indexCheck(operation, waitMs)      -- one check, after waiting up to wai
 CALL db.cancelIndexCheck(operation)        -- stop a check; its repairs stay
 CALL db.reindex('user_email', waitMs)      -- REINDEX as a procedure, by name or id
 ```
+
+`db.reindex` starts one rebuild for each row it is called for and waits for it
+up to `waitMs`, as `db.indexBuild` does. A rebuild it started goes on whatever
+ends the wait.
 
 - **What a check does.** It reads every record of the label for the entries
   its values give it (each list element, each version of a temporal node,

@@ -1452,7 +1452,7 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         loop {
             self.await_write_authority(deadline).await?;
             let ran = super::blocking(|| {
-                let ran = super::write_by(&database, deadline)?.drop_admitted_constraint(
+                let ran = super::read_by(&database, deadline)?.drop_admitted_constraint(
                     &req.name,
                     req.if_exists,
                     &options,

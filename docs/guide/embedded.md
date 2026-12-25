@@ -1224,7 +1224,7 @@ use coordinode_storage::engine::config::StorageConfig;
 /// multi-threaded Tokio runtime.
 async fn alone(storage: &StorageConfig) -> Result<(), ReplicationError> {
     let db = ReplicatedDatabase::open(storage, MemberOptions::new(1), None).await?;
-    db.database().write().execute_cypher("CREATE (:Person {name: 'Alice'})")?;
+    db.database().read().execute_cypher_shared("CREATE (:Person {name: 'Alice'})", None, None, None, None)?;
     db.shutdown().await
 }
 

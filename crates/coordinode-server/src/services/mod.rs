@@ -23,7 +23,7 @@ use std::time::Instant;
 use coordinode_core::budget::BudgetStop;
 use coordinode_embed::{Database, DatabaseError};
 use coordinode_storage::error::StorageError;
-use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use parking_lot::{RwLock, RwLockReadGuard};
 use tonic::Status;
 
 /// Run a synchronous database call from a request handler without holding a
@@ -43,6 +43,10 @@ pub(crate) fn blocking<R>(f: impl FnOnce() -> R) -> R {
 /// `database` locked for a call that must start by `deadline`, shared with
 /// the others. Blocking.
 ///
+/// No request takes the database to itself: queued behind a statement that
+/// waits in it, for another caller's commit say, it would keep that very
+/// commit out.
+///
 /// # Errors
 ///
 /// [`BudgetStop::Deadline`] when the time ran out before the call could
@@ -55,27 +59,7 @@ pub(crate) fn read_by(
         Some(at) => database.try_read_until(at),
         None => Some(database.read()),
     };
-    started_by(locked, deadline)
-}
-
-/// [`read_by`], for a call that needs the database to itself.
-///
-/// # Errors
-///
-/// As [`read_by`].
-pub(crate) fn write_by(
-    database: &RwLock<Database>,
-    deadline: Option<Instant>,
-) -> Result<RwLockWriteGuard<'_, Database>, DatabaseError> {
-    let locked = match deadline {
-        Some(at) => database.try_write_until(at),
-        None => Some(database.write()),
-    };
-    started_by(locked, deadline)
-}
-
-/// `locked`, unless `deadline` has passed: a free lock is taken even past it.
-fn started_by<G>(locked: Option<G>, deadline: Option<Instant>) -> Result<G, DatabaseError> {
+    // A free lock is taken even past the deadline.
     locked
         .filter(|_| deadline.is_none_or(|at| Instant::now() < at))
         .ok_or(DatabaseError::Budget(BudgetStop::Deadline))
