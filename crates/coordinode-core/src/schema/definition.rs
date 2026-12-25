@@ -1537,13 +1537,16 @@ impl EdgeTypeSchema {
 /// Callers reading "current" schema must first read the name binding at
 /// [`encode_label_current_revision_key`] to learn the identity and revision.
 pub fn encode_label_schema_key(id: crate::schema::label_id::LabelId, revision: u64) -> Vec<u8> {
-    let mut key = Vec::with_capacity(13 + 10 + 1 + 20);
-    key.extend_from_slice(b"schema:label:");
+    let mut key = Vec::with_capacity(LABEL_SCHEMA_KEY_PREFIX.len() + 10 + 1 + 20);
+    key.extend_from_slice(LABEL_SCHEMA_KEY_PREFIX);
     key.extend_from_slice(id.get().to_string().as_bytes());
     key.push(b':');
     key.extend_from_slice(revision.to_string().as_bytes());
     key
 }
+
+/// Key prefix of every label definition.
+pub const LABEL_SCHEMA_KEY_PREFIX: &[u8] = b"schema:label:";
 
 /// Prefix of the records that make a revision of a definition the current one:
 /// a label's name binding and an edge type's pointer.

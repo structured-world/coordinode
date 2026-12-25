@@ -1070,6 +1070,61 @@ impl LocalSchemaStore<'_> {
             })
     }
 
+    /// [`SchemaStore::list_labels`] as the view at `view` holds the catalog.
+    /// The caller holds the view.
+    pub fn list_labels_at(
+        &self,
+        view: coordinode_storage::engine::StorageSnapshot,
+    ) -> StoreResult<Vec<LabelSchema>> {
+        // Enumerate via the current-revision pointer prefix —
+        // pointers point at the active revision body, so this
+        // surfaces exactly one schema per declared label (vs the
+        // bare `schema:label:` prefix which yields one row per
+        // historical revision).
+        const POINTER_PREFIX: &[u8] = b"schema:current_revision:label:";
+        let iter = self
+            .engine
+            .snapshot_prefix_iter(&view, Partition::Schema, POINTER_PREFIX)?;
+        let mut out = Vec::new();
+        for guard in iter {
+            let (key, _) = guard.into_inner()?;
+            let Some(name) = std::str::from_utf8(&key[POINTER_PREFIX.len()..]).ok() else {
+                tracing::warn!(
+                    "SchemaStore::list_labels: skipping non-UTF8 label name in pointer key",
+                );
+                continue;
+            };
+            // A corrupt or missing body is a real failure; a name bound
+            // without a declaration (revision 0) carries no schema to list.
+            out.extend(self.load_label_at(view, name)?);
+        }
+        Ok(out)
+    }
+
+    /// [`SchemaStore::list_edge_types`] as the view at `view` holds the
+    /// catalog. The caller holds the view.
+    pub fn list_edge_types_at(
+        &self,
+        view: coordinode_storage::engine::StorageSnapshot,
+    ) -> StoreResult<Vec<EdgeTypeSchema>> {
+        const POINTER_PREFIX: &[u8] = b"schema:current_revision:edge_type:";
+        let iter = self
+            .engine
+            .snapshot_prefix_iter(&view, Partition::Schema, POINTER_PREFIX)?;
+        let mut out = Vec::new();
+        for guard in iter {
+            let (key, _) = guard.into_inner()?;
+            let Some(name) = std::str::from_utf8(&key[POINTER_PREFIX.len()..]).ok() else {
+                tracing::warn!(
+                    "SchemaStore::list_edge_types: skipping non-UTF8 edge type name in pointer key",
+                );
+                continue;
+            };
+            out.extend(self.load_edge_type_at(view, name)?);
+        }
+        Ok(out)
+    }
+
     /// The edge type schema `name` as the view at `snapshot` holds it, its
     /// pointer and body read there. The caller holds the view.
     fn load_edge_type_at(
@@ -1186,65 +1241,15 @@ impl SchemaStore for LocalSchemaStore<'_> {
     }
 
     fn list_labels(&self) -> StoreResult<Vec<LabelSchema>> {
-        // Enumerate via the current-revision pointer prefix —
-        // pointers point at the active revision body, so this
-        // surfaces exactly one schema per declared label (vs the
-        // bare `schema:label:` prefix which yields one row per
-        // historical revision).
-        const POINTER_PREFIX: &[u8] = b"schema:current_revision:label:";
         // The pointers and every body they name are read at one view.
         let (view, _pin) = self.pin_catalog_view();
-        let iter = self
-            .engine
-            .snapshot_prefix_iter(&view, Partition::Schema, POINTER_PREFIX)?;
-        let mut out = Vec::new();
-        for guard in iter {
-            let (key, _) = guard.into_inner()?;
-            let Some(name) = std::str::from_utf8(&key[POINTER_PREFIX.len()..]).ok() else {
-                tracing::warn!(
-                    "SchemaStore::list_labels: skipping non-UTF8 label name in pointer key",
-                );
-                continue;
-            };
-            // `load_label` does the pointer-resolve + body decode in
-            // one shot. Errors propagate (a corrupt body is a real
-            // failure); a missing body would have been an Err inside
-            // load_label too.
-            match self.load_label_at(view, name) {
-                Ok(Some(schema)) => out.push(schema),
-                Ok(None) => {
-                    // A name bound without a declaration (revision 0)
-                    // carries no schema to list.
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(out)
+        self.list_labels_at(view)
     }
 
     fn list_edge_types(&self) -> StoreResult<Vec<EdgeTypeSchema>> {
-        const POINTER_PREFIX: &[u8] = b"schema:current_revision:edge_type:";
         // The pointers and every body they name are read at one view.
         let (view, _pin) = self.pin_catalog_view();
-        let iter = self
-            .engine
-            .snapshot_prefix_iter(&view, Partition::Schema, POINTER_PREFIX)?;
-        let mut out = Vec::new();
-        for guard in iter {
-            let (key, _) = guard.into_inner()?;
-            let Some(name) = std::str::from_utf8(&key[POINTER_PREFIX.len()..]).ok() else {
-                tracing::warn!(
-                    "SchemaStore::list_edge_types: skipping non-UTF8 edge type name in pointer key",
-                );
-                continue;
-            };
-            match self.load_edge_type_at(view, name) {
-                Ok(Some(schema)) => out.push(schema),
-                Ok(None) => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(out)
+        self.list_edge_types_at(view)
     }
 
     fn load_label_txn(

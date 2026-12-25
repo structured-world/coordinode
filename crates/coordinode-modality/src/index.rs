@@ -1673,6 +1673,33 @@ impl LocalIndexStore<'_> {
     }
 }
 
+/// The index definitions `records` yields.
+fn decode_definitions(
+    records: coordinode_storage::engine::StorageIter,
+) -> StoreResult<Vec<IndexDefinition>> {
+    records
+        .map(|guard| {
+            let (key, value) = guard.into_inner()?;
+            decode_catalog("index definition", &key, &value)
+        })
+        .collect()
+}
+
+impl LocalIndexStore<'_> {
+    /// [`IndexStore::list_definitions`] as the view at `view` holds the
+    /// catalog. The caller holds the view.
+    pub fn list_definitions_at(
+        &self,
+        view: coordinode_storage::engine::StorageSnapshot,
+    ) -> StoreResult<Vec<IndexDefinition>> {
+        decode_definitions(self.engine.snapshot_prefix_iter(
+            &view,
+            Partition::Schema,
+            IndexDefinition::SCHEMA_PREFIX,
+        )?)
+    }
+}
+
 impl IndexStore for LocalIndexStore<'_> {
     fn stage_membership(
         &self,
@@ -1979,15 +2006,10 @@ impl IndexStore for LocalIndexStore<'_> {
     }
 
     fn list_definitions(&self) -> StoreResult<Vec<IndexDefinition>> {
-        let mut out = Vec::new();
-        for guard in self
-            .engine
-            .prefix_scan(Partition::Schema, IndexDefinition::SCHEMA_PREFIX)?
-        {
-            let (key, value) = guard.into_inner()?;
-            out.push(decode_catalog("index definition", &key, &value)?);
-        }
-        Ok(out)
+        decode_definitions(
+            self.engine
+                .prefix_scan(Partition::Schema, IndexDefinition::SCHEMA_PREFIX)?,
+        )
     }
 
     fn publish_definition_txn(

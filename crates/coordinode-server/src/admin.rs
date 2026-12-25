@@ -585,13 +585,16 @@ pub(crate) fn run_restore(
             );
         }
         logical => {
-            let db = match namespace.as_deref() {
+            let limit = admin_memory_limit(config_path.as_deref())?;
+            let mut db = match namespace.as_deref() {
                 Some(name) => {
                     coordinode_embed::Database::open_namespace(storage_config, name, true)
                 }
                 None => coordinode_embed::Database::open_with_config(storage_config),
             }
             .map_err(|e| format!("failed to open database: {e}"))?;
+            db.set_query_memory_limit(limit)
+                .map_err(|e| format!("query_memory_limit_mb: {e}"))?;
             let options = coordinode_embed::backup::restore::RestoreOptions {
                 only_labels: label_filter.as_ref(),
                 force,

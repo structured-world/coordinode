@@ -6282,7 +6282,10 @@ impl Database {
     /// [`RestoreError::UnfinishedLoad`](crate::backup::restore::RestoreError::UnfinishedLoad)
     /// when an interrupted restore of a different input holds part of this
     /// database; [`RestoreError::Unsupported`](crate::backup::restore::RestoreError::Unsupported)
-    /// for a snapshot; otherwise a malformed or
+    /// for a snapshot;
+    /// [`RestoreError::Budget`](crate::backup::restore::RestoreError::Budget)
+    /// when checking the catalog of a binary dump needs more than the query
+    /// memory limit, before anything is written; otherwise a malformed or
     /// incompatible input, or a storage or lease failure.
     pub fn restore(
         &self,
@@ -6304,8 +6307,10 @@ impl Database {
         let build_indexes = || self.build_indexes_over_stored_nodes();
         let check_constraints = || self.check_constraints_over_stored_nodes();
         let commit = |txn| self.commit_restored(txn);
+        let budget = coordinode_core::budget::QueryBudget::new(self.query_memory_limit);
         let target = crate::backup::restore::RestoreTarget {
             engine: &self.engine,
+            budget: &budget,
             oracle: &self.oracle,
             commit: &commit,
             fields: self.fields.as_ref(),

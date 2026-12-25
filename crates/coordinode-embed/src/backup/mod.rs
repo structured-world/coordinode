@@ -15,6 +15,7 @@
 //! write straight to storage; we never execute APOC procedures (a Neo4j
 //! plugin that does not run correctly on a sharded cluster).
 
+mod definitions;
 pub mod export;
 mod incoming;
 pub mod restore;

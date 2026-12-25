@@ -2503,7 +2503,7 @@ fn a_dump_is_of_its_snapshot_in_every_format() {
     let before = OWN_FORMATS.map(|format| dump_at(&db, format, snapshot));
 
     db.define_edge_type(EdgeTypeSchema::new("LATER")).unwrap();
-    db.execute_cypher("CREATE NODE TYPE Town WITH (name: STRING)")
+    db.execute_cypher("CREATE NODE TYPE Town WITH (name: STRING, later: INT)")
         .unwrap();
     db.execute_cypher("CREATE INDEX later ON :City(name)")
         .unwrap();
@@ -2712,6 +2712,44 @@ fn a_dump_missing_the_body_of_a_current_revision_leaves_the_target_as_it_was() {
         assert_eq!(node_count(&mut db), 1);
         assert!(!load_recorded(&db));
     }
+}
+
+/// A dump whose catalog takes more memory to check than a statement may use is
+/// refused before anything is written, and restored once the limit admits it.
+#[test]
+fn a_dump_checked_past_the_memory_limit_leaves_the_target_as_it_was() {
+    use coordinode_core::budget::BudgetStop;
+    use coordinode_core::schema::definition::EdgeTypeSchema;
+    let source_dir = tempfile::tempdir().unwrap();
+    let mut source = Database::open(source_dir.path()).unwrap();
+    source
+        .define_edge_type(EdgeTypeSchema::new("KNOWS"))
+        .unwrap();
+    source.execute_cypher("CREATE (:City {name: 'a'})").unwrap();
+    let input = dump(&source, BackupFormat::Binary);
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    let limit = db.query_memory_limit();
+    db.set_query_memory_limit(64).unwrap();
+    let refused = db.restore(BackupFormat::Binary, &input, &RestoreOptions::default());
+    assert!(
+        matches!(
+            &refused,
+            Err(restore::RestoreError::Budget(BudgetStop::Memory {
+                limit: 64,
+                ..
+            }))
+        ),
+        "{refused:?}"
+    );
+    db.set_query_memory_limit(limit).unwrap();
+    assert_eq!(node_count(&mut db), 0);
+    assert!(!load_recorded(&db));
+
+    db.restore(BackupFormat::Binary, &input, &RestoreOptions::default())
+        .unwrap();
+    assert_eq!(node_count(&mut db), 1);
 }
 
 /// A node of a VALIDATED label keeps its properties, the declared and those

@@ -13,9 +13,9 @@ use coordinode_core::graph::node::{self, NodeId, NodeRecord};
 use coordinode_core::graph::types::Value;
 use coordinode_core::schema::definition::CURRENT_REVISION_KEY_PREFIX;
 use coordinode_modality::edge::{EdgeStore, LocalEdgeStore};
-use coordinode_storage::engine::StorageSnapshot;
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::partition::Partition;
+use coordinode_storage::engine::{StorageIter, StorageSnapshot};
 
 use super::text_value;
 
@@ -80,15 +80,30 @@ pub fn producer_tag() -> String {
 /// fingerprint differs risks merging incompatible type definitions, so
 /// `restore_binary` rejects that mismatch unless forced.
 pub fn schema_fingerprint(engine: &StorageEngine) -> Result<u64, ExportError> {
+    let records = engine
+        .prefix_scan(Partition::Schema, b"schema:")
+        .map_err(|e| ExportError::Storage(e.to_string()))?;
+    fingerprint(records)
+}
+
+/// [`schema_fingerprint`] of the schema partition at `snapshot`.
+fn schema_fingerprint_at(
+    engine: &StorageEngine,
+    snapshot: &StorageSnapshot,
+) -> Result<u64, ExportError> {
+    let records = engine
+        .snapshot_prefix_iter(snapshot, Partition::Schema, b"schema:")
+        .map_err(|e| ExportError::Storage(e.to_string()))?;
+    fingerprint(records)
+}
+
+/// The fingerprint of the schema `records`; see [`schema_fingerprint`].
+fn fingerprint(records: StorageIter) -> Result<u64, ExportError> {
     use coordinode_modality::{
         DuplicateRepairRecord, IndexBuildRecord, IndexDefinition, IndexIntegrityRecord,
     };
-    let iter = engine
-        .prefix_scan(Partition::Schema, b"schema:")
-        .map_err(|e| ExportError::Storage(e.to_string()))?;
-
     let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    for guard in iter {
+    for guard in records {
         let (k, v) = guard
             .into_inner()
             .map_err(|e| ExportError::Storage(e.to_string()))?;
@@ -172,7 +187,7 @@ pub fn export_json<W: Write>(
     let mut stats = ExportStats::default();
 
     // The schema first, so a restore declares it before the data it shapes.
-    for line in json_schema_lines(engine)? {
+    for line in json_schema_lines(engine, snapshot)? {
         writeln!(writer, "{line}")?;
     }
     let label_names = label_names(engine)?;
@@ -227,12 +242,13 @@ pub fn export_json<W: Write>(
 }
 
 /// The schema of a `json` dump, one line per declaration in name order: node
-/// labels, edge types and indexes, in logical names, as they stand now
-/// rather than at the snapshot of the records.
-fn json_schema_lines(engine: &StorageEngine) -> Result<Vec<serde_json::Value>, ExportError> {
-    use coordinode_modality::{
-        IndexStore as _, LocalIndexStore, LocalSchemaStore, SchemaStore as _,
-    };
+/// labels, edge types and indexes, in logical names, as the snapshot of the
+/// records holds them.
+fn json_schema_lines(
+    engine: &StorageEngine,
+    snapshot: &StorageSnapshot,
+) -> Result<Vec<serde_json::Value>, ExportError> {
+    use coordinode_modality::{LocalIndexStore, LocalSchemaStore};
 
     let storage = |e: coordinode_modality::StoreError| ExportError::Storage(e.to_string());
     let encode = |kind: &str, field: &str, body: serde_json::Result<serde_json::Value>| {
@@ -240,14 +256,14 @@ fn json_schema_lines(engine: &StorageEngine) -> Result<Vec<serde_json::Value>, E
             .map_err(|e| ExportError::Serialization(format!("{kind}: {e}")))
     };
     let schemas = LocalSchemaStore::new(engine);
-    let mut labels = schemas.list_labels().map_err(storage)?;
+    let mut labels = schemas.list_labels_at(*snapshot).map_err(storage)?;
     labels.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut edge_types = schemas.list_edge_types().map_err(storage)?;
+    let mut edge_types = schemas.list_edge_types_at(*snapshot).map_err(storage)?;
     edge_types.sort_by(|a, b| a.name.cmp(&b.name));
     // The built-in label lookup is not declared: every store provisions its
     // own, and a restore rebuilds it over the nodes it loads.
     let mut indexes: Vec<_> = LocalIndexStore::new(engine)
-        .list_definitions()
+        .list_definitions_at(*snapshot)
         .map_err(storage)?
         .into_iter()
         .filter(|def| def.index_type != coordinode_modality::IndexType::Labels)
@@ -465,7 +481,7 @@ pub fn export_binary<W: Write>(
     let manifest = BackupEntry::Manifest {
         format_version: BINARY_FORMAT_VERSION,
         producer: producer_tag(),
-        schema_fingerprint: schema_fingerprint(engine)?,
+        schema_fingerprint: schema_fingerprint_at(engine, snapshot)?,
     };
     let encoded =
         rmp_serde::to_vec(&manifest).map_err(|e| ExportError::Serialization(e.to_string()))?;

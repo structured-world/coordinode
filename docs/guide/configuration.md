@@ -1429,6 +1429,12 @@ type and every version of a temporal node under its own discriminator or
   read, and no conversion exists. Restore it with the release that wrote it
   and export a `json` or `cypher` dump, which name labels and properties and
   restore into any release.
+- **A binary dump is whole or it is not restored.** One that names a
+  definition it does not hold is refused before anything is written, even with
+  `--force`, and the target takes a corrected dump. The check holds the keys
+  of the dump's definitions in memory, within `query_memory_limit_mb`: a dump
+  with more of them is refused the same way, so raise the limit for that
+  restore.
 - **Nodes created afterwards get fresh identifiers.** The target's identifier
   allocator is moved past every restored identifier before the first write.
 - **An interrupted restore finishes when rerun with the same input.** A restore
@@ -1438,7 +1444,8 @@ type and every version of a temporal node under its own discriminator or
   `binary` restore whose edges do not fit an edge type defined in between is
   refused, still unfinished: change that definition and run it again.
 - **A `json` or `binary` dump brings its schema.** Node types, edge types and
-  indexes are declared in the target before the data. A target that already
+  indexes are those of the moment the data was read at, and are declared in the
+  target with it. A target that already
   declares one of them differently, or already stores edges that an edge type of
   the dump does not fit, is refused before anything is written. A
   `cypher` dump is portable OpenCypher and holds nodes and edges only: declare

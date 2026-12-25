@@ -37,6 +37,7 @@ use coordinode_storage::engine::transaction::Transaction;
 use sha2::{Digest as _, Sha256};
 
 use super::BackupFormat;
+use super::definitions::DumpedDefinitions;
 use super::export::BackupEntry;
 use super::incoming;
 use super::text_value;
@@ -102,6 +103,11 @@ pub enum RestoreError {
     /// group, which the error names when it is known. Nothing was written.
     #[error("not the leader; restore on the leader (node {leader_id:?})")]
     NotLeader { leader_id: Option<u64> },
+
+    /// The check of the input that precedes any write needs more memory than
+    /// the database allows a statement. The target is as it was.
+    #[error("check the input before writing it: {0}")]
+    Budget(#[from] coordinode_core::budget::BudgetStop),
 
     /// The format has no logical restore through this path.
     #[error("{0:?} is not restored record by record; install it as a snapshot")]
@@ -176,6 +182,8 @@ impl Default for RestoreOptions<'_> {
 /// What a restore writes into.
 pub(crate) struct RestoreTarget<'a> {
     pub(crate) engine: &'a StorageEngine,
+    /// Pays for what the check of a binary dump keeps of its catalog.
+    pub(crate) budget: &'a coordinode_core::budget::QueryBudget,
     /// The clock the transactions a restore stages its writes in read at.
     pub(crate) oracle: &'a TimestampOracle,
     /// Commit a transaction of staged writes through the database's write
@@ -786,8 +794,9 @@ impl<'t, 'a> Load<'t, 'a> {
         if stored(key)?.as_deref() == Some(value) {
             return Ok(true);
         }
+        // An empty record only names an edge type.
         if let Some(body) = body
-            && stored(&body)?.is_none()
+            && stored(&body)?.is_none_or(|body| body.is_empty())
         {
             return Ok(false);
         }
@@ -873,6 +882,10 @@ fn restore_binary<R: Read>(
     let storage = storage_error;
     let mut adopted = false;
     let mut entries = 0u64;
+    // Asked of the input alone, in the survey of every run: what an earlier
+    // run of the load has written says nothing of what the input holds.
+    let target = load.target;
+    let mut dumped = (!load.writes()).then(|| DumpedDefinitions::new(target.budget));
 
     while let Some(entry) = read_binary_entry(reader)? {
         // The manifest must lead the dump. Any other first entry means a
@@ -937,17 +950,26 @@ fn restore_binary<R: Read>(
                 }
             }
             BackupEntry::Schema { key, value } if key.starts_with(CURRENT_REVISION_KEY_PREFIX) => {
-                if load.writes() {
+                if let Some(dumped) = &mut dumped {
+                    if let Some(body) = CurrentRevision::decode(&key, &value)?.body {
+                        dumped.current(key, body)?;
+                    }
+                } else {
                     let published = load.current_revision(&key, &value)?;
                     load.owes_revisions |= !published;
                     load.stats.schema_entries += 1;
-                } else {
-                    // Read in the survey too, as a posting is.
-                    CurrentRevision::decode(&key, &value)?;
                 }
             }
-            BackupEntry::Schema { key, value } => restore_schema_entry(load, &key, &value)?,
+            BackupEntry::Schema { key, value } => {
+                restore_schema_entry(load, &key, &value)?;
+                if let Some(dumped) = &mut dumped {
+                    dumped.record(key, &value)?;
+                }
+            }
         }
+    }
+    if let Some(key) = dumped.and_then(DumpedDefinitions::missing) {
+        return Err(missing_definition(&key));
     }
     // Even an empty database exports its manifest and its dictionary: an
     // input with no entry is no dump. Forcing admits whole entries without a
@@ -1010,13 +1032,20 @@ fn publish_owed_revisions(
             && key.starts_with(CURRENT_REVISION_KEY_PREFIX)
             && !load.current_revision(&key, &value)?
         {
-            return Err(RestoreError::InvalidFormat(format!(
-                "the dump's record {} names a revision the dump does not hold",
-                coordinode_storage::error::printable_key(&key)
-            )));
+            // The survey found them all: the source changed since.
+            return Err(missing_definition(&key));
         }
     }
     Ok(())
+}
+
+/// The refusal of a dump whose current revision at `key` names a definition
+/// it does not hold.
+fn missing_definition(key: &[u8]) -> RestoreError {
+    RestoreError::InvalidFormat(format!(
+        "the dump's record {} names a revision the dump does not hold",
+        coordinode_storage::error::printable_key(key)
+    ))
 }
 
 /// An adjacency entry of a dump: the neighbours of a node on one side of an
