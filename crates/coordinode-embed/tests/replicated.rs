@@ -4708,6 +4708,268 @@ async fn a_write_on_a_follower_is_sent_to_the_leader_before_it_runs() {
     assert!(result.is_ok(), "TIMED OUT");
 }
 
+/// A read that reaches a follower with no complete view is sent on at once,
+/// ordinary and immediate, causal or not: to the leader, which its preference
+/// permits, and the leader answers it. It is sent once: arriving already
+/// routed it waits here, or is refused when it may not wait. So does a read
+/// with nowhere to go, a follower-only one in a group of two: it ends with
+/// its deadline or its cancel, and runs here once the view is there.
+/// Bug prevented: the follower spent the read's whole time waiting for its
+/// own view beside a leader ready to answer; and one installing a snapshot
+/// reported the deadline as passed the moment the read arrived.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_on_a_follower_with_no_view_goes_to_the_leader_before_it_waits() {
+    use coordinode_core::budget::BudgetStop;
+    use coordinode_core::txn::read_concern::{ReadConcernLevel, Readiness};
+    use coordinode_embed::db::ReadFenceFailure;
+    use coordinode_embed::replication::admission::Admission;
+
+    const READ: &str = "MATCH (n:Kept) RETURN n.k AS k";
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (members, _ports) = group(&dirs, None).await;
+        followers_reach_the_leader(&members).await;
+        let (leader, follower) = (&members[0], &members[1]);
+        let written = leader
+            .execute(Statement::new("CREATE (:Kept {k: 1})"))
+            .await
+            .expect("write");
+        let receipt = written.value.stats.commit_ts;
+        let engine = follower.database().read().engine_shared();
+        wait_until("the follower settles the write", || {
+            engine.settled_view().is_some_and(|view| view > receipt)
+        })
+        .await;
+        let admitter = follower.ingress().admitter().clone();
+        let admitted = |preference, readiness, deadline: Option<Duration>| Requested {
+            read_preference: Some(preference),
+            readiness,
+            deadline: deadline.map(|left| Instant::now() + left),
+            ..Requested::default()
+        };
+        let (nearest, secondary) = (ReadPreference::Nearest, ReadPreference::Secondary);
+
+        // First while a snapshot is being installed, then with a tree that
+        // stands ahead of the applies: no view either way.
+        for installing in [true, false] {
+            if installing {
+                engine.deployment().begin_install();
+            } else {
+                let store = Arc::clone(&engine);
+                tokio::task::spawn_blocking(move || {
+                    let mut copy = store.copy_partition(Partition::Counter).expect("copy");
+                    // Further than this group's log goes in the test.
+                    copy.position.as_mut().expect("a log position").next += 1_000_000;
+                    store
+                        .install_partition(Partition::Counter, &copy, true)
+                        .expect("install ahead");
+                })
+                .await
+                .unwrap();
+            }
+            assert_eq!(engine.settled_view(), None, "installing: {installing}");
+
+            for readiness in [Readiness::Await, Readiness::Immediate] {
+                for after_ts in [0, receipt] {
+                    let case = format!("installing {installing}, {readiness:?}, after {after_ts}");
+                    let mut requested = admitted(nearest, readiness, None);
+                    requested.after_ts = after_ts;
+                    if after_ts > 0 {
+                        requested.read_concern = Some(ReadConcernLevel::Majority);
+                    }
+                    let sent = admitter.admit(READ, &requested, false).await;
+                    assert!(
+                        matches!(
+                            &sent,
+                            Ok(Admission::ForwardRead(forward))
+                                if forward.to == 1
+                                    && forward.preference == nearest
+                                    && forward.readiness == readiness
+                        ),
+                        "{case}: {sent:?}"
+                    );
+                    // The answer is the leader's: a view of its own is there.
+                    let answer = follower
+                        .execute(Statement {
+                            requested,
+                            ..Statement::new(READ)
+                        })
+                        .await
+                        .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                    assert_eq!(answer.forwarded_to, Some(1), "{case}");
+                    assert_eq!(answer.value.rows, vec![vec![Value::Int(1)]], "{case}");
+                }
+            }
+
+            // Routed here already, or with no other member to serve it.
+            for (preference, routed) in [(nearest, true), (secondary, false)] {
+                let case = format!("installing {installing}, {preference:?}, routed {routed}");
+                let at_once = admitted(preference, Readiness::Immediate, None);
+                let refused = admitter.admit(READ, &at_once, routed).await;
+                assert!(
+                    matches!(
+                        refused,
+                        Err(DatabaseError::ReadNotReady { .. }
+                            | DatabaseError::ReadFence {
+                                kind: ReadFenceFailure::NotReady,
+                                ..
+                            })
+                    ),
+                    "{case}: {refused:?}"
+                );
+
+                let left = Duration::from_millis(200);
+                let short = admitted(preference, Readiness::Await, Some(left));
+                let began = Instant::now();
+                let ended = admitter.admit(READ, &short, routed).await;
+                assert!(
+                    matches!(ended, Err(DatabaseError::Budget(BudgetStop::Deadline))),
+                    "{case}: {ended:?}"
+                );
+                assert!(
+                    Some(Instant::now()) >= short.deadline,
+                    "{case}: out of time after {:?}",
+                    began.elapsed()
+                );
+
+                let cancel = CancelFlag::new();
+                let mut cancellable = admitted(preference, Readiness::Await, None);
+                cancellable.cancel = Some(cancel.clone());
+                let mut waiting = std::pin::pin!(admitter.admit(READ, &cancellable, routed));
+                // Polled once, it has run to where it waits.
+                let first =
+                    std::future::poll_fn(|cx| std::task::Poll::Ready(waiting.as_mut().poll(cx)))
+                        .await;
+                assert!(first.is_pending(), "{case}: {first:?}");
+                cancel.cancel();
+                let ended = waiting.await;
+                assert!(
+                    matches!(ended, Err(DatabaseError::Budget(BudgetStop::Cancelled))),
+                    "{case}: {ended:?}"
+                );
+            }
+
+            if installing {
+                let ordinary = admitted(secondary, Readiness::Await, None);
+                let mut waiting = std::pin::pin!(admitter.admit(READ, &ordinary, false));
+                let first =
+                    std::future::poll_fn(|cx| std::task::Poll::Ready(waiting.as_mut().poll(cx)))
+                        .await;
+                assert!(first.is_pending(), "{first:?}");
+                engine.deployment().finish_install();
+                let here = waiting.await;
+                assert!(matches!(here, Ok(Admission::Run(_))), "{here:?}");
+            }
+        }
+        drop(engine);
+        for m in members.into_iter().rev() {
+            m.shutdown().await.unwrap();
+        }
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
+/// A read by a log position the follower has applied but whose commits the
+/// group has not closed yet goes to the leader as one behind a timestamp
+/// does: the follower has a view, and it does not hold the position. With
+/// nowhere to go, or routed once already, it waits here for them to close.
+/// Bug prevented: an applied position passed for a met one, so the read
+/// stayed on the follower and waited, or was refused, beside the leader.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_by_a_position_applied_and_not_closed_goes_to_the_leader() {
+    use coordinode_core::txn::read_concern::{HistoryPosition, ReadConcernLevel, Readiness};
+    use coordinode_embed::replication::admission::Admission;
+
+    const READ: &str = "MATCH (n:Open) RETURN n.k AS k";
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (members, _ports) = group(&dirs, None).await;
+        followers_reach_the_leader(&members).await;
+        let (leader, follower) = (&members[0], &members[1]);
+        let settled = follower.database().read().engine_shared();
+        wait_until("the follower has a view", || {
+            settled.settled_view().is_some()
+        })
+        .await;
+
+        // Holds the group's closed bound below every commit after it.
+        let engine = leader.database().read().engine_shared();
+        let oracle = engine.oracle().expect("an oracle");
+        let (low, held) = engine
+            .pending_commits()
+            .admit_allocated(|| oracle.next().as_raw(), Vec::new(), Vec::new(), None)
+            .expect("hold a commit in flight");
+        let written = leader
+            .execute(Statement::new("CREATE (:Open {k: 1})"))
+            .await
+            .expect("write");
+        let receipt = written.value.stats.commit_ts;
+        assert!(low < receipt, "{low} is held below {receipt}");
+        let ran_at = leader.member().node().read_fence();
+        let position = HistoryPosition {
+            history: ran_at.history().expect("a formed group"),
+            index: ran_at.applied_index(),
+        };
+        wait_until("the follower applies the position", || {
+            follower.member().node().read_fence().applied_index() >= position.index
+        })
+        .await;
+        assert!(
+            settled.settled_view().is_some_and(|view| view <= receipt),
+            "the follower has a view, below the write"
+        );
+
+        let admitter = follower.ingress().admitter().clone();
+        let by_position = |preference, readiness| Requested {
+            read_concern: Some(ReadConcernLevel::Majority),
+            read_preference: Some(preference),
+            after_position: Some(position),
+            readiness,
+            ..Requested::default()
+        };
+        for readiness in [Readiness::Await, Readiness::Immediate] {
+            let requested = by_position(ReadPreference::Nearest, readiness);
+            let sent = admitter.admit(READ, &requested, false).await;
+            assert!(
+                matches!(
+                    &sent,
+                    Ok(Admission::ForwardRead(forward))
+                        if forward.to == 1 && forward.readiness == readiness
+                ),
+                "{readiness:?}: {sent:?}"
+            );
+        }
+
+        let nearest = by_position(ReadPreference::Nearest, Readiness::Await);
+        let secondary = by_position(ReadPreference::Secondary, Readiness::Await);
+        let mut routed = std::pin::pin!(admitter.admit(READ, &nearest, true));
+        let mut unroutable = std::pin::pin!(admitter.admit(READ, &secondary, false));
+        // Polled once, each has run to where it waits.
+        let first = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready((routed.as_mut().poll(cx), unroutable.as_mut().poll(cx)))
+        })
+        .await;
+        assert!(first.0.is_pending() && first.1.is_pending(), "{first:?}");
+        drop(held);
+        for admitted in [routed.await, unroutable.await] {
+            match admitted {
+                Ok(Admission::Run(admitted)) => assert!(
+                    admitted.read_concern.after_ts >= Some(receipt),
+                    "the view must hold the position: {admitted:?}"
+                ),
+                other => panic!("not served here: {other:?}"),
+            }
+        }
+        drop((engine, settled));
+        for m in members.into_iter().rev() {
+            m.shutdown().await.unwrap();
+        }
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
 /// A linearizable read on the leader is answered once a commit of its
 /// barrier's prefix, applied but still registered by its writer, lands; it is
 /// never refused as not ready for the bound the member chose for it, with no

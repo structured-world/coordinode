@@ -166,8 +166,9 @@ pub enum Admission {
     Run(Box<Admitted>),
     /// It needs the leader, which is another member: route it there.
     Forward(u64),
-    /// A read this member is behind for: route it once, before anything of
-    /// it runs, to a member its preference permits.
+    /// A read this member is behind for, or has no complete view for at all:
+    /// route it once, before anything of it runs, to a member its preference
+    /// permits.
     ForwardRead(ReadForward),
 }
 
@@ -538,47 +539,92 @@ impl Admitter {
         // read allows, with no shorter bound of the fence's own. The fixed
         // end, not a duration: what the proof spends comes out of the same
         // budget.
-        let (apply_until, cut) = (waited.map(|w| w.at), waited.is_some_and(|w| w.cut));
+        let apply_until = waited.map(|w| w.at);
+        let (preference, readiness) = (checked.read_preference, checked.read_concern.readiness);
+        let send_to = |to| {
+            Ok(Admission::ForwardRead(ReadForward {
+                to,
+                preference,
+                readiness,
+            }))
+        };
         #[cfg(feature = "stage-timing")]
         let applying = std::time::Instant::now();
-        let applied = within_deadline_and_cancel(
-            checked.deadline,
-            checked.cancel.as_ref(),
-            fence.apply(
-                checked.read_preference,
-                fence_concern(checked.read_concern.level),
-                None,
-                apply_until,
-            ),
-        )
-        .await?;
-        #[cfg(feature = "stage-timing")]
-        coordinode_storage::stage_timing::record("admit.apply", applying);
-        match applied {
-            Ok(()) => {}
-            Err(ReadFenceError::NotReady { .. }) if cut => {
-                return Err(DatabaseError::Budget(BudgetStop::Deadline));
+        loop {
+            let applied = within_deadline_and_cancel(
+                checked.deadline,
+                checked.cancel.as_ref(),
+                fence.apply(
+                    checked.read_preference,
+                    fence_concern(checked.read_concern.level),
+                    None,
+                    apply_until,
+                ),
+            )
+            .await?;
+            let refused = match applied {
+                Ok(()) => break,
+                Err(refused) => refused,
+            };
+            if let ReadFenceError::NotReady { waited: spent, .. } = refused {
+                if let Some(to) = unready_route(node, &fence, &checked, already_forwarded) {
+                    return send_to(to);
+                }
+                match waited {
+                    Some(waited) if waited.passed_deadline() => {
+                        return Err(DatabaseError::Budget(BudgetStop::Deadline));
+                    }
+                    // Refused with nothing waited for: a snapshot is being
+                    // installed. No view is settled from before it is told
+                    // until after it is over, so one settled now says it is
+                    // over already, and one settled later wakes this wait:
+                    // either way the fence looks again.
+                    Some(waited) if waited.cut && !spent => {
+                        self.await_closed_bound(
+                            &mut fence,
+                            Some(waited),
+                            checked.cancel.as_ref(),
+                            checked.read_concern.after_ts,
+                        )
+                        .await?;
+                        continue;
+                    }
+                    _ => {}
+                }
             }
             // A leader handing its lead over still names itself: the read is
             // refused for the caller to retry, never sent back here.
-            Err(e) => {
-                let elsewhere = node.current_leader().filter(|l| *l != node.node_id());
-                return fence_refusal(e, elsewhere, already_forwarded);
-            }
+            let elsewhere = node.current_leader().filter(|l| *l != node.node_id());
+            return fence_refusal(refused, elsewhere, already_forwarded);
         }
+        #[cfg(feature = "stage-timing")]
+        coordinode_storage::stage_timing::record("admit.apply", applying);
         // A member whose log has carried no closed bound yet proves nothing
         // complete, not even an empty store: every statement stands on a view
-        // under that bound, and waits for the first one within the same
-        // budget.
+        // under that bound. A read that may be served elsewhere goes there
+        // rather than wait for the first one; any other waits for it here,
+        // within the same budget.
         #[cfg(feature = "stage-timing")]
         let bounding = std::time::Instant::now();
-        self.await_closed_bound(
-            &mut fence,
-            waited,
-            checked.cancel.as_ref(),
-            checked.read_concern.after_ts,
-        )
-        .await?;
+        if !fence.closed_bound_held() {
+            if let Some(to) = unready_route(node, &fence, &checked, already_forwarded) {
+                match fence.await_closed_bound(None).await {
+                    Ok(()) => {}
+                    Err(ReadFenceError::NotReady { .. }) => {
+                        return send_to(to);
+                    }
+                    Err(e) => return Err(fence_error(e)),
+                }
+            } else {
+                self.await_closed_bound(
+                    &mut fence,
+                    waited,
+                    checked.cancel.as_ref(),
+                    checked.read_concern.after_ts,
+                )
+                .await?;
+            }
+        }
         #[cfg(feature = "stage-timing")]
         coordinode_storage::stage_timing::record("admit.closed_bound", bounding);
         let mut read_concern = checked.read_concern;
@@ -602,14 +648,20 @@ impl Admitter {
                 .flatten();
             if let Some(to) = route {
                 match fence.await_causal(after_ts, after_position, None).await {
-                    Ok(bound) => read_concern.after_ts = bound,
-                    Err(ReadFenceError::NotReady { .. }) => {
-                        return Ok(Admission::ForwardRead(ReadForward {
-                            to,
-                            preference: checked.read_preference,
-                            readiness: read_concern.readiness,
-                        }));
+                    // A position is met once it is applied here; its commits
+                    // may still be open, and no view holds them until they
+                    // are closed. The leader closes them itself, before any
+                    // follower learns of it, so it keeps its read.
+                    Ok(Some(bound))
+                        if !fence.locally_leads()
+                            && fence
+                                .complete_through()
+                                .is_none_or(|through| through < bound) =>
+                    {
+                        return send_to(to);
                     }
+                    Ok(bound) => read_concern.after_ts = bound,
+                    Err(ReadFenceError::NotReady { .. }) => return send_to(to),
                     Err(e) => return Err(fence_error(e)),
                 }
             } else {
@@ -789,27 +841,24 @@ impl Admitter {
         cancel: Option<&CancelFlag>,
         after_ts: Option<u64>,
     ) -> Result<(), DatabaseError> {
-        if fence.closed_bound_held() {
-            return Ok(());
+        // An immediate read only checks.
+        let until = waited.filter(|w| w.cut).map(|w| w.at);
+        match within_deadline_and_cancel(None, cancel, fence.await_closed_bound(until)).await? {
+            Ok(()) => Ok(()),
+            Err(ReadFenceError::NotReady { .. })
+                if waited.is_some_and(WaitEnd::passed_deadline) =>
+            {
+                Err(DatabaseError::Budget(BudgetStop::Deadline))
+            }
+            Err(ReadFenceError::NotReady { .. }) => Err(DatabaseError::ReadNotReady {
+                requested: match after_ts {
+                    Some(after_ts) => after_ts,
+                    None => self.database()?.read().causal_receipt(),
+                },
+                ready_through: None,
+            }),
+            Err(e) => Err(fence_error(e)),
         }
-        let Some(waited) = waited else {
-            return Ok(());
-        };
-        let held =
-            within_deadline_and_cancel(None, cancel, fence.await_closed_bound(waited.at)).await?;
-        if held {
-            return Ok(());
-        }
-        if waited.cut {
-            return Err(DatabaseError::Budget(BudgetStop::Deadline));
-        }
-        Err(DatabaseError::ReadNotReady {
-            requested: match after_ts {
-                Some(after_ts) => after_ts,
-                None => self.database()?.read().causal_receipt(),
-            },
-            ready_through: None,
-        })
     }
 
     /// Whether a view chosen at this member's closed bound has one to stand
@@ -1040,7 +1089,7 @@ async fn within_operation<T, F>(
 where
     F: std::future::Future<Output = Result<T, ReadFenceError>>,
 {
-    let cut = waited.is_some_and(|w| w.cut);
+    let end = waited;
     let waited = wait_for(waited.map(WaitEnd::left));
     let outcome = match cancel {
         Some(cancel) => tokio::select! {
@@ -1051,7 +1100,7 @@ where
         None => waited.await,
     };
     match outcome {
-        Err(ReadFenceError::NotReady { .. }) if cut => {
+        Err(ReadFenceError::NotReady { .. }) if end.is_some_and(WaitEnd::passed_deadline) => {
             Err(DatabaseError::Budget(BudgetStop::Deadline))
         }
         outcome => outcome.map_err(fence_error),
@@ -1081,6 +1130,28 @@ fn behind_route(node: &RaftNode, preference: ReadPreference) -> Option<u64> {
         | ReadPreference::SecondaryPreferred
         | ReadPreference::Nearest => leader.or_else(|| other(None)),
     }
+}
+
+/// Where a read goes that this member has no complete view for at all, its
+/// log having closed nothing yet or a snapshot being installed: to a member
+/// its preference permits, once ([`behind_route`]). `None` keeps it here: a
+/// write, a read routed once already, and every read of the leader, which
+/// closes its first bound itself and before any follower holds it.
+fn unready_route(
+    node: &RaftNode,
+    fence: &coordinode_raft::read_fence::ReadFence,
+    checked: &Checked,
+    already_forwarded: bool,
+) -> Option<u64> {
+    if already_forwarded || checked.writes || fence.locally_leads() {
+        return None;
+    }
+    // Only a leader answers a linearizable read, whatever the preference.
+    let preference = match checked.read_concern.level {
+        ReadConcernLevel::Linearizable => ReadPreference::Primary,
+        _ => checked.read_preference,
+    };
+    behind_route(node, preference)
 }
 
 /// When a request's wait ends: fixed once, so every stage of a causal read
@@ -1121,6 +1192,13 @@ impl WaitEnd {
             ),
         };
         Ok(Some(Self { at, cut }))
+    }
+
+    /// Whether the wait is over because the operation's deadline passed. A
+    /// wait may end before that with its condition unmet, its member closing:
+    /// that is not ready, not out of time.
+    fn passed_deadline(self) -> bool {
+        self.cut && Instant::now() >= self.at
     }
 
     /// What is left of the wait now.

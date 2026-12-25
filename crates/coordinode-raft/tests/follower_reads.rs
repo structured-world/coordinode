@@ -938,15 +938,20 @@ async fn a_wait_for_the_closed_bound_ends_once_one_is_held() {
         "a fresh member's log has carried no closed bound"
     );
     let short = std::time::Instant::now() + Duration::from_millis(100);
-    assert!(
-        !fence.await_closed_bound(short).await,
-        "nothing applied in the wait carries one"
-    );
+    // Nothing applied in the wait carries one; with no wait it is refused at
+    // once, and says so.
+    for (until, waits) in [(Some(short), true), (None, false)] {
+        let missing = fence.await_closed_bound(until).await;
+        assert!(
+            matches!(missing, Err(ReadFenceError::NotReady { waited, .. }) if waited == waits),
+            "{until:?}: {missing:?}"
+        );
+    }
 
     let mut waiting = node.read_fence();
     let waiter = tokio::spawn(async move {
         waiting
-            .await_closed_bound(std::time::Instant::now() + Duration::from_secs(20))
+            .await_closed_bound(Some(std::time::Instant::now() + Duration::from_secs(20)))
             .await
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -972,7 +977,7 @@ async fn a_wait_for_the_closed_bound_ends_once_one_is_held() {
         .await
         .expect("the wait ends")
         .expect("waiter task");
-    assert!(held, "the wait saw the bound once an entry applied");
+    held.expect("the wait saw the bound once an entry applied");
 }
 
 /// A causal wait whose bound the applied log has already closed, held back

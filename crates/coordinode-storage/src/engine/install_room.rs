@@ -188,10 +188,13 @@ impl Deployment {
         reasons.replacing = true;
         if reasons.id.is_none() {
             reasons.id = Some(self.pending_commits().hold_views(|| self.next_seqno()));
-            self.install_hold.held.store(true, Ordering::Release);
             // No bound of the log settles a view while the trees are part one
-            // state and part the other.
+            // state and part the other. Withdrawn before the install is told,
+            // and settled again only after it is told over: whoever finds an
+            // install unfinished and then a settled view knows it is over
+            // meanwhile, and otherwise waits for that view.
             self.pending_commits().note_settled(0);
+            self.install_hold.held.store(true, Ordering::Release);
         }
     }
 

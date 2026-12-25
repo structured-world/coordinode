@@ -412,27 +412,50 @@ impl ReadFence {
             .is_none_or(|engine| !engine.is_unsettled_at(0))
     }
 
-    /// Wait, holding no thread, until [`Self::closed_bound_held`], or `until`
-    /// passes or this member's state machine closes: whether it is.
-    pub async fn await_closed_bound(&mut self, until: std::time::Instant) -> bool {
+    /// Wait, holding no thread, until [`Self::closed_bound_held`]; with no
+    /// `until` only check it.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadFenceError::NotReady`] while no bound is held: at once with no
+    /// `until`, else once it passes or this member's state machine closes;
+    /// [`ReadFenceError::ReadOnly`] on a member that receives nothing, which
+    /// no wait brings a bound to.
+    pub async fn await_closed_bound(
+        &mut self,
+        until: Option<std::time::Instant>,
+    ) -> Result<(), ReadFenceError> {
         if self.closed_bound_held() {
-            return true;
+            return Ok(());
         }
         let Some(engine) = self.engine.as_ref() else {
-            return true;
+            return Ok(());
         };
-        let mut settled = engine.pending_commits().settled_above(0);
-        let until = tokio::time::Instant::from_std(until);
-        loop {
-            tokio::select! {
-                biased;
-                () = &mut settled => return true,
-                applied = self.applied_rx.changed() => if applied.is_err() {
-                    return self.closed_bound_held();
-                },
-                () = tokio::time::sleep_until(until) => return self.closed_bound_held(),
+        if let Some(m) = self.read_only() {
+            metrics::counter!("coordinode_version_refused_reads_total").increment(1);
+            return Err(ReadFenceError::ReadOnly(m));
+        }
+        if let Some(until) = until {
+            let mut settled = engine.pending_commits().settled_above(0);
+            let until = tokio::time::Instant::from_std(until);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = &mut settled => return Ok(()),
+                    applied = self.applied_rx.changed() => if applied.is_err() {
+                        break;
+                    },
+                    () = tokio::time::sleep_until(until) => break,
+                }
+            }
+            if self.closed_bound_held() {
+                return Ok(());
             }
         }
+        Err(ReadFenceError::NotReady {
+            missing: "the log has carried no closed bound this member's trees serve".to_owned(),
+            waited: until.is_some(),
+        })
     }
 
     /// This member's history, `None` before its deployment is known.

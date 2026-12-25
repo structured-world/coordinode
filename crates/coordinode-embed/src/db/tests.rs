@@ -4000,16 +4000,33 @@ fn a_member_with_no_closed_bound_answers_no_read() {
     assert_eq!(read.rows.len(), 1);
 }
 
-/// On a member reopened before its log brought the entries it had not
-/// flushed, an ordinary read waits for the first closed bound and answers
-/// with what that bound covers; the bound's own entry wakes it.
+/// Until a statement of `reader` sleeps in a wait of the store, counted from
+/// `sleeps` before it began, or ends without one: whether it waits.
+fn sleeps_in_a_wait<T>(reader: &std::thread::ScopedJoinHandle<'_, T>, sleeps: usize) -> bool {
+    use std::sync::atomic::Ordering;
+
+    let asleep_by = Instant::now() + Duration::from_secs(30);
+    while super::CAUSAL_WAIT_SLEEPS.load(Ordering::SeqCst) == sleeps {
+        if reader.is_finished() {
+            return false;
+        }
+        assert!(Instant::now() < asleep_by, "neither waiting nor answered");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+/// A read of a store whose log has carried no closed bound waits for the
+/// first one, is woken by it, and answers with what it covers, an entry
+/// applied while the read slept included.
 /// Bug prevented: the read was answered at once from the clock, and the entry
 /// stamped below that view applied after the answer.
 #[test]
-fn a_read_on_a_reopened_member_waits_for_its_first_bound() {
+fn a_read_with_no_bound_closed_waits_for_the_first_one() {
     let (db, _dir, id) = indexed_post();
     db.engine().register_raft_fence(Arc::new(LogApplied));
     let entry = late_commit(&db, &[(id, &[("title", "owl")])]);
+    let sleeps = super::CAUSAL_WAIT_SLEEPS.load(std::sync::atomic::Ordering::SeqCst);
     std::thread::scope(|scope| {
         let read = scope.spawn(|| {
             db.execute_cypher_shared("MATCH (p:Post) RETURN p.title AS t", None, None, None, None)
@@ -4018,8 +4035,7 @@ fn a_read_on_a_reopened_member_waits_for_its_first_bound() {
                 .get("t")
                 .cloned()
         });
-        std::thread::sleep(Duration::from_millis(300));
-        let waited = !read.is_finished();
+        let waited = sleeps_in_a_wait(&read, sleeps);
         entry();
         db.engine()
             .raise_closure_frontier(db.oracle.current().as_raw() + 1, 1)
@@ -4045,13 +4061,21 @@ fn a_cancel_ends_the_wait_for_the_first_bound() {
         cancel: Some(cancel.clone()),
         ..StatementOptions::default()
     };
-    let cancelled = std::thread::scope(|scope| {
-        scope.spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
-            cancel.cancel();
+    let sleeps = super::CAUSAL_WAIT_SLEEPS.load(std::sync::atomic::Ordering::SeqCst);
+    let (waited, cancelled) = std::thread::scope(|scope| {
+        let read = scope.spawn(|| {
+            db.execute_cypher_shared_with(
+                "MATCH (p:Post) RETURN p.title AS t",
+                None,
+                None,
+                &options,
+            )
         });
-        db.execute_cypher_shared_with("MATCH (p:Post) RETURN p.title AS t", None, None, &options)
+        let waited = sleeps_in_a_wait(&read, sleeps);
+        cancel.cancel();
+        (waited, read.join().expect("the read thread"))
     });
+    assert!(waited, "ended with no wait: {cancelled:?}");
     assert!(
         matches!(cancelled, Err(DatabaseError::Budget(BudgetStop::Cancelled))),
         "{cancelled:?}"
