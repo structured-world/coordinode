@@ -111,7 +111,7 @@ async fn a_unary_change_waiting_for_a_fold_serves_others() {
     held.waits.recv_timeout(PATIENCE).expect("it waits");
 
     held.assert_serves_others().await;
-    assert_unchanged(&held.svc, held.chore);
+    held.assert_chore_untouched();
 
     let (svc, _dir) = held.release();
     changing.await.expect("the call ends").expect("changed");
@@ -128,7 +128,7 @@ async fn a_session_change_waiting_for_a_fold_serves_others() {
     held.waits.recv_timeout(PATIENCE).expect("it waits");
 
     held.assert_serves_others().await;
-    assert_unchanged(&held.svc, held.chore);
+    held.assert_chore_untouched();
 
     let (svc, _dir) = held.release();
     changing
@@ -151,7 +151,7 @@ async fn a_change_in_a_transaction_waiting_for_a_fold_serves_others() {
     held.waits.recv_timeout(PATIENCE).expect("it waits");
 
     held.assert_serves_others().await;
-    assert_unchanged(&held.svc, held.chore);
+    held.assert_chore_untouched();
 
     let (svc, _dir) = held.release();
     changing
@@ -181,7 +181,7 @@ async fn a_change_whose_client_left_the_wait_is_not_made() {
     held.waits.recv_timeout(PATIENCE).expect("it waits");
 
     changing.client_leaves().await;
-    assert_unchanged(&held.svc, held.chore);
+    held.assert_chore_untouched();
 
     let chore = held.chore;
     let (svc, _dir) = held.release();

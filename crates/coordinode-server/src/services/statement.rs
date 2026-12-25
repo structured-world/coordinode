@@ -63,8 +63,8 @@ pub struct StatementExecutor {
     /// it, as the wait begins: a test then knows the start is waiting.
     #[cfg(test)]
     start_waiting: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
-    /// Told the causal bound of each unary statement whose admission has to
-    /// wait, as the wait begins.
+    /// Told the causal bound of each statement of a session whose fence has
+    /// to wait, as the wait begins.
     #[cfg(test)]
     statement_waiting: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
     /// Told when a unary statement is handed to the blocking pool: a test then
@@ -194,8 +194,8 @@ impl StatementExecutor {
         self
     }
 
-    /// Tell `waiting` the causal bound of each unary statement whose
-    /// admission has to wait, once its wait begins.
+    /// Tell `waiting` the causal bound of each autonomous statement of a
+    /// session whose fence has to wait, once its wait begins.
     #[cfg(test)]
     pub(crate) fn telling_statement_waits(
         mut self,
@@ -470,7 +470,12 @@ impl StatementExecutor {
         checked: Checked,
         already_forwarded: bool,
     ) -> Result<Admission, DatabaseError> {
-        self.admitter.fence(checked, already_forwarded).await
+        #[cfg(test)]
+        let bound = checked.causal_bound();
+        let fenced = self.admitter.fence(checked, already_forwarded);
+        #[cfg(test)]
+        let fenced = telling_when_it_waits(self.statement_waiting.as_ref(), bound, fenced);
+        fenced.await
     }
 
     /// Check and fence in one step.
@@ -480,14 +485,9 @@ impl StatementExecutor {
         requested: &Requested,
         already_forwarded: bool,
     ) -> Result<Admission, DatabaseError> {
-        let admitted = self.admitter.admit(statement, requested, already_forwarded);
-        #[cfg(test)]
-        let admitted = telling_when_it_waits(
-            self.statement_waiting.as_ref(),
-            (requested.after_ts > 0).then_some(requested.after_ts),
-            admitted,
-        );
-        admitted.await
+        self.admitter
+            .admit(statement, requested, already_forwarded)
+            .await
     }
 
     /// Admit here a read whose forward was proven not sent, waiting what is

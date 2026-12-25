@@ -602,13 +602,19 @@ fn a_change_outwaiting_the_fold_it_overlaps_is_refused() {
         ..config
     });
 
+    // The record as it stands: every view is below the commit held.
+    let changed_at = |db: &Database| {
+        coordinode_modality::LocalSchemaStore::new(db.engine())
+            .label_changed_at("Chore")
+            .expect("the record")
+            .expect("Chore")
+    };
+    let before = changed_at(&db);
     let begun = std::time::Instant::now();
     let why = refused(&mut db, "ALTER NODE TYPE Chore SET IMPLIES (Thing)");
     assert!(why.contains(":Thing is not folded yet"), "{why}");
     assert!(begun.elapsed() >= wait, "it did not wait");
-    let chore = db.label_schemas().expect("schemas");
-    let chore = chore.iter().find(|s| s.name == "Chore").expect("Chore");
-    assert!(chore.implies().is_empty() && chore.candidate().is_none());
+    assert_eq!(changed_at(&db), before, "nothing of it is in the catalog");
 
     held.end();
     db.set_index_build_config(config);

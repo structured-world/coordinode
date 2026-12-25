@@ -71,6 +71,8 @@ pub(super) struct FoldHeld {
     pub(super) svc: Arc<SchemaServiceImpl>,
     /// The revision `Chore` stands at.
     pub(super) chore: u64,
+    /// The commit that put `Chore` at that revision.
+    chore_changed_at: Option<u64>,
     /// Told when the first call to wait for the fold has parked.
     pub(super) waits: Receiver<()>,
     end: Sender<()>,
@@ -112,19 +114,35 @@ impl FoldHeld {
             admission.recv().expect("the commit is admitted");
             hold.send((end, holder)).expect("the test takes it");
         }));
-        svc.database()
+        // Answered once its proof puts it in force: no view holds it while
+        // the commit is in flight.
+        let options = coordinode_embed::db::StatementOptions {
+            read_concern: Some(coordinode_core::txn::read_concern::ReadConcern {
+                readiness: coordinode_core::txn::read_concern::Readiness::Immediate,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let altered = svc
+            .database()
             .read()
-            .execute_cypher_shared(
+            .execute_cypher_shared_with(
                 "ALTER NODE TYPE Task SET IMPLIES (Thing)",
                 None,
                 None,
-                None,
-                None,
+                &options,
             )
             .expect("alter");
+        assert_eq!(
+            altered.rows[0].get("operation"),
+            Some(&coordinode_core::graph::types::Value::Null),
+            "in force, not still being proved: {:?}",
+            altered.rows
+        );
         let (end, holder) = held.recv().expect("the commit in flight");
 
         Self {
+            chore_changed_at: label_changed_at(&svc, "Chore"),
             svc,
             chore,
             waits: next_fold_wait(),
@@ -134,9 +152,15 @@ impl FoldHeld {
         }
     }
 
-    /// The definition of `name`, when it has one.
-    fn stored(&self, name: &str) -> Option<LabelSchema> {
-        stored(&self.svc, name)
+    /// Nothing of a change of `Chore` is in the catalog, by its record as it
+    /// stands: a view would not show one made above the commit held.
+    pub(super) fn assert_chore_untouched(&self) {
+        assert!(self.chore_changed_at.is_some());
+        assert_eq!(
+            label_changed_at(&self.svc, "Chore"),
+            self.chore_changed_at,
+            "Chore was changed with the fold still held back"
+        );
     }
 
     /// Everything a call waiting for the fold leaves to others: the database
@@ -146,13 +170,21 @@ impl FoldHeld {
             self.svc.database().try_write_for(PATIENCE).is_some(),
             "the waiting call holds the database"
         );
-        let follows = self
+        // Answered at its commit, with the commit held still in flight.
+        let beside = self
             .svc
-            .create_edge_type(Request::new(follows(false)))
+            .publish_schema(Request::new(schema::PublishSchemaRequest {
+                edge_types: vec![schema::EdgeTypeDeclaration {
+                    name: "FOLLOWS".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }))
             .await
             .expect("a change that shares nothing")
             .into_inner();
-        assert_eq!((follows.name.as_str(), follows.declared), ("FOLLOWS", true));
+        assert!(beside.committed, "{beside:?}");
+        assert!(edge_type_changed_at(&self.svc, "FOLLOWS").is_some());
     }
 
     /// End the commit in flight; the fold goes through.
@@ -169,6 +201,52 @@ fn next_fold_wait() -> Receiver<()> {
     *coordinode_query::index::lifecycle::ON_FOLD_WAIT.lock() =
         Some(Box::new(move || parked.send(()).unwrap_or_default()));
     waits
+}
+
+/// The commit that last changed the definition of label `name`, by its record
+/// as it stands, whatever a view shows.
+fn label_changed_at(svc: &SchemaServiceImpl, name: &str) -> Option<u64> {
+    let engine = svc.database().read().engine_shared();
+    coordinode_modality::LocalSchemaStore::new(&engine)
+        .label_changed_at(name)
+        .expect("the record")
+}
+
+/// [`label_changed_at`] of the edge type `name`.
+fn edge_type_changed_at(svc: &SchemaServiceImpl, name: &str) -> Option<u64> {
+    let engine = svc.database().read().engine_shared();
+    coordinode_modality::LocalSchemaStore::new(&engine)
+        .edge_type_changed_at(name)
+        .expect("the record")
+}
+
+/// The label `Errand` implying `Thing` and the temporal edge type
+/// `FOLLOWS`, published beside the commit `held` keeps in flight. Their
+/// calls answer once a view holds them, so after it ends.
+async fn define_beside(
+    held: &FoldHeld,
+) -> (
+    tokio::task::JoinHandle<Result<tonic::Response<schema::Label>, tonic::Status>>,
+    tokio::task::JoinHandle<Result<tonic::Response<schema::EdgeType>, tonic::Status>>,
+) {
+    let svc = Arc::clone(&held.svc);
+    let errand = tokio::spawn(async move {
+        svc.create_label(Request::new(label("Errand", &["Thing"])))
+            .await
+    });
+    let svc = Arc::clone(&held.svc);
+    let made = tokio::spawn(async move { svc.create_edge_type(Request::new(follows(true))).await });
+    let published = async {
+        while label_changed_at(&held.svc, "Errand").is_none()
+            || edge_type_changed_at(&held.svc, "FOLLOWS").is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(PATIENCE, published)
+        .await
+        .expect("both are published with the fold still held back");
+    (errand, made)
 }
 
 /// The definition of `name` in the database of `svc`, when it has one.
@@ -253,8 +331,8 @@ async fn a_publication_waiting_for_a_fold_serves_others() {
     held.waits.recv_timeout(PATIENCE).expect("it waits");
 
     held.assert_serves_others().await;
-    let chore = held.stored("Chore").expect("Chore");
-    assert!(chore.implies().is_empty() && chore.candidate().is_none());
+    held.assert_chore_untouched();
+    assert!(!publishing.is_finished(), "it still waits for the fold");
 
     let (_svc, _dir) = held.release();
     let published = publishing
@@ -284,6 +362,7 @@ async fn a_publication_whose_client_left_the_wait_publishes_nothing() {
 
     // The whole call has ended with the fold still held back.
     publishing.client_leaves().await;
+    held.assert_chore_untouched();
 
     let (svc, _dir) = held.release();
     let chore = stored(&svc, "Chore").expect("Chore");
@@ -297,35 +376,34 @@ async fn a_publication_whose_client_left_the_wait_publishes_nothing() {
     assert!(published.committed);
 }
 
-/// New definitions beside a held fold are made at once and answered as they
-/// were made: a type implying the label being folded too, since it has no
-/// stored nodes whose entries could move. A commit in flight holds back what
-/// a read of the catalog shows, not what the definition's commit made.
+/// New definitions beside a held fold are published at once, a type implying
+/// the label being folded too, since it has no stored nodes whose entries
+/// could move. They are answered as they were made, once the commit in
+/// flight has landed and a view holds them.
 /// Bug prevented: the answer was looked up by name afterwards, so a success
 /// came back as an internal error while any commit was in flight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn definitions_beside_a_held_fold_are_answered_as_made() {
     let held = FoldHeld::new().await;
-    let errand = held
-        .svc
-        .create_label(Request::new(label("Errand", &["Thing"])))
-        .await
-        .expect("a type with no stored nodes")
-        .into_inner();
-    let made = held
-        .svc
-        .create_edge_type(Request::new(follows(true)))
-        .await
-        .expect("an edge type")
-        .into_inner();
+    let (errand, made) = define_beside(&held).await;
     assert!(
         held.waits.try_recv().is_err(),
         "neither waited for the fold"
     );
-    assert_eq!(errand.implies, ["Thing"]);
-    assert!(made.temporal);
 
     let (svc, _dir) = held.release();
+    let errand = errand
+        .await
+        .expect("the call ends")
+        .expect("a type with no stored nodes")
+        .into_inner();
+    let made = made
+        .await
+        .expect("the call ends")
+        .expect("an edge type")
+        .into_inner();
+    assert_eq!(errand.implies, ["Thing"]);
+    assert!(made.temporal);
     let stands = stored(&svc, "Errand").expect("defined");
     assert_eq!(stands.schema_revision, errand.schema_revision);
     let types = svc
@@ -361,23 +439,14 @@ fn assert_refused_by_type(refused: &tonic::Status) {
 
 /// A name defined while a commit in flight holds back what the catalog shows
 /// is not defined a second time before that commit ends: the second, another
-/// definition, is refused by type, and the first stands.
+/// definition, is refused by type at once, and the first stands.
 /// Bug prevented: the existence check does not see the first definition yet,
-/// so the second would take its place after both had answered.
+/// so the second would take its place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_name_defined_beside_a_held_fold_is_not_defined_twice() {
     let held = FoldHeld::new().await;
     let svc = &held.svc;
-    let errand = svc
-        .create_label(Request::new(label("Errand", &["Thing"])))
-        .await
-        .expect("the first label")
-        .into_inner();
-    let made = svc
-        .create_edge_type(Request::new(follows(true)))
-        .await
-        .expect("the first edge type")
-        .into_inner();
+    let (errand, made) = define_beside(&held).await;
 
     let refused = svc
         .create_label(Request::new(label("Errand", &[])))
@@ -391,6 +460,16 @@ async fn a_name_defined_beside_a_held_fold_is_not_defined_twice() {
     assert_refused_by_type(&refused);
 
     let (svc, _dir) = held.release();
+    let errand = errand
+        .await
+        .expect("the call ends")
+        .expect("the first label")
+        .into_inner();
+    let made = made
+        .await
+        .expect("the call ends")
+        .expect("the first edge type")
+        .into_inner();
     let stands = stored(&svc, "Errand").expect("defined");
     assert_eq!(stands.schema_revision, errand.schema_revision);
     assert_eq!(stands.implies(), ["Thing"]);
@@ -715,6 +794,7 @@ async fn a_publication_given_up_during_the_wait_publishes_nothing() {
                     cancel.cancel();
                 }
                 let answered = publishing.join().expect("the call ends");
+                held.assert_chore_untouched();
                 (answered, held.release())
             }
         };

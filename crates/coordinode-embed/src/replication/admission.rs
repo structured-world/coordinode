@@ -130,6 +130,13 @@ impl Checked {
     pub fn writes(&self) -> bool {
         self.writes
     }
+
+    /// The causal bound the statement's fence waits for, for a test watching
+    /// that wait.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn causal_bound(&self) -> Option<u64> {
+        self.read_concern.after_ts
+    }
 }
 
 /// A statement this member may run, with what the fence learned about it.

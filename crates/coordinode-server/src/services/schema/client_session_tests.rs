@@ -9,6 +9,7 @@ use coordinode_embed::Database;
 use parking_lot::RwLock;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::error::TryRecvError;
 use tokio_stream::wrappers::TcpListenerStream;
 
 use super::SchemaServiceImpl;
@@ -113,10 +114,16 @@ async fn the_next_command_after_a_ready_publication_waits_for_its_receipt() {
             hasty.execute_cypher(WRITE).await.expect_err("not ready")
         };
         assert_eq!(refused.reason(), Some(Reason::ReadNotReady), "{refused}");
+        // Its answer is back and it waited for nothing: what is told below is
+        // the ordinary client's wait.
+        for told in [&mut statements, &mut starts] {
+            assert_eq!(told.try_recv(), Err(TryRecvError::Empty));
+        }
 
-        // An ordinary client needs nothing but its next command.
-        // The commit below stays in flight until the server is seen waiting
-        // for it: a command that did not wait would end first.
+        // An ordinary client needs nothing but its next command, sent over
+        // its session as by default. The commit below stays in flight until
+        // the server is seen waiting for it: a command that did not wait
+        // would end first.
         let waiting = if in_transaction {
             &mut starts
         } else {

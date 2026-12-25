@@ -20,6 +20,28 @@ fn open() -> (Database, tempfile::TempDir) {
     (db, dir)
 }
 
+/// Run `change`, a proved one, beside a commit held in flight: it is
+/// answered once its proof puts it in force, and not only once a view holds
+/// it, which that commit keeps from happening.
+fn put_in_force_beside(db: &Database, change: &str) {
+    let options = crate::db::StatementOptions {
+        read_concern: Some(coordinode_core::txn::read_concern::ReadConcern {
+            readiness: coordinode_core::txn::read_concern::Readiness::Immediate,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let changed = db
+        .execute_cypher_shared_with(change, None, None, &options)
+        .expect(change);
+    assert_eq!(
+        changed.rows[0].get("operation"),
+        Some(&coordinode_core::graph::types::Value::Null),
+        "in force, not still being proved: {:?}",
+        changed.rows
+    );
+}
+
 fn user(extra: Option<&str>) -> LabelSchema {
     let mut schema = LabelSchema::new_node_id("User");
     schema.set_mode(SchemaMode::Flexible);
@@ -1336,8 +1358,7 @@ fn a_change_published_behind_an_unrelated_commit_reaches_its_carriers() {
             None,
         )
         .expect("hold an unrelated key");
-    db.execute_cypher("ALTER NODE TYPE Admin SET IMPLIES (User)")
-        .expect("admins are users");
+    put_in_force_beside(&db, "ALTER NODE TYPE Admin SET IMPLIES (User)");
     let deadline = std::time::Instant::now() + WAIT;
     loop {
         use coordinode_modality::IndexStore as _;
@@ -1624,19 +1645,19 @@ fn a_unique_value_taken_on_both_sides_after_the_proof_is_held_once() {
     }
 }
 
-/// A definition answers with the revision its proof put in force while a
-/// shared commit admitted after the proof is still in flight: the
-/// certification pauses after its proof, the commit is admitted from the
-/// same clock below the activation, and the definition's answer is taken
-/// before that commit lands. Bug prevented: the answer was read from a
-/// catalog view below the commit in flight, which showed the candidate's
-/// revision rather than the one in force.
+/// A definition answers with the revision its proof put in force above a
+/// shared commit still in flight: the certification pauses after its proof,
+/// the commit is admitted from the same clock, and the proof then puts the
+/// definition in force above it. The answer is given once that commit lands,
+/// and the next read shows the same revision. Bug prevented: the answer was
+/// read from a catalog view below the commit in flight, which showed the
+/// candidate's revision rather than the one in force.
 #[test]
 fn a_definition_answers_the_revision_its_proof_put_in_force() {
-    use coordinode_core::schema::definition::encode_label_current_revision_key;
-    use coordinode_core::schema::label_id::LabelBinding;
-    use coordinode_modality::SchemaStore as _;
+    use crate::db::CAUSAL_WAIT_SLEEPS;
+    use crate::db::tests::sleeps_in_a_wait;
     use coordinode_storage::engine::partition::Partition;
+    use std::sync::atomic::Ordering;
     use std::sync::mpsc;
 
     let (db, _dir) = open();
@@ -1648,16 +1669,16 @@ fn a_definition_answers_the_revision_its_proof_put_in_force() {
             .recv_timeout(WAIT)
             .expect("the test let the certification go on");
     }));
-    std::thread::scope(|scope| {
-        let (done, answered) = mpsc::channel();
-        let db = &db;
-        scope.spawn(move || {
-            done.send(db.create_label_schema(LabelSchema::new_node_id("Person")))
-                .expect("the test waits for the answer");
-        });
+    // Told once the proof has concluded, before the definition is.
+    let (concluded, conclusion) = mpsc::channel::<()>();
+    *coordinode_query::index::lifecycle::AFTER_CERTIFICATION.lock() =
+        Some(Box::new(move || concluded.send(()).unwrap_or_default()));
+    let pending = std::sync::Arc::clone(db.engine().pending_commits());
+    let revision = std::thread::scope(|scope| {
+        let asleep = CAUSAL_WAIT_SLEEPS.load(Ordering::SeqCst);
+        let defining = scope.spawn(|| db.create_label_schema(LabelSchema::new_node_id("Person")));
         at_proof.recv_timeout(WAIT).expect("the proof ran");
-        let pending = std::sync::Arc::clone(db.engine().pending_commits());
-        let (_, in_flight) = pending
+        let (held_at, in_flight) = pending
             .admit_allocated(
                 || db.oracle.next().as_raw(),
                 vec![(db.engine().tree_id(Partition::Node), b"unrelated".to_vec())],
@@ -1666,37 +1687,35 @@ fn a_definition_answers_the_revision_its_proof_put_in_force() {
             )
             .expect("hold a shared commit");
         resume.send(()).expect("resume the certification");
-        // Both taken while the commit is in flight; it is let go before any
-        // check, so a definition stuck behind it ends instead of the scope.
-        let answer = answered.recv_timeout(WAIT);
-        let bound = db
-            .engine()
-            .get(
-                Partition::Schema,
-                &encode_label_current_revision_key("Person"),
-            )
-            .map(|stored| {
-                stored
-                    .and_then(|bytes| LabelBinding::decode(&bytes))
-                    .map(|binding| binding.declared_revision())
-            });
+        conclusion.recv_timeout(WAIT).expect("the proof concluded");
+        // The record as it stands, every view being below the commit held.
+        let catalog = coordinode_modality::LocalSchemaStore::new(db.engine());
+        let activated = catalog
+            .label_changed_at("Person")
+            .expect("the record")
+            .expect("the name is bound");
+        assert!(activated > held_at, "{activated} above {held_at}");
+        let in_force = catalog
+            .load_label_written_by("Person", activated)
+            .expect("load")
+            .expect("the activation bound a definition");
+        assert!(in_force.candidate().is_none(), "{in_force:?}");
+        let waits = sleeps_in_a_wait(&defining, asleep);
         drop(in_flight);
-        let bound = bound.expect("read the binding").expect("the name is bound");
-        let revision = answer
-            .expect("the definition answered while the commit was in flight")
+        let revision = defining
+            .join()
+            .expect("the caller's thread")
             .expect("the definition");
+        assert!(waits, "answered before a view held the definition");
         assert_eq!(
-            revision, bound,
+            revision, in_force.schema_revision,
             "the revision in force, not the candidate's"
         );
-        // The certification ended with the candidate put in force.
-        let schema = coordinode_modality::LocalSchemaStore::new(db.engine())
-            .load_label("Person")
-            .expect("load")
-            .expect("defined");
-        assert!(schema.candidate().is_none(), "{schema:?}");
-        assert_eq!(schema.schema_revision, revision);
+        revision
     });
+    let next = user_named(&db, "Person");
+    assert!(next.candidate().is_none(), "{next:?}");
+    assert_eq!(next.schema_revision, revision);
 }
 
 /// An executor of a cancelled change, resumed while the next change of the
@@ -1928,8 +1947,7 @@ fn a_publication_waits_for_the_fold_it_overlaps() {
         });
         admission.recv().expect("the commit is admitted");
     }));
-    db.execute_cypher("ALTER NODE TYPE Task SET IMPLIES (Thing)")
-        .expect("alter");
+    put_in_force_beside(&db, "ALTER NODE TYPE Task SET IMPLIES (Thing)");
 
     let issuer = db.enroll_issuer(IssuerId([0x42; 16])).expect("enroll");
     let descriptor = issuer.next().expect("descriptor");
@@ -1949,7 +1967,9 @@ fn a_publication_waits_for_the_fold_it_overlaps() {
     let published = std::thread::scope(|scope| {
         let publishing = scope.spawn(|| db.publish_schema_as(change.clone(), &descriptor));
         waits.recv_timeout(WAIT).expect("it waits");
-        db.publish_schema(package()).expect("shares nothing");
+        let beside = db.publish_schema(package()).expect("shares nothing");
+        assert!(beside.committed, "published beside the wait: {beside:?}");
+        assert!(!publishing.is_finished(), "the overlapping one still waits");
         end.send(()).expect("the commit is in flight");
         publishing.join().expect("the publication ends")
     })
