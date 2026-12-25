@@ -874,18 +874,33 @@ fn concurrent_put_and_refresh_no_torn_reads() {
 /// once, its report at Full before any scan.
 #[test]
 fn a_store_reopened_under_a_lower_limit_refuses_writes_and_keeps_its_data() {
+    /// Nine MiB of [`bulk`] rows: more than the lower limit, and well within
+    /// the first one, so no write or flush of them is refused.
+    const ROWS: u32 = 9 * 256;
+    /// A MiB of rows between flushes.
+    const ROWS_PER_FLUSH: u32 = 256;
+
     let dir = TempDir::new().expect("tempdir");
-    let accepted = {
-        let engine = StorageEngine::open(&StorageConfig::with_endpoints(vec![capped(
-            "ep",
-            dir.path(),
-            2 * ROOMY,
-        )]))
-        .expect("first open");
-        let accepted = fill(&engine, Partition::Node, "node:0:");
-        engine.persist().expect("persist");
-        accepted
-    };
+    {
+        let engine =
+            StorageEngine::open(&quiet_capped("ep", dir.path(), 2 * ROOMY)).expect("first open");
+        for i in 0..ROWS {
+            let key = format!("node:0:{i:010}");
+            engine
+                .put(Partition::Node, key.as_bytes(), &bulk(i))
+                .expect("the first limit has room for every row");
+            // This store keeps no journal: a row is on disk once a flush
+            // after it succeeded, and the last row ends a batch.
+            if (i + 1).is_multiple_of(ROWS_PER_FLUSH) {
+                engine.persist().expect("persist");
+            }
+        }
+    }
+    let on_disk = allocated_under(dir.path());
+    assert!(
+        on_disk > ROOMY,
+        "the files ({on_disk}) must pass the lower limit ({ROOMY})"
+    );
 
     let engine = StorageEngine::open(&StorageConfig::with_endpoints(vec![capped(
         "ep",
@@ -895,19 +910,30 @@ fn a_store_reopened_under_a_lower_limit_refuses_writes_and_keeps_its_data() {
     .expect("reopen under a lower limit");
     let usage = engine.capacity().get("ep").unwrap();
     assert_eq!(usage.severity(), CapacitySeverity::Full, "before any scan");
-    let denied = engine.put(Partition::Node, b"node:0:after-reopen", b"x");
+    match engine.put(Partition::Node, b"node:0:after-reopen", b"x") {
+        Err(StorageError::CapacityExhausted {
+            endpoint_id,
+            hard_limit_bytes,
+            ..
+        }) => {
+            assert_eq!(endpoint_id, "ep");
+            assert_eq!(hard_limit_bytes, ROOMY);
+        }
+        other => panic!("a store past its limit refuses writes on reopen, got: {other:?}"),
+    }
     assert!(
-        matches!(denied, Err(StorageError::CapacityExhausted { .. })),
-        "a store past its limit refuses writes on reopen, got: {denied:?}",
+        engine
+            .get(Partition::Node, b"node:0:after-reopen")
+            .expect("get")
+            .is_none(),
+        "the refused write left nothing"
     );
-    for i in 0..accepted {
+    for i in 0..ROWS {
         let key = format!("node:0:{i:010}");
+        let kept = engine.get(Partition::Node, key.as_bytes()).expect("get");
         assert!(
-            engine
-                .get(Partition::Node, key.as_bytes())
-                .unwrap()
-                .is_some(),
-            "row {i} was deleted to fit the lower limit"
+            kept.as_deref() == Some(&bulk(i)[..]),
+            "row {i} was not kept whole under the lower limit"
         );
     }
 }
