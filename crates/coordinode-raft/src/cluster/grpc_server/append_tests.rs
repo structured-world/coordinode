@@ -58,7 +58,9 @@ impl Member {
             .await
             .unwrap();
         assert!(answer.is_ok(), "{answer:?}");
-        let last = raft.data_metrics().borrow_watched().last_log.unwrap();
+        // It led until now and may have added a record of its own last, which
+        // its metrics do not show yet; following, it adds none.
+        let last = log_end(&raft).await;
         let footprint = Arc::clone(engine.footprints().get("default").unwrap());
         let member = Self {
             node,
@@ -133,14 +135,22 @@ impl Member {
         .expect("the room of a request answered never came back");
     }
 
-    /// The member runs on inside its limit, its log ending at `last`.
-    async fn ends_at(self, last: u64) {
+    /// The end of the log once the entry of [`Self::request`] following
+    /// `prev` is written.
+    fn written_after(prev: LogId) -> LogId {
+        let leader = CommittedLeaderId {
+            term: TERM,
+            node_id: 2,
+        };
+        LogId::new(leader, prev.index + 1)
+    }
+
+    /// The member runs on inside its limit, its log ending with the entry
+    /// `last`: every request is answered once its room is back.
+    async fn ends_at(self, last: LogId) {
         self.gives_all_back().await;
         let raft = self.node.raft();
-        raft.wait(Some(HANGS))
-            .metrics(|m| m.last_log_index == Some(last), "the log's end")
-            .await
-            .unwrap();
+        assert_eq!(log_end(raft).await, last, "the log's end");
         let metrics = raft.metrics().borrow_watched().clone();
         assert!(metrics.running_state.is_ok(), "{metrics:?}");
         assert!(self.footprint.charged() <= self.footprint.enforced_limit());
@@ -172,6 +182,15 @@ impl InputGone {
     }
 }
 
+/// The last entry of the log as the consensus has it, after everything sent to
+/// it before.
+async fn log_end(raft: &RaftInstance) -> LogId {
+    raft.with_raft_state(|state| state.log_ids.last().copied())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
 async fn gate(raft: &RaftInstance) -> std::sync::mpsc::Sender<()> {
     let (open, shut) = std::sync::mpsc::channel::<()>();
     raft.external_request(move |_| {
@@ -187,7 +206,7 @@ async fn gate(raft: &RaftInstance) -> std::sync::mpsc::Sender<()> {
 /// in its queue and not looked at yet. Where its log ends afterwards.
 async fn break_off_a_call(term: u64) {
     let member = Member::open().await;
-    let last = member.last.index;
+    let last = member.last;
     let open = member.gate().await;
     let raft = member.node.raft();
     let catch_up = CatchUp::new(None);
@@ -203,7 +222,11 @@ async fn break_off_a_call(term: u64) {
     member.keeps(held);
     drop(open);
     member
-        .ends_at(if term == TERM { last + 1 } else { last })
+        .ends_at(if term == TERM {
+            Member::written_after(last)
+        } else {
+            last
+        })
         .await;
 }
 
@@ -226,7 +249,7 @@ async fn a_call_broken_off_and_refused_gives_its_room_back() {
 /// Break off a stream as [`break_off_a_call`] does a call.
 async fn break_off_a_stream(term: u64) {
     let member = Member::open().await;
-    let last = member.last.index;
+    let last = member.last;
     let open = member.gate().await;
     let handed = Arc::new(tokio::sync::Notify::new());
     let told = Arc::clone(&handed);
@@ -258,7 +281,11 @@ async fn break_off_a_stream(term: u64) {
     member.keeps(held);
     drop(open);
     member
-        .ends_at(if term == TERM { last + 1 } else { last })
+        .ends_at(if term == TERM {
+            Member::written_after(last)
+        } else {
+            last
+        })
         .await;
 }
 
@@ -345,7 +372,7 @@ async fn the_refusal_of_a_request_leaves_the_room_of_the_next_one_held() {
     input_gone.wait().await;
     member.keeps(held);
     drop(second_gate);
-    member.ends_at(last.index + 1).await;
+    member.ends_at(Member::written_after(last)).await;
 }
 
 /// A dropped stream releases its input even while no request is coming: the
