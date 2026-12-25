@@ -2485,6 +2485,86 @@ async fn a_partition_installed_ahead_is_left_alone_until_the_applies_pass_it() {
     assert!(coverage.holds(counter, 8, 0));
 }
 
+/// A partition installed ahead of the applies stands ahead of them after a
+/// restart too: a fold made before the applies pass it leaves its base where
+/// the copy put it, so a second restart applies none of the copy's entries
+/// again.
+/// Bug prevented: the restart forgot which trees stood ahead, the next fold
+/// lowered the copy's base to the applies, and the entries between were
+/// counted twice after the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partition_installed_ahead_keeps_its_position_across_restarts() {
+    use coordinode_storage::engine::core::{PartitionCopy, RaftPosition};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path(),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let open = || {
+        let engine = Arc::new(StorageEngine::open(&config).expect("open"));
+        let sm = CoordinodeStateMachine::new(Arc::clone(&engine)).expect("state machine");
+        (engine, sm)
+    };
+    let key = b"counter:degree:1";
+    let counted = |engine: &StorageEngine| {
+        engine
+            .get(Partition::Counter, key)
+            .expect("get")
+            .map(|value| value.to_vec())
+    };
+    // From where the store resumes, as openraft delivers them again.
+    let resumed = |engine: &StorageEngine, through: u64| -> Vec<Entry> {
+        let coverage = engine.raft_coverage().expect("coverage");
+        let (next, _) = coverage.resume_point().expect("a resume point");
+        (next.max(1)..=through)
+            .map(|index| two_tree_merge_entry(index, 1000 * index))
+            .collect()
+    };
+
+    {
+        let (engine, mut sm) = open();
+        apply_entries(&mut sm, vec![two_tree_merge_entry(1, 1000)]).await;
+        let copy = PartitionCopy {
+            rows: vec![(key.to_vec(), 6i64.to_le_bytes().to_vec())],
+            position: Some(RaftPosition {
+                next: 7,
+                payload: rmp_serde::to_vec(&log_id(1, 6)).expect("payload"),
+            }),
+        };
+        let installer = Arc::clone(&engine);
+        tokio::task::spawn_blocking(move || {
+            installer.install_partition(Partition::Counter, &copy, true)
+        })
+        .await
+        .expect("install task")
+        .expect("install");
+        engine.persist().expect("persist");
+    }
+    {
+        let (engine, mut sm) = open();
+        // Past a fold, short of the copy.
+        let entries = resumed(&engine, 5);
+        apply_entries(&mut sm, entries).await;
+        assert_eq!(
+            counted(&engine),
+            Some(6i64.to_le_bytes().to_vec()),
+            "the copy holds every entry applied so far"
+        );
+        engine.persist().expect("persist");
+    }
+    let (engine, mut sm) = open();
+    let entries = resumed(&engine, 8);
+    apply_entries(&mut sm, entries).await;
+    assert_eq!(
+        counted(&engine),
+        Some(8i64.to_le_bytes().to_vec()),
+        "six from the copy, then entries 7 and 8"
+    );
+}
+
 /// A snapshot sent while a partition stands ahead of the applies carries
 /// that partition's own position: the follower leaves it alone until its
 /// applies pass it, as the leader does, rather than counting the entries the
