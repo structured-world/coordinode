@@ -148,12 +148,7 @@ impl FoldHeld {
         );
         let follows = self
             .svc
-            .create_edge_type(Request::new(schema::CreateEdgeTypeRequest {
-                name: "FOLLOWS".to_string(),
-                properties: vec![],
-                temporal: false,
-                discriminator: String::new(),
-            }))
+            .create_edge_type(Request::new(follows(false)))
             .await
             .expect("a change that shares nothing")
             .into_inner();
@@ -317,14 +312,9 @@ async fn definitions_beside_a_held_fold_are_answered_as_made() {
         .await
         .expect("a type with no stored nodes")
         .into_inner();
-    let follows = held
+    let made = held
         .svc
-        .create_edge_type(Request::new(schema::CreateEdgeTypeRequest {
-            name: "FOLLOWS".to_string(),
-            properties: vec![],
-            temporal: true,
-            discriminator: String::new(),
-        }))
+        .create_edge_type(Request::new(follows(true)))
         .await
         .expect("an edge type")
         .into_inner();
@@ -333,7 +323,7 @@ async fn definitions_beside_a_held_fold_are_answered_as_made() {
         "neither waited for the fold"
     );
     assert_eq!(errand.implies, ["Thing"]);
-    assert!(follows.temporal);
+    assert!(made.temporal);
 
     let (svc, _dir) = held.release();
     let stands = stored(&svc, "Errand").expect("defined");
@@ -344,7 +334,116 @@ async fn definitions_beside_a_held_fold_are_answered_as_made() {
         .expect("list")
         .into_inner()
         .edge_types;
-    assert_eq!(types, [follows]);
+    assert_eq!(types, [made]);
+}
+
+/// The edge type `FOLLOWS`, temporal or not.
+fn follows(temporal: bool) -> schema::CreateEdgeTypeRequest {
+    schema::CreateEdgeTypeRequest {
+        name: "FOLLOWS".to_string(),
+        properties: vec![],
+        temporal,
+        discriminator: String::new(),
+    }
+}
+
+/// Refused for another definition of the name: made already, or met at the
+/// commit, a conflict to run again.
+fn assert_refused_by_type(refused: &tonic::Status) {
+    assert!(
+        matches!(
+            refused.code(),
+            tonic::Code::AlreadyExists | tonic::Code::Aborted
+        ),
+        "{refused:?}"
+    );
+}
+
+/// A name defined while a commit in flight holds back what the catalog shows
+/// is not defined a second time before that commit ends: the second, another
+/// definition, is refused by type, and the first stands.
+/// Bug prevented: the existence check does not see the first definition yet,
+/// so the second would take its place after both had answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_defined_beside_a_held_fold_is_not_defined_twice() {
+    let held = FoldHeld::new().await;
+    let svc = &held.svc;
+    let errand = svc
+        .create_label(Request::new(label("Errand", &["Thing"])))
+        .await
+        .expect("the first label")
+        .into_inner();
+    let made = svc
+        .create_edge_type(Request::new(follows(true)))
+        .await
+        .expect("the first edge type")
+        .into_inner();
+
+    let refused = svc
+        .create_label(Request::new(label("Errand", &[])))
+        .await
+        .expect_err("the label is defined");
+    assert_refused_by_type(&refused);
+    let refused = svc
+        .create_edge_type(Request::new(follows(false)))
+        .await
+        .expect_err("the edge type is defined");
+    assert_refused_by_type(&refused);
+
+    let (svc, _dir) = held.release();
+    let stands = stored(&svc, "Errand").expect("defined");
+    assert_eq!(stands.schema_revision, errand.schema_revision);
+    assert_eq!(stands.implies(), ["Thing"]);
+    let types = svc
+        .list_edge_types(Request::new(schema::ListEdgeTypesRequest {}))
+        .await
+        .expect("list")
+        .into_inner()
+        .edge_types;
+    assert_eq!(types, [made]);
+}
+
+/// Of two calls defining one name at once, one makes it and the other is
+/// refused by type, wherever the two met; the one made stands.
+/// Bug prevented: definitions no longer exclude each other through the
+/// database's lock, so the loser may meet the winner only at its commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn of_two_definitions_at_once_one_is_made() {
+    fn one_made<T: std::fmt::Debug>(
+        one: Result<tonic::Response<T>, tonic::Status>,
+        other: Result<tonic::Response<T>, tonic::Status>,
+    ) -> T {
+        match (one, other) {
+            (Ok(made), Err(refused)) | (Err(refused), Ok(made)) => {
+                assert_refused_by_type(&refused);
+                made.into_inner()
+            }
+            both => panic!("one is made and one refused: {both:?}"),
+        }
+    }
+
+    let (svc, _dir) = service();
+    let (one, other) = tokio::join!(
+        svc.create_label(Request::new(label("Errand", &[]))),
+        svc.create_label(Request::new(label("Errand", &["Thing"]))),
+    );
+    let made = one_made(one, other);
+    let stands = stored(&svc, "Errand").expect("defined");
+    assert_eq!(stands.schema_revision, made.schema_revision);
+    assert_eq!(stands.implies(), made.implies);
+
+    let (one, other) = tokio::join!(
+        svc.create_edge_type(Request::new(follows(true))),
+        svc.create_edge_type(Request::new(follows(false))),
+    );
+    let made = one_made(one, other);
+    let types = svc
+        .list_edge_types(Request::new(schema::ListEdgeTypesRequest {}))
+        .await
+        .expect("list")
+        .into_inner()
+        .edge_types;
+    assert_eq!(types, [made]);
 }
 
 /// A definition answers with what it defined, though the label was changed
