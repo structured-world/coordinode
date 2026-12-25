@@ -3713,6 +3713,30 @@ impl<'a> ExecutionContext<'a> {
         Ok(())
     }
 
+    /// The outcome of the check `operation` a call of this statement names,
+    /// waiting for it up to `wait`, no longer than the statement itself may
+    /// run; `None` when it has none yet. The check goes on whatever ends the
+    /// wait.
+    ///
+    /// # Errors
+    ///
+    /// [`ExecutionError::Budget`] for a statement cancelled or out of time;
+    /// the integrity record could not be read.
+    pub(crate) fn await_called_check(
+        &self,
+        builds: &crate::index::IndexBuildService,
+        operation: crate::index::GenerationId,
+        wait: std::time::Duration,
+    ) -> Result<Option<crate::index::CheckOutcome>, ExecutionError> {
+        let until = self.no_later(crate::index::lifecycle::end_of_wait(wait)?);
+        let outcome =
+            builds.wait_check_until(operation, Some(until), Some(self.budget.cancelled()))?;
+        if outcome.is_none() {
+            self.budget.check()?;
+        }
+        Ok(outcome)
+    }
+
     /// Stop the statement before `wait`, leaving it to the caller.
     fn stop_before_wait<T>(
         &mut self,

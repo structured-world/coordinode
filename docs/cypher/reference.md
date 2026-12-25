@@ -842,7 +842,9 @@ CALL db.reindex('user_email', waitMs)      -- REINDEX as a procedure, by name or
 
 `db.reindex` starts one rebuild for each row it is called for and waits for it
 up to `waitMs`, as `db.indexBuild` does. A rebuild it started goes on whatever
-ends the wait.
+ends the wait. `db.indexCheck` waits the same way: a call out of its
+statement's own time fails with `DEADLINE_EXCEEDED`, a cancelled one with
+`CANCELLED`, and the check goes on.
 
 - **What a check does.** It reads every record of the label for the entries
   its values give it (each list element, each version of a temporal node,

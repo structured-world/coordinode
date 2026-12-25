@@ -24,7 +24,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use coordinode_core::budget::QueryBudget;
+use coordinode_core::blocking::may_block;
+use coordinode_core::budget::{BudgetStop, QueryBudget, Thrown};
 use coordinode_core::graph::node::{NodeId, NodeRecord};
 use coordinode_core::index::derive::{EntryOwner, IndexInterpretation};
 use coordinode_modality::{
@@ -34,8 +35,8 @@ use coordinode_modality::{
 use coordinode_storage::engine::transaction::Transaction;
 
 use super::{
-    IndexBuildService, Shared, begin, cannot_move_here, is_contention, move_attempts, next_token,
-    panic_message, text,
+    IndexBuildService, Shared, begin, cannot_move_here, folding::wake_on_cancel, given_up,
+    is_contention, move_attempts, next_token, panic_message, text,
 };
 use crate::index::definition::{
     BuildFailure, GenerationId, IndexBuildRecord, IndexDefinition, IndexId, IndexState, IndexType,
@@ -759,7 +760,31 @@ impl IndexBuildService {
         generation: GenerationId,
         timeout: Option<Duration>,
     ) -> Result<Option<CheckOutcome>, StoreError> {
-        let deadline = timeout.map(|t| Instant::now() + t);
+        let deadline = timeout.map(super::end_of_wait).transpose()?;
+        self.wait_check_until(generation, deadline, None)
+    }
+
+    /// [`Self::wait_check`] up to `deadline` (`None`: until it has an
+    /// outcome). Ended as well once `cancelled` resolves, the check going on:
+    /// at once for a check this service runs, at the next look at the record,
+    /// some milliseconds later, for one it does not.
+    ///
+    /// # Errors
+    ///
+    /// [`BudgetStop::Cancelled`] for a caller cancelled before the check had
+    /// an outcome; the integrity record could not be read.
+    pub fn wait_check_until(
+        &self,
+        generation: GenerationId,
+        deadline: Option<Instant>,
+        mut cancelled: Option<Thrown<'_>>,
+    ) -> Result<Option<CheckOutcome>, StoreError> {
+        if let Some(cancelled) = &mut cancelled {
+            wake_on_cancel(&self.shared, cancelled, |shared| {
+                let _parked = shared.checks.lock();
+                shared.check_done.notify_all();
+            });
+        }
         {
             let mut checks = self.shared.checks.lock();
             loop {
@@ -769,21 +794,21 @@ impl IndexBuildService {
                 }
                 match checks.get(&generation) {
                     Some(CheckSlot::Done(outcome)) => return Ok(Some(outcome.clone())),
+                    Some(CheckSlot::Running) if given_up(cancelled.as_ref()) => {
+                        return Err(StoreError::Budget(BudgetStop::Cancelled));
+                    }
                     Some(CheckSlot::Running) => {}
                     Some(CheckSlot::Lost) | None => break,
                 }
                 match deadline {
                     Some(at) => {
-                        if self
-                            .shared
-                            .check_done
-                            .wait_until(&mut checks, at)
+                        if may_block(|| self.shared.check_done.wait_until(&mut checks, at))
                             .timed_out()
                         {
                             return Ok(None);
                         }
                     }
-                    None => self.shared.check_done.wait(&mut checks),
+                    None => may_block(|| self.shared.check_done.wait(&mut checks)),
                 }
             }
         }
@@ -796,15 +821,18 @@ impl IndexBuildService {
             if outcome.is_some() {
                 return Ok(outcome);
             }
+            if given_up(cancelled.as_ref()) {
+                return Err(StoreError::Budget(BudgetStop::Cancelled));
+            }
             let Some(at) = deadline else {
-                std::thread::sleep(LOST_POLL);
+                may_block(|| std::thread::sleep(LOST_POLL));
                 continue;
             };
             let now = Instant::now();
             if now >= at {
                 return Ok(None);
             }
-            std::thread::sleep(LOST_POLL.min(at - now));
+            may_block(|| std::thread::sleep(LOST_POLL.min(at - now)));
         }
     }
 

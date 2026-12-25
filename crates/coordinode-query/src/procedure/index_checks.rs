@@ -168,7 +168,7 @@ impl Procedure for IndexCheckProcedure {
             Kind::Inspect => {
                 let operation = operation_arg(name, args.first())?;
                 let wait = wait_arg(name, args.get(1))?;
-                let outcome = builds.wait_check(operation, Some(wait))?;
+                let outcome = ctx.await_called_check(builds, operation, wait)?;
                 Ok(vec![status_row(
                     &status_of(builds, name, operation)?,
                     outcome.as_ref(),
