@@ -11,6 +11,7 @@ use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::error::StorageError;
 
 use super::RaftInstance;
+use super::compaction::{Compacted, Compaction};
 use crate::engine_hold::EngineHold;
 use crate::storage::{EngineWork, LogPurge};
 
@@ -112,9 +113,6 @@ enum Awaited {
     /// The purge through this entry, which openraft reports once the storage
     /// is done with it.
     Purge(u64),
-    /// A snapshot past the one there was. One put off for lack of room never
-    /// comes; the next refusal asks for it again.
-    Snapshot(Option<u64>),
 }
 
 impl Awaited {
@@ -128,7 +126,6 @@ impl Awaited {
                 match self {
                     Self::Nothing => true,
                     Self::Purge(through) => now.purged.is_some_and(|id| id.index >= through),
-                    Self::Snapshot(before) => now.snapshot.map(|id| id.index) > before,
                 }
             };
             if come {
@@ -149,7 +146,8 @@ type MetricsWatch = openraft::type_config::alias::WatchReceiverOf<
 /// Give back what the tables hold of the log each time a hard limit refuses a
 /// write. Runs until its owner drops it: with nothing under way it waits for
 /// a refusal alone, and no progress of the Raft instance, nor its end, wakes
-/// it. Never returns without `refusals`.
+/// it. Never returns without `refusals`. A write refused while the log is
+/// being compacted is looked at once that ends.
 ///
 /// One refusal gives back every whole segment of what was applied by then
 /// that nothing needs, in as many steps as that takes: a member may be
@@ -160,6 +158,7 @@ type MetricsWatch = openraft::type_config::alias::WatchReceiverOf<
 pub(super) async fn release_when_refused(
     refusals: Option<Refusals>,
     raft: &RaftInstance,
+    compaction: &Compaction,
     engine: &EngineHold,
     purge: &LogPurge,
     work: &EngineWork,
@@ -231,14 +230,20 @@ pub(super) async fn release_when_refused(
                 if engine.space().is_paused_by_free_space() {
                     continue;
                 }
-                tracing::debug!(applied = at.applied, "log release: compacting the log");
-                // A build under way takes the place of this one and may end
-                // below `applied`: the look after it asks again.
-                awaited = Some(Awaited::Snapshot(at.snapshot));
-                let asked = raft.trigger().snapshot().await;
-                #[cfg(test)]
-                SNAPSHOTS_ASKED.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
-                asked
+                let Some(applied) = at.applied else {
+                    continue;
+                };
+                tracing::debug!(applied, "log release: compacting the log");
+                match compaction.cover(raft, applied).await {
+                    Ok(Compacted::Through(_)) => awaited = Some(Awaited::Nothing),
+                    // The next refusal has it tried again.
+                    Ok(Compacted::NoRoom) => {}
+                    Err(stopped) => {
+                        tracing::debug!(%stopped, "log release: raft shut down, stopping");
+                        return;
+                    }
+                }
+                continue;
             }
             Ok(Ok((Release::Nothing, _))) => continue,
             Ok(Err(e)) => {
@@ -256,11 +261,6 @@ pub(super) async fn release_when_refused(
         }
     }
 }
-
-/// Snapshots the work asked openraft for, counted once the request is queued
-/// there, so a test can tell what openraft was asked while a build is held.
-#[cfg(test)]
-static SNAPSHOTS_ASKED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

@@ -127,9 +127,12 @@ async fn a_directory_reopens_right_after_a_shutdown_during_a_snapshot() {
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
     crate::storage::BUILD_DELAY_MS.store(1500, core::sync::atomic::Ordering::Relaxed);
-    node.raft().trigger().snapshot().await.expect("trigger");
-    // Let the state machine start the build before the shutdown.
+    let (compaction, raft) = (node.compaction.clone(), Arc::clone(&node.raft));
+    let applied = node.applied_index();
+    let asked = tokio::spawn(async move { compaction.cover(&raft, applied).await });
+    // Let it begin before the shutdown.
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!asked.is_finished(), "the flush is under way");
     node.shutdown().await.expect("shutdown");
     drop(node);
     drop(engine);
@@ -439,6 +442,7 @@ async fn the_snapshot_trigger_is_work_until_its_task_ends() {
         Arc::clone(node.raft()),
         Arc::clone(&engine),
         node.oplog.clone(),
+        &node.compaction,
         &work,
         SnapshotTriggerConfig::default(),
         applied_rx,

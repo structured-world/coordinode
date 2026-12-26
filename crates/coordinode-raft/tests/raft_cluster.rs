@@ -1228,13 +1228,7 @@ async fn a_member_without_room_for_a_snapshot_waits_and_catches_up() {
 
         // The leader lets its log go, so only a snapshot brings member 2 on.
         let last = n1.node.applied_index();
-        n1.node
-            .raft()
-            .trigger()
-            .snapshot()
-            .await
-            .expect("trigger snapshot");
-        await_snapshot_covering(&n1.node, last).await;
+        n1.node.checkpoint().await.expect("snapshot");
         n1.node
             .raft()
             .trigger()
@@ -2209,23 +2203,10 @@ async fn cluster_snapshot_build_and_purge() {
         // Wait for replication
         tokio::time::sleep(Duration::from_millis(1000)).await;
 
-        // Trigger snapshot on leader via openraft API
-        n1.node
-            .raft()
-            .trigger()
-            .snapshot()
-            .await
-            .expect("trigger snapshot");
-
-        // The build flushes every partition, which on a slow disk takes
-        // seconds: wait for it rather than for a fixed time.
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while n1.node.snapshot_builds() == 0 && std::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        n1.node.checkpoint().await.expect("snapshot");
         assert!(
             n1.node.snapshot_builds() > 0,
-            "the trigger builds a snapshot"
+            "the checkpoint builds a snapshot"
         );
 
         // The data a follower would get: the store pinned and streamed.
@@ -2771,12 +2752,7 @@ async fn cluster_snapshot_grpc_transfer_to_new_node() {
         tokio::time::sleep(Duration::from_millis(500)).await;
 
         // Take snapshot and purge all logs
-        n1.raft()
-            .trigger()
-            .snapshot()
-            .await
-            .expect("trigger snapshot");
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        n1.checkpoint().await.expect("snapshot");
 
         let applied = n1.applied_index();
         if applied > 1 {
@@ -2975,9 +2951,8 @@ async fn a_snapshot_carries_the_sealed_index_inventory() {
                 })
                 .expect("propose");
         }
-        n1.raft().trigger().snapshot().await.expect("snapshot");
         let applied = n1.applied_index();
-        await_snapshot_covering(&n1, applied).await;
+        n1.checkpoint().await.expect("snapshot");
         n1.raft().trigger().purge_log(applied).await.expect("purge");
 
         let n2 = RaftNode::open_joining(
@@ -3129,21 +3104,7 @@ async fn follower_caught_up_by_snapshot_serves_causal_reads_while_idle() {
 
         // Snapshot and purge on the leader, so node 3 can catch up only from
         // the snapshot.
-        n1.node
-            .raft()
-            .trigger()
-            .snapshot()
-            .await
-            .expect("trigger snapshot");
-        await_condition(Duration::from_secs(10), "leader snapshot", || {
-            n1.node
-                .raft()
-                .metrics()
-                .borrow_watched()
-                .snapshot
-                .is_some_and(|id| id.index >= last)
-        })
-        .await;
+        n1.node.checkpoint().await.expect("snapshot");
         n1.node
             .raft()
             .trigger()
@@ -3590,13 +3551,8 @@ async fn cluster_snapshot_multi_chunk_transfer() {
         );
         tracing::info!(data_bytes, chunk_count, "verified snapshot is multi-chunk");
 
-        // Trigger snapshot and purge logs to force gRPC snapshot transfer
-        n1.raft()
-            .trigger()
-            .snapshot()
-            .await
-            .expect("trigger snapshot");
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        // Take a snapshot and purge logs to force gRPC snapshot transfer
+        n1.checkpoint().await.expect("snapshot");
 
         let applied = n1.applied_index();
         if applied > 1 {
@@ -4235,8 +4191,7 @@ async fn a_follower_behind_a_purge_takes_every_write_from_the_same_leader() {
                 .propose_and_wait(&put(id_gen.next(), i))
                 .expect("propose while 3 is down");
         }
-        n1.raft().trigger().snapshot().await.expect("snapshot");
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        n1.checkpoint().await.expect("snapshot");
         let applied = n1.applied_index();
         n1.raft().trigger().purge_log(applied).await.expect("purge");
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -6501,8 +6456,7 @@ async fn cluster_snapshot_bootstrap_then_log_replay() {
         tokio::time::sleep(Duration::from_millis(500)).await;
 
         // ── Take snapshot + purge logs ──
-        n1.raft().trigger().snapshot().await.expect("snapshot");
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        n1.checkpoint().await.expect("snapshot");
 
         // Purge the log the snapshot covers, so the joining node can only
         // receive the pre-snapshot writes through the snapshot.
@@ -8812,8 +8766,7 @@ async fn a_member_bootstrapped_from_a_snapshot_continues_the_dictionary() {
         pipeline
             .propose_and_wait(&register_fields(&id_gen, &["a", "b", "c"], 100))
             .expect("register before the snapshot");
-        n1.raft().trigger().snapshot().await.expect("snapshot");
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        n1.checkpoint().await.expect("snapshot");
         let applied = n1.applied_index();
         n1.raft().trigger().purge_log(applied).await.expect("purge");
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -9577,23 +9530,7 @@ async fn a_snapshot_carries_the_closed_bound_across_install_and_restart() {
         await_closed_past(&members, last, "the two members close past the writes").await;
         assert_prefix_ceilings(&members[0].node, &members[0].engine, &written, "leader").await;
         let applied = members[0].node.applied_index();
-        members[0]
-            .node
-            .raft()
-            .trigger()
-            .snapshot()
-            .await
-            .expect("trigger snapshot");
-        await_condition(Duration::from_secs(10), "leader snapshot", || {
-            members[0]
-                .node
-                .raft()
-                .metrics()
-                .borrow_watched()
-                .snapshot
-                .is_some_and(|id| id.index >= applied)
-        })
-        .await;
+        members[0].node.checkpoint().await.expect("snapshot");
         members[0]
             .node
             .raft()
@@ -10841,10 +10778,10 @@ async fn a_stream_closed_inside_a_log_read_with_a_purge_asked_does_not_stop_the_
         // The learner goes: its stream is closed inside the read.
         let removed = tokio::time::timeout(Duration::from_secs(20), n1.remove_node(2)).await;
 
-        // A snapshot and a purge are asked for while the read is held. The
-        // purge may run under the read or wait for the closed stream to
-        // stop reading: neither is waited for here.
-        n1.raft().trigger().snapshot().await.expect("snapshot");
+        // A purge is asked for while the read is held. It may run under the
+        // read or wait for the closed stream to stop reading: neither is
+        // waited for here.
+        n1.checkpoint().await.expect("snapshot");
         let asked = n1.applied_index();
         n1.raft().trigger().purge_log(asked).await.expect("purge");
         tokio::time::sleep(Duration::from_millis(500)).await;

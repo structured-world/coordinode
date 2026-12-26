@@ -27,6 +27,7 @@ use tonic_types::{ErrorDetails, StatusExt};
 
 use super::admission::{Admission, MembersReply, Operation};
 use super::append_reply::AppendReply;
+use super::compaction::Publication;
 use super::handed_append::{AnswersInOrder, answered};
 use super::version::{
     HandshakeService, VersionGate, read_handshake, refusal_status, write_handshake,
@@ -42,12 +43,22 @@ type RaftInstance = openraft::Raft<TypeConfig, CoordinodeStateMachine>;
 /// of; `metadata.group` names the group.
 pub const GROUP_NOT_HOSTED: &str = "GROUP_NOT_HOSTED";
 
+/// What a snapshot from the leader goes through here before openraft takes it.
+pub(crate) struct SnapshotIntake {
+    /// The node's snapshot directory, where a received snapshot is staged so
+    /// the install publishes it in place (see
+    /// [`crate::snapshot::snapshot_dir`]).
+    pub(crate) dir: PathBuf,
+    /// Where it waits for the room it takes.
+    pub(crate) room: InstallWait,
+    /// Whose turn it is to move the snapshot openraft holds.
+    pub(crate) publication: Publication,
+}
+
 /// This server's replica of one consensus group.
 pub struct GroupReplica {
     raft: Arc<RaftInstance>,
-    /// The node's snapshot directory, where a received snapshot is staged so
-    /// the install publishes it in place.
-    snapshot_dir: PathBuf,
+    snapshots: SnapshotIntake,
     /// Refuses calls from members of another version before their payload
     /// is read.
     gate: Arc<VersionGate>,
@@ -61,8 +72,6 @@ pub struct GroupReplica {
     /// While this member lacks committed entries its disk lost, every vote
     /// is withheld: its shorter log could elect a leader without them.
     catch_up: super::catch_up::CatchUp,
-    /// Where a received snapshot waits for the room it takes.
-    install_wait: InstallWait,
 }
 
 impl GroupReplica {
@@ -514,30 +523,26 @@ pub struct RaftGrpcHandler {
 
 impl RaftGrpcHandler {
     /// A handler hosting `raft`, the replica of the group `gate` speaks for,
-    /// staging received snapshots in `snapshot_dir` (see
-    /// [`crate::snapshot::snapshot_dir`]), admitting peers through
-    /// `admission` and calls through `gate`, taking writes only while
-    /// `space` has room and withholding votes while `catch_up` is pending. A
-    /// received snapshot waits for the room it takes in `install_wait`.
+    /// taking the leader's snapshots through `snapshots`, admitting peers
+    /// through `admission` and calls through `gate`, taking writes only while
+    /// `space` has room and withholding votes while `catch_up` is pending.
     pub(crate) fn new(
         raft: Arc<RaftInstance>,
-        snapshot_dir: PathBuf,
+        snapshots: SnapshotIntake,
         gate: Arc<VersionGate>,
         admission: Arc<Admission>,
         space: Arc<coordinode_storage::engine::space::SpaceGuard>,
         catch_up: super::catch_up::CatchUp,
-        install_wait: InstallWait,
     ) -> Self {
         let groups = HostedGroups::default();
         let mut replicas = groups.replicas.write();
         let replica = GroupReplica {
             raft,
-            snapshot_dir,
+            snapshots,
             gate,
             admission,
             space,
             catch_up,
-            install_wait,
         };
         replicas.insert(replica.group(), Arc::new(replica));
         drop(replicas);
@@ -879,7 +884,7 @@ impl RaftService for RaftGrpcHandler {
         // The trees are rebuilt from the stream as it arrives, off the
         // runtime, beside this member's store; what was received is removed
         // if the transfer or the install fails.
-        let target = crate::snapshot::receive_target(&replica.snapshot_dir);
+        let target = crate::snapshot::receive_target(&replica.snapshots.dir);
         let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
         let receiving = tokio::task::spawn_blocking(move || {
             let mut reader = crate::snapshot::ChunkReader::new(chunk_rx);
@@ -942,13 +947,16 @@ impl RaftService for RaftGrpcHandler {
         // keeps serving the state it has; a leader that gives the transfer
         // up drops this call, and the received copy with it.
         let received = replica
-            .install_wait
+            .snapshots
+            .room
             .until_it_fits(received)
             .await
             .map_err(|e| match e.kind() {
                 std::io::ErrorKind::Interrupted => Status::unavailable(e.to_string()),
                 _ => Status::internal(format!("room for the snapshot: {e}")),
             })?;
+
+        let turn = replica.snapshots.publication.turn().await;
 
         // The transfer took a while: the caller is admitted once more
         // before what it sent replaces this member's state.
@@ -975,9 +983,8 @@ impl RaftService for RaftGrpcHandler {
         // follower's current vote — NOT the leader's vote from the transfer.
         // This is important: the leader uses the response vote to detect
         // if the follower has seen a higher term (split-brain prevention).
-        let response = replica
-            .raft
-            .install_full_snapshot(header.vote, snapshot)
+        let response = turn
+            .install(&replica.raft, header.vote, snapshot)
             .await
             .map_err(|e| Status::internal(format!("install_snapshot: {e}")))?;
 

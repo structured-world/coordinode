@@ -270,16 +270,7 @@ async fn a_refused_write_finishes_a_purge_put_off_for_lack_of_room() {
     for n in 1..=5 {
         write(&node, &ids, n);
     }
-    let covered = node.applied_index();
-    node.raft().trigger().snapshot().await.expect("snapshot");
-    node.raft()
-        .wait(Some(Duration::from_secs(10)))
-        .metrics(
-            |m| m.snapshot.is_some_and(|id| id.index >= covered),
-            "the snapshot covers the writes",
-        )
-        .await
-        .expect("snapshot");
+    let covered = snapshot(&node).await;
     // Not flushed yet: the purge has to make room for its flush. The segment
     // of the first is sealed and not given up: it takes a snapshot more.
     write(&node, &ids, 6);
@@ -322,18 +313,15 @@ async fn a_refused_write_finishes_a_purge_put_off_for_lack_of_room() {
 
 /// Have openraft hold a snapshot at what `node` applied; the index it covers.
 async fn snapshot(node: &RaftNode) -> u64 {
-    let applied = node.applied_index();
-    node.raft().trigger().snapshot().await.expect("snapshot");
-    let metrics = node
-        .raft()
-        .wait(Some(Duration::from_secs(10)))
-        .metrics(
-            |m| m.snapshot.is_some_and(|id| id.index >= applied),
-            "the snapshot covers the writes",
-        )
+    let covering = node.compaction.cover(&node.raft, node.applied_index());
+    let covered = tokio::time::timeout(Duration::from_secs(10), covering)
         .await
-        .expect("snapshot");
-    metrics.snapshot.expect("a snapshot").index
+        .expect("in time")
+        .expect("the member runs");
+    match covered {
+        Compacted::Through(through) => through,
+        Compacted::NoRoom => unreachable!("the store has room"),
+    }
 }
 
 /// Wait until openraft reports the entries through `through` purged, which it
@@ -398,6 +386,7 @@ async fn commits_do_not_wake_the_work_until_a_write_is_refused() {
     let mut work = Box::pin(release_when_refused(
         Refusals::listen(&engine),
         node.raft(),
+        &node.compaction,
         &hold,
         node.oplog.purge(),
         &busy,
@@ -468,14 +457,12 @@ async fn one_refused_write_gives_back_the_log_up_to_the_checkpoint() {
     node.shutdown().await.expect("shutdown");
 }
 
-/// A write refused while a snapshot of less is being built gives back all
-/// that was applied by then: openraft ignores the request for another
-/// snapshot meanwhile. Bug prevented: only what the build under way covered
-/// went, and nothing looked at the log again.
+/// A write refused while the log is compacted through less gives back all
+/// that was applied by then. Bug prevented: only what the compaction under
+/// way covered went, and nothing looked at the log again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_refused_during_a_snapshot_build_gives_back_what_it_misses() {
     use crate::storage::BUILD_GATE;
-    use core::sync::atomic::Ordering;
 
     let (_dir, engine) = limited_engine(1);
     let node = leader(&engine).await;
@@ -487,66 +474,47 @@ async fn a_write_refused_during_a_snapshot_build_gives_back_what_it_misses() {
 
     let builds = BUILD_GATE.reached();
     let held = BUILD_GATE.hold();
-    node.raft().trigger().snapshot().await.expect("snapshot");
-    until("a build is held", || BUILD_GATE.reached() == builds + 1).await;
+    // Nobody waits for it: it goes on by itself.
+    let (compaction, raft) = (node.compaction.clone(), Arc::clone(&node.raft));
+    let asked = tokio::spawn(async move { compaction.cover(&raft, covered).await });
+    until("a flush is held", || BUILD_GATE.reached() == builds + 1).await;
+    asked.abort();
     for n in 3..=6 {
         write(&node, &ids, n);
     }
     let applied = node.applied_index();
 
-    let asked = SNAPSHOTS_ASKED.load(Ordering::SeqCst);
     refuse_a_write(&engine);
-    until("another snapshot is asked for", || {
-        SNAPSHOTS_ASKED.load(Ordering::SeqCst) == asked + 1
-    })
-    .await;
-    // openraft takes requests in turn: once it answers this one it has taken
-    // the one for a snapshot, and the build under way is still held.
-    node.raft()
-        .with_raft_state(|_| ())
-        .await
-        .expect("the member runs");
     assert_eq!(snapshot_through(&node), Some(before), "none is done");
-    assert_eq!(BUILD_GATE.reached(), builds + 1, "no other build started");
 
     drop(held);
 
-    // What the held build covers goes, and then the rest, by one more build.
+    // What the held flush covers goes, and then the rest, by one more flush.
     purged(&node, covered).await;
     purged(&node, applied - 1).await;
-    assert_eq!(BUILD_GATE.reached(), builds + 2, "one more build");
+    assert_eq!(BUILD_GATE.reached(), builds + 2, "one more flush");
     assert_eq!(sealed(&node), 0, "every sealed segment is gone");
     assert_eq!(node.applied_index(), applied, "nothing was committed");
     assert_written(&engine, 1..=6);
     node.shutdown().await.expect("shutdown");
 }
 
-/// What openraft was asked and what came of it, told apart by event: a
-/// request it ignored made no builder, one it took did, and that build then
-/// found no room or was done.
+/// What came of the refusals: how often the store was flushed for them, how
+/// often that found no room, and what the last one ended with.
 #[derive(Debug)]
 #[expect(dead_code, reason = "read in the message of a failed wait")]
 struct Seen {
-    asked: u64,
-    builders: u64,
-    built_or_building: u64,
+    flushes: u64,
     put_off: u64,
-    /// Builds that reached the gate after finding no room.
-    put_off_gate: u64,
     last_persisted: Option<String>,
     snapshot: Option<u64>,
     paused_by_free_space: bool,
 }
 
 fn seen(node: &RaftNode, engine: &StorageEngine) -> Seen {
-    use core::sync::atomic::Ordering;
-
     Seen {
-        asked: SNAPSHOTS_ASKED.load(Ordering::SeqCst),
-        builders: crate::storage::BUILDERS_MADE.load(Ordering::SeqCst),
-        built_or_building: crate::storage::BUILD_GATE.reached(),
-        put_off: *node.snapshots_put_off.borrow(),
-        put_off_gate: crate::storage::PUT_OFF_GATE.reached(),
+        flushes: crate::storage::BUILD_GATE.reached(),
+        put_off: crate::storage::PUT_OFF_GATE.reached(),
         last_persisted: crate::storage::LAST_PERSISTED.lock().clone(),
         snapshot: snapshot_through(node),
         paused_by_free_space: engine.space().is_paused_by_free_space(),
@@ -564,29 +532,14 @@ async fn reached(node: &RaftNode, engine: &StorageEngine, name: &str, what: impl
     assert!(came.is_ok(), "{name}: {:?}", seen(node, engine));
 }
 
-/// Until openraft has dealt with every request sent before: it takes them in
-/// turn, and hands the state machine a build it starts before it takes the
-/// next one, which the state machine too takes in turn.
-async fn requests_dealt_with(node: &RaftNode) {
-    node.raft()
-        .with_raft_state(|_| ())
-        .await
-        .expect("the member runs");
-    node.raft()
-        .with_state_machine(|_| Box::pin(async {}))
-        .await
-        .expect("the state machine runs");
-}
-
-/// A write refused once there is room again gives the log back, though a
-/// build that found none has not ended for openraft yet, which ignores the
-/// request for another meanwhile. Bug prevented: the refusal was spent on
-/// the ignored request, the build put off reported nothing the work waits
-/// for, and a member refused no further write kept its whole log.
+/// A write refused once there is room again gives the log back, though the
+/// flush that found none has not been answered yet. Bug prevented: the
+/// refusal was spent on a request openraft ignored while it counted that
+/// build as under way, the build reported nothing the work waits for, and a
+/// member refused no further write kept its whole log.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_refused_before_a_put_off_build_ends_gives_the_log_back() {
-    use crate::storage::{BUILD_GATE, BUILDERS_MADE, PUT_OFF_GATE};
-    use core::sync::atomic::Ordering;
+    use crate::storage::{BUILD_GATE, PUT_OFF_GATE};
 
     let (dir, engine) = limited_engine(1);
     let node = leader(&engine).await;
@@ -621,23 +574,10 @@ async fn a_write_refused_before_a_put_off_build_ends_gives_the_log_back() {
         PUT_OFF_GATE.reached() > put_off
     })
     .await;
-    assert_eq!(BUILD_GATE.reached(), builds + 1, "one build so far");
+    assert_eq!(BUILD_GATE.reached(), builds + 1, "one flush so far");
 
     give_room_back(&engine, &scratch, taken);
-    let asked = SNAPSHOTS_ASKED.load(Ordering::SeqCst);
-    let builders = BUILDERS_MADE.load(Ordering::SeqCst);
     refuse_a_write(&engine);
-    reached(&node, &engine, "another snapshot is asked for", || {
-        SNAPSHOTS_ASKED.load(Ordering::SeqCst) > asked
-    })
-    .await;
-    requests_dealt_with(&node).await;
-    assert_eq!(
-        BUILDERS_MADE.load(Ordering::SeqCst),
-        builders,
-        "openraft ignores it while the build put off has not ended"
-    );
-
     drop(held);
 
     // No other write is refused.
@@ -651,18 +591,20 @@ async fn a_write_refused_before_a_put_off_build_ends_gives_the_log_back() {
         .await;
     assert!(given_back.is_ok(), "{:?}", seen(&node, &engine));
     assert_eq!(sealed(&node), 0, "every sealed segment is gone");
-    assert_eq!(BUILD_GATE.reached(), builds + 2, "one more build");
+    assert_eq!(BUILD_GATE.reached(), builds + 2, "one more flush");
     assert_eq!(node.applied_index(), applied, "nothing was committed");
     assert_written(&engine, 1..=7);
     node.shutdown().await.expect("shutdown");
 }
 
-/// Without room for a snapshot a refused write asks for one and no more
-/// until the next is refused: asking again at once would flush a full store
-/// over and over. Once there is room, one refused write gives the log back.
+/// Without room for a snapshot a refused write has the store flushed for one
+/// and no more until the next is refused: trying again at once would flush a
+/// full store over and over. Once there is room, one refused write gives the log back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_write_without_room_asks_for_one_snapshot() {
-    /// How long none may be asked for to tell that the work rests.
+    use crate::storage::{BUILD_GATE, PUT_OFF_GATE};
+
+    /// How long nothing may be flushed to tell that the work rests.
     const REST: Duration = Duration::from_millis(500);
 
     let (dir, engine) = limited_engine(1);
@@ -682,32 +624,20 @@ async fn a_refused_write_without_room_asks_for_one_snapshot() {
     let kept = sealed(&node);
     assert!(kept >= 3, "one entry a segment");
 
-    let mut put_off = node.snapshots_put_off.clone();
-    put_off.mark_unchanged();
     let scratch = dir.path().join("scratch");
-    // Taking the last of the room is itself refused, a few times.
     let taken = take_all_room(&engine, &scratch);
-    refuse_a_write(&engine);
-    tokio::time::timeout(Duration::from_secs(10), put_off.changed())
-        .await
-        .expect("a snapshot is asked for")
-        .expect("the member runs");
-    let resting = async { while tokio::time::timeout(REST, put_off.changed()).await.is_ok() {} };
-    tokio::time::timeout(Duration::from_secs(10), resting)
-        .await
-        .expect("the refusals are over");
-
-    let before = *put_off.borrow_and_update();
-    let rested = seen(&node, &engine);
-    refuse_a_write(&engine);
-    let told = tokio::time::timeout(Duration::from_secs(10), put_off.changed()).await;
-    assert!(
-        matches!(told, Ok(Ok(()))),
-        "a snapshot is asked for and finds no room: at rest {rested:?}, now {:?}",
-        seen(&node, &engine)
-    );
-    tokio::time::sleep(REST).await;
-    assert_eq!(*put_off.borrow_and_update(), before + 1);
+    // Each refused write is one look at the log, and one flush refused.
+    for _ in 0..2 {
+        let (flushes, put_off) = (BUILD_GATE.reached(), PUT_OFF_GATE.reached());
+        refuse_a_write(&engine);
+        reached(&node, &engine, "a flush finds no room", || {
+            PUT_OFF_GATE.reached() > put_off
+        })
+        .await;
+        tokio::time::sleep(REST).await;
+        assert_eq!(PUT_OFF_GATE.reached(), put_off + 1, "refused once");
+        assert_eq!(BUILD_GATE.reached(), flushes + 1, "and tried once");
+    }
     assert_eq!(sealed(&node), kept, "nothing went");
 
     give_room_back(&engine, &scratch, taken);

@@ -50,6 +50,22 @@ async fn pinned(sm: &mut CoordinodeStateMachine) -> Snapshot {
         .expect("a snapshot once something applied")
 }
 
+/// Put what `sm` applied on disk, as a compaction of the log does.
+async fn persisted(sm: &mut CoordinodeStateMachine) -> Persisted {
+    sm.applied_state_to_save().await.persist().await
+}
+
+/// Compact the log against `sm`: persist what it applied and have a builder
+/// tell openraft.
+async fn built(sm: &mut CoordinodeStateMachine) -> Snapshot {
+    match persisted(sm).await {
+        Persisted::Ended(save) => sm.saved_state().put(save),
+        Persisted::NoRoom => unreachable!("the store has room"),
+    }
+    let mut builder = sm.get_snapshot_builder().await;
+    builder.build_snapshot().await.expect("build")
+}
+
 /// The metadata and the bytes of a pinned snapshot, as the network sends them.
 fn sent(snapshot: Snapshot) -> (SnapshotMeta, Vec<u8>) {
     let mut transfer = match snapshot.snapshot {
@@ -821,34 +837,49 @@ async fn a_store_with_state_starts_its_log_past_the_first_entry() {
     assert_eq!(store.read_segments(0, 10).unwrap().len(), 3);
 }
 
-/// A snapshot build a full store has no room for names no entry, so openraft
-/// purges nothing on its word, and is reported to whoever waits for it: an
-/// error would stop the member. Once room comes back the next build stands
-/// at what is applied.
+/// What a full store has no room to persist is told as such, not as an error,
+/// which would stop the member, and openraft is given no entry to purge the
+/// log through. Once room comes back the next one stands at what is applied,
+/// and is given once.
 #[tokio::test]
 async fn a_snapshot_build_without_room_covers_nothing() {
     let (dir, engine) = limited_engine(10_000);
     let mut sm = CoordinodeStateMachine::new(Arc::clone(&engine)).expect("open");
     let builds = sm.snapshot_builds_handle();
     let count = || builds.load(core::sync::atomic::Ordering::Relaxed);
-    let mut put_off = sm.subscribe_snapshots_put_off();
     apply_entries(&mut sm, vec![node_key_entry(1, 1000, b"node:1:1", b"v")]).await;
     let scratch = dir.path().join("scratch");
     let taken = take_all_room(&engine, &scratch);
 
-    let mut builder = sm.get_snapshot_builder().await;
-    let built = builder.build_snapshot().await.expect("not fatal");
-    assert_eq!(built.meta.last_log_id, None);
-    assert_eq!(count(), 0, "it is not counted as a snapshot");
-    assert!(put_off.has_changed().unwrap(), "those waiting are told");
-    put_off.mark_unchanged();
+    assert!(matches!(persisted(&mut sm).await, Persisted::NoRoom));
 
     give_room_back(&engine, &scratch, taken);
-    let mut builder = sm.get_snapshot_builder().await;
-    let built = builder.build_snapshot().await.expect("build");
-    assert_eq!(built.meta.last_log_id, Some(log_id(1, 1)));
+    let told = built(&mut sm).await;
+    assert_eq!(told.meta.last_log_id, Some(log_id(1, 1)));
     assert_eq!(count(), 1);
-    assert!(!put_off.has_changed().unwrap());
+
+    let mut builder = sm.get_snapshot_builder().await;
+    let again = builder.build_snapshot().await.expect("not fatal");
+    assert_eq!(again.meta.last_log_id, None, "nothing new is on disk");
+    assert_eq!(count(), 1, "it is not counted as a snapshot");
+}
+
+/// A store that cannot persist for another reason fails the build, which
+/// stops the member: a disk that fails is not a full one.
+#[tokio::test]
+async fn a_failure_to_persist_fails_the_build() {
+    let (_dir, engine) = test_engine();
+    let mut sm = CoordinodeStateMachine::new(engine).expect("open");
+    sm.saved_state()
+        .put(Save::Failed("the disk is gone".into()));
+    let mut builder = sm.get_snapshot_builder().await;
+    let failed = builder.build_snapshot().await.expect_err("fatal");
+    assert_eq!(failed.to_string(), "the disk is gone");
+    assert_eq!(
+        sm.snapshot_builds_handle()
+            .load(core::sync::atomic::Ordering::Relaxed),
+        0
+    );
 }
 
 /// Checkpoint `engine` into `path` off the async runtime: the checkpoint
@@ -3070,10 +3101,8 @@ async fn a_reopened_state_machine_stands_at_or_past_its_snapshot() {
             .collect(),
     )
     .await;
-    let mut builder = sm.get_snapshot_builder().await;
-    let snapshot = builder.build_snapshot().await.expect("build");
+    let snapshot = built(&mut sm).await;
     assert_eq!(snapshot.meta.last_log_id, Some(log_id(1, 3)));
-    drop(builder);
     drop(sm);
 
     let mut reopened = CoordinodeStateMachine::new(engine).expect("reopen");
@@ -4623,10 +4652,9 @@ async fn a_build_keeps_nothing_and_a_pin_serves_the_data() {
     let mut sm = CoordinodeStateMachine::new(Arc::clone(&engine)).expect("open state machine");
     *sm.last_applied.lock().unwrap() = Some(log_id(1, 5));
 
-    let mut builder = sm.get_snapshot_builder().await;
-    let built = builder.build_snapshot().await.unwrap();
-    assert_eq!(built.meta.last_log_id, Some(log_id(1, 5)));
-    assert!(matches!(built.snapshot, SnapshotData::Empty));
+    let told = built(&mut sm).await;
+    assert_eq!(told.meta.last_log_id, Some(log_id(1, 5)));
+    assert!(matches!(told.snapshot, SnapshotData::Empty));
     assert!(
         snapshot_files(&engine).is_empty(),
         "nothing kept beside the store: {:?}",
@@ -4684,8 +4712,7 @@ async fn a_snapshot_does_not_carry_the_previous_one() {
     let mut sizes = Vec::new();
     for index in [5, 6] {
         *sm.last_applied.lock().unwrap() = Some(log_id(1, index));
-        let mut builder = sm.get_snapshot_builder().await;
-        builder.build_snapshot().await.unwrap();
+        built(&mut sm).await;
         let (_, data) = sent(pinned(&mut sm).await);
         sizes.push(data.len());
     }
@@ -4725,8 +4752,7 @@ async fn snapshot_survives_reopen() {
         let mut sm = CoordinodeStateMachine::new(Arc::clone(&engine)).expect("open state machine");
         *sm.last_applied.lock().unwrap() = Some(log_id(1, 10));
 
-        let mut builder = sm.get_snapshot_builder().await;
-        let _snap = builder.build_snapshot().await.unwrap();
+        built(&mut sm).await;
     }
 
     // Step 2: reopen, verify snapshot is still there

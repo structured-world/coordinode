@@ -29,6 +29,7 @@
 pub mod admission;
 mod append_reply;
 mod catch_up;
+mod compaction;
 pub mod grpc_server;
 mod handed_append;
 mod log_release;
@@ -55,6 +56,7 @@ use crate::storage::{
 };
 use crate::wait_majority::{BatchConfig, WaitForMajorityService};
 use catch_up::CatchUp;
+use compaction::{Compacted, Compaction};
 
 pub use admission::{Admission, DEPLOYMENT_METADATA_KEY, Enrollment};
 pub use grpc_server::RaftGrpcHandler;
@@ -661,9 +663,9 @@ pub struct RaftNode {
     /// Snapshot-build counter (from state machine); see
     /// [`RaftNode::snapshot_builds`].
     snapshot_builds: Arc<core::sync::atomic::AtomicU64>,
-    /// Moves when a snapshot build finds no room, so [`Self::checkpoint`]
-    /// does not wait for a snapshot that is not coming.
-    snapshots_put_off: tokio::sync::watch::Receiver<u64>,
+    /// Compacts the log for whoever asks here: the background task, a
+    /// checkpoint, the forming of the group.
+    compaction: Compaction,
     /// Snapshot work holding the engine, which `shutdown()` waits out.
     engine_work: crate::storage::EngineWork,
     /// The reads of stored commit ceilings this member's read fences run.
@@ -931,7 +933,7 @@ impl RaftNode {
 
         let applied_rx = state_machine.subscribe_applied();
         let snapshot_builds = state_machine.snapshot_builds_handle();
-        let snapshots_put_off = state_machine.subscribe_snapshots_put_off();
+        let compaction = Compaction::of(&state_machine);
         let engine_work = state_machine.engine_work_handle();
         let applied = state_machine.applied();
         #[cfg(feature = "test-faults")]
@@ -959,8 +961,7 @@ impl RaftNode {
         match raft.initialize(members).await {
             Ok(_) => {
                 tracing::info!(node_id, "fresh raft node initialized");
-                publish_existing_state_as_group_base(&raft, &engine, snapshots_put_off.clone())
-                    .await?;
+                publish_existing_state_as_group_base(&raft, &engine, &compaction).await?;
             }
             Err(openraft::error::RaftError::APIError(
                 openraft::error::InitializeError::NotAllowed(_),
@@ -980,7 +981,7 @@ impl RaftNode {
                     "raft already initialized, resuming from existing state"
                 );
                 if !base_published {
-                    finish_forming(&raft, node_id, &engine, snapshots_put_off.clone()).await?;
+                    finish_forming(&raft, node_id, &engine, &compaction).await?;
                 }
             }
             Err(e) => {
@@ -1007,6 +1008,7 @@ impl RaftNode {
             Arc::clone(&raft),
             Arc::clone(&engine),
             oplog.clone(),
+            &compaction,
             &engine_work,
             snap_config,
             applied_rx.clone(),
@@ -1023,7 +1025,7 @@ impl RaftNode {
             raft,
             applied_rx,
             snapshot_builds,
-            snapshots_put_off,
+            compaction,
             stored_ceilings: crate::read_fence::StoredCeilingReads::new(engine_work.clone()),
             engine_work,
             node_id,
@@ -1242,7 +1244,7 @@ impl RaftNode {
         );
         let applied_rx = state_machine.subscribe_applied();
         let snapshot_builds = state_machine.snapshot_builds_handle();
-        let snapshots_put_off = state_machine.subscribe_snapshots_put_off();
+        let compaction = Compaction::of(&state_machine);
         let engine_work = state_machine.engine_work_handle();
 
         let book = Arc::new(network::MemberBook::default());
@@ -1325,12 +1327,7 @@ impl RaftNode {
                 match raft.initialize(members).await {
                     Ok(_) => {
                         tracing::info!(node_id, "fresh cluster node initialized as leader");
-                        publish_existing_state_as_group_base(
-                            &raft,
-                            &engine,
-                            snapshots_put_off.clone(),
-                        )
-                        .await?;
+                        publish_existing_state_as_group_base(&raft, &engine, &compaction).await?;
                     }
                     Err(openraft::error::RaftError::APIError(
                         openraft::error::InitializeError::NotAllowed(_),
@@ -1340,8 +1337,7 @@ impl RaftNode {
                             "raft already initialized, resuming from existing state"
                         );
                         if !base_published {
-                            finish_forming(&raft, node_id, &engine, snapshots_put_off.clone())
-                                .await?;
+                            finish_forming(&raft, node_id, &engine, &compaction).await?;
                         }
                     }
                     Err(e) => {
@@ -1378,16 +1374,19 @@ impl RaftNode {
         ));
         let handler = RaftGrpcHandler::new(
             Arc::clone(&raft),
-            crate::snapshot::snapshot_dir(&engine),
+            grpc_server::SnapshotIntake {
+                dir: crate::snapshot::snapshot_dir(&engine),
+                room: crate::snapshot::InstallWait::new(
+                    &engine,
+                    engine_work.clone(),
+                    Some(network::Closing::new(closing_rx)),
+                ),
+                publication: compaction.publication(),
+            },
             Arc::clone(&version),
             Arc::clone(&admission),
             Arc::clone(engine.space()),
             catch_up.clone(),
-            crate::snapshot::InstallWait::new(
-                &engine,
-                engine_work.clone(),
-                Some(network::Closing::new(closing_rx)),
-            ),
         );
 
         // A listener of the node's own, when it has one. It is bound EAGERLY:
@@ -1434,6 +1433,7 @@ impl RaftNode {
             Arc::clone(&raft),
             Arc::clone(&engine),
             oplog.clone(),
+            &compaction,
             &engine_work,
             snap_config,
             applied_rx.clone(),
@@ -1467,7 +1467,7 @@ impl RaftNode {
             raft,
             applied_rx,
             snapshot_builds,
-            snapshots_put_off,
+            compaction,
             stored_ceilings: crate::read_fence::StoredCeilingReads::new(engine_work.clone()),
             engine_work,
             node_id,
@@ -2820,7 +2820,7 @@ impl RaftNode {
     ///
     /// Returns once the snapshot covers every entry applied when the call
     /// began, or an error when it is not built within the snapshot drain
-    /// window.
+    /// window, the wait for another compaction of the log included.
     pub async fn checkpoint(&self) -> Result<(), RaftNodeError> {
         use openraft::async_runtime::watch::WatchReceiver;
 
@@ -2830,32 +2830,27 @@ impl RaftNode {
             .borrow_watched()
             .last_applied
             .map(|id| id.index);
-        let mut put_off = self.snapshots_put_off.clone();
-        put_off.mark_unchanged();
-        self.raft
-            .trigger()
-            .snapshot()
-            .await
-            .map_err(|e| RaftNodeError::Shutdown(format!("checkpoint snapshot: {e}")))?;
-
         // Nothing applied means nothing to snapshot.
-        if want.is_some() {
-            let waiting = self.raft.wait(Some(SNAPSHOT_WORK_DRAIN));
-            tokio::select! {
-                built = waiting.metrics(
-                    |m| m.snapshot.map(|id| id.index) >= want,
-                    "checkpoint snapshot",
-                ) => {
-                    built.map_err(|e| {
-                        RaftNodeError::Shutdown(format!("checkpoint snapshot: {e}"))
-                    })?;
-                }
-                Ok(()) = put_off.changed() => {
+        if let Some(want) = want {
+            let covered = self.compaction.cover(&self.raft, want);
+            match tokio::time::timeout(SNAPSHOT_WORK_DRAIN, covered).await {
+                Ok(Ok(Compacted::Through(_))) => {}
+                Ok(Ok(Compacted::NoRoom)) => {
                     return Err(RaftNodeError::Shutdown(
                         "checkpoint snapshot: the store has no room under its hard limit to \
                          persist what it holds; the log keeps it"
                             .to_string(),
                     ));
+                }
+                Ok(Err(stopped)) => {
+                    return Err(RaftNodeError::Shutdown(format!(
+                        "checkpoint snapshot: {stopped}"
+                    )));
+                }
+                Err(_elapsed) => {
+                    return Err(RaftNodeError::Shutdown(format!(
+                        "checkpoint snapshot: not built within {SNAPSHOT_WORK_DRAIN:?}"
+                    )));
                 }
             }
         }
@@ -4057,16 +4052,17 @@ impl RaftNode {
 /// tables hold of the log when a hard limit refuses a write
 /// ([`log_release::release_when_refused`]).
 ///
-/// The task runs until the Raft instance is shut down (detected via `trigger()` error).
+/// The task runs until the Raft instance is shut down, which a compaction reports.
 fn spawn_snapshot_trigger(
     raft: Arc<RaftInstance>,
     engine: Arc<StorageEngine>,
     log: crate::storage::RaftLogHandle,
+    compaction: &Compaction,
     work: &crate::storage::EngineWork,
     config: SnapshotTriggerConfig,
     applied_rx: tokio::sync::watch::Receiver<u64>,
 ) -> tokio::task::JoinHandle<()> {
-    let work = work.clone();
+    let (compaction, work) = (compaction.clone(), work.clone());
     // Before the task first runs: a full store refuses its first write as
     // soon as the node is handed out, and may refuse no other.
     let refusals = log_release::Refusals::listen(&engine);
@@ -4084,10 +4080,11 @@ fn spawn_snapshot_trigger(
         let held = held;
         // Either ends only when the Raft instance has shut down.
         tokio::select! {
-            () = ask_for_due_snapshots(&raft, &held.engine, config, applied_rx) => {}
+            () = ask_for_due_snapshots(&raft, &compaction, &held.engine, config, applied_rx) => {}
             () = log_release::release_when_refused(
                 refusals,
                 &raft,
+                &compaction,
                 &held.engine,
                 log.purge(),
                 &work,
@@ -4105,6 +4102,7 @@ fn spawn_snapshot_trigger(
 /// since the last snapshot: it sleeps until `applied_rx` moves.
 async fn ask_for_due_snapshots(
     raft: &RaftInstance,
+    compaction: &Compaction,
     engine: &StorageEngine,
     config: SnapshotTriggerConfig,
     mut applied_rx: tokio::sync::watch::Receiver<u64>,
@@ -4175,22 +4173,19 @@ async fn ask_for_due_snapshots(
             continue;
         }
 
-        match raft.trigger().snapshot().await {
-            Ok(()) => {
-                tracing::debug!(
-                    applied,
-                    snapshot = snapped,
-                    reason,
-                    "snapshot trigger: requested snapshot build"
-                );
-                last = tokio::time::Instant::now();
-                base = size;
-            }
-            Err(_fatal) => {
-                // The Raft instance has shut down.
-                tracing::debug!("snapshot trigger: raft shut down, stopping");
-                break;
-            }
+        tracing::debug!(
+            applied,
+            snapshot = snapped,
+            reason,
+            "snapshot trigger: compacting the log"
+        );
+        last = tokio::time::Instant::now();
+        base = size;
+        // Without room for it the next refused write, or the next time one is
+        // due, has it tried again.
+        if let Err(stopped) = compaction.cover(raft, applied).await {
+            tracing::debug!(%stopped, "snapshot trigger: raft shut down, stopping");
+            break;
         }
     }
 }
@@ -4435,12 +4430,12 @@ async fn finish_forming(
     raft: &RaftInstance,
     node_id: u64,
     engine: &StorageEngine,
-    put_off: tokio::sync::watch::Receiver<u64>,
+    compaction: &Compaction,
 ) -> Result<(), RaftNodeError> {
     // openraft shows the restored membership before it answers any call, and
     // it has just refused to initialize.
     if only_voter(raft, node_id) {
-        publish_existing_state_as_group_base(raft, engine, put_off).await?;
+        publish_existing_state_as_group_base(raft, engine, compaction).await?;
     }
     Ok(())
 }
@@ -4466,7 +4461,7 @@ async fn finish_forming(
 async fn publish_existing_state_as_group_base(
     raft: &RaftInstance,
     engine: &StorageEngine,
-    mut put_off: tokio::sync::watch::Receiver<u64>,
+    compaction: &Compaction,
 ) -> Result<(), RaftNodeError> {
     // A namespace counts even empty: the catalog naming it is what a member
     // added later must receive to serve it.
@@ -4509,40 +4504,32 @@ async fn publish_existing_state_as_group_base(
         .map_err(|e| RaftNodeError::Init(format!("closing the existing state: {e}")))?
         .unwrap_or(applied);
 
-    raft.trigger()
-        .snapshot()
-        .await
-        .map_err(|e| RaftNodeError::Init(format!("snapshot of the existing state: {e}")))?;
-
-    let waiting = raft.wait(None);
-    let snapshot = tokio::select! {
-        built = waiting.metrics(
-            |m| m.snapshot.is_some_and(|s| s.index >= applied) || m.running_state.is_err(),
-            "the snapshot of the existing state completes",
-        ) => built.ok().and_then(|m| m.snapshot),
-        Ok(()) = put_off.changed() => {
+    // Waited for without a clock too.
+    let through = match compaction.cover(raft, applied).await {
+        Ok(Compacted::Through(through)) => through,
+        Ok(Compacted::NoRoom) => {
             return Err(RaftNodeError::Init(
                 "the store has no room under its hard limit to persist its existing data, so \
                  the data could not be published as the group's base state"
                     .to_string(),
             ));
         }
-    };
-    let Some(snapshot) = snapshot.filter(|s| s.index >= applied) else {
-        return Err(RaftNodeError::Init(
-            "the node stopped before the snapshot carrying this store's existing data \
-             completed, so the data could not be published as the group's base state"
-                .to_string(),
-        ));
+        Err(stopped) => {
+            return Err(RaftNodeError::Init(format!(
+                "the node stopped before the snapshot carrying this store's existing data \
+                 completed, so the data could not be published as the group's base state: \
+                 {stopped}"
+            )));
+        }
     };
 
     raft.trigger()
-        .purge_log(snapshot.index)
+        .purge_log(through)
         .await
         .map_err(|e| RaftNodeError::Init(format!("purge of the pre-group log: {e}")))?;
 
     tracing::info!(
-        snapshot_index = snapshot.index,
+        snapshot_index = through,
         "published the store's existing data as the group's base state"
     );
     Ok(())

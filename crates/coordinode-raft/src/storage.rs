@@ -2286,13 +2286,12 @@ pub struct CoordinodeStateMachine {
     /// The highest commit timestamp applied here: what a member that stops
     /// receiving entries serves its reads as of.
     applied_commit_ts: Arc<core::sync::atomic::AtomicU64>,
-    /// Count of snapshot builds performed by this state machine.
-    /// Observability for the snapshot trigger: every build flushes every
-    /// tree's memtables, so redundant rebuilds are worth monitoring.
+    /// Count of snapshots this state machine gave openraft. Observability for
+    /// the snapshot trigger: before each one every tree's memtables were
+    /// flushed, so redundant ones are worth monitoring.
     snapshot_builds: Arc<core::sync::atomic::AtomicU64>,
-    /// How many builds ended without a snapshot for lack of room, which
-    /// moves nothing openraft reports.
-    snapshots_put_off: tokio::sync::watch::Sender<u64>,
+    /// What the next snapshot builder gives openraft.
+    saved: SavedState,
     /// What each partition tree held when the state machine opened. Entries
     /// below [`Self::skip_until`] are re-delivered from the lowest covered
     /// prefix, and a tree that already holds a proposal is left alone; past
@@ -2614,24 +2613,18 @@ impl BuildGate {
     }
 }
 
-/// Holds a snapshot build put off for lack of room after it has said so and
-/// before openraft hears that it ended, so a test can act in between.
+/// Holds a flush put off for lack of room before whoever asked for it hears,
+/// so a test can act in between.
 #[cfg(test)]
 pub(crate) static PUT_OFF_GATE: BuildGate = BuildGate {
     state: std::sync::Mutex::new((false, 0)),
     moved: std::sync::Condvar::new(),
 };
 
-/// How the last snapshot build's flush ended, `None` before any.
+/// How the last flush for a log compaction ended, `None` before any.
 #[cfg(test)]
 pub(crate) static LAST_PERSISTED: parking_lot::Mutex<Option<String>> =
     parking_lot::Mutex::new(None);
-
-/// Snapshot builders openraft was given: a request for a snapshot it takes
-/// makes one, a request it ignores makes none.
-#[cfg(test)]
-pub(crate) static BUILDERS_MADE: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
 
 /// Snapshot builds held at a [`BuildGate`]; dropped, it lets them go.
 #[cfg(test)]
@@ -2827,7 +2820,7 @@ impl CoordinodeStateMachine {
             deployment_tx,
             applied_commit_ts: Arc::new(core::sync::atomic::AtomicU64::new(reopened_at)),
             snapshot_builds: Arc::new(core::sync::atomic::AtomicU64::new(0)),
-            snapshots_put_off: tokio::sync::watch::Sender::new(0),
+            saved: SavedState::default(),
             replay_skip,
             skip_until,
             folded,
@@ -2979,11 +2972,52 @@ impl CoordinodeStateMachine {
         Arc::clone(&self.snapshot_builds)
     }
 
-    /// Follow how many snapshot builds ended without a snapshot because the
-    /// store has no room to persist what it holds: whoever waits for a
-    /// snapshot stops waiting when it moves.
-    pub(crate) fn subscribe_snapshots_put_off(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.snapshots_put_off.subscribe()
+    /// Where this state machine's snapshot builder finds what is on disk.
+    pub(crate) fn saved_state(&self) -> SavedState {
+        self.saved.clone()
+    }
+
+    /// What is applied now, for [`AppliedState::persist`] to put on disk
+    /// outside the state machine's own work: its last entry, the membership
+    /// that goes with it, and the coverage fold that says so in every tree.
+    pub(crate) async fn applied_state_to_save(&mut self) -> AppliedState {
+        // Mutex poisoning can only happen if another thread panicked
+        // while holding the lock. In that case, the entire node is
+        // in an unrecoverable state. Panicking here is acceptable.
+        #[allow(clippy::unwrap_used)]
+        let last_log_id = *self.last_applied.lock().unwrap();
+        #[allow(clippy::unwrap_used)]
+        let last_membership = self.last_membership.lock().unwrap().clone();
+
+        // Every tree holds the applied entries now, and persisting flushes
+        // them together with this fold before openraft may purge the log
+        // below it. A store reopened afterwards therefore resumes at or
+        // past it, so the purged entries are never needed again.
+        let folded = match last_log_id {
+            Some(log_id) if log_id.index + 1 > self.folded => {
+                let next = log_id.index + 1;
+                let gate = self.gate.state.lock().await;
+                let fold = rmp_serde::to_vec(&log_id).map(|payload| {
+                    self.engine
+                        .fold_raft_coverage(self.folded, next, &payload, |part| {
+                            gate.applies.floor(part) >= next
+                        });
+                });
+                drop(gate);
+                fold.map(|()| self.folded = next)
+                    .map_err(|e| format!("encode the snapshot's coverage base: {e}"))
+            }
+            _ => Ok(()),
+        };
+        AppliedState {
+            state: SnapshotMeta {
+                last_log_id,
+                last_membership,
+            },
+            folded,
+            engine: self.engine.share("log compaction"),
+            work: self.engine_work.start(),
+        }
     }
 
     /// Handle to the snapshot work holding the engine, which a node's
@@ -3612,46 +3646,10 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
-        #[cfg(test)]
-        BUILDERS_MADE.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
-        // Mutex poisoning can only happen if another thread panicked
-        // while holding the lock. In that case, the entire node is
-        // in an unrecoverable state. Panicking here is acceptable.
-        #[allow(clippy::unwrap_used)]
-        let last_applied = *self.last_applied.lock().unwrap();
-        #[allow(clippy::unwrap_used)]
-        let last_membership = self.last_membership.lock().unwrap().clone();
-
-        // Every tree holds the applied entries now, and the build flushes
-        // them together with this fold before openraft may purge the log
-        // below it. A store reopened after the build therefore resumes at or
-        // past it, so the purged entries are never needed again.
-        let folded = match last_applied {
-            Some(log_id) if log_id.index + 1 > self.folded => {
-                let next = log_id.index + 1;
-                let gate = self.gate.state.lock().await;
-                let fold = rmp_serde::to_vec(&log_id).map(|payload| {
-                    self.engine
-                        .fold_raft_coverage(self.folded, next, &payload, |part| {
-                            gate.applies.floor(part) >= next
-                        });
-                });
-                drop(gate);
-                fold.map(|()| self.folded = next)
-                    .map_err(|e| format!("encode the snapshot's coverage base: {e}"))
-            }
-            _ => Ok(()),
-        };
-
+        // Taken, not copied: no later build repeats it.
         CoordinodeSnapshotBuilder {
-            last_applied,
-            last_membership,
+            save: core::mem::take(&mut *self.saved.0.lock()),
             snapshot_builds: Arc::clone(&self.snapshot_builds),
-            snapshots_put_off: self.snapshots_put_off.clone(),
-            folded,
-            engine: self.engine.share("snapshot build"),
-            engine_work: self.engine_work.clone(),
-            _work: self.engine_work.start(),
         }
     }
 
@@ -3806,45 +3804,63 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
 
 // ── Snapshot Builder ────────────────────────────────────────────────
 
-/// Compacts the Raft log against the applied store.
-///
-/// The store itself is the snapshot: a build makes every entry up to
-/// `last_applied` durable in the trees, with the coverage fold the state
-/// machine wrote for it, so openraft may purge the log below it. Nothing is
-/// copied or serialized; a follower that needs the data gets the store
-/// pinned at send time (`get_current_snapshot`).
-pub struct CoordinodeSnapshotBuilder {
-    last_applied: Option<openraft::type_config::alias::LogIdOf<TypeConfig>>,
-    last_membership: StoredMembership,
-    /// Shared build counter from the owning state machine.
-    snapshot_builds: Arc<core::sync::atomic::AtomicU64>,
-    /// Counts a build that finds no room.
-    snapshots_put_off: tokio::sync::watch::Sender<u64>,
-    /// Whether the coverage fold at `last_applied` was written.
+/// What a state machine had applied when it was asked, on its way to disk.
+pub(crate) struct AppliedState {
+    state: SnapshotMeta,
+    /// Whether the coverage fold at the last entry was written.
     folded: Result<(), String>,
-    /// The store the build flushes.
     engine: crate::engine_hold::EngineHold,
-    /// Where the build's blocking work is counted.
-    engine_work: EngineWork,
-    /// Counts this builder as work holding the engine. Declared last, so it
-    /// is dropped after `engine`.
-    _work: EngineWorkGuard,
+    /// Counts this as work holding the engine. Declared last, so it is
+    /// dropped after `engine`.
+    work: EngineWorkGuard,
 }
 
-impl RaftSnapshotBuilder<TypeConfig> for CoordinodeSnapshotBuilder {
-    type SnapshotData = SnapshotData;
+/// How [`AppliedState::persist`] ended.
+pub(crate) enum Persisted {
+    /// It is on disk, or cannot be: what the next builder is to say.
+    Ended(Save),
+    /// The store has no room for it under its limit; the log still holds it.
+    NoRoom,
+}
 
-    async fn build_snapshot(&mut self) -> Result<Snapshot, io::Error> {
-        let last_log_id = self.last_applied;
+/// What the next snapshot builder gives openraft.
+#[derive(Clone, Default)]
+pub(crate) enum Save {
+    /// No entry: nothing was put on disk for it.
+    #[default]
+    Nothing,
+    /// The store holds everything through this entry on disk.
+    Done(SnapshotMeta),
+    /// Putting it there failed, which stops the member.
+    Failed(String),
+}
+
+impl AppliedState {
+    /// The last entry it holds, `None` before any applied.
+    pub(crate) fn last_log_id(&self) -> Option<LogId> {
+        self.state.last_log_id
+    }
+
+    /// Put it on disk, off the async runtime: every tree is flushed with the
+    /// fold that says how far it holds the log.
+    pub(crate) async fn persist(self) -> Persisted {
         tracing::info!(
-            last_log_index = last_log_id.map(|id| id.index),
-            last_log_term = last_log_id.map(|id| id.committed_leader_id().term),
+            last_log_index = self.state.last_log_id.map(|id| id.index),
+            last_log_term = self
+                .state
+                .last_log_id
+                .map(|id| id.committed_leader_id().term),
             "compacting the log against the applied store"
         );
-        self.folded.clone().map_err(io::Error::other)?;
-
-        let work = self.engine_work.start();
-        let engine = self.engine.share("snapshot build");
+        if let Err(e) = self.folded {
+            return Persisted::Ended(Save::Failed(e));
+        }
+        let Self {
+            state,
+            engine,
+            work,
+            ..
+        } = self;
         let persisted = tokio::task::spawn_blocking(move || {
             // Locals drop in reverse: the engine before the guard.
             let _work = work;
@@ -3863,46 +3879,73 @@ impl RaftSnapshotBuilder<TypeConfig> for CoordinodeSnapshotBuilder {
                 "persisted the store for a log compaction"
             );
             #[cfg(test)]
-            LAST_PERSISTED.lock().replace(format!("{persisted:?}"));
+            {
+                LAST_PERSISTED.lock().replace(format!("{persisted:?}"));
+                if persisted.as_ref().is_err_and(StorageError::is_out_of_room) {
+                    PUT_OFF_GATE.pass();
+                }
+            }
             persisted
         })
-        .await
-        .map_err(|e| io::Error::other(format!("snapshot build task: {e}")))?;
-
+        .await;
         match persisted {
-            Ok(()) => {}
-            // A full store compacts nothing yet, and an error here would stop
-            // the member. A snapshot that names no entry covers nothing new:
-            // openraft keeps the one it has and the log it still needs.
-            Err(refused) if refused.is_out_of_room() => {
+            Ok(Ok(())) => Persisted::Ended(Save::Done(state)),
+            Ok(Err(refused)) if refused.is_out_of_room() => {
                 tracing::warn!(%refused, "log compaction put off for lack of room");
-                self.snapshots_put_off.send_modify(|builds| *builds += 1);
-                #[cfg(test)]
-                tokio::task::spawn_blocking(|| PUT_OFF_GATE.pass())
-                    .await
-                    .map_err(|e| io::Error::other(format!("put-off gate: {e}")))?;
-                return Ok(Snapshot {
-                    meta: SnapshotMeta {
-                        last_log_id: None,
-                        last_membership: StoredMembership::default(),
-                    },
-                    snapshot: SnapshotData::Empty,
-                });
+                Persisted::NoRoom
             }
-            Err(e) => {
-                return Err(io::Error::other(format!(
-                    "persist the store for a snapshot: {e}"
-                )));
-            }
+            Ok(Err(e)) => Persisted::Ended(Save::Failed(format!(
+                "persist the store for a snapshot: {e}"
+            ))),
+            Err(e) => Persisted::Ended(Save::Failed(format!("snapshot persist task: {e}"))),
         }
+    }
+}
 
-        self.snapshot_builds
-            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        Ok(Snapshot {
-            meta: SnapshotMeta {
-                last_log_id,
-                last_membership: self.last_membership.clone(),
+/// Where what is on disk waits for the snapshot builder that tells openraft.
+#[derive(Clone, Default)]
+pub(crate) struct SavedState(Arc<parking_lot::Mutex<Save>>);
+
+impl SavedState {
+    /// The next builder says `save`.
+    pub(crate) fn put(&self, save: Save) {
+        *self.0.lock() = save;
+    }
+}
+
+/// Tells openraft what the store holds on disk, so it may purge the log below
+/// that.
+///
+/// The store itself is the snapshot: everything through the entry named was
+/// put on disk before openraft was asked to build ([`AppliedState::persist`]),
+/// and nothing is copied or serialized. A follower that needs the data gets
+/// the store pinned at send time (`get_current_snapshot`).
+pub struct CoordinodeSnapshotBuilder {
+    save: Save,
+    /// Shared build counter from the owning state machine.
+    snapshot_builds: Arc<core::sync::atomic::AtomicU64>,
+}
+
+impl RaftSnapshotBuilder<TypeConfig> for CoordinodeSnapshotBuilder {
+    type SnapshotData = SnapshotData;
+
+    async fn build_snapshot(&mut self) -> Result<Snapshot, io::Error> {
+        let meta = match core::mem::take(&mut self.save) {
+            Save::Done(state) => {
+                self.snapshot_builds
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                state
+            }
+            // Names no entry: openraft keeps the snapshot it has and the log
+            // it still needs.
+            Save::Nothing => SnapshotMeta {
+                last_log_id: None,
+                last_membership: StoredMembership::default(),
             },
+            Save::Failed(e) => return Err(io::Error::other(e)),
+        };
+        Ok(Snapshot {
+            meta,
             snapshot: SnapshotData::Empty,
         })
     }

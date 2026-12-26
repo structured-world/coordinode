@@ -332,8 +332,7 @@ async fn a_member_joining_from_a_snapshot_derives_the_log_tail() {
 
         // In the snapshot only.
         propose(&n1, &write_email(&id_gen, 1, "a@x", None, 100));
-        n1.raft().trigger().snapshot().await.expect("snapshot");
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        n1.checkpoint().await.expect("snapshot");
         let applied = n1.applied_index();
         n1.raft().trigger().purge_log(applied).await.expect("purge");
         tokio::time::sleep(Duration::from_millis(500)).await;
