@@ -339,6 +339,32 @@ async fn purged(node: &RaftNode, through: u64) -> u64 {
     metrics.purged.expect("purged").index
 }
 
+/// A log of which only a flush gives anything back: the snapshot covers
+/// nothing that is left, and three whole segments behind it are applied. No
+/// write is refused for it, so the work has not begun and owes nothing. A
+/// refusal here would have it look again after the purge and, when the next
+/// write is in by then, flush the store beside the test.
+async fn applied_behind_the_snapshot(node: &RaftNode, ids: &ProposalIdGenerator) {
+    for n in 1..=3 {
+        write(node, ids, n);
+    }
+    let covered = snapshot(node).await;
+    // Seals the segment of the last entry covered.
+    write(node, ids, 4);
+    node.raft()
+        .trigger()
+        .purge_log(covered)
+        .await
+        .expect("purge");
+    assert_eq!(purged(node, covered).await, covered);
+    assert_eq!(sealed(node), 0, "nothing the snapshot covers is left");
+    for n in 5..=7 {
+        write(node, ids, n);
+    }
+    assert_eq!(sealed(node), 3, "one entry a segment");
+    assert_eq!(snapshot_through(node), Some(covered), "no newer one");
+}
+
 /// Wait until `reached` holds; `what` names it.
 async fn until(what: &str, reached: impl Fn() -> bool) {
     let waiting = async {
@@ -544,18 +570,8 @@ async fn a_write_refused_before_a_put_off_build_ends_gives_the_log_back() {
     let (dir, engine) = limited_engine(1);
     let node = leader(&engine).await;
     let ids = ProposalIdGenerator::new();
-    for n in 1..=3 {
-        write(&node, &ids, n);
-    }
-    // Nothing the snapshot covers is left, so only a new one gives any back:
-    // what openraft gave up before would be removed first, which takes room.
-    let covered = snapshot(&node).await;
-    write(&node, &ids, 4);
-    refuse_a_write(&engine);
-    purged(&node, covered).await;
-    for n in 5..=7 {
-        write(&node, &ids, n);
-    }
+    // What openraft gave up before would be removed first, which takes room.
+    applied_behind_the_snapshot(&node, &ids).await;
     let applied = node.applied_index();
     let builds = BUILD_GATE.reached();
     let put_off = PUT_OFF_GATE.reached();
@@ -574,6 +590,7 @@ async fn a_write_refused_before_a_put_off_build_ends_gives_the_log_back() {
         PUT_OFF_GATE.reached() > put_off
     })
     .await;
+    assert_eq!(PUT_OFF_GATE.reached(), put_off + 1, "put off once");
     assert_eq!(BUILD_GATE.reached(), builds + 1, "one flush so far");
 
     give_room_back(&engine, &scratch, taken);
@@ -610,19 +627,8 @@ async fn a_refused_write_without_room_asks_for_one_snapshot() {
     let (dir, engine) = limited_engine(1);
     let node = leader(&engine).await;
     let ids = ProposalIdGenerator::new();
-    for n in 1..=3 {
-        write(&node, &ids, n);
-    }
-    // Nothing the snapshot covers is left, so only a new one gives any back.
-    let covered = snapshot(&node).await;
-    write(&node, &ids, 4);
-    refuse_a_write(&engine);
-    purged(&node, covered).await;
-    for n in 5..=7 {
-        write(&node, &ids, n);
-    }
+    applied_behind_the_snapshot(&node, &ids).await;
     let kept = sealed(&node);
-    assert!(kept >= 3, "one entry a segment");
 
     let scratch = dir.path().join("scratch");
     let taken = take_all_room(&engine, &scratch);
