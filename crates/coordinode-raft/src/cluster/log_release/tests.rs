@@ -521,6 +521,111 @@ async fn a_write_refused_during_a_snapshot_build_gives_back_what_it_misses() {
     node.shutdown().await.expect("shutdown");
 }
 
+/// What openraft was asked and what came of it, told apart by event: a
+/// request it ignored made no builder, one it took did, and that build then
+/// found no room or was done.
+#[derive(Debug)]
+#[expect(dead_code, reason = "read in the message of a failed wait")]
+struct Seen {
+    asked: u64,
+    builders: u64,
+    built_or_building: u64,
+    put_off: u64,
+    snapshot: Option<u64>,
+    paused_by_free_space: bool,
+}
+
+fn seen(node: &RaftNode, engine: &StorageEngine) -> Seen {
+    use core::sync::atomic::Ordering;
+
+    Seen {
+        asked: SNAPSHOTS_ASKED.load(Ordering::SeqCst),
+        builders: crate::storage::BUILDERS_MADE.load(Ordering::SeqCst),
+        built_or_building: crate::storage::BUILD_GATE.reached(),
+        put_off: *node.snapshots_put_off.borrow(),
+        snapshot: snapshot_through(node),
+        paused_by_free_space: engine.space().is_paused_by_free_space(),
+    }
+}
+
+/// Until openraft has dealt with every request sent before: it takes them in
+/// turn, and hands the state machine a build it starts before it takes the
+/// next one, which the state machine too takes in turn.
+async fn requests_dealt_with(node: &RaftNode) {
+    node.raft()
+        .with_raft_state(|_| ())
+        .await
+        .expect("the member runs");
+    node.raft()
+        .with_state_machine(|_| Box::pin(async {}))
+        .await
+        .expect("the state machine runs");
+}
+
+/// A write refused once there is room again gives the log back, though a
+/// build that found none has not ended for openraft yet, which ignores the
+/// request for another meanwhile. Bug prevented: the refusal was spent on
+/// the ignored request, the build put off reported nothing the work waits
+/// for, and a member refused no further write kept its whole log.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_refused_before_a_put_off_build_ends_gives_the_log_back() {
+    use crate::storage::{BUILD_GATE, BUILDERS_MADE, PUT_OFF_GATE};
+    use core::sync::atomic::Ordering;
+
+    let (dir, engine) = limited_engine(1);
+    let node = leader(&engine).await;
+    let ids = ProposalIdGenerator::new();
+    for n in 1..=4 {
+        write(&node, &ids, n);
+    }
+    let applied = node.applied_index();
+    assert_eq!(
+        snapshot_through(&node),
+        None,
+        "only a snapshot gives any back"
+    );
+
+    let scratch = dir.path().join("scratch");
+    let taken = take_all_room(&engine, &scratch);
+    let held = PUT_OFF_GATE.hold();
+    refuse_a_write(&engine);
+    until("a build found no room", || PUT_OFF_GATE.reached() == 1).await;
+    assert_eq!(BUILD_GATE.reached(), 1, "one build so far");
+
+    give_room_back(&engine, &scratch, taken);
+    let asked = SNAPSHOTS_ASKED.load(Ordering::SeqCst);
+    let builders = BUILDERS_MADE.load(Ordering::SeqCst);
+    refuse_a_write(&engine);
+    until("another snapshot is asked for", || {
+        SNAPSHOTS_ASKED.load(Ordering::SeqCst) == asked + 1
+    })
+    .await;
+    requests_dealt_with(&node).await;
+    assert_eq!(
+        BUILDERS_MADE.load(Ordering::SeqCst),
+        builders,
+        "openraft ignores it while the build put off has not ended"
+    );
+
+    drop(held);
+
+    // No other write is refused.
+    let given_back = node
+        .raft()
+        .wait(Some(Duration::from_secs(10)))
+        .metrics(
+            |m| m.purged.is_some_and(|id| id.index + 1 >= applied),
+            "the log is given back",
+        )
+        .await;
+    assert!(given_back.is_ok(), "{:?}", seen(&node, &engine));
+    assert_eq!(sealed(&node), 0, "every sealed segment is gone");
+    assert_eq!(BUILD_GATE.reached(), 2, "one more build");
+    assert_eq!(node.applied_index(), applied, "nothing was committed");
+    assert_written(&engine, 1..=4);
+    node.shutdown().await.expect("shutdown");
+}
+
 /// Without room for a snapshot a refused write asks for one and no more
 /// until the next is refused: asking again at once would flush a full store
 /// over and over. Once there is room, one refused write gives the log back.
@@ -562,11 +667,14 @@ async fn a_refused_write_without_room_asks_for_one_snapshot() {
         .expect("the refusals are over");
 
     let before = *put_off.borrow_and_update();
+    let rested = seen(&node, &engine);
     refuse_a_write(&engine);
-    tokio::time::timeout(Duration::from_secs(10), put_off.changed())
-        .await
-        .expect("a snapshot is asked for")
-        .expect("the member runs");
+    let told = tokio::time::timeout(Duration::from_secs(10), put_off.changed()).await;
+    assert!(
+        matches!(told, Ok(Ok(()))),
+        "a snapshot is asked for and finds no room: at rest {rested:?}, now {:?}",
+        seen(&node, &engine)
+    );
     tokio::time::sleep(REST).await;
     assert_eq!(*put_off.borrow_and_update(), before + 1);
     assert_eq!(sealed(&node), kept, "nothing went");

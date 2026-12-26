@@ -2614,6 +2614,20 @@ impl BuildGate {
     }
 }
 
+/// Holds a snapshot build put off for lack of room after it has said so and
+/// before openraft hears that it ended, so a test can act in between.
+#[cfg(test)]
+pub(crate) static PUT_OFF_GATE: BuildGate = BuildGate {
+    state: std::sync::Mutex::new((false, 0)),
+    moved: std::sync::Condvar::new(),
+};
+
+/// Snapshot builders openraft was given: a request for a snapshot it takes
+/// makes one, a request it ignores makes none.
+#[cfg(test)]
+pub(crate) static BUILDERS_MADE: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
 /// Snapshot builds held at a [`BuildGate`]; dropped, it lets them go.
 #[cfg(test)]
 pub(crate) struct HeldBuilds(&'static BuildGate);
@@ -3593,6 +3607,8 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
+        #[cfg(test)]
+        BUILDERS_MADE.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
         // Mutex poisoning can only happen if another thread panicked
         // while holding the lock. In that case, the entire node is
         // in an unrecoverable state. Panicking here is acceptable.
@@ -3854,6 +3870,10 @@ impl RaftSnapshotBuilder<TypeConfig> for CoordinodeSnapshotBuilder {
             Err(refused) if refused.is_out_of_room() => {
                 tracing::warn!(%refused, "log compaction put off for lack of room");
                 self.snapshots_put_off.send_modify(|builds| *builds += 1);
+                #[cfg(test)]
+                tokio::task::spawn_blocking(|| PUT_OFF_GATE.pass())
+                    .await
+                    .map_err(|e| io::Error::other(format!("put-off gate: {e}")))?;
                 return Ok(Snapshot {
                     meta: SnapshotMeta {
                         last_log_id: None,
