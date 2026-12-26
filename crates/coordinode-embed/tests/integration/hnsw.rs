@@ -400,7 +400,10 @@ fn sq8_manual_calibration_integration() {
 // ── Vector MVCC Consistency Mode Integration Tests ───────────────────
 
 use coordinode_core::graph::types::VectorConsistencyMode;
+use coordinode_core::txn::read_concern::{ReadConcern, ReadConcernLevel};
 use coordinode_embed::Database;
+use coordinode_embed::db::CypherResult;
+use coordinode_query::executor::Row;
 
 /// SET vector_consistency session command + verify mode persists across queries.
 #[test]
@@ -2282,6 +2285,46 @@ fn forced_offload_cypher_e2e() {
 /// Probe vector every fixture below is queried with.
 const THRESHOLD_PROBE: [f32; 3] = [1.0, 0.0, 0.0];
 
+/// A store with the fixture's nodes and links.
+struct ThresholdFixture {
+    db: Database,
+    /// The source and the target of each link made. These `LIKES` have no
+    /// discriminator, so the two ends tell one from another; a relationship
+    /// has no id of its own.
+    links: Vec<(i64, i64)>,
+    /// When the last write committed: what a read must hold to see them all.
+    written: u64,
+}
+
+impl ThresholdFixture {
+    /// Run `query` in a view holding every write of the fixture. A read that
+    /// names no bound may answer from below a write still landing beside it,
+    /// as the index's worker storing a vector is, and so from before a commit
+    /// acknowledged since.
+    fn read(&mut self, query: &str) -> Vec<Row> {
+        run_holding(&mut self.db, query, self.written).rows
+    }
+}
+
+/// Run `statement`, a read or a write, in a view holding the commit at
+/// `after_ts`: what a write matches is read as any read is.
+fn run_holding(db: &mut Database, statement: &str, after_ts: u64) -> CypherResult {
+    let bounded = ReadConcern {
+        level: ReadConcernLevel::Majority,
+        after_ts: Some(after_ts),
+        ..ReadConcern::default()
+    };
+    db.execute_cypher_full(statement, None, None, Some(bounded), None)
+        .expect(statement)
+}
+
+/// The integer `row` holds in `column`.
+fn int_in(row: &Row, column: &str) -> i64 {
+    row.get(column)
+        .and_then(|value| value.as_int())
+        .unwrap_or_else(|| panic!("no integer '{column}' in {row:?}"))
+}
+
 /// Build the fixture: one `User` linked to `n_targets` `Doc` nodes at cosine
 /// similarity ≈ 0.8 to the probe, plus `n_decoys` unlinked `Doc` nodes at
 /// similarity ≥ 0.97. When `with_index` is set the HNSW index is created
@@ -2296,7 +2339,7 @@ fn threshold_filter_fixture(
     with_index: bool,
     n_decoys: usize,
     n_targets: usize,
-) -> Database {
+) -> ThresholdFixture {
     use coordinode_query::index::VectorIndexConfig;
 
     let mut db = Database::open(dir).expect("open");
@@ -2324,43 +2367,68 @@ fn threshold_filter_fixture(
         ))
         .expect("create decoy");
     }
+    let mut written = db.causal_receipt();
+    let mut links = Vec::with_capacity(n_targets);
     for i in 0..n_targets {
         // similarity ≈ 0.8: passes the 0.5 threshold, ranks below every decoy
         let z = (i as f32) * 0.001;
-        db.execute_cypher(&format!(
-            "CREATE (:Doc {{name: 'target{i}', embedding: [0.8, 0.6, {z}]}})"
-        ))
-        .expect("create target");
-        db.execute_cypher(&format!(
-            "MATCH (u:User {{name: 'reader'}}), (d:Doc {{name: 'target{i}'}}) \
-             CREATE (u)-[:LIKES]->(d)"
-        ))
-        .expect("link target");
+        let created = run_holding(
+            &mut db,
+            &format!(
+                "CREATE (d:Doc {{name: 'target{i}', embedding: [0.8, 0.6, {z}]}}) \
+                 RETURN id(d) AS d"
+            ),
+            written,
+        );
+        assert_eq!(created.rows.len(), 1, "target{i} is created once");
+        let target = int_in(&created.rows[0], "d");
+        let after = created.write_stats.commit_ts.expect("the target committed");
+
+        let linked = run_holding(
+            &mut db,
+            &format!(
+                "MATCH (u:User {{name: 'reader'}}), (d:Doc {{name: 'target{i}'}}) \
+                 CREATE (u)-[r:LIKES]->(d) \
+                 RETURN id(u) AS u, startNode(r) AS source, endNode(r) AS target"
+            ),
+            after,
+        );
+        assert_eq!(linked.rows.len(), 1, "target{i} is matched and linked once");
+        let link = &linked.rows[0];
+        let ends = (int_in(link, "source"), int_in(link, "target"));
+        assert_eq!(ends, (int_in(link, "u"), target), "the ends of link {i}");
+        links.push(ends);
+        written = linked.write_stats.commit_ts.expect("the link committed");
     }
-    db
+    ThresholdFixture { db, links, written }
 }
 
-/// Node ids of the `Doc` nodes the traversal binds — the candidate set the
-/// vector predicate is applied to.
-fn threshold_candidate_ids(db: &mut Database) -> std::collections::HashSet<u64> {
-    db.execute_cypher("MATCH (u:User)-[:LIKES]->(d:Doc) RETURN d")
-        .expect("candidate traversal")
+/// Node ids of the `Doc` nodes the traversal binds, the candidate set the
+/// vector predicate is applied to: one row for each link made, with its
+/// ends.
+fn threshold_candidate_ids(fixture: &mut ThresholdFixture) -> std::collections::HashSet<u64> {
+    let rows = fixture.read(
+        "MATCH (u:User)-[r:LIKES]->(d:Doc) \
+         RETURN startNode(r) AS source, endNode(r) AS target, d AS node",
+    );
+    let mut bound: Vec<(i64, i64)> = rows
         .iter()
-        .filter_map(|r| r.get("d"))
-        .filter_map(|v| v.as_int())
-        .map(|id| id as u64)
-        .collect()
+        .map(|row| (int_in(row, "source"), int_in(row, "target")))
+        .collect();
+    bound.sort_unstable();
+    let mut links = fixture.links.clone();
+    links.sort_unstable();
+    assert_eq!(bound, links, "a row for each link: (source, target)");
+    rows.iter().map(|row| int_in(row, "node") as u64).collect()
 }
 
 /// Names returned by the threshold query, sorted for comparison.
-fn threshold_query_names(db: &mut Database) -> Vec<String> {
-    let rows = db
-        .execute_cypher(
-            "MATCH (u:User)-[:LIKES]->(d:Doc) \
-             WHERE vector_similarity(d.embedding, [1.0, 0.0, 0.0]) > 0.5 \
-             RETURN d.name",
-        )
-        .expect("threshold query");
+fn threshold_query_names(fixture: &mut ThresholdFixture) -> Vec<String> {
+    let rows = fixture.read(
+        "MATCH (u:User)-[:LIKES]->(d:Doc) \
+         WHERE vector_similarity(d.embedding, [1.0, 0.0, 0.0]) > 0.5 \
+         RETURN d.name",
+    );
     let mut names: Vec<String> = rows
         .iter()
         .filter_map(|r| r.get("d.name"))
@@ -2413,7 +2481,7 @@ fn threshold_vector_filter_returns_same_rows_with_and_without_index() {
     // Precondition that makes a global top-k pre-filter lossy: not one
     // candidate appears in the window the executor would intersect against.
     let top_k: std::collections::HashSet<u64> = search(
-        indexed.vector_index_registry(),
+        indexed.db.vector_index_registry(),
         "Doc",
         "embedding",
         &THRESHOLD_PROBE,
@@ -2446,14 +2514,12 @@ fn threshold_vector_filter_is_exact_for_distance_below_bound() {
     const DECOYS: usize = 200;
     const TARGETS: usize = 10;
 
-    let query = |db: &mut Database| -> Vec<String> {
-        let rows = db
-            .execute_cypher(
-                "MATCH (u:User)-[:LIKES]->(d:Doc) \
-                 WHERE vector_distance(d.embedding, [1.0, 0.0, 0.0]) < 100.0 \
-                 RETURN d.name",
-            )
-            .expect("distance threshold query");
+    let query = |fixture: &mut ThresholdFixture| -> Vec<String> {
+        let rows = fixture.read(
+            "MATCH (u:User)-[:LIKES]->(d:Doc) \
+             WHERE vector_distance(d.embedding, [1.0, 0.0, 0.0]) < 100.0 \
+             RETURN d.name",
+        );
         let mut names: Vec<String> = rows
             .iter()
             .filter_map(|r| r.get("d.name"))
@@ -2491,15 +2557,13 @@ fn threshold_vector_filter_on_empty_candidate_set_is_empty() {
     let dir = tempfile::tempdir().expect("tempdir");
     // Decoys only: they are indexed and near the probe, but no edge binds them,
     // so the traversal produces no candidate row.
-    let mut db = threshold_filter_fixture(dir.path(), true, 20, 0);
+    let mut fixture = threshold_filter_fixture(dir.path(), true, 20, 0);
 
-    let rows = db
-        .execute_cypher(
-            "MATCH (u:User)-[:LIKES]->(d:Doc) \
-             WHERE vector_similarity(d.embedding, [1.0, 0.0, 0.0]) > 0.5 \
-             RETURN d.name",
-        )
-        .expect("query over an empty candidate set");
+    let rows = fixture.read(
+        "MATCH (u:User)-[:LIKES]->(d:Doc) \
+         WHERE vector_similarity(d.embedding, [1.0, 0.0, 0.0]) > 0.5 \
+         RETURN d.name",
+    );
     assert!(
         rows.is_empty(),
         "no candidate rows means no result rows, got {}",
