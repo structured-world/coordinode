@@ -1005,6 +1005,54 @@ fn a_change_of_the_catalog_is_followed_between_rounds_of_writes() {
     );
 }
 
+/// An index filled before its label had an identity takes no member: a write
+/// folded before the worker is told of the label is released and left out of
+/// the graph, which the record of what the graph is filled for tells. The
+/// nudge alone brings the write in, with nothing written after it.
+#[test]
+fn a_write_folded_before_its_label_is_followed_is_indexed_on_the_nudge() {
+    let (fx, oracle) = fixture_with_commits_in_flight();
+    let in_force = coordinode_query::index::membership::label_carriers(&fx.engine, "Item").unwrap();
+    assert!(in_force.is_some(), "the label is bound");
+    let (worker, nudge, coverage) = spawn_watched(&fx, 1024);
+    // The look at the catalog a worker starts with is over once a round is
+    // folded; the next one waits for the nudge.
+    fx.apply_at(oracle.next().as_raw(), vec![fx.put_item(1, 1.0)]);
+    assert_eq!(fx.await_indexed(1), 1);
+    eventually("the first round is released", || {
+        !coverage.delta(SHARD).contains(NodeId::from_raw(1))
+    });
+    fx.registry.record_built("Item", "embedding", None);
+
+    fx.apply_at(oracle.next().as_raw(), vec![fx.put_item(2, 2.0)]);
+    eventually("the write is released", || {
+        !coverage.delta(SHARD).contains(NodeId::from_raw(2))
+    });
+    assert!(
+        !fx.registry.holds("Item", "embedding", NodeId::from_raw(2)),
+        "the graph takes no member of a label it was filled without"
+    );
+    assert_eq!(
+        fx.registry.held("Item", "embedding"),
+        Some(Held::built(None)),
+        "and its record says so"
+    );
+
+    nudge.nudge();
+    eventually("the graph is filled for the label", || {
+        fx.registry.held("Item", "embedding") == Some(Held::built(in_force.clone()))
+            && fx
+                .registry
+                .health_snapshot("Item", "embedding")
+                .is_some_and(|health| health.is_ready())
+    });
+    assert!(
+        fx.registry.holds("Item", "embedding", NodeId::from_raw(2)),
+        "the write is in with no later one"
+    );
+    worker.shutdown();
+}
+
 /// The index follows a change, and the look that found it is spent. The queue
 /// then overflows and the index is rebuilt, for the facts in force alone: the
 /// change is followed again though the catalog did not move and nothing

@@ -25,16 +25,57 @@ fn open_db() -> (Database, tempfile::TempDir) {
     (db, dir)
 }
 
-/// Wait until the vector worker has folded every applied commit into the
-/// graph, for a test whose subject is the graph itself: a search does not
-/// wait, it answers the unfolded commits from the store exactly.
+/// Whether the vector worker has taken every applied commit. Says nothing of
+/// the graphs: a commit is taken as well when the graph's build is left to
+/// put it in, or when the graph was filled before its label had an identity
+/// and is yet to be filled anew.
+fn commits_taken(db: &Database) -> bool {
+    // The embedded database keeps its nodes on shard 1.
+    db.vector_index_registry().delta(1).is_empty()
+}
+
+/// The vector indexes whose graph is not whole for the interpretation of
+/// their label in force, with what each holds and its health.
+///
+/// What a graph is filled for is read before its health: a build puts the
+/// health back to rebuilding before it records what it fills the graph for,
+/// so an index ready after that record was seen is one whose build ended.
+fn unfilled(db: &Database) -> Vec<String> {
+    use coordinode_query::index::{membership::label_carriers, selection::Held};
+    let registry = db.vector_index_registry();
+    registry
+        .all_definitions()
+        .iter()
+        .filter_map(|def| {
+            let held = registry.held(&def.label, def.property());
+            let health = registry.health_snapshot(&def.label, def.property());
+            let in_force = label_carriers(db.engine(), &def.label).expect("carriers");
+            // An index without a record follows the interpretation in force.
+            let current = held
+                .as_ref()
+                .is_none_or(|held| *held == Held::built(in_force));
+            let whole = current && health.as_ref().is_some_and(|health| health.is_ready());
+            (!whole).then(|| format!("{def}: holds {held:?}, {health:?}"))
+        })
+        .collect()
+}
+
+/// Wait until every vector graph is whole and has every applied commit, for
+/// a test whose subject is the graph itself: a search does not need it, it
+/// answers what the graph lacks from the store exactly.
 fn await_folded(db: &Database) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    // The embedded database keeps its nodes on shard 1.
-    while !db.vector_index_registry().delta(1).is_empty() {
+    loop {
+        // The commits last: one a build was left to put in is taken before
+        // that build ends, one landing after it is folded by the worker.
+        let unfilled = unfilled(db);
+        let taken = commits_taken(db);
+        if unfilled.is_empty() && taken {
+            return;
+        }
         assert!(
             std::time::Instant::now() < deadline,
-            "the vector worker did not fold the applied commits within 120 s"
+            "within 120 s: every commit taken {taken}, graphs not whole {unfilled:?}"
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -68,12 +109,19 @@ impl HeldCoverage {
         }
     }
 
-    fn await_worker(&self) {
+    /// Wait until the graphs are whole and the real worker has folded every
+    /// commit: a build still running would leave out, or write over, what a
+    /// test plants.
+    fn await_worker(&self, db: &Database) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while !self.worker.delta(1).is_empty() {
+        loop {
+            let unfilled = unfilled(db);
+            if unfilled.is_empty() && self.worker.delta(1).is_empty() {
+                return;
+            }
             assert!(
                 std::time::Instant::now() < deadline,
-                "the worker never folded"
+                "the worker never folded; graphs not whole {unfilled:?}"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -155,7 +203,7 @@ fn an_index_search_answers_unfolded_writes_from_the_store() {
         .expect("delete");
     db.execute_cypher("CREATE (:Embed {name: 'fresh', vec: [0.9, 0.0, 0.0]})")
         .expect("create fresh");
-    held.await_worker();
+    held.await_worker(&db);
     db.vector_index_registry()
         .on_vectors_written(
             "Embed",
@@ -212,7 +260,7 @@ fn a_filtered_top_k_ranks_unfolded_writes_by_their_rows() {
         .expect("move");
     db.execute_cypher("CREATE (:Embed {name: 'fresh', kind: 'k', vec: [0.9, 0.0, 0.0]})")
         .expect("create fresh");
-    held.await_worker();
+    held.await_worker(&db);
     db.vector_index_registry()
         .on_vectors_written("Embed", "vec", vec![(moved, vec![1.0, 0.0, 0.0])])
         .unwrap();
@@ -365,6 +413,65 @@ fn a_change_followed_during_a_build_keeps_its_gained_nodes() {
     );
 }
 
+/// A node written while the index's build owns its writes: the worker takes
+/// the commit and leaves the node to the build, so no commit is owed while
+/// the graph still lacks it. The graph counts as whole only once the build
+/// has ended, and holds the node then; until then a search is refused at its
+/// bound, not answered without the node. Bug prevented: a test read the graph
+/// once no commit was owed and found it empty.
+#[test]
+fn a_taken_commit_is_not_in_the_graph_before_its_build_ends() {
+    use coordinode_query::index::vector_build::BEFORE_HAND_OVER;
+    let (mut db, _dir) = open_db();
+    db.execute_cypher("CREATE (:Embed {name: 'far', vec: [0.0, 1.0, 0.0]})")
+        .expect("the label's first node");
+    let (reached_tx, reached) = std::sync::mpsc::channel::<()>();
+    // Nothing is ever sent: the build goes on when `release` goes.
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    *BEFORE_HAND_OVER.lock() = Some(Box::new(move |_| {
+        reached_tx.send(()).expect("test waits");
+        assert!(released.recv().is_err());
+    }));
+    db.execute_cypher(r#"CREATE VECTOR INDEX l2_idx ON :Embed(vec) OPTIONS {metric: "l2"}"#)
+        .expect("create l2 index");
+    reached
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the build reaches its hand-over");
+
+    db.execute_cypher("CREATE (:Embed {name: 'near', vec: [1.0, 0.0, 0.0]})")
+        .expect("create near");
+    let near = embed_id(&mut db, "near");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !commits_taken(&db) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the worker never took the write"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        !db.vector_index_registry().holds("Embed", "vec", near),
+        "the build still owns the write"
+    );
+    assert_eq!(unfilled(&db).len(), 1, "the graph is not whole");
+    let refused = db
+        .execute_cypher(
+            "MATCH (n:Embed) WITH n, vector_distance(n.vec, [1.0, 0.0, 0.0]) AS d \
+             ORDER BY d LIMIT 1 RETURN n.name AS name /*+ vector_build_wait('0ms') */",
+        )
+        .expect_err("the index is building")
+        .to_string();
+    assert!(refused.contains("still building"), "{refused}");
+
+    drop(release);
+    await_folded(&db);
+    assert!(
+        db.vector_index_registry().holds("Embed", "vec", near),
+        "the whole graph holds the node"
+    );
+    assert_eq!(names(&nearest(&mut db, 2)), ["near", "far"]);
+}
+
 /// A take hook that holds a CREATE's backfill build before it takes its tap,
 /// until `released` is let go or the build is cancelled. The worker's own
 /// rebuild runs the same step on its thread: it passes, and the hook waits
@@ -469,7 +576,8 @@ fn a_build_not_yet_started_does_not_undo_the_rebuild_that_took_it_over() {
         loop {
             if take_reached.try_recv().is_ok() {
                 run("MATCH (n:Embed {name: 'near'}) SET n.vec = [1.0, 0.0, 0.1]");
-                await_folded(&db);
+                // The graph is not whole while this build is held.
+                wait("the worker never took the write", &|| commits_taken(&db));
                 break;
             }
             if db.vector_index_registry().running_builds().is_empty() {
@@ -910,7 +1018,7 @@ fn an_unknown_delta_ranks_from_the_store_alone() {
         .expect("move");
     db.execute_cypher("CREATE (:Embed {name: 'fresh', vec: [0.9, 0.0, 0.0]})")
         .expect("create fresh");
-    held.await_worker();
+    held.await_worker(&db);
     db.vector_index_registry()
         .on_vectors_written("Embed", "vec", vec![(moved, vec![1.0, 0.0, 0.0])])
         .unwrap();
@@ -937,7 +1045,7 @@ fn an_unknown_delta_ranks_each_view_by_its_own_rows() {
     for change in COMMITTED {
         db.execute_cypher(change).expect("commit");
     }
-    held.await_worker();
+    held.await_worker(&db);
     let unknown = coordinode_query::index::IndexDelta::Unknown;
     assert_eq!(db.vector_index_registry().delta(1), unknown);
     let own = db.begin_transaction().expect("begin after the commits");
