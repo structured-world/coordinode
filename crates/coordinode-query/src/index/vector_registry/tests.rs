@@ -939,6 +939,61 @@ fn the_first_vector_of_a_commit_binds_the_others() {
     );
 }
 
+/// `(label, property)` = Doc.embedding, partitioned into one, of `dimensions`
+/// under `metric`.
+fn one_partition_of(reg: &VectorIndexRegistry, id: u64, metric: VectorMetric, dimensions: u32) {
+    let mut def = hnsw(id, "emb", "Doc", "embedding");
+    let config = def.vector_config.as_mut().expect("a vector index");
+    config.metric = metric;
+    config.dimensions = dimensions;
+    reg.register_sharded(def, Arc::new(OnePartitionRouter));
+}
+
+/// A vector is held to the metric and the dimension of one registration, also
+/// when the index is replaced while the vector is judged. The zero vector of
+/// two components is one neither index takes: the cosine one for its metric,
+/// the one of three dimensions for its length. Judged by the dimension of the
+/// first and the metric of the second it would pass, and fix the dimension of
+/// a graph declared with another.
+#[test]
+fn a_vector_is_judged_by_one_registration_of_a_replaced_index() {
+    use coordinode_vector::hnsw::VectorDomainError;
+    type Bring = fn(&VectorIndexRegistry) -> Result<(), VectorDomainError>;
+    let ways: [(&str, Bring); 2] = [
+        ("checked before the commit", |reg| {
+            CommittedVectors::new(reg).check("Doc", "embedding", &[0.0, 0.0])
+        }),
+        ("inserted", |reg| {
+            reg.on_vector_written("Doc", NodeId::from_raw(1), "embedding", &[0.0, 0.0])
+                .map_err(|refused| refused.error)
+        }),
+    ];
+    for (way, bring) in ways {
+        let reg = Arc::new(VectorIndexRegistry::new());
+        one_partition_of(&reg, 1, VectorMetric::Cosine, 2);
+        let replaced = Arc::clone(&reg);
+        WHILE_ADMITTING.set(Some(Box::new(move || {
+            one_partition_of(&replaced, 2, VectorMetric::L2, 3);
+        })));
+        let judged = bring(&reg);
+        assert!(
+            matches!(
+                judged,
+                Err(VectorDomainError::ZeroVectorCosine
+                    | VectorDomainError::DimensionMismatch { left: 2, right: 3 })
+            ),
+            "{way}: one of the two indexes refuses it: {judged:?}"
+        );
+        assert!(!reg.holds("Doc", "embedding", NodeId::from_raw(1)), "{way}");
+        assert_eq!(
+            reg.on_vector_written("Doc", NodeId::from_raw(2), "embedding", &[0.0, 1.0, 0.0]),
+            Ok(()),
+            "{way}: the new index takes a vector of its dimension"
+        );
+        assert!(reg.holds("Doc", "embedding", NodeId::from_raw(2)), "{way}");
+    }
+}
+
 /// A write of an unevaluable vector inserts nothing, through the single and
 /// the partitioned index alike: a partitioned batch is checked whole before
 /// any partition is written.

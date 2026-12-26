@@ -85,6 +85,18 @@ thread_local! {
     /// thread, its signal in place and its graph not yet.
     static WHILE_REGISTERING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+
+    /// The step a test runs once while a vector is judged on this thread, the
+    /// index it is brought to looked up and the vector not checked yet.
+    static WHILE_ADMITTING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn while_admitting() {
+    if let Some(step) = WHILE_ADMITTING.take() {
+        step();
+    }
 }
 
 #[cfg(test)]
@@ -1693,6 +1705,8 @@ impl VectorIndexRegistry {
     fn admits(&self, label: &str, property: &str) -> Option<(VectorMetric, Option<usize>)> {
         let key = (label.to_string(), property.to_string());
         let declared = self.declared_dimension(&key);
+        #[cfg(test)]
+        while_admitting();
         {
             let sharded = self.sharded.read().unwrap_or_else(PoisonError::into_inner);
             if let Some(layout) = sharded.get(&key) {
@@ -1767,6 +1781,8 @@ impl VectorIndexRegistry {
         let key = (label.to_string(), property.to_string());
         // Before the graphs are locked, as a registration locks them.
         let declared = self.declared_dimension(&key);
+        #[cfg(test)]
+        while_admitting();
         {
             let sharded = self.sharded.read().unwrap_or_else(PoisonError::into_inner);
             if let Some(layout) = sharded.get(&key) {
