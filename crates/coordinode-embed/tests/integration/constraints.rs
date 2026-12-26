@@ -832,6 +832,30 @@ fn a_writer_in_flight_cannot_slip_past_activation() {
     expect_violation(db.execute_cypher("CREATE (u:User {name: 'after'})"));
 }
 
+/// Writing below a property makes a document of one that held nothing, which
+/// a type constraint of an auxiliary label refuses as one of the node's type
+/// does. Before, only the type's own were asked, and the document was
+/// committed.
+#[test]
+fn a_document_write_is_held_to_the_constraints_of_an_auxiliary_label() {
+    let (mut db, _dir) = open_db();
+    for setup in [
+        "CREATE LABEL Vip AUXILIARY",
+        "CREATE CONSTRAINT vip_note FOR (v:Vip) REQUIRE v.note IS :: STRING",
+        "CREATE (:User:Vip {name: 'a'}), (:User {name: 'b'})",
+    ] {
+        db.execute_cypher(setup)
+            .unwrap_or_else(|e| panic!("{setup}: {e}"));
+    }
+    expect_violation(db.execute_cypher("MATCH (u:User {name: 'a'}) SET u.note.host = 'x'"));
+    let kept = "MATCH (u:User) WHERE u.note IS NOT NULL RETURN count(u) AS c";
+    assert_eq!(count(&mut db, kept), 0);
+    // The same write of a node without the label is no one's to refuse.
+    db.execute_cypher("MATCH (u:User {name: 'b'}) SET u.note.host = 'x'")
+        .expect("no constraint covers it");
+    assert_eq!(count(&mut db, kept), 1);
+}
+
 // ── Validation lifecycle ─────────────────────────────────────────────
 
 /// An interrupted validation (a crash after the constraint was published and

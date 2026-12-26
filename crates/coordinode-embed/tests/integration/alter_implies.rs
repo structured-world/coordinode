@@ -2083,20 +2083,54 @@ fn a_refused_change_is_not_scanned_for_again() {
     assert!(err.contains(":Thing(emb)"), "{err}");
 }
 
-/// A carrier written after the index was prepared for the change, and which
-/// the index cannot take, refuses the change too and leaves the index as it
-/// was: its own members are not built again for a node that is none of them.
-/// Before, the write had every vector index of the store rebuilt.
+/// The statement was refused for a vector the index on `:Thing(emb)` cannot
+/// take, and not for anything else.
+fn assert_vector_refused<T: std::fmt::Debug>(
+    answered: Result<T, coordinode_embed::DatabaseError>,
+    what: &str,
+) {
+    match answered {
+        Err(coordinode_embed::DatabaseError::VectorRefused {
+            label, property, ..
+        }) => assert_eq!(
+            (label.as_str(), property.as_str()),
+            ("Thing", "emb"),
+            "{what}"
+        ),
+        other => panic!("{what}: {other:?}"),
+    }
+}
+
+/// Once a change is published, and until it is in force, a write of the type
+/// is held to the vector indexes of the labels the type would come to imply:
+/// one they cannot take is refused before it commits, whether it creates the
+/// node or changes the vector of a stored one, and so is the commit of a
+/// transaction that wrote it before the change was published. The change is
+/// not refused for any of them: it goes in force with the nodes written
+/// meanwhile that the index takes, served by the graph it was prepared in,
+/// which is not built again. Before, such a write was committed and refused
+/// the change.
 #[test]
-fn a_carrier_written_meanwhile_refuses_the_change_and_not_the_index() {
+fn a_write_under_a_change_is_held_to_the_vector_indexes_it_brings() {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     const SOON: std::time::Duration = std::time::Duration::from_secs(10);
 
     let dir = tempfile::tempdir().expect("tempdir");
     let mut db = things_of_two_dimensions(dir.path());
-    db.execute_cypher("CREATE (:Task {title: 'task', emb: [1.0, 0.0]})")
-        .expect("task");
+    // Large enough for a change of its vector to be stored as a delta.
+    db.execute_cypher(&format!(
+        "CREATE (:Task {{title: 'task', emb: [1.0, 0.0], pad: '{}'}})",
+        "x".repeat(8192)
+    ))
+    .expect("task");
     await_folded(&db);
+    let earlier = db.begin_transaction().expect("begin");
+    db.execute_in_transaction(
+        earlier,
+        "CREATE (:Task {title: 'earlier', emb: [1.0, 0.0, 0.0]})",
+        None,
+    )
+    .expect("no index of :Task says what it holds");
 
     let (go, going) = std::sync::mpsc::channel::<()>();
     *coordinode_query::index::lifecycle::AFTER_PROOF.lock() = Some(Box::new(move || {
@@ -2120,34 +2154,155 @@ fn a_carrier_written_meanwhile_refuses_the_change_and_not_the_index() {
         }
         *coordinode_query::index::vector_build::BEFORE_TAKE.lock() =
             Some(Box::new(move |_| rebuilds.store(true, SeqCst)));
-        run("CREATE (:Task {title: 'odd', emb: [1.0, 0.0, 0.0]})").expect("a task");
-        let second = run("CREATE (n:Thing {title: 'second', emb: [0.0, 2.0]}) RETURN id(n) AS id")
-            .expect("a thing");
+        for write in [
+            "CREATE (:Task {title: 'odd', emb: [1.0, 0.0, 0.0]})",
+            "MATCH (t:Task {title: 'task'}) SET t.emb = [1.0, 0.0, 0.0]",
+        ] {
+            assert_vector_refused(run(write), write);
+        }
+        let committed = db.commit_transaction(earlier).map(|_| ());
+        assert!(
+            matches!(
+                committed,
+                Err(coordinode_embed::DatabaseError::InvariantRefused { .. }
+                    | coordinode_embed::DatabaseError::TransactionConflict { .. })
+            ),
+            "written before the change was published: {committed:?}"
+        );
+        let second = run("CREATE (n:Task {title: 'second', emb: [1.0, 0.5]}) RETURN id(n) AS id")
+            .expect("a task the index takes");
         let Some(Value::Int(second)) = second.rows[0].get("id") else {
             panic!("id: {:?}", second.rows);
         };
         let second = coordinode_core::graph::node::NodeId::from_raw(*second as u64);
-        // Folded after the task or with it.
         let deadline = std::time::Instant::now() + SOON;
         while !registry.holds("Thing", "emb", second) {
             assert!(std::time::Instant::now() < deadline, "never indexed");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(!rebuilt.load(SeqCst), "the index was built again");
         go.send(()).expect("the certification is held");
         altering.join().expect("the ALTER thread")
     });
-    let err = altered
+    altered.expect("every stored task has a vector the index takes");
+    await_folded(&db);
+    await_vector_settled(&db, "gained");
+    assert!(!rebuilt.load(SeqCst), "the index was built again");
+    assert_eq!(count(&mut db, "MATCH (n:Task) RETURN n"), 2, "none refused");
+    assert_served_by_the_graph(&mut db, &["task", "second", "thing"]);
+}
+
+/// A write that stores a node's vector as a change of its record is held to
+/// the vector indexes of the labels its type implies, as one storing the
+/// whole record is. Before, only those of the type itself were asked, and
+/// the vector was committed for an index that could not take it.
+#[test]
+fn a_changed_vector_is_held_to_the_indexes_the_type_implies() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = things_of_two_dimensions(dir.path());
+    db.execute_cypher("ALTER NODE TYPE Task SET IMPLIES (Thing)")
+        .expect("a task is a thing");
+    await_vector_settled(&db, "gained");
+    // Large enough for a change of its vector to be stored as a delta.
+    db.execute_cypher(&format!(
+        "CREATE (:Task {{title: 'task', emb: [1.0, 0.0], pad: '{}'}})",
+        "x".repeat(8192)
+    ))
+    .expect("task");
+    await_indexed(&db, 2);
+
+    let write = "MATCH (t:Task) SET t.emb = [1.0, 0.0, 0.0]";
+    assert_vector_refused(db.execute_cypher(write), write);
+    assert_served_by_the_graph(&mut db, &["task", "thing"]);
+}
+
+/// A vector index refusing a change ends it at once, while a text index of
+/// the same label is still being prepared for it. Before, the change waited
+/// for the text index first and heard of the refusal only after it.
+#[test]
+fn a_refused_change_does_not_wait_for_a_text_index() {
+    use std::sync::mpsc::channel;
+    const SOON: std::time::Duration = std::time::Duration::from_secs(10);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = things_of_two_dimensions(dir.path());
+    db.execute_cypher("CREATE TEXT INDEX thing_text ON :Thing(title)")
+        .expect("text index");
+    db.execute_cypher("CREATE (:Task {title: 'task', emb: [1.0, 0.0, 0.0]})")
+        .expect("task");
+    await_folded(&db);
+
+    // The text index is held at its preparation until the ALTER answered,
+    // and the vector index meets the task once the change waits for one.
+    let (release, released) = channel::<()>();
+    *coordinode_embed::text_worker::WHILE_PREPARING.lock() = Some(Box::new(move || {
+        released.recv().unwrap_or_default();
+    }));
+    let (parked, waits) = channel::<()>();
+    *coordinode_query::index::selection::ON_HELD_WAIT.lock() =
+        Some(Box::new(move || parked.send(()).unwrap_or_default()));
+    *coordinode_embed::vector_worker::SCAN_FAILS.lock() = Some(Box::new(move || {
+        waits.recv_timeout(SOON).unwrap_or_default();
+        false
+    }));
+
+    let answered = db.execute_cypher("ALTER NODE TYPE Task SET IMPLIES (Thing)");
+    drop(release);
+    let err = answered
         .expect_err("the index cannot take the task")
         .to_string();
     assert!(
         err.contains(":Thing(emb)") && err.contains("dimensions differ: 3 and 2"),
         "{err}"
     );
+}
+
+/// A change waits for the search indexes of the labels it moves alone: one
+/// of another label is put in force while a change an index refused is still
+/// being certified. Before, it waited for that index as well, until the
+/// other change was withdrawn.
+#[test]
+fn a_change_does_not_wait_for_an_index_another_change_moves() {
+    use std::sync::mpsc::channel;
+    const SOON: std::time::Duration = std::time::Duration::from_secs(10);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = things_of_two_dimensions(dir.path());
+    for statement in [
+        "CREATE NODE TYPE Place WITH (title: STRING)",
+        "ALTER LABEL Place SET SCHEMA FLEXIBLE",
+        "CREATE NODE TYPE City WITH (title: STRING)",
+        "ALTER LABEL City SET SCHEMA FLEXIBLE",
+        r#"CREATE VECTOR INDEX place_emb ON :Place(emb) OPTIONS {metric: "l2", dimensions: 3}"#,
+        "CREATE (:City {title: 'city', emb: [1.0, 0.0, 0.0]})",
+        "CREATE (:Task {title: 'task', emb: [1.0, 0.0, 0.0]})",
+    ] {
+        db.execute_cypher(statement)
+            .unwrap_or_else(|e| panic!("{statement}: {e}"));
+    }
     await_folded(&db);
-    await_vector_settled(&db, "withdrawn");
-    assert_eq!(count(&mut db, "MATCH (n:Thing) RETURN n"), 2);
-    assert_served_by_the_graph(&mut db, &["thing", "second"]);
+
+    let (proved, held) = channel::<()>();
+    let (go, going) = channel::<()>();
+    *coordinode_query::index::lifecycle::AFTER_PROOF.lock() = Some(Box::new(move || {
+        proved.send(()).unwrap_or_default();
+        going.recv().unwrap_or_default();
+    }));
+    let options = coordinode_embed::db::StatementOptions::default();
+    let run = |query: &str| db.execute_cypher_shared_with(query, None, None, &options);
+
+    let (refused, changed) = std::thread::scope(|scope| {
+        let refusing = scope.spawn(|| run("ALTER NODE TYPE Task SET IMPLIES (Thing)"));
+        let proof = held.recv_timeout(SOON);
+        let changed = run("ALTER NODE TYPE City SET IMPLIES (Place)").map(|_| ());
+        drop(go);
+        proof.expect("the first change is held");
+        (refusing.join().expect("the ALTER thread"), changed)
+    });
+    changed.expect("it moves no index the other does");
+    let err = refused
+        .expect_err("the index cannot take the task")
+        .to_string();
+    assert!(err.contains(":Thing(emb)"), "{err}");
 }
 
 /// What publishing a change reads of the catalog and stages for it counts

@@ -2793,6 +2793,44 @@ fn a_write_the_vector_index_cannot_take_is_refused_before_it_commits() {
         .expect("stored without an index");
 }
 
+/// The vector index of an auxiliary label holds a changed vector to its
+/// dimension however the change is stored: with the whole record of a small
+/// node, or as a delta of a large one. Before, a delta was held to the
+/// indexes of the node's type alone, and committed the vector.
+#[test]
+fn a_changed_vector_is_held_to_the_index_of_an_auxiliary_label() {
+    let (mut db, _dir) = open_db();
+    for ddl in [
+        "CREATE LABEL Embed AUXILIARY",
+        r#"CREATE VECTOR INDEX aux_idx ON :Embed(vec) OPTIONS {metric: "l2", dimensions: 2}"#,
+    ] {
+        db.execute_cypher(ddl)
+            .unwrap_or_else(|e| panic!("{ddl}: {e}"));
+    }
+    for (name, padding) in [("small", 0), ("large", 8192)] {
+        db.execute_cypher(&format!(
+            "CREATE (:Item:Embed {{name: '{name}', vec: [1.0, 0.0], pad: '{}'}})",
+            "x".repeat(padding)
+        ))
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(
+            refused(db.execute_cypher(&format!(
+                "MATCH (n:Item {{name: '{name}'}}) SET n.vec = [1.0, 0.0, 0.0]"
+            ))),
+            VectorDomainError::DimensionMismatch { left: 3, right: 2 },
+            "{name}"
+        );
+        // A query of the index's dimension measures the vector it kept.
+        let rows = db
+            .execute_cypher(&format!(
+                "MATCH (n:Item {{name: '{name}'}}) \
+                 RETURN vector_distance(n.vec, [1.0, 0.0]) AS d"
+            ))
+            .expect("read back");
+        assert_eq!(rows[0].get("d"), Some(&Value::Float(0.0)), "{name}");
+    }
+}
+
 /// A vector parameter with a NaN or an infinity, or with no components, is
 /// refused as the statement starts, whatever the statement does with it and
 /// whether or not an index covers where it goes: nothing is read or written.
