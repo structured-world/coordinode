@@ -235,13 +235,19 @@ pub trait SchemaStore {
 
     /// The identity `name` is bound to, read through the transaction; when the
     /// name has no live binding there, the one the store holds now; `None`
-    /// when it has neither. Never allocates one.
+    /// when it has neither, or when the transaction dropped the label
+    /// itself. Never allocates one.
     ///
     /// The fallback is sound for any view: no record the view holds carries
     /// the name under another identity, since none was live there, and a
     /// write of this transaction that first used the label bound it outside
     /// the transaction, after its view was taken.
     fn label_id_txn(&self, txn: &mut Transaction, name: &str) -> StoreResult<Option<LabelId>>;
+
+    /// Whether the transaction itself declared or dropped the label `name`:
+    /// what the name is bound to is then the transaction's to say, not the
+    /// store's.
+    fn stages_label_binding(&self, txn: &Transaction, name: &str) -> bool;
 
     /// The identity `name` is bound to, allocating one in the transaction
     /// when it has none: for a catalog transaction declaring a label. Two
@@ -1289,6 +1295,30 @@ fn allocate_label_id_txn(
     Ok(id)
 }
 
+/// The identity of `name`, `bound` as `txn` sees it: that binding's when it is
+/// live, else the one the store holds now. A name the transaction dropped
+/// itself has none, though the store still shows the label being dropped.
+fn live_or_stored_id(
+    engine: &StorageEngine,
+    txn: &Transaction,
+    name: &str,
+    bound: Option<LabelBinding>,
+) -> StoreResult<Option<LabelId>> {
+    if let Some(id) = bound.and_then(|b| b.live_id()) {
+        return Ok(Some(id));
+    }
+    if stages_binding(txn, name) {
+        return Ok(None);
+    }
+    LocalSchemaStore::new(engine).label_id(name)
+}
+
+/// Whether `txn` itself staged what `name` is bound to.
+fn stages_binding(txn: &Transaction, name: &str) -> bool {
+    txn.buffered(Partition::Schema, &encode_label_current_revision_key(name))
+        .is_some()
+}
+
 /// Stage `schema` as the current definition of its label on `txn`: under
 /// the identity its name is bound to, or a new one when the name has none
 /// or was dropped.
@@ -1307,10 +1337,7 @@ fn stage_label_definition(
         Some(binding) => definition_txn(txn, &schema.name, binding)?,
         None => None,
     };
-    let live = match bound.and_then(|b| b.live_id()) {
-        Some(id) => Some(id),
-        None => LocalSchemaStore::new(engine).label_id(&schema.name)?,
-    };
+    let live = live_or_stored_id(engine, txn, &schema.name, bound)?;
     let id = match live {
         Some(id) => id,
         None => allocate_label_id_txn(engine, txn, &schema.name)?,
@@ -1904,6 +1931,15 @@ impl SchemaStore for LocalSchemaStore<'_> {
         name: &str,
     ) -> StoreResult<Option<LabelSchema>> {
         let pointer_key = encode_label_current_revision_key(name);
+        // What the transaction made of the label itself is what it changes
+        // next; the condition on the stored definition stands from its first
+        // change.
+        if txn.buffered(Partition::Schema, &pointer_key).is_some() {
+            return match binding_at_key(txn, name, &pointer_key)? {
+                Some(binding) => definition_txn(txn, name, binding),
+                None => Ok(None),
+            };
+        }
         // Every change of a label's schema writes its pointer. Its value and
         // version are of one write, the latest: a view would stay below a
         // commit in flight and give the definition before one already made.
@@ -2038,10 +2074,12 @@ impl SchemaStore for LocalSchemaStore<'_> {
     }
 
     fn label_id_txn(&self, txn: &mut Transaction, name: &str) -> StoreResult<Option<LabelId>> {
-        match binding_txn(txn, name)?.and_then(|b| b.live_id()) {
-            Some(id) => Ok(Some(id)),
-            None => self.label_id(name),
-        }
+        let bound = binding_txn(txn, name)?;
+        live_or_stored_id(self.engine, txn, name, bound)
+    }
+
+    fn stages_label_binding(&self, txn: &Transaction, name: &str) -> bool {
+        stages_binding(txn, name)
     }
 
     fn bind_label_txn(&self, txn: &mut Transaction, name: &str) -> StoreResult<LabelId> {

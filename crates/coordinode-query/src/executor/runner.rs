@@ -2212,7 +2212,16 @@ impl<'a> ExecutionContext<'a> {
     ///
     /// A catalog read failure, or the binding could not be published.
     pub fn bind_label(&mut self, name: &str) -> Result<LabelId, ExecutionError> {
+        use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
         if let Some(id) = self.label_id(name)? {
+            return Ok(id);
+        }
+        // Dropped by this transaction: the store still has the old identity
+        // under the name, and the new one is the transaction's own.
+        let store = LocalSchemaStore::new(self.engine);
+        if store.stages_label_binding(&self.txn, name) {
+            let id = store.bind_label_txn(&mut self.txn, name)?;
+            self.labels.learn_id(name, Some(id));
             return Ok(id);
         }
         let id = match self.name_registrar {
@@ -2225,7 +2234,7 @@ impl<'a> ExecutionContext<'a> {
                 })?,
             // An engine written without a proposal pipeline binds it directly,
             // deciding as the ordered application does.
-            None => coordinode_modality::LocalSchemaStore::new(self.engine).bind_label(name)?,
+            None => store.bind_label(name)?,
         };
         self.labels.learn_id(name, Some(id));
         Ok(id)
