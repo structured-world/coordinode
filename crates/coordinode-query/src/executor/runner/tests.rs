@@ -113,13 +113,25 @@ fn building_vector_index() -> (
         )
         .expect("open engine"),
     );
-    let def = crate::index::IndexDescriptor::hnsw(
+    let registry = crate::index::VectorIndexRegistry::new();
+    let def = doc_embedding(1, coordinode_core::graph::types::VectorMetric::Cosine);
+    assert!(registry.register_for_build(def, None).is_some());
+    (dir, oracle, engine, registry)
+}
+
+/// The definition of index `id` of `Doc.embedding` (default `block` policy)
+/// by `metric`.
+fn doc_embedding(
+    id: u64,
+    metric: coordinode_core::graph::types::VectorMetric,
+) -> crate::index::IndexDefinition {
+    crate::index::IndexDescriptor::hnsw(
         "emb",
         "Doc",
         "embedding",
         crate::index::VectorIndexConfig {
             dimensions: 3,
-            metric: coordinode_core::graph::types::VectorMetric::Cosine,
+            metric,
             m: 16,
             ef_construction: 200,
             quantization: coordinode_vector::hnsw::QuantizationCodec::None,
@@ -129,12 +141,9 @@ fn building_vector_index() -> (
         },
     )
     .bind(
-        crate::index::IndexId::from_raw(1),
-        crate::index::GenerationId::from_raw(1),
-    );
-    let registry = crate::index::VectorIndexRegistry::new();
-    assert!(registry.register_for_build(def, None).is_some());
-    (dir, oracle, engine, registry)
+        crate::index::IndexId::from_raw(id),
+        crate::index::GenerationId::from_raw(id),
+    )
 }
 
 fn vector_indexes<'a>(
@@ -377,6 +386,92 @@ fn a_read_judging_its_index_again_keeps_its_bound() {
         Some(Box::new(move || parked.send(()).unwrap_or_default()));
     judge().expect_err("nothing is left of the bound");
     assert!(waits.try_recv().is_err(), "the read waited afresh");
+}
+
+/// A read parked on an index being built goes by what takes that index's
+/// place: an index already built answers it, one of another metric leaves it
+/// to the nodes, and so does none at all. Nobody finishes the build it waited
+/// for, whose signal it went on reading until the whole bound had passed.
+#[test]
+fn a_blocked_reader_judges_what_replaced_the_index_it_waits_for() {
+    use coordinode_core::graph::types::VectorMetric;
+    type Replace = fn(&crate::index::VectorIndexRegistry);
+    // What the read is to search: the index in place, and whether it is
+    // ready; `None` when that one does not rank by the read's function.
+    let cases: [(&str, Replace, Option<Option<bool>>); 3] = [
+        (
+            "built",
+            |registry| registry.register(doc_embedding(2, VectorMetric::Cosine)),
+            Some(Some(true)),
+        ),
+        (
+            "another metric",
+            |registry| registry.register(doc_embedding(2, VectorMetric::L2)),
+            None,
+        ),
+        (
+            "dropped",
+            |registry| registry.unregister("Doc", "embedding"),
+            Some(None),
+        ),
+    ];
+    for (case, replace, expected) in cases {
+        let (_dir, _oracle, engine, registry) = building_vector_index();
+        let bound = std::time::Duration::from_secs(5);
+        let indexes = vector_indexes(&engine, &registry, bound);
+        let (parked, waits) = std::sync::mpsc::channel();
+        *crate::index::selection::ON_HELD_WAIT.lock() =
+            Some(Box::new(move || parked.send(()).unwrap_or_default()));
+
+        let judged = std::thread::scope(|scope| {
+            let reading = scope.spawn(|| {
+                judge_index(
+                    indexes,
+                    ("Doc", "embedding"),
+                    crate::index::vector_registry::Reader::Any,
+                    "vector_similarity",
+                    &unstopped(),
+                    &mut IndexReadWait::new(bound),
+                )
+            });
+            waits.recv_timeout(bound).expect("the read waits");
+            replace(&registry);
+            reading.join().expect("the read ends")
+        })
+        .unwrap_or_else(|e| panic!("{case}: waited for the index before: {e}"));
+
+        let ready = judged.map(|index| index.health().map(|state| state.is_ready()));
+        assert_eq!(ready, expected, "{case}");
+    }
+}
+
+/// The state of an index being built and the policy of a ready one that took
+/// its place since are not put together into a refusal: neither index is a
+/// reason for one, the first lets its readers wait and the second needs no
+/// waiting for.
+#[test]
+fn a_read_is_not_refused_by_the_policy_of_another_index() {
+    use coordinode_core::graph::types::VectorMetric;
+    let (_dir, _oracle, engine, registry) = building_vector_index();
+    let bound = std::time::Duration::from_secs(5);
+    let indexes = vector_indexes(&engine, &registry, bound);
+    let index = ("Doc", "embedding");
+    let mut judged = registry.serving(index.0, index.1);
+
+    let mut ready = doc_embedding(2, VectorMetric::Cosine);
+    ready.online_during_build = OnlineDuringBuild::Offline;
+    registry.register(ready);
+
+    gate_vector_index_read(
+        indexes,
+        index,
+        crate::index::vector_registry::Reader::Any,
+        &mut judged,
+        &unstopped(),
+        &mut IndexReadWait::new(bound),
+    )
+    .map(drop)
+    .expect("no index in place refuses the read");
 }
 
 /// A blocked reader waits as long as its caller allows and no longer: with no
