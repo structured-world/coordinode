@@ -102,13 +102,36 @@ pub(crate) fn check_stop(
 ///
 /// [`BackfillError::Commit`] for a failure reading again does not cure.
 pub(crate) fn landed(commit: Result<(), CommitError>) -> Result<bool, BackfillError> {
+    landing(commit).map(|landing| matches!(landing, Landing::Landed))
+}
+
+/// What the commit of a page came to, when reading it again cures a refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Landing {
+    /// It is committed.
+    Landed,
+    /// Another write refused it: one of a key it writes, landed or in flight,
+    /// or one of a row or definition it read, which stands above its view.
+    /// While a commit in flight keeps the next view below that write, the
+    /// page would be refused again.
+    LostToAWrite,
+    /// The leadership changed after its view was taken. No commit in flight
+    /// is the cause, so none is worth waiting for.
+    LeaderChanged,
+}
+
+/// [`Landing`] of the commit of a page.
+///
+/// # Errors
+///
+/// [`BackfillError::Commit`] for a failure reading again does not cure.
+pub(crate) fn landing(commit: Result<(), CommitError>) -> Result<Landing, BackfillError> {
     match commit {
-        Ok(()) => Ok(true),
-        Err(
-            CommitError::Conflict(_)
-            | CommitError::LeadershipChanged { .. }
-            | CommitError::RevisionMismatch { .. },
-        ) => Ok(false),
+        Ok(()) => Ok(Landing::Landed),
+        Err(CommitError::Conflict(_) | CommitError::RevisionMismatch { .. }) => {
+            Ok(Landing::LostToAWrite)
+        }
+        Err(CommitError::LeadershipChanged { .. }) => Ok(Landing::LeaderChanged),
         Err(e) => Err(BackfillError::Commit(e)),
     }
 }
@@ -536,13 +559,15 @@ impl<'a> Backfill<'a> {
         // The page's entries hold only if the rows they came from are still
         // the rows it read when the page commits.
         if !LocalNodeStore.condition_unchanged(txn, read)? {
-            return Ok(PageCommit::Refused);
+            return Ok(PageCommit::LostToAWrite);
         }
-        if landed(commit(txn))? {
-            return Ok(PageCommit::Landed);
-        }
+        let refused = match landing(commit(txn))? {
+            Landing::Landed => return Ok(PageCommit::Landed),
+            Landing::LostToAWrite => PageCommit::LostToAWrite,
+            Landing::LeaderChanged => PageCommit::LeaderChanged,
+        };
         if !self.bind_definition {
-            return Ok(PageCommit::Refused);
+            return Ok(refused);
         }
         // A conflict over the page's nodes, or a new version of the
         // definition, is read again; a definition that became another index
@@ -551,7 +576,7 @@ impl<'a> Backfill<'a> {
         match store.definition_versioned(index.id)? {
             Some((stored, version)) if index.same_except_parts(&stored) => {
                 Ok(if bound == Some(version) {
-                    PageCommit::Refused
+                    refused
                 } else {
                     PageCommit::DefinitionMoved
                 })
@@ -680,7 +705,11 @@ impl<'a> Backfill<'a> {
                     self.await_view_past(snapshot, scan, &mut lag_deadline)?;
                     continue;
                 }
-                PageCommit::Refused => {
+                PageCommit::LeaderChanged => {
+                    pace.conflicted()?;
+                    continue;
+                }
+                PageCommit::LostToAWrite => {
                     // Read again below the commit in flight that refused it,
                     // the page would be refused again at once.
                     drop(txn);
@@ -850,8 +879,11 @@ struct Compiled<'e> {
 enum PageCommit {
     /// Its entries are in the index.
     Landed,
-    /// A concurrent write refused it: the page is read again.
-    Refused,
+    /// Another write refused it ([`Landing::LostToAWrite`]): the page is read
+    /// again above the commits in flight its view stood below.
+    LostToAWrite,
+    /// The leadership changed: the page is read again at once.
+    LeaderChanged,
     /// The definition was written anew past the version the page's snapshot
     /// showed: the next page's snapshot is to reach it.
     DefinitionMoved,

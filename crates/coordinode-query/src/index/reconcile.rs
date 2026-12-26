@@ -32,7 +32,7 @@ use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::pending::NodeScan;
 use coordinode_storage::engine::transaction::{CommitError, Transaction};
 
-use super::build::{BackfillError, PagePace, check_stop, landed};
+use super::build::{BackfillError, Landing, PagePace, check_stop, landed, landing};
 use super::membership::CatalogMembership;
 use super::registry::{Carried, place_entry, record_lookup};
 
@@ -368,16 +368,26 @@ impl Reconcile<'_> {
                     continue;
                 }
             };
-            if !LocalNodeStore.condition_unchanged(&mut txn, &page.read)?
-                || !landed(commit(&mut txn))?
-            {
-                // Read again below the commit in flight that refused it, the
-                // page would be refused again at once.
-                drop(txn);
-                if !self.await_view_past(view, scan, &mut lag_deadline)? {
+            let landing = if LocalNodeStore.condition_unchanged(&mut txn, &page.read)? {
+                landing(commit(&mut txn))?
+            } else {
+                Landing::LostToAWrite
+            };
+            match landing {
+                Landing::Landed => {}
+                Landing::LeaderChanged => {
                     pace.conflicted()?;
+                    continue;
                 }
-                continue;
+                Landing::LostToAWrite => {
+                    // Read again below the commit in flight that refused it,
+                    // the page would be refused again at once.
+                    drop(txn);
+                    if !self.await_view_past(view, scan, &mut lag_deadline)? {
+                        pace.conflicted()?;
+                    }
+                    continue;
+                }
             }
             pace.committed();
             lag_deadline = None;
