@@ -3603,6 +3603,30 @@ fn inserts_with_the_wrong_dimension_are_rejected() {
     assert_eq!(index.len(), 10);
 }
 
+/// An index told its dimension refuses any other from its first vector on,
+/// on every insert path, and stays empty for the vectors it was declared for.
+#[test]
+fn a_declared_dimension_binds_the_first_vector() {
+    let mut index = super::HnswIndex::new(make_config(VectorMetric::L2));
+    index.declare_dimension(Some(3));
+    let refused = Err(AdmissionError {
+        id: 1,
+        error: VectorDomainError::DimensionMismatch { left: 2, right: 3 },
+    });
+    let narrow = vec![1.0, 2.0];
+    assert_eq!(index.insert(1, narrow.clone()), refused);
+    assert_eq!(
+        index.insert_shared(1, &narrow).map(drop),
+        refused,
+        "through a shared borrow"
+    );
+    assert_eq!(index.insert_batch(vec![(1, narrow.clone())]), refused);
+    assert_eq!(index.bulk_build(vec![(1, narrow)]), refused);
+    assert!(index.is_empty());
+    assert_eq!(index.insert(2, vec![1.0, 2.0, 3.0]), Ok(()));
+    assert_eq!(index.dimension(), Some(3));
+}
+
 /// A vector the metric cannot evaluate is refused on every insert path, and a
 /// query it cannot evaluate is refused on every search path, with the reason:
 /// non-finite components for every metric, a zero vector under cosine. A zero

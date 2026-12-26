@@ -1077,3 +1077,34 @@ fn a_stored_vector_the_index_cannot_take_fails_the_build() {
     assert!(reason.contains("node 2"), "{reason}");
     assert!(reason.contains("zero"), "{reason}");
 }
+
+/// A stored vector of another dimension than the index declares fails the
+/// build, whether the scan or the last fold meets it, and even as the first
+/// vector of the graph: taken, it would fix the graph at its own dimension,
+/// which then refuses every vector of the declared one.
+#[test]
+fn a_stored_vector_of_an_undeclared_dimension_fails_the_build() {
+    let narrow = |fx: &Fixture| {
+        let mut narrow = NodeRecord::new(fx.label("Doc"));
+        narrow.set(fx.field, Value::Vector(vec![1.0, 0.0]));
+        narrow
+    };
+    let refused = |fx: &Fixture, outcome: Result<BuildOutcome, String>| {
+        let reason = outcome.expect_err("the build must fail");
+        assert!(reason.contains("node 1"), "{reason}");
+        assert_eq!(fx.graph_len(), 0, "the graph took the vector");
+        assert!(!fx.health().snapshot().is_ready());
+    };
+
+    let scanned = fixture();
+    scanned.apply_record(0, 1, &narrow(&scanned));
+    let outcome = scanned.build_while(|_| {});
+    refused(&scanned, outcome);
+
+    let folded = fixture();
+    // Landed past the scan's snapshot, so the write tap alone delivers it.
+    let outcome = folded.build_doc_with_snapshot_held(|| {
+        folded.apply_record(0, 1, &narrow(&folded));
+    });
+    refused(&folded, outcome);
+}

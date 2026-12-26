@@ -225,6 +225,11 @@ impl ShardedLayout {
     }
 }
 
+/// The dimension `config` declares, if it declares one.
+fn declared_dimension(config: &crate::index::VectorIndexConfig) -> Option<usize> {
+    (config.dimensions > 0).then_some(config.dimensions as usize)
+}
+
 /// Refuse the first of `items` an index of `metric` cannot take: non-finite,
 /// empty, zero under cosine, or of a dimension other than `reference` (the
 /// declared one, else the one the index fixed, else the first item's).
@@ -813,6 +818,9 @@ impl VectorIndexRegistry {
             return None;
         };
         let mut hnsw = HnswIndex::new(self.hnsw_config_from(config, def.property()));
+        // A build inserts into the graph itself: over stored vectors of
+        // another dimension it must be refused, not take the first one's.
+        hnsw.declare_dimension(declared_dimension(config));
         // Bind the caller-resolved tier handle BEFORE the index is
         // moved into the registry so subsequent inserts persist f32
         // to disk. `None` keeps the index pure in-RAM
@@ -1017,8 +1025,9 @@ impl VectorIndexRegistry {
     /// Register an index with a pre-built HNSW graph (e.g. after rebuild).
     ///
     /// Uses interior mutability — safe to call via `&self`.
-    pub fn register_with_index(&self, def: IndexDefinition, hnsw: HnswIndex) {
+    pub fn register_with_index(&self, def: IndexDefinition, mut hnsw: HnswIndex) {
         hnsw.set_retired_bytes_budget(self.retired_bytes_budget());
+        hnsw.declare_dimension(def.vector_config.as_ref().and_then(declared_dimension));
         let key = (def.label.clone(), def.property().to_string());
         self.forget_selection(&key);
         self.indexes
@@ -1489,8 +1498,7 @@ impl VectorIndexRegistry {
             .get(key)?
             .vector_config
             .as_ref()
-            .map(|config| config.dimensions as usize)
-            .filter(|&dimensions| dimensions > 0)
+            .and_then(declared_dimension)
     }
 
     /// Check, without changing the index, that the index of `(label,
@@ -1595,25 +1603,18 @@ impl VectorIndexRegistry {
         items: Vec<(u64, Vec<f32>)>,
     ) -> Result<usize, AdmissionError> {
         let key = (label.to_string(), property.to_string());
-        let declared = self.declared_dimension(&key);
         {
             let sharded = self.sharded.read().unwrap_or_else(PoisonError::into_inner);
             if let Some(layout) = sharded.get(&key) {
+                let declared = self.declared_dimension(&key);
                 return Self::insert_batch_sharded(layout, declared, items);
             }
         }
         let Some(handle) = self.get(label, property) else {
             return Ok(0);
         };
-        if let Some(dim) = declared
-            && let Ok(graph) = handle.read()
-        {
-            admit_all(
-                graph.config().metric,
-                Some(dim),
-                items.iter().map(|(id, v)| (*id, v.as_slice())),
-            )?;
-        }
+        // The graph itself checks every vector against the dimension it was
+        // declared with, before it takes any.
         let count = items.len();
         insert_many(&handle, items)?;
         Ok(count)

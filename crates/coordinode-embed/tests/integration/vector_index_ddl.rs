@@ -2893,12 +2893,33 @@ fn a_build_over_unindexable_stored_data_goes_offline_with_the_reason() {
         .expect("stored before any index");
     db.execute_cypher(r#"CREATE VECTOR INDEX cos_idx ON :Embed(vec) OPTIONS {metric: "cosine"}"#)
         .expect("create cosine index");
+    let reason = offline_reason(&db);
+    assert!(reason.contains("zero"), "{reason}");
+}
+
+/// An index created over stored vectors of another dimension than it declares
+/// fails its build with the reason. It must not turn ready at the dimension it
+/// found: every write of the declared one would then be refused by the graph.
+#[test]
+fn a_build_over_stored_vectors_of_another_dimension_goes_offline() {
+    let (mut db, _dir) = open_db();
+    db.execute_cypher("CREATE (:Embed {name: 'narrow', vec: [1.0, 0.0]})")
+        .expect("stored before any index");
+    db.execute_cypher(
+        r#"CREATE VECTOR INDEX emb_idx ON :Embed(vec) OPTIONS {metric: "l2", dimensions: 3}"#,
+    )
+    .expect("create the index");
+    let reason = offline_reason(&db);
+    assert!(reason.contains("node "), "{reason}");
+}
+
+/// Why the build of the index on `:Embed(vec)` failed, once it has.
+fn offline_reason(db: &Database) -> String {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         match db.vector_index_registry().health_snapshot("Embed", "vec") {
             Some(coordinode_vector::health::IndexHealthState::Offline { reason }) => {
-                assert!(reason.contains("zero"), "{reason}");
-                break;
+                return reason.to_string();
             }
             Some(coordinode_vector::health::IndexHealthState::Ready { .. }) => {
                 panic!("a build that left a node out reported ready")

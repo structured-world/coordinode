@@ -427,6 +427,9 @@ pub struct HnswIndex {
     /// and quantized bytes on (re)calibration; reads through it power
     /// cross-shard rerank and application-side custom rerank.
     vector_tier: Option<crate::storage::VectorTierHandle>,
+    /// The dimension every vector must have, the first included; `None`
+    /// leaves it to the first one (see [`HnswIndex::declare_dimension`]).
+    declared_dimension: Option<usize>,
     /// Contiguous per-node RaBitQ code + scalar header, read by the cosine
     /// search fast path so a neighbour visit touches one stride-addressed
     /// block instead of the per-node `Vec` behind the node's code in the
@@ -982,6 +985,7 @@ impl HnswIndex {
             #[cfg(test)]
             blind_waves: std::sync::atomic::AtomicBool::new(false),
             vector_tier: None,
+            declared_dimension: None,
             rabitq_block: std::sync::OnceLock::new(),
             data_level0: std::sync::OnceLock::new(),
             wide_estimator: core::sync::atomic::AtomicBool::new(false),
@@ -1018,6 +1022,13 @@ impl HnswIndex {
     /// Pass `None` to disable (default state for in-memory tests).
     pub fn set_vector_tier(&mut self, tier: Option<crate::storage::VectorTierHandle>) {
         self.vector_tier = tier;
+    }
+
+    /// Take only vectors of `dimension` from now on, the first one included.
+    /// `None`, as an index starts, leaves it to the first vector indexed to
+    /// fix the dimension of the ones after it.
+    pub fn declare_dimension(&mut self, dimension: Option<usize>) {
+        self.declared_dimension = dimension;
     }
 
     /// Whether persistent vector tier is wired. Used by tests + by the
@@ -1315,14 +1326,21 @@ impl HnswIndex {
             .map(data_level0::DataLevel0Block::dim)
     }
 
+    /// The dimension a vector must have to be indexed: the declared one, else
+    /// the one the first indexed vector fixed, else none yet.
+    fn required_dimension(&self) -> Option<usize> {
+        self.declared_dimension.or_else(|| self.dimension())
+    }
+
     /// Check that node `id`'s `vector` can be indexed: finite and nonempty,
-    /// of the index's dimension once it has one, and nonzero under cosine.
+    /// of the index's dimension once it has one, declared or fixed by its
+    /// first vector, and nonzero under cosine.
     ///
     /// # Errors
     ///
     /// [`AdmissionError`] naming `id` and the reason.
     pub fn check(&self, id: u64, vector: &[f32]) -> Result<(), AdmissionError> {
-        self.check_against(id, vector, self.dimension())
+        self.check_against(id, vector, self.required_dimension())
     }
 
     fn check_against(
@@ -1347,9 +1365,7 @@ impl HnswIndex {
     /// empty index, the first item's.
     fn check_batch(&self, items: &[(u64, Vec<f32>)]) -> Result<(), AdmissionError> {
         let reference = self
-            .data_level0
-            .get()
-            .map(data_level0::DataLevel0Block::dim)
+            .required_dimension()
             .or_else(|| items.first().map(|(_, v)| v.len()));
         items
             .iter()
