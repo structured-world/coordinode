@@ -392,6 +392,77 @@ fn unknown(_: &StorageEngine) -> (EffectOwner, Footprint) {
     (EffectOwner::Shared, Footprint::Unknown)
 }
 
+/// A `:Task` node, and a change published for certification: `Task` comes to
+/// imply `Thing`.
+struct Proposed {
+    engine: StorageEngine,
+    oracle: std::sync::Arc<TimestampOracle>,
+    interner: FieldInterner,
+    operation: GenerationId,
+    _dir: tempfile::TempDir,
+}
+
+impl Proposed {
+    fn new() -> Self {
+        use coordinode_core::schema::definition::{LabelCandidate, LabelSchema};
+        use coordinode_modality::SchemaStore as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let oracle = std::sync::Arc::new(TimestampOracle::resume_from(Timestamp::from_raw(1)));
+        let engine = StorageEngine::open_with_oracle(&config(dir.path()), oracle.clone())
+            .expect("open engine");
+        let begin = || Transaction::begin(&engine, Some(&oracle), oracle.next());
+        let schemas = LocalSchemaStore::new(&engine);
+        let [thing, task] = ["Thing", "Task"].map(|l| schemas.bind_label(l).expect("bind label"));
+        let operation = GenerationId::from_raw(1_000);
+        let mut txn = begin();
+        LocalIndexStore::new(&engine)
+            .publish_label_lookup_txn(&mut txn, IndexDescriptor::label_lookup())
+            .expect("publish the lookup")
+            .expect("a lookup");
+        LocalNodeStore
+            .put(&mut txn, 1, NodeId::from_raw(1), &NodeRecord::new(task))
+            .expect("put");
+        commit(&mut txn).expect("commit the lookup and the task");
+        let mut schema = LabelSchema::new_node_id("Task");
+        schema.set_candidate(LabelCandidate {
+            properties: schema.properties.clone(),
+            mode: schema.mode,
+            implies: Some(vec!["Thing".into()]),
+            operation,
+        });
+        let mut txn = begin();
+        schemas
+            .publish_candidate_txn(&mut txn, &schema)
+            .expect("publish the candidate");
+        propose_parts_txn(&engine, &mut txn, operation, &[(thing, "Thing".into())])
+            .expect("propose the parts");
+        commit(&mut txn).expect("commit the candidate");
+        drop(txn);
+        Self {
+            engine,
+            oracle,
+            interner: FieldInterner::new(),
+            operation,
+            _dir: dir,
+        }
+    }
+
+    /// The placement of the change, waiting at most `lag_wait`.
+    fn placement(&self, lag_wait: std::time::Duration) -> Reconcile<'_> {
+        Reconcile {
+            engine: &self.engine,
+            oracle: Some(&self.oracle),
+            interner: &self.interner,
+            shard_id: 1,
+            operation: self.operation,
+            page: 16,
+            page_bytes: 1 << 20,
+            lag_wait,
+            stop: None,
+        }
+    }
+}
+
 /// A page of a change's placement refused because another commit in flight
 /// writes the postings it writes waits for that commit and is read again
 /// above it.
@@ -400,66 +471,24 @@ fn unknown(_: &StorageEngine) -> (EffectOwner, Footprint) {
 #[test]
 fn a_placement_waits_for_the_commit_in_flight_that_refuses_it() {
     use crate::index::held_commits::{waited_for, writing_the_same};
-    use coordinode_core::schema::definition::{LabelCandidate, LabelSchema};
-    use coordinode_modality::SchemaStore as _;
-    let dir = tempfile::tempdir().expect("tempdir");
-    let oracle = std::sync::Arc::new(TimestampOracle::resume_from(Timestamp::from_raw(1)));
-    let engine =
-        StorageEngine::open_with_oracle(&config(dir.path()), oracle.clone()).expect("open engine");
-    let begin = || Transaction::begin(&engine, Some(&oracle), oracle.next());
-    let schemas = LocalSchemaStore::new(&engine);
-    let [thing, task] = ["Thing", "Task"].map(|l| schemas.bind_label(l).expect("bind label"));
-    let operation = GenerationId::from_raw(1_000);
-    let mut txn = begin();
-    LocalIndexStore::new(&engine)
-        .publish_label_lookup_txn(&mut txn, IndexDescriptor::label_lookup())
-        .expect("publish the lookup")
-        .expect("a lookup");
-    LocalNodeStore
-        .put(&mut txn, 1, NodeId::from_raw(1), &NodeRecord::new(task))
-        .expect("put");
-    commit(&mut txn).expect("commit the lookup and the task");
-    let mut schema = LabelSchema::new_node_id("Task");
-    schema.set_candidate(LabelCandidate {
-        properties: schema.properties.clone(),
-        mode: schema.mode,
-        implies: Some(vec!["Thing".into()]),
-        operation,
-    });
-    let mut txn = begin();
-    schemas
-        .publish_candidate_txn(&mut txn, &schema)
-        .expect("publish the candidate");
-    propose_parts_txn(&engine, &mut txn, operation, &[(thing, "Thing".into())])
-        .expect("propose the parts");
-    commit(&mut txn).expect("commit the candidate");
-    let interner = FieldInterner::new();
+    let proposed = Proposed::new();
+    let (engine, oracle) = (&proposed.engine, &proposed.oracle);
     let held = parking_lot::Mutex::new(None);
     let mut attempts = 0;
 
     let (waited, placed) = std::thread::scope(|scope| {
         let place = scope.spawn(|| {
-            Reconcile {
-                engine: &engine,
-                oracle: Some(&oracle),
-                interner: &interner,
-                shard_id: 1,
-                operation,
-                page: 16,
-                page_bytes: 1 << 20,
-                lag_wait: std::time::Duration::from_secs(60),
-                stop: None,
-            }
-            .run(&mut |txn| {
+            let placement = proposed.placement(std::time::Duration::from_secs(60));
+            placement.run(&mut |txn| {
                 attempts += 1;
                 if attempts == 1 {
-                    let writer = writing_the_same(&engine, &oracle, txn);
+                    let writer = writing_the_same(engine, oracle, txn);
                     *held.lock() = Some(writer.expect("hold a commit in flight"));
                 }
                 commit(txn)
             })
         });
-        let waited = waited_for(&engine, || place.is_finished());
+        let waited = waited_for(engine, || place.is_finished());
         drop(held.lock().take());
         (waited, place.join().expect("the placement ends"))
     });
@@ -470,6 +499,40 @@ fn a_placement_waits_for_the_commit_in_flight_that_refuses_it() {
     );
     assert_eq!(placed.expect("placed"), 1);
     assert_eq!(attempts, 3);
+}
+
+/// A page of a change's placement refused because the leadership changed is
+/// read again at once, whatever commit keeps its view low.
+/// Bug prevented: a new leader's certification stood still for a write that
+/// had nothing to do with the refusal.
+#[test]
+fn a_placement_refused_by_a_new_leader_waits_for_no_commit() {
+    let proposed = Proposed::new();
+    let mut held = None;
+    let mut attempts = 0;
+
+    // The commit stays in flight: a placement waiting for it fails.
+    let placement = proposed.placement(std::time::Duration::from_millis(20));
+    let placed = placement.run(&mut |txn| {
+        attempts += 1;
+        match attempts {
+            1 => {
+                let other = crate::index::held_commits::writing_elsewhere(
+                    &proposed.engine,
+                    &proposed.oracle,
+                );
+                held = Some(other.expect("hold a commit in flight"));
+                Err(CommitError::LeadershipChanged { term: 2 })
+            }
+            // The page now reads below the commit in flight.
+            2 => Err(CommitError::LeadershipChanged { term: 3 }),
+            _ => commit(txn),
+        }
+    });
+
+    assert_eq!(placed.expect("placed beside the commit in flight"), 1);
+    assert_eq!(attempts, 3);
+    drop(held);
 }
 
 /// A fold whose view a commit in flight holds below the write of the

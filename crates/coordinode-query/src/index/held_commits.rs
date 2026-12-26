@@ -1,6 +1,7 @@
 //! Commits in flight for tests of the passes over stored rows.
 
 use coordinode_core::txn::timestamp::TimestampOracle;
+use coordinode_modality::LocalNodeStore;
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::pending::{Admission, Refusal};
 use coordinode_storage::engine::transaction::Transaction;
@@ -23,6 +24,24 @@ pub(crate) fn writing_the_same<'e>(
         .map(|(part, key)| (engine.tree_id(*part), key.clone()))
         .collect();
     assert!(!keys.is_empty(), "the page staged nothing");
+    engine
+        .pending_commits()
+        .admit_allocated(|| oracle.next().as_raw(), keys, Vec::new(), None)
+        .map(|(_, admission)| admission)
+}
+
+/// A commit in flight writing a key no page reads or writes, until dropped:
+/// every view taken meanwhile stays below it, and it refuses nobody.
+///
+/// # Errors
+///
+/// Another commit in flight writes that key.
+pub(crate) fn writing_elsewhere<'e>(
+    engine: &'e StorageEngine,
+    oracle: &TimestampOracle,
+) -> Result<Admission<'e>, Refusal> {
+    let [nodes, _] = LocalNodeStore::row_trees(engine);
+    let keys = vec![(nodes, b"elsewhere".to_vec())];
     engine
         .pending_commits()
         .admit_allocated(|| oracle.next().as_raw(), keys, Vec::new(), None)

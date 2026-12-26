@@ -225,6 +225,101 @@ fn a_page_refused_past_its_wait_fails_the_build() {
     assert!(lookup(&fx, &index, "alice@x").is_empty());
 }
 
+/// A page refused because the leadership changed is read again at once: a
+/// commit in flight that only keeps its view low did not refuse it.
+/// Bug prevented: every refusal waited for whatever was in flight, so a new
+/// leader's build stood still for a write that had nothing to do with it.
+#[test]
+fn a_page_refused_by_a_new_leader_waits_for_no_commit() {
+    let mut fx = fixture();
+    put_node(&mut fx, 1, "User", &email("alice@x"));
+    let index = bound(crate::index::IndexDescriptor::btree(
+        "user_email",
+        "User",
+        "email",
+    ));
+    let mut held = None;
+    let mut attempts = 0;
+
+    let built = Backfill {
+        // The commit stays in flight: a build waiting for it fails.
+        older_transactions_wait: std::time::Duration::from_millis(20),
+        ..backfill(&fx)
+    }
+    .run(&index, &mut |txn| {
+        attempts += 1;
+        match attempts {
+            1 => {
+                let other = crate::index::held_commits::writing_elsewhere(&fx.engine, &fx.oracle);
+                held = Some(other.expect("hold a commit in flight"));
+                Err(CommitError::LeadershipChanged { term: 2 })
+            }
+            // The page now reads below the commit in flight.
+            2 => Err(CommitError::LeadershipChanged { term: 3 }),
+            _ => commit(txn),
+        }
+    });
+
+    assert_eq!(built.expect("built beside the commit in flight"), 1);
+    assert_eq!(attempts, 3);
+    drop(held);
+    assert_eq!(lookup(&fx, &index, "alice@x"), vec![1]);
+}
+
+/// A page whose node was written above a commit in flight waits for that
+/// commit: every view below it shows the node as it was.
+/// Bug prevented: the page was read again at once, at the same old view,
+/// until its refusals ran out.
+#[test]
+fn a_page_waits_for_the_commit_its_changed_node_is_above() {
+    use crate::index::held_commits::{waited_for, writing_elsewhere};
+    let mut fx = fixture();
+    put_node(&mut fx, 1, "User", &email("alice@x"));
+    let index = bound(crate::index::IndexDescriptor::btree(
+        "user_email",
+        "User",
+        "email",
+    ));
+    let mut node = NodeRecord::new(label_id(&fx, "User"));
+    node.set(fx.interner.intern("email"), Value::String("bob@x".into()));
+    let held = parking_lot::Mutex::new(None);
+    let mut attempts = 0;
+    let mut first = None;
+
+    let (waited, built) = std::thread::scope(|scope| {
+        let build = scope.spawn(|| {
+            backfill(&fx).run(&index, &mut |txn| {
+                attempts += 1;
+                if attempts > 1 {
+                    return commit(txn);
+                }
+                let other = writing_elsewhere(&fx.engine, &fx.oracle);
+                *held.lock() = Some(other.expect("hold a commit in flight"));
+                let mut writer = Transaction::begin(&fx.engine, Some(&fx.oracle), fx.oracle.next());
+                LocalNodeStore
+                    .put(&mut writer, 1, NodeId::from_raw(1), &node)
+                    .expect("put");
+                commit(&mut writer).expect("the writer lands above it");
+                let refused = commit(txn);
+                first = Some(matches!(refused, Err(CommitError::RevisionMismatch { .. })));
+                refused
+            })
+        });
+        let waited = waited_for(&fx.engine, || build.is_finished());
+        drop(held.lock().take());
+        (waited, build.join().expect("the build ends"))
+    });
+
+    assert!(waited, "the build ended below the commit: {built:?}");
+    assert_eq!(built.expect("built"), 1);
+    assert_eq!(first, Some(true), "refused for the row it read");
+    // The page that saw the node unchanged, and the one above both commits:
+    // the one between them is refused before it is committed.
+    assert_eq!(attempts, 2);
+    assert!(lookup(&fx, &index, "alice@x").is_empty());
+    assert_eq!(lookup(&fx, &index, "bob@x"), vec![1]);
+}
+
 /// A page whose node writers keep changing, with no commit in flight to wait
 /// for, is refused a bounded number of times and then fails the build.
 #[test]
