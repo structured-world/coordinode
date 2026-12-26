@@ -950,6 +950,100 @@ fn saving_and_dropping_a_type_keeps_its_reverse_implications() {
     commit_identity(&mut txn).expect("implied by nothing");
 }
 
+/// The check of definitions about to be published reads each label as the
+/// attempt leaves it, its own staged definitions included, and under each
+/// outcome of a candidate: one operation's changes come into force together,
+/// two operations' apart. The commit then rests on every stored definition
+/// read, a label found without one included.
+#[test]
+fn a_published_cycle_is_told_from_what_the_attempt_sees_and_rests_on_it() {
+    use coordinode_core::index::identity::GenerationId;
+    use coordinode_core::schema::definition::LabelCandidate;
+    use coordinode_storage::engine::transaction::CommitError;
+
+    let becoming = |name: &str, implies: &[&str], operation, next: &[&str]| {
+        let mut schema = implying(name, implies, 1);
+        schema.set_candidate(LabelCandidate {
+            properties: schema.properties.clone(),
+            mode: schema.mode,
+            implies: Some(next.iter().map(ToString::to_string).collect()),
+            operation: GenerationId::from_raw(operation),
+        });
+        schema
+    };
+    let budget = QueryBudget::new(1 << 20);
+    // The path back to the published type `Task`, `Thing` stored or staged.
+    let path = |task: &LabelSchema, thing: &LabelSchema, staged: bool| {
+        let fx = open_engine();
+        let oracle = coordinode_core::txn::timestamp::TimestampOracle::new();
+        let store = LocalSchemaStore::new(&fx.engine);
+        if !staged {
+            store.save_label(thing).expect("save");
+        }
+        let mut txn = identity_txn(&fx.engine, &oracle);
+        store.publish_candidate_txn(&mut txn, task).expect("stage");
+        if staged {
+            store.publish_candidate_txn(&mut txn, thing).expect("stage");
+        }
+        let found = store
+            .published_implication_cycle_txn(&mut txn, &budget)
+            .expect("check");
+        found.map(|cycle| match cycle {
+            LabelDeclarationError::ImpliesItself { label, path } => (label, path),
+            other => unreachable!("not a cycle: {other}"),
+        })
+    };
+    let back = Some(("Task".to_string(), vec!["Thing".to_string()]));
+    let task = implying("Task", &["Thing"], 1);
+    let ending = becoming("Task", &["Thing"], 7, &[]);
+    for staged in [false, true] {
+        let closed = implying("Thing", &["Task"], 1);
+        assert_eq!(path(&task, &closed, staged), back, "staged: {staged}");
+        assert_eq!(path(&ending, &closed, staged), back, "staged: {staged}");
+        let open = implying("Thing", &["Root"], 1);
+        assert_eq!(path(&task, &open, staged), None, "staged: {staged}");
+        let starting = |operation| becoming("Thing", &[], operation, &["Task"]);
+        assert_eq!(path(&task, &starting(7), staged), back, "staged: {staged}");
+        assert_eq!(
+            path(&ending, &starting(7), staged),
+            None,
+            "one operation, staged: {staged}"
+        );
+        assert_eq!(
+            path(&ending, &starting(8), staged),
+            back,
+            "two operations, staged: {staged}"
+        );
+    }
+
+    // `Thing` changed, and `Root` defined, past the view the check read.
+    for (name, declared) in [
+        ("Thing", implying("Thing", &["Root", "Other"], 2)),
+        ("Root", implying("Root", &["Task"], 1)),
+    ] {
+        let fx = open_engine();
+        let oracle = coordinode_core::txn::timestamp::TimestampOracle::new();
+        let store = LocalSchemaStore::new(&fx.engine);
+        store
+            .save_label(&implying("Thing", &["Root"], 1))
+            .expect("save");
+        let mut txn = identity_txn(&fx.engine, &oracle);
+        store.publish_candidate_txn(&mut txn, &task).expect("stage");
+        let found = store
+            .published_implication_cycle_txn(&mut txn, &budget)
+            .expect("check");
+        assert_eq!(found, None, "{name}");
+        store.save_label(&declared).expect("declared meanwhile");
+        let refused = commit_identity(&mut txn);
+        assert!(
+            matches!(&refused, Err(CommitError::InvariantRefused { reason })
+                if reason.contains("SchemaRead")),
+            "{name}: {refused:?}"
+        );
+    }
+    assert_eq!(budget.memory_used(), 0, "all of it is given back");
+}
+
 /// The types reaching a label are found through every path and candidate,
 /// each once, as the view holds them; a type of no path to it is not, and a
 /// record that names no type is an error, not an absence.

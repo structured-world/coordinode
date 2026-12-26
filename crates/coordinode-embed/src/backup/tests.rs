@@ -3359,6 +3359,50 @@ fn a_dump_checked_past_the_memory_limit_leaves_the_target_as_it_was() {
     assert_eq!(node_count(&mut db), 1);
 }
 
+/// A type of a dump reaching more of the target's implications than the
+/// memory limit admits is not published: the refusal names the limit, the
+/// batch commits nothing, and the load, still recorded, finishes once the
+/// limit is raised.
+#[test]
+fn a_load_past_the_memory_limit_publishes_no_type_it_could_not_check() {
+    use coordinode_core::budget::BudgetStop;
+    use coordinode_core::schema::definition::LabelSchema;
+    const LIMIT: u64 = 64 << 10;
+    let source_dir = tempfile::tempdir().unwrap();
+    let mut source = Database::open(source_dir.path()).unwrap();
+    source
+        .execute_cypher("CREATE NODE TYPE Task IMPLIES (Thing) WITH (title: STRING)")
+        .unwrap();
+    let input = dump(&source, BackupFormat::Json);
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    let mut thing = LabelSchema::new_node_id("Thing");
+    thing.set_implies((0..500).map(|n| format!("Implied{n}")).collect());
+    db.define_label(thing).unwrap();
+    let limit = db.query_memory_limit();
+    db.set_query_memory_limit(LIMIT).unwrap();
+    let refused = db.restore(BackupFormat::Json, &input, &RestoreOptions::default());
+    assert!(
+        matches!(
+            &refused,
+            Err(restore::RestoreError::Budget(BudgetStop::Memory {
+                limit: LIMIT,
+                ..
+            }))
+        ),
+        "{refused:?}"
+    );
+    db.set_query_memory_limit(limit).unwrap();
+    assert!(!agreeing_schemas(&db, "refused").contains_key("Task"));
+    assert!(load_recorded(&db));
+
+    db.restore(BackupFormat::Json, &input, &RestoreOptions::default())
+        .unwrap();
+    assert_eq!(agreeing_schemas(&db, "loaded")["Task"].implies(), ["Thing"]);
+    assert!(!load_recorded(&db));
+}
+
 /// A node of a VALIDATED label keeps its properties, the declared and those
 /// it does not declare, through every format; the undeclared ones stay by
 /// name, and give a target that has the definition no field id.
