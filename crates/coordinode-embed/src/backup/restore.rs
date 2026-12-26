@@ -111,8 +111,9 @@ pub enum RestoreError {
     /// The load needs more memory at once than the database allows a
     /// statement. Met by the check of the input, it leaves the target as it
     /// was. Met later, by a label whose identity changes with many types
-    /// implying it, it leaves the load recorded and that label as it was: a
-    /// rerun of the same input under a higher limit finishes it.
+    /// implying it, or by a type that reaches many labels through `IMPLIES`,
+    /// it leaves the load recorded and that label or type as it was: a rerun
+    /// of the same input under a higher limit finishes it.
     #[error("the restore was stopped: {0}")]
     Budget(#[from] coordinode_core::budget::BudgetStop),
 
@@ -208,8 +209,9 @@ impl Default for RestoreOptions<'_> {
 /// What a restore writes into.
 pub(crate) struct RestoreTarget<'a> {
     pub(crate) engine: &'a StorageEngine,
-    /// Pays for what the check of a binary dump keeps of its catalog, and for
-    /// the implications a label takes along to another identity.
+    /// Pays for what the check of a binary dump keeps of its catalog, for the
+    /// implications a label takes along to another identity, and for the
+    /// search of a batch's types for a cycle of them.
     pub(crate) budget: &'a Arc<QueryBudget>,
     /// The clock the transactions a restore stages its writes in read at.
     pub(crate) oracle: &'a TimestampOracle,

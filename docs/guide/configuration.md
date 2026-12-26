@@ -1445,13 +1445,21 @@ type and every version of a temporal node under its own discriminator or
   write, running it again with the same file completes it. Once the interrupted
   restore may have written records, a different input is refused until then. A
   `binary` restore whose edges do not fit an edge type defined in between is
-  refused, still unfinished: change that definition and run it again. The same
-  holds for a node type or label of a `json` or `binary` dump that does not
-  agree with a definition the target has at the other end of an `IMPLIES`, or
-  would close a cycle of `IMPLIES` with the target's definitions: the two are
-  never in force together. With `--force`, merging a dump into a target
-  that defines both ends of one differently can meet this too: drop or change
-  the target's definition the error names.
+  refused, still unfinished: change that definition and run it again.
+- **A conflict over `IMPLIES` can stop a restore part way.** Records are
+  written in batches, each committed whole. Two refusals come before the
+  first of them, with nothing written: a `json` dump that declares a node
+  type, a label or an edge type differently from the target, and, without
+  `--force`, a `binary` dump whose schema is not the target's, unless the
+  target has none. Whether the dump's node types agree through `IMPLIES` with
+  the target's other definitions is checked by the batch that brings them: a
+  type that contradicts a definition at the other end, or would close a cycle
+  of `IMPLIES`, is refused with its whole batch, while the batches before it
+  stay. A `json` dump can meet this over a definition it does not bring, a
+  `binary` one over a definition made after its schema was checked, and with
+  `--force`, which skips that check, over any definition of the target. The
+  two are never in force together. Drop or change the target's definition the
+  error names, then run the restore again with the same input.
 - **A `json` or `binary` dump brings its schema.** Node types, edge types and
   indexes are those of the moment the data was read at, and are declared in the
   target with it. A target that already
@@ -1501,7 +1509,8 @@ lost another's: start the member once so it replays its log, stop it, and
 back up again. A member's store with `STORAGE COLUMNAR` tables is refused, as
 is one whose state at the closed cut was already collected. The rows of a
 dropped table count as one while they are on disk, which a member that crashed
-as the drop committed leaves them: create a table of that name and drop it.
+as the drop committed leaves them. Back up another member then: its copy does
+not hold them unless it crashed there too.
 
 - **The target must be empty.** Every configured directory must be absent or
   empty. A directory that holds a store, a group member's included, is refused

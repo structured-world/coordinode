@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::graph::types::{Value, VectorMetric};
+use crate::index::identity::GenerationId;
 use crate::schema::computed::ComputedSpec;
 use crate::schema::label_id::ImplicationState;
 
@@ -513,7 +514,7 @@ pub struct LabelCandidate {
     #[serde(default)]
     pub implies: Option<Vec<String>>,
     /// The certification operation proving it.
-    pub operation: crate::index::identity::GenerationId,
+    pub operation: GenerationId,
 }
 
 /// What a node constraint requires of the properties it names.
@@ -758,30 +759,6 @@ impl LabelSchema {
         implications
     }
 
-    /// Every label of [`Self::implications`] with when it is implied: `None`
-    /// for whatever becomes of the candidate, else the operation proving it
-    /// and whether the implication starts (`true`) or ends (`false`) with it.
-    pub fn implications_by_outcome(
-        &self,
-    ) -> impl Iterator<Item = (&str, Option<(crate::index::identity::GenerationId, bool)>)> {
-        let change = self
-            .candidate
-            .as_ref()
-            .and_then(|c| Some((c.operation, c.implies.as_ref()?)));
-        let in_force = self.implies.iter().map(move |label| {
-            let ends = change
-                .filter(|(_, next)| !next.contains(label))
-                .map(|(operation, _)| (operation, false));
-            (label.as_str(), ends)
-        });
-        let starting = change.into_iter().flat_map(|(operation, next)| {
-            next.iter()
-                .filter(|label| !self.implies.contains(label))
-                .map(move |label| (label.as_str(), Some((operation, true))))
-        });
-        in_force.chain(starting)
-    }
-
     /// This definition as it would be with its candidate in force: what a
     /// write must also satisfy while the candidate is proved. `None` without
     /// a candidate.
@@ -1013,8 +990,28 @@ impl LabelSchema {
         })
     }
 
+    /// What the definition encoded in `data` implies, in force and with its
+    /// candidate: every other field is skipped unread, nothing of it
+    /// allocated.
+    ///
+    /// # Errors
+    ///
+    /// The bytes are not an encoded definition.
+    pub fn implication_outcomes_from_msgpack(
+        data: &[u8],
+    ) -> Result<ImplicationOutcomes, rmp_serde::decode::Error> {
+        #[cfg(feature = "count-decodes")]
+        DEFINITIONS_DECODED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let view: ImplicationView = rmp_serde::from_slice(data)?;
+        Ok(ImplicationOutcomes {
+            in_force: view.implies,
+            candidate: view.candidate.map(|c| (c.operation, c.implies)),
+        })
+    }
+
     /// An upper bound of the heap bytes
-    /// [`Self::implication_facts_from_msgpack`] takes for the definition
+    /// [`Self::implication_facts_from_msgpack`] or
+    /// [`Self::implication_outcomes_from_msgpack`] takes for the definition
     /// encoded in `data`, read from the lengths of its implied names alone:
     /// nothing allocated, every other field skipped, so properties or
     /// constraints however large count for nothing.
@@ -1054,6 +1051,46 @@ pub struct ImplicationFacts {
     pub kind: LabelKind,
     /// The labels it implies, as declared.
     pub implies: Vec<String>,
+}
+
+/// The labels a definition implies under each outcome of its candidate, as
+/// [`LabelSchema::implication_outcomes_from_msgpack`] reads them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImplicationOutcomes {
+    in_force: Vec<String>,
+    /// The operation proving the candidate, and what the candidate implies
+    /// instead, unless it leaves that as it is.
+    candidate: Option<(GenerationId, Option<Vec<String>>)>,
+}
+
+impl ImplicationOutcomes {
+    /// Whether the definition carries a candidate being proved.
+    #[must_use]
+    pub fn has_candidate(&self) -> bool {
+        self.candidate.is_some()
+    }
+
+    /// Every label implied under some outcome with when it is: `None` for
+    /// whatever becomes of the candidate, else the operation proving it and
+    /// whether the implication starts (`true`) or ends (`false`) with it.
+    pub fn by_outcome(&self) -> impl Iterator<Item = (&str, Option<(GenerationId, bool)>)> {
+        let change = self
+            .candidate
+            .as_ref()
+            .and_then(|(operation, next)| Some((*operation, next.as_ref()?)));
+        let in_force = self.in_force.iter().map(move |label| {
+            let ends = change
+                .filter(|(_, next)| !next.contains(label))
+                .map(|(operation, _)| (operation, false));
+            (label.as_str(), ends)
+        });
+        let starting = change.into_iter().flat_map(|(operation, next)| {
+            next.iter()
+                .filter(|label| !self.in_force.contains(label))
+                .map(move |label| (label.as_str(), Some((operation, true))))
+        });
+        in_force.chain(starting)
+    }
 }
 
 /// [`LabelSchema`] as encoded, every field but the implication's skipped.
@@ -1198,8 +1235,7 @@ struct CandidateView {
     _mode: serde::de::IgnoredAny,
     #[serde(default)]
     implies: Option<Vec<String>>,
-    #[serde(rename = "operation")]
-    _operation: serde::de::IgnoredAny,
+    operation: GenerationId,
 }
 
 /// Placement policy for edges relative to their endpoint nodes.

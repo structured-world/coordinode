@@ -989,8 +989,12 @@ impl<'a> LocalSchemaStore<'a> {
                 published.push(label.clone());
             }
         }
-        implication_cycle(published.iter().map(String::as_str), budget, |name| {
-            self.load_label_txn(txn, name)
+        // What the answer in hand holds: the one before it is let go by the
+        // time the next is asked for.
+        let mut read = budget.empty_charge();
+        implication_cycle(published.iter().map(String::as_str), budget, move |name| {
+            read.shrink(read.bytes());
+            implication_outcomes_txn(txn, name, &mut read)
         })
     }
 
@@ -1116,6 +1120,66 @@ fn binding_at_key(
     txn.read_with(Partition::Schema, key, |bytes| {
         bytes.map(|bytes| decode_binding(name, bytes)).transpose()
     })?
+}
+
+/// Where the definition of label `name` that `txn` sees is stored, its
+/// revision, and whether the attempt staged the binding naming it itself;
+/// `None` when the label has no definition. The attempt's commit depends on
+/// what it read from the store.
+fn declared_body_txn(
+    txn: &mut Transaction,
+    name: &str,
+) -> StoreResult<Option<(Vec<u8>, u64, bool)>> {
+    let pointer_key = encode_label_current_revision_key(name);
+    // A schema this attempt staged itself is covered by its own
+    // activation; one it read from the store is what its writes are
+    // validated under, and has to still be there when they land.
+    // A binding this attempt allocated itself conflicts with any other
+    // writer of it, a declaration included.
+    let own_pointer = txn.buffered(Partition::Schema, &pointer_key).is_some();
+    let binding = binding_at_key(txn, name, &pointer_key)?;
+    let revision = binding.map_or(0, |b| b.declared_revision());
+    let Some(binding) = binding.filter(|_| revision != 0) else {
+        if !own_pointer {
+            txn.note_label_schema_read(name, 0);
+        }
+        return Ok(None);
+    };
+    let schema_key = encode_label_schema_key(binding.id, revision);
+    if !own_pointer && txn.buffered(Partition::Schema, &schema_key).is_none() {
+        txn.note_label_schema_read(name, revision);
+    }
+    Ok(Some((schema_key, revision, own_pointer)))
+}
+
+/// What label `name` implies as `txn` sees it, under each outcome of its
+/// candidate, with the dependences of [`SchemaStore::load_label_txn`]. Read
+/// where the stored definition is held: only the implied names are taken out
+/// of it, and `charge` pays for them before they are.
+fn implication_outcomes_txn(
+    txn: &mut Transaction,
+    name: &str,
+    charge: &mut coordinode_core::budget::MemoryCharge<'_>,
+) -> StoreResult<Option<coordinode_core::schema::definition::ImplicationOutcomes>> {
+    let Some((schema_key, revision, own_pointer)) = declared_body_txn(txn, name)? else {
+        return Ok(None);
+    };
+    let decode_error = |e: rmp_serde::decode::Error| StoreError::Decode {
+        kind: "label schema",
+        message: format!("decode failed for '{name}' rev {revision}: {e}"),
+    };
+    let implications = txn.read_with(Partition::Schema, &schema_key, |body| {
+        let body = body.ok_or_else(|| missing_revision(name, revision))?;
+        let bound = LabelSchema::implication_facts_bound(body).map_err(decode_error)?;
+        charge.grow(bound as u64)?;
+        LabelSchema::implication_outcomes_from_msgpack(body).map_err(decode_error)
+    })??;
+    // As for the whole definition: a write under a candidate being proved is
+    // held to it as well.
+    if !own_pointer && implications.has_candidate() {
+        txn.note_label_candidate_read(name, revision);
+    }
+    Ok(Some(implications))
 }
 
 /// Allocate a new identity for `name` on `txn`, a catalog transaction: the
@@ -1734,25 +1798,9 @@ impl SchemaStore for LocalSchemaStore<'_> {
         txn: &mut Transaction,
         name: &str,
     ) -> StoreResult<Option<LabelSchema>> {
-        let pointer_key = encode_label_current_revision_key(name);
-        // A schema this attempt staged itself is covered by its own
-        // activation; one it read from the store is what its writes are
-        // validated under, and has to still be there when they land.
-        // A binding this attempt allocated itself conflicts with any other
-        // writer of it, a declaration included.
-        let own_pointer = txn.buffered(Partition::Schema, &pointer_key).is_some();
-        let binding = binding_at_key(txn, name, &pointer_key)?;
-        let revision = binding.map_or(0, |b| b.declared_revision());
-        let Some(binding) = binding.filter(|_| revision != 0) else {
-            if !own_pointer {
-                txn.note_label_schema_read(name, 0);
-            }
+        let Some((schema_key, revision, own_pointer)) = declared_body_txn(txn, name)? else {
             return Ok(None);
         };
-        let schema_key = encode_label_schema_key(binding.id, revision);
-        if !own_pointer && txn.buffered(Partition::Schema, &schema_key).is_none() {
-            txn.note_label_schema_read(name, revision);
-        }
         let Some(schema_bytes) = txn.get(Partition::Schema, &schema_key)? else {
             return Err(missing_revision(name, revision));
         };

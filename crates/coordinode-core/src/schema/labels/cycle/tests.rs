@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 
 use super::*;
-use crate::schema::definition::LabelCandidate;
+use crate::schema::definition::{LabelCandidate, LabelSchema};
 
 fn of(name: &str, implies: &[&str]) -> LabelSchema {
     let mut schema = LabelSchema::new_node_id(name);
@@ -34,7 +34,11 @@ fn cycle_of(
     let read = RefCell::new(Vec::new());
     let found = implication_cycle(asked.iter().copied(), budget, |name| {
         read.borrow_mut().push(name.to_string());
-        Ok(schemas.iter().find(|schema| schema.name == name).cloned())
+        // As a store holds them.
+        let stored = schemas.iter().find(|schema| schema.name == name);
+        Ok(stored.map(|schema| {
+            LabelSchema::implication_outcomes_from_msgpack(&schema.to_msgpack().unwrap()).unwrap()
+        }))
     });
     let mut read = read.into_inner();
     read.sort_unstable();

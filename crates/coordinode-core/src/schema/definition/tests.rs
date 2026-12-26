@@ -1040,6 +1040,50 @@ fn the_implication_facts_read_alone_match_the_full_definition() {
     }
 }
 
+/// What a definition implies under each outcome of its candidate is read from
+/// its encoding alone: an implication the candidate keeps has no condition,
+/// one it ends or starts names its operation, and a candidate that leaves
+/// the implications as they are is told from no candidate.
+#[test]
+fn the_implications_under_each_outcome_are_read_alone() {
+    let operation = crate::index::identity::GenerationId::from_raw(4);
+    let read = |candidate: Option<Option<&[&str]>>| {
+        let mut schema = LabelSchema::new_node_id("Goal");
+        schema.add_property(PropertyDef::new("title", PropertyType::String));
+        schema.set_implies(vec!["Old".into(), "Thing".into()]);
+        if let Some(implies) = candidate {
+            schema.set_candidate(super::LabelCandidate {
+                properties: schema.properties.clone(),
+                mode: schema.mode,
+                implies: implies.map(|names| names.iter().map(ToString::to_string).collect()),
+                operation,
+            });
+        }
+        let bytes = schema.to_msgpack().expect("encode");
+        let outcomes = LabelSchema::implication_outcomes_from_msgpack(&bytes).expect("outcomes");
+        let implied: Vec<_> = outcomes
+            .by_outcome()
+            .map(|(label, when)| (label.to_string(), when))
+            .collect();
+        (outcomes.has_candidate(), implied)
+    };
+    let kept = vec![("Old".to_string(), None), ("Thing".to_string(), None)];
+    assert_eq!(read(None), (false, kept.clone()));
+    assert_eq!(read(Some(None)), (true, kept));
+    assert_eq!(
+        read(Some(Some(&["New", "Thing"]))),
+        (
+            true,
+            vec![
+                ("Old".to_string(), Some((operation, false))),
+                ("Thing".to_string(), None),
+                ("New".to_string(), Some((operation, true))),
+            ]
+        )
+    );
+    LabelSchema::implication_outcomes_from_msgpack(b"\x01").expect_err("no definition");
+}
+
 /// The kinds tell apart what each one checks: presence, per-node checking
 /// and index ownership.
 #[test]

@@ -18,7 +18,7 @@ use smallvec::SmallVec;
 use super::LabelDeclarationError;
 use crate::budget::{BatchedWork, BudgetStop, QueryBudget};
 use crate::index::identity::GenerationId;
-use crate::schema::definition::LabelSchema;
+use crate::schema::definition::ImplicationOutcomes;
 
 /// Whether an operation's candidates came into force.
 type Outcome = (GenerationId, bool);
@@ -34,9 +34,11 @@ const GROWTH: usize = 4;
 /// candidates on the way, as the error refusing its definition; `None` when
 /// none does under any. Candidates of one operation come into force together,
 /// so an implication one of them ends is never beside one another of them
-/// starts; those of different operations are independent. `schema_of` answers
-/// for `labels` and each label they reach, asked once for each, `None` for
-/// one without a definition.
+/// starts; those of different operations are independent. `implied_by` tells
+/// what `labels` and each label they reach imply, asked once for each, `None`
+/// for one without a definition. An answer is let go before the next is asked
+/// for, and `implied_by` after the last; what an answer holds is its own to
+/// pay for.
 ///
 /// The search grows with the labels and implications reached, and with the
 /// combinations of outcomes only of operations that both start and end
@@ -45,14 +47,14 @@ const GROWTH: usize = 4;
 ///
 /// # Errors
 ///
-/// `schema_of`'s own, or what `budget` refused.
+/// `implied_by`'s own, or what `budget` refused.
 pub fn implication_cycle<'l, E: From<BudgetStop>>(
     labels: impl IntoIterator<Item = &'l str>,
     budget: &QueryBudget,
-    schema_of: impl FnMut(&str) -> Result<Option<LabelSchema>, E>,
+    implied_by: impl FnMut(&str) -> Result<Option<ImplicationOutcomes>, E>,
 ) -> Result<Option<LabelDeclarationError>, E> {
     let mut work = BatchedWork::new(budget);
-    let (graph, asked) = Graph::reached(labels, &mut work, schema_of)?;
+    let (graph, asked) = Graph::reached(labels, &mut work, implied_by)?;
     let component = graph.components(&mut work)?;
     let contradictory = graph.contradictory(&component, &mut work)?;
     for label in 0..asked {
@@ -119,7 +121,7 @@ impl Graph {
     fn reached<'l, E: From<BudgetStop>>(
         labels: impl IntoIterator<Item = &'l str>,
         work: &mut BatchedWork<'_>,
-        mut schema_of: impl FnMut(&str) -> Result<Option<LabelSchema>, E>,
+        mut implied_by: impl FnMut(&str) -> Result<Option<ImplicationOutcomes>, E>,
     ) -> Result<(Self, usize), E> {
         let mut numbers: FxHashMap<String, usize> = FxHashMap::default();
         let mut graph = Self {
@@ -133,8 +135,11 @@ impl Graph {
         let asked = graph.names.len();
         // Each label met is read once, in the order it was met.
         while let Some(label) = graph.names.get(graph.starts.len() - 1) {
-            let schema = schema_of(label)?;
-            for (implied, when) in schema.iter().flat_map(LabelSchema::implications_by_outcome) {
+            let implications = implied_by(label)?;
+            for (implied, when) in implications
+                .iter()
+                .flat_map(ImplicationOutcomes::by_outcome)
+            {
                 work.add(1)?;
                 let to = graph.number(implied, &mut numbers, work)?;
                 work.reserve(bytes(GROWTH, size_of::<Implication>()))?;
