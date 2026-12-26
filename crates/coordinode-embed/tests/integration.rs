@@ -46,6 +46,7 @@ mod integration {
     mod label_kinds;
     mod label_lookup;
     mod map_property;
+    mod merge_rows;
     mod merge_stress;
     mod multi_endpoint;
     mod multi_label;

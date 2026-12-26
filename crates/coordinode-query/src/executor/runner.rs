@@ -7841,7 +7841,8 @@ fn join_product(
     right: &LogicalOp,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
-    if is_relationship_merge(right) || matches!(right, LogicalOp::Upsert { .. }) {
+    // What they find or make is for the one row, and so is what they set.
+    if matches!(right, LogicalOp::Merge { .. } | LogicalOp::Upsert { .. }) {
         return join_per_left_row(left_rows, right, None, ctx);
     }
     if !right_has_correlated_filter(right) {
@@ -17856,7 +17857,7 @@ fn execute_merge(
     }
 
     // Generic path: NodeScan (node-only MERGE) — find or create a single node.
-    let matches = execute_op(pattern, ctx)?;
+    let matches = matches_beside_row(pattern, &mut paid, ctx)?;
 
     if !matches.is_empty() {
         // Pattern found — apply ON MATCH SET items
@@ -17947,17 +17948,6 @@ fn execute_mergemany_standalone(
     }
 
     Ok(all_rows)
-}
-
-/// Returns true if op is a `Merge` whose inner pattern is (or wraps) a `Traverse`.
-///
-/// Used by `CartesianProduct` to detect `MATCH (a), (b) MERGE (a)-[r:T]->(b)` patterns
-/// that need correlated per-left-row execution so the Merge can access bound variables.
-fn is_relationship_merge(op: &LogicalOp) -> bool {
-    match op {
-        LogicalOp::Merge { pattern, .. } => as_traverse_op(pattern).is_some(),
-        _ => false,
-    }
 }
 
 /// True if `op`'s subtree contains a `NodeScan` whose inline property
@@ -18791,15 +18781,7 @@ fn execute_upsert(
     let pattern = &*sought::settled(pattern, ctx, &mut paid)?;
 
     // Step 1: MATCH — find existing nodes
-    let matches = match ctx.correlated_row.take() {
-        None => execute_op(pattern, ctx)?,
-        Some(outer) => {
-            paid.grow(crate::executor::row::row_held_bytes(&outer))?;
-            let joined = join_per_left_row(vec![outer.clone()], pattern, None, ctx);
-            ctx.correlated_row = Some(outer);
-            joined?
-        }
-    };
+    let matches = matches_beside_row(pattern, &mut paid, ctx)?;
 
     if !matches.is_empty() {
         // Step 2: ON MATCH — apply SET items
@@ -18823,6 +18805,27 @@ fn execute_upsert(
     let created = execute_op(on_create, ctx);
     ctx.correlated_row = std::mem::replace(&mut ctx.foreach_scope, enclosing);
     created
+}
+
+/// The matches of `pattern`, each beside what the row the statement runs for
+/// binds, when it runs for one: the SET that follows reads both. `paid` pays
+/// for the copy of that row.
+fn matches_beside_row(
+    pattern: &LogicalOp,
+    paid: &mut coordinode_core::budget::MemoryCharge<'_>,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    paid.grow(
+        ctx.correlated_row
+            .as_ref()
+            .map_or(0, crate::executor::row::row_held_bytes),
+    )?;
+    let Some(outer) = ctx.correlated_row.take() else {
+        return execute_op(pattern, ctx);
+    };
+    let joined = join_per_left_row(vec![outer.clone()], pattern, None, ctx);
+    ctx.correlated_row = Some(outer);
+    joined
 }
 
 /// Refuse an UPSERT whose create branch, the CREATE `on_create`, would make a
@@ -18909,7 +18912,18 @@ fn create_pattern_node(
             // The node MERGE invents is a CREATE of its pattern node: every
             // label, the schema checks, the index entries, the vector and
             // text index writes, and the CREATE triggers of each label.
-            execute_create_node(&[Row::new()], Some(variable), labels, property_filters, ctx)
+            // Under a row the MERGE runs for, it is created beside what that
+            // binds and reads its properties there.
+            let budget = Arc::clone(&ctx.budget);
+            let _held = match &ctx.correlated_row {
+                Some(outer) => {
+                    let bytes = crate::executor::row::row_held_bytes(outer);
+                    Some(budget.reserve(bytes)?)
+                }
+                None => None,
+            };
+            let row = ctx.correlated_row.clone().unwrap_or_default();
+            execute_create_node(&[row], Some(variable), labels, property_filters, ctx)
         }
         LogicalOp::Filter { input, .. } => {
             // If there's a filter wrapping a scan, use the inner scan for creation
