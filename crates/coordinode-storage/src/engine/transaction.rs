@@ -103,6 +103,14 @@ pub enum CommitError {
         /// The term this member leads in.
         term: u64,
     },
+    /// The log took nothing of this attempt, and no write of a key it writes or
+    /// of a record it read is the reason: its timestamp fell below what the
+    /// log or the catalog had already accepted, or the leader had not applied
+    /// its term's first entry. Nothing was applied. Answered as a conflict; a
+    /// new attempt takes a new timestamp, and waiting for a commit in flight
+    /// does not help it.
+    #[error("{0}")]
+    RefusedByLog(String),
     /// Underlying storage failure during flush.
     #[error(transparent)]
     Storage(#[from] StorageError),
@@ -357,14 +365,11 @@ fn proposal_err_to_commit(err: ProposalError) -> CommitError {
         ProposalError::NamespaceDropped(namespace) => {
             CommitError::Storage(StorageError::UnknownNamespace { namespace })
         }
-        // Committed as skipped, nothing applied: as a conflict, a new
-        // attempt takes a new timestamp.
-        e @ ProposalError::CatalogBehind => CommitError::Conflict(e.to_string()),
-        // Nothing was proposed, and a new attempt takes a new timestamp: the
-        // answer is the one to a conflict.
-        e @ (ProposalError::BelowClosedBound { .. } | ProposalError::LeaderNotReady { .. }) => {
-            CommitError::Conflict(e.to_string())
-        }
+        // The first committed as skipped, nothing applied; of the others
+        // nothing was proposed. A new attempt takes a new timestamp.
+        e @ (ProposalError::CatalogBehind
+        | ProposalError::BelowClosedBound { .. }
+        | ProposalError::LeaderNotReady { .. }) => CommitError::RefusedByLog(e.to_string()),
         ProposalError::LeadershipChanged { term } => CommitError::LeadershipChanged { term },
         ProposalError::OutOfSpace {
             path,

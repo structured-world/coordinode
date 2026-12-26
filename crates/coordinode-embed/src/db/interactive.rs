@@ -1371,10 +1371,12 @@ impl Database {
     ) -> DatabaseError {
         use coordinode_storage::engine::transaction::CommitError;
         match e {
-            CommitError::Conflict(detail) => DatabaseError::TransactionConflict {
-                transaction: Some(id),
-                message: detail,
-            },
+            CommitError::Conflict(detail) | CommitError::RefusedByLog(detail) => {
+                DatabaseError::TransactionConflict {
+                    transaction: Some(id),
+                    message: detail,
+                }
+            }
             e @ (CommitError::LeadershipChanged { .. }
             | CommitError::SoughtMatchCommitted { .. }) => DatabaseError::TransactionConflict {
                 transaction: Some(id),

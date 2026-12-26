@@ -563,6 +563,7 @@ impl RegistryCore {
             Err(
                 CommitError::RevisionMismatch { .. }
                 | CommitError::Conflict(_)
+                | CommitError::RefusedByLog(_)
                 | CommitError::LeadershipChanged { .. },
             ) => Ok(false),
             Err(CommitError::NotLeader { leader_id }) => {

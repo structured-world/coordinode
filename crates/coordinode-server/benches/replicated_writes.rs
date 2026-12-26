@@ -644,7 +644,9 @@ fn counter_client(
             Err(e) => {
                 let conflict = matches!(
                     e,
-                    CommitError::Conflict(_) | CommitError::LeadershipChanged { .. }
+                    CommitError::Conflict(_)
+                        | CommitError::RefusedByLog(_)
+                        | CommitError::LeadershipChanged { .. }
                 );
                 answers.refused(conflict, &e);
             }

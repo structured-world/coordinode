@@ -8024,3 +8024,20 @@ fn a_grouped_entity_is_charged_before_its_columns_are_copied() {
     assert_eq!(ample.memory_used(), charged);
     assert!(charged > 1 << 20);
 }
+
+/// A commit the log refused for a reason of its own answers a statement as a
+/// write conflict does, in the same words.
+#[test]
+fn a_commit_the_log_refused_answers_as_a_conflict() {
+    use coordinode_storage::engine::transaction::CommitError;
+    for answer in [commit_err_to_execution, catalog_commit_error] {
+        let of = |refused| match answer(refused) {
+            ExecutionError::Conflict(message) => message,
+            other => unreachable!("not a conflict: {other:?}"),
+        };
+        assert_eq!(
+            of(CommitError::RefusedByLog("the reason".into())),
+            of(CommitError::Conflict("the reason".into()))
+        );
+    }
+}

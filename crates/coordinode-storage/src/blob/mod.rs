@@ -1003,6 +1003,7 @@ impl BlobStore {
             match attempt(self) {
                 Err(BlobError::Commit(
                     e @ (CommitError::Conflict(_)
+                    | CommitError::RefusedByLog(_)
                     | CommitError::LeadershipChanged { .. }
                     | CommitError::RevisionMismatch { .. }),
                 )) => {

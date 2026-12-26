@@ -27895,11 +27895,11 @@ pub fn catalog_commit_error(
 ) -> ExecutionError {
     use coordinode_storage::engine::transaction::CommitError;
     match err {
-        refused @ (CommitError::RevisionMismatch { .. } | CommitError::Conflict(_)) => {
-            ExecutionError::Conflict(format!(
-                "the catalog record changed concurrently ({refused}); retry the statement"
-            ))
-        }
+        refused @ (CommitError::RevisionMismatch { .. }
+        | CommitError::Conflict(_)
+        | CommitError::RefusedByLog(_)) => ExecutionError::Conflict(format!(
+            "the catalog record changed concurrently ({refused}); retry the statement"
+        )),
         other => commit_err_to_execution(other),
     }
 }
@@ -27921,7 +27921,9 @@ pub fn commit_err_to_execution(
 ) -> ExecutionError {
     use coordinode_storage::engine::transaction::CommitError;
     match err {
-        CommitError::Conflict(msg) => ExecutionError::Conflict(msg),
+        CommitError::Conflict(msg) | CommitError::RefusedByLog(msg) => {
+            ExecutionError::Conflict(msg)
+        }
         CommitError::LeadershipChanged { term } => ExecutionError::LeadershipChanged { term },
         CommitError::SoughtMatchCommitted { node, commit_ts } => {
             ExecutionError::SoughtMatchCommitted { node, commit_ts }

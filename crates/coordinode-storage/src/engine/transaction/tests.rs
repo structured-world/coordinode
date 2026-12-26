@@ -3023,11 +3023,10 @@ fn a_fire_and_forget_commit_never_writes_outside_the_pipeline() {
     );
 }
 
-/// A pipeline that hands every proposal to the log and then fails with `err`,
-/// so the outcome of the write is unknown.
-struct OutcomeUnknownPipeline(coordinode_core::txn::proposal::ProposalError);
+/// A pipeline that answers every proposal with one error.
+struct FailingPipeline(coordinode_core::txn::proposal::ProposalError);
 
-impl coordinode_core::txn::proposal::ProposalPipeline for OutcomeUnknownPipeline {
+impl coordinode_core::txn::proposal::ProposalPipeline for FailingPipeline {
     fn propose_and_wait(
         &self,
         _proposal: &coordinode_core::txn::proposal::RaftProposal,
@@ -3066,7 +3065,7 @@ fn a_write_whose_outcome_is_unknown_is_reported_as_such() {
     let wc = WriteConcern::majority();
     let ids = coordinode_core::txn::proposal::ProposalIdGenerator::new();
     for (failure, expected) in cases {
-        let pipeline = OutcomeUnknownPipeline(failure);
+        let pipeline = FailingPipeline(failure);
         let ctx = CommitContext {
             write_concern: &wc,
             pipeline: Some(&pipeline),
@@ -3079,6 +3078,39 @@ fn a_write_whose_outcome_is_unknown_is_reported_as_such() {
             matches!(err, CommitError::OutcomeUnknown(cause) if cause == expected),
             "expected an unknown outcome {expected:?}, got {err:?}"
         );
+    }
+}
+
+/// A proposal the log took nothing of is told from a write conflict, with the
+/// log's reason as its message: the two are tried again differently.
+#[test]
+fn a_commit_the_log_refused_is_told_from_a_write_conflict() {
+    use coordinode_core::txn::proposal::ProposalError;
+
+    let (engine, oracle, _d) = test_engine();
+    let wc = WriteConcern::majority();
+    let ids = coordinode_core::txn::proposal::ProposalIdGenerator::new();
+    for refusal in [
+        ProposalError::LeaderNotReady { waited_ms: 1 },
+        ProposalError::BelowClosedBound {
+            commit_ts: 1,
+            closed_below: 2,
+        },
+        ProposalError::CatalogBehind,
+    ] {
+        let reason = refusal.to_string();
+        let pipeline = FailingPipeline(refusal);
+        let ctx = CommitContext {
+            write_concern: &wc,
+            pipeline: Some(&pipeline),
+            id_gen: Some(&ids),
+        };
+        let mut txn = mvcc_txn(&engine, &oracle);
+        txn.put(Partition::Node, b"refused:node", b"v").unwrap();
+        let err = txn.commit(&ctx).expect_err("the log refused it");
+        assert_eq!(err.to_string(), reason);
+        assert!(matches!(err, CommitError::RefusedByLog(_)), "{err:?}");
+        assert_eq!(engine.get(Partition::Node, b"refused:node").unwrap(), None);
     }
 }
 

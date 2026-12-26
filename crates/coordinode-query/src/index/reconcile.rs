@@ -375,7 +375,7 @@ impl Reconcile<'_> {
             };
             match landing {
                 Landing::Landed => {}
-                Landing::LeaderChanged => {
+                Landing::RefusedByLog => {
                     pace.conflicted()?;
                     continue;
                 }
@@ -702,8 +702,8 @@ impl Fold<'_> {
     }
 
     /// Wait for the commits in flight below `below` that refused a step
-    /// reading `scan`. With none, another writer won or the leader changed,
-    /// which `pace` counts.
+    /// reading `scan`. With none, another writer won or the log refused the
+    /// step for a reason of its own, which `pace` counts.
     fn await_refusing(
         &self,
         below: Option<u64>,

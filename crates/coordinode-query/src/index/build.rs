@@ -115,9 +115,10 @@ pub(crate) enum Landing {
     /// While a commit in flight keeps the next view below that write, the
     /// page would be refused again.
     LostToAWrite,
-    /// The leadership changed after its view was taken. No commit in flight
-    /// is the cause, so none is worth waiting for.
-    LeaderChanged,
+    /// The log took nothing of it for a reason of its own: the leadership
+    /// changed after its view was taken, or its timestamp came too late. No
+    /// commit in flight is the cause, so none is worth waiting for.
+    RefusedByLog,
 }
 
 /// [`Landing`] of the commit of a page.
@@ -131,7 +132,9 @@ pub(crate) fn landing(commit: Result<(), CommitError>) -> Result<Landing, Backfi
         Err(CommitError::Conflict(_) | CommitError::RevisionMismatch { .. }) => {
             Ok(Landing::LostToAWrite)
         }
-        Err(CommitError::LeadershipChanged { .. }) => Ok(Landing::LeaderChanged),
+        Err(CommitError::LeadershipChanged { .. } | CommitError::RefusedByLog(_)) => {
+            Ok(Landing::RefusedByLog)
+        }
         Err(e) => Err(BackfillError::Commit(e)),
     }
 }
@@ -564,7 +567,7 @@ impl<'a> Backfill<'a> {
         let refused = match landing(commit(txn))? {
             Landing::Landed => return Ok(PageCommit::Landed),
             Landing::LostToAWrite => PageCommit::LostToAWrite,
-            Landing::LeaderChanged => PageCommit::LeaderChanged,
+            Landing::RefusedByLog => PageCommit::RefusedByLog,
         };
         if !self.bind_definition {
             return Ok(refused);
@@ -705,7 +708,7 @@ impl<'a> Backfill<'a> {
                     self.await_view_past(snapshot, scan, &mut lag_deadline)?;
                     continue;
                 }
-                PageCommit::LeaderChanged => {
+                PageCommit::RefusedByLog => {
                     pace.conflicted()?;
                     continue;
                 }
@@ -882,8 +885,9 @@ enum PageCommit {
     /// Another write refused it ([`Landing::LostToAWrite`]): the page is read
     /// again above the commits in flight its view stood below.
     LostToAWrite,
-    /// The leadership changed: the page is read again at once.
-    LeaderChanged,
+    /// The log refused it for a reason of its own
+    /// ([`Landing::RefusedByLog`]): the page is read again at once.
+    RefusedByLog,
     /// The definition was written anew past the version the page's snapshot
     /// showed: the next page's snapshot is to reach it.
     DefinitionMoved,
