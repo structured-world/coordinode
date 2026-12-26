@@ -661,6 +661,15 @@ pub(crate) struct MoveAttempts {
     pause: Option<Duration>,
 }
 
+impl MoveAttempts {
+    /// The time left to the move, none past its end: what an attempt may
+    /// wait for a commit of the records it writes.
+    fn left(&self) -> Duration {
+        // Past the deadline the time left is none, not negative.
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+}
+
 impl Iterator for MoveAttempts {
     type Item = ();
 

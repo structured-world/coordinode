@@ -35,8 +35,9 @@ use coordinode_modality::{
 use coordinode_storage::engine::transaction::Transaction;
 
 use super::{
-    IndexBuildService, Shared, begin, cannot_move_here, folding::wake_on_cancel, given_up,
-    is_contention, move_attempts, next_token, panic_message, text,
+    IndexBuildService, Shared, begin, begin_catalog_move, cannot_move_here,
+    folding::wake_on_cancel, given_up, is_being_applied, is_contention, move_attempts, next_token,
+    panic_message, text,
 };
 use crate::index::definition::{
     BuildFailure, GenerationId, IndexBuildRecord, IndexDefinition, IndexId, IndexState, IndexType,
@@ -939,57 +940,86 @@ impl IndexBuildService {
     /// still holds for new writes while lookups stop using it. Returns the
     /// definition as published.
     ///
+    /// Another commit writing the same records, such as the publication of
+    /// the index's own first build, is waited out. One that changed the
+    /// definition is built on, while the index still serves from the
+    /// generation of `def`: the rebuild is made again on what it wrote.
+    ///
     /// # Errors
     ///
-    /// The catalog could not be read or written, or the executor could not
-    /// start.
-    pub fn rebuild(&self, mut def: IndexDefinition) -> Result<IndexDefinition, String> {
-        use coordinode_modality::ENTRY_LAYOUT;
+    /// The index no longer serves from the generation of `def`; the catalog
+    /// could not be read or written, or kept changing for
+    /// [`MOVE_PATIENCE`](super::MOVE_PATIENCE); the executor could not start.
+    pub fn rebuild(&self, def: IndexDefinition) -> Result<IndexDefinition, String> {
         let env = self.shared.env.as_ref();
         let store = LocalIndexStore::new(env.engine());
-        def.layout = ENTRY_LAYOUT;
-        def.state = IndexState::Building {
-            written: 0,
-            estimated_total: 0,
-        };
-        let replaced = store.definition_version(def.id).map_err(text)?;
         let retired = def.generation;
-        // Read after the version the commit is conditioned on: a rebuild
-        // meeting another one replaces only the generation it was asked to.
-        if store
-            .load_definition(def.id)
-            .map_err(text)?
-            .is_none_or(|d| d.generation != retired)
-        {
-            return Err(format!(
-                "index '{def}' no longer serves from generation {}",
-                retired.as_raw()
-            ));
+        let mut attempts = move_attempts();
+        while attempts.next().is_some() {
+            // The definition as it stands, with its version: a rebuild
+            // replaces only the generation it was asked to.
+            let Some((mut next, replaced)) = store
+                .definition_versioned(def.id)
+                .map_err(text)?
+                .filter(|(stored, _)| stored.generation == retired)
+            else {
+                return Err(format!(
+                    "index '{def}' no longer serves from generation {}",
+                    retired.as_raw()
+                ));
+            };
+            let committed = {
+                let mut txn = begin_catalog_move(env);
+                match stage_rebuild(&store, &mut txn, &mut next, replaced) {
+                    Err(e) if is_being_applied(&e) => continue,
+                    staged => staged.map_err(text)?,
+                }
+                // Refused only for what a commit it waited for wrote.
+                txn.wait_in_turn_for_overlapping_commits(attempts.left());
+                env.commit_catalog(&mut txn)
+            };
+            match committed {
+                Ok(()) => {
+                    env.registry()
+                        .register_published(env.engine(), next.clone())
+                        .map_err(|e| e.to_string())?;
+                    self.submit(next.generation)?;
+                    return Ok(next);
+                }
+                Err(e) if is_contention(&e) => continue,
+                Err(e) => return Err(e.to_string()),
+            }
         }
-        let committed = {
-            let mut txn = begin(env);
-            store
-                .expect_definition_txn(&mut txn, def.id, replaced)
-                .map_err(text)?;
-            def.generation = store.allocate_generation_txn(&mut txn).map_err(text)?;
-            store.clear_txn(&mut txn, retired).map_err(text)?;
-            store.put_definition_txn(&mut txn, &def).map_err(text)?;
-            store
-                .put_build_txn(
-                    &mut txn,
-                    &IndexBuildRecord::accepted(def.id, def.generation, BuildFailure::Keep),
-                    None,
-                )
-                .map_err(text)?;
-            env.commit_catalog(&mut txn)
-        };
-        committed.map_err(|e| e.to_string())?;
-        env.registry()
-            .register_published(env.engine(), def.clone())
-            .map_err(|e| e.to_string())?;
-        self.submit(def.generation)?;
-        Ok(def)
+        Err(format!(
+            "index '{def}' kept changing while its rebuild was being admitted"
+        ))
     }
+}
+
+/// Stage in `txn` the move of `def`, stored at `version`, into a fresh
+/// generation being built: the entries of the one it serves from cleared and
+/// the build admitted with it.
+fn stage_rebuild(
+    store: &LocalIndexStore<'_>,
+    txn: &mut Transaction<'_>,
+    def: &mut IndexDefinition,
+    version: u64,
+) -> Result<(), StoreError> {
+    store.expect_definition_txn(txn, def.id, Some(version))?;
+    let retired = def.generation;
+    def.layout = coordinode_modality::ENTRY_LAYOUT;
+    def.state = IndexState::Building {
+        written: 0,
+        estimated_total: 0,
+    };
+    def.generation = store.allocate_generation_txn(txn)?;
+    store.clear_txn(txn, retired)?;
+    store.put_definition_txn(txn, def)?;
+    store.put_build_txn(
+        txn,
+        &IndexBuildRecord::accepted(def.id, def.generation, BuildFailure::Keep),
+        None,
+    )
 }
 
 /// Why a check could not be admitted.
