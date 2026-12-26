@@ -670,9 +670,9 @@ fn an_image_in_the_earlier_temporal_layout_is_refused_before_the_target_changes(
 /// target and by a member's install before the receiver changes; with the
 /// record both take it, and the receiver then holds it. What the check keeps
 /// of the schema is paid from its budget.
-/// Bug prevented: an image without the records installed into a store whose marker says
-/// every implication is recorded, where a definition contradicting the type
-/// is then accepted.
+/// Bug prevented: an image without the records installed into a store whose
+/// marker says every implication is recorded, where a definition
+/// contradicting the type is then accepted.
 #[test]
 fn an_image_declaring_an_unrecorded_implication_is_refused_before_the_target_changes() {
     use coordinode_core::schema::definition::{
@@ -748,6 +748,93 @@ fn an_image_declaring_an_unrecorded_implication_is_refused_before_the_target_cha
     drop(check_image(&mut io::Cursor::new(&recorded), &budget).unwrap());
     install_full_snapshot(&target, &recorded).unwrap();
     assert!(target.get(Partition::Schema, &record).unwrap().is_some());
+}
+
+/// The snapshot of a store holding `definitions` revisions of a label, each
+/// with a property name of `property` bytes and implying `implies`, and
+/// `fields` names in its field dictionary.
+fn image_of_definitions(
+    definitions: u32,
+    property: usize,
+    implies: &[String],
+    fields: usize,
+) -> Vec<u8> {
+    use coordinode_core::schema::definition::{
+        LabelSchema, PlacementPolicy, PropertyDef, PropertyType, encode_label_schema_key,
+    };
+    use coordinode_core::schema::label_id::LabelId;
+
+    let dir = tempdir().unwrap();
+    let engine = open_engine(dir.path());
+    let mut schema = LabelSchema::new("Task", PlacementPolicy::NodeId);
+    schema.add_property(PropertyDef::new("p".repeat(property), PropertyType::String));
+    schema.set_implies(implies.to_vec());
+    let body = schema.to_msgpack().unwrap();
+    for revision in 1..=definitions {
+        let key = encode_label_schema_key(LabelId::new(10).unwrap(), u64::from(revision));
+        engine.put(Partition::Schema, &key, &body).unwrap();
+    }
+    if fields > 0 {
+        let names = (0..fields).map(|i| format!("f{i:05}")).collect();
+        engine
+            .apply_proposal_at(
+                &command(coordinode_core::txn::proposal::MetadataCommand::RegisterFields { names }),
+                0,
+            )
+            .unwrap();
+    }
+    build_full_snapshot(&engine).unwrap()
+}
+
+/// Checking an image pays for a definition while it is read, not after: an
+/// image of many large definitions that imply nothing passes under a limit
+/// each of them fits and all of them together do not.
+/// Bug prevented: the whole body of every definition stayed reserved until
+/// the end of the check, so a sound image was refused for its schema's size.
+#[test]
+fn checking_large_definitions_holds_one_at_a_time() {
+    const PROPERTY: usize = 48 << 10;
+    let limit = 384 << 10;
+    let one = image_of_definitions(1, PROPERTY, &[], 0);
+    // Revisions of one digit: every key is as long as the first.
+    let many = image_of_definitions(9, PROPERTY, &[], 0);
+    assert!(many.len() as u64 > limit);
+    let peaks = [one, many].map(|image| {
+        let budget = QueryBudget::new(limit);
+        let checked = check_image(&mut io::Cursor::new(&image), &budget).map(drop);
+        checked.expect("each definition fits the limit");
+        budget.memory_peak()
+    });
+    assert_eq!(peaks[0], peaks[1], "what one definition takes, many take");
+}
+
+/// What a check keeps of the implications is paid for as it is held, and
+/// given back before the field dictionary is verified: an image with both
+/// takes no more at once than the one with the dictionary alone.
+#[test]
+fn checked_implications_are_given_back_before_the_dictionary_is_verified() {
+    use coordinode_test_fixtures::alloc_peak::peak_of;
+    const FIELDS: usize = 2_000;
+    let implies = ["Thing".repeat(200)];
+    let check = |image: &[u8]| {
+        let budget = QueryBudget::new(32 << 20);
+        let (checked, held) = peak_of(|| {
+            check_image(&mut io::Cursor::new(image), &budget)
+                .map(drop)
+                .map_err(|e| e.to_string())
+        });
+        checked.expect("a sound image");
+        assert_eq!(budget.memory_used(), 0);
+        (held as u64, budget.memory_peak())
+    };
+    let kept = 200 * implies[0].len() as u64;
+    let (held, reserved) = check(&image_of_definitions(200, 10, &implies, 0));
+    assert!(reserved > kept, "{reserved} reserved for {kept} kept");
+    assert!(held <= reserved, "held {held}, reserved {reserved}");
+
+    let (_, dictionary) = check(&image_of_definitions(0, 0, &[], FIELDS));
+    let (_, both) = check(&image_of_definitions(200, 10, &implies, FIELDS));
+    assert_eq!(both, dictionary);
 }
 
 /// History a snapshot names no domain for is refused: a receiver cannot

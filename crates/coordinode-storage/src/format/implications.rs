@@ -85,35 +85,48 @@ pub struct DeclaredImplications {
     facts: BTreeMap<Vec<u8>, Fact>,
 }
 
+/// Bytes of the map one fact accounts for, its node at least a third full
+/// and the nodes above it included.
+const SLOT: usize = 3 * core::mem::size_of::<(Vec<u8>, Fact)>();
+
+/// Bytes of one whole node of the map, which the first fact allocates: its
+/// eleven slots and its header.
+const NODE: usize = 12 * core::mem::size_of::<(Vec<u8>, Fact)>();
+
 impl DeclaredImplications {
-    /// The heap bytes [`Self::put`] takes for the schema record `payload` at
-    /// `key` beyond the bytes of the two; `None` for a record it does not
-    /// keep.
+    /// The most heap bytes [`Self::put`] holds at once for the schema record
+    /// `payload` at `key`, what it keeps included; `None` for a record it
+    /// passes over.
     ///
     /// # Errors
     ///
     /// `payload` is not the definition its key says it is.
-    pub fn bytes_beyond(key: &[u8], payload: &[u8]) -> StorageResult<Option<u64>> {
-        if is_definition_key(key) {
-            let bound =
-                LabelSchema::implication_facts_bound(payload).map_err(|e| undecodable(key, &e))?;
+    pub fn bytes_to_put(key: &[u8], payload: &[u8]) -> StorageResult<Option<u64>> {
+        let lists = if is_definition_key(key) {
             // Read for the definition in force and for its candidate, and
-            // held as one list of both.
-            return Ok(Some(3 * bound as u64));
-        }
-        Ok((key.starts_with(LABEL_CURRENT_REVISION_KEY_PREFIX)
-            || key.starts_with(IMPLIED_BY_KEY_PREFIX))
-        .then_some(0))
+            // joined in one list of both.
+            3 * LabelSchema::implication_facts_bound(payload).map_err(|e| undecodable(key, &e))?
+        } else if key.starts_with(LABEL_CURRENT_REVISION_KEY_PREFIX)
+            || key.starts_with(IMPLIED_BY_KEY_PREFIX)
+        {
+            0
+        } else {
+            return Ok(None);
+        };
+        Ok(Some((NODE + SLOT + key.len() + lists) as u64))
     }
 
     /// Take the schema record `payload` at `key`, in place of what stood
-    /// there. `payload` is the value without the revision a stored record
-    /// carries. A record that says nothing of implications is passed over.
+    /// there, and return the heap bytes kept for it. `payload` is the value
+    /// without the revision a stored record carries. Nothing is kept of a
+    /// record that says nothing of implications, nor of a definition that
+    /// implies nothing.
     ///
     /// # Errors
     ///
     /// `payload` is not what its key says it is.
-    pub fn put(&mut self, key: &[u8], payload: &[u8]) -> StorageResult<()> {
+    pub fn put(&mut self, key: &[u8], payload: &[u8]) -> StorageResult<u64> {
+        let mut lists = 0;
         let fact = if key.starts_with(LABEL_CURRENT_REVISION_KEY_PREFIX) {
             Fact::Binding(
                 LabelBinding::decode(payload)
@@ -129,16 +142,24 @@ impl DeclaredImplications {
             implies.append(&mut read(true)?);
             implies.sort_unstable();
             implies.dedup();
+            if implies.is_empty() {
+                self.remove(key);
+                return Ok(0);
+            }
+            implies.shrink_to_fit();
+            lists = implies.capacity() * core::mem::size_of::<String>()
+                + implies.iter().map(String::capacity).sum::<usize>();
             Fact::Implies(implies)
         } else if key.starts_with(IMPLIED_BY_KEY_PREFIX) {
             decode_implied_by_key(key)
                 .ok_or_else(|| undecodable(key, &"the key names no two labels"))?;
             Fact::Recorded
         } else {
-            return Ok(());
+            return Ok(0);
         };
+        let node = if self.facts.is_empty() { NODE } else { 0 };
         self.facts.insert(key.to_vec(), fact);
-        Ok(())
+        Ok((node + SLOT + key.len() + lists) as u64)
     }
 
     /// Take away the record at `key`.

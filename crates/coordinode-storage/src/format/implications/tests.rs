@@ -326,13 +326,34 @@ fn only_the_definition_in_force_and_the_live_identity_count() {
 
     // Records of other kinds say nothing.
     assert_eq!(
-        DeclaredImplications::bytes_beyond(b"schema:label:User", b"{}").expect("passed over"),
+        DeclaredImplications::bytes_to_put(b"schema:label:User", b"{}").expect("passed over"),
         None
     );
     assert_eq!(
         declared(&[(b"schema:label:User".to_vec(), b"{}".to_vec())]).unrecorded(),
         None
     );
+}
+
+/// Of a definition only what it implies is kept, never more than was asked
+/// for beforehand; of one that implies nothing, nothing, and it takes away
+/// what an earlier body at its key implied.
+#[test]
+fn only_the_implications_of_a_definition_are_kept() {
+    let mut catalog = DeclaredImplications::default();
+    let mut put = |(key, value): (Vec<u8>, Vec<u8>)| {
+        let most = DeclaredImplications::bytes_to_put(&key, &value)
+            .expect("a definition")
+            .expect("one that is read");
+        let kept = catalog.put(&key, &value).expect("a definition");
+        assert!(kept <= most, "kept {kept} of {most}");
+        (kept, catalog.facts.len())
+    };
+    assert_eq!(put(body("Task", TASK, &[])), (0, 0));
+    let (kept, facts) = put(body("Task", TASK, &["Thing"]));
+    assert!(kept > 0);
+    assert_eq!(facts, 1);
+    assert_eq!(put(body("Task", TASK, &[])), (0, 0));
 }
 
 /// A record that is not what its key says is a failure to read the catalog,

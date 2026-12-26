@@ -1185,9 +1185,10 @@ pub fn check_image<'b>(
         names: u64,
         history: bool,
         longest_record: u64,
-        /// The implications of the image and their records, charged to
-        /// `held` like the dictionary.
+        /// The implications of the image and their records.
         declared: DeclaredImplications,
+        /// What `declared` keeps, for as long as it does.
+        declared_held: MemoryCharge<'b>,
     }
     impl<'b> ImageVisit<'b> for Checking<'b> {
         fn entry(
@@ -1227,14 +1228,15 @@ pub fn check_image<'b>(
                     .map_err(|e| io::Error::other(format!("dictionary charge: {e:?}")))?;
                 self.dictionary.push((key, value));
             } else if partition == Partition::Schema
-                && let Some(more) =
-                    DeclaredImplications::bytes_beyond(&key, &value).map_err(io::Error::other)?
+                && let Some(most) =
+                    DeclaredImplications::bytes_to_put(&key, &value).map_err(io::Error::other)?
             {
-                charge.grow(more).map_err(memory_refused)?;
-                self.declared.put(&key, &value).map_err(io::Error::other)?;
-                let bytes = charge.bytes();
+                // The record itself goes with this call; only what is kept
+                // of it stays paid for.
+                charge.grow(most).map_err(memory_refused)?;
+                let kept = self.declared.put(&key, &value).map_err(io::Error::other)?;
                 charge
-                    .transfer(bytes, &mut self.held)
+                    .transfer(kept, &mut self.declared_held)
                     .map_err(|e| io::Error::other(format!("implication charge: {e:?}")))?;
             }
             Ok(())
@@ -1262,10 +1264,12 @@ pub fn check_image<'b>(
         history: false,
         longest_record: 0,
         declared: DeclaredImplications::default(),
+        declared_held: budget.empty_charge(),
     };
     let walked = walk(reader, budget, &mut checking)?;
     refuse_unrecorded("image", &checking.declared)?;
     drop(checking.declared);
+    drop(checking.declared_held);
     let records = checking.dictionary.len() as u64;
     {
         // What verifying builds: a copy of every name thrice over, with
