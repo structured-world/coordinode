@@ -929,11 +929,11 @@ impl CoordinodeProcess {
         }
     }
 
-    /// The official client on this process, as an application holds one: its
-    /// later statements see what its earlier ones did. A statement on a
-    /// connection of its own carries no such bound, and may be answered from
-    /// a state before a write just acknowledged. Drop it before the process
-    /// is stopped or restarted.
+    /// The official client on this process, as an application holds one: the
+    /// client keeps the causal bound of its earlier statements and sends it
+    /// with every later one, whatever connection carries them. A statement
+    /// sent without that bound may be answered from a state before a write
+    /// just acknowledged. Drop it before the process is stopped or restarted.
     pub async fn application(&self) -> CoordinodeClient {
         self.serving().await;
         CoordinodeClient::builder(self.endpoint())

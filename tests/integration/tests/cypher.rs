@@ -1836,8 +1836,8 @@ async fn temporal_overlaps_inverted_window_returns_empty() {
 }
 
 /// AS OF TIMESTAMP + temporal_active_at: transaction-time snapshot first, then
-/// valid-time filter. After deleting all versions, AS OF still surfaces the
-/// pre-delete state, and temporal_active_at on that historical state works.
+/// valid-time filter. On the snapshot of the write that created it, a version
+/// with a closed interval is active inside the interval and not after it.
 #[tokio::test]
 async fn as_of_timestamp_composes_with_temporal_active_at() {
     let server = CoordinodeProcess::start().await;
