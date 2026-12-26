@@ -848,7 +848,8 @@ fn reads_and_admission_follow_the_records_through_a_rebuild() {
 /// Two writers race for one value of a unique index whose entries are
 /// suspect, so the value's freedom is proved from the records at each
 /// commit: exactly one of them commits, whatever the order, and the other is
-/// refused naming a holder or as a conflict to run again.
+/// refused naming a holder or as a conflict to run again. The winner's node is
+/// found by a view holding its commit; one that names no bound may be earlier.
 #[test]
 fn writers_racing_for_a_value_of_a_suspect_unique_index_leave_one_holder() {
     let (mut db, _dir) = open_db();
@@ -868,7 +869,7 @@ fn writers_racing_for_a_value_of_a_suspect_unique_index_leave_one_holder() {
     for round in 0..10 {
         let email = format!("race{round}@x");
         let barrier = std::sync::Barrier::new(2);
-        let outcomes: Vec<bool> = std::thread::scope(|scope| {
+        let outcomes: Vec<Result<_, DatabaseError>> = std::thread::scope(|scope| {
             let writers: Vec<_> = (0..2)
                 .map(|_| {
                     scope.spawn(|| {
@@ -880,7 +881,7 @@ fn writers_racing_for_a_value_of_a_suspect_unique_index_leave_one_holder() {
                             None,
                             None,
                         )
-                        .is_ok()
+                        .map(|written| written.write_stats.commit_ts)
                     })
                 })
                 .collect();
@@ -889,22 +890,26 @@ fn writers_racing_for_a_value_of_a_suspect_unique_index_leave_one_holder() {
                 .map(|w| w.join().expect("writer"))
                 .collect()
         });
+        let committed: Vec<u64> = outcomes
+            .iter()
+            .filter_map(|outcome| outcome.as_ref().ok())
+            .map(|commit_ts| commit_ts.expect("the write committed"))
+            .collect();
+        let [committed] = committed[..] else {
+            panic!("round {round}: exactly one writer commits {email}: {outcomes:?}");
+        };
+        // Records alone and records of the label, in views holding the commit:
+        // a node missing from the second only has lost its label's posting.
+        let records = ids(&read_after(
+            &mut db,
+            &format!("MATCH (u) WHERE u.email + '' = '{email}' RETURN id(u) AS id"),
+            committed,
+        ));
+        let labelled = ids(&read_after(&mut db, &scan_for(&email), committed));
         assert_eq!(
-            outcomes.iter().filter(|ok| **ok).count(),
-            1,
-            "round {round}: exactly one writer commits {email}: {outcomes:?}"
-        );
-        let holders = db
-            .execute_cypher(&format!(
-                "MATCH (u:U) WHERE u.email + '' = '{email}' RETURN id(u) AS id"
-            ))
-            .expect("scan")
-            .len();
-        assert!(holders <= 1, "round {round}: {holders} nodes hold {email}");
-        assert_eq!(
-            holders,
-            outcomes.iter().filter(|ok| **ok).count(),
-            "round {round}: every acknowledged write holds it"
+            (records.len(), &labelled),
+            (1, &records),
+            "round {round}: the write acknowledged at {committed} holds {email}: {outcomes:?}"
         );
     }
 }
