@@ -2605,36 +2605,50 @@ fn decay_weighted_threshold_is_exact_with_an_index() {
     }
     db.execute_cypher("CREATE (u:User {name: 'reader'})")
         .expect("create user");
+    // Each statement from here on names the last write it depends on: the
+    // index's worker is still storing the decoys' vectors beside them, and a
+    // read that names no bound may answer from below one of its writes.
+    let mut written = db.causal_receipt();
     // similarity ≈ 0.8 for both; weight scales it to 0.8 and 0.24.
     for (name, weight) in [("kept", 1.0_f32), ("faded", 0.3_f32)] {
-        db.execute_cypher(&format!(
-            "CREATE (:Note {{name: '{name}', weight: {weight}, embedding: [0.8, 0.6, 0.0]}})"
-        ))
-        .expect("create note");
-        let linked = db
-            .execute_cypher(&format!(
+        let created = run_holding(
+            &mut db,
+            &format!(
+                "CREATE (:Note {{name: '{name}', weight: {weight}, embedding: [0.8, 0.6, 0.0]}})"
+            ),
+            written,
+        );
+        let after = created.write_stats.commit_ts.expect("the note committed");
+        let linked = run_holding(
+            &mut db,
+            &format!(
                 "MATCH (u:User {{name: 'reader'}}), (n:Note {{name: '{name}'}}) \
                  CREATE (u)-[r:WROTE]->(n) RETURN count(*) AS linked"
-            ))
-            .expect("link note");
+            ),
+            after,
+        );
         assert_eq!(
             linked
+                .rows
                 .first()
                 .and_then(|r| r.get("linked"))
                 .and_then(|v| v.as_int()),
             Some(1),
             "the note {name} and its reader are matched and linked exactly once"
         );
+        written = linked.write_stats.commit_ts.expect("the link committed");
     }
 
-    // The scenario itself: the weighted threshold read right after the writes.
-    let rows = db
-        .execute_cypher(
-            "MATCH (u:User)-[:WROTE]->(n:Note) \
-             WHERE vector_similarity(n.embedding, [1.0, 0.0, 0.0]) * n.weight > 0.5 \
-             RETURN n.name",
-        )
-        .expect("decay-weighted threshold query");
+    // The scenario itself: the weighted threshold read right after the writes,
+    // whether or not the index's worker has stored their vectors.
+    let rows = run_holding(
+        &mut db,
+        "MATCH (u:User)-[:WROTE]->(n:Note) \
+         WHERE vector_similarity(n.embedding, [1.0, 0.0, 0.0]) * n.weight > 0.5 \
+         RETURN n.name",
+        written,
+    )
+    .rows;
     let names: Vec<String> = rows
         .iter()
         .filter_map(|r| r.get("n.name"))
@@ -2644,14 +2658,15 @@ fn decay_weighted_threshold_is_exact_with_an_index() {
     // Read after it, to tell where a wrong answer came from. Before any
     // filter: the traversal binds both notes, each with the vector and the
     // weight the predicate reads.
-    let bound = db
-        .execute_cypher(
-            "MATCH (u:User)-[:WROTE]->(n:Note) \
-             RETURN n.name AS name, n.weight AS weight, \
-                    vector_similarity(n.embedding, [1.0, 0.0, 0.0]) AS similarity \
-             ORDER BY name",
-        )
-        .expect("unfiltered traversal");
+    let bound = run_holding(
+        &mut db,
+        "MATCH (u:User)-[:WROTE]->(n:Note) \
+         RETURN n.name AS name, n.weight AS weight, \
+                vector_similarity(n.embedding, [1.0, 0.0, 0.0]) AS similarity \
+         ORDER BY name",
+        written,
+    )
+    .rows;
     let seen: Vec<(Option<String>, Option<f64>, Option<f64>)> = bound
         .iter()
         .map(|r| {
@@ -2669,14 +2684,15 @@ fn decay_weighted_threshold_is_exact_with_an_index() {
         .collect();
     // The scalar path: the same predicate evaluated as an ordinary filter
     // after a projection, which no vector operator serves.
-    let scalar = db
-        .execute_cypher(
-            "MATCH (u:User)-[:WROTE]->(n:Note) \
-             WITH n, vector_similarity(n.embedding, [1.0, 0.0, 0.0]) * n.weight AS score \
-             WHERE score > 0.5 \
-             RETURN n.name",
-        )
-        .expect("scalar weighted threshold");
+    let scalar = run_holding(
+        &mut db,
+        "MATCH (u:User)-[:WROTE]->(n:Note) \
+         WITH n, vector_similarity(n.embedding, [1.0, 0.0, 0.0]) * n.weight AS score \
+         WHERE score > 0.5 \
+         RETURN n.name",
+        written,
+    )
+    .rows;
     let scalar_names: Vec<String> = scalar
         .iter()
         .filter_map(|r| r.get("n.name"))
