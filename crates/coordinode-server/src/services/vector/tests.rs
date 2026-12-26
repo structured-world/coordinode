@@ -440,6 +440,7 @@ async fn an_index_that_did_not_rank_the_answer_is_not_reported() {
 
         let header = response.metadata().get("coordinode-indexed-hlc").cloned();
         let body = response.into_inner();
+        assert_eq!(body.results.len(), 1, "{metric:?}: {:?}", body.results);
         let names: Vec<_> = body
             .results
             .iter()
@@ -464,6 +465,76 @@ async fn an_index_that_did_not_rank_the_answer_is_not_reported() {
             "{metric:?}: the header repeats the body"
         );
     }
+}
+
+/// The watermark an answer to a search of `property`'s index claims, with
+/// `meanwhile` run once the index was found ready and before its graph is
+/// searched.
+async fn claimed_with(
+    svc: &VectorServiceImpl,
+    property: &str,
+    meanwhile: impl FnOnce() + Send + 'static,
+) -> u64 {
+    use coordinode_query::index::vector_registry::BEFORE_SEARCH;
+    *BEFORE_SEARCH.lock() = Some((property.to_string(), Box::new(meanwhile)));
+    let response = svc
+        .vector_search(Request::new(query::VectorSearchRequest {
+            label: "Vec".to_string(),
+            property: property.to_string(),
+            query_vector: Some(crate::proto::common::Vector {
+                values: vec![1.0, 0.0, 0.0],
+            }),
+            top_k: 1,
+            metric: 0,
+        }))
+        .await
+        .expect("vector search");
+    assert!(BEFORE_SEARCH.lock().is_none(), "the graph was searched");
+    let health = response.into_inner().index_health;
+    health.expect("the index answered").indexed_hlc
+}
+
+/// An answer claims what the graph held when it was searched. A commit folded
+/// once the search was under way may be missing from what it found, and a
+/// client told otherwise would take its own write for deleted.
+#[tokio::test]
+async fn a_watermark_reached_during_the_search_is_not_claimed() {
+    let (svc, _dir) = test_service_with_index("Vec", "moving", 3);
+    let signal = svc
+        .database()
+        .read()
+        .vector_index_registry()
+        .health_handle("Vec", "moving")
+        .expect("the index is registered");
+    signal.advance_indexed_hlc(1_000);
+    let folded = Arc::clone(&signal);
+    let claimed = claimed_with(&svc, "moving", move || folded.advance_indexed_hlc(2_000)).await;
+    assert_eq!(claimed, 1_000);
+    assert_eq!(signal.indexed_hlc(), 2_000);
+}
+
+/// An index put in the place of the one a search was about to ask answers
+/// with its own state: the graph searched holds nothing of what the one
+/// before it had reached.
+#[tokio::test]
+async fn an_index_replaced_before_the_search_leaves_no_watermark() {
+    let (svc, _dir) = test_service_with_index("Vec", "replaced", 3);
+    {
+        let database = svc.database().read();
+        let registry = database.vector_index_registry();
+        let signal = registry.health_handle("Vec", "replaced");
+        signal.expect("registered").advance_indexed_hlc(1_000);
+    }
+    let database = Arc::clone(svc.database());
+    let claimed = claimed_with(&svc, "replaced", move || {
+        // Shared with the search on this thread: nothing waits to write.
+        let database = database.read();
+        let registry = database.vector_index_registry();
+        let same = registry.get_definition("Vec", "replaced");
+        registry.register(same.expect("registered"));
+    })
+    .await;
+    assert_eq!(claimed, 0);
 }
 
 /// With an HNSW index registered, vector_search routes through the HNSW path
