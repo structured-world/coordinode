@@ -2299,10 +2299,11 @@ impl Database {
                 };
                 let targets: Vec<coordinode_query::index::BuildTarget<'_>> = members
                     .iter()
-                    .map(|(_, field_id, hnsw, health, carriers)| {
+                    .map(|(def, field_id, hnsw, health, carriers)| {
                         coordinode_query::index::BuildTarget {
                             hnsw: hnsw.as_ref(),
                             health: health.as_ref(),
+                            label: &def.label,
                             carriers: carriers.as_ref(),
                             field_id: *field_id,
                         }
@@ -2373,6 +2374,7 @@ impl Database {
     ) {
         let engine = Arc::clone(engine);
         let name = def.to_string();
+        let label = def.label.clone();
         // The index was registered rebuilding; without a build it would stay
         // so, and a blocked reader would wait on it until its timeout.
         let unbuilt = Arc::clone(&health);
@@ -2386,6 +2388,7 @@ impl Database {
                         targets: &[coordinode_query::index::BuildTarget {
                             hnsw: hnsw.as_ref(),
                             health: health.as_ref(),
+                            label: &label,
                             carriers: carriers.as_ref(),
                             field_id,
                         }],

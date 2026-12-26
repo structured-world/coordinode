@@ -266,8 +266,14 @@ fn health_tracks_state_and_freshness_watermark() {
     // Unknown index → no health.
     assert!(reg.health_snapshot("Movie", "missing").is_none());
 
-    // Worker cursor advance lifts the watermark for every maintained index.
-    reg.advance_indexed_hlc_all(4_200);
+    // The worker claims for each maintained index on its own.
+    let mut visited = Vec::new();
+    reg.for_each_maintained(|key, health, held| {
+        assert!(health.is_ready() && held.is_none());
+        health.advance_indexed_hlc(4_200);
+        visited.push(key.clone());
+    });
+    assert_eq!(visited, [("Movie".to_string(), "embedding".to_string())]);
     assert_eq!(
         reg.health_snapshot("Movie", "embedding"),
         Some(IndexHealthState::Ready { indexed_hlc: 4_200 })

@@ -1130,22 +1130,6 @@ impl VectorIndexRegistry {
         self.health_handle(label, property).map(|h| h.snapshot())
     }
 
-    /// Advance the freshness watermark of every maintained index to `hlc`
-    /// (monotonic). The maintenance worker calls it with a cut every write at
-    /// or below which it has folded, whatever order those commits took their
-    /// timestamps in; indexes no write touched are current as of the cut too.
-    /// This is the per-shard read-your-writes fence surfaced per index.
-    pub fn advance_indexed_hlc_all(&self, hlc: u64) {
-        for h in self
-            .health
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-        {
-            h.advance_indexed_hlc(hlc);
-        }
-    }
-
     /// Transition a single index to `Ready` (e.g. after a rebuild completes).
     /// No-op when the index is unknown.
     pub fn mark_health_ready(&self, label: &str, property: &str) {

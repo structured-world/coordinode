@@ -127,6 +127,24 @@ pub fn implied_carriers_at(
     Ok(Some(LabelCarriers { label, implying }))
 }
 
+/// [`implied_carriers_at`] in the latest catalog, held readable for the read.
+///
+/// # Errors
+///
+/// As [`label_carriers`].
+pub fn carriers_in_force(
+    engine: &StorageEngine,
+    label: &str,
+) -> Result<Option<LabelCarriers>, StoreError> {
+    let (snapshot, _pin) = engine.pin_latest_snapshot();
+    implied_carriers_at(
+        engine,
+        snapshot,
+        label,
+        &mut CatalogMembership::at(engine, snapshot),
+    )
+}
+
 /// Which state of the catalog a membership judges by.
 #[derive(Debug, Clone, Copy)]
 enum CatalogView {

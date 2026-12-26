@@ -390,6 +390,7 @@ fn every_entry_applied_across_a_build_reaches_the_index() {
                 targets: &[BuildTarget {
                     hnsw: hnsw.as_ref(),
                     health: health.as_ref(),
+                    label: "Item",
                     carriers: Some(&carriers),
                     field_id: fx.field,
                 }],
@@ -1155,6 +1156,7 @@ fn build_held_at(
                 targets: &[BuildTarget {
                     hnsw: hnsw.as_ref(),
                     health: health.as_ref(),
+                    label: "Item",
                     carriers: carriers.as_ref(),
                     field_id: fx.field,
                 }],
@@ -1288,6 +1290,41 @@ fn the_watermark_does_not_cover_a_write_left_to_a_build() {
         "the watermark {reached} stays below the commit at {commit} once it is indexed"
     );
     assert!(fx.registry.holds("Item", "embedding", NodeId::from_raw(1)));
+}
+
+/// A commit landing once a build folded what it watched, and before it turns
+/// the index ready, is the worker's to fold and past the cut the build claims
+/// itself. The worker's claim, made while the index is not ready, is not
+/// lost: the index covers the commit once ready, with nothing written after.
+#[test]
+fn a_claim_made_before_the_index_turns_ready_stands_once_it_does() {
+    let (fx, oracle) = fixture_with_commits_in_flight();
+    start_rebuilding(&fx);
+    let (worker, _nudge, _coverage) = spawn_watched(&fx, 1024);
+    let mut commit = 0;
+    let step = &coordinode_query::index::vector_build::BEFORE_READY;
+    build_held_at(&fx, step, || {
+        commit = oracle.next().as_raw();
+        let claim = HeldClaim::at(commit);
+        fx.apply_at(commit, vec![fx.put_item(1, 1.0)]);
+        assert!(claim.reached(), "never: a claim past the commit");
+        assert!(
+            fx.registry.holds("Item", "embedding", NodeId::from_raw(1)),
+            "the worker folds the write itself"
+        );
+        assert!(
+            fx.registry
+                .health_snapshot("Item", "embedding")
+                .is_some_and(|health| !health.is_ready()),
+            "the claim comes before the index is ready"
+        );
+    });
+    let reached = fx.await_watermark(commit);
+    worker.shutdown();
+    assert!(
+        reached >= commit,
+        "the watermark {reached} stays below the commit at {commit}, claimed before the index was ready"
+    );
 }
 
 /// The index follows a change, and the look that found it is spent. The queue

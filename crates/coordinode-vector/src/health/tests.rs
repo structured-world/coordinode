@@ -129,6 +129,28 @@ fn indexed_hlc_advances_monotonically() {
     assert_eq!(h.snapshot(), IndexHealthState::Ready { indexed_hlc: 150 });
 }
 
+/// A cut claimed while a build owns the index, or has handed it over, is not
+/// its freshness yet and is there for the build to publish; a claim that
+/// finds the index ready is told so, for the build may be gone.
+#[test]
+fn a_claim_on_an_unfinished_index_is_left_for_its_build() {
+    let h = HealthSignal::new_rebuilding();
+    h.advance_indexed_hlc(10);
+    assert!(h.claim_once_built(20));
+    h.hand_over();
+    assert!(h.claim_once_built(30));
+    assert!(h.claim_once_built(25), "an older cut changes nothing");
+    assert_eq!(h.snapshot().indexed_hlc(), Some(10));
+    assert_eq!(h.claimed_unbuilt(), 30);
+
+    assert!(h.mark_ready_after_handover());
+    assert!(!h.claim_once_built(40), "no build is left to publish it");
+    assert_eq!(h.indexed_hlc(), 10, "and it is no freshness by itself");
+
+    h.mark_offline("disk_io");
+    assert!(h.claim_once_built(50), "the rebuild publishes it");
+}
+
 #[test]
 fn indexed_hlc_survives_state_transitions() {
     let h = HealthSignal::new_ready();

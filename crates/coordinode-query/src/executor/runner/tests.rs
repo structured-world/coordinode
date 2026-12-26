@@ -176,6 +176,7 @@ fn a_blocked_reader_is_served_once_the_build_hands_over() {
                 targets: &[crate::index::BuildTarget {
                     hnsw: hnsw.as_ref(),
                     health: health.as_ref(),
+                    label: "Doc",
                     carriers: Some(&crate::index::membership::LabelCarriers::stored_only(bind(
                         &engine, "Doc",
                     ))),

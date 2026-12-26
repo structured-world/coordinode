@@ -136,6 +136,10 @@ const STATE_HANDED_OVER: u32 = 3;
 ///   claim never moves it backwards. Independent of the lifecycle
 ///   discriminant: a build sets it when it turns the index ready, and the
 ///   maintenance worker advances it as it folds the applied commits.
+/// * `claimed_unbuilt: AtomicU64`: the highest cut the maintenance worker
+///   claimed while a build had yet to finish the index
+///   ([`HealthSignal::claim_once_built`]): published by the build that turns
+///   it ready, never read as freshness before.
 /// * `offline_reason: Mutex<Option<String>>` — only touched on transition
 ///   to/from `Offline`. Locked from the search path only in the rare
 ///   `Offline` branch; locked from the build path only on transition.
@@ -144,6 +148,7 @@ pub struct HealthSignal {
     state: AtomicU32,
     eta_ms: AtomicU64,
     indexed_hlc: AtomicU64,
+    claimed_unbuilt: AtomicU64,
     offline_reason: Mutex<Option<String>>,
 }
 
@@ -155,6 +160,7 @@ impl HealthSignal {
             state: AtomicU32::new(encode(STATE_READY, 0)),
             eta_ms: AtomicU64::new(0),
             indexed_hlc: AtomicU64::new(0),
+            claimed_unbuilt: AtomicU64::new(0),
             offline_reason: Mutex::new(None),
         })
     }
@@ -166,6 +172,7 @@ impl HealthSignal {
             state: AtomicU32::new(encode(STATE_REBUILDING, 0)),
             eta_ms: AtomicU64::new(0),
             indexed_hlc: AtomicU64::new(0),
+            claimed_unbuilt: AtomicU64::new(0),
             offline_reason: Mutex::new(None),
         })
     }
@@ -199,6 +206,11 @@ impl HealthSignal {
         }
     }
 
+    /// Whether the index is `Ready`, by the lifecycle discriminant alone.
+    pub fn is_ready(&self) -> bool {
+        decode(self.state.load(Ordering::SeqCst)).0 == STATE_READY
+    }
+
     /// The current freshness watermark (every write at or below it is in the
     /// graph), read without touching the lifecycle discriminant. 0 means
     /// nothing is claimed yet.
@@ -212,6 +224,24 @@ impl HealthSignal {
     /// sound. Call only once every write at or below `hlc` is in the graph.
     pub fn advance_indexed_hlc(&self, hlc: u64) {
         self.indexed_hlc.fetch_max(hlc, Ordering::Release);
+    }
+
+    /// Claim `hlc` for an index a build has yet to finish: every write at or
+    /// below it is in the graph or left to that build. The build publishes
+    /// the claim once the index turns ready. `false` when the index turned
+    /// ready meanwhile, so the build may have ended without seeing it: the
+    /// caller claims again, for a ready index.
+    pub fn claim_once_built(&self, hlc: u64) -> bool {
+        // SeqCst with the build's turn to ready and its read of the claims:
+        // either this load sees the index ready, or the build sees the claim.
+        self.claimed_unbuilt.fetch_max(hlc, Ordering::SeqCst);
+        !self.is_ready()
+    }
+
+    /// The highest claim [`Self::claim_once_built`] left for the build, for
+    /// that build to publish once it turned the index ready.
+    pub fn claimed_unbuilt(&self) -> u64 {
+        self.claimed_unbuilt.load(Ordering::SeqCst)
     }
 
     /// Transition to `Ready`. Clears any stored offline reason. Leaves the
@@ -250,7 +280,8 @@ impl HealthSignal {
             .compare_exchange(
                 handed,
                 encode(STATE_READY, 0),
-                Ordering::AcqRel,
+                // Ordered with the claims left for this build.
+                Ordering::SeqCst,
                 Ordering::Acquire,
             )
             .is_ok();
@@ -292,6 +323,7 @@ impl Default for HealthSignal {
             state: AtomicU32::new(encode(STATE_READY, 0)),
             eta_ms: AtomicU64::new(0),
             indexed_hlc: AtomicU64::new(0),
+            claimed_unbuilt: AtomicU64::new(0),
             offline_reason: Mutex::new(None),
         }
     }

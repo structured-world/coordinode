@@ -219,7 +219,9 @@ async fn vector_search_reports_ready_health_and_hlc_header() {
     svc.database()
         .write()
         .vector_index_registry()
-        .advance_indexed_hlc_all(4242);
+        .health_handle("Vec", "embedding")
+        .expect("the index is registered")
+        .advance_indexed_hlc(4242);
 
     let resp = svc
         .vector_search(Request::new(query::VectorSearchRequest {
@@ -326,7 +328,9 @@ async fn vector_search_reports_rebuilding_health() {
     let folded = {
         let db = svc.database().write();
         let reg = db.vector_index_registry();
-        reg.advance_indexed_hlc_all(900);
+        reg.health_handle("Vec", "embedding")
+            .expect("the index is registered")
+            .advance_indexed_hlc(900);
         let folded = match reg.health_snapshot("Vec", "embedding") {
             Some(coordinode_vector::health::IndexHealthState::Ready { indexed_hlc }) => indexed_hlc,
             other => panic!("the built index is ready, got {other:?}"),

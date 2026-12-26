@@ -10318,11 +10318,7 @@ impl StorageEngine {
     /// # Errors
     ///
     /// The partition's tree is not open.
-    pub(crate) fn may_have_changed_since(
-        &self,
-        part: Partition,
-        since_seqno: u64,
-    ) -> StorageResult<bool> {
+    pub fn may_have_changed_since(&self, part: Partition, since_seqno: u64) -> StorageResult<bool> {
         Ok(self
             .tree(part)?
             .get_highest_seqno()

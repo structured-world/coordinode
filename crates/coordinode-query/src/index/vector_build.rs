@@ -65,6 +65,20 @@ fn before_hand_over(token: &BuildToken) {
     }
 }
 
+/// The step a test runs in a build once it folded what its tap delivered and
+/// before it turns its indexes ready: a write landing here is the
+/// maintainer's alone, and past the cut the build claims.
+#[cfg(any(test, feature = "test-hooks"))]
+pub static BEFORE_READY: parking_lot::Mutex<Option<BeforeTakeHook>> = parking_lot::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn before_ready(token: &BuildToken) {
+    let hook = BEFORE_READY.lock().take();
+    if let Some(hook) = hook {
+        hook(token);
+    }
+}
+
 /// Why a scan did not complete.
 enum ScanFailure {
     /// The history under the scan's snapshot was released: a scan from a
@@ -95,6 +109,8 @@ pub struct BuildTarget<'a> {
     pub hnsw: &'a RwLock<HnswIndex>,
     /// Where progress, readiness and freshness are published.
     pub health: &'a HealthSignal,
+    /// The indexed label's name.
+    pub label: &'a str,
     /// The nodes carrying the indexed label
     /// ([`crate::index::membership::label_carriers`]); `None` while it has
     /// no identity, and no node carries it.
@@ -210,19 +226,43 @@ impl VectorBuild<'_> {
                         }
                     }
                     drop(tap);
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    before_ready(self.token);
                     // This take came after the handover, so it held every
                     // write the maintainer left to the build. They are in the
                     // graphs now; the maintainer has every later one.
                     for target in self.targets {
-                        if target.health.mark_ready_after_handover()
-                            && let Some(fresh) = fresh
-                        {
-                            target.health.advance_indexed_hlc(fresh);
+                        if target.health.mark_ready_after_handover() {
+                            self.claim(target, fresh);
                         }
                     }
                     return Ok(outcome);
                 }
             }
+        }
+    }
+
+    /// Raise the freshness of `target`, just turned ready: to `fresh`, the
+    /// cut its last fold covers, and to what its maintainer claimed while the
+    /// build was unfinished, those writes being in the graph now.
+    ///
+    /// Only when the label still has the carriers the build judged by: it
+    /// left out the nodes only a change since carries, and the maintainer,
+    /// told of the change, claims once the index holds them. The catalog is
+    /// read after both cuts, so every change at or below them is in it.
+    fn claim(&self, target: &BuildTarget<'_>, fresh: Option<u64>) {
+        let cut = fresh.unwrap_or(0).max(target.health.claimed_unbuilt());
+        match super::membership::carriers_in_force(self.engine, target.label) {
+            Ok(now) if now.as_ref() == target.carriers => target.health.advance_indexed_hlc(cut),
+            Ok(_) => tracing::debug!(
+                label = target.label,
+                "vector build: the label's carriers changed; no freshness claimed"
+            ),
+            Err(error) => tracing::warn!(
+                label = target.label,
+                %error,
+                "vector build cannot read the carriers of its label; no freshness claimed"
+            ),
         }
     }
 

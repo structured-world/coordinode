@@ -34,9 +34,10 @@ use coordinode_storage::engine::applied::{
     AppliedEvent, AppliedPosition, AppliedStop, AppliedSubscription, AppliedWaitEnd,
 };
 use coordinode_storage::engine::core::StorageEngine;
+use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::pending::ViewScope;
 use coordinode_storage::engine::transaction::Transaction;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Most applied entries folded together, bounding how long one fold keeps
 /// the indexes' write locks busy.
@@ -122,6 +123,25 @@ struct Owed {
     seq: u64,
 }
 
+/// The catalog the indexes were last brought in line with, which says up to
+/// where a claim about what they hold stands.
+struct Followed {
+    /// Every commit at or below this was in the catalog the look read; 0
+    /// when none was known to be.
+    through: u64,
+    /// The carriers in force of each index's label in it, by label and
+    /// property.
+    carriers: FxHashMap<(String, String), Option<LabelCarriers>>,
+}
+
+/// What a look at the catalog found.
+struct Synced {
+    /// An index holds neither interpretation of its label: only a rebuild
+    /// brings it back.
+    stale: bool,
+    followed: Followed,
+}
+
 /// What woke the worker's wait for the next round.
 enum Woken {
     /// The first event of the next round.
@@ -177,30 +197,59 @@ impl Worker {
         // What the watermark still owes: the highest commit the rounds since
         // it last caught up folded, kept across newer rounds and events.
         let mut owed: Option<Owed> = None;
+        // The last commit the rounds folded, owed again whenever the indexes
+        // were brought to another interpretation of their labels: a claim
+        // refused under the one they left stands under the new one, and no
+        // later write need come to make it.
+        let mut folded: Option<Owed> = None;
+        // The catalog the last look brought the indexes in line with; `None`
+        // from a look that failed until one succeeds.
+        let mut followed: Option<Followed> = None;
         while !self.stop.is_cancelled() {
             // Writes that keep coming never leave the queue empty, which is
             // when a wait looks at the nudge: one is taken here, between two
             // rounds, before the look it asks for.
             if self.applied.take_nudge() || unfollowed {
-                let (followed, stale) = self.sync_selections_logged();
-                unfollowed = !followed;
-                // An index holding neither interpretation of its label is
-                // rebuilt under the one in force, then follows a change still
-                // certified like any other.
-                if stale {
-                    match self.rebuild() {
-                        Some(seq) => {
-                            behind = false;
-                            self.coverage.release(seq);
-                            unfollowed = true;
-                        }
-                        // The next round rebuilds, and the look follows it.
-                        None => behind = true,
+                match self.sync_selections_logged() {
+                    None => {
+                        unfollowed = true;
+                        followed = None;
                     }
-                    continue;
+                    // An index holding neither interpretation of its label is
+                    // rebuilt under the one in force, then follows a change
+                    // still certified like any other.
+                    Some(Synced { stale: true, .. }) => {
+                        followed = None;
+                        match self.rebuild() {
+                            Some(seq) => {
+                                behind = false;
+                                self.coverage.release(seq);
+                                unfollowed = true;
+                                // Every event up to `seq` is in the indexes
+                                // now; the commits owed were folded before.
+                                for debt in [&mut owed, &mut folded].into_iter().flatten() {
+                                    debt.seq = debt.seq.max(seq);
+                                }
+                            }
+                            // The next round rebuilds, and the look follows
+                            // it. Nothing proven carries past the failure.
+                            None => {
+                                behind = true;
+                                unfollowed = false;
+                                owed = None;
+                                folded = None;
+                            }
+                        }
+                        continue;
+                    }
+                    Some(synced) => {
+                        unfollowed = false;
+                        followed = Some(synced.followed);
+                        owed = owed.or(folded);
+                    }
                 }
             }
-            let first = match self.wait_first(&mut owed) {
+            let first = match self.wait_first(&mut owed, followed.as_ref(), &mut unfollowed) {
                 Woken::Event(event) => event,
                 Woken::Again => continue,
                 Woken::Interrupted => {
@@ -222,16 +271,20 @@ impl Worker {
             let last_commit = round.last_commit;
             #[cfg(any(test, feature = "test-hooks"))]
             before_fold();
-            let folded = self.fold_round(round, behind);
-            // A rebuild that fails may have refilled some of the indexes.
-            unfollowed |= folded.is_none();
-            let covered = folded.or_else(|| self.rebuild());
+            let covered = self.fold_round(round, behind).or_else(|| {
+                // A rebuild fills the indexes for the facts in force then,
+                // and one that fails may have refilled some of them.
+                unfollowed = true;
+                followed = None;
+                self.rebuild()
+            });
             // A failed rebuild releases nothing and claims nothing: searches
             // keep answering those nodes from the store until a later round's
             // rebuild covers them.
             let Some(seq) = covered else {
                 // Nothing proven carries past a failed rebuild.
                 owed = None;
+                folded = None;
                 behind = true;
                 continue;
             };
@@ -239,22 +292,23 @@ impl Worker {
             // The watermark reaches the cut only when this round covered
             // every event staged when the cut was taken; otherwise a later
             // round does.
-            if let Some(cut) = cut.filter(|_| seq >= offered) {
-                self.registry.advance_indexed_hlc_all(cut);
-                #[cfg(any(test, feature = "test-hooks"))]
-                after_claim(cut);
-            }
+            let claimed = cut
+                .filter(|_| seq >= offered)
+                .map(|cut| self.claim(cut, followed.as_ref()));
             self.coverage.release(seq);
-            // What the watermark owes: the highest commit folded by the
-            // rounds since it last caught up, this one's last included, that
-            // the cut has not reached. A newer event defers it, never drops
-            // it; a replacement proves nothing about the commits before it.
-            owed = if replaced {
-                None
+            // What the watermark owes: the highest commit the rounds folded,
+            // this one's last included, that the cut or an index's claim has
+            // not reached. A newer event defers it, never drops it; a
+            // replacement proves nothing about the commits before it.
+            (owed, folded) = if replaced {
+                (None, None)
             } else {
-                let target = owed.map_or(last_commit, |o| o.target.max(last_commit));
-                cut.is_none_or(|cut| cut < target)
-                    .then_some(Owed { target, seq })
+                let target = folded.map_or(last_commit, |f| f.target.max(last_commit));
+                let last = Owed { target, seq };
+                let reached = |at: Option<u64>| at.is_some_and(|at| at >= target);
+                let refused = reached(cut) && claimed.is_some() && !reached(claimed);
+                unfollowed |= refused;
+                ((refused || !reached(cut)).then_some(last), Some(last))
             };
         }
         tracing::info!("vector index worker stopped");
@@ -269,7 +323,16 @@ impl Worker {
     /// with none, the cut is taken again before sleeping, and what still
     /// holds it (the closed bound, an entry not yet published, a newer event)
     /// comes as an event.
-    fn wait_first(&self, owed: &mut Option<Owed>) -> Woken {
+    ///
+    /// Nothing is claimed while the last look at the catalog failed
+    /// (`followed` is `None`): the debt waits for one that succeeds. A claim
+    /// an index refused asks for a look, `unfollowed`, before the wait.
+    fn wait_first(
+        &self,
+        owed: &mut Option<Owed>,
+        followed: Option<&Followed>,
+        unfollowed: &mut bool,
+    ) -> Woken {
         let pending = self.engine.pending_commits();
         let first = match *owed {
             // The watermark is the deployment's complete cut, so every commit
@@ -286,20 +349,20 @@ impl Worker {
                 {
                     AppliedWaitEnd::Event(event) => Some(event),
                     AppliedWaitEnd::Ready => {
-                        *owed = self.catch_up(o);
+                        *owed = self.catch_up(o, followed, unfollowed);
                         return Woken::Again;
                     }
                     AppliedWaitEnd::Interrupted => None,
                 }
             }
-            Some(o) => {
-                *owed = self.catch_up(o);
-                if owed.is_none() {
+            Some(o) if followed.is_some() => {
+                *owed = self.catch_up(o, followed, unfollowed);
+                if owed.is_none() || *unfollowed {
                     return Woken::Again;
                 }
                 self.applied.next(None)
             }
-            None => self.applied.next(None),
+            _ => self.applied.next(None),
         };
         first.map_or(Woken::Interrupted, Woken::Event)
     }
@@ -364,17 +427,85 @@ impl Worker {
     /// yet, and the round that folds it confirms the debt instead. The cut
     /// is read before the events staged, so every commit at or below it is
     /// among them by then.
-    fn catch_up(&self, owed: Owed) -> Option<Owed> {
+    fn catch_up(
+        &self,
+        owed: Owed,
+        followed: Option<&Followed>,
+        unfollowed: &mut bool,
+    ) -> Option<Owed> {
         let cut = self.engine.complete_cut_now();
         if owed.seq < self.position.staged() {
             return Some(owed);
         }
-        if let Some(cut) = cut {
-            self.registry.advance_indexed_hlc_all(cut);
-            #[cfg(any(test, feature = "test-hooks"))]
-            after_claim(cut);
+        let Some(cut) = cut else {
+            return Some(owed);
+        };
+        if self.claim(cut, followed) >= owed.target {
+            return None;
         }
-        cut.is_none_or(|cut| cut < owed.target).then_some(owed)
+        // Complete, and an index still does not claim it: it holds another
+        // interpretation than the catalog, or the look is too old to tell.
+        *unfollowed |= cut >= owed.target;
+        Some(owed)
+    }
+
+    /// Raise the freshness of every index to `cut`, every write at or below
+    /// which was folded, or as far below it as is proven: how far every
+    /// index was raised, or left to its build to raise it.
+    ///
+    /// The fold judged each write by the carriers the index holds. That
+    /// covers the cut only while they are the ones in force at it: those the
+    /// last look found, with no commit of the catalog since at or below the
+    /// cut. A complete cut has every such commit landed, so the catalog's
+    /// last commit tells, with no read of it; one past what the look covers
+    /// holds the claim at that.
+    ///
+    /// An index a build has yet to finish left the writes to it. Its claim
+    /// waits for the build, which compares the carriers itself.
+    fn claim(&self, cut: u64, followed: Option<&Followed>) -> u64 {
+        // The same for every index, and read for the first that needs it: a
+        // store without one pays nothing.
+        let mut proven: Option<u64> = None;
+        let mut covered = cut;
+        self.registry.for_each_maintained(|key, health, held| {
+            if !health.is_ready() && health.claim_once_built(cut) {
+                return;
+            }
+            // An index without a record is folded by the carriers in force.
+            let followed = followed.filter(|f| {
+                f.carriers
+                    .get(key)
+                    .is_some_and(|c| held.is_none_or(|held| held.base.as_ref() == Some(c)))
+            });
+            let Some(followed) = followed else {
+                covered = 0;
+                return;
+            };
+            let reach = *proven.get_or_insert_with(|| self.proven_by(followed, cut));
+            health.advance_indexed_hlc(reach);
+            covered = covered.min(reach);
+        });
+        #[cfg(any(test, feature = "test-hooks"))]
+        after_claim(cut);
+        covered
+    }
+
+    /// How far up to `cut` the carriers `followed` names are known to be the
+    /// ones in force.
+    fn proven_by(&self, followed: &Followed, cut: u64) -> u64 {
+        // A commit timestamp, far below u64::MAX.
+        let unseen_from = followed.through + 1;
+        match self
+            .engine
+            .may_have_changed_since(Partition::Schema, unseen_from)
+        {
+            Ok(false) => cut,
+            Ok(true) => cut.min(followed.through),
+            Err(e) => {
+                tracing::warn!(error = %e, "vector index worker cannot tell whether the catalog changed");
+                cut.min(followed.through)
+            }
+        }
     }
 
     /// Bring the nodes behind `keys` into every index that covers them.
@@ -559,9 +690,10 @@ impl Worker {
         }
         let targets: Vec<BuildTarget<'_>> = members
             .iter()
-            .map(|(_, hnsw, health, field_id, carriers)| BuildTarget {
+            .map(|(def, hnsw, health, field_id, carriers)| BuildTarget {
                 hnsw: hnsw.as_ref(),
                 health: health.as_ref(),
+                label: &def.label,
                 carriers: carriers.as_ref(),
                 field_id: *field_id,
             })
@@ -650,32 +782,40 @@ impl Interpretations {
 }
 
 impl Worker {
-    /// [`Self::sync_selections`], a failure logged: whether it succeeded, and
-    /// whether an index needs a rebuild. Searches stay exact after a failure,
-    /// reading from the store what the indexes do not hold, and the next
-    /// round or wake-up tries again.
-    fn sync_selections_logged(&self) -> (bool, bool) {
-        match self.sync_selections() {
-            Ok(stale) => (true, stale),
-            Err(e) => {
+    /// [`Self::sync_selections`], a failure logged and `None`. Searches stay
+    /// exact after a failure, reading from the store what the indexes do not
+    /// hold, and the next round or wake-up tries again.
+    fn sync_selections_logged(&self) -> Option<Synced> {
+        self.sync_selections()
+            .map_err(|e| {
                 tracing::warn!(error = %e, "vector index worker could not follow a change of what a type implies");
-                (false, false)
-            }
-        }
+            })
+            .ok()
     }
 
     /// Bring every index in line with the interpretations the catalog holds
     /// of its label: while a change of what a type implies is certified,
     /// keep the members of the candidate beside those in force; once it
-    /// ended, bring them back to the one now in force. Whether an index
-    /// holds neither, which only a rebuild brings back.
-    fn sync_selections(&self) -> Result<bool, String> {
+    /// ended, bring them back to the one now in force. What the catalog said,
+    /// and whether an index holds neither, which only a rebuild brings back.
+    fn sync_selections(&self) -> Result<Synced, String> {
         use coordinode_query::index::membership::{CatalogMembership, implied_carriers_at};
         let definitions = self.registry.all_definitions();
         if definitions.is_empty() {
-            return Ok(false);
+            return Ok(Synced {
+                stale: false,
+                followed: Followed {
+                    through: 0,
+                    carriers: FxHashMap::default(),
+                },
+            });
         }
         let mut rebuild = false;
+        // Taken before the snapshot, which therefore holds every commit at or
+        // below it: on a member, an entry applied later can carry a commit
+        // timestamp below the snapshot, never one below the complete cut.
+        let through = self.engine.complete_cut().unwrap_or(0);
+        let mut carriers = FxHashMap::default();
         // One catalog state for every index: the facts in force and the
         // candidates are never of two different commits.
         let (snapshot, _pin) = self.engine.pin_latest_snapshot();
@@ -698,6 +838,7 @@ impl Worker {
                 &mut CatalogMembership::candidates_at(&self.engine, snapshot),
             )
             .map_err(failed)?;
+            carriers.insert((def.label.clone(), property.to_string()), in_force.clone());
             // An index without a record is filled by its own build.
             let Some((held, revision)) = self.registry.held_at(&def.label, property) else {
                 continue;
@@ -777,7 +918,10 @@ impl Worker {
                 },
             }
         }
-        Ok(rebuild)
+        Ok(Synced {
+            stale: rebuild,
+            followed: Followed { through, carriers },
+        })
     }
 
     /// Insert every stored member of `def`'s label only the candidate

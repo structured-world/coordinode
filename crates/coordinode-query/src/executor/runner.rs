@@ -26551,6 +26551,7 @@ fn execute_create_vector_index(
         // interpretation it answers with.
         registry.record_built(label, property, carriers.clone());
 
+        let label_owned = label.to_string();
         registry
             .spawn_build(claim, format!("vec-backfill-{name}"), move |build_token| {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -26561,6 +26562,7 @@ fn execute_create_vector_index(
                         targets: &[crate::index::BuildTarget {
                             hnsw: hnsw.as_ref(),
                             health: health.as_ref(),
+                            label: &label_owned,
                             carriers: carriers.as_ref(),
                             field_id: property_id,
                         }],

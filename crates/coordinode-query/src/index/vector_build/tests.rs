@@ -168,6 +168,7 @@ impl Fixture {
             targets: &[BuildTarget {
                 hnsw,
                 health,
+                label: "Doc",
                 carriers: Some(&doc),
                 field_id: self.field,
             }],
@@ -274,6 +275,7 @@ impl Fixture {
                         targets: &[BuildTarget {
                             hnsw: &hnsw,
                             health: &health,
+                            label: "Doc",
                             carriers: Some(&doc),
                             field_id: self.field,
                         }],
@@ -300,6 +302,7 @@ impl Fixture {
             &[BuildTarget {
                 hnsw: &hnsw,
                 health: &health,
+                label: "Doc",
                 carriers: Some(&doc),
                 field_id: self.field,
             }],
@@ -517,6 +520,7 @@ fn a_scan_refused_for_released_history_starts_over_without_the_tap() {
         targets: &[BuildTarget {
             hnsw: &hnsw,
             health: &health,
+            label: "Doc",
             carriers: Some(&doc),
             field_id: fx.field,
         }],
@@ -609,6 +613,7 @@ fn a_build_begun_before_its_label_was_bound_claims_no_member_of_it() {
                 targets: &[BuildTarget {
                     hnsw: &hnsw,
                     health: &health,
+                    label: "Doc",
                     carriers: None,
                     field_id: fx.field,
                 }],
@@ -953,12 +958,14 @@ fn one_build_fills_every_index_of_the_shard() {
             BuildTarget {
                 hnsw: &docs,
                 health: &doc_health,
+                label: "Doc",
                 carriers: Some(&doc_carriers),
                 field_id: fx.field,
             },
             BuildTarget {
                 hnsw: &imgs,
                 health: &img_health,
+                label: "Img",
                 carriers: Some(&img_carriers),
                 field_id: pixels,
             },

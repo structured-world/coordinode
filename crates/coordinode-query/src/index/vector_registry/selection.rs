@@ -10,6 +10,7 @@
 use std::sync::atomic::Ordering;
 
 use coordinode_search::tantivy::Scope;
+use coordinode_vector::health::HealthSignal;
 use coordinode_vector::hnsw::SearchResult;
 use rustc_hash::FxHashMap;
 
@@ -99,6 +100,24 @@ impl VectorIndexRegistry {
             .unwrap_or_else(|e| e.into_inner())
             .get(&(label.to_string(), property.to_string()))
             .map(|s| (s.held.clone(), s.revision))
+    }
+
+    /// Visit every index, as `(label, property)`, with its freshness signal
+    /// and the record of what it holds, for its maintainer to claim the
+    /// freshness of each; nothing is copied.
+    ///
+    /// The records are read-locked throughout, before the signals: a build
+    /// puts its record down before it starts, so an index found ready here
+    /// has the record its graph was filled under.
+    pub fn for_each_maintained(
+        &self,
+        mut visit: impl FnMut(&(String, String), &HealthSignal, Option<&Held>),
+    ) {
+        let selections = self.selections.read().unwrap_or_else(|e| e.into_inner());
+        let health = self.health.read().unwrap_or_else(|e| e.into_inner());
+        for (key, signal) in health.iter() {
+            visit(key, signal, selections.get(key).map(|s| &s.held));
+        }
     }
 
     /// The revision of the record of what the index of `key` holds.
