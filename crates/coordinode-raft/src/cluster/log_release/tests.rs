@@ -531,6 +531,9 @@ struct Seen {
     builders: u64,
     built_or_building: u64,
     put_off: u64,
+    /// Builds that reached the gate after finding no room.
+    put_off_gate: u64,
+    last_persisted: Option<String>,
     snapshot: Option<u64>,
     paused_by_free_space: bool,
 }
@@ -543,9 +546,22 @@ fn seen(node: &RaftNode, engine: &StorageEngine) -> Seen {
         builders: crate::storage::BUILDERS_MADE.load(Ordering::SeqCst),
         built_or_building: crate::storage::BUILD_GATE.reached(),
         put_off: *node.snapshots_put_off.borrow(),
+        put_off_gate: crate::storage::PUT_OFF_GATE.reached(),
+        last_persisted: crate::storage::LAST_PERSISTED.lock().clone(),
         snapshot: snapshot_through(node),
         paused_by_free_space: engine.space().is_paused_by_free_space(),
     }
+}
+
+/// Wait until `what` holds, and tell what was seen when it does not.
+async fn reached(node: &RaftNode, engine: &StorageEngine, name: &str, what: impl Fn() -> bool) {
+    let waiting = async {
+        while !what() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let came = tokio::time::timeout(Duration::from_secs(10), waiting).await;
+    assert!(came.is_ok(), "{name}: {:?}", seen(node, engine));
 }
 
 /// Until openraft has dealt with every request sent before: it takes them in
@@ -572,41 +588,47 @@ async fn a_write_refused_before_a_put_off_build_ends_gives_the_log_back() {
     use crate::storage::{BUILD_GATE, BUILDERS_MADE, PUT_OFF_GATE};
     use core::sync::atomic::Ordering;
 
-    /// Long enough for the looks of the refusals before to be over.
-    const REST: Duration = Duration::from_millis(500);
-
     let (dir, engine) = limited_engine(1);
     let node = leader(&engine).await;
     let ids = ProposalIdGenerator::new();
-    for n in 1..=4 {
+    for n in 1..=3 {
+        write(&node, &ids, n);
+    }
+    // Nothing the snapshot covers is left, so only a new one gives any back:
+    // what openraft gave up before would be removed first, which takes room.
+    let covered = snapshot(&node).await;
+    write(&node, &ids, 4);
+    refuse_a_write(&engine);
+    purged(&node, covered).await;
+    for n in 5..=7 {
         write(&node, &ids, n);
     }
     let applied = node.applied_index();
-    // The base the group was founded on is all a snapshot covers so far, and
-    // its entries are purged: only a new one gives any back.
-    let base = snapshot_through(&node);
-    assert!(base < Some(applied), "the writes are past it: {base:?}");
     let builds = BUILD_GATE.reached();
+    let put_off = PUT_OFF_GATE.reached();
 
-    // Taking the last of the room is itself refused, a few times, and may
-    // start the build before all of it is gone: held until it is.
     let building = BUILD_GATE.hold();
     let scratch = dir.path().join("scratch");
     let taken = take_all_room(&engine, &scratch);
     refuse_a_write(&engine);
-    until("a build begins", || BUILD_GATE.reached() == builds + 1).await;
+    reached(&node, &engine, "a build begins", || {
+        BUILD_GATE.reached() > builds
+    })
+    .await;
     let held = PUT_OFF_GATE.hold();
     drop(building);
-    until("it finds no room", || PUT_OFF_GATE.reached() == 1).await;
+    reached(&node, &engine, "it finds no room", || {
+        PUT_OFF_GATE.reached() > put_off
+    })
+    .await;
     assert_eq!(BUILD_GATE.reached(), builds + 1, "one build so far");
 
     give_room_back(&engine, &scratch, taken);
-    tokio::time::sleep(REST).await;
     let asked = SNAPSHOTS_ASKED.load(Ordering::SeqCst);
     let builders = BUILDERS_MADE.load(Ordering::SeqCst);
     refuse_a_write(&engine);
-    until("another snapshot is asked for", || {
-        SNAPSHOTS_ASKED.load(Ordering::SeqCst) == asked + 1
+    reached(&node, &engine, "another snapshot is asked for", || {
+        SNAPSHOTS_ASKED.load(Ordering::SeqCst) > asked
     })
     .await;
     requests_dealt_with(&node).await;
@@ -631,7 +653,7 @@ async fn a_write_refused_before_a_put_off_build_ends_gives_the_log_back() {
     assert_eq!(sealed(&node), 0, "every sealed segment is gone");
     assert_eq!(BUILD_GATE.reached(), builds + 2, "one more build");
     assert_eq!(node.applied_index(), applied, "nothing was committed");
-    assert_written(&engine, 1..=4);
+    assert_written(&engine, 1..=7);
     node.shutdown().await.expect("shutdown");
 }
 

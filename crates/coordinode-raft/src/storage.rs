@@ -2622,6 +2622,11 @@ pub(crate) static PUT_OFF_GATE: BuildGate = BuildGate {
     moved: std::sync::Condvar::new(),
 };
 
+/// How the last snapshot build's flush ended, `None` before any.
+#[cfg(test)]
+pub(crate) static LAST_PERSISTED: parking_lot::Mutex<Option<String>> =
+    parking_lot::Mutex::new(None);
+
 /// Snapshot builders openraft was given: a request for a snapshot it takes
 /// makes one, a request it ignores makes none.
 #[cfg(test)]
@@ -3857,6 +3862,8 @@ impl RaftSnapshotBuilder<TypeConfig> for CoordinodeSnapshotBuilder {
                 persist_ms = started.elapsed().as_secs_f64() * 1e3,
                 "persisted the store for a log compaction"
             );
+            #[cfg(test)]
+            LAST_PERSISTED.lock().replace(format!("{persisted:?}"));
             persisted
         })
         .await
