@@ -29,7 +29,7 @@ fn open_db() -> (Database, tempfile::TempDir) {
 /// the graphs: a commit is taken as well when the graph's build is left to
 /// put it in, or when the graph was filled before its label had an identity
 /// and is yet to be filled anew.
-fn commits_taken(db: &Database) -> bool {
+pub(super) fn commits_taken(db: &Database) -> bool {
     // The embedded database keeps its nodes on shard 1.
     db.vector_index_registry().delta(1).is_empty()
 }

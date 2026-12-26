@@ -1969,6 +1969,16 @@ fn await_indexed(db: &Database, members: usize) {
 /// for as many is answered from that graph, nearest `[1, 0]` first as listed.
 /// One for more than there are would be answered by a scan.
 fn assert_served_by_the_graph(db: &mut Database, titles: &[&str]) {
+    // The worker counts a commit as taken only after its vectors are in the
+    // graph; a search between the two reads the commit's nodes from the store.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !super::vector_index_ddl::commits_taken(db) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the worker never took every commit"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     let stored = db
         .execute_cypher("MATCH (n) WHERE n.emb IS NOT NULL RETURN n.title AS title, id(n) AS id")
         .expect("stored");
