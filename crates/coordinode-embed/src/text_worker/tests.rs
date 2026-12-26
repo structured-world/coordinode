@@ -182,6 +182,24 @@ fn a_failed_fold_is_not_released_by_the_next_one() {
         .expect("register");
     let mut interner = coordinode_core::graph::intern::FieldInterner::new();
     let body = interner.intern("body");
+    // Built for its label, empty: the worker's folds write an index only once
+    // its build did.
+    coordinode_modality::LocalSchemaStore::new(&engine)
+        .bind_label("Article")
+        .expect("bind label");
+    registry
+        .rebuild_index("Article", "body", |language| {
+            coordinode_query::index::text_registry::stored_texts(
+                &engine,
+                1,
+                &interner,
+                "Article",
+                ("body", language),
+                0,
+            )
+            .map_err(String::from)
+        })
+        .expect("build");
     let fields = std::sync::Arc::new(FlakyFields {
         fields: interner,
         failing: std::sync::atomic::AtomicBool::new(true),
@@ -197,11 +215,16 @@ fn a_failed_fold_is_not_released_by_the_next_one() {
         std::sync::Arc::clone(&coverage),
         1,
     );
+    // The worker's first look at the catalog reads the dictionary twice; it
+    // then sleeps until an event.
+    eventually("the first look was refused", || {
+        fields.refused.load(SeqCst) >= 2
+    });
 
-    // The fold and the rebuild after it both fail.
+    // The fold and the rebuild after it both fail, a read each.
     apply_article(&engine, 1, 7, body, "first words");
     eventually("the fold and its rebuild were refused", || {
-        fields.refused.load(SeqCst) >= 2
+        fields.refused.load(SeqCst) >= 4
     });
     fields.failing.store(false, SeqCst);
 
