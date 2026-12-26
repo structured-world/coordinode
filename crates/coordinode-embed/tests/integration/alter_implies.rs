@@ -1919,6 +1919,190 @@ fn a_carrier_breaking_a_gained_constraint_refuses_the_change() {
     assert_eq!(rows[0].get("changed"), Some(&Value::Bool(false)));
 }
 
+/// `Thing` with one node and a ready vector index of two dimensions, `Task`
+/// free to hold a vector of any.
+fn things_of_two_dimensions(dir: &std::path::Path) -> Database {
+    let mut db = Database::open(dir).expect("open");
+    db.set_index_build_config(coordinode_query::index::IndexBuildConfig {
+        statement_wait: std::time::Duration::from_secs(10),
+        ..db.index_build_config()
+    });
+    for statement in [
+        "CREATE NODE TYPE Thing WITH (title: STRING)",
+        "ALTER LABEL Thing SET SCHEMA FLEXIBLE",
+        "CREATE NODE TYPE Task WITH (title: STRING)",
+        "ALTER LABEL Task SET SCHEMA FLEXIBLE",
+        r#"CREATE VECTOR INDEX thing_emb ON :Thing(emb) OPTIONS {metric: "l2", dimensions: 2}"#,
+        "CREATE (:Thing {title: 'thing', emb: [0.0, 1.0]})",
+    ] {
+        db.execute_cypher(statement)
+            .unwrap_or_else(|e| panic!("{statement}: {e}"));
+    }
+    await_vector_settled(&db, "built");
+    db
+}
+
+/// How many members the graph of the vector index on `:Thing(emb)` holds.
+fn indexed_things(db: &Database) -> usize {
+    let graph = db
+        .vector_index_registry()
+        .get("Thing", "emb")
+        .expect("the index");
+    graph.read().expect("not poisoned").len()
+}
+
+/// Wait until the graph of the vector index on `:Thing(emb)` holds `members`.
+fn await_indexed(db: &Database, members: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while indexed_things(db) != members {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} members, never {members}",
+            indexed_things(db)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// A stored carrier of the type whose vector an index of the label it would
+/// come to carry cannot take refuses the change, as a constraint it breaks
+/// does: the index and the node are named, and the label is served by the
+/// same index as before. Once the vector is of the index's dimension the
+/// same change goes in force and the node is found. Before, the change never
+/// ended: the statement answered that it was still being proved.
+#[test]
+fn a_carrier_a_gained_vector_index_cannot_take_refuses_the_change() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = things_of_two_dimensions(dir.path());
+    db.execute_cypher("CREATE (:Task {title: 'task', emb: [1.0, 0.0, 0.0]})")
+        .expect("no index of :Task says what it holds");
+
+    let err = refused(&mut db, "ALTER NODE TYPE Task SET IMPLIES (Thing)");
+    assert!(
+        err.contains(":Thing(emb)") && err.contains("dimensions differ: 3 and 2"),
+        "{err}"
+    );
+    await_folded(&db);
+    await_vector_settled(&db, "withdrawn");
+    assert_eq!(nearest_things(&mut db, 2, None), ["thing"]);
+
+    db.execute_cypher("MATCH (t:Task) SET t.emb = [1.0, 0.0]")
+        .expect("the vector is replaced");
+    db.execute_cypher("ALTER NODE TYPE Task SET IMPLIES (Thing)")
+        .expect("nothing is left to refuse it");
+    await_vector_settled(&db, "gained");
+    assert_eq!(nearest_things(&mut db, 2, None), ["task", "thing"]);
+}
+
+/// While a change an index refused is still being certified, nothing written
+/// meanwhile has the index read every node for it again: neither writes of
+/// the label's own nodes nor another change of the catalog, which are not
+/// held up either. Before, each of them did.
+#[test]
+fn a_refused_change_is_not_scanned_for_again() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    const SOON: std::time::Duration = std::time::Duration::from_secs(10);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = things_of_two_dimensions(dir.path());
+    db.execute_cypher("CREATE (:Task {title: 'task', emb: [1.0, 0.0, 0.0]})")
+        .expect("task");
+    await_folded(&db);
+
+    let scans = std::sync::Arc::new(AtomicUsize::new(0));
+    let (scanned, begins) = std::sync::mpsc::channel();
+    let counted = std::sync::Arc::clone(&scans);
+    *coordinode_embed::vector_worker::SCAN_FAILS.lock() = Some(Box::new(move || {
+        counted.fetch_add(1, SeqCst);
+        scanned.send(()).unwrap_or_default();
+        false
+    }));
+    // The certification is held before it asks what the indexes made of it.
+    let (go, going) = std::sync::mpsc::channel::<()>();
+    *coordinode_query::index::lifecycle::AFTER_PROOF.lock() = Some(Box::new(move || {
+        going.recv_timeout(SOON).unwrap_or_default();
+    }));
+    let options = coordinode_embed::db::StatementOptions::default();
+    let run = |query: &str| db.execute_cypher_shared_with(query, None, None, &options);
+
+    let altered = std::thread::scope(|scope| {
+        let altering = scope.spawn(|| run("ALTER NODE TYPE Task SET IMPLIES (Thing)"));
+        begins
+            .recv_timeout(SOON)
+            .expect("the index reads the nodes");
+        for (statement, members) in [
+            ("CREATE (:Thing {title: 'second', emb: [0.0, 2.0]})", 2),
+            ("CREATE NODE TYPE Unrelated WITH (title: STRING)", 2),
+            ("CREATE (:Thing {title: 'third', emb: [0.0, 3.0]})", 3),
+            ("CREATE (:Thing {title: 'fourth', emb: [0.0, 4.0]})", 4),
+        ] {
+            run(statement).unwrap_or_else(|e| panic!("{statement}: {e}"));
+            await_indexed(&db, members);
+        }
+        assert_eq!(scans.load(SeqCst), 1, "the nodes were read again");
+        go.send(()).expect("the certification is held");
+        altering.join().expect("the ALTER thread")
+    });
+    let err = altered
+        .expect_err("the index cannot take the task")
+        .to_string();
+    assert!(err.contains(":Thing(emb)"), "{err}");
+}
+
+/// A carrier written after the index was prepared for the change, and which
+/// the index cannot take, refuses the change too and leaves the index as it
+/// was: its own members are not built again for a node that is none of them.
+/// Before, the write had every vector index of the store rebuilt.
+#[test]
+fn a_carrier_written_meanwhile_refuses_the_change_and_not_the_index() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    const SOON: std::time::Duration = std::time::Duration::from_secs(10);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = things_of_two_dimensions(dir.path());
+    db.execute_cypher("CREATE (:Task {title: 'task', emb: [1.0, 0.0]})")
+        .expect("task");
+    await_folded(&db);
+
+    let (go, going) = std::sync::mpsc::channel::<()>();
+    *coordinode_query::index::lifecycle::AFTER_PROOF.lock() = Some(Box::new(move || {
+        going.recv_timeout(SOON).unwrap_or_default();
+    }));
+    let options = coordinode_embed::db::StatementOptions::default();
+    let run = |query: &str| db.execute_cypher_shared_with(query, None, None, &options);
+    let registry = db.vector_index_registry();
+    let rebuilt = std::sync::Arc::new(AtomicBool::new(false));
+    let rebuilds = std::sync::Arc::clone(&rebuilt);
+
+    let altered = std::thread::scope(|scope| {
+        let altering = scope.spawn(|| run("ALTER NODE TYPE Task SET IMPLIES (Thing)"));
+        let deadline = std::time::Instant::now() + SOON;
+        while !matches!(
+            registry.held("Thing", "emb"),
+            Some(held) if matches!(held.candidate, Some((_, true)))
+        ) {
+            assert!(std::time::Instant::now() < deadline, "never prepared");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        *coordinode_query::index::vector_build::BEFORE_TAKE.lock() =
+            Some(Box::new(move |_| rebuilds.store(true, SeqCst)));
+        run("CREATE (:Task {title: 'odd', emb: [1.0, 0.0, 0.0]})").expect("a task");
+        run("CREATE (:Thing {title: 'second', emb: [0.0, 2.0]})").expect("a thing");
+        // The two things and the task the change gains.
+        await_indexed(&db, 3);
+        assert!(!rebuilt.load(SeqCst), "the index was built again");
+        go.send(()).expect("the certification is held");
+        altering.join().expect("the ALTER thread")
+    });
+    let err = altered
+        .expect_err("the index cannot take the task")
+        .to_string();
+    assert!(
+        err.contains(":Thing(emb)") && err.contains("dimensions differ: 3 and 2"),
+        "{err}"
+    );
+}
+
 /// What publishing a change reads of the catalog and stages for it counts
 /// against the statement's own memory: in a statement too small for it the
 /// change is refused before anything of it is published, so the same change
