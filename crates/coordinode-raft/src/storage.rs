@@ -3928,7 +3928,7 @@ impl SavedState {
 /// that.
 ///
 /// The store itself is the snapshot: everything through the entry named was
-/// put on disk before openraft was asked to build ([`AppliedState::persist`]),
+/// put on disk before openraft was asked to build,
 /// and nothing is copied or serialized. A follower that needs the data gets
 /// the store pinned at send time (`get_current_snapshot`).
 pub struct CoordinodeSnapshotBuilder {
