@@ -672,6 +672,62 @@ fn an_activation_excludes_writers_of_its_label() {
     assert!(!writer.compatible_with(&ddl));
 }
 
+/// A search for a cycle keeps every change of the definitions it read out,
+/// whatever catalog generation the change was made under, and neither another
+/// search nor a writer of the label's nodes.
+/// Bug prevented: two attempts each closing half of a cycle both landing.
+#[test]
+fn a_search_for_a_cycle_excludes_changes_of_what_it_read() {
+    let read = ClaimPredicate::ImplicationsRead {
+        id: crate::schema::label_id::LabelId::new(7),
+        revision: 3,
+    };
+    let search = label_schema("Doc", read.clone());
+    for change in [
+        ClaimPredicate::SchemaActivated { revision: 4 },
+        ClaimPredicate::CandidatePublished { revision: 4 },
+    ] {
+        for generation in [GEN, GEN + 1] {
+            let change = set(vec![Claim::new(
+                ClaimScope::LabelSchema {
+                    namespace: crate::namespace::NamespaceId::from_raw(1),
+                    label: "Doc".to_string(),
+                },
+                change.clone(),
+                generation,
+            )]);
+            let search = label_schema_in(1, "Doc", read.clone());
+            assert!(!search.compatible_with(&change), "{change:?}");
+            assert!(!change.compatible_with(&search), "{change:?}");
+            assert!(change.compatible_with(&label_schema_in(1, "Other", read.clone())));
+        }
+    }
+    for beside in [
+        read.clone(),
+        ClaimPredicate::SchemaRead { revision: 2 },
+        ClaimPredicate::CandidateAdmits { revision: 3 },
+    ] {
+        let beside = label_schema("Doc", beside);
+        assert!(search.compatible_with(&beside), "{beside:?}");
+        assert!(beside.compatible_with(&search), "{beside:?}");
+    }
+}
+
+/// A scope is covered by a claim on it, whatever that claim asserts, and by
+/// none on another scope.
+#[test]
+fn a_scope_is_covered_by_any_claim_on_it() {
+    let held = label_schema_in(1, "Doc", ClaimPredicate::SchemaRead { revision: 3 });
+    let scope = |namespace, label: &str| ClaimScope::LabelSchema {
+        namespace: crate::namespace::NamespaceId::from_raw(namespace),
+        label: label.to_string(),
+    };
+    assert!(held.covers(&scope(1, "Doc")));
+    assert!(!held.covers(&scope(2, "Doc")));
+    assert!(!held.covers(&scope(1, "User")));
+    assert!(!ClaimSet::new().covers(&scope(1, "Doc")));
+}
+
 /// Two activations of one label cannot both become its schema.
 #[test]
 fn two_activations_of_one_label_conflict() {

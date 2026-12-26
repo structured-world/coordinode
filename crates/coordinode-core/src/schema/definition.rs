@@ -767,6 +767,35 @@ impl LabelSchema {
         schema.activate_candidate().then_some(schema)
     }
 
+    /// Whether this definition does nothing to `earlier` but decide its
+    /// candidate: in force now or withdrawn, and with it the presence and
+    /// type constraints the same proof was to establish. A node that
+    /// satisfied `earlier` and its candidate satisfies this one.
+    pub fn only_settles(&self, earlier: &Self) -> bool {
+        if earlier.candidate.is_none() || self.candidate.is_some() {
+            return false;
+        }
+        let proved_with_it = |c: &NodeConstraint| {
+            c.state == ConstraintState::Validating && c.checks_each_node() && !c.owns_index()
+        };
+        let mut withdrawn = earlier.clone();
+        withdrawn.schema_revision = self.schema_revision;
+        let mut activated = withdrawn.clone();
+
+        withdrawn.candidate = None;
+        withdrawn.constraints.retain(|c| !proved_with_it(c));
+        if *self == withdrawn {
+            return true;
+        }
+        activated.activate_candidate();
+        for constraint in &mut activated.constraints {
+            if proved_with_it(constraint) {
+                constraint.state = ConstraintState::Active;
+            }
+        }
+        *self == activated
+    }
+
     /// Whether some stored node could break this definition. A FLEXIBLE one
     /// checks only NOT NULL and the per-node constraints; without either it
     /// admits every node, so putting it in force needs no proof. Uniqueness

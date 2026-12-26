@@ -2712,7 +2712,6 @@ fn a_binary_load_outlives_a_label_change_coming_into_force() {
 /// fit: the batch is refused whole and the load stays recorded.
 #[test]
 fn a_binary_load_is_refused_for_what_a_label_became_after_it_settled() {
-    // A property the type lacks.
     let (db, _dir, loaded) = binary_load_while_a_change_settles(Some(("due", &[])));
     assert!(
         matches!(&loaded, Err(restore::RestoreError::SchemaMismatch(why))
@@ -2721,12 +2720,22 @@ fn a_binary_load_is_refused_for_what_a_label_became_after_it_settled() {
     );
     assert!(!agreeing_schemas(&db, "due").contains_key("Task"));
     assert!(load_recorded(&db));
+}
 
-    // An implication closing a cycle with the type's.
+/// The label coming to imply the type in that same moment: the batch is
+/// refused for the cycle it would close, found by the commit alone, since the
+/// search before it had seen none.
+#[test]
+fn a_binary_load_closes_no_cycle_with_what_a_label_became_after_it_settled() {
     let (db, _dir, loaded) = binary_load_while_a_change_settles(Some(("title", &["Task"])));
-    let refused = loaded.expect_err("a cycle").to_string();
-    assert!(refused.contains("Thing"), "{refused}");
-    assert!(!agreeing_schemas(&db, "a cycle").contains_key("Task"));
+    assert!(
+        matches!(&loaded, Err(restore::RestoreError::SchemaMismatch(why))
+            if why.contains("implies itself") && why.contains("Thing")),
+        "{loaded:?}"
+    );
+    let after = agreeing_schemas(&db, "a cycle");
+    assert_eq!(after["Thing"].implies(), ["Task"]);
+    assert!(!after.contains_key("Task"));
     assert!(load_recorded(&db));
 }
 
@@ -2749,7 +2758,9 @@ fn binary_load_while_a_change_settles(
 
     const WAIT: Duration = Duration::from_secs(30);
 
-    let (input, task_begins) = thing_then_task();
+    // The identity the target gives `Task` where `Thing` comes to imply it
+    // first: the one after the newest of the dump.
+    let (input, task_begins) = thing_then_task(91);
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path()).unwrap();
     let declare = |property: &str, implies: &[&str]| {
@@ -2836,9 +2847,9 @@ impl restore::RestoreSource for Settling<'_> {
 }
 
 /// A binary dump of `Thing`, and of `Free` beside it, filling one batch of a
-/// load, then of `Task` implying `Thing`; and where the records of `Task`
-/// begin.
-fn thing_then_task() -> (Vec<u8>, usize) {
+/// load, then of `Task` implying `Thing`, under the identity `task_id`; and
+/// where the records of `Task` begin.
+fn thing_then_task(task_id: u32) -> (Vec<u8>, usize) {
     use coordinode_core::schema::definition::{
         EDGE_TYPE_NAME_KEY_PREFIX, LabelSchema, PlacementPolicy, PropertyDef, PropertyType,
         encode_label_current_revision_key, encode_label_schema_key,
@@ -2881,7 +2892,7 @@ fn thing_then_task() -> (Vec<u8>, usize) {
         let name = [EDGE_TYPE_NAME_KEY_PREFIX, format!("T{n}").as_bytes()].concat();
         (name, Vec::new())
     });
-    let task = records(&of("Task", &["title", "note"], &["Thing"]), 70);
+    let task = records(&of("Task", &["title", "note"], &["Thing"]), task_id);
     let task_begins = task[0].0.clone();
     let entries: Vec<_> = first
         .clone()
@@ -2907,7 +2918,7 @@ fn binary_load_over_a_changed_label(gained: &str, implies: bool, refused_for: Op
     use crate::{Intent, LabelDeclaration, SchemaPackage};
     use coordinode_core::schema::definition::{PropertyDef, PropertyType};
 
-    let (input, task_begins) = thing_then_task();
+    let (input, task_begins) = thing_then_task(70);
     let fits = refused_for.is_none();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path()).unwrap();

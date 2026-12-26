@@ -717,6 +717,8 @@ impl<'t, 'a> Load<'t, 'a> {
         if let Some(cycle) = cycle {
             return Err(RestoreError::implication_cycle(&cycle));
         }
+        // What the commit takes to decide the batch, given back with it.
+        txn.charge_writes_to(Some(Arc::new(self.target.budget.part())));
         (self.target.commit)(txn)
     }
 

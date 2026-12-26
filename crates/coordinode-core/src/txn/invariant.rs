@@ -28,6 +28,7 @@ use crate::graph::node::NodeId;
 use crate::index::derive::IndexInterpretation;
 use crate::index::identity::GenerationId;
 use crate::namespace::NamespaceId;
+use crate::schema::label_id::LabelId;
 
 /// Which direction of an edge type a scope covers.
 #[derive(
@@ -308,6 +309,18 @@ pub enum ClaimPredicate {
         /// The revision being published.
         revision: u64,
     },
+    /// The attempt searched for a cycle its publications would close and read
+    /// here what the label implies, under each outcome of its candidate. Its
+    /// result depends on no cycle being closed, not on this definition: one
+    /// that changed since has the search made again over what is there now.
+    /// No writer of nodes states it.
+    ImplicationsRead {
+        /// The identity the name was bound to, `None` for a name bound to
+        /// none: a definition under another one is of another label.
+        id: Option<LabelId>,
+        /// The revision read, `0` for a label without a definition.
+        revision: u64,
+    },
     /// The attempt adds a type to the set its scope names, takes one out, or
     /// puts a candidate's implication in force. Attempts doing so do not
     /// depend on each other: each writes the record of its own type.
@@ -358,13 +371,17 @@ pub enum ClaimPredicate {
 }
 
 impl ClaimPredicate {
-    /// Whether this is a writer's dependence on the schema its scope names,
-    /// plain or held to a candidate: what each such claim depends on is that
-    /// schema alone, re-checked by its own evaluation at commit.
-    fn is_writer_schema_read(&self) -> bool {
+    /// Whether this is a dependence on the schema its scope names as it was
+    /// read, by a writer (plain or held to a candidate) or by a search for a
+    /// cycle: what each such claim depends on is re-checked by its own
+    /// evaluation at commit.
+    fn is_schema_read(&self) -> bool {
         matches!(
             self,
-            Self::SchemaRead { .. } | Self::CandidateAdmits { .. } | Self::WrittenUnderDefinition
+            Self::SchemaRead { .. }
+                | Self::CandidateAdmits { .. }
+                | Self::ImplicationsRead { .. }
+                | Self::WrittenUnderDefinition
         )
     }
 }
@@ -436,7 +453,7 @@ impl Claim {
             // generation between their reads leaves them independent.
             // Neither do changes of one set of implying types, each of the
             // record of its own type, nor enumerations of it.
-            if (self.predicate.is_writer_schema_read() && other.predicate.is_writer_schema_read())
+            if (self.predicate.is_schema_read() && other.predicate.is_schema_read())
                 || matches!(
                     (&self.predicate, &other.predicate),
                     (
@@ -595,19 +612,24 @@ impl Claim {
             // own evaluation, not by its neighbours.
             // Each writer's own records are what a candidate check decides,
             // so writers held to a candidate do not depend on each other
-            // either.
+            // either. A search for a cycle writes nothing under the label.
             (
-                SchemaRead { .. } | CandidateAdmits { .. },
-                SchemaRead { .. } | CandidateAdmits { .. },
+                SchemaRead { .. } | CandidateAdmits { .. } | ImplicationsRead { .. },
+                SchemaRead { .. } | CandidateAdmits { .. } | ImplicationsRead { .. },
             ) => true,
 
             // An activation validates the stored nodes under the new schema;
             // a write validated under the old one in flight beside it would
             // land unseen by that validation and unbound by the new rule.
-            // Two activations of one label cannot both be the current one.
+            // Two activations of one label cannot both be the current one. A
+            // cycle searched for over the old schema could be closed by the
+            // new one, and neither attempt would see the other's half.
             (
                 SchemaActivated { .. },
-                SchemaRead { .. } | CandidateAdmits { .. } | SchemaActivated { .. },
+                SchemaRead { .. }
+                | CandidateAdmits { .. }
+                | ImplicationsRead { .. }
+                | SchemaActivated { .. },
             ) => false,
 
             // Relationships written under one definition do not depend on
@@ -624,6 +646,7 @@ impl Claim {
                 CandidatePublished { .. },
                 SchemaRead { .. }
                 | CandidateAdmits { .. }
+                | ImplicationsRead { .. }
                 | SchemaActivated { .. }
                 | CandidatePublished { .. },
             ) => false,
@@ -888,6 +911,15 @@ impl ClaimSet {
     /// The claims held, in the order they were stated.
     pub fn claims(&self) -> &[Claim] {
         &self.claims
+    }
+
+    /// Whether the set holds a claim, of any predicate, on `scope` itself.
+    pub fn covers(&self, scope: &ClaimScope) -> bool {
+        self.by_scope.get(&scope_key(scope)).is_some_and(|slots| {
+            slots
+                .iter()
+                .any(|&at| self.claims[at as usize].scope == *scope)
+        })
     }
 
     /// Whether the set holds the claim on the unique value `tuple` of

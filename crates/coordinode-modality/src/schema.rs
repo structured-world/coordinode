@@ -970,11 +970,13 @@ impl<'a> LocalSchemaStore<'a> {
     /// Why a label whose definition `txn` publishes would imply itself, with
     /// every definition staged on it in place; `None` when none would. Only
     /// the labels such a definition reaches are read, each as a dependence
-    /// of the commit: one changed past the view, or beside the commit,
-    /// refuses it. Asked once everything is staged, for a publication not
-    /// declared through DDL, which asks it of each declaration. `budget` pays
-    /// for the search. The dependences outlive it with `txn`: `stated`, a
-    /// charge on the same budget, pays for them, and is let go once `txn` is.
+    /// of the commit: none changes beside it, and where one changed past the
+    /// view the commit searches again over what there is by then, refusing a
+    /// cycle, or a way to a label not read here. Asked once everything is
+    /// staged, for a publication not declared through DDL, which asks it of
+    /// each declaration. `budget` pays for the search. The dependences outlive
+    /// it with `txn`: `stated`, a charge on the same budget, pays for them,
+    /// and is let go once `txn` is.
     ///
     /// # Errors
     ///
@@ -1132,6 +1134,8 @@ fn binding_at_key(
 /// The definition of a label as a transaction sees it, before its body is
 /// read.
 struct DeclaredLabel {
+    /// The identity the name is bound to; `None` for a name bound to none.
+    id: Option<LabelId>,
     /// Where the body is stored and its revision; `None` without a
     /// definition.
     body: Option<(Vec<u8>, u64)>,
@@ -1153,9 +1157,11 @@ fn declared_label_txn(txn: &mut Transaction, name: &str) -> StoreResult<Declared
     // writer of it, a declaration included.
     let own_pointer = txn.buffered(Partition::Schema, &pointer_key).is_some();
     let binding = binding_at_key(txn, name, &pointer_key)?;
+    let id = binding.and_then(|b| b.live_id());
     let revision = binding.map_or(0, |b| b.declared_revision());
     let Some(binding) = binding.filter(|_| revision != 0) else {
         return Ok(DeclaredLabel {
+            id,
             body: None,
             own_pointer,
             depends_on: (!own_pointer).then_some(0),
@@ -1164,6 +1170,7 @@ fn declared_label_txn(txn: &mut Transaction, name: &str) -> StoreResult<Declared
     let schema_key = encode_label_schema_key(binding.id, revision);
     let stored = !own_pointer && txn.buffered(Partition::Schema, &schema_key).is_none();
     Ok(DeclaredLabel {
+        id,
         body: Some((schema_key, revision)),
         own_pointer,
         depends_on: stored.then_some(revision),
@@ -1237,9 +1244,12 @@ impl<'c, 'b> PaidDependences<'c, 'b> {
 }
 
 /// What label `name` implies as `txn` sees it, under each outcome of its
-/// candidate, with the dependences of [`SchemaStore::load_label_txn`]. Read
-/// where the stored definition is held: only the implied names are taken out
-/// of it, and `charge` pays for them before they are.
+/// candidate. The commit depends on what a search for a cycle over these
+/// answers concludes, not on each definition staying as it is; the nodes
+/// `txn` writes answer to a candidate as after
+/// [`SchemaStore::load_label_txn`]. Read where the stored definition is held:
+/// only the implied names are taken out of it, and `charge` pays for them
+/// before they are.
 fn implication_outcomes_txn(
     txn: &mut Transaction,
     name: &str,
@@ -1248,7 +1258,8 @@ fn implication_outcomes_txn(
 ) -> StoreResult<Option<ImplicationOutcomes>> {
     let declared = declared_label_txn(txn, name)?;
     if let Some(revision) = declared.depends_on {
-        dependences.state(txn, name, ClaimPredicate::SchemaRead { revision })?;
+        let id = declared.id;
+        dependences.state(txn, name, ClaimPredicate::ImplicationsRead { id, revision })?;
     }
     let Some((schema_key, revision)) = declared.body else {
         return Ok(None);

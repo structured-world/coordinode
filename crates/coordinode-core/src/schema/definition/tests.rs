@@ -925,6 +925,69 @@ fn a_candidate_is_put_in_force_in_place_of_the_facts() {
     assert!(!schema.activate_candidate());
 }
 
+/// A definition only settles another's candidate when it is that one with the
+/// candidate in force, or without it, the checks proved with it established
+/// or gone. One still carrying a candidate, or changing anything besides,
+/// does more; without a candidate there is nothing to settle.
+#[test]
+fn a_definition_only_settles_a_candidate_put_in_force_or_withdrawn() {
+    let constraint = |name: &str, kind, state| NodeConstraint {
+        name: name.into(),
+        properties: vec!["title".into()],
+        kind,
+        state,
+        scope: None,
+    };
+    let mut plain = LabelSchema::new_node_id("Doc");
+    plain.add_property(PropertyDef::new("title", PropertyType::String));
+    // Settled by an index build, not with the candidate.
+    plain.constraints = vec![constraint(
+        "title_unique",
+        ConstraintKind::Unique,
+        ConstraintState::Validating,
+    )];
+    let mut earlier = plain.clone();
+    earlier.constraints.push(constraint(
+        "title_present",
+        ConstraintKind::NotNull,
+        ConstraintState::Validating,
+    ));
+    let mut properties = earlier.properties.clone();
+    properties.insert(
+        "note".into(),
+        PropertyDef::new("note", PropertyType::String),
+    );
+    earlier.set_candidate(super::LabelCandidate {
+        properties,
+        mode: SchemaMode::Strict,
+        implies: Some(vec!["Thing".into()]),
+        operation: crate::index::identity::GenerationId::from_raw(4),
+    });
+
+    let mut withdrawn = plain.clone();
+    withdrawn.schema_revision = earlier.schema_revision + 1;
+    assert!(withdrawn.only_settles(&earlier));
+
+    let mut activated = earlier.clone();
+    activated.activate_candidate();
+    activated.schema_revision += 1;
+    assert!(
+        !activated.only_settles(&earlier),
+        "a proved check left unestablished"
+    );
+    activated.constraints[1].state = ConstraintState::Active;
+    assert!(activated.only_settles(&earlier));
+
+    let mut indexed = activated.clone();
+    indexed.constraints[0].state = ConstraintState::Active;
+    assert!(!indexed.only_settles(&earlier), "an index build as well");
+    let mut further = activated.clone();
+    further.add_property(PropertyDef::new("due", PropertyType::Int).not_null());
+    assert!(!further.only_settles(&earlier), "another change as well");
+    assert!(!earlier.only_settles(&earlier), "nothing decided");
+    assert!(!plain.only_settles(&plain), "nothing to decide");
+}
+
 /// A candidate changing what a type implies keeps the implications in force
 /// until it is activated, then replaces them; one leaving them out changes
 /// none, and one naming the same set is no change.

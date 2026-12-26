@@ -6390,6 +6390,7 @@ impl Database {
             Err(CommitError::ImplicationContradicted { label, reason }) => {
                 Err(RestoreError::implication_contradicted(&label, &reason))
             }
+            Err(CommitError::Budget(stop)) => Err(RestoreError::Budget(stop)),
             Err(e) => Err(RestoreError::Storage(e.to_string())),
         }
     }

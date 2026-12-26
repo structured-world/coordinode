@@ -1227,6 +1227,267 @@ fn a_set_of_implying_types_is_held_to_what_the_view_showed() {
     assert_eq!(unchanged(changed), Verdict::Broken, "one went");
 }
 
+/// `name` implying `implies`, at `revision`.
+fn implying(
+    name: &str,
+    implies: &[&str],
+    revision: u64,
+) -> coordinode_core::schema::definition::LabelSchema {
+    let mut schema = coordinode_core::schema::definition::LabelSchema::new_node_id(name);
+    schema.set_implies(implies.iter().map(ToString::to_string).collect());
+    schema.schema_revision = revision;
+    schema
+}
+
+/// What an attempt making `A` imply `B` stages, and states having searched
+/// for a cycle through the labels `read` as the store holds them now. The
+/// claim on `read[n]` is the one at `n + 1`.
+fn searched(
+    engine: &StorageEngine,
+    read: &[&str],
+) -> (crate::engine::transaction::WriteBuffer, ClaimSet) {
+    use coordinode_core::schema::definition::encode_label_current_revision_key;
+    use coordinode_core::schema::label_id::{BindingState, LabelBinding};
+
+    let claim = |label: &str, predicate| {
+        Claim::new(
+            ClaimScope::LabelSchema {
+                namespace: engine.namespace(),
+                label: label.to_string(),
+            },
+            predicate,
+            GEN,
+        )
+    };
+    let published = implying("A", &["B"], 1);
+    let binding = LabelBinding {
+        id: bind(engine, "A"),
+        revision: 1,
+        state: BindingState::Declared,
+    };
+    let points = BTreeMap::from([
+        (
+            (Partition::Schema, body_key(engine, "A", 1)),
+            Some(published.to_msgpack().expect("encode")),
+        ),
+        (
+            (Partition::Schema, encode_label_current_revision_key("A")),
+            Some(binding.encode().to_vec()),
+        ),
+    ]);
+    let mut claims = ClaimSet::new();
+    claims.insert(claim(
+        "A",
+        ClaimPredicate::CandidatePublished { revision: 1 },
+    ));
+    for label in read {
+        let binding = stored_binding(engine, label).expect("binding");
+        claims.insert(claim(
+            label,
+            ClaimPredicate::ImplicationsRead {
+                id: binding.and_then(|b| b.live_id()),
+                revision: binding.map_or(0, |b| b.declared_revision()),
+            },
+        ));
+    }
+    (points, claims)
+}
+
+/// While no definition a search for a cycle read has changed, none is read
+/// again; once some have, all of them are gone through once, however many of
+/// the search's claims find theirs changed.
+#[test]
+fn a_changed_search_for_a_cycle_is_made_again_once() {
+    use coordinode_core::schema::definition::LABEL_SCHEMA_KEY_PREFIX;
+
+    let (engine, _d) = engine();
+    store_label_schema(&engine, &implying("B", &["C"], 1));
+    store_label_schema(&engine, &implying("C", &[], 1));
+    let (points, claims) = searched(&engine, &["B", "C"]);
+    let view = engine.snapshot();
+    let definitions_read = || {
+        let evaluation = Evaluation::new(&engine, &[], &points, view).with_claims(&claims);
+        engine.trace_catalog();
+        for claim in &claims.claims()[1..] {
+            assert_eq!(evaluation.decide(claim).expect("decide"), Verdict::Holds);
+        }
+        engine
+            .take_catalog_trace()
+            .lookups
+            .iter()
+            .filter(|key| key.starts_with(LABEL_SCHEMA_KEY_PREFIX))
+            .count()
+    };
+    assert_eq!(definitions_read(), 0, "unchanged");
+    store_label_schema(&engine, &implying("B", &["C"], 2));
+    store_label_schema(&engine, &implying("C", &[], 2));
+    assert_eq!(definitions_read(), 2, "B and C, for both claims together");
+}
+
+/// A changed definition is refused for the cycle it closes with what the
+/// attempt publishes, for leading to a label the attempt has no claim on, and
+/// for being of another label than the one read; whatever else it became
+/// stops nothing, the same revision rewritten in place included.
+#[test]
+fn a_search_for_a_cycle_rests_on_what_the_labels_read_became() {
+    use coordinode_core::schema::definition::{
+        PropertyDef, PropertyType, encode_label_current_revision_key,
+    };
+    use coordinode_core::schema::label_id::{BindingState, LabelBinding};
+
+    // The verdict on `C`, or on `New` that has no identity yet, after `change`.
+    let after = |label: usize, change: &dyn Fn(&StorageEngine)| {
+        let (engine, _d) = engine();
+        store_label_schema(&engine, &implying("B", &["C", "New"], 1));
+        store_label_schema(&engine, &implying("C", &[], 1));
+        let (points, claims) = searched(&engine, &["B", "C", "New"]);
+        let view = engine.snapshot();
+        change(&engine);
+        let evaluation = Evaluation::new(&engine, &[], &points, view).with_claims(&claims);
+        evaluation.decide(&claims.claims()[label]).expect("decide")
+    };
+    let [c, new] = [2, 3];
+    let closes = |verdict: Verdict| {
+        assert!(
+            matches!(&verdict, Verdict::Contradicts(why)
+                if why.contains(":A") && why.contains("implies itself")),
+            "{verdict:?}"
+        );
+    };
+
+    let mut wider = implying("C", &[], 1);
+    wider.add_property(PropertyDef::new("note", PropertyType::String));
+    assert_eq!(after(c, &|e| store_label_schema(e, &wider)), Verdict::Holds);
+    closes(after(c, &|e| {
+        store_label_schema(e, &implying("C", &["A"], 1));
+    }));
+    closes(after(c, &|e| {
+        store_label_schema(e, &implying("C", &["A"], 2));
+    }));
+    assert_eq!(
+        after(c, &|e| store_label_schema(
+            e,
+            &implying("C", &["Unread"], 2)
+        )),
+        Verdict::Broken,
+        "a label nothing keeps from changing"
+    );
+    let replaced = |e: &StorageEngine| {
+        let other = LabelBinding {
+            id: bind(e, "Other"),
+            revision: 0,
+            state: BindingState::Implicit,
+        };
+        e.put(
+            Partition::Schema,
+            &encode_label_current_revision_key("C"),
+            &other.encode(),
+        )
+        .expect("bind");
+    };
+    assert_eq!(after(c, &replaced), Verdict::Broken, "another label");
+
+    let bound = |e: &StorageEngine| {
+        bind(e, "New");
+    };
+    assert_eq!(after(new, &bound), Verdict::Holds, "first used");
+    assert_eq!(
+        after(new, &|e| store_label_schema(e, &implying("New", &[], 1))),
+        Verdict::Holds
+    );
+    closes(after(new, &|e| {
+        store_label_schema(e, &implying("New", &["A"], 1));
+    }));
+}
+
+/// The search made again takes its memory from the attempt's budget, and one
+/// that does not fit is that refusal, no verdict. An evaluation that was not
+/// given the attempt's claims refuses the change.
+#[test]
+fn a_search_for_a_cycle_made_again_is_paid_for() {
+    use coordinode_core::budget::QueryBudget;
+
+    let (engine, _d) = engine();
+    store_label_schema(&engine, &implying("B", &[], 1));
+    let (points, claims) = searched(&engine, &["B"]);
+    let view = engine.snapshot();
+    store_label_schema(&engine, &implying("B", &[], 2));
+    let claim = &claims.claims()[1];
+
+    let narrow = QueryBudget::new(8);
+    let refused = Evaluation::new(&engine, &[], &points, view)
+        .with_claims(&claims)
+        .with_budget(Some(&narrow))
+        .decide(claim);
+    assert!(
+        matches!(&refused, Err(StorageError::Budget(_))),
+        "{refused:?}"
+    );
+    let enough = QueryBudget::new(1 << 20);
+    let held = Evaluation::new(&engine, &[], &points, view)
+        .with_claims(&claims)
+        .with_budget(Some(&enough))
+        .decide(claim);
+    assert_eq!(held.expect("decide"), Verdict::Holds);
+    assert!(enough.memory_peak() > 0);
+    assert_eq!(enough.memory_used(), 0, "all of it is given back");
+
+    let alone = evaluate(&engine, claim, &[], &points, view);
+    assert_eq!(alone.expect("decide"), Verdict::Broken);
+}
+
+/// A node the attempt writes answered to the definition read and to its
+/// candidate: the candidate settling asks nothing more of it, any further
+/// change refuses the attempt. One of another label is not asked about.
+#[test]
+fn a_node_written_beside_a_search_for_a_cycle_keeps_its_definition() {
+    use coordinode_core::graph::node::{NodeRecord, encode_node_key};
+    use coordinode_core::index::identity::GenerationId;
+    use coordinode_core::schema::definition::{
+        LabelCandidate, PropertyDef, PropertyType, SchemaMode,
+    };
+
+    let due = || PropertyDef::new("due", PropertyType::Int).not_null();
+    let mut read = implying("B", &[], 1);
+    read.set_candidate(LabelCandidate {
+        properties: read.properties.clone(),
+        mode: SchemaMode::Validated,
+        implies: None,
+        operation: GenerationId::from_raw(7),
+    });
+    let mut withdrawn = read.clone();
+    withdrawn.take_candidate();
+    withdrawn.schema_revision = 2;
+    let mut activated = read.clone();
+    assert!(activated.activate_candidate());
+    activated.schema_revision = 2;
+    let mut further = activated.clone();
+    further.add_property(due());
+    further.schema_revision = 3;
+
+    let after = |became: &coordinode_core::schema::definition::LabelSchema, written: &str| {
+        let (engine, _d) = engine();
+        store_label_schema(&engine, &read);
+        let (mut points, claims) = searched(&engine, &["B"]);
+        let record = NodeRecord::with_labels(ids(&engine, &[written]));
+        points.insert(
+            (Partition::Node, encode_node_key(0, node(1))),
+            Some(record.to_msgpack().expect("encode")),
+        );
+        let view = engine.snapshot();
+        store_label_schema(&engine, became);
+        Evaluation::new(&engine, &[], &points, view)
+            .with_claims(&claims)
+            .decide(&claims.claims()[1])
+            .expect("decide")
+    };
+    assert_eq!(after(&withdrawn, "B"), Verdict::Holds);
+    assert_eq!(after(&activated, "B"), Verdict::Holds);
+    assert_eq!(after(&further, "B"), Verdict::Broken);
+    assert_eq!(after(&further, "A"), Verdict::Broken, "A comes to imply B");
+    assert_eq!(after(&further, "User"), Verdict::Holds);
+}
+
 /// Removing a label's schema admits every node, whatever they hold.
 #[test]
 fn removing_a_schema_admits_every_node() {

@@ -2351,6 +2351,7 @@ impl<'a> Transaction<'a> {
                 .with_unseen_from(unseen_from)
                 .with_node_deltas(&self.merge_node_deltas)
                 .with_kept_counts(&self.kept_counts)
+                .with_claims(&self.claims)
                 .with_budget(self.write_budget.as_deref());
         for claim in self
             .claims

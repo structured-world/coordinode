@@ -9,14 +9,20 @@
 
 use std::ops::Bound;
 
-use coordinode_core::budget::QueryBudget;
-use coordinode_core::schema::definition::{LabelSchema, encode_label_current_revision_key};
-use coordinode_core::schema::label_id::{
-    LabelId, decode_implied_by_key, implied_by_key, implied_by_prefix,
+use coordinode_core::budget::{BudgetStop, MemoryCharge, QueryBudget};
+use coordinode_core::schema::definition::{
+    ImplicationOutcomes, LabelSchema, encode_label_current_revision_key, encode_label_schema_key,
 };
-use coordinode_core::schema::labels::direct_implication_conflict;
+use coordinode_core::schema::label_id::{
+    LabelBinding, LabelId, decode_implied_by_key, implied_by_key, implied_by_prefix,
+};
+use coordinode_core::schema::labels::{direct_implication_conflict, implication_cycle};
+use coordinode_core::txn::invariant::{ClaimPredicate, ClaimScope, ClaimSet};
 
-use super::{Closures, StagedPoints, Verdict, current_binding, label_body, staged_schema_read};
+use super::{
+    Closures, StagedPoints, Verdict, current_binding, label_body, staged_schema_read,
+    stored_binding,
+};
 use crate::engine::core::StorageEngine;
 use crate::engine::partition::Partition;
 use crate::engine::transaction::WriteBuffer;
@@ -100,6 +106,133 @@ pub(super) fn agrees(
         Some(why) => Verdict::Contradicts(why),
         None => Verdict::Holds,
     })
+}
+
+/// Why a search for a cycle over the definitions there are now ended.
+enum Unsearched {
+    /// It reached a label no claim of the attempt covers: a change of that
+    /// one could land beside the attempt.
+    Uncovered,
+    Storage(StorageError),
+}
+
+impl From<StorageError> for Unsearched {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+impl From<BudgetStop> for Unsearched {
+    fn from(stop: BudgetStop) -> Self {
+        Self::Storage(stop.into())
+    }
+}
+
+/// Whether a label whose definition the attempt publishes, `claims` being all
+/// it states, would come to imply itself over the definitions committed now
+/// with the attempt's own in place, under some outcome of the candidates.
+///
+/// Only the labels the attempt has a claim on, or binds itself, are gone
+/// through: publications of those are kept out until it lands. A way leading
+/// to any other is not followed, and `Broken` is the answer.
+pub(super) fn published_cycle(
+    engine: &StorageEngine,
+    staged_points: StagedPoints<'_>,
+    claims: &ClaimSet,
+    budget: Option<&QueryBudget>,
+) -> StorageResult<Verdict> {
+    let unlimited = QueryBudget::new(u64::MAX);
+    let budget = budget.unwrap_or(&unlimited);
+    let published = || {
+        claims
+            .claims()
+            .iter()
+            .filter_map(|claim| match (&claim.scope, &claim.predicate) {
+                (
+                    ClaimScope::LabelSchema { label, .. },
+                    ClaimPredicate::CandidatePublished { .. },
+                ) => Some(label.as_str()),
+                _ => None,
+            })
+    };
+    loop {
+        budget.check()?;
+        let mut held = budget.empty_charge();
+        let mut read: Vec<(String, Option<LabelBinding>)> = Vec::new();
+        // What the answer in hand holds: the one before it is let go by the
+        // time the next is asked for.
+        let mut answer = budget.empty_charge();
+        let found = implication_cycle(published(), budget, |name| {
+            answer.shrink(answer.bytes());
+            let own = staged_points
+                .contains_key(&(Partition::Schema, encode_label_current_revision_key(name)));
+            let scope = ClaimScope::LabelSchema {
+                namespace: engine.namespace(),
+                label: name.to_string(),
+            };
+            if !own && !claims.covers(&scope) {
+                return Err(Unsearched::Uncovered);
+            }
+            let binding = current_binding(engine, name, staged_points)?;
+            if !own {
+                // Four times its own size for a vector that doubles.
+                held.grow((name.len() + 4 * size_of::<(String, Option<LabelBinding>)>()) as u64)?;
+                read.push((name.to_string(), binding));
+            }
+            outcomes(engine, name, binding, staged_points, &mut answer)
+        });
+        let cycle = match found {
+            Ok(None) => return Ok(Verdict::Holds),
+            Ok(Some(cycle)) => cycle,
+            Err(Unsearched::Uncovered) => return Ok(Verdict::Broken),
+            Err(Unsearched::Storage(error)) => return Err(error),
+        };
+        // An operation settling its candidates while they were read shows one
+        // of them done and another not, a cycle there never was. Nothing else
+        // can change them beside this attempt, and each is settled once, so
+        // the search is made again no oftener than there are candidates.
+        let mut settled = false;
+        for (name, binding) in &read {
+            settled |= stored_binding(engine, name)? != *binding;
+        }
+        if !settled {
+            return Ok(Verdict::Contradicts(cycle.to_string()));
+        }
+    }
+}
+
+/// What label `name`, bound to `binding`, implies once the attempt commits,
+/// under each outcome of its candidate; `None` without a definition. Only the
+/// implied names are taken out of the definition, and `charge` pays for them
+/// first.
+fn outcomes(
+    engine: &StorageEngine,
+    name: &str,
+    binding: Option<LabelBinding>,
+    staged_points: StagedPoints<'_>,
+    charge: &mut MemoryCharge<'_>,
+) -> Result<Option<ImplicationOutcomes>, Unsearched> {
+    let Some(binding) = binding.filter(|b| b.declared_revision() != 0) else {
+        return Ok(None);
+    };
+    let key = encode_label_schema_key(binding.id, binding.revision);
+    let stored;
+    let body: &[u8] = match staged_points.get(&(Partition::Schema, key.clone())) {
+        Some(staged) => staged.as_deref().ok_or(StorageError::Conflict)?,
+        None => {
+            stored = engine
+                .get(Partition::Schema, &key)?
+                .ok_or(StorageError::Conflict)?;
+            &stored
+        }
+    };
+    let undecodable =
+        |e| StorageError::Serialization(format!("what label '{name}' implies: {e:?}"));
+    let bound = LabelSchema::implication_facts_bound(body).map_err(undecodable)?;
+    charge.grow(bound as u64)?;
+    Ok(Some(
+        LabelSchema::implication_outcomes_from_msgpack(body).map_err(undecodable)?,
+    ))
 }
 
 /// Whether the types directly implying `label`, and the interpretation each

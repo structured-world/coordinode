@@ -953,8 +953,9 @@ fn saving_and_dropping_a_type_keeps_its_reverse_implications() {
 /// The check of definitions about to be published reads each label as the
 /// attempt leaves it, its own staged definitions included, and under each
 /// outcome of a candidate: one operation's changes come into force together,
-/// two operations' apart. The commit then rests on every stored definition
-/// read, a label found without one included.
+/// two operations' apart. The commit then rests on no cycle being closed
+/// over what every label read has become, one found without a definition
+/// included.
 #[test]
 fn a_published_cycle_is_told_from_what_the_attempt_sees_and_rests_on_it() {
     use coordinode_core::index::identity::GenerationId;
@@ -1016,32 +1017,106 @@ fn a_published_cycle_is_told_from_what_the_attempt_sees_and_rests_on_it() {
         );
     }
 
-    // `Thing` changed, and `Root` defined, past the view the check read.
-    for (name, declared) in [
-        ("Thing", implying("Thing", &["Root", "Other"], 2)),
-        ("Root", implying("Root", &["Task"], 1)),
-    ] {
-        let fx = open_engine();
-        let oracle = coordinode_core::txn::timestamp::TimestampOracle::new();
-        let store = LocalSchemaStore::new(&fx.engine);
-        store
-            .save_label(&implying("Thing", &["Root"], 1))
-            .expect("save");
-        let mut txn = identity_txn(&fx.engine, &oracle);
-        store.publish_candidate_txn(&mut txn, &task).expect("stage");
-        let found = store
-            .published_implication_cycle_txn(&mut txn, &budget, &mut budget.empty_charge())
-            .expect("check");
-        assert_eq!(found, None, "{name}");
-        store.save_label(&declared).expect("declared meanwhile");
-        let refused = commit_identity(&mut txn);
-        assert!(
-            matches!(&refused, Err(CommitError::InvariantRefused { reason })
-                if reason.contains("SchemaRead")),
-            "{name}: {refused:?}"
-        );
-    }
+    // `Thing` changed, and `Root` defined, past the view the check read: a way
+    // to a label the check never read refuses the commit, one back to `Task`
+    // is the cycle it is, and one to nowhere stops nothing.
+    let after = |declared: &LabelSchema| {
+        published_over(
+            &[implying("Task", &[], 1), implying("Thing", &["Root"], 1)],
+            &implying("Task", &["Thing"], 2),
+            std::slice::from_ref(declared),
+        )
+    };
+    let refused = after(&implying("Thing", &["Root", "Other"], 2));
+    assert!(
+        matches!(&refused, Err(CommitError::InvariantRefused { reason })
+            if reason.contains("ImplicationsRead") && reason.contains("Thing")),
+        "{refused:?}"
+    );
+    let refused = after(&implying("Root", &["Task"], 1));
+    assert!(
+        matches!(&refused, Err(CommitError::ImplicationContradicted { reason, .. })
+            if reason.contains("implies itself")),
+        "{refused:?}"
+    );
+    after(&implying("Root", &[], 1)).expect("Root implies nothing");
+    after(&implying("Thing", &[], 2)).expect("Thing implies nothing any more");
     assert_eq!(budget.memory_used(), 0, "all of it is given back");
+}
+
+/// Commit the publication of `published` over the definitions `stored`,
+/// searched for a cycle, `meanwhile` being saved in turn between the search
+/// and the commit.
+fn published_over(
+    stored: &[LabelSchema],
+    published: &LabelSchema,
+    meanwhile: &[LabelSchema],
+) -> Result<(), coordinode_storage::engine::transaction::CommitError> {
+    let fx = open_engine();
+    let oracle = coordinode_core::txn::timestamp::TimestampOracle::new();
+    let store = LocalSchemaStore::new(&fx.engine);
+    for schema in stored {
+        store.save_label(schema).expect("save");
+    }
+    let budget = QueryBudget::new(1 << 20);
+    let mut txn = identity_txn(&fx.engine, &oracle);
+    store
+        .publish_candidate_txn(&mut txn, published)
+        .expect("stage");
+    let found = store
+        .published_implication_cycle_txn(&mut txn, &budget, &mut budget.empty_charge())
+        .expect("check");
+    assert_eq!(found, None, "no cycle where the search looked");
+    for schema in meanwhile {
+        store.save_label(schema).expect("saved meanwhile");
+    }
+    commit_identity(&mut txn)
+}
+
+/// One operation ends `B` implying `C` and starts `C` implying `A`, while an
+/// attempt makes `A` imply `B`. Neither outcome of the operation closes a
+/// cycle; `B` implying `C` again after it does, though `B` is then what the
+/// attempt read of it and `C` what its candidate promised.
+/// Bug prevented: each label judged apart from the others fits, and the
+/// attempt closes A, B, C, A.
+#[test]
+fn a_cycle_is_judged_over_what_every_label_became_together() {
+    use coordinode_core::index::identity::GenerationId;
+    use coordinode_core::schema::definition::LabelCandidate;
+    use coordinode_storage::engine::transaction::CommitError;
+
+    let under_change = |name: &str, implies: &[&str], next: &[&str]| {
+        let mut schema = implying(name, implies, 2);
+        schema.set_candidate(LabelCandidate {
+            properties: schema.properties.clone(),
+            mode: schema.mode,
+            implies: Some(next.iter().map(ToString::to_string).collect()),
+            operation: GenerationId::from_raw(7),
+        });
+        schema
+    };
+    let over = |meanwhile: &[LabelSchema]| {
+        published_over(
+            &[
+                implying("A", &[], 1),
+                under_change("B", &["C"], &[]),
+                under_change("C", &[], &["A"]),
+            ],
+            &implying("A", &["B"], 2),
+            meanwhile,
+        )
+    };
+    let in_force = [implying("B", &[], 3), implying("C", &["A"], 3)];
+    over(&in_force).expect("the operation in force");
+    over(&[implying("B", &["C"], 3), implying("C", &[], 3)]).expect("the operation withdrawn");
+
+    let [ended, started] = in_force;
+    let refused = over(&[ended, started, implying("B", &["C"], 4)]);
+    assert!(
+        matches!(&refused, Err(CommitError::ImplicationContradicted { reason, .. })
+            if reason.contains(":A") && reason.contains("implies itself")),
+        "{refused:?}"
+    );
 }
 
 /// The types reaching a label are found through every path and candidate,
