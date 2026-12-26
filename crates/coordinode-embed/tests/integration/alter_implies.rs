@@ -1964,6 +1964,39 @@ fn await_indexed(db: &Database, members: usize) {
     }
 }
 
+/// The vector index on `:Thing(emb)` is ready and its graph holds the nodes
+/// titled `titles`, of all that have a vector, and nothing else; and a search
+/// for as many is answered from that graph, nearest `[1, 0]` first as listed.
+/// One for more than there are would be answered by a scan.
+fn assert_served_by_the_graph(db: &mut Database, titles: &[&str]) {
+    let stored = db
+        .execute_cypher("MATCH (n) WHERE n.emb IS NOT NULL RETURN n.title AS title, id(n) AS id")
+        .expect("stored");
+    let registry = db.vector_index_registry();
+    let health = registry.health_snapshot("Thing", "emb").expect("health");
+    assert!(health.is_ready(), "{health:?}");
+    let mut held = Vec::new();
+    for row in &stored {
+        let (Some(Value::String(title)), Some(Value::Int(id))) = (row.get("title"), row.get("id"))
+        else {
+            panic!("title and id: {row:?}");
+        };
+        let id = coordinode_core::graph::node::NodeId::from_raw(*id as u64);
+        if registry.holds("Thing", "emb", id) {
+            held.push(title.as_str());
+        }
+    }
+    held.sort_unstable();
+    let mut want = titles.to_vec();
+    want.sort_unstable();
+    assert_eq!(held, want, "what the graph holds");
+    assert_eq!(indexed_things(db), titles.len(), "and nothing deleted");
+    assert_eq!(nearest_things(db, titles.len(), None), titles);
+    let from_graph = coordinode_query::executor::runner::take_index_answer()
+        .expect("the search is answered by the index");
+    assert_eq!(from_graph.len(), titles.len(), "from the graph");
+}
+
 /// A stored carrier of the type whose vector an index of the label it would
 /// come to carry cannot take refuses the change, as a constraint it breaks
 /// does: the index and the node are named, and the label is served by the
@@ -1984,14 +2017,15 @@ fn a_carrier_a_gained_vector_index_cannot_take_refuses_the_change() {
     );
     await_folded(&db);
     await_vector_settled(&db, "withdrawn");
-    assert_eq!(nearest_things(&mut db, 2, None), ["thing"]);
+    assert_eq!(nearest_things(&mut db, 2, None), ["thing"], "every thing");
+    assert_served_by_the_graph(&mut db, &["thing"]);
 
     db.execute_cypher("MATCH (t:Task) SET t.emb = [1.0, 0.0]")
         .expect("the vector is replaced");
     db.execute_cypher("ALTER NODE TYPE Task SET IMPLIES (Thing)")
         .expect("nothing is left to refuse it");
     await_vector_settled(&db, "gained");
-    assert_eq!(nearest_things(&mut db, 2, None), ["task", "thing"]);
+    assert_served_by_the_graph(&mut db, &["task", "thing"]);
 }
 
 /// While a change an index refused is still being certified, nothing written
@@ -2087,9 +2121,18 @@ fn a_carrier_written_meanwhile_refuses_the_change_and_not_the_index() {
         *coordinode_query::index::vector_build::BEFORE_TAKE.lock() =
             Some(Box::new(move |_| rebuilds.store(true, SeqCst)));
         run("CREATE (:Task {title: 'odd', emb: [1.0, 0.0, 0.0]})").expect("a task");
-        run("CREATE (:Thing {title: 'second', emb: [0.0, 2.0]})").expect("a thing");
-        // The two things and the task the change gains.
-        await_indexed(&db, 3);
+        let second = run("CREATE (n:Thing {title: 'second', emb: [0.0, 2.0]}) RETURN id(n) AS id")
+            .expect("a thing");
+        let Some(Value::Int(second)) = second.rows[0].get("id") else {
+            panic!("id: {:?}", second.rows);
+        };
+        let second = coordinode_core::graph::node::NodeId::from_raw(*second as u64);
+        // Folded after the task or with it.
+        let deadline = std::time::Instant::now() + SOON;
+        while !registry.holds("Thing", "emb", second) {
+            assert!(std::time::Instant::now() < deadline, "never indexed");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert!(!rebuilt.load(SeqCst), "the index was built again");
         go.send(()).expect("the certification is held");
         altering.join().expect("the ALTER thread")
@@ -2101,6 +2144,10 @@ fn a_carrier_written_meanwhile_refuses_the_change_and_not_the_index() {
         err.contains(":Thing(emb)") && err.contains("dimensions differ: 3 and 2"),
         "{err}"
     );
+    await_folded(&db);
+    await_vector_settled(&db, "withdrawn");
+    assert_eq!(count(&mut db, "MATCH (n:Thing) RETURN n"), 2);
+    assert_served_by_the_graph(&mut db, &["thing", "second"]);
 }
 
 /// What publishing a change reads of the catalog and stages for it counts
