@@ -2959,6 +2959,177 @@ async fn a_snapshot_installs_every_namespace_of_the_leader() {
     assert!(!stale_dir.exists(), "the follower's own namespace stayed");
 }
 
+/// The store a leader sends brings a type with the reverse record of what it
+/// implies, in every namespace, and the member holds a definition of the
+/// implied label to it at once. A store of a release keeping no such records
+/// is refused before the install replaces anything.
+/// Bug prevented: a member caught up from such a leader answered that nothing
+/// implied the label.
+#[tokio::test]
+async fn an_installed_store_answers_for_the_types_implying_a_label() {
+    use coordinode_core::schema::definition::{
+        LabelSchema, PlacementPolicy, PropertyDef, PropertyType, encode_label_current_revision_key,
+        encode_label_schema_key,
+    };
+    use coordinode_core::schema::label_id::{
+        BindingState, LabelBinding, LabelId, implied_by_key, label_id_key,
+    };
+    use coordinode_core::txn::invariant::{Claim, ClaimPredicate, ClaimScope};
+    use coordinode_core::txn::proposal::in_namespace;
+    use coordinode_storage::engine::claims::evaluate::{Verdict, evaluate};
+    use openraft::entry::RaftEntry as _;
+
+    let [task, thing] = [10, 11].map(|raw| LabelId::new(raw).expect("an id"));
+    let put = |partition, key, value| Mutation::Put {
+        partition,
+        key,
+        value,
+    };
+    let bound = |name: &str, id, revision, state| {
+        let binding = LabelBinding {
+            id,
+            revision,
+            state,
+        };
+        [
+            put(
+                PartitionId::Schema,
+                label_id_key(id).to_vec(),
+                name.as_bytes().to_vec(),
+            ),
+            put(
+                PartitionId::Schema,
+                encode_label_current_revision_key(name),
+                binding.encode().to_vec(),
+            ),
+        ]
+    };
+    let mut schema = LabelSchema::new("Task", PlacementPolicy::NodeId);
+    schema.set_implies(vec!["Thing".into()]);
+
+    for recorded in [true, false] {
+        let (_leader_dir, leader) = test_engine();
+        let other = leader
+            .deployment()
+            .create_namespace("other")
+            .expect("create other");
+        let mut catalog = vec![put(
+            PartitionId::Schema,
+            encode_label_schema_key(task, schema.schema_revision),
+            schema.to_msgpack().expect("encode"),
+        )];
+        catalog.extend(bound("Thing", thing, 0, BindingState::Implicit));
+        let revision = schema.schema_revision;
+        catalog.extend(bound("Task", task, revision, BindingState::Declared));
+        if recorded {
+            let key = implied_by_key(thing, task).to_vec();
+            catalog.push(put(PartitionId::Schema, key, Vec::new()));
+        }
+        let mut mutations = in_namespace(leader.namespace(), catalog.clone());
+        mutations.extend(in_namespace(other, catalog));
+        let mut sm = CoordinodeStateMachine::new(Arc::clone(&leader)).expect("open leader");
+        apply_entries(
+            &mut sm,
+            vec![Entry::new_normal(
+                log_id(1, 1),
+                Request::single(RaftProposal {
+                    id: coordinode_core::txn::proposal::ProposalId::from_raw(1),
+                    mutations,
+                    commit_ts: Timestamp::from_raw(10),
+                    start_ts: Timestamp::from_raw(9),
+                    bypass_rate_limiter: false,
+                }),
+            )],
+        )
+        .await;
+        let (meta, bytes) = sent(pinned(&mut sm).await);
+
+        let (_follower_dir, follower) = test_engine();
+        follower
+            .put(Partition::Node, b"node:1:own", b"kept")
+            .expect("the member's own row");
+        let mut fsm = CoordinodeStateMachine::new(Arc::clone(&follower)).expect("open follower");
+        let snapshot = received(&follower, &bytes);
+        if !recorded {
+            let store = match &snapshot {
+                SnapshotData::Received(store) => Some(store),
+                _ => None,
+            }
+            .expect("received above");
+            // As the release that wrote no such record marked its store.
+            coordinode_storage::format::write_marker(
+                store.dir(),
+                coordinode_core::version::engine_format_version(),
+                coordinode_storage::format::MarkerLayout::Timeline,
+                follower.footprints(),
+            )
+            .expect("its marker");
+        }
+        let installed = fsm.install_snapshot(&meta, snapshot).await;
+        let own = follower.get(Partition::Node, b"node:1:own").expect("read");
+        if !recorded {
+            let refusal = installed
+                .expect_err("a store without the record")
+                .to_string();
+            assert!(refusal.contains(":Task IMPLIES :Thing"), "{refusal}");
+            assert_eq!(own.as_deref(), Some(&b"kept"[..]), "nothing was replaced");
+            assert!(follower.deployment().namespace_id("other").is_err());
+            continue;
+        }
+        installed.expect("install");
+        assert_eq!(own, None, "the leader's store took its place");
+
+        let deployment = follower.deployment();
+        for namespace in [follower.namespace(), other] {
+            let engine = deployment.engine(namespace).expect("bind");
+            for (property, agrees) in [(None, true), (Some("due"), false)] {
+                let mut defined = LabelSchema::new("Thing", PlacementPolicy::NodeId);
+                if let Some(property) = property {
+                    defined.add_property(PropertyDef::new(property, PropertyType::Int));
+                }
+                let revision = defined.schema_revision;
+                let binding = LabelBinding {
+                    id: thing,
+                    revision,
+                    state: BindingState::Declared,
+                };
+                let points = std::collections::BTreeMap::from([
+                    (
+                        (Partition::Schema, encode_label_schema_key(thing, revision)),
+                        Some(defined.to_msgpack().expect("encode")),
+                    ),
+                    (
+                        (
+                            Partition::Schema,
+                            encode_label_current_revision_key("Thing"),
+                        ),
+                        Some(binding.encode().to_vec()),
+                    ),
+                ]);
+                let claim = Claim::new(
+                    ClaimScope::LabelSchema {
+                        namespace,
+                        label: "Thing".into(),
+                    },
+                    ClaimPredicate::CandidatePublished { revision },
+                    0,
+                );
+                let verdict =
+                    evaluate(&engine, &claim, &[], &points, engine.snapshot()).expect("evaluate");
+                if agrees {
+                    assert_eq!(verdict, Verdict::Holds, "{namespace}");
+                } else {
+                    assert!(
+                        matches!(&verdict, Verdict::Contradicts(why)
+                            if why.contains("Task") && why.contains("due")),
+                        "{namespace}: {verdict:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// An entry putting `value` under `key` in the Node partition at `ts`.
 fn node_key_entry(index: u64, ts: u64, key: &[u8], value: &[u8]) -> Entry {
     use openraft::entry::RaftEntry;
