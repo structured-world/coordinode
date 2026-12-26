@@ -5,20 +5,23 @@
 //! reached the consensus' queue is an event too: a call's first poll hands
 //! it over, and a stream asks for the next request only after that.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use coordinode_core::txn::proposal::{Mutation, PartitionId, ProposalId, RaftProposal};
 use coordinode_core::txn::timestamp::Timestamp;
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::footprint::{Footprint, MaintenanceScope};
+use futures_util::{Stream as _, StreamExt as _};
 use openraft::async_runtime::watch::WatchReceiver as _;
 use openraft::entry::RaftEntry as _;
+use tonic::Status;
 
-use super::*;
+use super::{RaftInstance, append_each, append_one};
 use crate::cluster::RaftNode;
 use crate::cluster::catch_up::CatchUp;
 use crate::limited_store::{LIMIT, limited_engine};
-use crate::storage::{CommittedLeaderId, Entry, LogId, Request as LogRequest, Vote};
+use crate::storage::{CommittedLeaderId, Entry, LogId, Request as LogRequest, TypeConfig, Vote};
 
 /// The term the requests speak for; the member is far below it.
 const TERM: u64 = 1000;

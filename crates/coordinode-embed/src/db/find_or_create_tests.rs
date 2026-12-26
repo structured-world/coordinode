@@ -1,8 +1,10 @@
 //! MERGE and UPSERT beside commits their view does not hold: what they
 //! create stays one node, and what they wait for is that node alone.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
 use coordinode_core::budget::{BudgetStop, CancelFlag};
 use coordinode_core::graph::types::Value;
@@ -12,7 +14,7 @@ use coordinode_core::txn::write_concern::WriteConcern;
 use coordinode_storage::engine::pending::EffectOwner;
 
 use super::tests::{LogApplied, hold_in_flight, reader_and_other, sleeps_in_a_wait};
-use super::*;
+use super::{CAUSAL_WAIT_SLEEPS, CypherResult, Database, DatabaseError, StatementOptions};
 
 /// `seen` counts the matches of the node it creates.
 pub(super) const MERGE: &str =

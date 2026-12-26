@@ -4,6 +4,7 @@
 
 use std::sync::atomic::Ordering;
 use std::thread::ScopedJoinHandle;
+use std::time::{Duration, Instant};
 
 use coordinode_core::budget::{BudgetStop, CancelFlag};
 use coordinode_core::schema::definition::{EdgeTypeSchema, PropertyDef, PropertyType};
@@ -13,7 +14,9 @@ use coordinode_storage::engine::pending::EffectOwner;
 
 use super::package::{EdgeTypeDeclaration, Intent, Readiness, SchemaPackage};
 use super::tests::{hold_in_flight, reader_and_other, sleeps_in_a_wait};
-use super::*;
+use super::{
+    CAUSAL_WAIT_SLEEPS, CommitOptions, CypherResult, Database, DatabaseError, StatementOptions,
+};
 
 fn open() -> (Database, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
