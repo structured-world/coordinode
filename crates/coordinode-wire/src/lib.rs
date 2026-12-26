@@ -149,22 +149,29 @@ fn encode_compressed<T: Message>(
 /// [`Status::internal`] if the zstd frame is malformed or prost decoding fails.
 fn decode_compressed<U: Message + Default>(bytes: &[u8]) -> Result<U, Status> {
     CONTEXTS.with_borrow_mut(|contexts| {
-        let Contexts { decoder, raw, .. } = contexts;
-        let corrupt = |e: structured_zstd::decoding::errors::FrameDecoderError| {
-            Status::internal(format!("zstd decode: {e}"))
-        };
-        // A body that is not a zstd frame is refused by its header.
-        decoder.reset(bytes).map_err(corrupt)?;
-        let size = usize::try_from(decoder.content_size())
-            .map_err(|_| Status::internal("zstd decode: content size past the address space"))?;
-        raw.clear();
-        raw.reserve(size);
-        decoder.decode_all_to_vec(bytes, raw).map_err(corrupt)?;
-        let message =
-            U::decode(raw.as_slice()).map_err(|e| Status::internal(format!("prost decode: {e}")));
+        let message = decode_into(contexts, bytes);
+        // After a refusal too: a corrupt frame can declare any size.
         contexts.trim();
         message
     })
+}
+
+/// [`decode_compressed`] through `contexts`, whose scratch is left at the
+/// size of this message.
+fn decode_into<U: Message + Default>(contexts: &mut Contexts, bytes: &[u8]) -> Result<U, Status> {
+    let Contexts { decoder, raw, .. } = contexts;
+    let corrupt = |e: structured_zstd::decoding::errors::FrameDecoderError| {
+        Status::internal(format!("zstd decode: {e}"))
+    };
+    // A body that is not a zstd frame is refused by its header.
+    decoder.reset(bytes).map_err(corrupt)?;
+    let size = usize::try_from(decoder.content_size())
+        .map_err(|_| Status::internal("zstd decode: content size past the address space"))?;
+    // This message's bytes and no more: `decode_all_to_vec` writes zeros over
+    // all the scratch an earlier, larger message left.
+    raw.resize(size, 0);
+    let written = decoder.decode_all(bytes, raw).map_err(corrupt)?;
+    U::decode(&raw[..written]).map_err(|e| Status::internal(format!("prost decode: {e}")))
 }
 
 /// A [`tonic`] codec that zstd-compresses each message body on the wire.
