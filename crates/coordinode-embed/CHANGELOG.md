@@ -2,6 +2,160 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.20.0 - 2026-12-26
+
+### Documentation
+
+- *(embed)* say that a worker keeps the vector indexes
+
+### Fixed
+
+- *(storage)* tell the log's refusal from a write conflict
+- *(query)* merge a node for each row before it
+- *(server)* take the database to itself for no request
+- *(raft)* show a reopened member alone its last commit at once
+- *(query)* end a late wait for a build as late where it is taken
+- *(query)* wait for an index build off the database
+- end a cancelled immediate read as cancelled
+- answer immediate reads at once and lost definition races as conflicts
+- *(embed)* keep three outcomes for schema readiness
+- *(embed)* report a definition in force once it can be used
+- *(embed)* change an edge type from its latest definition
+- *(query)* leave FOREACH out of the per-row UPSERT
+- *(embed)* refuse a dump holding an unreadable label definition
+- *(embed)* take a dump's schema at its snapshot and check it is whole
+- *(embed)* publish dumped revisions after their bodies in bounded memory
+- *(embed)* write postings under the definition they were checked by
+- *(embed)* dump what a VALIDATED label does not declare
+- *(embed)* encode each value of a dump once
+- *(embed)* bring every value and name through a text dump
+- tell an edge type from one its name begins with
+- *(txn)* hold every relationship write to its type's definition
+- *(txn)* refuse an empty label or relationship type name
+- *(txn)* register relationship type names apart from the data
+- *(query)* create in UPSERT what a CREATE of the same patterns does
+- *(query)* name a created node by no name of a variable
+- *(txn)* judge a sought match by the statement's own filter
+- *(storage)* judge a sought path by its own values
+- *(query)* cross a relationship once in a pattern
+- *(txn)* judge a find-or-create by whole paths
+- *(query)* create a sought node only while none was committed
+- *(embed)* send on a read at a time collected here alone
+- *(embed)* let another member answer a time collected here
+- *(embed)* judge a named time before any wait
+- *(embed)* prove a view per namespace and wait for a named time
+- *(embed)* send a read on before waiting for a view
+- *(embed)* answer every member read at a settled view
+- hold a member's plain read to the bound its log closed
+- read a single statement below the commits in flight
+- *(schema)* judge a change by the definition last committed
+- *(schema)* answer an edge type with its own definition
+- *(cypher)* wait for a catalog change unlocked
+- *(schema)* answer a definition with its own revision
+- *(index)* give a waiting schema change up with its caller
+- *(index)* let a change wait for the fold it overlaps
+- *(query)* fold held-back parts once their commit ends
+- *(raft)* wait for the only voter on every reopen of its store
+- *(raft)* let a member alone wait for its log within a set time
+- *(search)* read a text in the language its node names
+- *(query)* start later patterns from bound nodes
+- *(raft)* install a snapshot once there is room
+- *(embed)* follow a catalog change until it is held
+- *(embed)* wake the index workers once they can see a change
+- *(raft)* give a full member its log back
+- *(search)* search a text index while it is rebuilt
+- *(storage)* name the file a refused growth was for
+- *(storage)* leave a limited store room to open again
+- *(query)* rank vector searches by the statement's view and metric
+- *(search)* answer a statement from one text view
+- *(raft)* leave no cancelled read in the core
+- *(raft)* let a read prove authority for its own wait
+- *(raft)* prove a new leader's reads by its quorum
+- refuse a registration asked for in a past term
+- *(server)* wait for a new leader off the database
+- *(raft)* hold a commit's keys until it applies
+
+### Performance
+
+- *(embed)* look at the closed bound once for a timestamp
+- *(raft)* count a read's authority wait once
+
+### Refactored
+
+- split the fence, open and label merge steps
+- *(embed)* name the parts of a restore and of a fence
+- name the parts of two long functions
+
+### Testing
+
+- *(embed)* read the decay threshold after the writes it depends on
+- *(embed)* read the threshold fixture after its last write
+- *(embed)* tell a lost race from any other failure
+- *(embed)* read a raced write back by its own commit
+- import by name what three test modules use
+- *(embed)* take the lasting file before the group fills
+- *(embed)* read a reopened store before writing to it
+- *(embed)* write past the lower limit without meeting the first one
+- *(embed)* read a write back by its receipt after a reopen
+- *(embed)* run a refused write again over the repair
+- *(embed)* bound each step of the wrong-entry scenario
+- *(embed)* read a write back by its own commit
+- *(embed)* run a statement out of time before its index is built
+- hold an immediate read and a lost definition race to their answers
+- tell an activation apart from the answer that follows it
+- *(embed)* use a definition right after its answer
+- *(embed)* declare the label a typed node is given
+- *(embed)* run an UPSERT for each row before it
+- *(embed)* find the counted records by the same look-up
+- *(embed)* count the records an interrupted load left
+- *(embed)* name the exact refusal of a broken dump
+- *(embed)* refuse a dump whose label definition cannot be read
+- *(embed)* change data and names after the dumped snapshot
+- *(embed)* hold dumps to one snapshot and to the bodies they name
+- *(embed)* change definitions while a binary load writes
+- *(embed)* replace the definition a resumed load breaks
+- *(embed)* hold a dump to the end of a validated version
+- *(embed)* hold dumps to undeclared properties
+- *(embed)* hold dumps to the types and names they are given
+- *(embed)* name the refused edge as it is shown
+- edge types whose names hold a colon, and edges of a dump
+- *(embed)* hold relationship writes to the definition of their type
+- *(embed)* declare a relationship type by use and over data
+- *(embed)* know the type before two UPSERTs use it
+- *(embed)* cover what UPSERT creates in ON CREATE
+- *(embed)* end the find-or-create tests whatever they conclude
+- *(query)* compare the distinct ends of a pattern
+- *(raft)* run an open out of time only once its apply is held
+- fix three follower scenarios
+- repeat a merge beside a commit in flight
+- catch a write and a follower count across a fold commit
+- catch a query reading across a fold commit
+- *(index)* show what a change answered instead of waiting
+- *(embed)* time a cancelled wait from its start
+- *(index)* keep the held-fold control to the catalog
+- *(index)* declare a valid unrelated type beside a held fold
+- *(index)* cover changes overlapping a fold held back
+- *(query)* fold held-back parts without another call
+- *(query)* fold the parts of a change below a commit in flight
+- *(embed)* compare the values a reopened member serves
+- *(embed)* reopen a member alone behind its log
+- *(embed)* relate the bound pair before the filler nodes
+- *(query)* match later patterns from bound nodes
+- *(embed)* name the key lookup fixture's label by a free word
+- *(embed)* name the fan-out fixture's label by a free word
+- *(query)* name bound variables again in a later pattern
+- *(query)* match only relationships to a bound far node
+- *(embed)* check the shared engine is one instance
+- *(embed)* keep index workers on a catalog change
+- *(embed)* hold a catalog change in flight past its wake-up
+- *(embed)* read every modality at one held moment
+- *(embed)* cover DISTINCT over parallel edges
+- *(embed)* take the graph's hits out of its result
+- *(embed)* rank text by the corpus of each view
+- rank vectors by view over one graph
+- *(embed)* rank a vector replaced after a reopen
+- *(embed)* end the pinned read before shutdown
+
 ## v0.19.0 - 2026-12-22
 
 ### Added

@@ -2,6 +2,18 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.20.0 - 2026-12-26
+
+### Fixed
+
+- *(embed)* report a definition in force once it can be used
+- *(storage)* judge a sought path by its own values
+- refuse a document holding the marker MessagePack never uses
+
+### Testing
+
+- refuse a document with byte 0xc1 where a value begins
+
 ## v0.19.0 - 2026-12-22
 
 ### Added

@@ -1,5 +1,276 @@
 # Changelog
 
+## v0.20.0 - 2026-12-26
+
+### Added
+
+- *(raft)* trace why a write was refused unappended
+
+### Documentation
+
+- *(integration)* name what carries the bound and what AS OF reads
+- *(embed)* say that a worker keeps the vector indexes
+- *(modality)* say why labels are listed by their pointers
+- *(raft)* drop a public link to a private item
+- *(storage)* say why a member alone may show its applied log
+- *(storage)* name the reservation without linking a private item
+- *(storage)* reword what a parked transaction's bytes cover
+
+### Fixed
+
+- *(storage)* tell the log's refusal from a write conflict
+- *(server)* take the database to itself for no request
+- *(query)* wait for an index build off the database
+- *(server)* await a standalone transaction's causal start off the database
+- *(embed)* keep three outcomes for schema readiness
+- *(embed)* report a definition in force once it can be used
+- *(embed)* take a dump's schema at its snapshot and check it is whole
+- tell an edge type from one its name begins with
+- *(storage)* judge a sought path by its own values
+- refuse a document holding the marker MessagePack never uses
+- *(embed)* send on a read at a time collected here alone
+- *(embed)* judge a named time before any wait
+- *(schema)* answer an edge type with its own definition
+- *(cypher)* wait for a catalog change unlocked
+- *(schema)* answer a definition with its own revision
+- *(server)* release the database while a schema call waits
+- *(raft)* let a member alone wait for its log within a set time
+- *(search)* answer a statement from one text view
+- *(bench)* state a majority concern on the wire
+- *(raft)* never let a leader remove itself unhanded
+- *(raft)* prove a new leader's reads by its quorum
+- *(server)* wait for a new leader off the database
+- *(raft)* hold a commit's keys until it applies
+- *(query)* run an UPSERT for each row before it
+- *(embed)* publish dumped revisions after their bodies in bounded memory
+- *(embed)* write postings under the definition they were checked by
+- *(txn)* hold every relationship write to its type's definition
+- *(txn)* refuse an empty label or relationship type name
+- *(txn)* register relationship type names apart from the data
+- *(txn)* pay for relationship properties before decoding
+- *(txn)* judge a sought match by the statement's own filter
+- *(txn)* judge a find-or-create by whole paths
+- *(query)* create a sought node only while none was committed
+- *(embed)* answer every member read at a settled view
+- hold a member's plain read to the bound its log closed
+- *(raft)* admit log entries by what the log grows by
+- *(query)* rank vector searches by the statement's view and metric
+- refuse a registration asked for in a past term
+- *(query)* merge a node for each row before it
+- *(raft)* show a reopened member alone its last commit at once
+- *(query)* end a late wait for a build as late where it is taken
+- end a cancelled immediate read as cancelled
+- answer immediate reads at once and lost definition races as conflicts
+- *(embed)* change an edge type from its latest definition
+- *(query)* leave FOREACH out of the per-row UPSERT
+- *(embed)* refuse a dump holding an unreadable label definition
+- *(embed)* dump what a VALIDATED label does not declare
+- *(embed)* encode each value of a dump once
+- *(embed)* bring every value and name through a text dump
+- *(query)* create in UPSERT what a CREATE of the same patterns does
+- *(query)* name a created node by no name of a variable
+- *(query)* cross a relationship once in a pattern
+- *(embed)* let another member answer a time collected here
+- *(embed)* prove a view per namespace and wait for a named time
+- *(embed)* send a read on before waiting for a view
+- read a single statement below the commits in flight
+- *(schema)* judge a change by the definition last committed
+- *(index)* give a waiting schema change up with its caller
+- *(index)* let a change wait for the fold it overlaps
+- *(query)* fold held-back parts once their commit ends
+- *(raft)* wait for the only voter on every reopen of its store
+- *(search)* read a text in the language its node names
+- *(query)* start later patterns from bound nodes
+- *(raft)* install a snapshot once there is room
+- *(embed)* follow a catalog change until it is held
+- *(embed)* wake the index workers once they can see a change
+- *(raft)* give a full member its log back
+- *(search)* search a text index while it is rebuilt
+- *(storage)* name the file a refused growth was for
+- *(storage)* leave a limited store room to open again
+- *(raft)* leave no cancelled read in the core
+- *(raft)* let a read prove authority for its own wait
+- *(query)* keep a background fold from refusing later work
+- *(query)* wait only where a write refused the page
+- *(query)* wait for the commit that refuses an index page
+- *(query)* end a wait for an index check with its statement
+- *(query)* read bound nodes into one list
+- *(query)* join rows by the variables both sides bind
+- *(query)* match only relationships to a bound far node
+- *(raft)* tell a failed flush before any snapshot held
+- *(raft)* keep a request to compact the log from being lost
+- *(storage)* replace no tree with content that holds less
+- *(raft)* remember the trees that stand ahead after a restart
+- *(raft)* let each append left behind go at its answer
+- *(raft)* keep an append's room until its own answer
+- *(raft)* ask for room once for a leader's record
+- *(storage)* ask every tree of a cut where it stands
+- *(storage)* take no cut beside a repair of its trees
+- *(storage)* tell a cut's replaced tree by its repair
+- *(txn)* pay for the lists of records judged at commit
+- count no more new log segments than entries
+- *(storage)* judge admissions and compaction growth one at a time
+- *(storage)* count a hard link once at open on Windows
+- *(test-fixtures)* read the reservation at the event's position
+- *(wire)* decode into the bytes of the message alone
+
+### Performance
+
+- *(server)* time the answers bench by its clients
+- *(embed)* look at the closed bound once for a timestamp
+- *(raft)* count a read's authority wait once
+- *(storage)* drop the apply floors once every tree is passed
+
+### Refactored
+
+- *(server)* keep the wait for a pool thread with its places
+- split the fence, open and label merge steps
+- *(embed)* name the parts of a restore and of a fence
+- name the parts of two long functions
+- *(query)* name the row estimate of a combination of inputs
+- clear the open static analysis findings
+- *(raft)* hand appends to the consensus in one place
+- *(raft)* check a store's owner in one step of its open
+- *(storage)* follow a path place by place and hop by hop
+- *(storage)* judge a written row against one group at a time
+
+### Testing
+
+- *(server)* check an aligned read against its receipt
+- *(server)* ask for the refusal of a time not ready
+- *(server)* keep the other constraint past a failed build
+- *(server)* end a waiting call with its cancellation
+- *(server)* end a waiting call with its statement's time
+- *(server)* commit beside a call that waits for a build
+- *(server)* tell a build outwaited from a call out of time
+- see a queued writer beside an index build by what it keeps out
+- commit a transaction that an index build waits for
+- tell an activation apart from the answer that follows it
+- *(server)* drop a check that could not fail
+- refuse a document with byte 0xc1 where a value begins
+- *(schema)* define one name twice beside a held fold
+- *(schema)* read a type change after its transaction's rollback
+- *(schema)* cancel a call waiting for the lock
+- *(server)* check the ready timeout reaches the member
+- *(server)* name the namespace in the write bench
+- rank vectors by view over one graph
+- *(server)* allow expect in the cluster service tests
+- *(server)* bound the closing read of an elected pair
+- *(integration)* run dependent statements through one client
+- *(integration)* run the self-loop statements through one client
+- *(cluster)* judge a version move once it is over
+- *(server)* tell a transport refusal by its cause
+- edge types whose names hold a colon, and edges of a dump
+- *(embed)* read the decay threshold after the writes it depends on
+- *(embed)* read the threshold fixture after its last write
+- *(embed)* tell a lost race from any other failure
+- *(embed)* read a raced write back by its own commit
+- import by name what three test modules use
+- *(embed)* take the lasting file before the group fills
+- *(embed)* read a reopened store before writing to it
+- *(embed)* write past the lower limit without meeting the first one
+- *(embed)* read a write back by its receipt after a reopen
+- *(embed)* run a refused write again over the repair
+- *(embed)* bound each step of the wrong-entry scenario
+- *(embed)* read a write back by its own commit
+- *(embed)* run a statement out of time before its index is built
+- hold an immediate read and a lost definition race to their answers
+- *(embed)* use a definition right after its answer
+- *(embed)* declare the label a typed node is given
+- *(embed)* run an UPSERT for each row before it
+- *(embed)* find the counted records by the same look-up
+- *(embed)* count the records an interrupted load left
+- *(embed)* name the exact refusal of a broken dump
+- *(embed)* refuse a dump whose label definition cannot be read
+- *(embed)* change data and names after the dumped snapshot
+- *(embed)* hold dumps to one snapshot and to the bodies they name
+- *(embed)* change definitions while a binary load writes
+- *(embed)* replace the definition a resumed load breaks
+- *(embed)* hold a dump to the end of a validated version
+- *(embed)* hold dumps to undeclared properties
+- *(embed)* hold dumps to the types and names they are given
+- *(embed)* name the refused edge as it is shown
+- *(embed)* hold relationship writes to the definition of their type
+- *(embed)* declare a relationship type by use and over data
+- *(embed)* know the type before two UPSERTs use it
+- *(embed)* cover what UPSERT creates in ON CREATE
+- *(embed)* end the find-or-create tests whatever they conclude
+- *(query)* compare the distinct ends of a pattern
+- *(raft)* run an open out of time only once its apply is held
+- fix three follower scenarios
+- repeat a merge beside a commit in flight
+- catch a write and a follower count across a fold commit
+- catch a query reading across a fold commit
+- *(index)* show what a change answered instead of waiting
+- *(embed)* time a cancelled wait from its start
+- *(index)* keep the held-fold control to the catalog
+- *(index)* declare a valid unrelated type beside a held fold
+- *(index)* cover changes overlapping a fold held back
+- *(query)* fold held-back parts without another call
+- *(query)* fold the parts of a change below a commit in flight
+- *(embed)* compare the values a reopened member serves
+- *(embed)* reopen a member alone behind its log
+- *(embed)* relate the bound pair before the filler nodes
+- *(query)* match later patterns from bound nodes
+- *(embed)* name the key lookup fixture's label by a free word
+- *(embed)* name the fan-out fixture's label by a free word
+- *(query)* name bound variables again in a later pattern
+- *(query)* match only relationships to a bound far node
+- *(embed)* check the shared engine is one instance
+- *(embed)* keep index workers on a catalog change
+- *(embed)* hold a catalog change in flight past its wake-up
+- *(embed)* read every modality at one held moment
+- *(embed)* cover DISTINCT over parallel edges
+- *(embed)* take the graph's hits out of its result
+- *(embed)* rank text by the corpus of each view
+- *(embed)* rank a vector replaced after a reopen
+- *(embed)* end the pinned read before shutdown
+- *(modality)* merge label scopes within the query budget
+- resolve the identity of the temporal type in the definition race
+- *(query)* refuse index pages by the log itself
+- *(query)* tell a new leader's refusal from a lost write
+- *(query)* build and place beside a commit in flight
+- *(query)* end a wait for an index check with its statement
+- *(index)* cover a certification met by a commit being applied
+- *(query)* hold the commit above the certification taken
+- *(query)* charge a scan of bound nodes for one list
+- *(raft)* stop waiting out the first membership change
+- *(raft)* start the put-off flush tests from a settled log
+- *(raft)* give the forming member's store its namespace
+- *(raft)* fail a flush the leader's snapshot overtakes
+- *(raft)* start the scenario with nothing left to give up
+- *(raft)* hold the build while the room is taken
+- *(raft)* count builds from the base a group is founded on
+- *(raft)* refuse a write before a put-off build ends
+- *(raft)* replace no tree with a copy that holds less
+- *(raft)* keep a copy's position across restarts
+- *(raft)* cut no nodes over versions installed ahead
+- *(storage)* take no cut beside a repair of its trees
+- *(raft)* lose a cut of nodes with the tree of their versions
+- *(raft)* read the end of a log from the consensus itself
+- *(raft)* answer appends left behind out of their order
+- *(raft)* wait for a broken-off stream's input to go
+- *(raft)* break appends off before the log has their entries
+- *(raft)* tell what each refused write was judged on
+- *(raft)* judge each way a log append runs out of room
+- *(raft)* cover a log append short of room
+- *(raft)* reopen a member left alone in the group it joined
+- *(raft)* reopen the only voter of a recorded deployment
+- *(raft)* read the applied index after the stop
+- *(raft)* bound a linearizable read by its own wait
+- *(raft)* cover linearizable reads without a lease
+- *(raft)* hand the lead over from its one holder
+- *(raft)* early answers must not free the keys
+- *(storage)* hold the first closing entry to the limits too
+- *(storage)* retire closure records from the second bound on
+- *(storage)* edges without properties fit their definition
+- *(storage)* hold the view a sought relationship is judged past
+- hold one segment for a write past the rotation size
+- *(storage)* judge the competing side on its own thread
+- *(storage)* judge a table's compaction by its progress
+- *(storage)* pin waiting futures on the stack
+- *(wire)* expect a refused message to free its scratch
+
 ## v0.19.0 - 2026-12-22
 
 ### Added

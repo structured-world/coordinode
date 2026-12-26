@@ -2,6 +2,86 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.20.0 - 2026-12-26
+
+### Added
+
+- *(raft)* trace why a write was refused unappended
+
+### Documentation
+
+- *(raft)* drop a public link to a private item
+
+### Fixed
+
+- *(raft)* tell a failed flush before any snapshot held
+- *(raft)* keep a request to compact the log from being lost
+- *(storage)* replace no tree with content that holds less
+- *(raft)* remember the trees that stand ahead after a restart
+- *(raft)* show a reopened member alone its last commit at once
+- *(embed)* prove a view per namespace and wait for a named time
+- *(embed)* send a read on before waiting for a view
+- *(embed)* answer every member read at a settled view
+- hold a member's plain read to the bound its log closed
+- *(raft)* let each append left behind go at its answer
+- *(raft)* keep an append's room until its own answer
+- *(raft)* admit log entries by what the log grows by
+- *(raft)* wait for the only voter on every reopen of its store
+- *(raft)* let a member alone wait for its log within a set time
+- *(raft)* install a snapshot once there is room
+- *(raft)* ask for room once for a leader's record
+- *(raft)* give a full member its log back
+- *(raft)* leave no cancelled read in the core
+- *(raft)* never let a leader remove itself unhanded
+- *(raft)* let a read prove authority for its own wait
+- *(raft)* prove a new leader's reads by its quorum
+- *(server)* wait for a new leader off the database
+- *(raft)* hold a commit's keys until it applies
+
+### Performance
+
+- *(embed)* look at the closed bound once for a timestamp
+- *(raft)* count a read's authority wait once
+
+### Refactored
+
+- *(raft)* hand appends to the consensus in one place
+- *(raft)* check a store's owner in one step of its open
+- *(server)* keep the wait for a pool thread with its places
+
+### Testing
+
+- *(raft)* stop waiting out the first membership change
+- *(raft)* start the put-off flush tests from a settled log
+- *(raft)* give the forming member's store its namespace
+- *(raft)* fail a flush the leader's snapshot overtakes
+- *(raft)* start the scenario with nothing left to give up
+- *(raft)* hold the build while the room is taken
+- *(raft)* count builds from the base a group is founded on
+- *(raft)* refuse a write before a put-off build ends
+- import by name what three test modules use
+- *(raft)* replace no tree with a copy that holds less
+- *(raft)* keep a copy's position across restarts
+- *(raft)* cut no nodes over versions installed ahead
+- *(storage)* take no cut beside a repair of its trees
+- *(raft)* lose a cut of nodes with the tree of their versions
+- *(raft)* read the end of a log from the consensus itself
+- *(raft)* run an open out of time only once its apply is held
+- *(raft)* answer appends left behind out of their order
+- *(raft)* wait for a broken-off stream's input to go
+- *(raft)* break appends off before the log has their entries
+- *(raft)* tell what each refused write was judged on
+- *(raft)* judge each way a log append runs out of room
+- *(raft)* cover a log append short of room
+- *(raft)* reopen a member left alone in the group it joined
+- *(raft)* reopen the only voter of a recorded deployment
+- *(embed)* reopen a member alone behind its log
+- *(raft)* read the applied index after the stop
+- *(raft)* bound a linearizable read by its own wait
+- *(raft)* cover linearizable reads without a lease
+- *(raft)* hand the lead over from its one holder
+- *(raft)* early answers must not free the keys
+
 ## v0.19.0 - 2026-12-22
 
 ### Refactored

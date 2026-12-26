@@ -2,6 +2,12 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.20.0 - 2026-12-26
+
+### Fixed
+
+- *(server)* wait for a new leader off the database
+
 ## v0.19.0 - 2026-12-22
 
 ### Refactored

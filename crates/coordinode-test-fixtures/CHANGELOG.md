@@ -2,6 +2,12 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.20.0 - 2026-12-26
+
+### Fixed
+
+- *(test-fixtures)* read the reservation at the event's position
+
 ## v0.18.0 - 2026-12-21
 
 ### Added
