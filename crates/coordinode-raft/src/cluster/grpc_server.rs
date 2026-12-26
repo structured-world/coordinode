@@ -279,9 +279,10 @@ impl GroupReplica {
         Ok(caller)
     }
 
-    /// Admit a call open to members of any version: its caller must be a
-    /// member that `op` is open to and its record must speak for that
-    /// member, which is then learnt. Returns the member the caller is.
+    /// Admit a call open to members of any version pair that keep the
+    /// catalog in this member's layout: its caller must be a member that
+    /// `op` is open to and its record must speak for that member, which is
+    /// then learnt. Returns the member the caller is.
     fn admit_any_version(
         &self,
         metadata: &MetadataMap,
@@ -1021,9 +1022,9 @@ impl RaftService for RaftGrpcHandler {
         request: Request<RaftPayload>,
     ) -> Result<Response<RaftPayload>, Status> {
         // Answered whatever pair of versions the caller runs, as long as it
-        // keeps the catalog as this member does: a member updated before the group's log reached it must
-        // learn who the members are to admit the leader whose handshake tells
-        // it that it runs ahead.
+        // keeps the catalog in this member's layout: a member updated before
+        // the group's log reached it must learn who the members are to admit
+        // the leader whose handshake tells it that it runs ahead.
         let (metadata, extensions, payload) = request.into_parts();
         let replica = self.groups.replica(GroupId(payload.group))?;
         replica.admit_any_version(&metadata, &extensions, Operation::Members)?;
