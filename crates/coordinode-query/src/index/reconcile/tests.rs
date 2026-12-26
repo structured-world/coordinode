@@ -535,6 +535,38 @@ fn a_placement_refused_by_a_new_leader_waits_for_no_commit() {
     drop(held);
 }
 
+/// A step of a fold the log took nothing of, though no write conflicts with
+/// it, is counted and tried again, not held for an unrelated commit in
+/// flight, which a fold would wait for however long it takes.
+#[test]
+fn a_fold_refused_by_the_log_waits_for_no_commit() {
+    use crate::index::held_commits::{REFUSED_BY_THE_LOG, commit_refused_with, writing_elsewhere};
+    for refusal in &REFUSED_BY_THE_LOG {
+        let (unfolded, holder) = Unfolded::above(unknown);
+        holder.end();
+        // Every step reads below this commit, above the definition's write.
+        let held = writing_elsewhere(&unfolded.engine, &unfolded.oracle);
+        let held = held.expect("hold a commit in flight");
+
+        let (waited, folded) = std::thread::scope(|scope| {
+            let fold = scope.spawn(|| {
+                let fold = unfolded.whole_fold();
+                fold.run(&mut |txn| commit_refused_with(txn, refusal))
+            });
+            let waited = unfolded.waits(|| fold.is_finished());
+            drop(held);
+            (waited, fold.join().expect("the fold ends"))
+        });
+
+        assert!(!waited, "{refusal:?}: the fold waited for the commit");
+        assert!(
+            matches!(folded, Err(BackfillError::Contended)),
+            "{refusal:?}: {folded:?}"
+        );
+        assert_eq!(unfolded.parts().len(), 2, "{refusal:?}");
+    }
+}
+
 /// A fold whose view a commit in flight holds below the write of the
 /// definition is refused by that write, waits for the commit and ends its
 /// work once it has ended, without another call.

@@ -266,6 +266,49 @@ fn a_page_refused_by_a_new_leader_waits_for_no_commit() {
     assert_eq!(lookup(&fx, &index, "alice@x"), vec![1]);
 }
 
+/// A page the log took nothing of, though no write conflicts with it, is read
+/// again at once beside a commit in flight that has nothing to do with it.
+/// Bug prevented: these answers reached the build as write conflicts, so it
+/// waited for whatever kept its view low.
+#[test]
+fn a_page_refused_by_the_log_waits_for_no_commit() {
+    use crate::index::held_commits::{REFUSED_BY_THE_LOG, commit_refused_with, writing_elsewhere};
+    for refusal in &REFUSED_BY_THE_LOG {
+        let mut fx = fixture();
+        put_node(&mut fx, 1, "User", &email("alice@x"));
+        let index = bound(crate::index::IndexDescriptor::btree(
+            "user_email",
+            "User",
+            "email",
+        ));
+        let mut held = None;
+        let mut attempts = 0;
+
+        let built = Backfill {
+            // The commit stays in flight: a build waiting for it fails.
+            older_transactions_wait: std::time::Duration::from_millis(20),
+            ..backfill(&fx)
+        }
+        .run(&index, &mut |txn| {
+            attempts += 1;
+            if attempts == 1 {
+                let other = writing_elsewhere(&fx.engine, &fx.oracle);
+                held = Some(other.expect("hold a commit in flight"));
+            }
+            // The second page reads below the commit in flight.
+            if attempts <= 2 {
+                return commit_refused_with(txn, refusal);
+            }
+            commit(txn)
+        });
+
+        assert!(matches!(built, Ok(1)), "{refusal:?}: {built:?}");
+        assert_eq!(attempts, 3, "{refusal:?}");
+        drop(held);
+        assert_eq!(lookup(&fx, &index, "alice@x"), vec![1], "{refusal:?}");
+    }
+}
+
 /// A page whose node was written above a commit in flight waits for that
 /// commit: every view below it shows the node as it was.
 /// Bug prevented: the page was read again at once, at the same old view,
