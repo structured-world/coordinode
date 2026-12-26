@@ -2,6 +2,16 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.20.0 - 2026-12-26
+
+### Fixed
+
+- *(wire)* decode into the bytes of the message alone
+
+### Testing
+
+- *(wire)* expect a refused message to free its scratch
+
 ## v0.19.0 - 2026-12-22
 
 ### Testing

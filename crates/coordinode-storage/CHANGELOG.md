@@ -2,6 +2,85 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.20.0 - 2026-12-26
+
+### Documentation
+
+- *(storage)* say why a member alone may show its applied log
+- *(storage)* name the reservation without linking a private item
+- *(storage)* reword what a parked transaction's bytes cover
+
+### Fixed
+
+- *(storage)* tell the log's refusal from a write conflict
+- *(storage)* replace no tree with content that holds less
+- *(storage)* ask every tree of a cut where it stands
+- *(storage)* take no cut beside a repair of its trees
+- *(storage)* tell a cut's replaced tree by its repair
+- *(raft)* show a reopened member alone its last commit at once
+- answer immediate reads at once and lost definition races as conflicts
+- *(query)* run an UPSERT for each row before it
+- *(embed)* publish dumped revisions after their bodies in bounded memory
+- tell an edge type from one its name begins with
+- *(txn)* hold every relationship write to its type's definition
+- *(txn)* refuse an empty label or relationship type name
+- *(txn)* register relationship type names apart from the data
+- *(txn)* pay for the lists of records judged at commit
+- *(txn)* pay for relationship properties before decoding
+- *(txn)* judge a sought match by the statement's own filter
+- *(storage)* judge a sought path by its own values
+- *(txn)* judge a find-or-create by whole paths
+- *(query)* create a sought node only while none was committed
+- *(embed)* prove a view per namespace and wait for a named time
+- *(embed)* send a read on before waiting for a view
+- *(embed)* answer every member read at a settled view
+- hold a member's plain read to the bound its log closed
+- count no more new log segments than entries
+- *(raft)* admit log entries by what the log grows by
+- *(storage)* judge admissions and compaction growth one at a time
+- *(index)* let a change wait for the fold it overlaps
+- *(query)* fold held-back parts once their commit ends
+- *(raft)* install a snapshot once there is room
+- *(embed)* follow a catalog change until it is held
+- *(embed)* wake the index workers once they can see a change
+- *(raft)* ask for room once for a leader's record
+- *(raft)* give a full member its log back
+- *(storage)* name the file a refused growth was for
+- *(storage)* count a hard link once at open on Windows
+- *(storage)* leave a limited store room to open again
+- *(query)* rank vector searches by the statement's view and metric
+- *(search)* answer a statement from one text view
+- refuse a registration asked for in a past term
+- *(raft)* hold a commit's keys until it applies
+
+### Performance
+
+- *(storage)* drop the apply floors once every tree is passed
+
+### Refactored
+
+- split the fence, open and label merge steps
+- *(storage)* follow a path place by place and hop by hop
+- *(storage)* judge a written row against one group at a time
+- clear the open static analysis findings
+
+### Testing
+
+- *(storage)* hold the first closing entry to the limits too
+- *(storage)* retire closure records from the second bound on
+- *(storage)* take no cut beside a repair of its trees
+- edge types whose names hold a colon, and edges of a dump
+- *(storage)* edges without properties fit their definition
+- *(storage)* hold the view a sought relationship is judged past
+- fix three follower scenarios
+- hold one segment for a write past the rotation size
+- *(storage)* judge the competing side on its own thread
+- *(raft)* judge each way a log append runs out of room
+- *(raft)* cover a log append short of room
+- *(query)* fold the parts of a change below a commit in flight
+- *(storage)* judge a table's compaction by its progress
+- *(storage)* pin waiting futures on the stack
+
 ## v0.19.0 - 2026-12-22
 
 ### Added

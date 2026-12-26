@@ -2,6 +2,37 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.20.0 - 2026-12-26
+
+### Documentation
+
+- *(modality)* say why labels are listed by their pointers
+
+### Fixed
+
+- *(embed)* report a definition in force once it can be used
+- *(embed)* change an edge type from its latest definition
+- *(embed)* take a dump's schema at its snapshot and check it is whole
+- tell an edge type from one its name begins with
+- *(txn)* register relationship type names apart from the data
+- *(query)* keep a background fold from refusing later work
+- *(schema)* judge a change by the definition last committed
+- *(schema)* answer a definition with its own revision
+- *(index)* let a change wait for the fold it overlaps
+- *(query)* rank vector searches by the statement's view and metric
+- *(search)* answer a statement from one text view
+
+### Refactored
+
+- split the fence, open and label merge steps
+
+### Testing
+
+- *(modality)* merge label scopes within the query budget
+- resolve the identity of the temporal type in the definition race
+- hold an immediate read and a lost definition race to their answers
+- catch a query reading across a fold commit
+
 ## v0.19.0 - 2026-12-22
 
 ### Added

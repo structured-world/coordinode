@@ -2,6 +2,13 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.20.0 - 2026-12-26
+
+### Fixed
+
+- *(storage)* tell the log's refusal from a write conflict
+- *(raft)* hold a commit's keys until it applies
+
 ## v0.19.0 - 2026-12-22
 
 ### Refactored

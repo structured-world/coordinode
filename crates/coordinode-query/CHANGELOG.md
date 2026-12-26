@@ -2,6 +2,76 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.20.0 - 2026-12-26
+
+### Fixed
+
+- *(storage)* tell the log's refusal from a write conflict
+- *(query)* wait only where a write refused the page
+- *(query)* wait for the commit that refuses an index page
+- *(query)* merge a node for each row before it
+- *(query)* end a wait for an index check with its statement
+- *(server)* take the database to itself for no request
+- *(query)* end a late wait for a build as late where it is taken
+- *(query)* wait for an index build off the database
+- *(embed)* keep three outcomes for schema readiness
+- *(embed)* report a definition in force once it can be used
+- *(query)* leave FOREACH out of the per-row UPSERT
+- *(query)* run an UPSERT for each row before it
+- *(embed)* publish dumped revisions after their bodies in bounded memory
+- *(txn)* hold every relationship write to its type's definition
+- *(txn)* register relationship type names apart from the data
+- *(query)* create in UPSERT what a CREATE of the same patterns does
+- *(query)* name a created node by no name of a variable
+- *(txn)* judge a sought match by the statement's own filter
+- *(storage)* judge a sought path by its own values
+- *(query)* cross a relationship once in a pattern
+- *(txn)* judge a find-or-create by whole paths
+- *(query)* create a sought node only while none was committed
+- *(embed)* judge a named time before any wait
+- *(embed)* prove a view per namespace and wait for a named time
+- *(embed)* answer every member read at a settled view
+- *(query)* keep a background fold from refusing later work
+- *(schema)* judge a change by the definition last committed
+- *(cypher)* wait for a catalog change unlocked
+- *(schema)* answer a definition with its own revision
+- *(index)* give a waiting schema change up with its caller
+- *(index)* let a change wait for the fold it overlaps
+- *(query)* fold held-back parts once their commit ends
+- *(search)* read a text in the language its node names
+- *(query)* read bound nodes into one list
+- *(query)* start later patterns from bound nodes
+- *(query)* join rows by the variables both sides bind
+- *(query)* match only relationships to a bound far node
+- *(search)* search a text index while it is rebuilt
+- *(query)* rank vector searches by the statement's view and metric
+- *(search)* answer a statement from one text view
+- refuse a registration asked for in a past term
+- *(raft)* hold a commit's keys until it applies
+
+### Refactored
+
+- name the parts of two long functions
+- *(query)* name the row estimate of a combination of inputs
+- clear the open static analysis findings
+
+### Testing
+
+- *(query)* refuse index pages by the log itself
+- *(query)* tell a new leader's refusal from a lost write
+- *(query)* build and place beside a commit in flight
+- *(query)* end a wait for an index check with its statement
+- *(server)* commit beside a call that waits for a build
+- catch a query reading across a fold commit
+- *(index)* cover a certification met by a commit being applied
+- *(index)* cover changes overlapping a fold held back
+- *(query)* hold the commit above the certification taken
+- *(query)* fold held-back parts without another call
+- *(query)* fold the parts of a change below a commit in flight
+- *(query)* charge a scan of bound nodes for one list
+- *(query)* match later patterns from bound nodes
+- rank vectors by view over one graph
+
 ## v0.19.0 - 2026-12-22
 
 ### Added

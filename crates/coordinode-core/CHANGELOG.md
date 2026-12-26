@@ -2,6 +2,36 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.20.0 - 2026-12-26
+
+### Fixed
+
+- *(query)* run an UPSERT for each row before it
+- *(embed)* take a dump's schema at its snapshot and check it is whole
+- *(embed)* publish dumped revisions after their bodies in bounded memory
+- *(embed)* write postings under the definition they were checked by
+- tell an edge type from one its name begins with
+- *(txn)* hold every relationship write to its type's definition
+- *(txn)* refuse an empty label or relationship type name
+- *(txn)* register relationship type names apart from the data
+- *(txn)* pay for relationship properties before decoding
+- *(txn)* judge a sought match by the statement's own filter
+- *(storage)* judge a sought path by its own values
+- *(txn)* judge a find-or-create by whole paths
+- *(query)* create a sought node only while none was committed
+- *(embed)* answer every member read at a settled view
+- hold a member's plain read to the bound its log closed
+- *(raft)* admit log entries by what the log grows by
+- *(schema)* answer a definition with its own revision
+- *(query)* rank vector searches by the statement's view and metric
+- *(search)* answer a statement from one text view
+- refuse a registration asked for in a past term
+- *(raft)* hold a commit's keys until it applies
+
+### Testing
+
+- edge types whose names hold a colon, and edges of a dump
+
 ## v0.19.0 - 2026-12-22
 
 ### Added

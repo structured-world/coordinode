@@ -2,6 +2,14 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.20.0 - 2026-12-26
+
+### Fixed
+
+- *(search)* read a text in the language its node names
+- *(search)* search a text index while it is rebuilt
+- *(search)* answer a statement from one text view
+
 ## v0.19.0 - 2026-12-22
 
 ### Refactored
