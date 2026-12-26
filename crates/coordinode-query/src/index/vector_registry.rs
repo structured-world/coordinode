@@ -116,6 +116,9 @@ pub(crate) struct Serving {
     /// Whether the index's policy lets a read take whatever the graph holds
     /// while it is being filled.
     partial: bool,
+    /// Whether such a read is by facts of its label the graph is still being
+    /// prepared for (see [`Self::follows_the_reader`]).
+    following: bool,
     /// The signal of `graph`.
     health: Option<Arc<HealthSignal>>,
 }
@@ -127,10 +130,43 @@ enum Layout {
 }
 
 impl Serving {
-    /// The state of the graph now. Taken before a search of it, its watermark
-    /// is of writes that search meets.
+    /// The state of the graph now, for the reader it was judged for. Taken
+    /// before a search of it, its watermark is of writes that search meets.
+    ///
+    /// To a reader the graph is still being prepared for it is being filled,
+    /// though ready for the readers of what it holds whole: some of the nodes
+    /// that reader's facts bring are missing, whenever they were written, so
+    /// no watermark is claimed.
     pub(crate) fn health(&self) -> Option<IndexHealthState> {
-        self.health.as_ref().map(|signal| signal.snapshot())
+        let state = self.health.as_ref()?.snapshot();
+        Some(match state {
+            IndexHealthState::Ready { .. } if self.following => IndexHealthState::Rebuilding {
+                progress: 0.0,
+                eta_ms: 0,
+                indexed_hlc: 0,
+            },
+            IndexHealthState::Rebuilding {
+                progress, eta_ms, ..
+            } if self.following => IndexHealthState::Rebuilding {
+                progress,
+                eta_ms,
+                indexed_hlc: 0,
+            },
+            state => state,
+        })
+    }
+
+    /// Whether the index's policy lets a read take whatever the graph holds
+    /// while it is being filled.
+    pub(crate) fn takes_partial(&self) -> bool {
+        self.partial
+    }
+
+    /// Record whether the graph is still being prepared for the facts of the
+    /// reader it is judged for, who takes what it holds so far. That it began
+    /// to be only later shows in the revision of what it is filled with.
+    pub(crate) fn follows_the_reader(&mut self, following: bool) {
+        self.following = following;
     }
 
     /// Whether the graph's order is that of `function`, so the first hits of
@@ -1161,15 +1197,17 @@ impl VectorIndexRegistry {
             graph,
             filled: self.filled_at(&key),
             partial,
+            following: false,
             health,
         }
     }
 
     /// Whether a search made since `judged` was taken, and found in the state
     /// `before`, met what that state is of: the graph judged, not one
-    /// registered in its place, and, when it is to answer as a ready one, not
-    /// filled again meanwhile. An answer the policy lets a read take from a
-    /// graph being filled stands as that, whatever the filling reached since.
+    /// registered in its place, holding what it held then, and, when it is to
+    /// answer as a ready one, not being filled again. An answer the policy
+    /// lets a read take from a graph being filled stands as that, whatever
+    /// the filling reached since; what a failed filling left never does.
     /// Says nothing of the commits the graph followed meanwhile.
     pub(crate) fn still_serves(
         &self,
@@ -1178,14 +1216,14 @@ impl VectorIndexRegistry {
         before: Option<&IndexHealthState>,
     ) -> bool {
         let now = self.serving(label, property);
-        if !now.one_graph(judged) {
+        if !now.one_graph(judged) || now.filled != judged.filled {
             return false;
         }
-        let ready = |state: Option<&IndexHealthState>| state.is_none_or(|s| s.is_ready());
-        if judged.partial && !ready(before) {
-            return true;
+        match before {
+            Some(IndexHealthState::Rebuilding { .. }) if judged.partial => true,
+            Some(IndexHealthState::Offline { .. }) => false,
+            _ => now.health().is_none_or(|s| s.is_ready()),
         }
-        now.filled == judged.filled && ready(now.health().as_ref())
     }
 
     /// Lock-free handle to a (label, property) index's lifecycle + freshness

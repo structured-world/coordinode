@@ -156,8 +156,10 @@ fn gate(
     reader: crate::index::vector_registry::Reader<'_>,
     budget: &coordinode_core::budget::QueryBudget,
 ) -> Result<(), ExecutionError> {
-    let mut wait = IndexReadWait::new(indexes.build_wait, budget);
-    gate_vector_index_read(indexes, "Doc", "embedding", reader, &mut wait)
+    let index = ("Doc", "embedding");
+    let mut judged = indexes.registry.serving(index.0, index.1);
+    let mut wait = IndexReadWait::new(indexes.build_wait);
+    gate_vector_index_read(indexes, index, reader, &mut judged, budget, &mut wait)
 }
 
 /// The budget of a statement nobody stops.
@@ -356,13 +358,14 @@ fn a_read_judging_its_index_again_keeps_its_bound() {
     let indexes = vector_indexes(&index.engine, &index.registry, bound);
     let reader = crate::index::vector_registry::Reader::Of(index.candidate.as_ref());
     let budget = unstopped();
-    let mut wait = IndexReadWait::new(bound, &budget);
+    let mut wait = IndexReadWait::new(bound);
     let mut judge = || {
         judge_index(
             indexes,
             ("Doc", "embedding"),
             reader,
             "vector_similarity",
+            &budget,
             &mut wait,
         )
         .map(drop)

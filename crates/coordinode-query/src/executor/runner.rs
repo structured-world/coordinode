@@ -11522,9 +11522,10 @@ fn execute_hnsw_scan(
     // scan-then-rank path does.
     // The wait and the search run against the statement's budget.
     let budget = Arc::clone(&ctx.budget);
-    let mut wait = IndexReadWait::new(indexes.build_wait, &budget);
+    let mut wait = IndexReadWait::new(indexes.build_wait);
     let index = (label, property);
-    let Some(judged) = judge_index(indexes, index, reader, function, &mut wait)? else {
+    let judged = judge_index(indexes, index, reader, function, &budget, &mut wait)?;
+    let Some(judged) = judged else {
         // Built anew by another metric since the statement was planned.
         return Ok(None);
     };
@@ -11563,7 +11564,7 @@ fn execute_hnsw_scan(
         written,
         mut held,
         health,
-    }) = view_candidates(&search, field, judged, wait, ctx)?
+    }) = view_candidates(&search, field, judged, &budget, wait, ctx)?
     else {
         // Index disappeared between planning and execution (concurrent
         // DROP), was replaced by one of another metric, or does not hold
@@ -11672,17 +11673,18 @@ struct IndexSearch<'a> {
 /// time one read judges its index it waits on the same `wait`.
 fn judge_index(
     indexes: VectorIndexes<'_>,
-    (label, property): (&str, &str),
+    index: (&str, &str),
     reader: crate::index::vector_registry::Reader<'_>,
     function: &str,
-    wait: &mut IndexReadWait<'_>,
+    budget: &coordinode_core::budget::QueryBudget,
+    wait: &mut IndexReadWait,
 ) -> Result<Option<crate::index::vector_registry::Serving>, ExecutionError> {
-    let judged = indexes.registry.serving(label, property);
+    let mut judged = indexes.registry.serving(index.0, index.1);
     // Before its readiness: one that cannot answer is not waited for.
     if judged.ranks_by(function) == Some(false) {
         return Ok(None);
     }
-    gate_vector_index_read(indexes, label, property, reader, wait)?;
+    gate_vector_index_read(indexes, index, reader, &mut judged, budget, wait)?;
     Ok(Some(judged))
 }
 
@@ -11776,10 +11778,10 @@ fn view_candidates<'b>(
     search: &IndexSearch<'_>,
     field: Option<u32>,
     mut judged: crate::index::vector_registry::Serving,
-    mut wait: IndexReadWait<'b>,
+    budget: &'b coordinode_core::budget::QueryBudget,
+    mut wait: IndexReadWait,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Option<ViewCandidates<'b>>, ExecutionError> {
-    let budget = wait.budget;
     let registry = search.indexes.registry;
     let index = (search.label, search.property);
     let k = search.k;
@@ -11819,7 +11821,8 @@ fn view_candidates<'b>(
                 Searched::Absent => return Ok(None),
                 Searched::Replaced => {
                     let (reader, function) = (search.reader, search.function);
-                    let again = judge_index(search.indexes, index, reader, function, &mut wait)?;
+                    let indexes = search.indexes;
+                    let again = judge_index(indexes, index, reader, function, budget, &mut wait)?;
                     let Some(again) = again else {
                         return Ok(None);
                     };
@@ -14716,9 +14719,8 @@ impl VectorRanking<'_> {
         let Some(row_by_id) = Self::rows_by_node(rows, variable, of_first) else {
             return Ok(None);
         };
-        let budget = Arc::clone(&ctx.budget);
-        let mut wait = IndexReadWait::new(indexes.build_wait, &budget);
-        gate_vector_index_read(indexes, label, property, reader, &mut wait)?;
+        let mut wait = IndexReadWait::new(indexes.build_wait);
+        gate_vector_index_read(indexes, index, reader, &mut judged, &ctx.budget, &mut wait)?;
         let (hits, health) = loop {
             view.before_search(indexes.registry, ctx)?;
             let IndexDelta::Nodes(superseded) = &view.delta else {
@@ -14746,7 +14748,8 @@ impl VectorRanking<'_> {
                 Searched::Hits(hits, health) => break (hits, health),
                 Searched::Absent => return Ok(None),
                 Searched::Replaced => {
-                    let again = judge_index(indexes, index, reader, self.function, &mut wait)?;
+                    let (function, budget) = (self.function, &ctx.budget);
+                    let again = judge_index(indexes, index, reader, function, budget, &mut wait)?;
                     let Some(again) = again else {
                         return Ok(None);
                     };
@@ -19139,7 +19142,7 @@ fn create_pattern_node(
 
 /// How long one read of a vector index waits for it to be ready, however
 /// often it has to judge the index again.
-struct IndexReadWait<'b> {
+struct IndexReadWait {
     /// The bound the read's caller chose: the query's hint, else the
     /// session's setting.
     limit: std::time::Duration,
@@ -19147,18 +19150,11 @@ struct IndexReadWait<'b> {
     /// `None` inside for a limit too long to add to the clock, which is no
     /// bound at all.
     until: Option<Option<std::time::Instant>>,
-    /// The statement the read belongs to: its end and its cancellation end
-    /// the wait earlier.
-    budget: &'b coordinode_core::budget::QueryBudget,
 }
 
-impl<'b> IndexReadWait<'b> {
-    fn new(limit: std::time::Duration, budget: &'b coordinode_core::budget::QueryBudget) -> Self {
-        Self {
-            limit,
-            until: None,
-            budget,
-        }
+impl IndexReadWait {
+    fn new(limit: std::time::Duration) -> Self {
+        Self { limit, until: None }
     }
 
     fn until(&mut self) -> Option<std::time::Instant> {
@@ -19176,10 +19172,11 @@ impl<'b> IndexReadWait<'b> {
 /// The graph is this member's own, built from the data it holds, so its
 /// readiness is the graph's health signal, never the replicated definition.
 /// Under `Block` the reader waits at most what is left of `wait`, the bound of
-/// the whole read, and no longer than its statement runs.
+/// the whole read, and no longer than its statement, of `budget`, runs.
 ///
-/// Cost: under `PartialRecall` this is a single map lookup, the dominant
-/// common case.
+/// Under `PartialRecall` a graph being filled, or prepared for the reader's
+/// facts, is taken as it is, and `judged` says so; one whose build failed is
+/// refused as under any other policy. Cost: a single map lookup.
 ///
 /// # Errors
 ///
@@ -19187,24 +19184,25 @@ impl<'b> IndexReadWait<'b> {
 /// it failed to build, or the statement was stopped while it waited.
 fn gate_vector_index_read(
     indexes: VectorIndexes<'_>,
-    label: &str,
-    property: &str,
+    index: (&str, &str),
     reader: crate::index::vector_registry::Reader<'_>,
-    wait: &mut IndexReadWait<'_>,
+    judged: &mut crate::index::vector_registry::Serving,
+    budget: &coordinode_core::budget::QueryBudget,
+    wait: &mut IndexReadWait,
 ) -> Result<(), ExecutionError> {
     let registry = indexes.registry;
-    let Some(def) = registry.get_definition(label, property) else {
-        // No registered def — caller will fall back to brute-force or
+    let failed = |state: &Option<coordinode_vector::health::IndexHealthState>| {
+        state.as_ref().is_some_and(|s| s.is_offline())
+    };
+    if judged.takes_partial() && !failed(&judged.health()) {
+        judged.follows_the_reader(registry.preparing_for(index, reader));
+        return Ok(());
+    }
+    let Some(def) = registry.get_definition(index.0, index.1) else {
+        // No registered def: caller will fall back to brute-force or
         // return an empty result. Not our gate to enforce.
         return Ok(());
     };
-
-    // PartialRecall: search whatever the graph holds right now.
-    if def.online_during_build == OnlineDuringBuild::PartialRecall {
-        return Ok(());
-    }
-    // A graph without a health signal is not being built.
-    let health = registry.health_handle(label, property);
 
     // The health turns ready once the build has handed maintenance to the
     // worker and folded what the worker left to it during the scan, which is
@@ -19218,12 +19216,13 @@ fn gate_vector_index_read(
     // after which ends the sleep, as does the cancellation of the statement.
     let mut parked: Option<(u64, coordinode_core::budget::Thrown<'_>)> = None;
     loop {
-        let state = health.as_ref().map(|h| h.snapshot());
+        // A graph without a health signal is not being built.
+        let state = judged.health();
         let built = state.as_ref().is_none_or(|s| s.is_ready());
-        if built && !registry.preparing_for((label, property), reader) {
+        if built && !registry.preparing_for(index, reader) {
             return Ok(());
         }
-        if state.as_ref().is_some_and(|s| s.is_offline()) {
+        if failed(&state) {
             return Err(ExecutionError::Unsupported(format!(
                 "vector index '{def}' failed to build on this node"
             )));
@@ -19235,10 +19234,10 @@ fn gate_vector_index_read(
                 )));
             }
             OnlineDuringBuild::Block => {
-                wait.budget.check()?;
+                budget.check()?;
                 let changes = registry.held_changes();
                 let Some((seen, cancelled)) = &mut parked else {
-                    let mut cancelled = wait.budget.cancelled();
+                    let mut cancelled = budget.cancelled();
                     crate::index::lifecycle::wake_on_cancel(
                         changes,
                         &mut cancelled,
@@ -19256,7 +19255,7 @@ fn gate_vector_index_read(
                 } else {
                     poll_step
                 };
-                let step = wait.budget.time_left().map_or(step, |left| step.min(left));
+                let step = budget.time_left().map_or(step, |left| step.min(left));
                 let until = wait.until();
                 let Some(step) = build_poll_step(until, std::time::Instant::now(), step) else {
                     return Err(ExecutionError::Unsupported(format!(
@@ -19268,8 +19267,12 @@ fn gate_vector_index_read(
                 };
                 *seen = changes.wait_past(*seen, step, Some(&*cancelled));
             }
-            // Returned above.
-            OnlineDuringBuild::PartialRecall => return Ok(()),
+            // Its build began again since it was found failed, or another
+            // index took its place, which the search finds.
+            OnlineDuringBuild::PartialRecall => {
+                judged.follows_the_reader(registry.preparing_for(index, reader));
+                return Ok(());
+            }
         }
     }
 }
