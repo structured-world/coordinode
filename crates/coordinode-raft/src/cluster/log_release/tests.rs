@@ -572,6 +572,9 @@ async fn a_write_refused_before_a_put_off_build_ends_gives_the_log_back() {
     use crate::storage::{BUILD_GATE, BUILDERS_MADE, PUT_OFF_GATE};
     use core::sync::atomic::Ordering;
 
+    /// Long enough for the looks of the refusals before to be over.
+    const REST: Duration = Duration::from_millis(500);
+
     let (dir, engine) = limited_engine(1);
     let node = leader(&engine).await;
     let ids = ProposalIdGenerator::new();
@@ -585,14 +588,20 @@ async fn a_write_refused_before_a_put_off_build_ends_gives_the_log_back() {
     assert!(base < Some(applied), "the writes are past it: {base:?}");
     let builds = BUILD_GATE.reached();
 
+    // Taking the last of the room is itself refused, a few times, and may
+    // start the build before all of it is gone: held until it is.
+    let building = BUILD_GATE.hold();
     let scratch = dir.path().join("scratch");
     let taken = take_all_room(&engine, &scratch);
-    let held = PUT_OFF_GATE.hold();
     refuse_a_write(&engine);
-    until("a build found no room", || PUT_OFF_GATE.reached() == 1).await;
+    until("a build begins", || BUILD_GATE.reached() == builds + 1).await;
+    let held = PUT_OFF_GATE.hold();
+    drop(building);
+    until("it finds no room", || PUT_OFF_GATE.reached() == 1).await;
     assert_eq!(BUILD_GATE.reached(), builds + 1, "one build so far");
 
     give_room_back(&engine, &scratch, taken);
+    tokio::time::sleep(REST).await;
     let asked = SNAPSHOTS_ASKED.load(Ordering::SeqCst);
     let builders = BUILDERS_MADE.load(Ordering::SeqCst);
     refuse_a_write(&engine);
