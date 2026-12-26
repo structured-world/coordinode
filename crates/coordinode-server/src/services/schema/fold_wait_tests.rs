@@ -212,6 +212,25 @@ fn label_changed_at(svc: &SchemaServiceImpl, name: &str) -> Option<u64> {
         .expect("the record")
 }
 
+/// Whether label `name` has a definition in the catalog as it stands,
+/// whatever a view shows. Its name alone may be bound earlier, by a commit of
+/// its own, which [`label_changed_at`] reports too.
+fn label_defined(svc: &SchemaServiceImpl, name: &str) -> bool {
+    use coordinode_core::schema::definition::encode_label_current_revision_key;
+    use coordinode_core::schema::label_id::LabelBinding;
+    let engine = svc.database().read().engine_shared();
+    engine
+        .get(
+            coordinode_storage::engine::partition::Partition::Schema,
+            &encode_label_current_revision_key(name),
+        )
+        .expect("the record")
+        .is_some_and(|bytes| {
+            let binding = LabelBinding::decode(&bytes).expect("a binding");
+            binding.declared_revision() != 0
+        })
+}
+
 /// [`label_changed_at`] of the edge type `name`.
 fn edge_type_changed_at(svc: &SchemaServiceImpl, name: &str) -> Option<u64> {
     let engine = svc.database().read().engine_shared();
@@ -237,7 +256,7 @@ async fn define_beside(
     let svc = Arc::clone(&held.svc);
     let made = tokio::spawn(async move { svc.create_edge_type(Request::new(follows(true))).await });
     let published = async {
-        while label_changed_at(&held.svc, "Errand").is_none()
+        while !label_defined(&held.svc, "Errand")
             || edge_type_changed_at(&held.svc, "FOLLOWS").is_none()
         {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -247,6 +266,29 @@ async fn define_beside(
         .await
         .expect("both are published with the fold still held back");
     (errand, made)
+}
+
+/// A label some node carries is known by name and has no definition until one
+/// is published.
+/// Bug prevented: a test took the name of a type being defined for its
+/// definition and ended the commit in flight before that was published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_bound_is_not_a_definition() {
+    let (svc, _dir) = service();
+    svc.database()
+        .read()
+        .execute_cypher_shared("CREATE (:Errand)", None, None, None, None)
+        .expect("a node");
+    assert!(
+        label_changed_at(&svc, "Errand").is_some(),
+        "its name is bound"
+    );
+    assert!(!label_defined(&svc, "Errand"));
+
+    svc.create_label(Request::new(label("Errand", &[])))
+        .await
+        .expect("define");
+    assert!(label_defined(&svc, "Errand"));
 }
 
 /// The definition of `name` in the database of `svc`, when it has one.
