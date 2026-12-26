@@ -11382,7 +11382,11 @@ fn execute_hnsw_scan(
     let reader = crate::index::vector_registry::Reader::Of(carriers.as_ref());
     // Honour the online-during-build policy exactly like the
     // scan-then-rank path does.
-    let Some(judged) = judge_index(indexes, (label, property), reader, function)? else {
+    // The wait and the search run against the statement's budget.
+    let budget = Arc::clone(&ctx.budget);
+    let mut wait = IndexReadWait::new(indexes.build_wait, &budget);
+    let index = (label, property);
+    let Some(judged) = judge_index(indexes, index, reader, function, &mut wait)? else {
         // Built anew by another metric since the statement was planned.
         return Ok(None);
     };
@@ -11403,9 +11407,8 @@ fn execute_hnsw_scan(
     // from the store as this statement reads it; the index answers for every
     // other node.
     materialize_own_node_writes(ctx)?;
-    // The search runs against the statement's budget, and the records of its
-    // hits are held, by `held`, until the rows built from them are.
-    let budget = Arc::clone(&ctx.budget);
+    // The records of the search's hits are held, by `held`, until the rows
+    // built from them are.
     let search = IndexSearch {
         indexes,
         label,
@@ -11418,7 +11421,7 @@ fn execute_hnsw_scan(
     };
     let field = ctx.interner.lookup(property);
     let Some((mut candidates, written, mut held)) =
-        view_candidates(&search, field, judged, &budget, ctx)?
+        view_candidates(&search, field, judged, wait, ctx)?
     else {
         // Index disappeared between planning and execution (concurrent
         // DROP), was replaced by one of another metric, or does not hold
@@ -11522,19 +11525,21 @@ struct IndexSearch<'a> {
 /// The index of `(label, property)` as it answers a ranking by `function`
 /// from now on, once `reader` may read it; `None` when it ranks by another
 /// metric. To be compared after a search by
-/// [`still_serves`](crate::index::VectorIndexRegistry::still_serves).
+/// [`still_serves`](crate::index::VectorIndexRegistry::still_serves). Every
+/// time one read judges its index it waits on the same `wait`.
 fn judge_index(
     indexes: VectorIndexes<'_>,
     (label, property): (&str, &str),
     reader: crate::index::vector_registry::Reader<'_>,
     function: &str,
+    wait: &mut IndexReadWait<'_>,
 ) -> Result<Option<crate::index::vector_registry::Serving>, ExecutionError> {
     let judged = indexes.registry.serving(label, property);
     // Before its readiness: one that cannot answer is not waited for.
     if judged.ranks_by(function) == Some(false) {
         return Ok(None);
     }
-    gate_vector_index_read(indexes, label, property, reader)?;
+    gate_vector_index_read(indexes, label, property, reader, wait)?;
     Ok(Some(judged))
 }
 
@@ -11608,7 +11613,7 @@ fn view_candidates<'b>(
     search: &IndexSearch<'_>,
     field: Option<u32>,
     mut judged: crate::index::vector_registry::Serving,
-    budget: &'b coordinode_core::budget::QueryBudget,
+    mut wait: IndexReadWait<'b>,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<
     Option<(
@@ -11618,6 +11623,7 @@ fn view_candidates<'b>(
     )>,
     ExecutionError,
 > {
+    let budget = wait.budget;
     let registry = search.indexes.registry;
     let index = (search.label, search.property);
     let k = search.k;
@@ -11655,7 +11661,8 @@ fn view_candidates<'b>(
                 }
                 Searched::Absent => return Ok(None),
                 Searched::Replaced => {
-                    let again = judge_index(search.indexes, index, search.reader, search.function)?;
+                    let (reader, function) = (search.reader, search.function);
+                    let again = judge_index(search.indexes, index, reader, function, &mut wait)?;
                     let Some(again) = again else {
                         return Ok(None);
                     };
@@ -14547,7 +14554,9 @@ impl VectorRanking<'_> {
         let Some(row_by_id) = Self::rows_by_node(rows, variable, of_first) else {
             return Ok(None);
         };
-        gate_vector_index_read(indexes, label, property, reader)?;
+        let budget = Arc::clone(&ctx.budget);
+        let mut wait = IndexReadWait::new(indexes.build_wait, &budget);
+        gate_vector_index_read(indexes, label, property, reader, &mut wait)?;
         let hits = loop {
             view.before_search(indexes.registry, ctx)?;
             let IndexDelta::Nodes(superseded) = &view.delta else {
@@ -14575,7 +14584,7 @@ impl VectorRanking<'_> {
                 Searched::Hits(hits) => break hits,
                 Searched::Absent => return Ok(None),
                 Searched::Replaced => {
-                    let again = judge_index(indexes, index, reader, self.function)?;
+                    let again = judge_index(indexes, index, reader, self.function, &mut wait)?;
                     let Some(again) = again else {
                         return Ok(None);
                     };
@@ -18964,22 +18973,60 @@ fn create_pattern_node(
     }
 }
 
+/// How long one read of a vector index waits for it to be ready, however
+/// often it has to judge the index again.
+struct IndexReadWait<'b> {
+    /// The bound the read's caller chose: the query's hint, else the
+    /// session's setting.
+    limit: std::time::Duration,
+    /// When `limit` runs out, counted from the first time the read waits;
+    /// `None` inside for a limit too long to add to the clock, which is no
+    /// bound at all.
+    until: Option<Option<std::time::Instant>>,
+    /// The statement the read belongs to: its end and its cancellation end
+    /// the wait earlier.
+    budget: &'b coordinode_core::budget::QueryBudget,
+}
+
+impl<'b> IndexReadWait<'b> {
+    fn new(limit: std::time::Duration, budget: &'b coordinode_core::budget::QueryBudget) -> Self {
+        Self {
+            limit,
+            until: None,
+            budget,
+        }
+    }
+
+    fn until(&mut self) -> Option<std::time::Instant> {
+        let limit = self.limit;
+        *self
+            .until
+            .get_or_insert_with(|| std::time::Instant::now().checked_add(limit))
+    }
+}
+
 /// Gate a vector search against this member's build of the index and its
 /// online-during-build policy. Returns `Ok(())` when the caller can use the
 /// in-memory HNSW handle, `Err(...)` when the caller must abort.
 ///
 /// The graph is this member's own, built from the data it holds, so its
 /// readiness is the graph's health signal, never the replicated definition.
-/// Under `Block` the reader waits at most `indexes.build_wait`, the bound its
-/// caller chose (query hint, else session setting).
+/// Under `Block` the reader waits at most what is left of `wait`, the bound of
+/// the whole read, and no longer than its statement runs.
 ///
 /// Cost: under `PartialRecall` this is a single map lookup, the dominant
 /// common case.
+///
+/// # Errors
+///
+/// The index is not ready for the reader and is not waited for (any longer),
+/// it failed to build, or the statement was stopped while it waited.
 fn gate_vector_index_read(
     indexes: VectorIndexes<'_>,
     label: &str,
     property: &str,
     reader: crate::index::vector_registry::Reader<'_>,
+    wait: &mut IndexReadWait<'_>,
 ) -> Result<(), ExecutionError> {
     let registry = indexes.registry;
     let Some(def) = registry.get_definition(label, property) else {
@@ -19001,18 +19048,15 @@ fn gate_vector_index_read(
     // graph still being prepared for the reader's interpretation of the
     // label (on a member that put a change of what a type implies in force
     // before its worker followed it) is not ready for it either.
-    let wait = indexes.build_wait;
-    // A wait too long to add to the clock is no bound at all.
-    let deadline = std::time::Instant::now().checked_add(wait);
+    // A build announces nothing: its health is read again each step.
     let poll_step = std::time::Duration::from_millis(25);
-    // One look asked for per read: a catalog that stays unreadable is not
-    // read again on every step of the wait.
-    let mut asked = false;
+    // The changes of what the indexes hold counted before the last check, one
+    // after which ends the sleep, as does the cancellation of the statement.
+    let mut parked: Option<(u64, coordinode_core::budget::Thrown<'_>)> = None;
     loop {
         let state = health.as_ref().map(|h| h.snapshot());
-        if state.as_ref().is_none_or(|s| s.is_ready())
-            && !registry.preparing_for((label, property), reader)
-        {
+        let built = state.as_ref().is_none_or(|s| s.is_ready());
+        if built && !registry.preparing_for((label, property), reader) {
             return Ok(());
         }
         if state.as_ref().is_some_and(|s| s.is_offline()) {
@@ -19027,16 +19071,38 @@ fn gate_vector_index_read(
                 )));
             }
             OnlineDuringBuild::Block => {
-                asked = asked || registry.held_changes().ask_again();
-                let Some(step) = build_poll_step(deadline, std::time::Instant::now(), poll_step)
-                else {
+                wait.budget.check()?;
+                let changes = registry.held_changes();
+                let Some((seen, cancelled)) = &mut parked else {
+                    let mut cancelled = wait.budget.cancelled();
+                    crate::index::lifecycle::wake_on_cancel(
+                        changes,
+                        &mut cancelled,
+                        crate::index::selection::HeldChanges::wake,
+                    );
+                    parked = Some((changes.seen(), cancelled));
+                    continue;
+                };
+                // A built index only follows a change: every step of that,
+                // and every look at the catalog that failed, is announced.
+                // While this read waits, a look that failed is asked for
+                // again as soon as it is due.
+                let step = if built {
+                    changes.ask_again().unwrap_or(std::time::Duration::MAX)
+                } else {
+                    poll_step
+                };
+                let step = wait.budget.time_left().map_or(step, |left| step.min(left));
+                let until = wait.until();
+                let Some(step) = build_poll_step(until, std::time::Instant::now(), step) else {
                     return Err(ExecutionError::Unsupported(format!(
                         "vector index '{def}' still building or following a change of \
-                         what a type implies after {wait:?}; wait longer with \
-                         /*+ vector_build_wait('...') */ or the session's vector_build_wait"
+                         what a type implies after {:?}; wait longer with \
+                         /*+ vector_build_wait('...') */ or the session's vector_build_wait",
+                        wait.limit
                     )));
                 };
-                std::thread::sleep(step);
+                *seen = changes.wait_past(*seen, step, Some(&*cancelled));
             }
             // Returned above.
             OnlineDuringBuild::PartialRecall => return Ok(()),

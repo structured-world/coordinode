@@ -149,6 +149,76 @@ fn vector_indexes<'a>(
     }
 }
 
+/// One read of `Doc.embedding` waiting for it to be ready for `reader`, in a
+/// statement of `budget`.
+fn gate(
+    indexes: VectorIndexes<'_>,
+    reader: crate::index::vector_registry::Reader<'_>,
+    budget: &coordinode_core::budget::QueryBudget,
+) -> Result<(), ExecutionError> {
+    let mut wait = IndexReadWait::new(indexes.build_wait, budget);
+    gate_vector_index_read(indexes, "Doc", "embedding", reader, &mut wait)
+}
+
+/// The budget of a statement nobody stops.
+fn unstopped() -> coordinode_core::budget::QueryBudget {
+    coordinode_core::budget::QueryBudget::new(coordinode_core::budget::DEFAULT_QUERY_MEMORY_LIMIT)
+}
+
+/// A built `Doc.embedding` index (`block` policy) following a change of what
+/// a type implies, as far as having begun it.
+struct Following {
+    _dir: tempfile::TempDir,
+    engine: Arc<StorageEngine>,
+    registry: crate::index::VectorIndexRegistry,
+    /// The carriers the index holds, and those it is being prepared for.
+    base: Option<crate::index::membership::LabelCarriers>,
+    candidate: Option<crate::index::membership::LabelCarriers>,
+    /// What finishes the preparation.
+    guard: u64,
+}
+
+impl Following {
+    fn new() -> Self {
+        use coordinode_core::schema::label_id::LabelId;
+        let (dir, _oracle, engine, building) = building_vector_index();
+        let def = building
+            .get_definition("Doc", "embedding")
+            .expect("definition");
+        let registry = crate::index::VectorIndexRegistry::new();
+        registry.register(def);
+        let id = |raw| LabelId::new(raw).expect("label id");
+        let base = Some(crate::index::membership::LabelCarriers::stored_only(id(1)));
+        let candidate = Some(crate::index::membership::LabelCarriers {
+            label: id(1),
+            implying: vec![id(2)],
+        });
+        registry.record_built("Doc", "embedding", base.clone());
+        let (_, revision) = registry.held_at("Doc", "embedding").expect("recorded");
+        let guard = registry
+            .begin_change(
+                ("Doc", "embedding"),
+                revision,
+                base.clone(),
+                candidate.clone(),
+            )
+            .expect("begun");
+        Self {
+            _dir: dir,
+            engine,
+            registry,
+            base,
+            candidate,
+            guard,
+        }
+    }
+
+    fn finish(&self) -> bool {
+        self.registry
+            .finish_change(("Doc", "embedding"), self.guard)
+    }
+}
+
 /// A reader under the `Block` policy is served as soon as the build hands the
 /// index over. The build then keeps its tap open until every transaction
 /// opened before the handover has ended, the reader's own among them, so a
@@ -186,11 +256,10 @@ fn a_blocked_reader_is_served_once_the_build_hands_over() {
             .run()
         });
         let started = std::time::Instant::now();
-        gate_vector_index_read(
+        gate(
             vector_indexes(&engine, &registry, std::time::Duration::from_secs(30)),
-            "Doc",
-            "embedding",
             crate::index::vector_registry::Reader::Any,
+            &unstopped(),
         )
         .expect("the reader is served once the index is handed over");
         assert!(
@@ -211,57 +280,100 @@ fn a_blocked_reader_is_served_once_the_build_hands_over() {
 #[test]
 fn a_blocked_reader_waits_for_an_index_following_its_interpretation() {
     use crate::index::vector_registry::Reader;
-    use coordinode_core::schema::label_id::LabelId;
-    let (_dir, _oracle, engine, building) = building_vector_index();
-    let def = building
-        .get_definition("Doc", "embedding")
-        .expect("definition");
-    let registry = crate::index::VectorIndexRegistry::new();
-    registry.register(def);
-    let id = |raw| LabelId::new(raw).expect("label id");
-    let base = Some(crate::index::membership::LabelCarriers::stored_only(id(1)));
-    let candidate = Some(crate::index::membership::LabelCarriers {
-        label: id(1),
-        implying: vec![id(2)],
-    });
-    registry.record_built("Doc", "embedding", base.clone());
-    let (_, revision) = registry.held_at("Doc", "embedding").expect("recorded");
-    let guard = registry
-        .begin_change(
-            ("Doc", "embedding"),
-            revision,
-            base.clone(),
-            candidate.clone(),
-        )
-        .expect("begun");
+    let index = Following::new();
     let bound = std::time::Duration::from_millis(50);
+    let indexes = vector_indexes(&index.engine, &index.registry, bound);
+    let after = Reader::Of(index.candidate.as_ref());
 
-    let refused = gate_vector_index_read(
-        vector_indexes(&engine, &registry, bound),
-        "Doc",
-        "embedding",
-        Reader::Of(candidate.as_ref()),
-    )
-    .expect_err("not ready for the candidate's reader");
+    let refused =
+        gate(indexes, after, &unstopped()).expect_err("not ready for the candidate's reader");
     assert!(
         refused.to_string().contains("vector_build_wait"),
         "{refused}"
     );
-    gate_vector_index_read(
-        vector_indexes(&engine, &registry, bound),
-        "Doc",
-        "embedding",
-        Reader::Of(base.as_ref()),
-    )
-    .expect("the facts the index holds are served");
-    assert!(registry.finish_change(("Doc", "embedding"), guard));
-    gate_vector_index_read(
-        vector_indexes(&engine, &registry, bound),
-        "Doc",
-        "embedding",
-        Reader::Of(candidate.as_ref()),
-    )
-    .expect("served once prepared");
+    gate(indexes, Reader::Of(index.base.as_ref()), &unstopped())
+        .expect("the facts the index holds are served");
+    assert!(index.finish());
+    gate(indexes, after, &unstopped()).expect("served once prepared");
+}
+
+/// A read waiting for an index to follow a change ends with its statement,
+/// long before the bound on that wait, with nothing announced meanwhile: at
+/// the statement's own end, and as it is cancelled. The preparation is not
+/// the reader's to stop, and serves the next one. Before, both waited for the
+/// whole bound.
+#[test]
+fn a_blocked_reader_ends_with_its_statement() {
+    use coordinode_core::budget::{BudgetStop, CancelFlag};
+    fn nanos() -> u64 {
+        static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let epoch = *EPOCH.get_or_init(std::time::Instant::now);
+        u64::try_from(epoch.elapsed().as_nanos()).expect("fits")
+    }
+    let index = Following::new();
+    let bound = std::time::Duration::from_secs(60);
+    let at_once = std::time::Duration::from_secs(20);
+    let indexes = vector_indexes(&index.engine, &index.registry, bound);
+    let reader = crate::index::vector_registry::Reader::Of(index.candidate.as_ref());
+
+    let began = std::time::Instant::now();
+    let short = unstopped().with_deadline(nanos() + 100_000_000, nanos);
+    let ended = gate(indexes, reader, &short);
+    assert!(
+        matches!(ended, Err(ExecutionError::Budget(BudgetStop::Deadline))),
+        "{ended:?}"
+    );
+    assert!(began.elapsed() < at_once, "late by {:?}", began.elapsed());
+
+    let (parked, waits) = std::sync::mpsc::channel();
+    *crate::index::selection::ON_HELD_WAIT.lock() =
+        Some(Box::new(move || parked.send(()).unwrap_or_default()));
+    let cancel = CancelFlag::new();
+    let budget = unstopped().with_cancel(cancel.clone());
+    let began = std::time::Instant::now();
+    let ended = std::thread::scope(|scope| {
+        let reading = scope.spawn(|| gate(indexes, reader, &budget));
+        waits.recv_timeout(at_once).expect("the read waits");
+        cancel.cancel();
+        reading.join().expect("the read ends")
+    });
+    assert!(
+        matches!(ended, Err(ExecutionError::Budget(BudgetStop::Cancelled))),
+        "{ended:?}"
+    );
+    assert!(began.elapsed() < at_once, "deaf for {:?}", began.elapsed());
+
+    assert!(index.finish(), "the preparation goes on");
+    gate(indexes, reader, &unstopped()).expect("served once prepared");
+}
+
+/// A read that has to judge its index again, replaced under it, waits on what
+/// is left of its bound: with none left it is refused without waiting.
+#[test]
+fn a_read_judging_its_index_again_keeps_its_bound() {
+    let index = Following::new();
+    let bound = std::time::Duration::from_millis(50);
+    let indexes = vector_indexes(&index.engine, &index.registry, bound);
+    let reader = crate::index::vector_registry::Reader::Of(index.candidate.as_ref());
+    let budget = unstopped();
+    let mut wait = IndexReadWait::new(bound, &budget);
+    let mut judge = || {
+        judge_index(
+            indexes,
+            ("Doc", "embedding"),
+            reader,
+            "vector_similarity",
+            &mut wait,
+        )
+        .map(drop)
+    };
+    judge().expect_err("the bound runs out");
+
+    let (parked, waits) = std::sync::mpsc::channel();
+    *crate::index::selection::ON_HELD_WAIT.lock() =
+        Some(Box::new(move || parked.send(()).unwrap_or_default()));
+    judge().expect_err("nothing is left of the bound");
+    assert!(waits.try_recv().is_err(), "the read waited afresh");
 }
 
 /// A blocked reader waits as long as its caller allows and no longer: with no
@@ -273,11 +385,10 @@ fn a_blocked_reader_waits_no_longer_than_its_bound() {
     let bound = std::time::Duration::from_millis(50);
 
     let started = std::time::Instant::now();
-    let err = gate_vector_index_read(
+    let err = gate(
         vector_indexes(&engine, &registry, bound),
-        "Doc",
-        "embedding",
         crate::index::vector_registry::Reader::Any,
+        &unstopped(),
     )
     .expect_err("the index never finishes, so the bound runs out");
     let waited = started.elapsed();
@@ -302,11 +413,10 @@ fn a_blocked_reader_waits_no_longer_than_its_bound() {
 fn a_zero_bound_refuses_a_building_index_at_once() {
     let (_dir, _oracle, engine, registry) = building_vector_index();
 
-    let result = gate_vector_index_read(
+    let result = gate(
         vector_indexes(&engine, &registry, std::time::Duration::ZERO),
-        "Doc",
-        "embedding",
         crate::index::vector_registry::Reader::Any,
+        &unstopped(),
     );
     assert!(result.is_err(), "a building index with no wait is refused");
 

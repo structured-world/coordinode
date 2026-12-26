@@ -21,14 +21,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use coordinode_core::graph::intern::FieldRegistrar;
+use coordinode_core::graph::intern::{FieldInterner, FieldRegistrar};
 use coordinode_core::graph::node::{NodeId, decode_written_node};
 use coordinode_core::txn::timestamp::Timestamp;
 use coordinode_query::executor::runner::wall_clock_us;
 use coordinode_query::index::membership::LabelCarriers;
-use coordinode_query::index::selection::Held;
+use coordinode_query::index::selection::{BothCarriers, FollowError, Held, read_again_if_unread};
 use coordinode_query::index::text_registry::{read_nodes, stored_texts};
-use coordinode_query::index::{IndexCoverage, TextIndexRegistry};
+use coordinode_query::index::{IndexCoverage, IndexDefinition, TextIndexRegistry};
 use coordinode_storage::engine::applied::{
     AppliedEvent, AppliedPosition, AppliedStop, AppliedSubscription,
 };
@@ -324,10 +324,11 @@ impl Worker {
         &self,
         label: &str,
         snapshot: coordinode_storage::engine::StorageSnapshot,
-    ) -> Result<(Option<LabelCarriers>, Option<LabelCarriers>), String> {
+    ) -> Result<BothCarriers, FollowError> {
         use coordinode_query::index::membership::{CatalogMembership, implied_carriers_at};
-        let failed =
-            |e: coordinode_modality::StoreError| format!("read the carriers of :{label}: {e}");
+        let failed = |e: coordinode_modality::StoreError| {
+            FollowError::of_store(&format!("read the carriers of :{label}"), &e)
+        };
         let in_force = implied_carriers_at(
             &self.engine,
             snapshot,
@@ -345,47 +346,61 @@ impl Worker {
         Ok((in_force, candidate))
     }
 
-    /// [`Self::sync_selections`], taken once more at once when it fails, and
-    /// a second failure logged: whether it succeeded. Searches stay exact
-    /// after a failure, reading from the store what the indexes do not hold,
-    /// and the next batch or wake-up tries again, one asked for by whoever
-    /// waits for an index to follow the change included.
+    /// [`Self::sync_selections`], a failure logged: whether it succeeded.
+    /// Searches stay exact after a failure, reading from the store what the
+    /// indexes do not hold, and the next batch or wake-up tries again.
+    /// Whoever waits for an index to follow the change asks for one when the
+    /// store could not be read, and only then: a scan an index does not take
+    /// would end the same way for every reader that asked for it.
     fn sync_selections_logged(&self) -> bool {
-        let followed = self
-            .sync_selections()
-            .or_else(|_| self.sync_selections())
-            .inspect_err(|e| {
-                tracing::warn!(error = %e, "text index worker could not follow a change of what a type implies");
-            })
-            .is_ok();
-        self.registry.held_changes().looked(!followed);
-        followed
+        let followed = self.sync_selections().inspect_err(|e| {
+            tracing::warn!(error = %e, "text index worker could not follow a change of what a type implies");
+        });
+        let unread = matches!(followed, Err(FollowError::Unread(_)));
+        self.registry.held_changes().looked(unread);
+        followed.is_ok()
+    }
+
+    /// The field dictionary, and the carriers of the label of each of
+    /// `definitions`, in their order, all of one catalog state.
+    fn read_catalog(
+        &self,
+        definitions: &[IndexDefinition],
+    ) -> Result<(FieldInterner, Vec<BothCarriers>), FollowError> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if crate::vector_worker::hook_fails(&LOOK_FAILS) {
+            return Err(FollowError::Unread("the catalog is unavailable".into()));
+        }
+        let interner = self
+            .fields
+            .view()
+            .map_err(|e| FollowError::of_dictionary(&e))?;
+        // One catalog state for every index: the facts in force and the
+        // candidates are never of two different commits.
+        let (snapshot, _pin) = self.engine.pin_latest_snapshot();
+        let carriers = definitions
+            .iter()
+            .map(|def| self.interpretations(&def.label, snapshot))
+            .collect::<Result<_, _>>()?;
+        Ok((interner, carriers))
     }
 
     /// Bring every index in line with the interpretations the catalog holds
     /// of its label: while a change of what a type implies is certified,
     /// keep the documents of the candidate beside those in force; once it
     /// ended, bring them back to the one now in force.
-    fn sync_selections(&self) -> Result<(), String> {
+    ///
+    /// The catalog is read before any index is touched, and once more at
+    /// once when that fails; a scan of the nodes is never repeated here.
+    fn sync_selections(&self) -> Result<(), FollowError> {
         let definitions = self.registry.definitions();
         if definitions.is_empty() {
             return Ok(());
         }
-        #[cfg(any(test, feature = "test-hooks"))]
-        if look_fails() {
-            return Err("the catalog is unavailable".into());
-        }
-        let interner = self
-            .fields
-            .view()
-            .map_err(|e| format!("read the field dictionary: {e}"))?;
-        // One catalog state for every index: the facts in force and the
-        // candidates are never of two different commits.
-        let (snapshot, _pin) = self.engine.pin_latest_snapshot();
-        for def in &definitions {
-            let (in_force, candidate) = self.interpretations(&def.label, snapshot)?;
+        let (interner, carriers) = read_again_if_unread(|| self.read_catalog(&definitions))?;
+        for (def, (in_force, candidate)) in definitions.iter().zip(&carriers) {
             for property in &def.properties {
-                self.sync_property(def, property, (&in_force, &candidate), &interner)?;
+                self.sync_property(def, property, (in_force, candidate), &interner)?;
             }
         }
         Ok(())
@@ -399,7 +414,7 @@ impl Worker {
         property: &str,
         (in_force, candidate): (&Option<LabelCarriers>, &Option<LabelCarriers>),
         interner: &coordinode_core::graph::intern::FieldInterner,
-    ) -> Result<(), String> {
+    ) -> Result<(), FollowError> {
         let Some((held, revision)) = self.registry.held_at(&def.label, property) else {
             return Ok(());
         };
@@ -426,7 +441,7 @@ impl Worker {
         revision: u64,
         (in_force, candidate): (&Option<LabelCarriers>, &Option<LabelCarriers>),
         interner: &coordinode_core::graph::intern::FieldInterner,
-    ) -> Result<(), String> {
+    ) -> Result<(), FollowError> {
         let base_holds = held.base.as_ref() == Some(in_force);
         let revision = if base_holds {
             revision
@@ -457,7 +472,7 @@ impl Worker {
         revision: u64,
         in_force: &Option<LabelCarriers>,
         interner: &coordinode_core::graph::intern::FieldInterner,
-    ) -> Result<(), String> {
+    ) -> Result<(), FollowError> {
         let base_holds = held.base.as_ref() == Some(in_force);
         match &held.candidate {
             None if base_holds => Ok(()),
@@ -500,7 +515,8 @@ impl Worker {
         def: &coordinode_query::index::IndexDefinition,
         property: &str,
         interner: &coordinode_core::graph::intern::FieldInterner,
-    ) -> Result<(), String> {
+    ) -> Result<(), FollowError> {
+        let mut unread = false;
         self.registry
             .rebuild_index(&def.label, property, |language| {
                 stored_texts(
@@ -511,8 +527,19 @@ impl Worker {
                     (property, language),
                     wall_clock_us(),
                 )
+                .map_err(|e| {
+                    unread = matches!(e, FollowError::Unread(_));
+                    e.into()
+                })
             })
             .map(drop)
+            .map_err(|e| {
+                if unread {
+                    FollowError::Unread(e)
+                } else {
+                    FollowError::Refused(e)
+                }
+            })
     }
 
     /// Write every stored node of `def`'s label in its scope between the
@@ -533,18 +560,19 @@ impl Worker {
         (in_force, candidate): (&Option<LabelCarriers>, &Option<LabelCarriers>),
         revision: u64,
         interner: &coordinode_core::graph::intern::FieldInterner,
-    ) -> Result<(), String> {
+    ) -> Result<(), FollowError> {
         use coordinode_query::index::text_registry::for_each_rows_batch;
         // Not prepared until the pass below wrote every node.
-        let begun =
-            self.registry
-                .with_index_at(&def.label, property, Some(revision), |_, held| {
-                    *held = Held {
-                        base: Some(in_force.clone()),
-                        candidate: Some((candidate.clone(), false)),
-                    };
-                    Ok(())
-                })?;
+        let begun = self
+            .registry
+            .with_index_at(&def.label, property, Some(revision), |_, held| {
+                *held = Held {
+                    base: Some(in_force.clone()),
+                    candidate: Some((candidate.clone(), false)),
+                };
+                Ok(())
+            })
+            .map_err(FollowError::Refused)?;
         let Some(((), guard)) = begun else {
             return Ok(());
         };
@@ -554,18 +582,23 @@ impl Worker {
         let now = wall_clock_us();
         let batch = self.engine.text_index_batch();
         for_each_rows_batch(&self.engine, self.shard_id, batch, &mut |rows| {
-            let wrote = self.registry.apply_rows(
-                (&def.label, property),
-                interner,
-                (rows, now),
-                Some(guard),
-                |_: &Held| Some((in_force.clone(), Some(candidate.clone()))),
-            )?;
+            let wrote = self
+                .registry
+                .apply_rows(
+                    (&def.label, property),
+                    interner,
+                    (rows, now),
+                    Some(guard),
+                    |_: &Held| Some((in_force.clone(), Some(candidate.clone()))),
+                )
+                .map_err(FollowError::Refused)?;
             if wrote {
                 Ok(())
             } else {
                 interrupted = true;
-                Err("the index changed while it was prepared".to_string())
+                Err(FollowError::Refused(
+                    "the index changed while it was prepared".into(),
+                ))
             }
         })
         .or_else(|e| if interrupted { Ok(()) } else { Err(e) })?;
@@ -579,7 +612,8 @@ impl Worker {
             .with_index_at(&def.label, property, Some(guard), |_, held| {
                 held.candidate = Some((candidate.clone(), true));
                 Ok(())
-            })?;
+            })
+            .map_err(FollowError::Refused)?;
         Ok(())
     }
 
@@ -598,7 +632,7 @@ impl Worker {
         property: &str,
         (put_in_force, in_force): (bool, &Option<LabelCarriers>),
         revision: u64,
-    ) -> Result<(), String> {
+    ) -> Result<(), FollowError> {
         use coordinode_search::tantivy::Scope;
         let dropped = if put_in_force {
             Scope::Retired
@@ -615,6 +649,7 @@ impl Worker {
                 Held::built(in_force.clone()),
             )
             .map(drop)
+            .map_err(FollowError::Refused)
     }
 
     /// Rebuild every index from the store, since what changed is not known;
@@ -648,6 +683,7 @@ impl Worker {
                             (property, language),
                             wall_clock_us(),
                         )
+                        .map_err(String::from)
                     });
                 if let Err(e) = rebuilt {
                     tracing::warn!(error = %e, label = %def.label, property, "text index rebuild failed");
@@ -682,11 +718,6 @@ fn while_preparing() {
 #[cfg(any(test, feature = "test-hooks"))]
 pub static LOOK_FAILS: parking_lot::Mutex<Option<crate::vector_worker::LookHook>> =
     parking_lot::Mutex::new(None);
-
-#[cfg(any(test, feature = "test-hooks"))]
-fn look_fails() -> bool {
-    LOOK_FAILS.lock().as_mut().is_some_and(|fails| fails())
-}
 
 /// A step a test runs once settling has decided what to drop and before it
 /// drops anything: the window another thread's rebuild races it in.

@@ -2475,6 +2475,7 @@ impl Database {
                         (property, language),
                         coordinode_query::executor::runner::wall_clock_us(),
                     )
+                    .map_err(String::from)
                 });
                 match rebuilt {
                     Ok(docs) => total_docs += docs,

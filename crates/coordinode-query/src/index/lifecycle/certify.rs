@@ -26,23 +26,8 @@ use super::{
 
 /// The longest a certification waiting for search indexes sleeps without a
 /// change of what they hold: every change and the service's stop wake it
-/// sooner. Also the least time between two looks it asks of a maintainer
-/// whose looks at the catalog fail, the first asked for at once.
+/// sooner, so this only bounds a wake-up lost to a worker that failed.
 const SEARCH_RECHECK: core::time::Duration = core::time::Duration::from_secs(30);
-
-/// The time a certification sleeps before it checks the search indexes again,
-/// for a test that cannot wait out the one in the product.
-#[cfg(any(test, feature = "test-hooks"))]
-pub static TEST_SEARCH_RECHECK: parking_lot::Mutex<Option<core::time::Duration>> =
-    parking_lot::Mutex::new(None);
-
-fn search_recheck() -> core::time::Duration {
-    #[cfg(any(test, feature = "test-hooks"))]
-    if let Some(recheck) = *TEST_SEARCH_RECHECK.lock() {
-        return recheck;
-    }
-    SEARCH_RECHECK
-}
 
 /// The labels a certification refuses, each with why, and the typed refusal
 /// that refused them all, when there is one.
@@ -302,9 +287,9 @@ impl Shared {
     /// readers of both the facts in force and the published candidates
     /// (see [`crate::index::selection::prepared`]): the workers maintaining
     /// them prepare each from the catalog, and every change of what one
-    /// holds wakes this wait. A worker that could not read the catalog when
-    /// it was told of the change is asked to look again from here, while
-    /// this waits for it. `false` when the process is closing.
+    /// holds wakes this wait. A worker that could not read the store when it
+    /// was told of the change is asked to look again from here, while this
+    /// waits for it. `false` when the process is closing.
     fn await_search_prepared(&self) -> Result<bool, String> {
         use crate::index::membership::{CatalogMembership, implied_carriers_at};
         use crate::index::selection::{BothCarriers, HeldChanges};
@@ -312,9 +297,8 @@ impl Shared {
         let engine = env.engine();
         let waits: [Option<&HeldChanges>; 2] = [
             env.text_registry().map(|r| r.held_changes()),
-            env.vector_registry().map(|r| r.held_changes()),
+            env.vector_registry().map(|r| r.held_changes().as_ref()),
         ];
-        let mut asked: [Option<std::time::Instant>; 2] = [None; 2];
         loop {
             if self.stopping.load(core::sync::atomic::Ordering::Acquire) {
                 return Ok(false);
@@ -361,12 +345,8 @@ impl Shared {
                 "the change waits for search indexes to follow it"
             );
             if let (Some(changes), Some(seen)) = (waits[at], seen[at]) {
-                if asked[at].is_none_or(|last| last.elapsed() >= search_recheck())
-                    && changes.ask_again()
-                {
-                    asked[at] = Some(std::time::Instant::now());
-                }
-                changes.wait_past(seen, search_recheck());
+                let due = changes.ask_again().unwrap_or(SEARCH_RECHECK);
+                changes.wait_past(seen, due.min(SEARCH_RECHECK), None);
             }
         }
     }

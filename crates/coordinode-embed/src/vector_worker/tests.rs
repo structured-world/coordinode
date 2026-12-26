@@ -1327,60 +1327,55 @@ fn a_claim_made_before_the_index_turns_ready_stands_once_it_does() {
     );
 }
 
-/// A build that could not read the catalog to check its claim leaves it, and
-/// the worker, which owes nothing by then, publishes it: with nothing written
-/// after and no word of the catalog.
+/// The build a reopen runs before the worker exists could not read the
+/// catalog to check its claim, and leaves it. The worker is handed no event
+/// of the data, which was all written before it subscribed, so it folded
+/// nothing and owes nothing: its first look at the catalog publishes the
+/// claim, up to the cut the build covered and no further.
 #[test]
 fn a_claim_a_build_could_not_check_is_published_without_a_write() {
     use std::sync::atomic::Ordering::SeqCst;
     let (fx, oracle) = fixture_with_commits_in_flight();
-    start_rebuilding(&fx);
-    let (worker, _nudge, coverage) = spawn_watched(&fx, 1024);
     let commit = oracle.next().as_raw();
     fx.apply_at(commit, vec![fx.put_item(1, 1.0)]);
-    eventually("the worker leaves the write to the build", || {
-        !coverage.delta(SHARD).contains(NodeId::from_raw(1))
-    });
-    assert!(fx.watermark() < commit, "no build folded it yet");
 
-    let failing = &coordinode_query::index::vector_build::CLAIM_READS_FAILING;
-    failing.store(2, SeqCst);
-    let definitions = fx.registry.all_definitions();
-    let claim = fx.registry.claim_build(
-        &definitions.iter().collect::<Vec<_>>(),
-        &fx.registry.new_build_token(),
-    );
+    start_rebuilding(&fx);
     let carriers = coordinode_query::index::membership::label_carriers(&fx.engine, "Item").unwrap();
     let hnsw = fx.registry.get("Item", "embedding").unwrap();
     let health = fx.registry.health_handle("Item", "embedding").unwrap();
-    let (engine, field_id) = (Arc::clone(&fx.engine), fx.field);
-    fx.registry
-        .spawn_build(claim, "build-under-test".into(), move |token| {
-            VectorBuild {
-                engine: &engine,
-                token: &token,
-                shard_id: SHARD,
-                targets: &[BuildTarget {
-                    hnsw: hnsw.as_ref(),
-                    health: health.as_ref(),
-                    label: "Item",
-                    carriers: carriers.as_ref(),
-                    field_id,
-                }],
-            }
-            .run()
-            .unwrap();
-        })
-        .unwrap();
-    let reached = fx.await_watermark(commit);
-    let unspent = failing.swap(0, SeqCst);
-    worker.shutdown();
-    assert_eq!(unspent, 0, "both reads of the build failed");
-    assert!(
-        reached >= commit,
-        "the watermark {reached} stays below the commit at {commit}, which the build indexed"
-    );
+    let failing = &coordinode_query::index::vector_build::CLAIM_READS_FAILING;
+    failing.store(2, SeqCst);
+    VectorBuild {
+        engine: &fx.engine,
+        token: &fx.registry.new_build_token(),
+        shard_id: SHARD,
+        targets: &[BuildTarget {
+            hnsw: hnsw.as_ref(),
+            health: health.as_ref(),
+            label: "Item",
+            carriers: carriers.as_ref(),
+            field_id: fx.field,
+        }],
+    }
+    .run()
+    .unwrap();
+    assert_eq!(failing.swap(0, SeqCst), 0, "both reads of the build failed");
     assert!(fx.registry.holds("Item", "embedding", NodeId::from_raw(1)));
+    let left = health.claim_left().expect("the build leaves its claim");
+    assert!(left >= commit, "it covers the write at {commit}: {left}");
+    assert!(
+        fx.watermark() < commit,
+        "the watermark {} is raised by a claim nobody checked",
+        fx.watermark()
+    );
+
+    let (worker, _nudge, _coverage) = spawn_watched(&fx, 1024);
+    let reached = fx.await_watermark(commit);
+    worker.shutdown();
+    assert_eq!(
+        reached, left,
+        "the worker publishes the cut the build covered"
+    );
 }
 
 /// The index follows a change, and the look that found it is spent. The queue
@@ -1615,6 +1610,56 @@ fn a_reader_the_index_cannot_answer_has_an_unread_rebuild_taken_again() {
             && fx.registry.holds("Item", "embedding", NodeId::from_raw(1))
     });
     worker.shutdown();
+}
+
+/// The scan a change is prepared from meets a stored vector the index does
+/// not take. It is taken once for the change: neither the worker nor a reader
+/// the index cannot answer has the nodes read again, which would end the same.
+#[test]
+fn a_reader_does_not_repeat_a_scan_the_index_refused() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let (fx, oracle) = fixture_with_commits_in_flight();
+    let (task, (before, after)) = declare_task(&fx);
+    fx.registry
+        .record_built("Item", "embedding", before.clone());
+    let mut record = NodeRecord::new(task);
+    // Of another dimension than the index declares.
+    record.props.insert(fx.field, Value::Vector(vec![1.0, 0.0]));
+    fx.apply_at(
+        oracle.next().as_raw(),
+        vec![Mutation::Put {
+            partition: PartitionId::Node,
+            key: encode_node_key(SHARD, NodeId::from_raw(3)),
+            value: record.to_msgpack().unwrap(),
+        }],
+    );
+    propose_task_as_item(&fx);
+    let scans = Arc::new(AtomicUsize::new(0));
+    *SCAN_FAILS.lock() = Some(Box::new({
+        let scans = Arc::clone(&scans);
+        move || {
+            scans.fetch_add(1, SeqCst);
+            false
+        }
+    }));
+    let (worker, _nudge, _coverage) = spawn_watched(&fx, 1024);
+    eventually("the change is begun", || scans.load(SeqCst) >= 1);
+    std::thread::sleep(QUIET);
+    for _ in 0..5 {
+        search_as(&fx, &after);
+    }
+    std::thread::sleep(QUIET);
+    let held = fx.registry.held("Item", "embedding");
+    worker.shutdown();
+    assert_eq!(scans.load(SeqCst), 1, "the nodes were read again");
+    assert_eq!(
+        held,
+        Some(Held {
+            base: Some(before),
+            candidate: Some((after, false)),
+        }),
+        "the index does not claim to hold the change"
+    );
 }
 
 /// An index that cannot take a stored vector stays offline: its readers are

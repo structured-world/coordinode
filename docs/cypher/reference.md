@@ -1510,7 +1510,9 @@ known key with a value it cannot take is refused with a parse error rather than
 silently dropped.
 
 `vector_build_wait` bounds how long the query waits for a vector index still
-being built under the `block` online-during-build policy; see
+being built, or following a change of what a type implies, under the `block`
+online-during-build policy. A query that is cancelled or reaches its own
+timeout stops waiting then, however long the bound; see
 [Online-during-build policy](./extensions.md#online-during-build-policy).
 
 ### Session settings: `SET`

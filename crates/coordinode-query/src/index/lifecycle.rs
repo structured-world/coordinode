@@ -257,9 +257,8 @@ struct Shared {
 }
 
 mod certify;
-#[cfg(any(test, feature = "test-hooks"))]
-pub use certify::TEST_SEARCH_RECHECK;
 mod folding;
+pub(crate) use folding::wake_on_cancel;
 mod integrity;
 pub use integrity::{CheckOutcome, CheckRequestError, CheckStatus};
 
@@ -619,7 +618,8 @@ pub fn text_build(label: String, properties: Vec<String>) -> LocalBuild {
                         &label,
                         (property, language),
                         crate::executor::runner::wall_clock_us(),
-                    )?;
+                    )
+                    .map_err(String::from)?;
                     nodes.extend(texts.iter().filter(|t| t.text.is_some()).map(|t| t.node_id));
                     Ok((texts, held))
                 })
@@ -1013,7 +1013,7 @@ impl IndexBuildService {
         mut cancelled: Option<coordinode_core::budget::Thrown<'_>>,
     ) -> Result<Option<IndexBuildOutcome>, StoreError> {
         if let Some(cancelled) = &mut cancelled {
-            folding::wake_on_cancel(&self.shared, cancelled, |shared| {
+            wake_on_cancel(&self.shared, cancelled, |shared| {
                 let _parked = shared.slots.lock();
                 shared.finished.notify_all();
             });

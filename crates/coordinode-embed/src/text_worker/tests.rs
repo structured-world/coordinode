@@ -106,9 +106,10 @@ impl coordinode_core::graph::intern::FieldRegistrar for FlakyFields {
         use std::sync::atomic::Ordering::SeqCst;
         if self.failing.load(SeqCst) {
             self.refused.fetch_add(1, SeqCst);
-            return Err(coordinode_core::graph::intern::DictionaryError::Malformed(
-                "unavailable".into(),
-            ));
+            // What a storage call that failed is told as.
+            return Err(
+                coordinode_core::graph::intern::DictionaryError::Registration("unavailable".into()),
+            );
         }
         Ok(self.fields.clone())
     }
@@ -334,6 +335,7 @@ fn a_late_fold_writes_under_the_interpretation_the_index_holds() {
                 ("title", language),
                 0,
             )
+            .map_err(String::from)
         })
         .expect("build");
 
@@ -449,6 +451,7 @@ impl Rig {
                     ("title", language),
                     0,
                 )
+                .map_err(String::from)
             })
             .expect("build");
         let worker = super::Worker {
@@ -488,6 +491,7 @@ impl Rig {
                     ("title", language),
                     0,
                 )
+                .map_err(String::from)
             })
             .expect("rebuild");
     }
@@ -621,6 +625,7 @@ fn a_settle_raced_by_a_rebuild_keeps_the_rebuilt_documents() {
                     ("title", language),
                     0,
                 )
+                .map_err(String::from)
             })
             .expect("rebuild");
     }));

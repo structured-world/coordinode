@@ -1238,23 +1238,235 @@ fn a_vector_index_follows_a_change_of_what_a_type_implies() {
     assert_eq!(nearest_things(&mut db, 3, None), things, "dropped again");
 }
 
+/// Reads a worker is refused, for as long as [`Self::restore`] is not called.
+struct RefusedReads {
+    failing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    refused: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl RefusedReads {
+    /// Refuse the reads asked through `hook`.
+    fn of(hook: &parking_lot::Mutex<Option<coordinode_embed::vector_worker::LookHook>>) -> Self {
+        use std::sync::atomic::Ordering::SeqCst;
+        let reads = Self {
+            failing: std::sync::Arc::new(true.into()),
+            refused: std::sync::Arc::new(0.into()),
+        };
+        let failing = std::sync::Arc::clone(&reads.failing);
+        let refused = std::sync::Arc::clone(&reads.refused);
+        *hook.lock() = Some(Box::new(move || {
+            let fails = failing.load(SeqCst);
+            refused.fetch_add(usize::from(fails), SeqCst);
+            fails
+        }));
+        reads
+    }
+
+    fn count(&self) -> usize {
+        self.refused.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Wait until `count` reads were refused in all.
+    fn await_count(&self, count: usize, what: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while self.count() < count {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "never: {what}; {} of {count} reads refused",
+                self.count()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn restore(&self) {
+        self.failing
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A member puts a change of what a type implies in force before its index
+/// follows it, and the nodes the index is to gain cannot be read. One
+/// ordinary query, on an index whose readers wait for it, is already waiting
+/// when the read it asked the worker for is refused as well. Once the nodes
+/// read again that query answers, with its own bound, nothing written and
+/// nothing else asked meanwhile. Before, a query asked once and then slept
+/// until its bound refused it.
+#[test]
+fn a_waiting_query_outlives_a_second_unread_scan() {
+    use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    for statement in [
+        "CREATE NODE TYPE Thing WITH (title: STRING)",
+        "ALTER LABEL Thing SET SCHEMA FLEXIBLE",
+        "CREATE NODE TYPE Task WITH (title: STRING)",
+        "ALTER LABEL Task SET SCHEMA FLEXIBLE",
+        r#"CREATE VECTOR INDEX thing_emb ON :Thing(emb) OPTIONS {metric: "l2", online_during_build: "block"}"#,
+        "CREATE (:Thing {title: 'thing', emb: [0.0, 1.0]})",
+        "CREATE (:Task {title: 'task', emb: [1.0, 0.0]})",
+    ] {
+        db.execute_cypher(statement)
+            .unwrap_or_else(|e| panic!("{statement}: {e}"));
+    }
+    await_vector_settled(&db, "built");
+    assert_eq!(nearest_things(&mut db, 1, None), ["thing"], "before");
+
+    let scans = RefusedReads::of(&coordinode_embed::vector_worker::SCAN_FAILS);
+    {
+        let schemas = LocalSchemaStore::new(db.engine());
+        let mut task = schemas.load_label("Task").expect("read").expect("declared");
+        task.set_implies(vec!["Thing".into()]);
+        task.schema_revision += 1;
+        schemas.save_label(&task).expect("put in force");
+    }
+    // The write that has the worker look, before the query.
+    db.execute_cypher("CREATE (:Thing {title: 'far', emb: [-9.0, 0.0]})")
+        .expect("thing");
+    scans.await_count(1, "the index begins to follow the change");
+    let following = db.vector_index_registry().held("Thing", "emb");
+    assert!(
+        matches!(&following, Some(held) if matches!(held.candidate, Some((_, false)))),
+        "the index prepares the change: {following:?}"
+    );
+
+    let before = scans.count();
+    let query = std::thread::spawn(move || {
+        let found = nearest_things(&mut db, 1, None);
+        (db, found)
+    });
+    // Only the query asks for these, each once the one before was refused.
+    scans.await_count(before + 3, "the waiting query asks again");
+    assert!(!query.is_finished(), "the query waits for the index");
+    scans.restore();
+
+    let (db, found) = query.join().expect("the query");
+    assert_eq!(found, ["task"], "the node the change gains is the nearest");
+    await_vector_settled(&db, "followed");
+}
+
+/// A query waiting for a vector index to follow a change ends as soon as it
+/// is cancelled, far before its bound, on both ways a query reads the index:
+/// scanning it, and ranking the rows of a filter through it. The preparation
+/// is held in the middle, so nothing it does wakes the query, and nothing is
+/// written; it is not cancelled with the query, and once it goes on the index
+/// answers. Before, a cancelled query slept until its bound.
+#[test]
+fn a_cancelled_query_stops_waiting_for_a_vector_index() {
+    use coordinode_core::budget::{BudgetStop, CancelFlag};
+    use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
+    use std::time::{Duration, Instant};
+
+    const BOUND: Duration = Duration::from_secs(60);
+    const AT_ONCE: Duration = Duration::from_secs(20);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    for statement in [
+        "CREATE NODE TYPE Thing WITH (title: STRING)",
+        "ALTER LABEL Thing SET SCHEMA FLEXIBLE",
+        "CREATE NODE TYPE Task WITH (title: STRING)",
+        "ALTER LABEL Task SET SCHEMA FLEXIBLE",
+        r#"CREATE VECTOR INDEX thing_emb ON :Thing(emb) OPTIONS {metric: "l2", online_during_build: "block"}"#,
+        // Enough rows that ranking them takes the index.
+        "UNWIND range(1, 1000) AS i \
+         CREATE (:Thing {title: 'thing', kind: 'k', emb: [-9.0, toFloat(i)]})",
+        "CREATE (:Task {title: 'task', kind: 'k', emb: [1.0, 0.0]})",
+    ] {
+        db.execute_cypher(statement)
+            .unwrap_or_else(|e| panic!("{statement}: {e}"));
+    }
+    await_folded(&db);
+    await_vector_settled(&db, "built");
+
+    let (begun, begins) = std::sync::mpsc::channel();
+    let (go, going) = std::sync::mpsc::channel::<()>();
+    *coordinode_embed::vector_worker::SCAN_FAILS.lock() = Some(Box::new(move || {
+        // Held once: both ends are gone after the test let it go on.
+        if begun.send(()).is_ok() {
+            let _released = going.recv().is_err();
+        }
+        false
+    }));
+    {
+        let schemas = LocalSchemaStore::new(db.engine());
+        let mut task = schemas.load_label("Task").expect("read").expect("declared");
+        task.set_implies(vec!["Thing".into()]);
+        task.schema_revision += 1;
+        schemas.save_label(&task).expect("put in force");
+    }
+    db.execute_cypher("CREATE (:Thing {title: 'far', kind: 'k', emb: [-99.0, 0.0]})")
+        .expect("thing");
+    begins
+        .recv_timeout(AT_ONCE)
+        .expect("the index begins to follow the change");
+
+    let ranked = "WITH n, vector_distance(n.emb, [1.0, 0.0]) AS d \
+                  ORDER BY d LIMIT 1 RETURN n.title AS title";
+    for (way, query) in [
+        ("HnswScan(", format!("MATCH (n:Thing) {ranked}")),
+        (
+            "VectorTopK(",
+            format!("MATCH (n:Thing) WHERE n.kind = 'k' {ranked}"),
+        ),
+    ] {
+        let plan = db.explain_cypher(&query).expect("explain");
+        assert!(plan.contains(way), "not by {way}:\n{plan}");
+        let cancel = CancelFlag::new();
+        let options = coordinode_embed::db::StatementOptions {
+            cancel: Some(cancel.clone()),
+            vector_build_wait: Some(BOUND),
+            ..Default::default()
+        };
+        let (parked, waits) = std::sync::mpsc::channel();
+        *coordinode_query::index::selection::ON_HELD_WAIT.lock() =
+            Some(Box::new(move || parked.send(()).unwrap_or_default()));
+        let (answered, took) = std::thread::scope(|scope| {
+            let waiting =
+                scope.spawn(|| db.execute_cypher_shared_with(&query, None, None, &options));
+            waits.recv_timeout(AT_ONCE).expect("the query waits");
+            let cancelled = Instant::now();
+            cancel.cancel();
+            (waiting.join().expect("it ends"), cancelled.elapsed())
+        });
+        assert!(
+            matches!(
+                &answered,
+                Err(coordinode_embed::DatabaseError::Budget(
+                    BudgetStop::Cancelled
+                ))
+            ),
+            "{way}: {:?}",
+            answered.map(|a| a.rows)
+        );
+        assert!(took < AT_ONCE, "{way}: deaf for {took:?}");
+    }
+
+    let held = db.vector_index_registry().held("Thing", "emb");
+    assert!(
+        matches!(&held, Some(held) if matches!(held.candidate, Some((_, false)))),
+        "the index still prepares the change: {held:?}"
+    );
+    drop(begins);
+    go.send(()).expect("the preparation is held");
+    await_vector_settled(&db, "followed");
+    assert_eq!(nearest_things(&mut db, 1, None), ["task"]);
+}
+
 /// Make Task imply Thing over the search index `ddl` creates while the looks
-/// its worker takes at the catalog, asked through `looks`, fail, and until
-/// well after the change's own nudges are spent. The catalog reads again
-/// then, with nothing written: the waiting certification alone has the
+/// its worker takes at the catalog, asked through `looks`, fail, for more
+/// looks than the change itself nudges the worker for. The catalog reads
+/// again then, with nothing written: the waiting certification alone has the
 /// worker look, and the change goes in force.
 fn a_change_outlives_an_unread_catalog(
     ddl: &str,
     looks: &parking_lot::Mutex<Option<coordinode_embed::vector_worker::LookHook>>,
 ) {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-    use std::time::Duration;
-
     let dir = tempfile::tempdir().expect("tempdir");
     let mut db = Database::open(dir.path()).expect("open");
     db.set_index_build_config(coordinode_query::index::IndexBuildConfig {
-        statement_wait: Duration::from_secs(20),
+        statement_wait: std::time::Duration::from_secs(20),
         ..db.index_build_config()
     });
     for ddl in [
@@ -1269,34 +1481,20 @@ fn a_change_outlives_an_unread_catalog(
         db.execute_cypher(ddl)
             .unwrap_or_else(|e| panic!("{ddl}: {e}"));
     }
-    *coordinode_query::index::lifecycle::TEST_SEARCH_RECHECK.lock() =
-        Some(Duration::from_millis(50));
-    let failing = Arc::new(AtomicBool::new(true));
-    let failed = Arc::new(AtomicUsize::new(0));
-    *looks.lock() = Some(Box::new({
-        let (failing, failed) = (Arc::clone(&failing), Arc::clone(&failed));
-        move || {
-            let fails = failing.load(SeqCst);
-            failed.fetch_add(usize::from(fails), SeqCst);
-            fails
-        }
-    }));
+    let looks = RefusedReads::of(looks);
 
     let alter = std::thread::spawn(move || {
         let altered = db.execute_cypher("ALTER NODE TYPE Task SET IMPLIES (Thing)");
         (db, altered)
     });
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    while failed.load(SeqCst) == 0 {
-        assert!(std::time::Instant::now() < deadline, "no look failed");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    std::thread::sleep(Duration::from_millis(500));
+    // A look reads the catalog twice before it fails, and the change nudges
+    // the worker for a few looks at most: the waiting ALTER asks for the rest.
+    looks.await_count(16, "the waiting change has the worker look again");
     assert!(
         !alter.is_finished(),
         "the change waits for the index to follow it"
     );
-    failing.store(false, SeqCst);
+    looks.restore();
 
     let (db, altered) = alter.join().expect("the ALTER thread");
     altered.expect("alter");

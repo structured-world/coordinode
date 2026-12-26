@@ -55,7 +55,7 @@ impl VectorIndexRegistry {
 
     /// The changes of what the indexes hold, for a caller waiting for one
     /// to hold an interpretation.
-    pub fn held_changes(&self) -> &crate::index::selection::HeldChanges {
+    pub fn held_changes(&self) -> &std::sync::Arc<crate::index::selection::HeldChanges> {
         &self.held_changes
     }
 

@@ -24,7 +24,7 @@ use coordinode_core::schema::label_id::LabelId;
 use coordinode_core::txn::timestamp::Timestamp;
 use coordinode_modality::{LocalNodeStore, NodeStore as _};
 use coordinode_query::index::membership::LabelCarriers;
-use coordinode_query::index::selection::Held;
+use coordinode_query::index::selection::{BothCarriers, FollowError, Held, read_again_if_unread};
 use coordinode_query::index::{
     BuildOutcome, BuildTarget, BuildToken, IndexCoverage, IndexDefinition, VectorBuild,
     VectorIndexRegistry,
@@ -135,6 +135,14 @@ struct Followed {
     carriers: FxHashMap<(String, String), Option<LabelCarriers>>,
 }
 
+/// What the catalog says of the labels of the indexes, of one state of it.
+struct Catalog {
+    /// As [`Followed::through`].
+    through: u64,
+    /// Of each index's label, in the order of the definitions.
+    carriers: Vec<BothCarriers>,
+}
+
 /// What a look at the catalog found.
 struct Synced {
     /// An index holds neither interpretation of its label: only a rebuild
@@ -236,13 +244,14 @@ impl Worker {
                             // Nothing was touched: a look that failed, taken
                             // again by the next wake-up, which a reader the
                             // index cannot answer asks for.
-                            Refilled::Unread => {
+                            Refilled::Untouched(e) => {
                                 unfollowed = true;
-                                self.registry.held_changes().looked(true);
+                                self.registry.held_changes().looked(e.is_unread());
                             }
                             // The next round rebuilds, and the look follows
                             // it. Nothing proven carries past the failure.
                             Refilled::Failed => {
+                                self.registry.held_changes().looked(false);
                                 behind = true;
                                 unfollowed = false;
                                 owed = None;
@@ -288,7 +297,7 @@ impl Worker {
                 followed = None;
                 match self.rebuild() {
                     Refilled::Covered(seq) => Some(seq),
-                    Refilled::Unread | Refilled::Failed => None,
+                    Refilled::Untouched(_) | Refilled::Failed => None,
                 }
             });
             // A failed rebuild releases nothing and claims nothing: searches
@@ -668,7 +677,7 @@ impl Worker {
             Ok(view) => view,
             Err(e) => {
                 tracing::error!(error = %e, "vector index worker cannot read the field dictionary");
-                return Some(Refilled::Unread);
+                return Some(Refilled::Untouched(FollowError::of_dictionary(&e)));
             }
         };
         let mut members = Vec::with_capacity(definitions.len());
@@ -687,7 +696,10 @@ impl Worker {
                 Ok(carriers) => carriers,
                 Err(e) => {
                     tracing::error!(index = %def, error = %e, "vector index worker cannot read the carriers of its label");
-                    return Some(Refilled::Unread);
+                    return Some(Refilled::Untouched(FollowError::of_store(
+                        "read the carriers",
+                        &e,
+                    )));
                 }
             };
             members.push((def, hnsw, health, field_id, carriers));
@@ -759,7 +771,7 @@ enum Refilled {
     Covered(u64),
     /// The field dictionary or a label's carriers could not be read: no
     /// index was touched, and each still answers as it did.
-    Unread,
+    Untouched(FollowError),
     /// The build failed, its indexes offline with the reason, or the worker
     /// is stopping.
     Failed,
@@ -811,57 +823,44 @@ impl Interpretations {
 }
 
 impl Worker {
-    /// [`Self::sync_selections`], taken once more at once when it fails, and
-    /// a second failure logged and `None`. Searches stay exact after a
-    /// failure, reading from the store what the indexes do not hold, and the
-    /// next round or wake-up tries again, one asked for by whoever waits for
-    /// an index to follow the change included.
+    /// [`Self::sync_selections`], a failure logged and `None`. Searches stay
+    /// exact after one, reading from the store what the indexes do not hold,
+    /// and the next round or wake-up tries again. Whoever waits for an index
+    /// to follow the change asks for one when the store could not be read,
+    /// and only then: a scan whose vectors an index does not take would end
+    /// the same way for every reader that asked for it.
     fn sync_selections_logged(&self) -> Option<Synced> {
-        let synced = self
-            .sync_selections()
-            .or_else(|_| self.sync_selections())
-            .inspect_err(|e| {
-                tracing::warn!(error = %e, "vector index worker could not follow a change of what a type implies");
-            })
-            .ok();
-        self.registry.held_changes().looked(synced.is_none());
-        synced
+        let synced = self.sync_selections().inspect_err(|e| {
+            tracing::warn!(error = %e, "vector index worker could not follow a change of what a type implies");
+        });
+        match &synced {
+            // Its rebuild says how the look ended.
+            Ok(Synced { stale: true, .. }) => {}
+            Ok(_) | Err(FollowError::Refused(_)) => self.registry.held_changes().looked(false),
+            Err(FollowError::Unread(_)) => self.registry.held_changes().looked(true),
+        }
+        synced.ok()
     }
 
-    /// Bring every index in line with the interpretations the catalog holds
-    /// of its label: while a change of what a type implies is certified,
-    /// keep the members of the candidate beside those in force; once it
-    /// ended, bring them back to the one now in force. What the catalog said,
-    /// and whether an index holds neither, which only a rebuild brings back.
-    fn sync_selections(&self) -> Result<Synced, String> {
+    /// The carriers of the label of each of `definitions`, in their order,
+    /// all of one catalog state.
+    fn read_catalog(&self, definitions: &[IndexDefinition]) -> Result<Catalog, FollowError> {
         use coordinode_query::index::membership::{CatalogMembership, implied_carriers_at};
-        let definitions = self.registry.all_definitions();
-        if definitions.is_empty() {
-            return Ok(Synced {
-                stale: false,
-                followed: Followed {
-                    through: 0,
-                    carriers: FxHashMap::default(),
-                },
-            });
-        }
         #[cfg(any(test, feature = "test-hooks"))]
-        if look_fails() {
-            return Err("the catalog is unavailable".into());
+        if hook_fails(&LOOK_FAILS) {
+            return Err(FollowError::Unread("the catalog is unavailable".into()));
         }
-        let mut rebuild = false;
         // Taken before the snapshot, which therefore holds every commit at or
         // below it: on a member, an entry applied later can carry a commit
         // timestamp below the snapshot, never one below the complete cut.
         let through = self.engine.complete_cut().unwrap_or(0);
-        let mut carriers = FxHashMap::default();
         // One catalog state for every index: the facts in force and the
         // candidates are never of two different commits.
         let (snapshot, _pin) = self.engine.pin_latest_snapshot();
-        for def in &definitions {
-            let property = def.property();
+        let mut carriers = Vec::with_capacity(definitions.len());
+        for def in definitions {
             let failed = |e: coordinode_modality::StoreError| {
-                format!("read the carriers of :{}: {e}", def.label)
+                FollowError::of_store(&format!("read the carriers of :{}", def.label), &e)
             };
             let in_force = implied_carriers_at(
                 &self.engine,
@@ -877,6 +876,36 @@ impl Worker {
                 &mut CatalogMembership::candidates_at(&self.engine, snapshot),
             )
             .map_err(failed)?;
+            carriers.push((in_force, candidate));
+        }
+        Ok(Catalog { through, carriers })
+    }
+
+    /// Bring every index in line with the interpretations the catalog holds
+    /// of its label: while a change of what a type implies is certified,
+    /// keep the members of the candidate beside those in force; once it
+    /// ended, bring them back to the one now in force. What the catalog said,
+    /// and whether an index holds neither, which only a rebuild brings back.
+    ///
+    /// The catalog is read before any index is touched, and once more at
+    /// once when that fails; a scan of the nodes is never repeated here.
+    fn sync_selections(&self) -> Result<Synced, FollowError> {
+        let definitions = self.registry.all_definitions();
+        if definitions.is_empty() {
+            return Ok(Synced {
+                stale: false,
+                followed: Followed {
+                    through: 0,
+                    carriers: FxHashMap::default(),
+                },
+            });
+        }
+        let catalog = read_again_if_unread(|| self.read_catalog(&definitions))?;
+        let through = catalog.through;
+        let mut rebuild = false;
+        let mut carriers = FxHashMap::default();
+        for (def, (in_force, candidate)) in definitions.iter().zip(catalog.carriers) {
+            let property = def.property();
             carriers.insert((def.label.clone(), property.to_string()), in_force.clone());
             // An index without a record is filled by its own build.
             let Some((held, revision)) = self.registry.held_at(&def.label, property) else {
@@ -974,8 +1003,14 @@ impl Worker {
         def: &coordinode_query::index::IndexDefinition,
         revision: u64,
         (in_force, candidate): (&Option<LabelCarriers>, &Option<LabelCarriers>),
-    ) -> Result<(), String> {
+    ) -> Result<(), FollowError> {
         let property = def.property();
+        // Read before the record says a change is followed, and once more at
+        // once, as the catalog is.
+        let interner = read_again_if_unread(|| {
+            let view = self.fields.view();
+            view.map_err(|e| FollowError::of_dictionary(&e))
+        })?;
         let Some(guard) = self.registry.begin_change(
             (&def.label, property),
             revision,
@@ -988,15 +1023,15 @@ impl Worker {
             base: in_force.clone(),
             candidate: Some(candidate.clone()),
         };
-        let interner = self
-            .fields
-            .view()
-            .map_err(|e| format!("read the field dictionary: {e}"))?;
         let Some(field) = interner.lookup(property) else {
             // No node holds the property: nothing to keep apart.
             self.registry.finish_change((&def.label, property), guard);
             return Ok(());
         };
+        #[cfg(any(test, feature = "test-hooks"))]
+        if hook_fails(&SCAN_FAILS) {
+            return Err(FollowError::Unread("the nodes are unavailable".into()));
+        }
         let read = Transaction::new(&self.engine, None, Timestamp::ZERO, None);
         let mut gained: Vec<(NodeId, Vec<f32>)> = Vec::new();
         let insert = |gained: &mut Vec<(NodeId, Vec<f32>)>| {
@@ -1045,8 +1080,11 @@ impl Worker {
         if interrupted {
             return Ok(());
         }
-        scanned.map_err(|e| format!("scan the nodes of :{}: {e}", def.label))?;
-        insert(&mut gained).map_err(|e| format!("index :{}({property}): {e}", def.label))?;
+        // A vector the index does not take fails the visit as no store does.
+        scanned
+            .map_err(|e| FollowError::of_store(&format!("scan the nodes of :{}", def.label), &e))?;
+        insert(&mut gained)
+            .map_err(|e| FollowError::Refused(format!("index :{}({property}): {e}", def.label)))?;
         // Writes applied while the pass ran are folded under both
         // interpretations by this worker after it, and searches read them
         // from the store until then.
@@ -1083,9 +1121,14 @@ pub type LookHook = Box<dyn FnMut() -> bool + Send>;
 #[cfg(any(test, feature = "test-hooks"))]
 pub static LOOK_FAILS: parking_lot::Mutex<Option<LookHook>> = parking_lot::Mutex::new(None);
 
+/// The same for the scan of the nodes a change is prepared from, asked once
+/// the index recorded that it follows the change.
 #[cfg(any(test, feature = "test-hooks"))]
-fn look_fails() -> bool {
-    LOOK_FAILS.lock().as_mut().is_some_and(|fails| fails())
+pub static SCAN_FAILS: parking_lot::Mutex<Option<LookHook>> = parking_lot::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) fn hook_fails(hook: &parking_lot::Mutex<Option<LookHook>>) -> bool {
+    hook.lock().as_mut().is_some_and(|fails| fails())
 }
 
 /// A step a test runs in the worker each time it raised the indexes'

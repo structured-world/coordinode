@@ -12,6 +12,90 @@ fn carriers(implying: &[u32]) -> Option<LabelCarriers> {
     })
 }
 
+/// The first look after a failure is asked for at once, the next ones ever
+/// further apart and never further than the longest pause.
+#[test]
+fn looks_that_keep_failing_are_spaced_out_to_a_bound() {
+    use core::time::Duration;
+    let paused: Vec<u128> = (1..=8).map(|n| pause_after(n).as_millis()).collect();
+    assert_eq!(paused, [0, 50, 100, 200, 400, 800, 1000, 1000]);
+    assert_eq!(pause_after(u32::MAX), LONGEST_PAUSE);
+
+    let changes = HeldChanges::default();
+    assert_eq!(changes.ask_again(), None, "nothing failed");
+    for _ in 0..8 {
+        changes.looked(true);
+    }
+    let left = changes.ask_again().expect("not due yet");
+    assert!(left > Duration::ZERO && left <= LONGEST_PAUSE, "{left:?}");
+    assert!(
+        changes.ask_again().is_some(),
+        "asking early takes nothing from who asks in time"
+    );
+    changes.looked(false);
+    assert_eq!(changes.ask_again(), None, "the look succeeded");
+    // Counted afresh: the next failure is asked for at once again.
+    changes.looked(true);
+    assert_eq!(changes.ask_again(), None);
+}
+
+/// A failed look wakes who waits for the index; one that succeeded, or that
+/// the index refused, changed nothing they wait for.
+#[test]
+fn a_failed_look_wakes_the_waiting() {
+    let changes = HeldChanges::default();
+    let seen = changes.seen();
+    changes.looked(false);
+    assert_eq!(changes.seen(), seen);
+    changes.looked(true);
+    assert!(changes.wait_past(seen, core::time::Duration::ZERO, None) > seen);
+}
+
+/// A read is repeated once, and only when the store could not be read: what
+/// an index or the stored bindings refused ends the same the second time.
+#[test]
+fn only_an_unread_store_is_read_again_at_once() {
+    use coordinode_core::graph::intern::DictionaryError;
+    let reads = core::cell::Cell::new(0);
+    let failing_with = |e: FollowError| {
+        reads.set(0);
+        read_again_if_unread(|| {
+            reads.set(reads.get() + 1);
+            Err::<(), _>(e.clone())
+        })
+    };
+    let unread = FollowError::of_dictionary(&DictionaryError::Registration("gone".into()));
+    assert_eq!(failing_with(unread.clone()), Err(unread));
+    assert_eq!(reads.get(), 2);
+    let refused = FollowError::of_dictionary(&DictionaryError::Malformed("bad".into()));
+    assert!(!refused.is_unread(), "{refused:?}");
+    assert_eq!(failing_with(refused.clone()), Err(refused));
+    assert_eq!(reads.get(), 1);
+}
+
+/// Only a store that could not be read is worth another look: what it holds
+/// damaged, and what an index does not take, stays so.
+#[test]
+fn only_an_unread_store_is_worth_another_look() {
+    use coordinode_modality::StoreError;
+    use coordinode_storage::error::StorageError;
+    let of = |e| FollowError::of_store("read", &e);
+    let unread = of(StoreError::Storage(StorageError::Io("gone".into())));
+    assert!(matches!(unread, FollowError::Unread(_)), "{unread:?}");
+    for refused in [
+        StoreError::Storage(StorageError::Serialization("bad".into())),
+        StoreError::Storage(StorageError::ChecksumMismatch {
+            expected: 1,
+            actual: 2,
+            context: "a block".into(),
+        }),
+        StoreError::Invariant("dimension".into()),
+    ] {
+        let refused = of(refused);
+        assert!(matches!(refused, FollowError::Refused(_)), "{refused:?}");
+    }
+}
+
 /// An index built under one interpretation answers its readers whole and
 /// cannot answer a reader of another, whichever of the two came first:
 /// the index's interpretation is compared, never how recent it is.

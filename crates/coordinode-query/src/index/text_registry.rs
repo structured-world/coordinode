@@ -24,7 +24,7 @@ use coordinode_storage::error::StorageError;
 
 use super::coverage::IndexCoverage;
 use super::definition::{IndexDefinition, TextIndexConfig};
-use super::selection::Held;
+use super::selection::{FollowError, Held};
 use crate::executor::temporal_read::{TimelineFields, state_span};
 
 mod read_memory;
@@ -471,7 +471,7 @@ impl NodeGrouper {
 }
 
 /// The visitor of [`for_each_rows_batch`]: one batch of nodes with their rows.
-pub type RowsVisit<'v> = dyn FnMut(&[(NodeId, NodeRows)]) -> Result<(), String> + 'v;
+pub type RowsVisit<'v> = dyn FnMut(&[(NodeId, NodeRows)]) -> Result<(), FollowError> + 'v;
 
 /// Every node of `shard_id` with its rows, in id order, as `engine` holds
 /// them now, handed to `visit` `batch` nodes at a time.
@@ -484,7 +484,7 @@ pub fn for_each_rows_batch(
     shard_id: u16,
     batch: usize,
     visit: &mut RowsVisit<'_>,
-) -> Result<(), String> {
+) -> Result<(), FollowError> {
     let mut pending: Vec<(NodeId, NodeRows)> = Vec::with_capacity(batch);
     for_each_node_latest(engine, shard_id, &mut |(), id, rows| {
         pending.push((id, rows));
@@ -505,10 +505,11 @@ pub fn for_each_rows_batch(
 fn for_each_node_latest(
     engine: &coordinode_storage::engine::core::StorageEngine,
     shard_id: u16,
-    visit: &mut NodeVisit<'_, (), String>,
-) -> Result<(), String> {
+    visit: &mut NodeVisit<'_, (), FollowError>,
+) -> Result<(), FollowError> {
     let decode = |(): &mut (), value: &[u8], _: Option<&mut Versions>| {
-        NodeRecord::from_msgpack(value).map_err(|e| format!("decode a node record: {e}"))
+        NodeRecord::from_msgpack(value)
+            .map_err(|e| FollowError::Refused(format!("decode a node record: {e}")))
     };
     let mut grouper = NodeGrouper::default();
     let mut failure = None;
@@ -522,7 +523,7 @@ fn for_each_node_latest(
                 }
             })
         })
-        .map_err(|e| format!("scan the node rows: {e}"))?;
+        .map_err(|e| FollowError::of_store("scan the node rows", &e))?;
     if let Some(e) = failure {
         return Err(e);
     }
@@ -1228,9 +1229,9 @@ pub fn stored_texts(
     label: &str,
     (property, language): (&str, Option<&str>),
     at: i64,
-) -> Result<(Vec<NodeText>, Held), String> {
-    let carriers =
-        crate::index::membership::label_carriers(engine, label).map_err(|e| e.to_string())?;
+) -> Result<(Vec<NodeText>, Held), FollowError> {
+    let carriers = crate::index::membership::label_carriers(engine, label)
+        .map_err(|e| FollowError::of_store("read the label's carriers", &e))?;
     let texts = stored_texts_with(
         engine,
         shard_id,
@@ -1251,7 +1252,7 @@ fn stored_texts_with(
     shard_id: u16,
     source: TextSource<'_>,
     at: i64,
-) -> Result<Vec<NodeText>, String> {
+) -> Result<Vec<NodeText>, FollowError> {
     let mut texts = Vec::new();
     for_each_node_latest(engine, shard_id, &mut |(), id, rows| {
         let held = source.at(id, &rows, at);
