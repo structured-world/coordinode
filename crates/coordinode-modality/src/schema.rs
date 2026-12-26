@@ -1313,10 +1313,14 @@ fn live_or_stored_id(
     LocalSchemaStore::new(engine).label_id(name)
 }
 
-/// Whether `txn` itself staged what `name` is bound to.
+/// Whether `txn` itself declared or dropped the label `name`. Every such
+/// change is noted as one of the schema, so a transaction that made none
+/// answers without a key to look for.
 fn stages_binding(txn: &Transaction, name: &str) -> bool {
-    txn.buffered(Partition::Schema, &encode_label_current_revision_key(name))
-        .is_some()
+    txn.has_schema_changes()
+        && txn
+            .buffered(Partition::Schema, &encode_label_current_revision_key(name))
+            .is_some()
 }
 
 /// Stage `schema` as the current definition of its label on `txn`: under
