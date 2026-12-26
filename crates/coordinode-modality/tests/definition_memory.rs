@@ -10,6 +10,7 @@ use coordinode_core::schema::definition::{LabelSchema, PropertyDef, PropertyType
 use coordinode_core::txn::timestamp::TimestampOracle;
 use coordinode_core::txn::write_concern::WriteConcern;
 use coordinode_modality::{LocalSchemaStore, SchemaStore as _, StoreError};
+use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::transaction::{CommitContext, Transaction};
 use coordinode_test_fixtures::alloc_peak::{held_against, kept_and_left_of};
 
@@ -18,9 +19,8 @@ static ALLOCATOR: tracking_allocator::Allocator<std::alloc::System> =
     tracking_allocator::Allocator::system();
 
 /// What the reads around the definitions may take beside them: keys, and the
-/// compressed block the store reads a flushed definition from, which for the
-/// repeated bytes used here is a small fraction of it.
-const AROUND: usize = 16 << 10;
+/// conditions the transaction states.
+const AROUND: usize = 4 << 10;
 
 /// `name` implying `implies`.
 fn of(name: &str, implies: Vec<String>) -> LabelSchema {
@@ -34,8 +34,13 @@ fn of(name: &str, implies: Vec<String>) -> LabelSchema {
 /// stored and implies `thing`, the stored label the check has to read last.
 /// What outlives the check is left out: the store's block cache, which its
 /// own limit bounds, keeps a definition read from a flushed table, and the
-/// conditions the transaction keeps are measured apart below.
-fn checked_over(thing: &LabelSchema, limit: u64) -> (Result<bool, StoreError>, usize, QueryBudget) {
+/// conditions the transaction keeps are measured apart below. `before` runs
+/// once both are stored, uncounted.
+fn checked_over(
+    thing: &LabelSchema,
+    limit: u64,
+    before: impl FnOnce(&StorageEngine),
+) -> (Result<bool, StoreError>, usize, QueryBudget) {
     let fx = coordinode_test_fixtures::engine_for_logic();
     let oracle = TimestampOracle::new();
     let store = LocalSchemaStore::new(&fx.engine);
@@ -43,6 +48,7 @@ fn checked_over(thing: &LabelSchema, limit: u64) -> (Result<bool, StoreError>, u
         .save_label(&of("Story", vec![thing.name.clone()]))
         .unwrap();
     store.save_label(thing).unwrap();
+    before(&fx.engine);
     let budget = QueryBudget::new(limit);
     let mut txn = Transaction::begin(&fx.engine, Some(&oracle), oracle.next());
     store
@@ -67,7 +73,13 @@ fn a_property_of_an_ancestor_costs_the_check_nothing() {
     let declaring = |property: String| {
         let mut thing = of("Thing", vec!["Root".into()]);
         thing.add_property(PropertyDef::new(property, PropertyType::String));
-        checked_over(&thing, 64 << 10)
+        checked_over(&thing, 64 << 10, |engine| {
+            // Flushed and read once: reading it from the disk is the store's
+            // cost, whoever is first to ask, and not what is compared.
+            engine.persist().unwrap();
+            let stored = LocalSchemaStore::new(engine).load_label("Thing").unwrap();
+            assert!(stored.is_some());
+        })
     };
     let (found, small, _) = declaring("title".into());
     assert!(!found.unwrap());
@@ -90,7 +102,7 @@ fn the_names_an_ancestor_implies_are_paid_for_before_they_are_read() {
     let names = (0..4_000)
         .map(|n| format!("Implied{n:04}{}", "x".repeat(40)))
         .collect();
-    let (refused, peak, budget) = checked_over(&of("Thing", names), LIMIT as u64);
+    let (refused, peak, budget) = checked_over(&of("Thing", names), LIMIT as u64, |_| ());
     assert!(
         matches!(refused, Err(StoreError::Budget(BudgetStop::Memory { .. }))),
         "{refused:?}"
