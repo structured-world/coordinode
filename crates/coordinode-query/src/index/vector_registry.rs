@@ -27,7 +27,7 @@ use super::definition::{GenerationId, IndexDefinition, OnlineDuringBuild};
 
 mod selection;
 
-pub use selection::Reader;
+pub use selection::{CertifiedChange, Reader, RefusedChange};
 
 /// Key for vector index lookup: (label, property).
 type VectorIndexKey = (String, String);

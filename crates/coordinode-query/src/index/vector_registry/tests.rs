@@ -755,6 +755,72 @@ fn answered(reg: &VectorIndexRegistry, reader: Reader<'_>, k: usize) -> Option<V
     .map(|hits| hits.into_iter().map(|h| h.id).collect())
 }
 
+/// What an index refused of a change is told to the certification proving
+/// that change and to no other: not to a later one of the same carriers, nor
+/// from a pass of a record that moved on, and it is gone once the change is
+/// settled. Until then the index counts as unprepared, the first refusal
+/// standing.
+#[test]
+fn a_refusal_belongs_to_the_certification_it_was_met_under() {
+    use coordinode_core::schema::label_id::LabelId;
+    use coordinode_modality::GenerationId;
+    use coordinode_search::tantivy::Scope;
+    let id = |raw| LabelId::new(raw).expect("label id");
+    let base = Some(crate::index::membership::LabelCarriers::stored_only(id(1)));
+    let candidate = Some(crate::index::membership::LabelCarriers {
+        label: id(1),
+        implying: vec![id(2)],
+    });
+    let (earlier, later) = (GenerationId::from_raw(7), GenerationId::from_raw(8));
+    let of_node = |id| AdmissionError {
+        id,
+        error: VectorDomainError::DimensionMismatch { left: 2, right: 3 },
+    };
+    let key = ("Doc", "embedding");
+    let reg = VectorIndexRegistry::new();
+    reg.register(hnsw(1, "emb", "Doc", "embedding"));
+    reg.record_built("Doc", "embedding", base.clone());
+    let begin = |operation| {
+        let (_, revision) = reg.held_at("Doc", "embedding").expect("recorded");
+        reg.begin_change(
+            key,
+            revision,
+            (base.clone(), candidate.clone()),
+            Some(operation),
+        )
+        .expect("begun at its revision")
+    };
+
+    let first = begin(earlier);
+    assert!(reg.finish_change(key, first));
+    assert_eq!(reg.refusal_of(earlier), None, "nothing refused yet");
+    assert!(reg.refuse_change(key, first, of_node(10)));
+    assert!(reg.refuse_change(key, first, of_node(11)));
+    let refused = reg.refusal_of(earlier).expect("refused");
+    assert_eq!(refused.refused, of_node(10), "the first stands");
+    assert_eq!(reg.refusal_of(later), None, "it is not another's");
+    assert_eq!(
+        reg.held("Doc", "embedding").expect("recorded").candidate,
+        Some((candidate.clone(), false)),
+        "no longer prepared"
+    );
+
+    // The same carriers proposed again.
+    let second = begin(later);
+    assert_eq!(reg.refusal_of(earlier), None);
+    assert!(!reg.refuse_change(key, first, of_node(10)), "a late one");
+    assert_eq!(reg.refusal_of(later), None, "refuses nothing");
+
+    assert!(reg.refuse_change(key, second, of_node(12)));
+    assert!(reg.settle_change(key, second, Scope::Gained, base.clone()));
+    assert_eq!(reg.refusal_of(later), None, "gone with the change");
+    let (_, settled) = reg.held_at("Doc", "embedding").expect("recorded");
+    assert!(
+        !reg.refuse_change(key, settled, of_node(12)),
+        "no change is left to refuse"
+    );
+}
+
 /// While an index keeps the members of two interpretations of its label, a
 /// reader is answered with its own alone, nearest first, the other's members
 /// only leading the search on: the members only the candidate carries lie
@@ -795,8 +861,8 @@ fn a_reader_is_answered_with_its_own_interpretation_while_a_change_is_kept() {
         .begin_change(
             ("Doc", "embedding"),
             revision,
-            base.clone(),
-            candidate.clone(),
+            (base.clone(), candidate.clone()),
+            None,
         )
         .expect("begun at its revision");
     for gained in 100..110u64 {

@@ -9,14 +9,16 @@
 
 use std::sync::atomic::Ordering;
 
+use coordinode_core::graph::node::NodeId;
+use coordinode_modality::GenerationId;
 use coordinode_search::tantivy::Scope;
 use coordinode_vector::health::HealthSignal;
-use coordinode_vector::hnsw::SearchResult;
+use coordinode_vector::hnsw::{AdmissionError, SearchResult};
 use rustc_hash::FxHashMap;
 
 use super::{VectorIndexKey, VectorIndexRegistry};
 use crate::index::membership::LabelCarriers;
-use crate::index::selection::{Answer, Held, answer};
+use crate::index::selection::{Answer, BothCarriers, Held, answer};
 
 /// The interpretations an index holds of its label and the members only one
 /// of them carries.
@@ -29,6 +31,44 @@ pub(super) struct Selection {
     /// Members only the candidate carries ([`Scope::Gained`]) or only the
     /// base ([`Scope::Retired`]); every other member is carried by both.
     moved: FxHashMap<u64, Scope>,
+    /// The certification proving the candidate; `None` with no candidate, or
+    /// for one no certification proves.
+    certified: Option<CertifiedChange>,
+}
+
+/// The change of its label's carriers an index follows, as the certification
+/// proving it sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CertifiedChange {
+    /// The certification: a later one of the same carriers is another change.
+    pub operation: GenerationId,
+    /// The first vector of a member only the candidate carries that the
+    /// index did not take. Such a change cannot come into force.
+    pub refused: Option<AdmissionError>,
+}
+
+/// A vector index that refused the change a certification proves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedChange {
+    /// The label of the index.
+    pub label: String,
+    /// Its property.
+    pub property: String,
+    /// The node and what is wrong with its vector.
+    pub refused: AdmissionError,
+}
+
+impl core::fmt::Display for RefusedChange {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "the vector index on :{}({}) cannot take node {}: {}",
+            self.label,
+            self.property,
+            NodeId::from_raw(self.refused.id).to_element_id(),
+            self.refused.error
+        )
+    }
 }
 
 impl Selection {
@@ -142,6 +182,7 @@ impl VectorIndexRegistry {
                     held: Held::built(carriers),
                     revision,
                     moved: FxHashMap::default(),
+                    certified: None,
                 },
             );
         self.held_changes.changed();
@@ -159,14 +200,15 @@ impl VectorIndexRegistry {
 
     /// Begin keeping the members of `candidate` beside those of `base`, the
     /// index's own, in the index of `(label, property)`: only while its
-    /// record is still at `revision`. The revision the record now carries,
-    /// or `None` when it had moved on.
+    /// record is still at `revision`. `operation` is the certification
+    /// proving the change, `None` when none does. The revision the record now
+    /// carries, or `None` when it had moved on.
     pub fn begin_change(
         &self,
         (label, property): (&str, &str),
         revision: u64,
-        base: Option<LabelCarriers>,
-        candidate: Option<LabelCarriers>,
+        (base, candidate): BothCarriers,
+        operation: Option<GenerationId>,
     ) -> Option<u64> {
         let next = self.next_revision();
         let mut selections = self.selections.write().unwrap_or_else(|e| e.into_inner());
@@ -187,9 +229,82 @@ impl VectorIndexRegistry {
         };
         selection.revision = next;
         selection.moved.clear();
+        selection.certified = operation.map(|operation| CertifiedChange {
+            operation,
+            refused: None,
+        });
         drop(selections);
         self.held_changes.changed();
         Some(next)
+    }
+
+    /// The certified change the index of `(label, property)` follows, while
+    /// its record is at `revision`.
+    pub fn certified_at(
+        &self,
+        (label, property): (&str, &str),
+        revision: u64,
+    ) -> Option<CertifiedChange> {
+        self.selections
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(label.to_string(), property.to_string()))
+            .filter(|s| s.revision == revision)
+            .and_then(|s| s.certified)
+    }
+
+    /// Record that the index of `(label, property)` did not take the vector
+    /// `refused` of a member only the candidate carries, while its record is
+    /// at `revision`: the certification proving the change learns of it, and
+    /// the index no longer counts as prepared for the candidate. The first
+    /// refusal stands. `false` when no certification proves the change or the
+    /// record moved on, and nothing was recorded.
+    pub fn refuse_change(
+        &self,
+        (label, property): (&str, &str),
+        revision: u64,
+        refused: AdmissionError,
+    ) -> bool {
+        let mut selections = self.selections.write().unwrap_or_else(|e| e.into_inner());
+        let Some(selection) = selections
+            .get_mut(&(label.to_string(), property.to_string()))
+            .filter(|s| s.revision == revision)
+        else {
+            return false;
+        };
+        let Some(certified) = &mut selection.certified else {
+            return false;
+        };
+        if certified.refused.is_some() {
+            return true;
+        }
+        certified.refused = Some(refused);
+        if let Some((_, prepared)) = &mut selection.held.candidate {
+            *prepared = false;
+        }
+        drop(selections);
+        self.held_changes.changed();
+        true
+    }
+
+    /// An index that refused the change the certification `operation`
+    /// proves, if one did.
+    pub fn refusal_of(&self, operation: GenerationId) -> Option<RefusedChange> {
+        self.selections
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find_map(|((label, property), selection)| {
+                let refused = selection
+                    .certified
+                    .filter(|c| c.operation == operation)?
+                    .refused?;
+                Some(RefusedChange {
+                    label: label.clone(),
+                    property: property.clone(),
+                    refused,
+                })
+            })
     }
 
     /// Record which interpretation alone carries member `id` of the index of
@@ -268,6 +383,7 @@ impl VectorIndexRegistry {
             held: Held::built(in_force),
             revision: next,
             moved: FxHashMap::default(),
+            certified: None,
         };
         drop(selections);
         self.held_changes.changed();

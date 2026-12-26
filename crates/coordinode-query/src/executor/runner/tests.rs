@@ -199,8 +199,8 @@ impl Following {
             .begin_change(
                 ("Doc", "embedding"),
                 revision,
-                base.clone(),
-                candidate.clone(),
+                (base.clone(), candidate.clone()),
+                None,
             )
             .expect("begun");
         Self {

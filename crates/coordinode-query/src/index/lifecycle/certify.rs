@@ -37,6 +37,16 @@ struct Refusals {
     cause: Option<coordinode_modality::FailureCause>,
 }
 
+/// What this member's search indexes made of a change being certified.
+enum SearchIndexes {
+    /// Each answers readers of the facts in force and of the candidates.
+    Prepared,
+    /// One cannot take a node the change would bring it.
+    Refused(crate::index::vector_registry::RefusedChange),
+    /// The process is closing.
+    Closing,
+}
+
 impl IndexBuildService {
     /// Run the certification `generation` on an executor of this process,
     /// unless one already has it. [`Self::wait`] reports its outcome:
@@ -266,7 +276,24 @@ impl Shared {
             // indexes answer readers of them: activation is what makes those
             // readers, and an index not ready for them would answer by
             // reading every node instead.
-            Ok(_) => Ok(self.await_search_prepared()?.then(Refusals::default)),
+            Ok(_) => Ok(match self.await_search_prepared(generation)? {
+                SearchIndexes::Prepared => Some(Refusals::default()),
+                SearchIndexes::Refused(refused) => Some(Refusals {
+                    cause: None,
+                    labels: labels
+                        .iter()
+                        .map(|label| {
+                            (
+                                label.clone(),
+                                format!(
+                                    "the definition of :{label} is not put in force: {refused}"
+                                ),
+                            )
+                        })
+                        .collect(),
+                }),
+                SearchIndexes::Closing => None,
+            }),
             Err(crate::index::build::BackfillError::Stopped) => Ok(None),
             Err(e) => Ok(Some(Refusals {
                 cause: e.cause(),
@@ -289,8 +316,10 @@ impl Shared {
     /// them prepare each from the catalog, and every change of what one
     /// holds wakes this wait. A worker that could not read the store when it
     /// was told of the change is asked to look again from here, while this
-    /// waits for it. `false` when the process is closing.
-    fn await_search_prepared(&self) -> Result<bool, String> {
+    /// waits for it. A vector index that cannot take a node the change
+    /// `generation` proves would bring it ends the wait at once: no other
+    /// look of its worker prepares it.
+    fn await_search_prepared(&self, generation: GenerationId) -> Result<SearchIndexes, String> {
         use crate::index::membership::{CatalogMembership, implied_carriers_at};
         use crate::index::selection::{BothCarriers, HeldChanges};
         let env = self.env.as_ref();
@@ -301,11 +330,14 @@ impl Shared {
         ];
         loop {
             if self.stopping.load(core::sync::atomic::Ordering::Acquire) {
-                return Ok(false);
+                return Ok(SearchIndexes::Closing);
             }
             // Read before what the indexes hold is: a change after the read
             // ends the wait below.
             let seen = waits.map(|w| w.map(HeldChanges::seen));
+            if let Some(refused) = env.vector_registry().and_then(|r| r.refusal_of(generation)) {
+                return Ok(SearchIndexes::Refused(refused));
+            }
             // The carriers are read from the catalog alone: the types and
             // the implications, no node.
             let (snapshot, pin) = LocalSchemaStore::new(engine).pin_catalog_view();
@@ -338,7 +370,7 @@ impl Shared {
             // The view is not held through the wait below.
             drop(pin);
             let Some(at) = unprepared.iter().position(|u| !u.is_empty()) else {
-                return Ok(true);
+                return Ok(SearchIndexes::Prepared);
             };
             tracing::debug!(
                 indexes = ?unprepared[at],

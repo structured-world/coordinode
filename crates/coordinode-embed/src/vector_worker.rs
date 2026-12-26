@@ -22,7 +22,9 @@ use coordinode_core::graph::intern::FieldRegistrar;
 use coordinode_core::graph::node::NodeId;
 use coordinode_core::schema::label_id::LabelId;
 use coordinode_core::txn::timestamp::Timestamp;
-use coordinode_modality::{LocalNodeStore, NodeStore as _};
+use coordinode_modality::{
+    GenerationId, IndexStore as _, LocalIndexStore, LocalNodeStore, NodeStore as _,
+};
 use coordinode_query::index::membership::LabelCarriers;
 use coordinode_query::index::selection::{BothCarriers, FollowError, Held, read_again_if_unread};
 use coordinode_query::index::{
@@ -37,6 +39,7 @@ use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::pending::ViewScope;
 use coordinode_storage::engine::transaction::Transaction;
+use coordinode_vector::hnsw::AdmissionError;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Most applied entries folded together, bounding how long one fold keeps
@@ -139,8 +142,19 @@ struct Followed {
 struct Catalog {
     /// As [`Followed::through`].
     through: u64,
-    /// Of each index's label, in the order of the definitions.
-    carriers: Vec<BothCarriers>,
+    /// Of each index's label, in the order of the definitions: its carriers,
+    /// and the certification proving the change between the two.
+    carriers: Vec<(BothCarriers, Option<GenerationId>)>,
+}
+
+/// What preparing an index for a change came to.
+enum Prepared {
+    /// It holds the change, or its record moved on or the worker is stopping
+    /// before it did.
+    Ended,
+    /// It did not take the vector of a member the change brings; its record
+    /// is at this revision.
+    Refused(u64, AdmissionError),
 }
 
 /// What a look at the catalog found.
@@ -602,6 +616,9 @@ impl Worker {
                 ),
             };
             let mut upserts: Vec<(NodeId, Vec<f32>)> = Vec::new();
+            // Members only a change being certified brings, apart: one the
+            // index cannot take is the change's to answer for.
+            let mut gained: Vec<(NodeId, Vec<f32>)> = Vec::new();
             for (node_id, record) in ids.iter().copied().zip(&records) {
                 let scope = record
                     .as_ref()
@@ -626,7 +643,11 @@ impl Worker {
                             // The record moved on: its own pass writes the node.
                             continue;
                         }
-                        upserts.push((node_id, vector));
+                        if scope == Some(Scope::Gained) {
+                            gained.push((node_id, vector));
+                        } else {
+                            upserts.push((node_id, vector));
+                        }
                     }
                     _ if self.registry.holds(&def.label, property, node_id) => {
                         self.registry
@@ -643,12 +664,27 @@ impl Worker {
                     _ => {}
                 }
             }
-            // A write is refused before it commits a vector its index cannot
-            // take, so a refusal here is a store the indexes cannot hold: the
-            // rebuild that follows reports it as the index's offline reason.
+            // A write is refused before it commits a vector an index of a
+            // label the node carries cannot take, so a refusal here is a
+            // store the indexes cannot hold: the rebuild that follows reports
+            // it as the index's offline reason.
+            let refused = |e: AdmissionError| format!("index :{}({property}): {e}", def.label);
             self.registry
                 .on_vectors_written(&def.label, property, upserts)
-                .map_err(|e| format!("index :{}({property}): {e}", def.label))?;
+                .map_err(refused)?;
+            // Of a label the node does not carry yet no write is refused: the
+            // change that would have it carry the label is, and the index
+            // stays as it is for the facts in force.
+            if let Err(e) = self
+                .registry
+                .on_vectors_written(&def.label, property, gained)
+                && !revision.is_some_and(|revision| {
+                    self.registry
+                        .refuse_change((&def.label, property), revision, e)
+                })
+            {
+                return Err(refused(e));
+            }
         }
         Ok(())
     }
@@ -843,7 +879,7 @@ impl Worker {
     }
 
     /// The carriers of the label of each of `definitions`, in their order,
-    /// all of one catalog state.
+    /// and the certification moving them, all of one catalog state.
     fn read_catalog(&self, definitions: &[IndexDefinition]) -> Result<Catalog, FollowError> {
         use coordinode_query::index::membership::{CatalogMembership, implied_carriers_at};
         #[cfg(any(test, feature = "test-hooks"))]
@@ -858,6 +894,8 @@ impl Worker {
         // candidates are never of two different commits.
         let (snapshot, _pin) = self.engine.pin_latest_snapshot();
         let mut carriers = Vec::with_capacity(definitions.len());
+        // Read for the first label a change moves.
+        let mut lookup: Option<Option<IndexDefinition>> = None;
         for def in definitions {
             let failed = |e: coordinode_modality::StoreError| {
                 FollowError::of_store(&format!("read the carriers of :{}", def.label), &e)
@@ -876,9 +914,39 @@ impl Worker {
                 &mut CatalogMembership::candidates_at(&self.engine, snapshot),
             )
             .map_err(failed)?;
-            carriers.push((in_force, candidate));
+            // The label lookup keeps parts for every label a certification
+            // moves, whichever type's implication does it; one label is moved
+            // by one certification at a time.
+            let operation = match candidate.as_ref().or(in_force.as_ref()) {
+                Some(moved) if candidate != in_force => {
+                    if lookup.is_none() {
+                        lookup = Some(self.label_lookup_at(snapshot).map_err(failed)?);
+                    }
+                    lookup
+                        .as_ref()
+                        .and_then(Option::as_ref)
+                        .and_then(|lookup| lookup.proposed_operation(moved.label))
+                }
+                _ => None,
+            };
+            carriers.push(((in_force, candidate), operation));
         }
         Ok(Catalog { through, carriers })
+    }
+
+    /// The label lookup's definition as `snapshot` has it.
+    fn label_lookup_at(
+        &self,
+        snapshot: coordinode_storage::engine::StorageSnapshot,
+    ) -> Result<Option<IndexDefinition>, coordinode_modality::StoreError> {
+        let store = LocalIndexStore::new(&self.engine);
+        // Published once under one id, which the latest state tells.
+        let Some(latest) = store.label_lookup()? else {
+            return Ok(None);
+        };
+        Ok(store
+            .definition_versioned_at(snapshot, latest.id)?
+            .map(|(lookup, _)| lookup))
     }
 
     /// Bring every index in line with the interpretations the catalog holds
@@ -904,7 +972,7 @@ impl Worker {
         let through = catalog.through;
         let mut rebuild = false;
         let mut carriers = FxHashMap::default();
-        for (def, (in_force, candidate)) in definitions.iter().zip(catalog.carriers) {
+        for (def, ((in_force, candidate), operation)) in definitions.iter().zip(catalog.carriers) {
             let property = def.property();
             carriers.insert((def.label.clone(), property.to_string()), in_force.clone());
             // An index without a record is filled by its own build.
@@ -931,8 +999,26 @@ impl Worker {
                     rebuild = true;
                     continue;
                 }
-                if held.candidate != Some((candidate.clone(), true)) {
-                    self.prepare(def, revision, (&in_force, &candidate))?;
+                // Once per certification: one the index refused reads the
+                // nodes no more, and a later one of the same carriers, for
+                // which they may have been put right, reads them again.
+                let certified = self.registry.certified_at((&def.label, property), revision);
+                let followed = certified.map(|c| c.operation) == operation
+                    && held.candidate.is_some_and(|(followed, prepared)| {
+                        followed == candidate
+                            && (prepared || certified.is_some_and(|c| c.refused.is_some()))
+                    });
+                if !followed
+                    && let Prepared::Refused(revision, refused) =
+                        self.prepare(def, revision, (&in_force, &candidate), operation)?
+                    && !self
+                        .registry
+                        .refuse_change((&def.label, property), revision, refused)
+                {
+                    return Err(FollowError::Refused(format!(
+                        "index :{}({property}): {refused}",
+                        def.label
+                    )));
                 }
                 continue;
             }
@@ -967,7 +1053,15 @@ impl Worker {
                     // no change to follow, and a rebuild writes it afresh.
                     Some(None) => rebuild = true,
                     Some(base) => {
-                        self.prepare(def, revision, (&base, &in_force))?;
+                        if let Prepared::Refused(_, refused) =
+                            self.prepare(def, revision, (&base, &in_force), None)?
+                        {
+                            // In force already: the rebuild meets the same
+                            // vector and takes the index offline with it.
+                            tracing::warn!(index = %def, error = %refused, "the vector index cannot follow a change in force");
+                            rebuild = true;
+                            continue;
+                        }
                         if let Some((followed, revision)) =
                             self.registry.held_at(&def.label, property)
                             && followed.candidate == Some((in_force.clone(), true))
@@ -998,12 +1092,17 @@ impl Worker {
     /// holding the candidate. Begun only while the index's record is at
     /// `revision`, and each later step only while it is at the revision the
     /// beginning set: a rebuild or another change meanwhile ends the pass.
+    /// `operation` is the certification proving the change, if one does.
+    ///
+    /// A vector the index does not take ends the pass as
+    /// [`Prepared::Refused`], apart from every failure to read the store.
     fn prepare(
         &self,
         def: &coordinode_query::index::IndexDefinition,
         revision: u64,
         (in_force, candidate): (&Option<LabelCarriers>, &Option<LabelCarriers>),
-    ) -> Result<(), FollowError> {
+        operation: Option<GenerationId>,
+    ) -> Result<Prepared, FollowError> {
         let property = def.property();
         // Read before the record says a change is followed, and once more at
         // once, as the catalog is.
@@ -1014,10 +1113,10 @@ impl Worker {
         let Some(guard) = self.registry.begin_change(
             (&def.label, property),
             revision,
-            in_force.clone(),
-            candidate.clone(),
+            (in_force.clone(), candidate.clone()),
+            operation,
         ) else {
-            return Ok(());
+            return Ok(Prepared::Ended);
         };
         let interpretations = Interpretations::Held {
             base: in_force.clone(),
@@ -1026,7 +1125,7 @@ impl Worker {
         let Some(field) = interner.lookup(property) else {
             // No node holds the property: nothing to keep apart.
             self.registry.finish_change((&def.label, property), guard);
-            return Ok(());
+            return Ok(Prepared::Ended);
         };
         #[cfg(any(test, feature = "test-hooks"))]
         if hook_fails(&SCAN_FAILS) {
@@ -1037,8 +1136,10 @@ impl Worker {
         let insert = |gained: &mut Vec<(NodeId, Vec<f32>)>| {
             self.registry
                 .on_vectors_written(&def.label, property, std::mem::take(gained))
-                .map_err(|e| coordinode_modality::StoreError::Invariant(e.to_string()))
         };
+        // What the index did not take, kept apart from what the visit it
+        // ends fails with.
+        let mut refused: Option<AdmissionError> = None;
         // Set when the pass stops early, the worker stopping or the record
         // moving on: what it marked and inserted stays under a revision no
         // search answers the candidate with until a later pass finishes.
@@ -1070,26 +1171,33 @@ impl Worker {
                 }
                 if scope == Scope::Gained {
                     gained.push((node_id, vector));
-                    if gained.len() >= BATCH {
-                        insert(&mut gained)?;
+                    if gained.len() >= BATCH
+                        && let Err(e) = insert(&mut gained)
+                    {
+                        refused = Some(e);
+                        return Err(coordinode_modality::StoreError::Invariant(e.to_string()));
                     }
                 }
                 Ok(())
             });
         drop(read);
         if interrupted {
-            return Ok(());
+            return Ok(Prepared::Ended);
         }
-        // A vector the index does not take fails the visit as no store does.
-        scanned
-            .map_err(|e| FollowError::of_store(&format!("scan the nodes of :{}", def.label), &e))?;
-        insert(&mut gained)
-            .map_err(|e| FollowError::Refused(format!("index :{}({property}): {e}", def.label)))?;
+        if refused.is_none() {
+            scanned.map_err(|e| {
+                FollowError::of_store(&format!("scan the nodes of :{}", def.label), &e)
+            })?;
+            refused = insert(&mut gained).err();
+        }
+        if let Some(refused) = refused {
+            return Ok(Prepared::Refused(guard, refused));
+        }
         // Writes applied while the pass ran are folded under both
         // interpretations by this worker after it, and searches read them
         // from the store until then.
         self.registry.finish_change((&def.label, property), guard);
-        Ok(())
+        Ok(Prepared::Ended)
     }
 }
 
