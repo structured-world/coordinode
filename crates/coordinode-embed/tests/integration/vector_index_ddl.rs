@@ -2886,6 +2886,63 @@ fn a_transaction_holding_an_unindexable_vector_is_refused_at_commit() {
     assert_eq!(embed_count(&mut db), 0, "nothing of the transaction landed");
 }
 
+/// The first vectors of an index that declares no dimension have to agree with
+/// one another, in one statement and over the statements of a transaction: the
+/// commit refuses one of another dimension than the rest, nothing of it lands,
+/// and the index is as it was, for vectors of any one dimension. They are
+/// judged as the transaction leaves them, so one that was of another dimension
+/// on the way is no reason to refuse. Before, the transaction was committed,
+/// and the index went out of service over the vector it could not take.
+#[test]
+fn the_first_vectors_of_a_transaction_share_one_dimension() {
+    let mixed: [&[&str]; 2] = [
+        &["UNWIND [[1.0, 0.0], [1.0, 0.0, 0.0]] AS v CREATE (:Embed {name: 'x', vec: v})"],
+        &[
+            "CREATE (:Embed {name: 'a', vec: [1.0, 0.0]})",
+            "CREATE (:Embed {name: 'b', vec: [1.0, 0.0, 0.0]})",
+        ],
+    ];
+    for statements in mixed {
+        let (mut db, _dir) = open_db();
+        db.execute_cypher(r#"CREATE VECTOR INDEX l2_idx ON :Embed(vec) OPTIONS {metric: "l2"}"#)
+            .expect("create l2 index");
+        let tx = db.begin_transaction().expect("begin");
+        for statement in statements {
+            db.execute_in_transaction(tx, statement, None)
+                .unwrap_or_else(|e| panic!("{statement}: the commit judges: {e}"));
+        }
+        match db.commit_transaction(tx) {
+            Err(DatabaseError::VectorRefused {
+                error: VectorDomainError::DimensionMismatch { left, right },
+                ..
+            }) => assert_eq!((left.min(right), left.max(right)), (2, 3), "{statements:?}"),
+            other => panic!("{statements:?}: expected a refusal, got {other:?}"),
+        }
+        assert_eq!(embed_count(&mut db), 0, "{statements:?}: nothing landed");
+
+        // Of the other dimension than the vector that came first above, and
+        // on the way of yet another.
+        let tx = db.begin_transaction().expect("begin");
+        for statement in [
+            "CREATE (:Embed {name: 'near', vec: [1.0, 0.0]})",
+            "MATCH (n:Embed {name: 'near'}) SET n.vec = [1.0, 0.0, 0.0]",
+            "CREATE (:Embed {name: 'far', vec: [0.0, 1.0, 0.0]})",
+        ] {
+            db.execute_in_transaction(tx, statement, None)
+                .unwrap_or_else(|e| panic!("{statement}: {e}"));
+        }
+        db.commit_transaction(tx)
+            .unwrap_or_else(|e| panic!("{statements:?}: of one dimension: {e}"));
+        await_folded(&db);
+        let health = db
+            .vector_index_registry()
+            .health_snapshot("Embed", "vec")
+            .expect("the index");
+        assert!(health.is_ready(), "{statements:?}: {health:?}");
+        assert_eq!(names(&nearest(&mut db, 2)), ["near", "far"]);
+    }
+}
+
 /// A query vector its metric cannot evaluate is a domain error of the
 /// statement, by the index's path and by the exhaustive one alike, never an
 /// empty or NaN-scored answer.

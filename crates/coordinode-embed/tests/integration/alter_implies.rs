@@ -2225,6 +2225,79 @@ fn a_changed_vector_is_held_to_the_indexes_the_type_implies() {
     assert_served_by_the_graph(&mut db, &["task", "thing"]);
 }
 
+/// The first vectors of an index that declares no dimension agree with one
+/// another whichever way their nodes carry its label: tasks that would come
+/// to carry it by a change being proved, and once that is in force, a task
+/// beside a node of the label itself. A write of two dimensions is refused
+/// before it commits and nothing of it lands; the change goes in force, and
+/// the index then takes vectors of either one. Before, such a write was
+/// committed: under the change it refused the change, and after it the index
+/// went out of service.
+#[test]
+fn the_first_vectors_share_one_dimension_through_an_implication() {
+    const SOON: std::time::Duration = std::time::Duration::from_secs(10);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    for ddl in [
+        "CREATE NODE TYPE Thing WITH (title: STRING)",
+        "ALTER LABEL Thing SET SCHEMA FLEXIBLE",
+        "CREATE NODE TYPE Task WITH (title: STRING)",
+        "ALTER LABEL Task SET SCHEMA FLEXIBLE",
+        r#"CREATE VECTOR INDEX thing_emb ON :Thing(emb) OPTIONS {metric: "l2"}"#,
+    ] {
+        db.execute_cypher(ddl)
+            .unwrap_or_else(|e| panic!("{ddl}: {e}"));
+    }
+    await_vector_settled(&db, "built");
+
+    let (go, going) = std::sync::mpsc::channel::<()>();
+    *coordinode_query::index::lifecycle::AFTER_PROOF.lock() = Some(Box::new(move || {
+        going.recv_timeout(SOON).unwrap_or_default();
+    }));
+    let options = coordinode_embed::db::StatementOptions::default();
+    let run = |query: &str| db.execute_cypher_shared_with(query, None, None, &options);
+    let registry = db.vector_index_registry();
+    let two = "UNWIND [[1.0, 0.0], [1.0, 0.0, 0.0]] AS v CREATE (:Task {title: 'odd', emb: v})";
+    let altered = std::thread::scope(|scope| {
+        let altering = scope.spawn(|| run("ALTER NODE TYPE Task SET IMPLIES (Thing)"));
+        let deadline = std::time::Instant::now() + SOON;
+        while !matches!(
+            registry.held("Thing", "emb"),
+            Some(held) if matches!(held.candidate, Some((_, true)))
+        ) {
+            assert!(std::time::Instant::now() < deadline, "never prepared");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_vector_refused(run(two), "under the change");
+        go.send(()).expect("the certification is held");
+        altering.join().expect("the ALTER thread")
+    });
+    altered.expect("no stored task has a vector the index cannot take");
+    await_vector_settled(&db, "gained");
+
+    let tx = db.begin_transaction().expect("begin");
+    for statement in [
+        "CREATE (:Task {title: 'odd', emb: [1.0, 0.0, 0.0]})",
+        "CREATE (:Thing {title: 'odd', emb: [1.0, 0.0]})",
+    ] {
+        db.execute_in_transaction(tx, statement, None)
+            .unwrap_or_else(|e| panic!("{statement}: the commit judges: {e}"));
+    }
+    assert_vector_refused(db.commit_transaction(tx).map(|_| ()), "in force");
+    assert_eq!(count(&mut db, "MATCH (n) RETURN n"), 0, "nothing landed");
+
+    for statement in [
+        "CREATE (:Task {title: 'task', emb: [1.0, 0.0]})",
+        "CREATE (:Thing {title: 'thing', emb: [0.0, 1.0]})",
+    ] {
+        db.execute_cypher(statement)
+            .unwrap_or_else(|e| panic!("{statement}: {e}"));
+    }
+    await_indexed(&db, 2);
+    assert_served_by_the_graph(&mut db, &["task", "thing"]);
+}
+
 /// A vector index refusing a change ends it at once, while a text index of
 /// the same label is still being prepared for it. Before, the change waited
 /// for the text index first and heard of the refusal only after it.
