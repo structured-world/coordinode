@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 
+use coordinode_client::{CoordinodeClient, Value};
 use coordinode_integration::harness::CoordinodeProcess;
 use coordinode_integration::proto::common::{PropertyValue, property_value::Value as PvKind};
 use coordinode_integration::proto::query::{ExecuteCypherRequest, Row};
@@ -51,6 +52,16 @@ async fn cypher_q(proc: &CoordinodeProcess, query: &str) -> Vec<HashMap<String, 
                 .collect::<HashMap<_, _>>()
         })
         .collect()
+}
+
+/// The official client on `proc`, as an application holds one: its later
+/// statements see what its earlier ones did.
+async fn application(proc: &CoordinodeProcess) -> CoordinodeClient {
+    CoordinodeClient::builder(proc.endpoint())
+        .namespace(coordinode_integration::harness::NAMESPACE)
+        .build()
+        .await
+        .expect("connect the client")
 }
 
 /// Execute a write and return its receipt's commit time.
@@ -1339,40 +1350,47 @@ async fn temporal_overlaps_with_parameters() {
     server.stop().await;
 }
 
-/// Self-loop temporal edge: same node as src and tgt. Adjacency, prefix scan,
-/// and DELETE all behave correctly.
+/// A temporal relationship from a node to itself keeps each version it was
+/// given: both creates find the node, and a read lists both versions. Each
+/// statement depends on the one before, so one client runs them all.
 #[tokio::test]
 async fn temporal_self_loop() {
     let server = CoordinodeProcess::start().await;
-    cypher_q(
-        &server,
-        "CREATE EDGE TYPE FOLLOWS_SELF TEMPORAL WITH (valid_from: TIMESTAMP)",
-    )
-    .await;
-    cypher_q(&server, "CREATE (:Node {id: 'n1'})").await;
-    cypher_q(
-        &server,
-        "MATCH (a:Node {id: 'n1'}), (b:Node {id: 'n1'}) \
-         CREATE (a)-[:FOLLOWS_SELF {valid_from: 1000}]->(b)",
-    )
-    .await;
-    cypher_q(
-        &server,
-        "MATCH (a:Node {id: 'n1'}), (b:Node {id: 'n1'}) \
-         CREATE (a)-[:FOLLOWS_SELF {valid_from: 2000}]->(b)",
-    )
-    .await;
+    // The client ends before the server is stopped.
+    {
+        let mut client = application(&server).await;
+        for setup in [
+            "CREATE EDGE TYPE FOLLOWS_SELF TEMPORAL WITH (valid_from: TIMESTAMP)",
+            "CREATE (:Node {id: 'n1'})",
+        ] {
+            client.execute_cypher(setup).await.expect(setup);
+        }
+        for valid_from in [1000, 2000] {
+            let created = client
+                .execute_cypher(format!(
+                    "MATCH (a:Node {{id: 'n1'}}), (b:Node {{id: 'n1'}}) \
+                     CREATE (a)-[r:FOLLOWS_SELF {{valid_from: {valid_from}}}]->(b) \
+                     RETURN a.id AS id"
+                ))
+                .await
+                .expect("create a version");
+            assert_eq!(created.len(), 1, "version {valid_from}: the node is found");
+        }
 
-    let rows = cypher_q(
-        &server,
-        "MATCH (a:Node {id: 'n1'})-[r:FOLLOWS_SELF]->(b:Node) RETURN r.valid_from AS vf",
-    )
-    .await;
-    assert_eq!(
-        rows.len(),
-        2,
-        "self-loop temporal must enumerate both versions"
-    );
+        let rows = client
+            .execute_cypher(
+                "MATCH (a:Node {id: 'n1'})-[r:FOLLOWS_SELF]->(b:Node) \
+                 RETURN r.valid_from AS vf ORDER BY vf",
+            )
+            .await
+            .expect("read the versions");
+        let versions: Vec<_> = rows.iter().map(|row| row["vf"].clone()).collect();
+        assert_eq!(
+            versions,
+            [Value::Int(1000), Value::Int(2000)],
+            "a self-loop lists both versions"
+        );
+    }
     server.stop().await;
 }
 
