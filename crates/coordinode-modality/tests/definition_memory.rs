@@ -11,15 +11,16 @@ use coordinode_core::txn::timestamp::TimestampOracle;
 use coordinode_core::txn::write_concern::WriteConcern;
 use coordinode_modality::{LocalSchemaStore, SchemaStore as _, StoreError};
 use coordinode_storage::engine::transaction::{CommitContext, Transaction};
-use coordinode_test_fixtures::alloc_peak::{held_against, peak_and_kept_of};
+use coordinode_test_fixtures::alloc_peak::{held_against, kept_and_left_of};
 
 #[global_allocator]
 static ALLOCATOR: tracking_allocator::Allocator<std::alloc::System> =
     tracking_allocator::Allocator::system();
 
 /// What the reads around the definitions may take beside them: keys, and the
-/// conditions the transaction states.
-const AROUND: usize = 4 << 10;
+/// compressed block the store reads a flushed definition from, which for the
+/// repeated bytes used here is a small fraction of it.
+const AROUND: usize = 16 << 10;
 
 /// `name` implying `implies`.
 fn of(name: &str, implies: Vec<String>) -> LabelSchema {
@@ -125,18 +126,28 @@ fn what_the_commit_rests_on_is_paid_for_until_it_is_over() {
     let mut txn = Transaction::begin(&fx.engine, Some(&oracle), oracle.next());
     store.publish_candidate_txn(&mut txn, &task).unwrap();
     let mut stated = budget.empty_charge();
-    let (found, _, kept) =
-        peak_and_kept_of(|| store.published_implication_cycle_txn(&mut txn, &budget, &mut stated));
-    assert_eq!(found.unwrap(), None);
+    let (paid, held, left) = kept_and_left_of(
+        || {
+            let mut txn = txn;
+            let found = store.published_implication_cycle_txn(&mut txn, &budget, &mut stated);
+            assert_eq!(found.unwrap(), None);
+            txn
+        },
+        |txn| {
+            let paid = budget.memory_used();
+            drop(txn);
+            paid
+        },
+    );
+    // What the store keeps of its reads outlives the transaction.
+    let kept = held - left;
     assert!(kept > NAMES * 8, "{kept} bytes hold no condition per label");
     // Once in the transaction, once more in the table of attempts in flight
     // while it commits.
-    let paid = budget.memory_used();
     assert!(
         2 * kept as u64 <= paid,
         "{kept} bytes kept by the transaction, {paid} paid for"
     );
-    drop(txn);
     drop(stated);
     assert_eq!(budget.memory_used(), 0, "all of it is given back");
 
@@ -144,21 +155,28 @@ fn what_the_commit_rests_on_is_paid_for_until_it_is_over() {
     let mut txn = Transaction::begin(&fx.engine, Some(&oracle), oracle.next());
     store.publish_candidate_txn(&mut txn, &task).unwrap();
     let mut stated = budget.empty_charge();
-    let (committed, _, left) = peak_and_kept_of(|| {
-        let found = store.published_implication_cycle_txn(&mut txn, &budget, &mut stated);
-        assert_eq!(found.unwrap(), None);
-        let committed = txn.commit(&CommitContext {
-            write_concern: &WriteConcern::majority(),
-            pipeline: None,
-            id_gen: None,
-        });
-        drop(txn);
-        committed.map(drop)
-    });
+    let (committed, held, left) = kept_and_left_of(
+        || {
+            let mut txn = txn;
+            let found = store.published_implication_cycle_txn(&mut txn, &budget, &mut stated);
+            assert_eq!(found.unwrap(), None);
+            txn
+        },
+        |mut txn| {
+            let committed = txn.commit(&CommitContext {
+                write_concern: &WriteConcern::majority(),
+                pipeline: None,
+                id_gen: None,
+            });
+            drop(txn);
+            committed.map(drop)
+        },
+    );
     committed.unwrap();
+    let ended = held.saturating_sub(left);
     assert!(
-        left < kept / 2,
-        "{left} bytes outlive the commit, the conditions took {kept}"
+        ended > kept / 2,
+        "{ended} bytes ended with the commit, the conditions took {kept}"
     );
     drop(stated);
     assert_eq!(budget.memory_used(), 0, "all of it is given back");

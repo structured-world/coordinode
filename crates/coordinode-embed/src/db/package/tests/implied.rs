@@ -10,8 +10,8 @@ use coordinode_core::schema::definition::{
     encode_label_schema_key,
 };
 use coordinode_core::schema::label_id::{
-    IMPLIED_BY_KEY_PREFIX, ImplicationState, LabelId, decode_implied_by_key, implied_by_prefix,
-    label_id_key,
+    IMPLIED_BY_KEY_PREFIX, ImplicationState, LABEL_ID_KEY_PREFIX, LabelId, decode_implied_by_key,
+    implied_by_prefix, label_id_key,
 };
 use coordinode_core::txn::invariant::{ClaimPredicate, ClaimScope};
 use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
@@ -308,6 +308,19 @@ fn implications_still_being_proved_close_no_cycle() {
     assert!(refused.is_err(), "both published: {refused:?}");
     assert_recorded_as_defined(&db, "one of the two");
 
+    let refused_as_cycle = |child: &str, parent: &str| {
+        let pending = recorded(&db);
+        let closes = publish(&db, vec![implying(child, parent)]);
+        assert!(
+            matches!(&closes, Err(DatabaseError::CatalogRefused(why))
+                if why.contains("implies itself")),
+            "{child} to {parent}: {closes:?}"
+        );
+        assert_eq!(recorded(&db), pending, "{child} to {parent}");
+    };
+    // Before `Issue` has a change of its own pending, which would refuse any
+    // other of it first.
+    refused_as_cycle("Issue", "Draft");
     let two = publish(&db, vec![implying("Issue", "Story")]).expect("a chain is no cycle");
     let pending = recorded(&db);
     assert_eq!(pending.len(), 2);
@@ -317,15 +330,7 @@ fn implications_still_being_proved_close_no_cycle() {
             .all(|state| matches!(state, ImplicationState::Candidate(_))),
         "{pending:?}"
     );
-    for (child, parent) in [("Issue", "Draft"), ("Story", "Draft")] {
-        let closes = publish(&db, vec![implying(child, parent)]);
-        assert!(
-            matches!(&closes, Err(DatabaseError::CatalogRefused(why))
-                if why.contains("implies itself")),
-            "{child} to {parent}: {closes:?}"
-        );
-        assert_eq!(recorded(&db), pending, "{child} to {parent}");
-    }
+    refused_as_cycle("Story", "Draft");
 
     let operation = one.report.objects[0].operation.expect("certified");
     assert!(db.cancel_index_build(operation).expect("cancel"));
@@ -828,10 +833,11 @@ fn assert_beside(what: &str, work: &CatalogWork, unrelated: &[(String, LabelId)]
             looked_up.map(|key| String::from_utf8_lossy(key))
         );
         for record in keys.into_iter().chain(beginnings) {
-            let through = work
-                .scans
-                .iter()
-                .find(|(prefix, _)| record.starts_with(prefix) || prefix.starts_with(&record));
+            let through = work.scans.iter().find(|(prefix, given)| {
+                // Allocating an identity reads the newest one, whoever has it.
+                let newest_identity = prefix == LABEL_ID_KEY_PREFIX && *given <= 1;
+                !newest_identity && (record.starts_with(prefix) || prefix.starts_with(&record))
+            });
             assert!(
                 through.is_none(),
                 "{what}: scanned over {name} by {:?}",

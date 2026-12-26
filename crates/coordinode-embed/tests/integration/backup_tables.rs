@@ -385,7 +385,10 @@ fn a_table_being_created_is_no_one_elses() {
         .execute_in_transaction(second, CREATE, None)
         .expect_err("the name is taken for as long as the first is undecided");
     assert!(
-        matches!(refused.storage_cause(), Some(StorageError::Conflict)),
+        matches!(
+            refused,
+            coordinode_embed::DatabaseError::TransactionConflict { .. }
+        ),
         "{refused:?}"
     );
     // The statement's failure ended the transaction; nothing to roll back.

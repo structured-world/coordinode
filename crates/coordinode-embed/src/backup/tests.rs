@@ -2955,7 +2955,8 @@ fn a_type_declared_while_a_load_rebinds_its_label_keeps_its_implication() {
 
     let dir = tempfile::tempdir().unwrap();
     let mut db = Database::open(dir.path()).unwrap();
-    db.execute_cypher("CREATE NODE TYPE Own IMPLIES (Thing) WITH (title: STRING)")
+    // Fits the definition refused at the end, which only `Child` does not.
+    db.execute_cypher("CREATE NODE TYPE Own IMPLIES (Thing) WITH (title: STRING, note: INT)")
         .unwrap();
     let id = |db: &Database, name: &str| {
         LocalSchemaStore::new(db.engine())

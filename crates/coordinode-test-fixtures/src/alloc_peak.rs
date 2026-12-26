@@ -227,6 +227,37 @@ pub fn peak_and_kept_of<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
     (value, PEAK.load(Ordering::Relaxed).cast_unsigned(), kept)
 }
 
+/// What `then` returns, handed what `work` made, with the bytes of `work`'s
+/// allocations held once it returned and those of them still held once `then`
+/// did: whether what the one took ends with the other. What `then` allocates
+/// itself is not counted.
+///
+/// Like [`peak_of`], a test using it runs alone in its process.
+///
+/// # Panics
+///
+/// No allocation group can be registered.
+#[allow(clippy::expect_used)]
+pub fn kept_and_left_of<T, U>(
+    work: impl FnOnce() -> T,
+    then: impl FnOnce(T) -> U,
+) -> (U, usize, usize) {
+    install();
+    let mut token = AllocationGroupToken::register().expect("an allocation group");
+    LIVE.store(0, Ordering::Relaxed);
+    COUNTED.store(token.id().as_usize().get(), Ordering::Relaxed);
+    let held = || LIVE.load(Ordering::Relaxed).max(0).cast_unsigned();
+    let made = {
+        let _counted = token.enter();
+        work()
+    };
+    let kept = held();
+    let value = then(made);
+    let left = held();
+    COUNTED.store(0, Ordering::Relaxed);
+    (value, kept, left)
+}
+
 /// What work held beyond its reservation over its whole run, by
 /// [`held_against`].
 #[derive(Debug, Clone, PartialEq, Eq)]

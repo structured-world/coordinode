@@ -120,6 +120,21 @@ fn an_early_unreserved_transient_is_caught_behind_a_larger_kept_tail() {
     assert_eq!((over, reserved), (MIB, 0));
 }
 
+/// Of what the work made, the part given back afterwards is told from the part
+/// left, and nothing the later step allocates itself is taken for either.
+#[test]
+fn what_is_left_of_the_work_is_told_from_what_came_after_it() {
+    let (after, kept, left) = kept_and_left_of(
+        || (vec![1u8; MIB], vec![2u8; 2 * MIB]),
+        |(given_back, left)| {
+            drop(given_back);
+            (left, vec![3u8; 8 * MIB])
+        },
+    );
+    std::hint::black_box(&after);
+    assert_eq!((kept, left), (3 * MIB, 2 * MIB));
+}
+
 /// A transient the rayon pool holds for the work counts like the calling
 /// thread's own.
 #[test]
