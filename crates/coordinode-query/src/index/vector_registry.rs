@@ -99,9 +99,17 @@ pub(crate) struct Serving {
     /// when the index's policy lets a read take whatever the graph holds, so
     /// a filling under way is no reason to judge it again.
     filled: Option<Option<u64>>,
+    /// The signal of `graph`, or of the one registered in its place next.
+    health: Option<Arc<HealthSignal>>,
 }
 
 impl Serving {
+    /// The state of the graph now. Taken before a search of it, its watermark
+    /// is of writes that search meets.
+    pub(crate) fn health(&self) -> Option<IndexHealthState> {
+        self.health.as_ref().map(|signal| signal.snapshot())
+    }
+
     /// Whether the graph's order is that of `function`, so the first hits of
     /// a search are the first of a ranking by it. Asked of the graph itself:
     /// the definition under its name may be a later one's. `None` without a
@@ -888,14 +896,15 @@ impl VectorIndexRegistry {
 
         let key = (def.label.clone(), def.property().to_string());
         self.forget_selection(&key);
-        self.sharded
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.clone(), ShardedLayout { shards, router });
+        // The signal first, as in `register_for_build`.
         self.health
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key.clone(), HealthSignal::new_ready());
+        self.sharded
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), ShardedLayout { shards, router });
         self.definitions
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1042,14 +1051,15 @@ impl VectorIndexRegistry {
         hnsw.set_retired_bytes_budget(self.retired_bytes_budget());
         let key = (def.label.clone(), def.property().to_string());
         self.forget_selection(&key);
-        self.indexes
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.clone(), Arc::new(RwLock::new(hnsw)));
+        // The signal first, as in `register_for_build`.
         self.health
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key.clone(), HealthSignal::new_ready());
+        self.indexes
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), Arc::new(RwLock::new(hnsw)));
         self.definitions
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1116,9 +1126,18 @@ impl VectorIndexRegistry {
                 .get(&key)
                 .and_then(|layout| layout.shards.first().cloned())
         });
+        // After the graph: an index is registered with its signal first, so
+        // the signal found is never of a graph before this one.
+        let health = self
+            .health
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned();
         Serving {
             graph,
             filled: (!partial).then(|| self.filled_at(&key)),
+            health,
         }
     }
 

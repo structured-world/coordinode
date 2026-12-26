@@ -76,6 +76,7 @@ fn make_test_ctx<'a>(
         vector_consistency: coordinode_core::graph::types::VectorConsistencyMode::default(),
         vector_overfetch_factor: 1.2,
         vector_mvcc_stats: None,
+        vector_index_health: None,
         proposal_pipeline: None,
         actor: None,
         proposal_id_gen: None,

@@ -1664,6 +1664,9 @@ pub struct ExecutionContext<'a> {
     pub vector_overfetch_factor: f64,
     /// Statistics from the last vector MVCC operation (for EXPLAIN output).
     pub vector_mvcc_stats: Option<VectorMvccStats>,
+    /// The state of the vector index that gave the statement its last
+    /// ranking, as that search met it; `None` while no index gave one.
+    pub vector_index_health: Option<coordinode_vector::health::IndexHealthState>,
     /// Raft proposal pipeline for durable mutation application.
     ///
     /// When set, `mvcc_flush()` sends validated mutations through the
@@ -11555,8 +11558,12 @@ fn execute_hnsw_scan(
         index_name,
     };
     let field = ctx.interner.lookup(property);
-    let Some((mut candidates, written, mut held)) =
-        view_candidates(&search, field, judged, wait, ctx)?
+    let Some(ViewCandidates {
+        found: mut candidates,
+        written,
+        mut held,
+        health,
+    }) = view_candidates(&search, field, judged, wait, ctx)?
     else {
         // Index disappeared between planning and execution (concurrent
         // DROP), was replaced by one of another metric, or does not hold
@@ -11618,6 +11625,7 @@ fn execute_hnsw_scan(
     rows_charge.keep_until_query_ends();
     // The records the rows were built from go now, with their charge.
     drop(held);
+    ctx.vector_index_health = health;
     #[cfg(any(test, feature = "test-hooks"))]
     INDEX_ANSWER.set(Some(from_index));
     Ok(Some(results))
@@ -11680,8 +11688,12 @@ fn judge_index(
 
 /// What a search of an index found, as the index is once it is over.
 enum Searched {
-    /// The nearest, by the index that was judged.
-    Hits(Vec<coordinode_vector::hnsw::SearchResult>),
+    /// The nearest, by the index that was judged, and its state before the
+    /// search: what it reached meanwhile the search may have missed.
+    Hits(
+        Vec<coordinode_vector::hnsw::SearchResult>,
+        Option<coordinode_vector::health::IndexHealthState>,
+    ),
     /// There is no such index, or it does not answer the reader.
     Absent,
     /// The index was filled again, or replaced, since it was judged: what was
@@ -11690,10 +11702,11 @@ enum Searched {
 }
 
 impl Searched {
-    /// The outcome of a search of `index`, `judged` before it and metered by
-    /// `work`. What the search failed with is the statement's failure only
-    /// while the index is the one judged: another metric may refuse a query
-    /// this one takes. A stop of the budget is the statement's in any case.
+    /// The outcome of a search of `index`, `judged` before it, in the state
+    /// `health` then, and metered by `work`. What the search failed with is
+    /// the statement's failure only while the index is the one judged:
+    /// another metric may refuse a query this one takes. A stop of the budget
+    /// is the statement's in any case.
     ///
     /// # Errors
     ///
@@ -11701,7 +11714,10 @@ impl Searched {
     fn of(
         registry: &crate::index::VectorIndexRegistry,
         index: (&str, &str),
-        judged: &crate::index::vector_registry::Serving,
+        (judged, health): (
+            &crate::index::vector_registry::Serving,
+            Option<coordinode_vector::health::IndexHealthState>,
+        ),
         found: Result<
             Option<Vec<coordinode_vector::hnsw::SearchResult>>,
             coordinode_vector::hnsw::SearchError<coordinode_core::budget::BudgetStop>,
@@ -11718,7 +11734,7 @@ impl Searched {
                 return Ok(Self::Replaced);
             }
         }
-        Ok(found?.map_or(Self::Absent, Self::Hits))
+        Ok(found?.map_or(Self::Absent, |hits| Self::Hits(hits, health)))
     }
 }
 
@@ -11731,13 +11747,24 @@ impl IndexSearch<'_> {
     }
 }
 
-/// The nodes the search ranks, as one state of this statement's view has
-/// them: those the index finds nearest that the view leaves to it, at least
-/// `k` of them while it holds as many, with every one as near as the k-th;
-/// then those carrying the label and a vector in `field` that the view
-/// answers for itself, every such node of the shard when which those are is
-/// not known; and the charge paying for all of them. `None` when the index
-/// cannot answer this statement.
+/// What [`view_candidates`] found.
+struct ViewCandidates<'b> {
+    /// Those the index finds nearest that the view leaves to it, at least `k`
+    /// of them while it holds as many, with every one as near as the k-th.
+    found: NodeRecords,
+    /// Those carrying the label and a vector that the view answers for
+    /// itself, every such node of the shard when which those are is not known.
+    written: NodeRecords,
+    /// Pays for all of them.
+    held: coordinode_core::budget::MemoryCharge<'b>,
+    /// The state of the index before the search `found` is of; `None` when
+    /// every node was read from the store.
+    health: Option<coordinode_vector::health::IndexHealthState>,
+}
+
+/// The nodes the search ranks, those with a vector in `field`, as one state
+/// of this statement's view has them. `None` when the index cannot answer
+/// this statement.
 ///
 /// The index was found ready after `judged` was taken. It follows commits
 /// while it is searched, so the nodes its hits do not count for are gathered
@@ -11750,14 +11777,7 @@ fn view_candidates<'b>(
     mut judged: crate::index::vector_registry::Serving,
     mut wait: IndexReadWait<'b>,
     ctx: &mut ExecutionContext<'_>,
-) -> Result<
-    Option<(
-        NodeRecords,
-        NodeRecords,
-        coordinode_core::budget::MemoryCharge<'b>,
-    )>,
-    ExecutionError,
-> {
+) -> Result<Option<ViewCandidates<'b>>, ExecutionError> {
     let budget = wait.budget;
     let registry = search.indexes.registry;
     let index = (search.label, search.property);
@@ -11784,15 +11804,16 @@ fn view_candidates<'b>(
             IndexDelta::Unknown => 0,
         };
         want = least.max(want);
-        let hits = if view.delta == IndexDelta::Unknown {
-            Vec::new()
+        let (hits, health) = if view.delta == IndexDelta::Unknown {
+            (Vec::new(), None)
         } else {
             let mut work = coordinode_core::budget::BatchedWork::new(budget);
+            let health = judged.health();
             let found = registry.search(index, search.reader, search.query, want, &mut work);
-            match Searched::of(registry, index, &judged, found, work)? {
-                Searched::Hits(hits) => {
+            match Searched::of(registry, index, (&judged, health), found, work)? {
+                Searched::Hits(hits, health) => {
                     view.after_search(ctx)?;
-                    hits
+                    (hits, health)
                 }
                 Searched::Absent => return Ok(None),
                 Searched::Replaced => {
@@ -11846,8 +11867,13 @@ fn view_candidates<'b>(
             // The found records are the candidates now.
             held.grow(list_bytes::<(u64, NodeRecord)>(found.len()))?;
             let found = found.into_iter();
-            let candidates = found.map(|(id, _, record)| (id, record)).collect();
-            return Ok(Some((candidates, written, held)));
+            return Ok(Some(ViewCandidates {
+                found: found.map(|(id, _, record)| (id, record)).collect(),
+                written,
+                held,
+                // Nothing of the search is left once every node is the view's.
+                health: health.filter(|_| view.delta != IndexDelta::Unknown),
+            }));
         }
         want = want.checked_mul(2).ok_or_else(|| search.too_large())?;
     }
@@ -14692,7 +14718,7 @@ impl VectorRanking<'_> {
         let budget = Arc::clone(&ctx.budget);
         let mut wait = IndexReadWait::new(indexes.build_wait, &budget);
         gate_vector_index_read(indexes, label, property, reader, &mut wait)?;
-        let hits = loop {
+        let (hits, health) = loop {
             view.before_search(indexes.registry, ctx)?;
             let IndexDelta::Nodes(superseded) = &view.delta else {
                 return Ok(None);
@@ -14716,7 +14742,7 @@ impl VectorRanking<'_> {
             let among = self.filtered.then_some(&row_by_id);
             let search = (index, reader, &judged);
             match index_hits(indexes.registry, search, &query, overfetch, among, ctx)? {
-                Searched::Hits(hits) => break hits,
+                Searched::Hits(hits, health) => break (hits, health),
                 Searched::Absent => return Ok(None),
                 Searched::Replaced => {
                     let again = judge_index(indexes, index, reader, self.function, &mut wait)?;
@@ -14757,6 +14783,7 @@ impl VectorRanking<'_> {
         if scored.len() < needed {
             return Ok(None);
         }
+        ctx.vector_index_health = health;
         Ok(Some(best_rows(
             scored,
             self.function,
@@ -14811,6 +14838,7 @@ fn index_hits(
     ctx: &ExecutionContext<'_>,
 ) -> Result<Searched, ExecutionError> {
     let mut search = coordinode_core::budget::BatchedWork::new(&ctx.budget);
+    let health = judged.health();
     let found = match among {
         // Any other node leads the traversal on but is never a hit, so the
         // search ends with as many hits as it asked for whenever the index
@@ -14824,7 +14852,7 @@ fn index_hits(
             registry.search_with_loader(index, reader, query, count, ctx.vector_loader, &mut search)
         }
     };
-    Searched::of(registry, index, judged, found, search)
+    Searched::of(registry, index, (judged, health), found, search)
 }
 
 /// The rows of the index's `hits`, each with its node, and those of the nodes

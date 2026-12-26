@@ -208,15 +208,14 @@ impl query::vector_service_server::VectorService for VectorServiceImpl {
         params.insert("qv".to_string(), Value::Vector(query_vector.values.clone()));
 
         // Shared read access: vector search is read-only and benefits
-        // from running in parallel with other queries. Read the serving
-        // index's health under the same lock so the watermark reported is
-        // consistent with the snapshot the query ran against. The registry
-        // keys on the raw (unescaped) label/property.
+        // from running in parallel with other queries. The health reported is
+        // what the search itself met: the index of that name now may be
+        // another one, further on, or one that had no part in the answer.
         let (rows, versions, index_health) = super::blocking(|| {
             let db = database.read();
             // A statement's failure: a query vector the metric cannot
             // evaluate is the caller's, answered INVALID_ARGUMENT.
-            let (result, hold) =
+            let (result, mut hold) =
                 super::graph::read_held(&db, actor, &cypher, params).map_err(db_error_to_status)?;
             // Each node's version as the search saw it.
             let versions = super::graph::versions_held(
@@ -224,10 +223,7 @@ impl query::vector_service_server::VectorService for VectorServiceImpl {
                 &hold,
                 result.rows.iter().filter_map(super::graph::node_of),
             )?;
-            let health = db
-                .vector_index_registry()
-                .health_snapshot(&req.label, &req.property)
-                .map(index_health_to_proto);
+            let health = hold.take_vector_index_health().map(index_health_to_proto);
             Ok::<_, Status>((result.rows, versions, health))
         })?;
 

@@ -62,6 +62,7 @@ impl CypherResult {
 #[derive(Default)]
 pub struct ReadHold {
     pin: Option<coordinode_storage::engine::coordinator::SnapshotPin>,
+    vector_index_health: Option<coordinode_vector::health::IndexHealthState>,
 }
 
 impl ReadHold {
@@ -69,6 +70,17 @@ impl ReadHold {
     /// effects of seqnos strictly below it); `None` when it read none.
     pub fn snapshot(&self) -> Option<u64> {
         self.pin.as_ref().map(|pin| pin.seqno())
+    }
+
+    /// The state of the vector index that ranked the statement's answer, as
+    /// it was when its graph was searched: every write at or below its
+    /// watermark was in that graph. Of several rankings in one statement, the
+    /// last an index answered. `None` when none did (the nodes were ranked
+    /// one by one, though an index may stand on the property), or once taken.
+    pub fn take_vector_index_health(
+        &mut self,
+    ) -> Option<coordinode_vector::health::IndexHealthState> {
+        self.vector_index_health.take()
     }
 }
 
@@ -5112,7 +5124,7 @@ impl Database {
         mut txn_mode: TxnMode,
         unseen: Option<(coordinode_core::graph::node::NodeId, u64)>,
         scan_paging: &mut Option<ScanPaging>,
-        read_hold: Option<&mut ReadHold>,
+        mut read_hold: Option<&mut ReadHold>,
     ) -> Result<ControlFlow<Attempt, RunAgain>, DatabaseError> {
         let &StatementRun { plan, session, .. } = run;
         // A first step stops before a read of history: its rest waits.
@@ -5145,7 +5157,7 @@ impl Database {
         }
         // Held to the end of the statement, or by the caller that asked
         // for it, which keeps it at least that long.
-        let retention_hold = match read_hold {
+        let retention_hold = match read_hold.as_deref_mut() {
             Some(hold) => {
                 hold.pin = retention_pin;
                 None
@@ -5263,6 +5275,7 @@ impl Database {
             vector_consistency: plan.vector_consistency,
             vector_overfetch_factor: 1.2,
             vector_mvcc_stats: None,
+            vector_index_health: None,
             // The injected pipeline (Raft in cluster mode), NOT a local
             // engine-applying one. Writing past it breaks replication.
             proposal_pipeline: Some(self.pipeline.as_ref()),
@@ -5412,6 +5425,10 @@ impl Database {
         // non-paged execution; the cursor path reads this to build the next
         // page's resume token.
         *scan_paging = ctx.scan_paging.clone();
+        // Of this attempt, whose answer is the statement's.
+        if let Some(hold) = read_hold {
+            hold.vector_index_health = ctx.vector_index_health.take();
+        }
         drop(ctx);
         // Held to here: the statement's whole read.
         drop(retention_hold);

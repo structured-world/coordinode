@@ -231,6 +231,7 @@ fn attempt(
         vector_consistency: plan.vector_consistency,
         vector_overfetch_factor: 1.2,
         vector_mvcc_stats: None,
+        vector_index_health: None,
         proposal_pipeline: log.map(|(pipeline, _)| pipeline),
         actor: build.issuer,
         proposal_id_gen: log.map(|(_, ids)| ids),
