@@ -2,6 +2,23 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.21.0 - 2026-12-26
+
+### Fixed
+
+- *(query)* let a rebuild wait for a commit it meets
+- *(vector)* claim freshness only for what the index holds
+- *(query)* read back the rows of a table made in the same transaction
+- *(schema)* let a transaction see its own declarations
+- *(schema)* keep implications whole across drops and loads
+- *(schema)* find implying types by a reverse index
+
+### Testing
+
+- *(query)* rebuild an index beside a catalog commit
+- *(vector)* the watermark covers only what the index holds
+- *(query)* hold the catalog view of the reverse carriers
+
 ## v0.20.0 - 2026-12-26
 
 ### Fixed

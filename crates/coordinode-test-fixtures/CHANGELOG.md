@@ -2,6 +2,12 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.21.0 - 2026-12-26
+
+### Testing
+
+- *(schema)* state what each refusal comes from
+
 ## v0.20.0 - 2026-12-26
 
 ### Fixed

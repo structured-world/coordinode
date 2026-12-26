@@ -2,6 +2,30 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.21.0 - 2026-12-26
+
+### Fixed
+
+- *(vector)* claim freshness only for what the index holds
+- *(query)* read back the rows of a table made in the same transaction
+- *(restore)* pay for the labels a batch depends on
+- *(restore)* pay for the implications a cycle check reads
+- *(restore)* hold a loaded type to what its label became
+- *(storage)* remove the rows a cut short table drop left
+- *(schema)* keep implications whole across drops and loads
+- *(schema)* find implying types by a reverse index
+
+### Testing
+
+- *(vector)* the watermark covers only what the index holds
+- *(embed)* wait for a whole vector graph, not an empty delta
+- *(schema)* state what each refusal comes from
+- *(schema)* measure the check of a published cycle
+- *(embed)* tell a replacement's row from the old table's
+- *(embed)* drop a table beside what a replacement left
+- *(embed)* count catalog keys by the whole name
+- *(embed)* define a type beside a sibling put in force
+
 ## v0.20.0 - 2026-12-26
 
 ### Documentation
