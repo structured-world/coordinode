@@ -982,27 +982,7 @@ impl Worker {
                     rebuild = true;
                     continue;
                 }
-                // Once per certification: one the index refused reads the
-                // nodes no more, and a later one of the same carriers, for
-                // which they may have been put right, reads them again.
-                let certified = self.registry.certified_at((&def.label, property), revision);
-                let followed = certified.map(|c| c.operation) == operation
-                    && held.candidate.is_some_and(|(followed, prepared)| {
-                        followed == candidate
-                            && (prepared || certified.is_some_and(|c| c.refused.is_some()))
-                    });
-                if !followed
-                    && let Prepared::Refused(revision, refused) =
-                        self.prepare(def, revision, (&in_force, &candidate), operation)?
-                    && !self
-                        .registry
-                        .refuse_change((&def.label, property), revision, refused)
-                {
-                    return Err(FollowError::Refused(format!(
-                        "index :{}({property}): {refused}",
-                        def.label
-                    )));
-                }
+                self.follow_candidate(def, (&held, revision), (&in_force, &candidate), operation)?;
                 continue;
             }
             match held.candidate {
@@ -1067,6 +1047,50 @@ impl Worker {
             stale: rebuild,
             followed: Followed { through, carriers },
         })
+    }
+
+    /// Have the index of `def`, which holds the carriers in force and whose
+    /// record is `held` at `revision`, keep those of a change being certified
+    /// beside them. `operation` is the certification proving the change, if
+    /// one does.
+    ///
+    /// Once per certification: one the index refused reads the nodes no more,
+    /// and a later one of the same carriers, for which they may have been put
+    /// right, reads them again.
+    ///
+    /// # Errors
+    ///
+    /// The store was not read, or the index refused a vector and there was no
+    /// certification left to answer with it.
+    fn follow_candidate(
+        &self,
+        def: &IndexDefinition,
+        (held, revision): (&Held, u64),
+        (in_force, candidate): (&Option<LabelCarriers>, &Option<LabelCarriers>),
+        operation: Option<GenerationId>,
+    ) -> Result<(), FollowError> {
+        let index = (def.label.as_str(), def.property());
+        let certified = self.registry.certified_at(index, revision);
+        let followed = certified.map(|c| c.operation) == operation
+            && held.candidate.as_ref().is_some_and(|(followed, prepared)| {
+                followed == candidate
+                    && (*prepared || certified.is_some_and(|c| c.refused.is_some()))
+            });
+        if followed {
+            return Ok(());
+        }
+        let Prepared::Refused(revision, refused) =
+            self.prepare(def, revision, (in_force, candidate), operation)?
+        else {
+            return Ok(());
+        };
+        if self.registry.refuse_change(index, revision, refused) {
+            return Ok(());
+        }
+        Err(FollowError::Refused(format!(
+            "index :{}({}): {refused}",
+            index.0, index.1
+        )))
     }
 
     /// Insert every stored member of `def`'s label only the candidate
