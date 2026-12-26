@@ -1086,6 +1086,29 @@ fn a_published_definition_agrees_with_the_types_implying_it() {
         matches!(agrees(0, &BTreeMap::new()), Verdict::Contradicts(why) if why.contains("Task")),
         "dropped from under it"
     );
+    // Of two revisions one attempt publishes, the one it leaves is judged.
+    let mut fitting = LabelSchema::new_node_id("Thing");
+    fitting.schema_revision = revision + 1;
+    points.extend(staged(&fitting));
+    let pointer = |revision| {
+        let binding = coordinode_core::schema::label_id::LabelBinding {
+            id: bind(&engine, "Thing"),
+            revision,
+            state: coordinode_core::schema::label_id::BindingState::Declared,
+        };
+        (
+            (
+                Partition::Schema,
+                coordinode_core::schema::definition::encode_label_current_revision_key("Thing"),
+            ),
+            Some(binding.encode().to_vec()),
+        )
+    };
+    points.extend([pointer(revision + 1)]);
+    assert_eq!(agrees(revision, &points), Verdict::Holds, "replaced");
+    assert_eq!(agrees(revision + 1, &points), Verdict::Holds);
+    points.extend([pointer(revision)]);
+    assert!(matches!(agrees(revision, &points), Verdict::Contradicts(_)));
     points.insert((Partition::Schema, record.clone()), None);
     assert_eq!(agrees(revision, &points), Verdict::Holds, "implied no more");
     assert_eq!(

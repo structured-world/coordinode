@@ -758,6 +758,30 @@ impl LabelSchema {
         implications
     }
 
+    /// Every label of [`Self::implications`] with when it is implied: `None`
+    /// for whatever becomes of the candidate, else the operation proving it
+    /// and whether the implication starts (`true`) or ends (`false`) with it.
+    pub fn implications_by_outcome(
+        &self,
+    ) -> impl Iterator<Item = (&str, Option<(crate::index::identity::GenerationId, bool)>)> {
+        let change = self
+            .candidate
+            .as_ref()
+            .and_then(|c| Some((c.operation, c.implies.as_ref()?)));
+        let in_force = self.implies.iter().map(move |label| {
+            let ends = change
+                .filter(|(_, next)| !next.contains(label))
+                .map(|(operation, _)| (operation, false));
+            (label.as_str(), ends)
+        });
+        let starting = change.into_iter().flat_map(|(operation, next)| {
+            next.iter()
+                .filter(|label| !self.implies.contains(label))
+                .map(move |label| (label.as_str(), Some((operation, true))))
+        });
+        in_force.chain(starting)
+    }
+
     /// This definition as it would be with its candidate in force: what a
     /// write must also satisfy while the candidate is proved. `None` without
     /// a candidate.

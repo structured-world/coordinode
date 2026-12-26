@@ -6366,6 +6366,9 @@ impl Database {
             Err(CommitError::DefinitionChanged { edge_type }) => {
                 Err(RestoreError::definition_changed(&edge_type))
             }
+            Err(CommitError::ImplicationContradicted { label, reason }) => {
+                Err(RestoreError::implication_contradicted(&label, &reason))
+            }
             Err(e) => Err(RestoreError::Storage(e.to_string())),
         }
     }

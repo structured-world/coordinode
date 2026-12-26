@@ -2650,8 +2650,268 @@ fn a_binary_load_interrupted_after_an_implying_type_keeps_its_implication() {
         .unwrap();
 }
 
+/// The definitions of `db`, none of which disagrees with one it implies.
+fn agreeing_schemas(
+    db: &Database,
+    when: &str,
+) -> std::collections::BTreeMap<String, coordinode_core::schema::definition::LabelSchema> {
+    let schemas: std::collections::BTreeMap<_, _> = db
+        .label_schemas()
+        .unwrap()
+        .into_iter()
+        .map(|schema| (schema.name.clone(), schema))
+        .collect();
+    for child in schemas.values() {
+        for parent in schemas.values() {
+            let conflict =
+                coordinode_core::schema::labels::direct_implication_conflict(child, parent);
+            assert_eq!(conflict, None, "{when}");
+        }
+    }
+    schemas
+}
+
+/// Ordinary DDL giving a label the dump already made current a property the
+/// type implying it lacks, between the batches of a binary load: the batch
+/// bringing the type is refused, so the two are never in force together, the
+/// load stays recorded and completes when rerun. A property the type has, and
+/// any change of a label no type implies, stop nothing.
+/// Bug prevented: the batch wrote the type and its reverse record without
+/// asking what the label had become since the first batch.
+#[test]
+fn a_binary_load_publishes_no_type_the_label_it_implies_outgrew() {
+    binary_load_over_a_changed_label("due", false, Some("due"));
+    binary_load_over_a_changed_label("note", false, None);
+}
+
+/// The same where the label comes to imply the type, each agreeing with the
+/// other: the batch bringing the type is refused, and closes no cycle.
+/// Bug prevented: asked only whether the two agree, the batch closed it.
+#[test]
+fn a_binary_load_closes_no_cycle_with_a_label_changed_meanwhile() {
+    binary_load_over_a_changed_label("note", true, Some("implies itself"));
+}
+
+/// Load a binary dump of `Thing` and of `Task` implying it in two batches,
+/// `Thing` gaining the property `gained` between them, and implying `Task`
+/// when `implies`. Refused, `refused_for` is in what the refusal says.
+fn binary_load_over_a_changed_label(gained: &str, implies: bool, refused_for: Option<&str>) {
+    use crate::{Intent, LabelDeclaration, SchemaPackage};
+    use coordinode_core::schema::definition::{
+        EDGE_TYPE_NAME_KEY_PREFIX, LabelSchema, PlacementPolicy, PropertyDef, PropertyType,
+        encode_label_current_revision_key, encode_label_schema_key,
+    };
+    use coordinode_core::schema::label_id::{BindingState, LabelBinding, LabelId, label_id_key};
+
+    let of = |name: &str, properties: &[&str], implies: &[&str]| {
+        let mut schema = LabelSchema::new(name, PlacementPolicy::NodeId);
+        for property in properties {
+            schema.add_property(PropertyDef::new(*property, PropertyType::String));
+        }
+        schema.set_implies(implies.iter().map(ToString::to_string).collect());
+        schema
+    };
+    // The identity's name, the body, and the pointer making it current.
+    let records = |schema: &LabelSchema, raw| {
+        let id = LabelId::new(raw).unwrap();
+        let binding = LabelBinding {
+            id,
+            revision: schema.schema_revision,
+            state: BindingState::Declared,
+        };
+        [
+            (label_id_key(id).to_vec(), schema.name.clone().into_bytes()),
+            (
+                encode_label_schema_key(id, schema.schema_revision),
+                schema.to_msgpack().unwrap(),
+            ),
+            (
+                encode_label_current_revision_key(&schema.name),
+                binding.encode().to_vec(),
+            ),
+        ]
+    };
+    let first: Vec<_> = records(&of("Thing", &["title"], &[]), 80)
+        .into_iter()
+        .chain(records(&of("Free", &["title"], &[]), 90))
+        .collect();
+    let between = (first.len()..restore::BATCH_RECORDS).map(|n| {
+        let name = [EDGE_TYPE_NAME_KEY_PREFIX, format!("T{n}").as_bytes()].concat();
+        (name, Vec::new())
+    });
+    let task = records(&of("Task", &["title", "note"], &["Thing"]), 70);
+    let task_begins = task[0].0.clone();
+    let entries: Vec<_> = first
+        .clone()
+        .into_iter()
+        .chain(between)
+        .chain(task)
+        .map(|(key, value)| export::BackupEntry::Schema { key, value })
+        .collect();
+    let empty = tempfile::tempdir().unwrap();
+    let mut input = dump(&Database::open(empty.path()).unwrap(), BackupFormat::Binary);
+    input.extend(encode_dump(&entries));
+
+    let fits = refused_for.is_none();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let changed = std::cell::RefCell::new(None);
+    let loaded = db.restore(
+        BackupFormat::Binary,
+        &Interposed {
+            input: &input,
+            at: entry_offset(
+                &input,
+                |entry| matches!(entry, export::BackupEntry::Schema { key, .. } if *key == task_begins),
+            ),
+            pass: 2,
+            opened: std::cell::Cell::new(0),
+            act: &|| {
+                let in_force = agreeing_schemas(&db, "the first batch");
+                let labels = [("Thing", gained), ("Free", "due")]
+                    .map(|(name, property)| {
+                        let mut schema = in_force[name].clone();
+                        let expected_revision = schema.schema_revision;
+                        schema.add_property(PropertyDef::new(property, PropertyType::String));
+                        if implies && name == "Thing" {
+                            schema.set_implies(vec!["Task".into()]);
+                        }
+                        LabelDeclaration {
+                            schema,
+                            intent: Intent::Change { expected_revision },
+                        }
+                    })
+                    .to_vec();
+                let package = SchemaPackage {
+                    labels,
+                    ..SchemaPackage::default()
+                };
+                let published = db.publish_schema(package).unwrap();
+                changed.replace(Some(published));
+                Ok(())
+            },
+        },
+        &forced(),
+    );
+    // Both read before the load goes on.
+    let between = agreeing_schemas(&db, gained);
+    assert_eq!(between.contains_key("Task"), fits, "{loaded:?}");
+    assert_eq!(load_recorded(&db), !fits);
+    let published = changed.take().expect("changed between the batches");
+    let readiness = db
+        .await_schema(&published, std::time::Duration::from_secs(30))
+        .unwrap();
+    assert!(readiness.all_ready(), "{readiness:?}");
+    let after = agreeing_schemas(&db, gained);
+    assert!(after["Thing"].get_property(gained).is_some());
+    let implied: &[&str] = if implies { &["Task"] } else { &[] };
+    assert_eq!(after["Thing"].implies(), implied);
+    assert!(after["Free"].get_property("due").is_some());
+    let Some(refused_for) = refused_for else {
+        loaded.unwrap();
+        assert_eq!(after["Task"].implies(), ["Thing"]);
+        return;
+    };
+    assert!(
+        matches!(&loaded, Err(restore::RestoreError::SchemaMismatch(why))
+            if why.contains("Task") && why.contains(refused_for)),
+        "{loaded:?}"
+    );
+
+    // The input brings its own definition of the label.
+    db.restore(BackupFormat::Binary, &input, &forced()).unwrap();
+    assert!(!load_recorded(&db));
+    let whole = agreeing_schemas(&db, "loaded");
+    assert_eq!(whole["Task"].implies(), ["Thing"]);
+    assert_eq!(whole["Thing"].get_property(gained), None);
+    assert!(whole["Thing"].implies().is_empty());
+}
+
+/// The same for a JSON dump, of a type implying a label the dump does not
+/// define and the target comes to define while the load writes: the type is
+/// refused, the target's definition untouched, until that fits it.
+#[test]
+fn a_json_load_publishes_no_type_the_label_it_implies_contradicts() {
+    json_load_over_a_label_defined_meanwhile("due", &[], "due");
+}
+
+/// The same where the label comes to be defined implying the type, each
+/// agreeing with the other: the type is refused until it no longer does.
+/// Bug prevented: asked only whether the two agree, the load closed the
+/// cycle.
+#[test]
+fn a_json_load_closes_no_cycle_with_a_label_defined_meanwhile() {
+    json_load_over_a_label_defined_meanwhile("title", &["Task"], "implies itself");
+}
+
+/// Load a JSON dump of `Task` implying `Thing`, which the target defines with
+/// `property` and implying `implies` before the load writes `Task`.
+/// `refused_for` is in what the refusal says.
+fn json_load_over_a_label_defined_meanwhile(property: &str, implies: &[&str], refused_for: &str) {
+    use coordinode_core::schema::definition::{LabelSchema, PropertyDef, PropertyType};
+    let source_dir = tempfile::tempdir().unwrap();
+    let mut source = Database::open(source_dir.path()).unwrap();
+    source
+        .execute_cypher("CREATE NODE TYPE Task IMPLIES (Thing) WITH (title: STRING)")
+        .unwrap();
+    let input = dump(&source, BackupFormat::Json);
+    let text = std::str::from_utf8(&input).unwrap();
+    let at = text
+        .split_inclusive('\n')
+        .take_while(|line| !line.contains("\"label_schema\""))
+        .map(str::len)
+        .sum();
+    assert!(at < input.len(), "{text}");
+    let thing = |property, implies: &[&str]| {
+        let mut schema = LabelSchema::new_node_id("Thing");
+        schema.add_property(PropertyDef::new(property, PropertyType::String));
+        schema.set_implies(implies.iter().map(ToString::to_string).collect());
+        schema
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let refused = db.restore(
+        BackupFormat::Json,
+        &Interposed {
+            input: &input,
+            at,
+            pass: 2,
+            opened: std::cell::Cell::new(0),
+            act: &|| {
+                db.define_label(thing(property, implies)).unwrap();
+                Ok(())
+            },
+        },
+        &RestoreOptions::default(),
+    );
+    let between = agreeing_schemas(&db, refused_for);
+    assert_eq!(between.keys().collect::<Vec<_>>(), ["Thing"], "{refused:?}");
+    assert!(between["Thing"].get_property(property).is_some());
+    assert_eq!(between["Thing"].implies(), implies);
+    // Met again while the definition stands.
+    let again = db.restore(BackupFormat::Json, &input, &RestoreOptions::default());
+    for refused in [refused, again] {
+        assert!(
+            matches!(&refused, Err(restore::RestoreError::SchemaMismatch(why))
+                if why.contains("Task") && why.contains(refused_for)),
+            "{refused:?}"
+        );
+    }
+    assert!(!agreeing_schemas(&db, "again").contains_key("Task"));
+    assert!(load_recorded(&db));
+
+    db.create_label_schema(thing("title", &[])).unwrap();
+    db.restore(BackupFormat::Json, &input, &RestoreOptions::default())
+        .unwrap();
+    assert!(!load_recorded(&db));
+    let whole = agreeing_schemas(&db, "loaded");
+    assert_eq!(whole["Task"].implies(), ["Thing"]);
+    assert!(whole["Thing"].implies().is_empty());
+}
+
 /// A type declared to imply a label while a load gives that label the dump's
-/// identity: the batch is refused whole, leaving the label and the records
+/// identity:the batch is refused whole, leaving the label and the records
 /// of the types implying it as they were, and the load recorded. Loaded
 /// again, every type implying the label goes over with it, and a definition
 /// contradicting the late one is refused.

@@ -21,6 +21,10 @@ use smallvec::SmallVec;
 use crate::schema::definition::{LabelKind, LabelSchema};
 use crate::schema::label_id::LabelId;
 
+mod cycle;
+
+pub use cycle::implication_cycle;
+
 /// What the catalog says about one label, as label resolution needs it. A
 /// label without a definition is a FLEXIBLE type label implying nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

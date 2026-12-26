@@ -10,7 +10,7 @@
 use std::ops::Bound;
 
 use coordinode_core::budget::QueryBudget;
-use coordinode_core::schema::definition::LabelSchema;
+use coordinode_core::schema::definition::{LabelSchema, encode_label_current_revision_key};
 use coordinode_core::schema::label_id::{
     LabelId, decode_implied_by_key, implied_by_key, implied_by_prefix,
 };
@@ -61,7 +61,12 @@ pub(super) fn agrees(
     {
         return Ok(Verdict::Contradicts(format!(":{child} implies it")));
     }
-    if revision == 0 {
+    // A revision the attempt itself replaces, or drops, never comes into
+    // force: the claim stated for what it leaves answers for the label.
+    let replaced = binding.declared_revision() != revision
+        && staged_points
+            .contains_key(&(Partition::Schema, encode_label_current_revision_key(label)));
+    if revision == 0 || replaced {
         return Ok(Verdict::Holds);
     }
     let Some(schema) = label_body(engine, label, revision, staged_points)? else {

@@ -130,6 +130,25 @@ impl RestoreError {
              against it; restore the same input again"
         ))
     }
+
+    /// The definition the input gives `label` does not agree, for `reason`,
+    /// with a definition the target has of a label or type linked to it by
+    /// `IMPLIES`.
+    pub(crate) fn implication_contradicted(label: &str, reason: &str) -> Self {
+        Self::SchemaMismatch(format!(
+            "label '{label}': {reason}; restore the same input again, once the target's \
+             definition is changed unless the input brings its own"
+        ))
+    }
+
+    /// The definitions the input brings close a cycle of `IMPLIES` with ones
+    /// the target has.
+    fn implication_cycle(cycle: &coordinode_core::schema::labels::LabelDeclarationError) -> Self {
+        Self::SchemaMismatch(format!(
+            "{cycle}; restore the same input again, once the target's definitions on the way \
+             are changed"
+        ))
+    }
 }
 
 /// Statistics from a restore operation.
@@ -683,10 +702,18 @@ impl<'t, 'a> Load<'t, 'a> {
         self.confirmed.clear();
         // Let go once the batch is committed.
         let _moved = self.moved.take();
-        match self.staged.take() {
-            Some(txn) => (self.target.commit)(txn),
-            None => Ok(()),
+        let Some(mut txn) = self.staged.take() else {
+            return Ok(());
+        };
+        // Definitions each at one with those next to it can close a cycle
+        // with one the target came to have, which the commit does not walk.
+        let cycle = LocalSchemaStore::new(self.target.engine)
+            .published_implication_cycle_txn(&mut txn, self.target.budget)
+            .map_err(catalog_error)?;
+        if let Some(cycle) = cycle {
+            return Err(RestoreError::implication_cycle(&cycle));
         }
+        (self.target.commit)(txn)
     }
 
     /// Check a node about to be written on `shard_id` (survey pass).
@@ -860,12 +887,7 @@ impl<'t, 'a> Load<'t, 'a> {
             write(&LocalSchemaStore::new(target.engine), txn, &|name| {
                 labels.id(name)
             })
-            .map_err(|e| match e {
-                StoreError::Budget(stop) | StoreError::Storage(StorageError::Budget(stop)) => {
-                    RestoreError::Budget(stop)
-                }
-                e => RestoreError::Storage(e.to_string()),
-            })
+            .map_err(catalog_error)
         });
         self.labels = labels;
         staged
@@ -907,6 +929,16 @@ impl<'t, 'a> Load<'t, 'a> {
             self.stats.edges += 1;
         }
         Ok(())
+    }
+}
+
+/// A failure of the schema store, a memory limit it met kept as that.
+fn catalog_error(e: StoreError) -> RestoreError {
+    match e {
+        StoreError::Budget(stop) | StoreError::Storage(StorageError::Budget(stop)) => {
+            RestoreError::Budget(stop)
+        }
+        e => RestoreError::Storage(e.to_string()),
     }
 }
 
@@ -1572,11 +1604,10 @@ fn json_schema(
                 Some(_) => return Err(differs("label", &schema.name)),
                 None if load.writes() => {
                     // The loaded nodes are checked against it once they are
-                    // all in, not at its commit.
+                    // all in, not at its commit, which holds it to the
+                    // labels and types it is linked to by IMPLIES.
                     load.stage(|_, txn| {
-                        schemas
-                            .save_label_admitting_txn(txn, &schema)
-                            .map_err(storage)
+                        schemas.publish_candidate_txn(txn, &schema).map_err(storage)
                     })?;
                     true
                 }

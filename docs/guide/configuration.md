@@ -1445,7 +1445,13 @@ type and every version of a temporal node under its own discriminator or
   write, running it again with the same file completes it. Once the interrupted
   restore may have written records, a different input is refused until then. A
   `binary` restore whose edges do not fit an edge type defined in between is
-  refused, still unfinished: change that definition and run it again.
+  refused, still unfinished: change that definition and run it again. The same
+  holds for a node type or label of a `json` or `binary` dump that does not
+  agree with a definition the target has at the other end of an `IMPLIES`, or
+  would close a cycle of `IMPLIES` with the target's definitions: the two are
+  never in force together. With `--force`, merging a dump into a target
+  that defines both ends of one differently can meet this too: drop or change
+  the target's definition the error names.
 - **A `json` or `binary` dump brings its schema.** Node types, edge types and
   indexes are those of the moment the data was read at, and are declared in the
   target with it. A target that already

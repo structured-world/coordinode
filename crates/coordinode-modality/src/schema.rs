@@ -30,6 +30,7 @@ use coordinode_core::schema::label_id::{
     BindingState, ImplicationState, LabelBinding, LabelId, decode_implied_by_key, implied_by_key,
     implied_by_prefix, label_id_key,
 };
+use coordinode_core::schema::labels::{LabelDeclarationError, implication_cycle};
 use coordinode_core::schema::names::GraphNameKind;
 use coordinode_storage::engine::batch::WriteBatch;
 use coordinode_storage::engine::core::StorageEngine;
@@ -839,7 +840,10 @@ impl<'a> LocalSchemaStore<'a> {
     /// Where the name goes over to another identity, or loses the one it
     /// has, the commit answers for the types implying it being those read
     /// here: one declared meanwhile refuses it, and the load is run again.
-    /// The records moved to another identity stay charged to `budget`, which
+    /// It answers for a definition agreeing with the labels it implies and
+    /// with the types implying the name too, as they are committed then: one
+    /// changed since the dump was checked refuses it. Stored nodes are not
+    /// read. The records moved to another identity stay charged to `budget`, which
     /// the caller keeps as long as `txn`.
     ///
     /// # Errors
@@ -904,13 +908,17 @@ impl<'a> LocalSchemaStore<'a> {
             bind_implied_as_dumped(self, txn, next.as_ref(), dumped)?;
             stage_implied_by(self.engine, txn, becomes, previous, next.as_ref())?;
         }
+        if next.is_some() {
+            claim_publication(txn, name, revision);
+        }
         Ok(true)
     }
 
     /// Stage `body`, a dump's label definition, at its key `key`. One that
     /// takes the place of the definition in force changes the reverse
-    /// implications with it; the same body changes nothing. `dumped` as in
-    /// [`Self::restore_label_binding_txn`].
+    /// implications with it, and the commit answers for it agreeing with the
+    /// labels and types linked to it; the same body changes nothing. `dumped`
+    /// as in [`Self::restore_label_binding_txn`].
     ///
     /// # Errors
     ///
@@ -944,11 +952,46 @@ impl<'a> LocalSchemaStore<'a> {
                 let next = decode(body)?;
                 bind_implied_as_dumped(self, txn, Some(&next), dumped)?;
                 stage_implied_by(self.engine, txn, binding.id, Some(&previous), Some(&next))?;
+                claim_publication(txn, &previous.name, binding.revision);
             }
         }
         txn.put(Partition::Schema, key, body)?;
         txn.note_schema_change();
         Ok(())
+    }
+
+    /// Why a label whose definition `txn` publishes would imply itself, with
+    /// every definition staged on it in place; `None` when none would. Only
+    /// the labels such a definition reaches are read, each as a dependence
+    /// of the commit: one changed past the view, or beside the commit,
+    /// refuses it. Asked once everything is staged, for a publication not
+    /// declared through DDL, which asks it of each declaration. `budget` pays
+    /// for the search.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, a definition that does not decode, or what
+    /// `budget` refused.
+    pub fn published_implication_cycle_txn(
+        &self,
+        txn: &mut Transaction,
+        budget: &QueryBudget,
+    ) -> StoreResult<Option<LabelDeclarationError>> {
+        use coordinode_core::txn::invariant::{ClaimPredicate, ClaimScope};
+        let mut held = budget.empty_charge();
+        let mut published: Vec<String> = Vec::new();
+        for claim in txn.claims().claims() {
+            if let ClaimScope::LabelSchema { label, .. } = &claim.scope
+                && let ClaimPredicate::CandidatePublished { .. } = claim.predicate
+            {
+                // Four times its own size for a vector that doubles.
+                held.grow((label.len() + 4 * size_of::<String>()) as u64)?;
+                published.push(label.clone());
+            }
+        }
+        implication_cycle(published.iter().map(String::as_str), budget, |name| {
+            self.load_label_txn(txn, name)
+        })
     }
 
     /// The binding of `name` at the latest committed state.
@@ -1011,6 +1054,19 @@ fn claim_activation(txn: &mut Transaction, label: &str, revision: u64) {
         ClaimPredicate::SchemaActivated { revision },
         generation,
     ));
+}
+
+/// State that `txn` publishes `revision` as the schema of `label` without
+/// answering for the stored nodes: its commit holds it to the labels it
+/// implies and to the types implying it alone.
+fn claim_publication(txn: &mut Transaction, label: &str, revision: u64) {
+    use coordinode_core::txn::invariant::{Claim, ClaimPredicate};
+    let claim = Claim::new(
+        txn.label_schema_scope(label),
+        ClaimPredicate::CandidatePublished { revision },
+        txn.schema_generation(),
+    );
+    txn.claim(claim);
 }
 
 /// The binding of `name` from its stored bytes.
@@ -1821,17 +1877,8 @@ impl SchemaStore for LocalSchemaStore<'_> {
         txn: &mut Transaction,
         schema: &LabelSchema,
     ) -> StoreResult<()> {
-        use coordinode_core::txn::invariant::{Claim, ClaimPredicate};
         self.save_label_admitting_txn(txn, schema)?;
-        let generation = txn.schema_generation();
-        let scope = txn.label_schema_scope(&schema.name);
-        txn.claim(Claim::new(
-            scope,
-            ClaimPredicate::CandidatePublished {
-                revision: schema.schema_revision,
-            },
-            generation,
-        ));
+        claim_publication(txn, &schema.name, schema.schema_revision);
         Ok(())
     }
 
