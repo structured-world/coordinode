@@ -579,18 +579,18 @@ async fn a_write_refused_before_a_put_off_build_ends_gives_the_log_back() {
         write(&node, &ids, n);
     }
     let applied = node.applied_index();
-    assert_eq!(
-        snapshot_through(&node),
-        None,
-        "only a snapshot gives any back"
-    );
+    // The base the group was founded on is all a snapshot covers so far, and
+    // its entries are purged: only a new one gives any back.
+    let base = snapshot_through(&node);
+    assert!(base < Some(applied), "the writes are past it: {base:?}");
+    let builds = BUILD_GATE.reached();
 
     let scratch = dir.path().join("scratch");
     let taken = take_all_room(&engine, &scratch);
     let held = PUT_OFF_GATE.hold();
     refuse_a_write(&engine);
     until("a build found no room", || PUT_OFF_GATE.reached() == 1).await;
-    assert_eq!(BUILD_GATE.reached(), 1, "one build so far");
+    assert_eq!(BUILD_GATE.reached(), builds + 1, "one build so far");
 
     give_room_back(&engine, &scratch, taken);
     let asked = SNAPSHOTS_ASKED.load(Ordering::SeqCst);
@@ -620,7 +620,7 @@ async fn a_write_refused_before_a_put_off_build_ends_gives_the_log_back() {
         .await;
     assert!(given_back.is_ok(), "{:?}", seen(&node, &engine));
     assert_eq!(sealed(&node), 0, "every sealed segment is gone");
-    assert_eq!(BUILD_GATE.reached(), 2, "one more build");
+    assert_eq!(BUILD_GATE.reached(), builds + 2, "one more build");
     assert_eq!(node.applied_index(), applied, "nothing was committed");
     assert_written(&engine, 1..=4);
     node.shutdown().await.expect("shutdown");
