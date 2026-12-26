@@ -585,6 +585,53 @@ fn a_build_ends_ready_and_fresh() {
     );
 }
 
+/// A label bound while an index of it is being built has members the build
+/// takes for no one's: it began when no node could carry the label. The build
+/// ends without claiming the first of them, which its graph does not hold.
+#[test]
+fn a_build_begun_before_its_label_was_bound_claims_no_member_of_it() {
+    let fx = fixture();
+    let hnsw = fx.registry.get("Doc", "embedding").expect("hnsw");
+    let health = fx.health();
+    let token = fx.registry.new_build_token();
+    let (says, scanned) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    *super::BEFORE_HAND_OVER.lock() = Some(Box::new(move |_| {
+        says.send(()).expect("the test waits for it");
+        assert!(released.recv().is_err());
+    }));
+    let (outcome, commit) = std::thread::scope(|scope| {
+        let build = scope.spawn(|| {
+            VectorBuild {
+                engine: &fx.engine,
+                token: &token,
+                shard_id: 0,
+                targets: &[BuildTarget {
+                    hnsw: &hnsw,
+                    health: &health,
+                    carriers: None,
+                    field_id: fx.field,
+                }],
+            }
+            .run()
+        });
+        assert_eq!(scanned.recv_timeout(Duration::from_secs(30)), Ok(()));
+        let doc = record(fx.label("Doc"), fx.field, [1.0, 0.0, 0.0]);
+        let commit = fx.oracle.next().as_raw();
+        fx.apply_at(put(0, 1, &doc), commit);
+        drop(release);
+        (build.join().expect("build thread"), commit)
+    });
+
+    assert_eq!(outcome, Ok(BuildOutcome::Complete { scanned: 0 }));
+    assert!(!hnsw.read().expect("graph").contains(1));
+    assert!(
+        health.indexed_hlc() < commit,
+        "the watermark {} covers the commit at {commit}, which the graph does not hold",
+        health.indexed_hlc()
+    );
+}
+
 /// A build finishes while writes never stop. Waiting for the write tap to
 /// run dry before handing over, or before closing, would wait forever when
 /// the partition is written without pause, and the index would stay

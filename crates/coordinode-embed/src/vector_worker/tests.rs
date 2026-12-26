@@ -869,6 +869,16 @@ fn propose_task_as_item(fx: &Fixture) {
     LocalSchemaStore::new(&fx.engine).save_label(&task).unwrap();
 }
 
+/// Make `Task` imply `Item`, in force at once.
+fn put_task_as_item_in_force(fx: &Fixture) {
+    use coordinode_core::schema::definition::{LabelSchema, PlacementPolicy};
+    use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
+    let mut task = LabelSchema::new("Task", PlacementPolicy::NodeId);
+    task.set_implies(vec!["Item".into()]);
+    task.schema_revision = 2;
+    LocalSchemaStore::new(&fx.engine).save_label(&task).unwrap();
+}
+
 /// The write of node `id` of the type `task`, holding a vector.
 fn put_task(fx: &Fixture, task: LabelId, id: u64) -> Mutation {
     let mut record = NodeRecord::new(task);
@@ -934,6 +944,35 @@ impl HeldRound {
     fn reached(&self, what: &str) {
         let taken = self.taken.recv_timeout(Duration::from_secs(60));
         assert_eq!(taken, Ok(()), "never: {what}");
+    }
+}
+
+/// The worker's claims of a cut at or past a commit, each held after it was
+/// made and before the worker does anything else, until this is dropped.
+struct HeldClaim {
+    made: std::sync::mpsc::Receiver<()>,
+    _release: std::sync::mpsc::Sender<()>,
+}
+
+impl HeldClaim {
+    fn at(commit: u64) -> Self {
+        let (says, made) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        *AFTER_CLAIM.lock() = Some(Box::new(move |cut| {
+            // Nobody listens once the test let the claims go.
+            if cut >= commit && says.send(()).is_ok() {
+                assert!(released.recv().is_err());
+            }
+        }));
+        Self {
+            made,
+            _release: release,
+        }
+    }
+
+    /// Whether the worker made such a claim, and is held.
+    fn reached(&self) -> bool {
+        self.made.recv_timeout(Duration::from_secs(60)).is_ok()
     }
 }
 
@@ -1008,23 +1047,20 @@ fn a_change_of_the_catalog_is_followed_between_rounds_of_writes() {
 /// An index filled before its label had an identity takes no member: a write
 /// folded before the worker is told of the label is released and left out of
 /// the graph, which the record of what the graph is filled for tells. The
-/// nudge alone brings the write in, with nothing written after it.
+/// nudge alone brings the write in, with nothing written after it: its commit
+/// stays in flight throughout, so the watermark is never due past it and
+/// gives the worker no reason of its own to look at the catalog.
 #[test]
 fn a_write_folded_before_its_label_is_followed_is_indexed_on_the_nudge() {
     let (fx, oracle) = fixture_with_commits_in_flight();
     let in_force = coordinode_query::index::membership::label_carriers(&fx.engine, "Item").unwrap();
     assert!(in_force.is_some(), "the label is bound");
     let (worker, nudge, coverage) = spawn_watched(&fx, 1024);
-    // The look at the catalog a worker starts with is over once a round is
-    // folded; the next one waits for the nudge.
-    fx.apply_at(oracle.next().as_raw(), vec![fx.put_item(1, 1.0)]);
-    assert_eq!(fx.await_indexed(1), 1);
-    eventually("the first round is released", || {
-        !coverage.delta(SHARD).contains(NodeId::from_raw(1))
-    });
+    settle_first_round(&fx, &oracle, &coverage);
     fx.registry.record_built("Item", "embedding", None);
 
-    fx.apply_at(oracle.next().as_raw(), vec![fx.put_item(2, 2.0)]);
+    let (commit, admission) = admit_node(&fx, &oracle, 2);
+    fx.apply_at(commit, vec![fx.put_item(2, 2.0)]);
     eventually("the write is released", || {
         !coverage.delta(SHARD).contains(NodeId::from_raw(2))
     });
@@ -1050,7 +1086,208 @@ fn a_write_folded_before_its_label_is_followed_is_indexed_on_the_nudge() {
         fx.registry.holds("Item", "embedding", NodeId::from_raw(2)),
         "the write is in with no later one"
     );
+    drop(admission);
     worker.shutdown();
+}
+
+/// Admit a commit writing node `id`, which stays in flight until the
+/// admission is dropped: its timestamp and that admission.
+fn admit_node<'f>(
+    fx: &'f Fixture,
+    oracle: &coordinode_core::txn::timestamp::TimestampOracle,
+    id: u64,
+) -> (u64, coordinode_storage::engine::pending::Admission<'f>) {
+    fx.engine
+        .pending_commits()
+        .admit_allocated(
+            || oracle.next().as_raw(),
+            vec![(
+                fx.engine.tree_id(Partition::Node),
+                encode_node_key(SHARD, NodeId::from_raw(id)),
+            )],
+            Vec::new(),
+            None,
+        )
+        .expect("admit the commit")
+}
+
+/// Have the worker fold node 1 and claim it. The look at the catalog it
+/// starts with is over by then, and it owes no claim: the next one is for a
+/// later commit.
+fn settle_first_round(
+    fx: &Fixture,
+    oracle: &coordinode_core::txn::timestamp::TimestampOracle,
+    coverage: &IndexCoverage,
+) {
+    let first = oracle.next().as_raw();
+    fx.apply_at(first, vec![fx.put_item(1, 1.0)]);
+    eventually("the first round is claimed and released", || {
+        fx.watermark() >= first && !coverage.delta(SHARD).contains(NodeId::from_raw(1))
+    });
+    assert_eq!(fx.indexed(), 1);
+}
+
+/// Build the index of `fx` under the carriers in force, held at `step` while
+/// `during` runs.
+fn build_held_at(
+    fx: &Fixture,
+    step: &parking_lot::Mutex<Option<coordinode_query::index::vector_build::BeforeTakeHook>>,
+    during: impl FnOnce(),
+) {
+    let carriers = coordinode_query::index::membership::label_carriers(&fx.engine, "Item").unwrap();
+    let hnsw = fx.registry.get("Item", "embedding").unwrap();
+    let health = fx.registry.health_handle("Item", "embedding").unwrap();
+    let (says, there) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    *step.lock() = Some(Box::new(move |_| {
+        says.send(()).expect("the test waits for it");
+        assert!(released.recv().is_err());
+    }));
+    let token = fx.registry.new_build_token();
+    std::thread::scope(|scope| {
+        // Dropped on a panic below too, so the scope can join the build.
+        let release = release;
+        let build = scope.spawn(|| {
+            VectorBuild {
+                engine: &fx.engine,
+                token: &token,
+                shard_id: SHARD,
+                targets: &[BuildTarget {
+                    hnsw: hnsw.as_ref(),
+                    health: health.as_ref(),
+                    carriers: carriers.as_ref(),
+                    field_id: fx.field,
+                }],
+            }
+            .run()
+        });
+        assert_eq!(there.recv_timeout(Duration::from_secs(60)), Ok(()));
+        during();
+        drop(release);
+        build.join().unwrap().unwrap();
+    });
+}
+
+/// An index being built, with the record of what it is filled for.
+fn start_rebuilding(fx: &Fixture) {
+    let carriers = coordinode_query::index::membership::label_carriers(&fx.engine, "Item").unwrap();
+    fx.registry.record_built("Item", "embedding", carriers);
+    let health = fx.registry.health_handle("Item", "embedding").unwrap();
+    health.report_rebuild_progress(0.0, 0);
+}
+
+/// A write of a label the index was filled without is folded into nothing.
+/// The freshness watermark covers it only once the graph holds it, and does
+/// so with nothing written after and no word of the catalog.
+#[test]
+fn the_watermark_waits_for_the_index_to_be_filled_for_its_label() {
+    let (fx, oracle) = fixture_with_commits_in_flight();
+    let (worker, _nudge, coverage) = spawn_watched(&fx, 1024);
+    settle_first_round(&fx, &oracle, &coverage);
+    fx.registry.record_built("Item", "embedding", None);
+
+    let commit = oracle.next().as_raw();
+    let claim = HeldClaim::at(commit);
+    fx.apply_at(commit, vec![fx.put_item(2, 2.0)]);
+    assert!(claim.reached(), "never: a claim past the commit");
+    assert!(!fx.registry.holds("Item", "embedding", NodeId::from_raw(2)));
+    assert!(
+        fx.watermark() < commit,
+        "the watermark {} covers the commit at {commit}, which the graph does not hold",
+        fx.watermark()
+    );
+
+    drop(claim);
+    let reached = fx.await_watermark(commit);
+    // Read after the watermark: what it covers was in the graph before.
+    let held = fx.registry.holds("Item", "embedding", NodeId::from_raw(2));
+    worker.shutdown();
+    assert!(
+        reached >= commit,
+        "the watermark {reached} stays below the commit at {commit} once it is indexed"
+    );
+    assert!(held, "the watermark covers a write the graph does not hold");
+}
+
+/// The same for a watermark raised by a withdrawal and by no event: a commit
+/// folded while still in flight, of a type a change the index has not
+/// followed made imply its label, is covered when it withdraws only once the
+/// index followed the change. Nothing is written after, and the worker is
+/// told of no change.
+#[test]
+fn a_withdrawal_covers_no_commit_the_index_does_not_hold() {
+    let (fx, oracle) = fixture_with_commits_in_flight();
+    let (task, (before, after)) = declare_task(&fx);
+    fx.registry.record_built("Item", "embedding", before);
+    let (worker, _nudge, coverage) = spawn_watched(&fx, 1024);
+    settle_first_round(&fx, &oracle, &coverage);
+
+    // `Task` implies `Item` from here, which nothing tells the worker.
+    put_task_as_item_in_force(&fx);
+    let (commit, admission) = admit_node(&fx, &oracle, 3);
+    fx.apply_at(commit, vec![put_task(&fx, task, 3)]);
+    eventually("the task is released", || {
+        !coverage.delta(SHARD).contains(NodeId::from_raw(3))
+    });
+    assert!(
+        fx.watermark() < commit,
+        "the watermark {} covers the commit at {commit}, still in flight",
+        fx.watermark()
+    );
+    let claim = HeldClaim::at(commit);
+    drop(admission);
+    assert!(claim.reached(), "never: a claim past the commit");
+    assert!(!fx.registry.holds("Item", "embedding", NodeId::from_raw(3)));
+    assert!(
+        fx.watermark() < commit,
+        "the watermark {} covers the commit at {commit}, which the graph does not hold",
+        fx.watermark()
+    );
+
+    drop(claim);
+    let reached = fx.await_watermark(commit);
+    let held = fx.registry.holds("Item", "embedding", NodeId::from_raw(3));
+    let record = fx.registry.held("Item", "embedding");
+    worker.shutdown();
+    assert!(
+        reached >= commit,
+        "the watermark {reached} stays below the commit at {commit} once it is indexed"
+    );
+    assert!(held, "the watermark covers a write the graph does not hold");
+    assert_eq!(record, Some(Held::built(after)), "the change is followed");
+}
+
+/// The worker leaves a write to the build that owns the index: until that
+/// build folds it, the watermark does not cover it. Then it does, with
+/// nothing written after.
+#[test]
+fn the_watermark_does_not_cover_a_write_left_to_a_build() {
+    let (fx, oracle) = fixture_with_commits_in_flight();
+    start_rebuilding(&fx);
+    let (worker, _nudge, _coverage) = spawn_watched(&fx, 1024);
+    let commit = oracle.next().as_raw();
+    let step = &coordinode_query::index::vector_build::BEFORE_HAND_OVER;
+    build_held_at(&fx, step, || {
+        let claim = HeldClaim::at(commit);
+        fx.apply_at(commit, vec![fx.put_item(1, 1.0)]);
+        assert!(claim.reached(), "never: a claim past the commit");
+        assert!(
+            !fx.registry.holds("Item", "embedding", NodeId::from_raw(1)),
+            "the worker left the write to the build"
+        );
+        assert!(
+            fx.watermark() < commit,
+            "the watermark {} covers the commit at {commit}, which the graph does not hold",
+            fx.watermark()
+        );
+    });
+    let reached = fx.await_watermark(commit);
+    worker.shutdown();
+    assert!(
+        reached >= commit,
+        "the watermark {reached} stays below the commit at {commit} once it is indexed"
+    );
+    assert!(fx.registry.holds("Item", "embedding", NodeId::from_raw(1)));
 }
 
 /// The index follows a change, and the look that found it is spent. The queue

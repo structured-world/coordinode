@@ -241,6 +241,8 @@ impl Worker {
             // round does.
             if let Some(cut) = cut.filter(|_| seq >= offered) {
                 self.registry.advance_indexed_hlc_all(cut);
+                #[cfg(any(test, feature = "test-hooks"))]
+                after_claim(cut);
             }
             self.coverage.release(seq);
             // What the watermark owes: the highest commit folded by the
@@ -369,6 +371,8 @@ impl Worker {
         }
         if let Some(cut) = cut {
             self.registry.advance_indexed_hlc_all(cut);
+            #[cfg(any(test, feature = "test-hooks"))]
+            after_claim(cut);
         }
         cut.is_none_or(|cut| cut < owed.target).then_some(owed)
     }
@@ -884,6 +888,26 @@ fn before_fold() {
     let hook = BEFORE_FOLD.lock().take();
     if let Some(hook) = hook {
         hook();
+    }
+}
+
+/// A step a test runs in the worker each time it raised the indexes'
+/// freshness to a cut, given that cut, before it looks at the catalog or
+/// takes another event.
+#[cfg(any(test, feature = "test-hooks"))]
+pub type ClaimHook = Box<dyn FnMut(u64) + Send>;
+
+/// The step [`ClaimHook`] names, taken at every claim while it is set.
+#[cfg(any(test, feature = "test-hooks"))]
+pub static AFTER_CLAIM: parking_lot::Mutex<Option<ClaimHook>> = parking_lot::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn after_claim(cut: u64) {
+    // Taken out while it runs: it may block until the test lets it go.
+    let hook = AFTER_CLAIM.lock().take();
+    if let Some(mut hook) = hook {
+        hook(cut);
+        AFTER_CLAIM.lock().get_or_insert(hook);
     }
 }
 
