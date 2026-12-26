@@ -3829,7 +3829,7 @@ pub(crate) enum Persisted {
 }
 
 /// What the next snapshot builder gives openraft.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(crate) enum Save {
     /// No entry: nothing was put on disk for it.
     #[default]

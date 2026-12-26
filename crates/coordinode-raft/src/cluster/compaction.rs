@@ -141,17 +141,23 @@ impl Compaction {
         };
         let save = match applied.persist().await {
             Persisted::NoRoom => return Ok(Compacted::NoRoom),
-            // Failed for another reason too: the build reports that, and it
-            // stops the member as every failure of its storage does.
             Persisted::Ended(save) => save,
         };
 
         let _turn = self.publication.turn().await;
+        if let Save::Failed(why) = &save {
+            // The build reports it, and it stops the member as every failure
+            // of its storage does, whatever snapshot openraft holds. The turn
+            // lasts until then: nothing may take the place of the failure.
+            let failed = Stopped(why.clone());
+            self.saved.put(save);
+            raft.trigger().snapshot().await?;
+            stopped(raft).await;
+            return Err(failed);
+        }
         // The leader's snapshot may have replaced what was flushed: openraft
-        // then holds a later one, and the flushed state is of trees gone. A
-        // failure is told all the same.
-        if !matches!(save, Save::Failed(_))
-            && let Some(through) = snapshot_through(raft).await?
+        // then holds a later one, and the flushed state is of trees gone.
+        if let Some(through) = snapshot_through(raft).await?
             && through >= last
         {
             return reported(raft, through).await;
@@ -170,8 +176,21 @@ async fn snapshot_through(raft: &RaftInstance) -> Result<Option<u64>, Stopped> {
     Ok(through)
 }
 
+/// Until the Raft instance has stopped.
+async fn stopped(raft: &RaftInstance) {
+    let ended = raft
+        .wait(None)
+        .metrics(|m| m.running_state.is_err(), "the instance stopped")
+        .await;
+    // Nothing is published any more: it stopped too.
+    if let Err(e) = ended {
+        tracing::debug!(%e, "log compaction: the Raft instance is gone");
+    }
+}
+
 /// Until openraft reports a snapshot through `last`, which it does once it is
-/// done with whatever brought it.
+/// done with whatever brought it. An instance that stopped is an error,
+/// whatever snapshot it holds.
 async fn reported(raft: &RaftInstance, last: u64) -> Result<Compacted, Stopped> {
     let metrics = raft
         .wait(None)
@@ -181,11 +200,11 @@ async fn reported(raft: &RaftInstance, last: u64) -> Result<Compacted, Stopped> 
         )
         .await
         .map_err(|e| Stopped(e.to_string()))?;
-    match (metrics.snapshot, metrics.running_state) {
-        (Some(id), _) if id.index >= last => Ok(Compacted::Through(id.index)),
-        (_, Err(fatal)) => Err(Stopped(fatal.to_string())),
-        (_, Ok(())) => Err(Stopped("no snapshot is reported".to_owned())),
-    }
+    metrics.running_state?;
+    metrics
+        .snapshot
+        .map(|id| Compacted::Through(id.index))
+        .ok_or_else(|| Stopped("no snapshot is reported".to_owned()))
 }
 
 #[cfg(test)]
