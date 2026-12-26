@@ -2621,6 +2621,11 @@ pub(crate) static PUT_OFF_GATE: BuildGate = BuildGate {
     moved: std::sync::Condvar::new(),
 };
 
+/// Whether every flush for a log compaction fails as on a broken disk.
+#[cfg(test)]
+pub(crate) static PERSIST_FAILS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// How the last flush for a log compaction ended, `None` before any.
 #[cfg(test)]
 pub(crate) static LAST_PERSISTED: parking_lot::Mutex<Option<String>> =
@@ -3874,6 +3879,12 @@ impl AppliedState {
             }
             let started = std::time::Instant::now();
             let persisted = engine.persist();
+            #[cfg(test)]
+            let persisted = if PERSIST_FAILS.load(core::sync::atomic::Ordering::SeqCst) {
+                Err(StorageError::Io("the disk is gone".to_owned()))
+            } else {
+                persisted
+            };
             tracing::debug!(
                 persist_ms = started.elapsed().as_secs_f64() * 1e3,
                 "persisted the store for a log compaction"

@@ -7,7 +7,7 @@ use super::*;
 use crate::cluster::{Enrollment, RaftNode};
 use crate::limited_store::limited_engine;
 use crate::snapshot::SnapshotData;
-use crate::storage::{BUILD_GATE, Snapshot, Vote};
+use crate::storage::{BUILD_GATE, HeldBuilds, PERSIST_FAILS, Snapshot, Vote};
 use coordinode_core::txn::proposal::{
     Mutation, PartitionId, ProposalIdGenerator, ProposalPipeline, RaftProposal,
 };
@@ -140,19 +140,23 @@ async fn founder(path: &Path, pki: &TestPki, port: u16) -> RaftNode {
     .expect("form")
 }
 
-/// The leader's snapshot arrives while the member flushes for one of its own:
-/// what was flushed is not published over it, the compaction answers with the
-/// leader's, and the next one is served. The call that brought it is dropped
-/// once openraft has it: the turn still lasts until it is installed. Bug
-/// prevented: a snapshot reported for one reason was taken for the end of a
-/// build, and the next request was dropped.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_leader_snapshot_takes_the_place_of_one_being_flushed() {
-    let (dirs, pki, port) = (
-        [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()],
-        TestPki::new(),
-        alloc_port(),
-    );
+/// A member that began to flush for a snapshot of its own, and got a later one
+/// from its leader meanwhile.
+struct Overtaken {
+    leader: RaftNode,
+    member: RaftNode,
+    /// The last entry of the leader's snapshot.
+    through: u64,
+    held: HeldBuilds,
+    flushing: tokio::task::JoinHandle<Result<Compacted, Stopped>>,
+    _dirs: [tempfile::TempDir; 2],
+}
+
+/// The call that brings the later snapshot is dropped once openraft has it:
+/// the turn still lasts until it is installed.
+async fn overtaken() -> Overtaken {
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let (pki, port) = (TestPki::new(), alloc_port());
     let leader = founder(dirs[0].path(), &pki, port).await;
     let ids = ProposalIdGenerator::new();
     let store = member_engine_at(dirs[1].path());
@@ -177,7 +181,7 @@ async fn a_leader_snapshot_takes_the_place_of_one_being_flushed() {
         .expect("install the first");
     assert_eq!(cover(&member, first).await, Compacted::Through(first));
 
-    let second = write(&leader, &ids, 2);
+    let through = write(&leader, &ids, 2);
     let (vote, snapshot) = snapshot_for(&leader, &store).await;
     let flushes = BUILD_GATE.reached();
     let held = BUILD_GATE.hold();
@@ -191,27 +195,91 @@ async fn a_leader_snapshot_takes_the_place_of_one_being_flushed() {
     assert!(futures_util::poll!(installing.as_mut()).is_pending());
     drop(installing);
     drop(member.compaction.publication().turn().await);
+    let held_now = snapshot_through(member.raft()).await;
     assert_eq!(
-        snapshot_through(member.raft())
-            .await
-            .expect("the member runs"),
-        Some(second),
+        held_now.expect("the member runs"),
+        Some(through),
         "the turn lasted until it was openraft's"
     );
     let row = store.get(Partition::Node, &key(2)).expect("read");
     assert_eq!(row.as_deref(), Some(b"v".as_slice()), "and installed");
+    Overtaken {
+        leader,
+        member,
+        through,
+        held,
+        flushing,
+        _dirs: dirs,
+    }
+}
 
-    drop(held);
-    let answer = tokio::time::timeout(WAIT, flushing).await.expect("in time");
-    let answer = answer.expect("joined").expect("the member runs");
-    assert_eq!(answer, Compacted::Through(second), "the leader's");
-    assert_eq!(member.snapshot_builds(), 0, "the flushed one is not told");
-    member.shutdown().await.expect("shutdown the member");
+/// The leader's snapshot arrives while the member flushes for one of its own:
+/// what was flushed is not published over it, and the compaction answers with
+/// the leader's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leader_snapshot_takes_the_place_of_one_being_flushed() {
+    let at = overtaken().await;
+    drop(at.held);
+    let answer = tokio::time::timeout(WAIT, at.flushing).await;
+    let answer = answer.expect("in time").expect("joined");
+    assert_eq!(
+        answer.expect("the member runs"),
+        Compacted::Through(at.through),
+        "the leader's"
+    );
+    assert_eq!(
+        at.member.snapshot_builds(),
+        0,
+        "the flushed one is not told"
+    );
+    at.member.shutdown().await.expect("shutdown the member");
 
     // The leader compacts still.
-    assert!(matches!(cover(&leader, second).await, Compacted::Through(t) if t >= second));
-    assert!(leader.snapshot_builds.load(Ordering::Relaxed) > 0);
-    leader.shutdown().await.expect("shutdown the leader");
+    let covered = cover(&at.leader, at.through).await;
+    assert!(matches!(covered, Compacted::Through(t) if t >= at.through));
+    assert!(at.leader.snapshot_builds.load(Ordering::Relaxed) > 0);
+    at.leader.shutdown().await.expect("shutdown the leader");
+}
+
+/// A flush that fails stops the member and is told to who asked for it, though
+/// the leader's snapshot covers the entry by then. Bug prevented: the leader's
+/// snapshot was taken for the answer, and the failure went unheard until
+/// another compaction, which could put its own outcome in its place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_flush_stops_the_member_under_a_leader_snapshot() {
+    let at = overtaken().await;
+    PERSIST_FAILS.store(true, Ordering::SeqCst);
+    let asked = {
+        let (compaction, raft) = (at.member.compaction.clone(), Arc::clone(&at.member.raft));
+        let later = at.through + 1;
+        tokio::spawn(async move { compaction.cover(&raft, later).await })
+    };
+    drop(at.held);
+
+    let answer = tokio::time::timeout(WAIT, at.flushing).await;
+    let failed = answer.expect("in time").expect("joined");
+    let failed = failed.expect_err("the flush failed").to_string();
+    assert!(failed.contains("the disk is gone"), "{failed}");
+    // Told only once the member stopped: nobody finds it running after.
+    let running = {
+        use openraft::async_runtime::watch::WatchReceiver as _;
+        at.member
+            .raft()
+            .metrics()
+            .borrow_watched()
+            .running_state
+            .clone()
+    };
+    assert!(running.is_err(), "the member stopped");
+    let next = tokio::time::timeout(WAIT, asked).await;
+    assert!(next.expect("in time").expect("joined").is_err());
+    assert_eq!(at.member.snapshot_builds(), 0, "nothing is told as done");
+
+    // What a member already stopped answers is not what is asked here.
+    if let Err(e) = at.member.shutdown().await {
+        eprintln!("shutdown of the stopped member: {e}");
+    }
+    at.leader.shutdown().await.expect("shutdown the leader");
 }
 
 /// A compaction waiting for its turn, or for its flush, ends when the member
