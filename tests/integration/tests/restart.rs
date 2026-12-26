@@ -15,6 +15,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use coordinode_client::Value;
 use coordinode_integration::harness::CoordinodeProcess;
 use coordinode_integration::proto::common::{
     PropertyValue, Vector, property_value::Value as PvKind,
@@ -91,7 +92,10 @@ async fn require_unique(proc: &CoordinodeProcess, label: &str, property: &str) {
         .expect("create_constraint");
 }
 
-/// Execute a Cypher query and return rows as column-name → PropertyValue maps.
+/// Execute a Cypher query on a connection of its own, as a reader that knows
+/// nothing of earlier statements, and return rows as column-name →
+/// PropertyValue maps. Statements that depend on one another go through
+/// [`CoordinodeProcess::application`].
 async fn cypher(
     proc: &CoordinodeProcess,
     query: &str,
@@ -202,20 +206,24 @@ async fn vector_zero_dimensions_survives_restart() {
     let proc = proc.restart().await;
 
     // Step 3: write another vector after restart — must NOT fail with dimension mismatch.
-    let mut params = HashMap::new();
-    params.insert("vec".to_string(), pv_vector(vec![0.0, 1.0, 0.0]));
-    let result = cypher(&proc, "CREATE (n:VecRestart {emb: $vec})", params).await;
+    let mut client = proc.application().await;
+    let params = HashMap::from([("vec".to_string(), Value::Vector(vec![0.0, 1.0, 0.0]))]);
+    let result = client
+        .execute_cypher_with_params("CREATE (n:VecRestart {emb: $vec})", params)
+        .await;
     assert!(
         result.is_ok(),
         "vector write after restart must succeed. Got: {:?}",
         result.err()
     );
 
-    // Step 4: verify both nodes are readable.
-    let rows = cypher_q(&proc, "MATCH (n:VecRestart) RETURN n")
+    // Step 4: the client that wrote the second reads both.
+    let rows = client
+        .execute_cypher("MATCH (n:VecRestart) RETURN n")
         .await
         .expect("match after restart");
     assert_eq!(rows.len(), 2, "both nodes must survive restart");
+    drop(client);
     proc.stop().await;
 }
 
@@ -257,24 +265,24 @@ async fn a_vector_property_survives_a_crash() {
 #[tokio::test]
 async fn properties_named_by_a_map_survive_a_crash() {
     let proc = CoordinodeProcess::start().await;
-    cypher_q(&proc, "CREATE (n:DynCrash {k: 1})")
+    let mut client = proc.application().await;
+    client
+        .execute_cypher("CREATE (n:DynCrash {k: 1})")
         .await
         .expect("create before the kill");
     let entries = HashMap::from([
-        ("colour".to_string(), pv_string("red")),
-        ("size".to_string(), pv_string("large")),
+        ("colour".to_string(), Value::String("red".to_string())),
+        ("size".to_string(), Value::String("large".to_string())),
     ]);
-    let params = HashMap::from([(
-        "m".to_string(),
-        PropertyValue {
-            value: Some(PvKind::MapValue(
-                coordinode_integration::proto::common::PropertyMap { entries },
-            )),
-        },
-    )]);
-    cypher(&proc, "MATCH (n:DynCrash) SET n += $m", params)
+    let set = client
+        .execute_cypher_with_params(
+            "MATCH (n:DynCrash) SET n += $m RETURN n.k AS k",
+            HashMap::from([("m".to_string(), Value::Map(entries))]),
+        )
         .await
         .expect("set from a map before the kill");
+    assert_eq!(set.len(), 1, "the node is found and set");
+    drop(client);
 
     let proc = proc.restart_unclean().await;
 
@@ -312,21 +320,21 @@ async fn merge_on_existing_unique_key_matches() {
     require_unique(&proc, "UniqueNode", "id").await;
 
     // Create the initial node.
-    let mut params = HashMap::new();
-    params.insert("val".to_string(), pv_string("node-x1"));
-    cypher(&proc, "CREATE (n:UniqueNode {id: $val})", params)
+    let mut client = proc.application().await;
+    let params = HashMap::from([("val".to_string(), Value::String("node-x1".to_string()))]);
+    client
+        .execute_cypher_with_params("CREATE (n:UniqueNode {id: $val})", params.clone())
         .await
         .expect("create node");
 
     // MERGE on the same key must not raise a unique constraint violation.
-    let mut params = HashMap::new();
-    params.insert("val".to_string(), pv_string("node-x1"));
-    let result = cypher(
-        &proc,
-        "MERGE (n:UniqueNode {id: $val}) ON MATCH SET n.id = $val RETURN n.id",
-        params,
-    )
-    .await;
+    let result = client
+        .execute_cypher_with_params(
+            "MERGE (n:UniqueNode {id: $val}) ON MATCH SET n.id = $val RETURN n.id",
+            params,
+        )
+        .await;
+    drop(client);
     assert!(
         result.is_ok(),
         "MERGE on existing unique node must succeed (ON MATCH). Got: {:?}",
@@ -342,14 +350,19 @@ async fn merge_on_existing_unique_key_matches() {
 #[tokio::test]
 async fn index_copies_in_use_are_checked_after_a_crash_only() {
     let proc = CoordinodeProcess::start().await;
-    cypher_q(&proc, "CREATE INDEX g_code ON :G(code)")
+    let lookup = "MATCH (n:G {code: 'a'}) RETURN n.code AS code";
+    let mut client = proc.application().await;
+    client
+        .execute_cypher("CREATE INDEX g_code ON :G(code)")
         .await
         .expect("index");
-    cypher_q(&proc, "CREATE (:G {code: 'a'})")
+    client
+        .execute_cypher("CREATE (:G {code: 'a'})")
         .await
         .expect("node");
-    let lookup = "MATCH (n:G {code: 'a'}) RETURN n.code AS code";
-    assert_eq!(cypher_q(&proc, lookup).await.expect("lookup").len(), 1);
+    let found = client.execute_cypher(lookup).await.expect("lookup");
+    assert_eq!(found.len(), 1);
+    drop(client);
 
     let proc = proc.restart().await;
     assert!(
@@ -445,29 +458,30 @@ async fn flexible_vector_search_survives_restart() {
     .await;
 
     // Insert nodes with vectors before restart.
+    let mut client = proc.application().await;
     for i in 0u32..5 {
-        let mut params = HashMap::new();
         let v = i as f32 / 4.0;
-        params.insert("vec".to_string(), pv_vector(vec![v, 1.0 - v, 0.5, 0.5]));
-        cypher(&proc, "CREATE (n:FlexVec {emb: $vec})", params)
+        let vec = Value::Vector(vec![v, 1.0 - v, 0.5, 0.5]);
+        client
+            .execute_cypher_with_params(
+                "CREATE (n:FlexVec {emb: $vec})",
+                HashMap::from([("vec".to_string(), vec)]),
+            )
             .await
             .expect("create flex node");
     }
 
-    // Verify vector search works before restart.
-    let mut params = HashMap::new();
-    params.insert("qvec".to_string(), pv_vector(vec![0.0, 1.0, 0.5, 0.5]));
-    let rows_before = cypher(
-        &proc,
-        "MATCH (n:FlexVec) RETURN vector_similarity(n.emb, $qvec) AS score ORDER BY score DESC LIMIT 3",
-        params,
-    )
-    .await
-    .expect("vector search before restart");
-    assert!(
-        !rows_before.is_empty(),
-        "vector search must return results before restart"
-    );
+    // Verify vector search works before restart, over every node written.
+    let qvec = Value::Vector(vec![0.0, 1.0, 0.5, 0.5]);
+    let rows_before = client
+        .execute_cypher_with_params(
+            "MATCH (n:FlexVec) RETURN vector_similarity(n.emb, $qvec) AS score ORDER BY score DESC LIMIT 3",
+            HashMap::from([("qvec".to_string(), qvec)]),
+        )
+        .await
+        .expect("vector search before restart");
+    assert_eq!(rows_before.len(), 3, "the three nearest before restart");
+    drop(client);
 
     // Restart.
     let proc = proc.restart().await;
@@ -576,19 +590,21 @@ async fn a_crash_never_reissues_a_live_node_id() {
 
     let proc = proc.restart_unclean().await;
 
-    let mut params = HashMap::new();
-    params.insert("i".to_string(), pv_string("after"));
-    cypher(&proc, "CREATE (n:IdReuse {v: $i})", params)
+    let mut client = proc.application().await;
+    client
+        .execute_cypher("CREATE (n:IdReuse {v: 'after'})")
         .await
         .expect("create after the restart");
 
-    let rows = cypher_q(&proc, "MATCH (n:IdReuse) RETURN id(n) AS nid, n.v AS v")
+    let rows = client
+        .execute_cypher("MATCH (n:IdReuse) RETURN id(n) AS nid, n.v AS v")
         .await
         .expect("read back");
+    drop(client);
     let mut values: Vec<String> = rows
         .iter()
-        .map(|row| match &row["v"].value {
-            Some(PvKind::StringValue(s)) => s.clone(),
+        .map(|row| match &row["v"] {
+            Value::String(s) => s.clone(),
             other => panic!("unexpected value {other:?}"),
         })
         .collect();
@@ -602,8 +618,8 @@ async fn a_crash_never_reissues_a_live_node_id() {
     );
     let mut ids: Vec<i64> = rows
         .iter()
-        .map(|row| match row["nid"].value {
-            Some(PvKind::IntValue(id)) => id,
+        .map(|row| match row["nid"] {
+            Value::Int(id) => id,
             ref other => panic!("unexpected id {other:?}"),
         })
         .collect();
@@ -634,33 +650,30 @@ async fn flexible_match_visible_after_restart() {
     require_unique(&proc, "FlexPersist", "key").await;
 
     // 2. Create a node with an extra (non-schema) property — exercises FLEXIBLE path.
-    let mut params = HashMap::new();
-    params.insert("k".to_string(), pv_string("fp-key-1"));
-    cypher(
-        &proc,
-        "CREATE (s:FlexPersist {key: $k, extra: 'data'})",
-        params,
-    )
-    .await
-    .expect("create node before restart");
+    let mut client = proc.application().await;
+    let params = HashMap::from([("k".to_string(), Value::String("fp-key-1".to_string()))]);
+    client
+        .execute_cypher_with_params(
+            "CREATE (s:FlexPersist {key: $k, extra: 'data'})",
+            params.clone(),
+        )
+        .await
+        .expect("create node before restart");
 
     // Sanity: node is visible before restart.
-    let mut params = HashMap::new();
-    params.insert("k".to_string(), pv_string("fp-key-1"));
-    let before = cypher(
-        &proc,
-        "MATCH (s:FlexPersist {key: $k}) RETURN count(s) AS cnt",
-        params,
-    )
-    .await
-    .expect("match before restart");
+    let before = client
+        .execute_cypher_with_params(
+            "MATCH (s:FlexPersist {key: $k}) RETURN count(s) AS cnt",
+            params,
+        )
+        .await
+        .expect("match before restart");
     assert_eq!(
-        before.first().and_then(|r| r.get("cnt")).cloned(),
-        Some(PropertyValue {
-            value: Some(PvKind::IntValue(1))
-        }),
+        before.first().and_then(|r| r.get("cnt")),
+        Some(&Value::Int(1)),
         "sanity: node must be visible before restart"
     );
+    drop(client);
 
     // 3. Restart.
     let proc = proc.restart().await;

@@ -15,119 +15,45 @@
 
 use std::collections::HashMap;
 
-use coordinode_client::{CoordinodeClient, Value};
+use coordinode_client::{ClientError, CoordinodeClient, Row, ServerError, Value};
 use coordinode_integration::harness::CoordinodeProcess;
-use coordinode_integration::proto::common::{PropertyValue, property_value::Value as PvKind};
-use coordinode_integration::proto::query::{ExecuteCypherRequest, Row};
+use coordinode_integration::proto::query::ExecuteCypherRequest;
 use coordinode_integration::proto::replication::{
     Journal, ReadConcern, Readiness, WriteConcern, WriteConcernMode, write_concern::W,
 };
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-/// Execute a Cypher query and return rows as column-name → PropertyValue maps.
-async fn cypher_q(proc: &CoordinodeProcess, query: &str) -> Vec<HashMap<String, PropertyValue>> {
-    let mut client = proc.cypher_client().await;
-    let resp = client
-        .execute_cypher(ExecuteCypherRequest {
-            query: query.to_string(),
-            parameters: HashMap::new(),
-            read_preference: 0,
-            read_concern: None,
-            write_concern: None,
-            ..Default::default()
-        })
+/// Run `query` as the next statement of the application `client` belongs to:
+/// it sees what that client's earlier statements did.
+async fn cypher_q(client: &mut CoordinodeClient, query: &str) -> Vec<Row> {
+    client
+        .execute_cypher(query)
         .await
         .expect("execute_cypher must succeed")
-        .into_inner();
-
-    let columns = resp.columns;
-    resp.rows
-        .into_iter()
-        .map(|Row { values }| {
-            columns
-                .iter()
-                .zip(values)
-                .map(|(col, v)| (col.clone(), v))
-                .collect::<HashMap<_, _>>()
-        })
-        .collect()
 }
 
-/// The official client on `proc`, as an application holds one: its later
-/// statements see what its earlier ones did.
-async fn application(proc: &CoordinodeProcess) -> CoordinodeClient {
-    CoordinodeClient::builder(proc.endpoint())
-        .namespace(coordinode_integration::harness::NAMESPACE)
-        .build()
-        .await
-        .expect("connect the client")
-}
-
-/// Execute a write and return its receipt's commit time.
-async fn cypher_write(proc: &CoordinodeProcess, query: &str) -> u64 {
-    let mut client = proc.cypher_client().await;
-    client
-        .execute_cypher(ExecuteCypherRequest {
-            query: query.to_string(),
-            ..Default::default()
-        })
-        .await
-        .expect("the write succeeds")
-        .into_inner()
-        .stats
-        .and_then(|s| s.receipt)
-        .expect("a write reports its receipt")
-        .operation_time
-}
-
-/// [`cypher_q`] for a read that depends on the commit at `after_ts`, waited
-/// for up to ten seconds.
-async fn cypher_q_after(
-    proc: &CoordinodeProcess,
-    query: &str,
-    after_ts: u64,
-) -> Vec<HashMap<String, PropertyValue>> {
-    let mut client = proc.cypher_client().await;
-    let resp = client
-        .execute_cypher(ExecuteCypherRequest {
-            query: query.to_string(),
-            read_concern: Some(ReadConcern {
-                level: 2, // MAJORITY
-                after_ts,
-                ..Default::default()
-            }),
-            ..Default::default()
-        })
-        .await
-        .expect("the causal read succeeds")
-        .into_inner();
-    let columns = resp.columns;
-    resp.rows
-        .into_iter()
-        .map(|Row { values }| {
-            columns
-                .iter()
-                .zip(values)
-                .map(|(col, v)| (col.clone(), v))
-                .collect::<HashMap<_, _>>()
-        })
-        .collect()
+/// The server's refusal in `error`; any other failure is not one.
+fn refusal(error: ClientError) -> Box<ServerError> {
+    match error {
+        ClientError::Server(refused) => refused,
+        other => panic!("not a refusal by the server: {other}"),
+    }
 }
 
 /// Extract a string value from a row by column name.
-fn str_val(row: &HashMap<String, PropertyValue>, col: &str) -> Option<String> {
-    match row.get(col)?.value.as_ref()? {
-        PvKind::StringValue(s) => Some(s.clone()),
+fn str_val(row: &Row, col: &str) -> Option<String> {
+    match row.get(col)? {
+        Value::String(s) => Some(s.clone()),
         _ => None,
     }
 }
 
 /// Extract an i64 value from a row by column name. Temporal `valid_from`
 /// round-trips as an Int (epoch ms) through the gRPC layer.
-fn int_val(row: &HashMap<String, PropertyValue>, col: &str) -> Option<i64> {
-    match row.get(col)?.value.as_ref()? {
-        PvKind::IntValue(n) => Some(*n),
+fn int_val(row: &Row, col: &str) -> Option<i64> {
+    match row.get(col)? {
+        Value::Int(n) => Some(*n),
         _ => None,
     }
 }
@@ -469,17 +395,18 @@ async fn the_http_surface_keeps_readiness_and_the_statement_time() {
 #[tokio::test]
 async fn match_set_persists_across_queries() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
 
     // Step 1: create node via MERGE+SET.
     cypher_q(
-        &server,
+        &mut client,
         "MERGE (p:SetPersist {id: 'x'}) SET p.status = 'active'",
     )
     .await;
 
     // Step 2: update via MATCH+SET — must return "removed" within the same query.
     let step2 = cypher_q(
-        &server,
+        &mut client,
         "MATCH (p:SetPersist {id: 'x'}) SET p.status = 'removed' RETURN p.status AS s",
     )
     .await;
@@ -492,7 +419,7 @@ async fn match_set_persists_across_queries() {
 
     // Step 3: new query — the change must persist.
     let step3 = cypher_q(
-        &server,
+        &mut client,
         "MATCH (p:SetPersist {id: 'x'}) RETURN p.status AS s",
     )
     .await;
@@ -504,6 +431,7 @@ async fn match_set_persists_across_queries() {
          expected 'removed', got {:?}",
         str_val(&step3[0], "s")
     );
+    drop(client);
     server.stop().await;
 }
 
@@ -526,10 +454,11 @@ async fn match_set_persists_across_queries() {
 #[tokio::test]
 async fn set_after_delete_must_not_show_unwritten_value() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
 
     // Step 1: create node.
     cypher_q(
-        &server,
+        &mut client,
         "MERGE (n:SetAfterDelete {id: 'x'}) SET n.status = 'original'",
     )
     .await;
@@ -537,39 +466,18 @@ async fn set_after_delete_must_not_show_unwritten_value() {
     // Step 2: DELETE then SET in the same query.
     // DELETE puts a tombstone; SET's mvcc_get returns None → write is skipped.
     // Bug: out_row.insert still runs → RETURN shows 'ghost' (unwritten value).
-    let mut client = server.cypher_client().await;
     let result = client
-        .execute_cypher(ExecuteCypherRequest {
-            query: "MATCH (n:SetAfterDelete {id: 'x'}) \
-                    DELETE n \
-                    SET n.status = 'ghost' \
-                    RETURN n.status AS s"
-                .to_string(),
-            parameters: HashMap::new(),
-            read_preference: 0,
-            read_concern: None,
-            write_concern: None,
-            ..Default::default()
-        })
+        .execute_cypher(
+            "MATCH (n:SetAfterDelete {id: 'x'}) \
+             DELETE n \
+             SET n.status = 'ghost' \
+             RETURN n.status AS s",
+        )
         .await;
 
     // Either the query errors (acceptable — SET on deleted node is invalid) or it
     // succeeds but must NOT return 'ghost' in any row.
-    if let Ok(resp) = result {
-        let resp = resp.into_inner();
-        let columns = resp.columns;
-        let rows: Vec<HashMap<String, PropertyValue>> = resp
-            .rows
-            .into_iter()
-            .map(|Row { values }| {
-                columns
-                    .iter()
-                    .zip(values)
-                    .map(|(col, v)| (col.clone(), v))
-                    .collect::<HashMap<_, _>>()
-            })
-            .collect();
-
+    if let Ok(rows) = result {
         for row in &rows {
             assert_ne!(
                 str_val(row, "s").as_deref(),
@@ -582,7 +490,7 @@ async fn set_after_delete_must_not_show_unwritten_value() {
 
     // Step 3: node must not exist — DELETE must have been applied.
     let after = cypher_q(
-        &server,
+        &mut client,
         "MATCH (n:SetAfterDelete {id: 'x'}) RETURN n.status AS s",
     )
     .await;
@@ -592,6 +500,7 @@ async fn set_after_delete_must_not_show_unwritten_value() {
         "node must be gone after DELETE — expected 0 rows, got {:?}",
         after.iter().map(|r| str_val(r, "s")).collect::<Vec<_>>()
     );
+    drop(client);
     server.stop().await;
 }
 
@@ -604,24 +513,25 @@ async fn set_after_delete_must_not_show_unwritten_value() {
 #[tokio::test]
 async fn match_set_persists_with_btree_index() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
 
     // Create a B-tree index to force the IndexScan path.
     cypher_q(
-        &server,
+        &mut client,
         "CREATE INDEX idx_set_persist_id ON :SetPersistIdx(id)",
     )
     .await;
 
     // Step 1: create node (index entry is also created).
     cypher_q(
-        &server,
+        &mut client,
         "MERGE (p:SetPersistIdx {id: 'x'}) SET p.status = 'active'",
     )
     .await;
 
     // Step 2: update via MATCH+SET using the index.
     let step2 = cypher_q(
-        &server,
+        &mut client,
         "MATCH (p:SetPersistIdx {id: 'x'}) SET p.status = 'removed' RETURN p.status AS s",
     )
     .await;
@@ -634,7 +544,7 @@ async fn match_set_persists_with_btree_index() {
 
     // Step 3: new query via IndexScan — the change must persist.
     let step3 = cypher_q(
-        &server,
+        &mut client,
         "MATCH (p:SetPersistIdx {id: 'x'}) RETURN p.status AS s",
     )
     .await;
@@ -646,6 +556,7 @@ async fn match_set_persists_with_btree_index() {
          expected 'removed', got {:?}",
         str_val(&step3[0], "s")
     );
+    drop(client);
     server.stop().await;
 }
 
@@ -657,17 +568,18 @@ async fn match_set_persists_with_btree_index() {
 #[tokio::test]
 async fn temporal_edge_alice_works_at_three_companies() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
 
     // Declare the temporal edge type.
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE WORKS_AT TEMPORAL WITH (role: STRING, valid_from: TIMESTAMP, valid_to: TIMESTAMP)",
     )
     .await;
 
     // Create Alice and three companies.
     cypher_q(
-        &server,
+        &mut client,
         "CREATE (:Person {name: 'Alice'}), (:Company {name: 'Acme'}), \
          (:Company {name: 'Google'}), (:Company {name: 'Meta'})",
     )
@@ -682,7 +594,7 @@ async fn temporal_edge_alice_works_at_three_companies() {
     let t_google_end = 1_735_603_200_000_i64; // 2024-12-31 (closed at year-end)
 
     cypher_q(
-        &server,
+        &mut client,
         &format!(
             "MATCH (a:Person {{name: 'Alice'}}), (c:Company {{name: 'Acme'}}) \
              CREATE (a)-[:WORKS_AT {{valid_from: {t_2020}, valid_to: {t_acme_end}, role: 'SWE'}}]->(c)"
@@ -690,7 +602,7 @@ async fn temporal_edge_alice_works_at_three_companies() {
     )
     .await;
     cypher_q(
-        &server,
+        &mut client,
         &format!(
             "MATCH (a:Person {{name: 'Alice'}}), (c:Company {{name: 'Google'}}) \
              CREATE (a)-[:WORKS_AT {{valid_from: {t_2023_jun}, valid_to: {t_google_end}, role: 'Staff'}}]->(c)"
@@ -698,7 +610,7 @@ async fn temporal_edge_alice_works_at_three_companies() {
     )
     .await;
     cypher_q(
-        &server,
+        &mut client,
         &format!(
             "MATCH (a:Person {{name: 'Alice'}}), (c:Company {{name: 'Meta'}}) \
              CREATE (a)-[:WORKS_AT {{valid_from: {t_2025}, role: 'Principal'}}]->(c)"
@@ -708,7 +620,7 @@ async fn temporal_edge_alice_works_at_three_companies() {
 
     // Read enumerates every version: three rows expected.
     let all = cypher_q(
-        &server,
+        &mut client,
         "MATCH (a:Person {name: 'Alice'})-[r:WORKS_AT]->(c:Company) \
          RETURN c.name AS company, r.role AS role, r.valid_from AS vf",
     )
@@ -723,7 +635,7 @@ async fn temporal_edge_alice_works_at_three_companies() {
     // Point-in-time: who did Alice work for on 2024-03-15? Only Google.
     let t_query = 1_710_460_800_000_i64; // 2024-03-15
     let pit = cypher_q(
-        &server,
+        &mut client,
         &format!(
             "MATCH (a:Person {{name: 'Alice'}})-[r:WORKS_AT]->(c:Company) \
              WHERE temporal_active_at(r, {t_query}) \
@@ -753,6 +665,7 @@ async fn temporal_edge_alice_works_at_three_companies() {
         Some(t_2023_jun),
         "valid_from must round-trip through temporal traversal"
     );
+    drop(client);
     server.stop().await;
 }
 
@@ -761,39 +674,33 @@ async fn temporal_edge_alice_works_at_three_companies() {
 #[tokio::test]
 async fn temporal_create_without_valid_from_rejected() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE FOLLOWS_T TEMPORAL WITH (valid_from: TIMESTAMP)",
     )
     .await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE (:Person {name: 'X'}), (:Person {name: 'Y'})",
     )
     .await;
 
     // Attempt to create a temporal edge without valid_from.
-    let mut client = server.cypher_client().await;
     let result = client
-        .execute_cypher(ExecuteCypherRequest {
-            query:
-                "MATCH (a:Person {name: 'X'}), (b:Person {name: 'Y'}) CREATE (a)-[:FOLLOWS_T]->(b)"
-                    .to_string(),
-            parameters: HashMap::new(),
-            read_preference: 0,
-            read_concern: None,
-            write_concern: None,
-            ..Default::default()
-        })
+        .execute_cypher(
+            "MATCH (a:Person {name: 'X'}), (b:Person {name: 'Y'}) CREATE (a)-[:FOLLOWS_T]->(b)",
+        )
         .await;
 
-    let status = result.expect_err("temporal CREATE without valid_from must be rejected");
+    let status = refusal(result.expect_err("temporal CREATE without valid_from must be rejected"));
     assert!(
         status.message().to_lowercase().contains("valid_from")
             || status.message().to_lowercase().contains("temporal"),
         "rejection message must mention valid_from or temporal, got: {}",
         status.message()
     );
+    drop(client);
     server.stop().await;
 }
 
@@ -806,13 +713,14 @@ async fn temporal_create_without_valid_from_rejected() {
 #[tokio::test]
 async fn temporal_closed_version_inactive_after_valid_to() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE EMPLOYED_AT TEMPORAL WITH (valid_from: TIMESTAMP, valid_to: TIMESTAMP)",
     )
     .await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE (:Person {name: 'Sam'}), (:Company {name: 'Initech'})",
     )
     .await;
@@ -823,7 +731,7 @@ async fn temporal_closed_version_inactive_after_valid_to() {
     let t_query_after = 1_735_689_600_000_i64; // 2025-01-01
 
     cypher_q(
-        &server,
+        &mut client,
         &format!(
             "MATCH (a:Person {{name: 'Sam'}}), (c:Company {{name: 'Initech'}}) \
              CREATE (a)-[:EMPLOYED_AT {{valid_from: {t_start}, valid_to: {t_close}}}]->(c)"
@@ -833,7 +741,7 @@ async fn temporal_closed_version_inactive_after_valid_to() {
 
     // Active before the close timestamp.
     let active = cypher_q(
-        &server,
+        &mut client,
         &format!(
             "MATCH (a:Person {{name: 'Sam'}})-[r:EMPLOYED_AT]->(c:Company) \
              WHERE temporal_active_at(r, {t_query_before}) RETURN c.name AS company"
@@ -844,7 +752,7 @@ async fn temporal_closed_version_inactive_after_valid_to() {
 
     // Inactive after the close timestamp.
     let inactive = cypher_q(
-        &server,
+        &mut client,
         &format!(
             "MATCH (a:Person {{name: 'Sam'}})-[r:EMPLOYED_AT]->(c:Company) \
              WHERE temporal_active_at(r, {t_query_after}) RETURN c.name AS company"
@@ -856,6 +764,7 @@ async fn temporal_closed_version_inactive_after_valid_to() {
         "must NOT be active after close, got {} rows",
         inactive.len()
     );
+    drop(client);
     server.stop().await;
 }
 
@@ -865,13 +774,14 @@ async fn temporal_closed_version_inactive_after_valid_to() {
 #[tokio::test]
 async fn temporal_overlaps_filters_by_window() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE LEASED TEMPORAL WITH (valid_from: TIMESTAMP, valid_to: TIMESTAMP)",
     )
     .await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE (:Tenant {name: 'T'}), (:Building {name: 'B'})",
     )
     .await;
@@ -879,7 +789,7 @@ async fn temporal_overlaps_filters_by_window() {
     // Three leases: [100,200), [200,300), [300,400).
     for (vf, vt) in [(100_i64, 200_i64), (200, 300), (300, 400)] {
         cypher_q(
-            &server,
+            &mut client,
             &format!(
                 "MATCH (a:Tenant {{name: 'T'}}), (b:Building {{name: 'B'}}) \
                  CREATE (a)-[:LEASED {{valid_from: {vf}, valid_to: {vt}}}]->(b)"
@@ -890,7 +800,7 @@ async fn temporal_overlaps_filters_by_window() {
 
     // Window [150, 250) overlaps the first two, not the third.
     let rows = cypher_q(
-        &server,
+        &mut client,
         "MATCH (a:Tenant {name: 'T'})-[r:LEASED]->(b:Building) \
          WHERE temporal_overlaps(r, 150, 250) \
          RETURN r.valid_from AS vf",
@@ -909,6 +819,7 @@ async fn temporal_overlaps_filters_by_window() {
         vec![100, 200],
         "overlapping versions are valid_from=100 and 200"
     );
+    drop(client);
     server.stop().await;
 }
 
@@ -918,13 +829,14 @@ async fn temporal_overlaps_filters_by_window() {
 #[tokio::test]
 async fn temporal_set_valid_to_soft_closes_version() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE EMPLOYED_AT TEMPORAL WITH (valid_from: TIMESTAMP, valid_to: TIMESTAMP)",
     )
     .await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE (:Person {name: 'Sam'}), (:Company {name: 'Initech'})",
     )
     .await;
@@ -935,7 +847,7 @@ async fn temporal_set_valid_to_soft_closes_version() {
     let t_query_after = 1_735_689_600_000_i64; // 2025-01-01
 
     cypher_q(
-        &server,
+        &mut client,
         &format!(
             "MATCH (a:Person {{name: 'Sam'}}), (c:Company {{name: 'Initech'}}) \
              CREATE (a)-[:EMPLOYED_AT {{valid_from: {t_start}}}]->(c)"
@@ -944,7 +856,7 @@ async fn temporal_set_valid_to_soft_closes_version() {
     .await;
 
     cypher_q(
-        &server,
+        &mut client,
         &format!(
             "MATCH (:Person {{name: 'Sam'}})-[r:EMPLOYED_AT]->(:Company {{name: 'Initech'}}) \
              SET r.valid_to = {t_close}"
@@ -954,7 +866,7 @@ async fn temporal_set_valid_to_soft_closes_version() {
 
     // Soft-close keeps the version visible to plain MATCH.
     let still_there = cypher_q(
-        &server,
+        &mut client,
         "MATCH (a:Person {name: 'Sam'})-[r:EMPLOYED_AT]->(c:Company) RETURN c.name AS company",
     )
     .await;
@@ -962,7 +874,7 @@ async fn temporal_set_valid_to_soft_closes_version() {
 
     // Active before close.
     let active = cypher_q(
-        &server,
+        &mut client,
         &format!(
             "MATCH (a:Person {{name: 'Sam'}})-[r:EMPLOYED_AT]->(c:Company) \
              WHERE temporal_active_at(r, {t_query_before}) RETURN c.name AS company"
@@ -973,7 +885,7 @@ async fn temporal_set_valid_to_soft_closes_version() {
 
     // Inactive after close.
     let inactive = cypher_q(
-        &server,
+        &mut client,
         &format!(
             "MATCH (a:Person {{name: 'Sam'}})-[r:EMPLOYED_AT]->(c:Company) \
              WHERE temporal_active_at(r, {t_query_after}) RETURN c.name AS company"
@@ -985,6 +897,7 @@ async fn temporal_set_valid_to_soft_closes_version() {
         "must NOT be active after close, got {} rows",
         inactive.len()
     );
+    drop(client);
     server.stop().await;
 }
 
@@ -993,20 +906,21 @@ async fn temporal_set_valid_to_soft_closes_version() {
 #[tokio::test]
 async fn temporal_delete_removes_all_versions() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE ASSIGNED TEMPORAL WITH (valid_from: TIMESTAMP, valid_to: TIMESTAMP)",
     )
     .await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE (:Person {name: 'Pat'}), (:Project {name: 'Apollo'})",
     )
     .await;
 
     for (vf, vt) in [(1_000_i64, 2_000_i64), (2_000, 3_000), (3_000, 4_000)] {
         cypher_q(
-            &server,
+            &mut client,
             &format!(
                 "MATCH (a:Person {{name: 'Pat'}}), (p:Project {{name: 'Apollo'}}) \
                  CREATE (a)-[:ASSIGNED {{valid_from: {vf}, valid_to: {vt}}}]->(p)"
@@ -1016,20 +930,20 @@ async fn temporal_delete_removes_all_versions() {
     }
 
     let before = cypher_q(
-        &server,
+        &mut client,
         "MATCH (a:Person {name: 'Pat'})-[r:ASSIGNED]->(p:Project) RETURN p.name AS project",
     )
     .await;
     assert_eq!(before.len(), 3, "three versions before DELETE");
 
     cypher_q(
-        &server,
+        &mut client,
         "MATCH (a:Person {name: 'Pat'})-[r:ASSIGNED]->(p:Project {name: 'Apollo'}) DELETE r",
     )
     .await;
 
     let after = cypher_q(
-        &server,
+        &mut client,
         "MATCH (a:Person {name: 'Pat'})-[r:ASSIGNED]->(p:Project) RETURN p.name AS project",
     )
     .await;
@@ -1038,6 +952,7 @@ async fn temporal_delete_removes_all_versions() {
         "DELETE on temporal edge must remove every version, got {} rows",
         after.len()
     );
+    drop(client);
     server.stop().await;
 }
 
@@ -1046,33 +961,32 @@ async fn temporal_delete_removes_all_versions() {
 #[tokio::test]
 async fn set_on_non_temporal_edge_property() {
     let server = CoordinodeProcess::start().await;
-    cypher_q(&server, "CREATE (:User {id: 'u1'}), (:User {id: 'u2'})").await;
+    let mut client = server.application().await;
+    cypher_q(&mut client, "CREATE (:User {id: 'u1'}), (:User {id: 'u2'})").await;
     cypher_q(
-        &server,
+        &mut client,
         "MATCH (a:User {id: 'u1'}), (b:User {id: 'u2'}) CREATE (a)-[:LIKES {weight: 1.0}]->(b)",
     )
     .await;
 
     cypher_q(
-        &server,
+        &mut client,
         "MATCH (a:User {id: 'u1'})-[r:LIKES]->(b:User {id: 'u2'}) SET r.weight = 5.5",
     )
     .await;
 
     let rows = cypher_q(
-        &server,
+        &mut client,
         "MATCH (a:User {id: 'u1'})-[r:LIKES]->(b:User {id: 'u2'}) RETURN r.weight AS w",
     )
     .await;
     assert_eq!(rows.len(), 1);
-    let weight = rows[0]
-        .get("w")
-        .and_then(|pv| pv.value.as_ref())
-        .and_then(|kind| match kind {
-            PvKind::FloatValue(f) => Some(*f),
-            _ => None,
-        });
-    assert_eq!(weight, Some(5.5), "SET on edge property must update value");
+    assert_eq!(
+        rows[0]["w"],
+        Value::Float(5.5),
+        "SET on edge property must update value"
+    );
+    drop(client);
     server.stop().await;
 }
 
@@ -1081,13 +995,14 @@ async fn set_on_non_temporal_edge_property() {
 #[tokio::test]
 async fn temporal_set_valid_to_null_reopens_version() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE HOLDS TEMPORAL WITH (valid_from: TIMESTAMP, valid_to: TIMESTAMP)",
     )
     .await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE (:Person {name: 'Q'}), (:Asset {name: 'A'})",
     )
     .await;
@@ -1097,7 +1012,7 @@ async fn temporal_set_valid_to_null_reopens_version() {
     let t_query_after = 1_735_689_600_000_i64; // 2025-01-01
 
     cypher_q(
-        &server,
+        &mut client,
         &format!(
             "MATCH (a:Person {{name: 'Q'}}), (x:Asset {{name: 'A'}}) \
              CREATE (a)-[:HOLDS {{valid_from: {t_start}, valid_to: {t_close}}}]->(x)"
@@ -1107,7 +1022,7 @@ async fn temporal_set_valid_to_null_reopens_version() {
 
     // Confirm closed.
     let closed = cypher_q(
-        &server,
+        &mut client,
         &format!(
             "MATCH (a:Person {{name: 'Q'}})-[r:HOLDS]->(x:Asset) \
              WHERE temporal_active_at(r, {t_query_after}) RETURN x.name AS asset"
@@ -1118,13 +1033,13 @@ async fn temporal_set_valid_to_null_reopens_version() {
 
     // Re-open: SET valid_to = NULL.
     cypher_q(
-        &server,
+        &mut client,
         "MATCH (:Person {name: 'Q'})-[r:HOLDS]->(:Asset {name: 'A'}) SET r.valid_to = null",
     )
     .await;
 
     let reopened = cypher_q(
-        &server,
+        &mut client,
         &format!(
             "MATCH (a:Person {{name: 'Q'}})-[r:HOLDS]->(x:Asset) \
              WHERE temporal_active_at(r, {t_query_after}) RETURN x.name AS asset"
@@ -1137,6 +1052,7 @@ async fn temporal_set_valid_to_null_reopens_version() {
         "after SET valid_to=null version must be active again, got {} rows",
         reopened.len()
     );
+    drop(client);
     server.stop().await;
 }
 
@@ -1145,40 +1061,34 @@ async fn temporal_set_valid_to_null_reopens_version() {
 #[tokio::test]
 async fn temporal_set_valid_from_rejected() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE PHASED TEMPORAL WITH (valid_from: TIMESTAMP, valid_to: TIMESTAMP)",
     )
     .await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE (:Stage {name: 'S'}), (:Project {name: 'P'})",
     )
     .await;
     cypher_q(
-        &server,
+        &mut client,
         "MATCH (a:Stage {name: 'S'}), (p:Project {name: 'P'}) \
          CREATE (a)-[:PHASED {valid_from: 1000}]->(p)",
     )
     .await;
 
-    let mut client = server.cypher_client().await;
     let result = client
-        .execute_cypher(ExecuteCypherRequest {
-            query: "MATCH (:Stage)-[r:PHASED]->(:Project) SET r.valid_from = 2000".to_string(),
-            parameters: HashMap::new(),
-            read_preference: 0,
-            read_concern: None,
-            write_concern: None,
-            ..Default::default()
-        })
+        .execute_cypher("MATCH (:Stage)-[r:PHASED]->(:Project) SET r.valid_from = 2000")
         .await;
-    let status = result.expect_err("SET r.valid_from must be rejected on temporal edges");
+    let status = refusal(result.expect_err("SET r.valid_from must be rejected on temporal edges"));
     assert!(
         status.message().contains("valid_from"),
         "rejection must mention valid_from, got: {}",
         status.message()
     );
+    drop(client);
     server.stop().await;
 }
 
@@ -1186,31 +1096,26 @@ async fn temporal_set_valid_from_rejected() {
 #[tokio::test]
 async fn temporal_invalid_interval_rejected() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE TIMED TEMPORAL WITH (valid_from: TIMESTAMP, valid_to: TIMESTAMP)",
     )
     .await;
-    cypher_q(&server, "CREATE (:A {n:1}), (:B {n:2})").await;
+    cypher_q(&mut client, "CREATE (:A {n:1}), (:B {n:2})").await;
 
-    let mut client = server.cypher_client().await;
     let result = client
-        .execute_cypher(ExecuteCypherRequest {
-            query: "MATCH (a:A), (b:B) CREATE (a)-[:TIMED {valid_from: 200, valid_to: 100}]->(b)"
-                .to_string(),
-            parameters: HashMap::new(),
-            read_preference: 0,
-            read_concern: None,
-            write_concern: None,
-            ..Default::default()
-        })
+        .execute_cypher(
+            "MATCH (a:A), (b:B) CREATE (a)-[:TIMED {valid_from: 200, valid_to: 100}]->(b)",
+        )
         .await;
-    let status = result.expect_err("inverted interval must be rejected");
+    let status = refusal(result.expect_err("inverted interval must be rejected"));
     assert!(
         status.message().contains("valid_to") || status.message().contains("valid_from"),
         "rejection must mention timestamps, got: {}",
         status.message()
     );
+    drop(client);
     server.stop().await;
 }
 
@@ -1219,15 +1124,20 @@ async fn temporal_invalid_interval_rejected() {
 #[tokio::test]
 async fn detach_delete_cascades_temporal_versions() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE LEASE TEMPORAL WITH (valid_from: TIMESTAMP, valid_to: TIMESTAMP)",
     )
     .await;
-    cypher_q(&server, "CREATE (:Tenant {name: 'X'}), (:Unit {name: 'U'})").await;
+    cypher_q(
+        &mut client,
+        "CREATE (:Tenant {name: 'X'}), (:Unit {name: 'U'})",
+    )
+    .await;
     for (vf, vt) in [(1_i64, 100_i64), (100, 200), (200, 300)] {
         cypher_q(
-            &server,
+            &mut client,
             &format!(
                 "MATCH (a:Tenant {{name: 'X'}}), (u:Unit {{name: 'U'}}) \
                  CREATE (a)-[:LEASE {{valid_from: {vf}, valid_to: {vt}}}]->(u)"
@@ -1238,17 +1148,17 @@ async fn detach_delete_cascades_temporal_versions() {
 
     // Verify all 3 versions present.
     let before = cypher_q(
-        &server,
+        &mut client,
         "MATCH (a:Tenant)-[r:LEASE]->(u:Unit) RETURN r.valid_from AS vf",
     )
     .await;
     assert_eq!(before.len(), 3);
 
     // DETACH DELETE the tenant — must cascade through every version.
-    cypher_q(&server, "MATCH (a:Tenant {name: 'X'}) DETACH DELETE a").await;
+    cypher_q(&mut client, "MATCH (a:Tenant {name: 'X'}) DETACH DELETE a").await;
 
     let after = cypher_q(
-        &server,
+        &mut client,
         "MATCH (a:Tenant)-[r:LEASE]->(u:Unit) RETURN r.valid_from AS vf",
     )
     .await;
@@ -1257,6 +1167,7 @@ async fn detach_delete_cascades_temporal_versions() {
         "DETACH DELETE must remove every temporal version, got {} survivors",
         after.len()
     );
+    drop(client);
     server.stop().await;
 }
 
@@ -1265,31 +1176,25 @@ async fn detach_delete_cascades_temporal_versions() {
 #[tokio::test]
 async fn temporal_merge_rejected() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE MERGE_T TEMPORAL WITH (valid_from: TIMESTAMP)",
     )
     .await;
-    cypher_q(&server, "CREATE (:A {n: 1}), (:B {n: 2})").await;
+    cypher_q(&mut client, "CREATE (:A {n: 1}), (:B {n: 2})").await;
 
-    let mut client = server.cypher_client().await;
     let result = client
-        .execute_cypher(ExecuteCypherRequest {
-            query: "MATCH (a:A), (b:B) MERGE (a)-[r:MERGE_T {valid_from: 100}]->(b)".to_string(),
-            parameters: HashMap::new(),
-            read_preference: 0,
-            read_concern: None,
-            write_concern: None,
-            ..Default::default()
-        })
+        .execute_cypher("MATCH (a:A), (b:B) MERGE (a)-[r:MERGE_T {valid_from: 100}]->(b)")
         .await;
-    let status = result.expect_err("MERGE on temporal edge type must be rejected");
+    let status = refusal(result.expect_err("MERGE on temporal edge type must be rejected"));
     assert!(
         status.message().to_lowercase().contains("temporal")
             && status.message().to_lowercase().contains("merge"),
         "rejection must mention temporal + merge, got: {}",
         status.message()
     );
+    drop(client);
     server.stop().await;
 }
 
@@ -1297,15 +1202,16 @@ async fn temporal_merge_rejected() {
 #[tokio::test]
 async fn temporal_overlaps_with_parameters() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE WINDOWED TEMPORAL WITH (valid_from: TIMESTAMP, valid_to: TIMESTAMP)",
     )
     .await;
-    cypher_q(&server, "CREATE (:S {n: 1}), (:T {n: 2})").await;
+    cypher_q(&mut client, "CREATE (:S {n: 1}), (:T {n: 2})").await;
     for (vf, vt) in [(100_i64, 200_i64), (200, 300), (300, 400)] {
         cypher_q(
-            &server,
+            &mut client,
             &format!(
                 "MATCH (s:S), (t:T) CREATE (s)-[:WINDOWED {{valid_from: {vf}, valid_to: {vt}}}]->(t)"
             ),
@@ -1313,40 +1219,25 @@ async fn temporal_overlaps_with_parameters() {
         .await;
     }
 
-    let mut client = server.cypher_client().await;
-    let mut params = HashMap::new();
-    params.insert(
-        "t0".to_string(),
-        PropertyValue {
-            value: Some(PvKind::IntValue(150)),
-        },
-    );
-    params.insert(
-        "t1".to_string(),
-        PropertyValue {
-            value: Some(PvKind::IntValue(250)),
-        },
-    );
-    let resp = client
-        .execute_cypher(ExecuteCypherRequest {
-            query: "MATCH (s:S)-[r:WINDOWED]->(t:T) \
-                    WHERE temporal_overlaps(r, $t0, $t1) \
-                    RETURN r.valid_from AS vf"
-                .to_string(),
-            parameters: params,
-            read_preference: 0,
-            read_concern: None,
-            write_concern: None,
-            ..Default::default()
-        })
+    let params = HashMap::from([
+        ("t0".to_string(), Value::Int(150)),
+        ("t1".to_string(), Value::Int(250)),
+    ]);
+    let rows = client
+        .execute_cypher_with_params(
+            "MATCH (s:S)-[r:WINDOWED]->(t:T) \
+             WHERE temporal_overlaps(r, $t0, $t1) \
+             RETURN r.valid_from AS vf",
+            params,
+        )
         .await
-        .expect("query must succeed")
-        .into_inner();
+        .expect("query must succeed");
     assert_eq!(
-        resp.rows.len(),
+        rows.len(),
         2,
         "parameter-bound temporal_overlaps must return the two overlapping versions"
     );
+    drop(client);
     server.stop().await;
 }
 
@@ -1358,7 +1249,7 @@ async fn temporal_self_loop() {
     let server = CoordinodeProcess::start().await;
     // The client ends before the server is stopped.
     {
-        let mut client = application(&server).await;
+        let mut client = server.application().await;
         for setup in [
             "CREATE EDGE TYPE FOLLOWS_SELF TEMPORAL WITH (valid_from: TIMESTAMP)",
             "CREATE (:Node {id: 'n1'})",
@@ -1399,15 +1290,16 @@ async fn temporal_self_loop() {
 #[tokio::test]
 async fn temporal_active_at_on_non_temporal_edge_returns_false() {
     let server = CoordinodeProcess::start().await;
-    cypher_q(&server, "CREATE (:U {id: 'a'}), (:U {id: 'b'})").await;
+    let mut client = server.application().await;
+    cypher_q(&mut client, "CREATE (:U {id: 'a'}), (:U {id: 'b'})").await;
     cypher_q(
-        &server,
+        &mut client,
         "MATCH (a:U {id: 'a'}), (b:U {id: 'b'}) CREATE (a)-[:LINKS {weight: 1}]->(b)",
     )
     .await;
 
     let rows = cypher_q(
-        &server,
+        &mut client,
         "MATCH (a:U)-[r:LINKS]->(b:U) WHERE temporal_active_at(r, 100) RETURN b.id AS id",
     )
     .await;
@@ -1416,6 +1308,7 @@ async fn temporal_active_at_on_non_temporal_edge_returns_false() {
         "temporal_active_at on non-temporal edge must filter out the row, got {} rows",
         rows.len()
     );
+    drop(client);
     server.stop().await;
 }
 
@@ -1424,25 +1317,26 @@ async fn temporal_active_at_on_non_temporal_edge_returns_false() {
 #[tokio::test]
 async fn temporal_overlapping_open_versions_engine_permissive() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE OPEN_T TEMPORAL WITH (valid_from: TIMESTAMP, valid_to: TIMESTAMP)",
     )
     .await;
-    cypher_q(&server, "CREATE (:X {n: 1}), (:Y {n: 2})").await;
+    cypher_q(&mut client, "CREATE (:X {n: 1}), (:Y {n: 2})").await;
     cypher_q(
-        &server,
+        &mut client,
         "MATCH (x:X), (y:Y) CREATE (x)-[:OPEN_T {valid_from: 100}]->(y)",
     )
     .await;
     cypher_q(
-        &server,
+        &mut client,
         "MATCH (x:X), (y:Y) CREATE (x)-[:OPEN_T {valid_from: 200}]->(y)",
     )
     .await;
 
     let rows = cypher_q(
-        &server,
+        &mut client,
         "MATCH (x:X)-[r:OPEN_T]->(y:Y) WHERE temporal_active_at(r, 250) RETURN r.valid_from AS vf",
     )
     .await;
@@ -1451,6 +1345,7 @@ async fn temporal_overlapping_open_versions_engine_permissive() {
         2,
         "two open versions both match temporal_active_at — engine is permissive"
     );
+    drop(client);
     server.stop().await;
 }
 
@@ -1459,15 +1354,16 @@ async fn temporal_overlapping_open_versions_engine_permissive() {
 #[tokio::test]
 async fn temporal_match_without_edge_variable_does_not_fan_out() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE LINKED TEMPORAL WITH (valid_from: TIMESTAMP, valid_to: TIMESTAMP)",
     )
     .await;
-    cypher_q(&server, "CREATE (:Src {n: 1}), (:Dst {n: 2})").await;
+    cypher_q(&mut client, "CREATE (:Src {n: 1}), (:Dst {n: 2})").await;
     for (vf, vt) in [(1_i64, 2_i64), (2, 3), (3, 4)] {
         cypher_q(
-            &server,
+            &mut client,
             &format!(
                 "MATCH (s:Src), (d:Dst) CREATE (s)-[:LINKED {{valid_from: {vf}, valid_to: {vt}}}]->(d)"
             ),
@@ -1476,17 +1372,26 @@ async fn temporal_match_without_edge_variable_does_not_fan_out() {
     }
 
     // With edge variable → 3 rows (one per version).
-    let with_r = cypher_q(&server, "MATCH (s:Src)-[r:LINKED]->(d:Dst) RETURN d.n AS n").await;
+    let with_r = cypher_q(
+        &mut client,
+        "MATCH (s:Src)-[r:LINKED]->(d:Dst) RETURN d.n AS n",
+    )
+    .await;
     assert_eq!(with_r.len(), 3, "with edge variable must fan out");
 
     // Without edge variable → 1 row (pair existence).
-    let without_r = cypher_q(&server, "MATCH (s:Src)-[:LINKED]->(d:Dst) RETURN d.n AS n").await;
+    let without_r = cypher_q(
+        &mut client,
+        "MATCH (s:Src)-[:LINKED]->(d:Dst) RETURN d.n AS n",
+    )
+    .await;
     assert_eq!(
         without_r.len(),
         1,
         "without edge variable must NOT fan out, got {} rows",
         without_r.len()
     );
+    drop(client);
     server.stop().await;
 }
 
@@ -1497,30 +1402,35 @@ async fn temporal_match_without_edge_variable_does_not_fan_out() {
 #[tokio::test]
 async fn wildcard_mixed_temporal_and_non_temporal() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE WORK TEMPORAL WITH (valid_from: TIMESTAMP, valid_to: TIMESTAMP)",
     )
     .await;
-    cypher_q(&server, "CREATE (:P {n: 1}), (:C {n: 2})").await;
+    cypher_q(&mut client, "CREATE (:P {n: 1}), (:C {n: 2})").await;
     cypher_q(
-        &server,
+        &mut client,
         "MATCH (p:P), (c:C) CREATE (p)-[:WORK {valid_from: 100}]->(c)",
     )
     .await;
     cypher_q(
-        &server,
+        &mut client,
         "MATCH (p:P), (c:C) CREATE (p)-[:WORK {valid_from: 200}]->(c)",
     )
     .await;
     // Non-temporal edge on same pair.
     cypher_q(
-        &server,
+        &mut client,
         "MATCH (p:P), (c:C) CREATE (p)-[:KNOWS {since: 999}]->(c)",
     )
     .await;
 
-    let rows = cypher_q(&server, "MATCH (p:P)-[r]->(c:C) RETURN r AS type_marker").await;
+    let rows = cypher_q(
+        &mut client,
+        "MATCH (p:P)-[r]->(c:C) RETURN r AS type_marker",
+    )
+    .await;
     // 2 WORK versions + 1 KNOWS = 3.
     assert_eq!(
         rows.len(),
@@ -1528,6 +1438,7 @@ async fn wildcard_mixed_temporal_and_non_temporal() {
         "wildcard must fan out per-version for temporal and once per pair for non-temporal, got {}",
         rows.len()
     );
+    drop(client);
     server.stop().await;
 }
 
@@ -1536,22 +1447,23 @@ async fn wildcard_mixed_temporal_and_non_temporal() {
 #[tokio::test]
 async fn temporal_backward_traversal() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE OWNED TEMPORAL WITH (valid_from: TIMESTAMP, valid_to: TIMESTAMP)",
     )
     .await;
-    cypher_q(&server, "CREATE (:Owner {n: 'O'}), (:Asset {n: 'A'})").await;
+    cypher_q(&mut client, "CREATE (:Owner {n: 'O'}), (:Asset {n: 'A'})").await;
     for vf in [100_i64, 200, 300] {
         cypher_q(
-            &server,
+            &mut client,
             &format!("MATCH (o:Owner), (a:Asset) CREATE (o)-[:OWNED {{valid_from: {vf}}}]->(a)"),
         )
         .await;
     }
 
     let rows = cypher_q(
-        &server,
+        &mut client,
         "MATCH (a:Asset)<-[r:OWNED]-(o:Owner) RETURN r.valid_from AS vf",
     )
     .await;
@@ -1561,6 +1473,7 @@ async fn temporal_backward_traversal() {
         "backward traversal must enumerate all versions, got {}",
         rows.len()
     );
+    drop(client);
     server.stop().await;
 }
 
@@ -1569,40 +1482,42 @@ async fn temporal_backward_traversal() {
 #[tokio::test]
 async fn multiple_temporal_traversals() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE EMP TEMPORAL WITH (valid_from: TIMESTAMP, valid_to: TIMESTAMP)",
     )
     .await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE IN_GROUP TEMPORAL WITH (valid_from: TIMESTAMP, valid_to: TIMESTAMP)",
     )
     .await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE (:Person {n: 'p'}), (:Company {n: 'c'}), (:Group {n: 'g'})",
     )
     .await;
     cypher_q(
-        &server,
+        &mut client,
         "MATCH (p:Person), (c:Company) CREATE (p)-[:EMP {valid_from: 100, valid_to: 500}]->(c)",
     )
     .await;
     cypher_q(
-        &server,
+        &mut client,
         "MATCH (c:Company), (g:Group) CREATE (c)-[:IN_GROUP {valid_from: 200, valid_to: 600}]->(g)",
     )
     .await;
 
     let rows = cypher_q(
-        &server,
+        &mut client,
         "MATCH (p:Person)-[r1:EMP]->(c:Company)-[r2:IN_GROUP]->(g:Group) \
          WHERE temporal_active_at(r1, 300) AND temporal_active_at(r2, 300) \
          RETURN g.n AS group_name",
     )
     .await;
     assert_eq!(rows.len(), 1, "both temporal predicates must apply");
+    drop(client);
     server.stop().await;
 }
 
@@ -1610,32 +1525,34 @@ async fn multiple_temporal_traversals() {
 #[tokio::test]
 async fn temporal_set_multi_property() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE PHASE TEMPORAL WITH (valid_from: TIMESTAMP, valid_to: TIMESTAMP, tag: STRING)",
     )
     .await;
-    cypher_q(&server, "CREATE (:Stage {n: 'A'}), (:Project {n: 'B'})").await;
+    cypher_q(&mut client, "CREATE (:Stage {n: 'A'}), (:Project {n: 'B'})").await;
     cypher_q(
-        &server,
+        &mut client,
         "MATCH (s:Stage), (p:Project) CREATE (s)-[:PHASE {valid_from: 100, tag: 'init'}]->(p)",
     )
     .await;
 
     cypher_q(
-        &server,
+        &mut client,
         "MATCH (:Stage)-[r:PHASE]->(:Project) SET r.valid_to = 200, r.tag = 'done'",
     )
     .await;
 
     let rows = cypher_q(
-        &server,
+        &mut client,
         "MATCH (s:Stage)-[r:PHASE]->(p:Project) RETURN r.valid_to AS vt, r.tag AS lab",
     )
     .await;
     assert_eq!(rows.len(), 1);
     assert_eq!(int_val(&rows[0], "vt"), Some(200));
     assert_eq!(str_val(&rows[0], "lab").as_deref(), Some("done"));
+    drop(client);
     server.stop().await;
 }
 
@@ -1645,29 +1562,30 @@ async fn temporal_set_multi_property() {
 #[tokio::test]
 async fn temporal_predicate_in_and_chain() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE ENG TEMPORAL WITH (valid_from: TIMESTAMP, valid_to: TIMESTAMP, role: STRING)",
     )
     .await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE (:Dev {n: 'd1'}), (:Repo {n: 'r1'}), (:Repo {n: 'r2'})",
     )
     .await;
     cypher_q(
-        &server,
+        &mut client,
         "MATCH (d:Dev), (r:Repo {n: 'r1'}) CREATE (d)-[:ENG {valid_from: 100, role: 'maintainer'}]->(r)",
     )
     .await;
     cypher_q(
-        &server,
+        &mut client,
         "MATCH (d:Dev), (r:Repo {n: 'r2'}) CREATE (d)-[:ENG {valid_from: 100, role: 'contributor'}]->(r)",
     )
     .await;
 
     let rows = cypher_q(
-        &server,
+        &mut client,
         "MATCH (d:Dev)-[r:ENG]->(p:Repo) \
          WHERE temporal_active_at(r, 200) AND r.role = 'maintainer' \
          RETURN p.n AS repo",
@@ -1679,6 +1597,7 @@ async fn temporal_predicate_in_and_chain() {
         "AND-chain must combine temporal + property predicates"
     );
     assert_eq!(str_val(&rows[0], "repo").as_deref(), Some("r1"));
+    drop(client);
     server.stop().await;
 }
 
@@ -1686,24 +1605,26 @@ async fn temporal_predicate_in_and_chain() {
 #[tokio::test]
 async fn temporal_active_at_with_null_returns_false() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE NTEST TEMPORAL WITH (valid_from: TIMESTAMP)",
     )
     .await;
-    cypher_q(&server, "CREATE (:A), (:B)").await;
+    cypher_q(&mut client, "CREATE (:A), (:B)").await;
     cypher_q(
-        &server,
+        &mut client,
         "MATCH (a:A), (b:B) CREATE (a)-[:NTEST {valid_from: 100}]->(b)",
     )
     .await;
 
     let rows = cypher_q(
-        &server,
+        &mut client,
         "MATCH (a:A)-[r:NTEST]->(b:B) WHERE temporal_active_at(r, null) RETURN b",
     )
     .await;
     assert!(rows.is_empty(), "NULL timestamp must filter out everything");
+    drop(client);
     server.stop().await;
 }
 
@@ -1713,24 +1634,29 @@ async fn temporal_active_at_with_null_returns_false() {
 #[tokio::test]
 async fn temporal_duplicate_valid_from_overwrites() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE DUP TEMPORAL WITH (valid_from: TIMESTAMP, tag: STRING)",
     )
     .await;
-    cypher_q(&server, "CREATE (:X {n: 1}), (:Y {n: 2})").await;
+    cypher_q(&mut client, "CREATE (:X {n: 1}), (:Y {n: 2})").await;
     cypher_q(
-        &server,
+        &mut client,
         "MATCH (x:X), (y:Y) CREATE (x)-[:DUP {valid_from: 100, tag: 'first'}]->(y)",
     )
     .await;
     cypher_q(
-        &server,
+        &mut client,
         "MATCH (x:X), (y:Y) CREATE (x)-[:DUP {valid_from: 100, tag: 'second'}]->(y)",
     )
     .await;
 
-    let rows = cypher_q(&server, "MATCH (x:X)-[r:DUP]->(y:Y) RETURN r.tag AS lab").await;
+    let rows = cypher_q(
+        &mut client,
+        "MATCH (x:X)-[r:DUP]->(y:Y) RETURN r.tag AS lab",
+    )
+    .await;
     assert_eq!(
         rows.len(),
         1,
@@ -1741,6 +1667,7 @@ async fn temporal_duplicate_valid_from_overwrites() {
         Some("second"),
         "second write wins on duplicate key"
     );
+    drop(client);
     server.stop().await;
 }
 
@@ -1748,23 +1675,24 @@ async fn temporal_duplicate_valid_from_overwrites() {
 #[tokio::test]
 async fn temporal_negative_valid_from_works() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE HIST TEMPORAL WITH (valid_from: TIMESTAMP)",
     )
     .await;
-    cypher_q(&server, "CREATE (:E {n: 1}), (:F {n: 2})").await;
+    cypher_q(&mut client, "CREATE (:E {n: 1}), (:F {n: 2})").await;
 
     for vf in [-1_000_i64, 0, 1_000] {
         cypher_q(
-            &server,
+            &mut client,
             &format!("MATCH (e:E), (f:F) CREATE (e)-[:HIST {{valid_from: {vf}}}]->(f)"),
         )
         .await;
     }
 
     let rows = cypher_q(
-        &server,
+        &mut client,
         "MATCH (e:E)-[r:HIST]->(f:F) RETURN r.valid_from AS vf",
     )
     .await;
@@ -1776,6 +1704,7 @@ async fn temporal_negative_valid_from_works() {
     let mut vfs: Vec<i64> = rows.iter().filter_map(|r| int_val(r, "vf")).collect();
     vfs.sort();
     assert_eq!(vfs, vec![-1_000, 0, 1_000]);
+    drop(client);
     server.stop().await;
 }
 
@@ -1784,27 +1713,31 @@ async fn temporal_negative_valid_from_works() {
 #[tokio::test]
 async fn temporal_survives_restart() {
     let mut server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE PERSIST TEMPORAL WITH (valid_from: TIMESTAMP, valid_to: TIMESTAMP, role: STRING)",
     )
     .await;
-    cypher_q(&server, "CREATE (:U {id: 'u1'}), (:R {id: 'r1'})").await;
+    cypher_q(&mut client, "CREATE (:U {id: 'u1'}), (:R {id: 'r1'})").await;
     cypher_q(
-        &server,
+        &mut client,
         "MATCH (u:U), (r:R) CREATE (u)-[:PERSIST {valid_from: 100, valid_to: 200, role: 'A'}]->(r)",
     )
     .await;
     cypher_q(
-        &server,
+        &mut client,
         "MATCH (u:U), (r:R) CREATE (u)-[:PERSIST {valid_from: 200, role: 'B'}]->(r)",
     )
     .await;
 
+    drop(client);
     server = server.restart().await;
+    // A new client: nothing of the old one's session bounds its reads.
+    let mut client = server.application().await;
 
     let rows = cypher_q(
-        &server,
+        &mut client,
         "MATCH (u:U)-[r:PERSIST]->(x:R) RETURN r.valid_from AS vf, r.role AS role",
     )
     .await;
@@ -1817,7 +1750,7 @@ async fn temporal_survives_restart() {
 
     // Point-in-time on restored data.
     let at_150 = cypher_q(
-        &server,
+        &mut client,
         "MATCH (u:U)-[r:PERSIST]->(x:R) WHERE temporal_active_at(r, 150) RETURN r.role AS role",
     )
     .await;
@@ -1825,12 +1758,13 @@ async fn temporal_survives_restart() {
     assert_eq!(str_val(&at_150[0], "role").as_deref(), Some("A"));
 
     let at_250 = cypher_q(
-        &server,
+        &mut client,
         "MATCH (u:U)-[r:PERSIST]->(x:R) WHERE temporal_active_at(r, 250) RETURN r.role AS role",
     )
     .await;
     assert_eq!(at_250.len(), 1);
     assert_eq!(str_val(&at_250[0], "role").as_deref(), Some("B"));
+    drop(client);
     server.stop().await;
 }
 
@@ -1840,27 +1774,28 @@ async fn temporal_survives_restart() {
 #[tokio::test]
 async fn temporal_boundary_valid_from() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE BOUND TEMPORAL WITH (valid_from: TIMESTAMP)",
     )
     .await;
-    cypher_q(&server, "CREATE (:M {n: 1}), (:N {n: 2})").await;
+    cypher_q(&mut client, "CREATE (:M {n: 1}), (:N {n: 2})").await;
 
     let big = i64::MAX - 1;
     cypher_q(
-        &server,
+        &mut client,
         &format!("MATCH (a:M), (b:N) CREATE (a)-[:BOUND {{valid_from: {big}}}]->(b)"),
     )
     .await;
     cypher_q(
-        &server,
+        &mut client,
         "MATCH (a:M), (b:N) CREATE (a)-[:BOUND {valid_from: 0}]->(b)",
     )
     .await;
 
     let rows = cypher_q(
-        &server,
+        &mut client,
         "MATCH (a:M)-[r:BOUND]->(b:N) RETURN r.valid_from AS vf",
     )
     .await;
@@ -1868,6 +1803,7 @@ async fn temporal_boundary_valid_from() {
     let mut vfs: Vec<i64> = rows.iter().filter_map(|r| int_val(r, "vf")).collect();
     vfs.sort();
     assert_eq!(vfs, vec![0, big], "boundary values survive round-trip");
+    drop(client);
     server.stop().await;
 }
 
@@ -1876,24 +1812,26 @@ async fn temporal_boundary_valid_from() {
 #[tokio::test]
 async fn temporal_overlaps_inverted_window_returns_empty() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE INV TEMPORAL WITH (valid_from: TIMESTAMP, valid_to: TIMESTAMP)",
     )
     .await;
-    cypher_q(&server, "CREATE (:A), (:B)").await;
+    cypher_q(&mut client, "CREATE (:A), (:B)").await;
     cypher_q(
-        &server,
+        &mut client,
         "MATCH (a:A), (b:B) CREATE (a)-[:INV {valid_from: 100, valid_to: 200}]->(b)",
     )
     .await;
 
     let rows = cypher_q(
-        &server,
+        &mut client,
         "MATCH (a:A)-[r:INV]->(b:B) WHERE temporal_overlaps(r, 500, 100) RETURN b",
     )
     .await;
     assert!(rows.is_empty(), "inverted window must produce no matches");
+    drop(client);
     server.stop().await;
 }
 
@@ -1903,31 +1841,33 @@ async fn temporal_overlaps_inverted_window_returns_empty() {
 #[tokio::test]
 async fn as_of_timestamp_composes_with_temporal_active_at() {
     let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
     cypher_q(
-        &server,
+        &mut client,
         "CREATE EDGE TYPE BITEMP TEMPORAL WITH (valid_from: TIMESTAMP, valid_to: TIMESTAMP)",
     )
     .await;
-    cypher_q(&server, "CREATE (:P {n: 'p'}), (:Q {n: 'q'})").await;
-    let now_us = cypher_write(
-        &server,
-        "MATCH (p:P), (q:Q) CREATE (p)-[:BITEMP {valid_from: 100, valid_to: 200}]->(q)",
-    )
-    .await;
+    cypher_q(&mut client, "CREATE (:P {n: 'p'}), (:Q {n: 'q'})").await;
+    let (_, written) = client
+        .execute_causal_write(
+            "MATCH (p:P), (q:Q) CREATE (p)-[:BITEMP {valid_from: 100, valid_to: 200}]->(q)",
+        )
+        .await
+        .expect("create the version");
+    let now_us = written.as_u64();
 
     // Read transaction-time AS OF the last write (the current state) +
     // valid-time filter. The version is closed by valid_to=200, so a query
     // at valid time 300 must return nothing. The named time is answered once
-    // every commit at or below it is applied; the read waits for that by
-    // carrying the write as its causal bound.
-    let inactive_at_300 = cypher_q_after(
-        &server,
+    // every commit at or below it is applied; the read waits for that, as
+    // the client bounds it by the write.
+    let inactive_at_300 = cypher_q(
+        &mut client,
         &format!(
             "AS OF TIMESTAMP {now_us} \
              MATCH (p:P)-[r:BITEMP]->(q:Q) \
              WHERE temporal_active_at(r, 300) RETURN q.n"
         ),
-        now_us,
     )
     .await;
     assert!(
@@ -1935,14 +1875,13 @@ async fn as_of_timestamp_composes_with_temporal_active_at() {
         "AS OF (current snapshot) + temporal_active_at(300) on closed version must be empty"
     );
 
-    let active_at_150 = cypher_q_after(
-        &server,
+    let active_at_150 = cypher_q(
+        &mut client,
         &format!(
             "AS OF TIMESTAMP {now_us} \
              MATCH (p:P)-[r:BITEMP]->(q:Q) \
              WHERE temporal_active_at(r, 150) RETURN q.n"
         ),
-        now_us,
     )
     .await;
     assert_eq!(
@@ -1950,5 +1889,6 @@ async fn as_of_timestamp_composes_with_temporal_active_at() {
         1,
         "AS OF (current snapshot) + temporal_active_at(150) must surface the version"
     );
+    drop(client);
     server.stop().await;
 }

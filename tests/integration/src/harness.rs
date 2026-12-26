@@ -11,6 +11,8 @@ use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
+use coordinode_client::CoordinodeClient;
+
 use crate::proto::{
     admin::cluster_service_client::ClusterServiceClient,
     query::cypher_service_client::CypherServiceClient,
@@ -925,6 +927,20 @@ impl CoordinodeProcess {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// The official client on this process, as an application holds one: its
+    /// later statements see what its earlier ones did. A statement on a
+    /// connection of its own carries no such bound, and may be answered from
+    /// a state before a write just acknowledged. Drop it before the process
+    /// is stopped or restarted.
+    pub async fn application(&self) -> CoordinodeClient {
+        self.serving().await;
+        CoordinodeClient::builder(self.endpoint())
+            .namespace(NAMESPACE)
+            .build()
+            .await
+            .expect("connect the application")
     }
 
     /// Build a `CypherServiceClient` connected to this process, naming its
