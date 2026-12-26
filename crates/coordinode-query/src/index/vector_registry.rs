@@ -113,9 +113,9 @@ pub(crate) struct Serving {
     graph: Option<HnswHandle>,
     /// The revision of the record of what the graph was filled with.
     filled: Option<u64>,
-    /// Whether the index's policy lets a read take whatever the graph holds
-    /// while it is being filled.
-    partial: bool,
+    /// What a read does while the graph is being filled; `None` when there is
+    /// no index.
+    policy: Option<OnlineDuringBuild>,
     /// Whether such a read is by facts of its label the graph is still being
     /// prepared for (see [`Self::follows_the_reader`]).
     following: bool,
@@ -156,10 +156,10 @@ impl Serving {
         })
     }
 
-    /// Whether the index's policy lets a read take whatever the graph holds
-    /// while it is being filled.
-    pub(crate) fn takes_partial(&self) -> bool {
-        self.partial
+    /// What a read does while the graph is being filled, by the definition
+    /// the graph was registered with; `None` when there is no index.
+    pub(crate) fn policy(&self) -> Option<OnlineDuringBuild> {
+        self.policy
     }
 
     /// Record whether the graph is still being prepared for the facts of the
@@ -1169,9 +1169,7 @@ impl VectorIndexRegistry {
             .definitions
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        let partial = definitions
-            .get(&key)
-            .is_some_and(|def| def.online_during_build == OnlineDuringBuild::PartialRecall);
+        let policy = definitions.get(&key).map(|def| def.online_during_build);
         let whole = self
             .indexes
             .read()
@@ -1196,10 +1194,29 @@ impl VectorIndexRegistry {
         Serving {
             graph,
             filled: self.filled_at(&key),
-            partial,
+            policy,
             following: false,
             health,
         }
+    }
+
+    /// Whether the index of `(label, property)` no longer answers from the
+    /// graph of `judged`: another took its place, or none did.
+    pub(crate) fn replaced(&self, (label, property): (&str, &str), judged: &Serving) -> bool {
+        !self.serving(label, property).one_graph(judged)
+    }
+
+    /// The definition `judged` was registered by; `None` once it is
+    /// [`Self::replaced`].
+    pub(crate) fn definition_of(
+        &self,
+        index: (&str, &str),
+        judged: &Serving,
+    ) -> Option<IndexDefinition> {
+        // In this order: a graph still in place was so when the definition
+        // was read.
+        let definition = self.get_definition(index.0, index.1)?;
+        (!self.replaced(index, judged)).then_some(definition)
     }
 
     /// Whether a search made since `judged` was taken, and found in the state
@@ -1219,8 +1236,9 @@ impl VectorIndexRegistry {
         if !now.one_graph(judged) || now.filled != judged.filled {
             return false;
         }
+        let partial = judged.policy == Some(OnlineDuringBuild::PartialRecall);
         match before {
-            Some(IndexHealthState::Rebuilding { .. }) if judged.partial => true,
+            Some(IndexHealthState::Rebuilding { .. }) if partial => true,
             Some(IndexHealthState::Offline { .. }) => false,
             _ => now.health().is_none_or(|s| s.is_ready()),
         }

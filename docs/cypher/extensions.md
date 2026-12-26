@@ -71,7 +71,7 @@ governed by `online_during_build`:
 
 | Value | Behaviour |
 |-------|-----------|
-| `"block"` (default) | Reader waits until the index on the member serving it holds everything the store held when its build began, then proceeds; if the wait runs out first it gets an error. The caller decides how long (see below). Writes that landed during the build are folded in right after; a reader that must see its own write compares the index's `indexed_hlc` with that write's timestamp. |
+| `"block"` (default) | Reader waits until the index on the member serving it holds everything the store held when its build began, then proceeds; if the wait runs out first it gets an error. When the index is dropped or replaced meanwhile, the reader goes by what took its place, within the same wait. The caller decides how long (see below). Writes that landed during the build are folded in right after; a reader that must see its own write compares the index's `indexed_hlc` with that write's timestamp. |
 | `"partial-recall"` | Reader hits the partial HNSW graph immediately. Recall improves as the backfill writes more vectors; useful when search latency matters more than completeness. |
 | `"offline"` | Reader gets an error so it can pick a fallback path (e.g. brute force, alternative index, or queueing). |
 
@@ -97,10 +97,13 @@ which is one session; a unary call has none and names its bound in the hint
 or in its request (see [Session settings](./reference.md#session-settings-set)).
 
 A backfill that aborts (panic, write error) lands the index in the `Failed`
-state and every reader sees an error regardless of policy. So does a
-backfill that meets a stored vector the index cannot take (see below): it
-names the node and the reason instead of leaving the node out of an index
-that would then report complete. A subsequent engine reopen rebuilds the
+state, and a search that goes to the index is an error regardless of policy. So
+does a backfill that meets a stored vector the index cannot take (see below):
+it names the node and the reason instead of leaving the node out of an index
+that would then report complete. A ranking that evaluates the nodes themselves
+(by another metric, of the few rows a selective filter leaves, or with
+`vector_consistency` `exact`) does not depend on the index and is still
+answered. A subsequent engine reopen rebuilds the
 HNSW from on-disk vectors and resets the state to `Ready` automatically.
 
 #### Vectors an index takes

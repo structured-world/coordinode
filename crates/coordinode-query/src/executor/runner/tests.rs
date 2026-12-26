@@ -168,7 +168,9 @@ fn gate(
     let index = ("Doc", "embedding");
     let mut judged = indexes.registry.serving(index.0, index.1);
     let mut wait = IndexReadWait::new(indexes.build_wait);
-    gate_vector_index_read(indexes, index, reader, &mut judged, budget, &mut wait)
+    gate_vector_index_read(indexes, index, reader, &mut judged, budget, &mut wait).map(|gate| {
+        assert!(matches!(gate, IndexGate::Open), "nothing replaced it");
+    })
 }
 
 /// The budget of a statement nobody stops.
@@ -462,7 +464,7 @@ fn a_read_is_not_refused_by_the_policy_of_another_index() {
     ready.online_during_build = OnlineDuringBuild::Offline;
     registry.register(ready);
 
-    gate_vector_index_read(
+    let gate = gate_vector_index_read(
         indexes,
         index,
         crate::index::vector_registry::Reader::Any,
@@ -470,8 +472,8 @@ fn a_read_is_not_refused_by_the_policy_of_another_index() {
         &unstopped(),
         &mut IndexReadWait::new(bound),
     )
-    .map(drop)
     .expect("no index in place refuses the read");
+    assert!(matches!(gate, IndexGate::Replaced), "judged again");
 }
 
 /// A blocked reader waits as long as its caller allows and no longer: with no
