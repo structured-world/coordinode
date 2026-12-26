@@ -393,6 +393,140 @@ async fn a_rebuild_begun_during_the_search_is_reported() {
     assert!(left.is_some(), "searched again for the rebuild's progress");
 }
 
+/// A member can put a change of what a type implies in force before its index
+/// followed it. A read under the partial-recall policy is then answered with
+/// the carriers of the new facts the graph holds so far: never with a node
+/// that lost the label, and not as by a ready index, though the graph is ready
+/// for those who still read by the facts before. Its watermark claims nothing:
+/// a write at or below the graph's may be of a node only the new facts bring.
+/// Before, the answer was reported as a ready index's.
+#[tokio::test]
+async fn an_index_following_a_change_is_ready_for_the_facts_it_holds_alone() {
+    use coordinode_query::index::membership::{LabelCarriers, label_carriers};
+    use query::vector_index_health::ServingState;
+    let (svc, _dir) = partial_recall_service().await;
+    let written = {
+        let mut db = svc.database().write();
+        let mut written = 0;
+        for statement in [
+            "CREATE (:Vec {name: 'carrier', embedding: [0.0, 1.0, 0.0]})",
+            "CREATE (:Other {name: 'lost', embedding: [1.0, 0.0, 0.0]})",
+        ] {
+            let created = db
+                .execute_cypher_full(statement, None, None, None, None)
+                .expect(statement);
+            written = created.commit_ts().expect("committed");
+        }
+        written
+    };
+    // Once the watermark reaches the last write the worker owes nothing, and
+    // with nothing written it leaves the index as the test puts it.
+    let folded_by = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !svc
+        .database()
+        .read()
+        .vector_index_registry()
+        .health_snapshot("Vec", "embedding")
+        .and_then(|graph| graph.indexed_hlc())
+        .is_some_and(|reached| reached >= written)
+    {
+        assert!(std::time::Instant::now() < folded_by, "never folded");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let (lost, in_force, other) = {
+        let mut db = svc.database().write();
+        let rows = db
+            .execute_cypher("MATCH (n:Other) RETURN id(n) AS id")
+            .expect("the node");
+        let Some(Value::Int(lost)) = rows[0].get("id") else {
+            panic!("no id: {rows:?}");
+        };
+        let lost = coordinode_core::graph::node::NodeId::from_raw(*lost as u64);
+        // The graph holds it: the change took its label, or is to give it.
+        db.vector_index_registry()
+            .on_vector_written("Vec", lost, "embedding", &[1.0, 0.0, 0.0])
+            .expect("a member of the graph");
+        let carriers = |label| {
+            label_carriers(db.engine(), label)
+                .expect("read the catalog")
+                .expect("the label is known")
+        };
+        let in_force = carriers("Vec");
+        // The facts under which every :Other carries :Vec too.
+        let other = LabelCarriers {
+            label: in_force.label,
+            implying: vec![carriers("Other").label],
+        };
+        (lost, in_force, other)
+    };
+    // The index holds `base` and begins to follow `candidate`; the watermark
+    // of its graph, which stays ready.
+    let follow = |base: &LabelCarriers, candidate: &LabelCarriers| {
+        let db = svc.database().read();
+        let registry = db.vector_index_registry();
+        registry.record_built("Vec", "embedding", Some(base.clone()));
+        let (_, revision) = registry.held_at("Vec", "embedding").expect("recorded");
+        registry
+            .begin_change(
+                ("Vec", "embedding"),
+                revision,
+                Some(base.clone()),
+                Some(candidate.clone()),
+            )
+            .expect("begun");
+        registry
+            .health_snapshot("Vec", "embedding")
+            .filter(|graph| graph.is_ready())
+            .and_then(|graph| graph.indexed_hlc())
+            .expect("the graph itself is ready")
+    };
+
+    for (case, base, candidate, state) in [
+        ("facts held", &in_force, &other, ServingState::Ready),
+        ("facts ahead", &other, &in_force, ServingState::Rebuilding),
+    ] {
+        let claimed = follow(base, candidate);
+        coordinode_query::executor::runner::take_index_answer();
+        let response = svc
+            .vector_search(Request::new(query::VectorSearchRequest {
+                label: "Vec".to_string(),
+                property: "embedding".to_string(),
+                query_vector: Some(crate::proto::common::Vector {
+                    values: vec![1.0, 0.0, 0.0],
+                }),
+                top_k: 2,
+                metric: query::DistanceMetric::L2 as i32,
+            }))
+            .await
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert!(
+            coordinode_query::executor::runner::take_index_answer().is_some(),
+            "{case}: the index answered"
+        );
+        let header = response.metadata().get("coordinode-indexed-hlc").cloned();
+        let body = response.into_inner();
+        let found: Vec<u64> = body
+            .results
+            .iter()
+            .filter_map(|r| r.node.as_ref().map(|n| n.node_id))
+            .collect();
+        assert_eq!(found.len(), 1, "{case}: {found:?}");
+        assert_ne!(found[0], lost.as_raw(), "{case}: it lost the label");
+        let health = body.index_health.expect("the index answered");
+        assert_eq!(health.serving_state, state as i32, "{case}: {health:?}");
+        let watermark = match state {
+            ServingState::Ready => claimed,
+            _ => 0,
+        };
+        assert_eq!(health.indexed_hlc, watermark, "{case}: {health:?}");
+        assert_eq!(
+            header.expect("a watermark header").to_str().expect("ascii"),
+            watermark.to_string(),
+            "{case}: the header repeats the body"
+        );
+    }
+}
+
 /// A rebuilding index under the partial-recall policy serves from the graph
 /// it holds and surfaces `Rebuilding{progress, indexed_hlc}` in the response
 /// metadata, so the caller sees what it was served from. (Under the default

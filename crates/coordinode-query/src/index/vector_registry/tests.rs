@@ -369,7 +369,8 @@ fn a_graph_is_found_with_its_own_signal_while_it_is_replaced() {
 /// not, takes that away under every policy. Where a read takes a graph being
 /// filled, an answer given as such stands: neither the progress of the
 /// filling, nor its end, nor a watermark has it searched again. A watermark
-/// alone changes nothing for a ready one either.
+/// alone changes nothing for a ready one either. What a failed filling left
+/// is no answer: nothing is to complete it.
 #[test]
 fn an_answer_stands_for_the_state_its_search_began_in() {
     type Step = fn(&VectorIndexRegistry, &HealthSignal);
@@ -392,6 +393,10 @@ fn an_answer_stands_for_the_state_its_search_began_in() {
         refill(reg, signal);
         signal.mark_ready();
     };
+    let failed: Step = |reg, signal| {
+        refill(reg, signal);
+        signal.mark_offline("a vector the metric cannot take");
+    };
     // The policy, the state before the search, what happens during it, and
     // whether the answer stands.
     let cases = [
@@ -400,6 +405,7 @@ fn an_answer_stands_for_the_state_its_search_began_in() {
         ("ready, rebuilt", true, nothing, refilled, false),
         ("rebuilding, goes on", true, rebuilding, further, true),
         ("rebuilding, ends", true, rebuilding, ended, true),
+        ("failed", true, failed, nothing, false),
         ("whole: folds on", false, nothing, folded, true),
         ("whole: rebuild begins", false, nothing, rebuilding, false),
         ("whole: rebuilt", false, nothing, refilled, false),

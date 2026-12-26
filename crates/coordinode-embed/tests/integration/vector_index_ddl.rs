@@ -2921,18 +2921,55 @@ fn an_unevaluable_query_vector_is_a_domain_error() {
 
 /// An index created over stored data its metric cannot evaluate fails its
 /// build with the reason, rather than leave the node out of an index that then
-/// reports complete.
+/// reports complete. No build is left to finish it, so a ranking by its metric
+/// is an error whatever the policy lets a read take during a build, whether it
+/// ranks the label or the rows a filter left. A ranking by another metric is
+/// not the index's to answer, and reads the nodes. Before, the policy that
+/// takes a graph still being filled took what the failed build had left.
 #[test]
 fn a_build_over_unindexable_stored_data_goes_offline_with_the_reason() {
-    let (mut db, _dir) = open_db();
-    db.execute_cypher("CREATE (:Embed {name: 'ok', vec: [1.0, 0.0]})")
-        .expect("create");
-    db.execute_cypher("CREATE (:Embed {name: 'zero', vec: [0.0, 0.0]})")
-        .expect("stored before any index");
-    db.execute_cypher(r#"CREATE VECTOR INDEX cos_idx ON :Embed(vec) OPTIONS {metric: "cosine"}"#)
+    for policy in ["block", "partial-recall", "offline"] {
+        let (mut db, _dir) = open_db();
+        db.execute_cypher("CREATE (:Embed {name: 'ok', vec: [1.0, 0.0]})")
+            .expect("create");
+        db.execute_cypher("CREATE (:Embed {name: 'zero', vec: [0.0, 0.0]})")
+            .expect("stored before any index");
+        db.execute_cypher(&format!(
+            "CREATE VECTOR INDEX cos_idx ON :Embed(vec) \
+             OPTIONS {{metric: \"cosine\", online_during_build: \"{policy}\"}}"
+        ))
         .expect("create cosine index");
-    let reason = offline_reason(&db);
-    assert!(reason.contains("zero"), "{reason}");
+        let reason = offline_reason(&db);
+        assert!(reason.contains("zero"), "{policy}: {reason}");
+
+        for kept in [
+            "vector_similarity(n.vec, [1.0, 0.0]) IS NOT NULL",
+            "n.name = 'ok'",
+        ] {
+            let read = format!(
+                "MATCH (n:Embed) WHERE {kept} \
+                 WITH *, vector_similarity(n.vec, [1.0, 0.0]) AS s \
+                 ORDER BY s DESC LIMIT 1 RETURN n.name AS name"
+            );
+            let err = match db.execute_cypher(&read) {
+                Err(e) => e.to_string(),
+                Ok(rows) => panic!("{policy}: {kept}: answered {rows:?}"),
+            };
+            assert!(err.contains("failed to build"), "{policy}: {kept}: {err}");
+        }
+        let rows = db
+            .execute_cypher(
+                "MATCH (n:Embed) WHERE vector_distance(n.vec, [1.0, 0.0]) IS NOT NULL \
+                 WITH *, vector_distance(n.vec, [1.0, 0.0]) AS d \
+                 ORDER BY d LIMIT 1 RETURN n.name AS name",
+            )
+            .unwrap_or_else(|e| panic!("{policy}: ranked by the nodes: {e}"));
+        assert_eq!(
+            rows[0].get("name"),
+            Some(&Value::String("ok".into())),
+            "{policy}"
+        );
+    }
 }
 
 /// An index created over stored vectors of another dimension than it declares
