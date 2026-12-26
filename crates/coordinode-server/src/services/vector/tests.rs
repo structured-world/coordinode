@@ -298,13 +298,9 @@ fn a_build_ending_leaves_a_later_rebuild_in_place() {
     );
 }
 
-/// A rebuilding index under the partial-recall policy serves from the graph
-/// it holds and surfaces `Rebuilding{progress, indexed_hlc}` in the response
-/// metadata, so the caller sees what it was served from. (Under the default
-/// block policy the search waits for the rebuild instead.)
-#[tokio::test]
-async fn vector_search_reports_rebuilding_health() {
-    use query::vector_index_health::ServingState;
+/// A service with a built index on `Vec.embedding` a read takes while it is
+/// being filled.
+async fn partial_recall_service() -> (VectorServiceImpl, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut database = Database::open(dir.path()).expect("open database");
     database
@@ -323,7 +319,88 @@ async fn vector_search_reports_rebuilding_health() {
         assert!(std::time::Instant::now() < built_by, "never built");
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    let svc = VectorServiceImpl::new(Arc::new(RwLock::new(database)));
+    (VectorServiceImpl::new(Arc::new(RwLock::new(database))), dir)
+}
+
+/// A rebuild that begins as the graph is searched leaves the answer a part of
+/// the nodes at most, so it is not reported as a ready index's. The policy
+/// lets the read take what the graph holds: it is answered at once, by the
+/// state of the rebuild as it searched, and what the rebuild reaches after
+/// that neither shows in the answer nor has it searched again.
+#[tokio::test]
+async fn a_rebuild_begun_during_the_search_is_reported() {
+    use coordinode_query::index::vector_registry::BEFORE_SEARCH;
+    use query::vector_index_health::ServingState;
+    let (svc, _dir) = partial_recall_service().await;
+    let signal = svc
+        .database()
+        .read()
+        .vector_index_registry()
+        .health_handle("Vec", "embedding")
+        .expect("the index is registered");
+    let folded = signal.indexed_hlc();
+    let hook = |step: Box<dyn FnOnce() + Send>| Some(("embedding".to_string(), step));
+
+    let rebuild = Arc::clone(&signal);
+    *BEFORE_SEARCH.lock() = hook(Box::new(move || {
+        rebuild.report_rebuild_progress(0.25, 700);
+        let further = Arc::clone(&rebuild);
+        // The search made again, which meets the rebuild.
+        *BEFORE_SEARCH.lock() = hook(Box::new(move || {
+            further.report_rebuild_progress(0.5, 300);
+            further.advance_indexed_hlc(folded + 1_000);
+            // A third is not made.
+            *BEFORE_SEARCH.lock() = hook(Box::new(|| {}));
+        }));
+    }));
+    let response = svc
+        .vector_search(Request::new(query::VectorSearchRequest {
+            label: "Vec".to_string(),
+            property: "embedding".to_string(),
+            query_vector: Some(crate::proto::common::Vector {
+                values: vec![1.0, 0.0, 0.0],
+            }),
+            top_k: 1,
+            metric: 0,
+        }))
+        .await
+        .expect("vector search");
+    let left = BEFORE_SEARCH.lock().take();
+
+    let header = response.metadata().get("coordinode-indexed-hlc").cloned();
+    let health = response
+        .into_inner()
+        .index_health
+        .expect("the index answered");
+    assert_eq!(
+        health.serving_state,
+        ServingState::Rebuilding as i32,
+        "{health:?}"
+    );
+    assert!((health.rebuild_progress - 0.25).abs() < 1e-3, "{health:?}");
+    assert_eq!(health.eta_ms, 700);
+    assert_eq!(health.indexed_hlc, folded);
+    let header = header.expect("a watermark header");
+    assert_eq!(
+        header.to_str().expect("ascii"),
+        folded.to_string(),
+        "the header repeats the body"
+    );
+    assert!(
+        signal.snapshot().is_rebuilding() && signal.indexed_hlc() == folded + 1_000,
+        "answered during the rebuild, searched twice"
+    );
+    assert!(left.is_some(), "searched again for the rebuild's progress");
+}
+
+/// A rebuilding index under the partial-recall policy serves from the graph
+/// it holds and surfaces `Rebuilding{progress, indexed_hlc}` in the response
+/// metadata, so the caller sees what it was served from. (Under the default
+/// block policy the search waits for the rebuild instead.)
+#[tokio::test]
+async fn vector_search_reports_rebuilding_health() {
+    use query::vector_index_health::ServingState;
+    let (svc, _dir) = partial_recall_service().await;
 
     let folded = {
         let db = svc.database().write();

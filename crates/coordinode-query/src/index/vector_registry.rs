@@ -79,6 +79,21 @@ fn before_search(property: &str) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The step a test runs once in the registration of an index on this
+    /// thread, its signal in place and its graph not yet.
+    static WHILE_REGISTERING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn while_registering() {
+    if let Some(step) = WHILE_REGISTERING.take() {
+        step();
+    }
+}
+
 /// What a search goes by beside its query: the loader reranking from disk,
 /// and which members it may return (all of them without one).
 type SearchWith<'a> = (
@@ -804,6 +819,8 @@ impl VectorIndexRegistry {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key.clone(), health);
+        #[cfg(test)]
+        while_registering();
         self.indexes
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -901,6 +918,8 @@ impl VectorIndexRegistry {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key.clone(), HealthSignal::new_ready());
+        #[cfg(test)]
+        while_registering();
         self.sharded
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1056,6 +1075,8 @@ impl VectorIndexRegistry {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key.clone(), HealthSignal::new_ready());
+        #[cfg(test)]
+        while_registering();
         self.indexes
             .write()
             .unwrap_or_else(PoisonError::into_inner)

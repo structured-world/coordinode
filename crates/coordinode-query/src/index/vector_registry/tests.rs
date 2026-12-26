@@ -69,6 +69,25 @@ impl VectorShardRouter for TwoPartitionRouter {
     }
 }
 
+/// One partition taking every vector.
+struct OnePartitionRouter;
+
+impl VectorShardRouter for OnePartitionRouter {
+    fn assign(&self, _: &[f32]) -> PartitionSet {
+        let mut partitions = PartitionSet::new();
+        partitions.push(0);
+        partitions
+    }
+
+    fn route(&self, query: &[f32], _: usize) -> PartitionSet {
+        self.assign(query)
+    }
+
+    fn n_partitions(&self) -> usize {
+        1
+    }
+}
+
 fn test_config() -> VectorIndexConfig {
     VectorIndexConfig {
         dimensions: 3,
@@ -272,6 +291,117 @@ fn registering_a_generation_for_its_build_twice_keeps_the_first() {
         &graph,
         &reg.get("Doc", "embedding").expect("graph")
     ));
+}
+
+/// A reader finds a graph with its own signal, also while another index is
+/// being put in its place, however that one is registered. Paired with the
+/// next one's signal, the graph before it would be reported as fresh, and as
+/// far built, as an index the reader never searched.
+#[test]
+fn a_graph_is_found_with_its_own_signal_while_it_is_replaced() {
+    type Register = fn(&VectorIndexRegistry);
+    let ways: [(&str, Register); 3] = [
+        ("empty", |reg| {
+            reg.register(hnsw(2, "emb", "Doc", "embedding"));
+        }),
+        ("filled", |reg| {
+            reg.register_with_index(
+                hnsw(2, "emb", "Doc", "embedding"),
+                graph_holding(9, vec![1.0, 0.0, 0.0]),
+            )
+            .expect("of the declared dimension");
+        }),
+        ("partitioned", |reg| {
+            reg.register_sharded(
+                hnsw(2, "emb", "Doc", "embedding"),
+                Arc::new(TwoPartitionRouter),
+            );
+        }),
+    ];
+    for (way, register) in ways {
+        let reg = Arc::new(VectorIndexRegistry::new());
+        reg.register(hnsw(1, "emb", "Doc", "embedding"));
+        let before = reg.get("Doc", "embedding").expect("registered");
+        reg.health_handle("Doc", "embedding")
+            .expect("registered")
+            .advance_indexed_hlc(1_000);
+
+        let (found_tx, found) = std::sync::mpsc::channel();
+        let (step_tx, step) = std::sync::mpsc::channel();
+        let read = Arc::clone(&reg);
+        WHILE_REGISTERING.set(Some(Box::new(move || {
+            let reader = std::thread::spawn(move || {
+                let serving = read.serving("Doc", "embedding");
+                found_tx.send(serving).expect("the test waits");
+            });
+            // Either the reader is answered here, between the two, or it is
+            // held until the registration is over.
+            let early = found.recv_timeout(std::time::Duration::from_secs(1)).ok();
+            step_tx
+                .send((early, reader, found))
+                .expect("the test waits");
+        })));
+        register(&reg);
+        let (early, reader, found) = step.recv().expect("the step ran");
+        let serving = match early {
+            Some(serving) => serving,
+            None => found.recv().expect("the reader is answered"),
+        };
+        reader.join().expect("the reader ends");
+
+        let old = serving
+            .graph
+            .as_ref()
+            .is_some_and(|graph| Arc::ptr_eq(graph, &before));
+        assert_eq!(
+            serving.health(),
+            Some(IndexHealthState::Ready {
+                indexed_hlc: if old { 1_000 } else { 0 }
+            }),
+            "{way}: with the graph {} it",
+            if old { "before" } else { "after" }
+        );
+    }
+}
+
+/// An index registered under a key takes the place of the one there whichever
+/// layout either has: what a reader judges is what the search then asks. Left
+/// in its own table, a partitioned one went on answering for the whole graph
+/// registered after it.
+#[test]
+fn an_index_of_another_layout_takes_the_place_of_the_one_before() {
+    let reg = VectorIndexRegistry::new();
+    let write = |id: u64| {
+        reg.on_vector_written("Doc", NodeId::from_raw(id), "embedding", &[1.0, 0.0, 0.0])
+            .expect("a vector of the declared dimension");
+    };
+    let answered = || {
+        let hits = search(&reg, "Doc", "embedding", &[1.0, 0.0, 0.0], 5).expect("answered");
+        hits.iter().map(|hit| hit.id).collect::<Vec<_>>()
+    };
+    // Whether the graph judged holds the node the search found.
+    let judged_holds = |id: u64| {
+        let graph = reg.serving("Doc", "embedding").graph.expect("registered");
+        let graph = graph.read().expect("not poisoned");
+        graph.contains(id)
+    };
+    reg.register(hnsw(1, "emb", "Doc", "embedding"));
+    write(1);
+
+    reg.register_sharded(
+        hnsw(2, "emb", "Doc", "embedding"),
+        Arc::new(OnePartitionRouter),
+    );
+    assert_eq!(reg.len(), 1, "one index under the key");
+    write(2);
+    assert_eq!(answered(), [2]);
+    assert!(judged_holds(2));
+
+    reg.register(hnsw(3, "emb", "Doc", "embedding"));
+    assert_eq!(reg.len(), 1, "one index under the key");
+    write(3);
+    assert_eq!(answered(), [3]);
+    assert!(judged_holds(3));
 }
 
 /// A cancel arriving while another cancel of the same build is still waiting
