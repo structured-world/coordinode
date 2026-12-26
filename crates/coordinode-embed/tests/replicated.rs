@@ -287,25 +287,6 @@ async fn holds_accepted(
 const MIN_LEAVES_CLIENTS: u64 = coordinode_storage::engine::config::MIN_HARD_LIMIT_BYTES
     - coordinode_storage::engine::footprint::OVER_LIMIT_ALLOWANCE;
 
-/// Charge a file of `bytes` at `scratch` to the endpoint, as other work on it
-/// would: the store gives back what its log and memtables hold for it. The
-/// file stays charged as long as the result is held.
-async fn hold_room(
-    engine: &coordinode_storage::engine::core::StorageEngine,
-    scratch: &Path,
-    bytes: u64,
-) -> std::sync::Arc<coordinode_storage::engine::footprint::FileCharge> {
-    let footprints = engine.footprints();
-    let kept = footprints.file(scratch).expect("a limit");
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while let Err(full) = kept.grow_to(bytes) {
-        assert!(Instant::now() < deadline, "no room for the file: {full}");
-        footprints.squeeze();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    kept
-}
-
 /// A group whose members' files are held to a hard limit refuses writes
 /// once the limit is reached, typed, with its consensus running; under a
 /// limit lowered below what the members hold, every write is refused
@@ -323,6 +304,19 @@ async fn a_full_group_refuses_writes_and_keeps_serving_reads() {
         let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
         let (members, _ports) = group_limited(&dirs, None, LIMIT).await;
         followers_reach_the_leader(&members).await;
+
+        // A refusal starts the reclaim of the log, so a limit lowered below
+        // what a member holds with its log keeps nothing full: the next write
+        // may find the room the first one's refusal gave back. The leader
+        // decides every write below, so a file nothing reclaims stands on
+        // its endpoint through all of them: larger alone than what the
+        // lowered limit leaves client writes. It is there before the group
+        // fills, as how much of a full member is reclaimed is not fixed.
+        let leader = members[0].member().engine();
+        let scratch = dirs[0].path().join("scratch");
+        let kept = leader.footprints().file(&scratch).expect("a limit");
+        kept.grow_to(MIN_LEAVES_CLIENTS + 4096)
+            .expect("room for the file in an empty group");
 
         let mut accepted = 0i64;
         let mut refused = None;
@@ -353,15 +347,6 @@ async fn a_full_group_refuses_writes_and_keeps_serving_reads() {
             holds_accepted(&members, &dirs, follower, accepted as u64, phase).await;
         }
 
-        // A refusal starts the reclaim of the log, so a limit lowered below
-        // what a member holds with its log keeps nothing full: the next write
-        // may find the room the first one's refusal gave back. The leader
-        // decides both writes below, so a file nothing reclaims stands on
-        // its endpoint through both: larger alone than what the lowered
-        // limit leaves client writes.
-        let leader = members[0].member().engine();
-        let scratch = dirs[0].path().join("scratch");
-        let kept = hold_room(leader, &scratch, MIN_LEAVES_CLIENTS + 4096).await;
         for member in &members {
             member
                 .database()
