@@ -470,8 +470,8 @@ async fn an_index_following_a_change_is_ready_for_the_facts_it_holds_alone() {
             .begin_change(
                 ("Vec", "embedding"),
                 revision,
-                Some(base.clone()),
-                Some(candidate.clone()),
+                (Some(base.clone()), Some(candidate.clone())),
+                None,
             )
             .expect("begun");
         registry
