@@ -115,6 +115,17 @@ fn bytes(count: usize, size: usize) -> u64 {
     (count * size) as u64
 }
 
+/// Take the component of `root`, the first of it met, off `open`: the labels
+/// met since that are in no component yet, and `root` itself.
+fn close_component(root: usize, open: &mut Vec<usize>, component: &mut [usize]) {
+    while let Some(member) = open.pop() {
+        component[member] = root;
+        if member == root {
+            break;
+        }
+    }
+}
+
 impl Graph {
     /// The graph `labels` reach, and how many of them there are: they are
     /// its first.
@@ -214,12 +225,7 @@ impl Graph {
                     earliest[before] = earliest[before].min(earliest[label]);
                 }
                 if earliest[label] == met[label] {
-                    while let Some(member) = open.pop() {
-                        component[member] = label;
-                        if member == label {
-                            break;
-                        }
-                    }
+                    close_component(label, &mut open, &mut component);
                 }
             }
         }

@@ -468,28 +468,7 @@ fn parse_body(reader: &mut impl IoRead) -> io::Result<ParsedSnapshot> {
             .ok_or_else(|| io::Error::other(format!("unknown partition tag: {}", tag[0])))?;
         let mut entries = read_entries(reader)?;
         entries.retain(|(key, _)| installable(partition, key));
-        // A snapshot in the earlier temporal layout is refused as it is read,
-        // before the receiver changes: no install reads that layout. Its
-        // records carry their values without a revision.
-        if matches!(partition, Partition::Node | Partition::NodeHistory) {
-            for (key, value) in &entries {
-                if let Some(row) =
-                    coordinode_storage::format::timeline::record_row(partition, key, value)
-                {
-                    return Err(io::Error::other(format!(
-                        "the snapshot holds {row}: this release reads temporal nodes only \
-                         from their timeline and does not convert the earlier layout"
-                    )));
-                }
-            }
-        }
-        if partition == Partition::Schema {
-            let mut declared = DeclaredImplications::default();
-            for (key, value) in &entries {
-                declared.put(key, value).map_err(io::Error::other)?;
-            }
-            refuse_unrecorded("snapshot", &declared)?;
-        }
+        refuse_unreadable_section(partition, &entries)?;
         if partition != Partition::Raft {
             partitions.push((partition, entries));
         }
@@ -549,6 +528,40 @@ fn parse_body(reader: &mut impl IoRead) -> io::Result<ParsedSnapshot> {
         index_inventory,
         domain,
     })
+}
+
+/// Refuse a snapshot whose section of `partition` holds `entries` this
+/// release cannot serve, as the section is read, before the receiver changes:
+/// temporal nodes in the earlier layout, which no install reads and whose
+/// records carry their values without a revision, or an implication without
+/// its record ([`refuse_unrecorded`]).
+fn refuse_unreadable_section(
+    partition: Partition,
+    entries: &[(Vec<u8>, Vec<u8>)],
+) -> io::Result<()> {
+    match partition {
+        Partition::Node | Partition::NodeHistory => {
+            for (key, value) in entries {
+                if let Some(row) =
+                    coordinode_storage::format::timeline::record_row(partition, key, value)
+                {
+                    return Err(io::Error::other(format!(
+                        "the snapshot holds {row}: this release reads temporal nodes only \
+                         from their timeline and does not convert the earlier layout"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        Partition::Schema => {
+            let mut declared = DeclaredImplications::default();
+            for (key, value) in entries {
+                declared.put(key, value).map_err(io::Error::other)?;
+            }
+            refuse_unrecorded("snapshot", &declared)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Refuse the `source` (a snapshot, an image) whose schema declares an

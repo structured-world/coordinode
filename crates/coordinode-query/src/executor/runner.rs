@@ -19161,35 +19161,9 @@ fn execute_create_node(
         .map(|s| s.mode)
         .unwrap_or(SchemaMode::Flexible);
 
-    // Reserved-name guard at CREATE time: the engine's temporal fields
-    // (`__ingestion_ts__`, `__deleted__`) are written by the engine into
-    // every version of a temporal node, user-immutable. Rejecting user-supplied values up
-    // front prevents accidental shadowing and matches the symmetric DDL-time
-    // reserved-name diagnostic in `execute_create_node_type`.
-    if let Some((prop_name, _)) = properties.iter().find(|(name, _)| {
-        coordinode_core::schema::definition::TEMPORAL_ENGINE_FIELDS.contains(&name.as_str())
-    }) {
-        return Err(ExecutionError::Unsupported(format!(
-            "property name '{prop_name}' is reserved for engine-internal use \
-             (the engine writes it into every version of a temporal node); \
-             it cannot be assigned in CREATE"
-        )));
-    }
-
-    // Write-time guard: temporal node types require `valid_from` on every
-    // CREATE (mirror of the edge-side enforcement at `execute_create_edge`).
-    // The per-version node key carries the i64 BE valid_from suffix, so a
-    // CREATE on a TEMPORAL label without `valid_from` is rejected at write
-    // time rather than writing a record the key encoder cannot place.
-    let temporal_label = first_temporal_label(&stored, labels, ctx)?;
-    if let Some(tlabel) = temporal_label
-        && !properties.iter().any(|(name, _)| name == "valid_from")
-    {
-        return Err(ExecutionError::Unsupported(format!(
-            "label '{tlabel}' is TEMPORAL: CREATE requires a 'valid_from' \
-             timestamp property on every node"
-        )));
-    }
+    // The clause names the same properties for every row: checked once.
+    let written_names = properties.iter().map(|(name, _)| name.as_str());
+    let temporal_label = temporal_label_to_create(&stored, labels, written_names, ctx)?;
 
     // Every row, of a table or not, is a node with an id from the lease. A
     // table with declared key columns also holds each row's key in its key
@@ -19337,6 +19311,44 @@ fn execute_create_node(
     }
 
     Ok(results)
+}
+
+/// [`first_temporal_label`] of the nodes a CREATE writes with the properties
+/// `names`, once those are ones it may write under it.
+///
+/// # Errors
+///
+/// A name is one of the engine's own temporal fields (`__ingestion_ts__`,
+/// `__deleted__`), which it writes into every version of a temporal node; a
+/// DDL refuses to declare them as well. Or a label is TEMPORAL and no
+/// `valid_from` is given: the key of a version carries its start, so the
+/// record could not be placed (an edge of a temporal type is refused alike).
+fn temporal_label_to_create<'l, 'p>(
+    stored: &[LabelId],
+    labels: &'l [String],
+    mut names: impl Iterator<Item = &'p str> + Clone,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Option<&'l str>, ExecutionError> {
+    if let Some(name) = names
+        .clone()
+        .find(|name| coordinode_core::schema::definition::TEMPORAL_ENGINE_FIELDS.contains(name))
+    {
+        return Err(ExecutionError::Unsupported(format!(
+            "property name '{name}' is reserved for engine-internal use \
+             (the engine writes it into every version of a temporal node); \
+             it cannot be assigned in CREATE"
+        )));
+    }
+    let temporal = first_temporal_label(stored, labels, ctx)?;
+    if let Some(label) = temporal
+        && !names.any(|name| name == "valid_from")
+    {
+        return Err(ExecutionError::Unsupported(format!(
+            "label '{label}' is TEMPORAL: CREATE requires a 'valid_from' \
+             timestamp property on every node"
+        )));
+    }
+    Ok(temporal)
 }
 
 /// The first of `labels`, bound to the ids `stored`, that is TEMPORAL. Every
