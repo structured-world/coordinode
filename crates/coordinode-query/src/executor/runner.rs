@@ -2037,8 +2037,8 @@ impl<'a> ExecutionContext<'a> {
         })
     }
 
-    /// Return the primary label for a node, through [`Self::stored_labels`]:
-    /// the node is read once per statement.
+    /// Return the primary label for a node, which is read once per statement
+    /// and kept in [`Self::schema_label_cache`].
     ///
     /// Returns `None` if the node does not exist (deleted or never created).
     pub fn schema_label_for_node(
