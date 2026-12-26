@@ -12036,25 +12036,27 @@ fn hnsw_scan_executor_returns_index_top_k() {
             .unwrap();
     }
     let registry = VectorIndexRegistry::new();
-    registry.register_with_index(
-        IndexDescriptor::hnsw(
-            "item_emb_idx",
-            "Item",
-            "embedding",
-            coordinode_query::index::VectorIndexConfig {
-                dimensions: 2,
-                metric: coordinode_core::graph::types::VectorMetric::L2,
-                m: 8,
-                ef_construction: 64,
-                quantization: coordinode_vector::hnsw::QuantizationCodec::None,
-                offload_vectors: false,
-                ef_search: None,
-                rerank_candidates: None,
-            },
+    registry
+        .register_with_index(
+            IndexDescriptor::hnsw(
+                "item_emb_idx",
+                "Item",
+                "embedding",
+                coordinode_query::index::VectorIndexConfig {
+                    dimensions: 2,
+                    metric: coordinode_core::graph::types::VectorMetric::L2,
+                    m: 8,
+                    ef_construction: 64,
+                    quantization: coordinode_vector::hnsw::QuantizationCodec::None,
+                    offload_vectors: false,
+                    ef_search: None,
+                    rerank_candidates: None,
+                },
+            )
+            .bind(IndexId::from_raw(1), GenerationId::from_raw(1)),
+            hnsw,
         )
-        .bind(IndexId::from_raw(1), GenerationId::from_raw(1)),
-        hnsw,
-    );
+        .expect("the graph has the declared dimension");
 
     let plan = LogicalPlan {
         root: LogicalOp::HnswScan {

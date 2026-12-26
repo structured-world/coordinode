@@ -172,9 +172,12 @@ fn a_filled_graph_of_another_dimension_leaves_the_index_serving() {
     let held = reg.held_at("Doc", "embedding");
     assert!(held.is_some(), "what the graph holds is recorded");
 
-    reg.register_with_index(
-        hnsw(2, "emb", "Doc", "embedding"),
-        graph_holding(9, vec![1.0, 0.0]),
+    assert_eq!(
+        reg.register_with_index(
+            hnsw(2, "emb", "Doc", "embedding"),
+            graph_holding(9, vec![1.0, 0.0]),
+        ),
+        Err(VectorDomainError::DimensionMismatch { left: 2, right: 3 }),
     );
 
     let serving = reg.get("Doc", "embedding").expect("still registered");
@@ -193,6 +196,46 @@ fn a_filled_graph_of_another_dimension_leaves_the_index_serving() {
     assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), [7]);
     reg.on_vector_written("Doc", NodeId::from_raw(8), "embedding", &[0.0, 1.0, 0.0])
         .expect("the index still takes the declared dimension");
+}
+
+/// A filled graph takes the place of the index before it when its vectors
+/// have the declared dimension, and when the definition declares none, and
+/// then takes further vectors of its own dimension alone.
+#[test]
+fn a_filled_graph_of_the_declared_or_no_dimension_is_registered() {
+    for declared in [2, 0] {
+        let config = VectorIndexConfig {
+            dimensions: declared,
+            ..test_config()
+        };
+        let reg = VectorIndexRegistry::new();
+        reg.register(hnsw(1, "emb", "Doc", "embedding"));
+        let def = crate::index::IndexDescriptor::hnsw("emb", "Doc", "embedding", config).bind(
+            crate::index::IndexId::from_raw(2),
+            GenerationId::from_raw(2),
+        );
+        assert_eq!(
+            reg.register_with_index(def, graph_holding(9, vec![1.0, 0.0])),
+            Ok(()),
+            "declared {declared}"
+        );
+        assert!(
+            reg.health_snapshot("Doc", "embedding")
+                .is_some_and(|health| health.is_ready())
+        );
+        reg.on_vector_written("Doc", NodeId::from_raw(8), "embedding", &[0.0, 1.0])
+            .expect("a vector of the graph's dimension");
+        assert_eq!(
+            reg.on_vector_written("Doc", NodeId::from_raw(6), "embedding", &[0.0, 1.0, 0.0]),
+            Err(AdmissionError {
+                id: 6,
+                error: VectorDomainError::DimensionMismatch { left: 3, right: 2 },
+            }),
+            "declared {declared}"
+        );
+        let hits = search(&reg, "Doc", "embedding", &[1.0, 0.0], 2).expect("answered");
+        assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), [9, 8]);
+    }
 }
 
 /// A generation is registered for its build once. `CREATE VECTOR INDEX` and

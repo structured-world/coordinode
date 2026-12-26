@@ -817,10 +817,12 @@ impl VectorIndexRegistry {
             tracing::error!("register called with non-vector IndexDefinition: {def}");
             return None;
         };
-        let mut hnsw = HnswIndex::new(self.hnsw_config_from(config, def.property()));
         // A build inserts into the graph itself: over stored vectors of
         // another dimension it must be refused, not take the first one's.
-        hnsw.declare_dimension(declared_dimension(config));
+        let mut hnsw = HnswIndex::new_of_dimension(
+            self.hnsw_config_from(config, def.property()),
+            declared_dimension(config),
+        );
         // Bind the caller-resolved tier handle BEFORE the index is
         // moved into the registry so subsequent inserts persist f32
         // to disk. `None` keeps the index pure in-RAM
@@ -1025,9 +1027,19 @@ impl VectorIndexRegistry {
     /// Register an index with a pre-built HNSW graph (e.g. after rebuild).
     ///
     /// Uses interior mutability — safe to call via `&self`.
-    pub fn register_with_index(&self, def: IndexDefinition, mut hnsw: HnswIndex) {
+    ///
+    /// # Errors
+    ///
+    /// The graph's vectors have another dimension than `def` declares, so it
+    /// could take none of the declared one. Nothing is registered: an index
+    /// already there under the name goes on serving.
+    pub fn register_with_index(
+        &self,
+        def: IndexDefinition,
+        mut hnsw: HnswIndex,
+    ) -> Result<(), VectorDomainError> {
+        hnsw.declare_dimension(def.vector_config.as_ref().and_then(declared_dimension))?;
         hnsw.set_retired_bytes_budget(self.retired_bytes_budget());
-        hnsw.declare_dimension(def.vector_config.as_ref().and_then(declared_dimension));
         let key = (def.label.clone(), def.property().to_string());
         self.forget_selection(&key);
         self.indexes
@@ -1042,6 +1054,7 @@ impl VectorIndexRegistry {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key, def);
+        Ok(())
     }
 
     /// Unregister a vector index.

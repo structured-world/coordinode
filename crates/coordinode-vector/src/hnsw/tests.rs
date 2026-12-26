@@ -3607,8 +3607,7 @@ fn inserts_with_the_wrong_dimension_are_rejected() {
 /// on every insert path, and stays empty for the vectors it was declared for.
 #[test]
 fn a_declared_dimension_binds_the_first_vector() {
-    let mut index = super::HnswIndex::new(make_config(VectorMetric::L2));
-    index.declare_dimension(Some(3));
+    let mut index = super::HnswIndex::new_of_dimension(make_config(VectorMetric::L2), Some(3));
     let refused = Err(AdmissionError {
         id: 1,
         error: VectorDomainError::DimensionMismatch { left: 2, right: 3 },
@@ -3625,6 +3624,29 @@ fn a_declared_dimension_binds_the_first_vector() {
     assert!(index.is_empty());
     assert_eq!(index.insert(2, vec![1.0, 2.0, 3.0]), Ok(()));
     assert_eq!(index.dimension(), Some(3));
+}
+
+/// A filled index cannot be declared at another dimension than its vectors
+/// have: its store keeps theirs, so it could take no vector at all. The
+/// refusal changes nothing; their own dimension, or none, is declared.
+#[test]
+fn a_filled_index_is_declared_only_at_its_own_dimension() {
+    let mut index = super::HnswIndex::new(make_config(VectorMetric::L2));
+    index.insert(1, vec![1.0, 0.0]).unwrap();
+    assert_eq!(
+        index.declare_dimension(Some(3)),
+        Err(VectorDomainError::DimensionMismatch { left: 2, right: 3 })
+    );
+    assert_eq!(
+        index.insert(2, vec![0.0, 1.0]),
+        Ok(()),
+        "the refused dimension binds nothing"
+    );
+    assert_eq!(index.declare_dimension(Some(2)), Ok(()));
+    assert_eq!(index.insert(3, vec![1.0, 1.0]), Ok(()));
+    assert_eq!(index.declare_dimension(None), Ok(()));
+    assert_eq!(index.insert(4, vec![2.0, 1.0]), Ok(()));
+    assert_eq!(index.len(), 4);
 }
 
 /// A vector the metric cannot evaluate is refused on every insert path, and a

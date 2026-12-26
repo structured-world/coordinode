@@ -428,7 +428,8 @@ pub struct HnswIndex {
     /// cross-shard rerank and application-side custom rerank.
     vector_tier: Option<crate::storage::VectorTierHandle>,
     /// The dimension every vector must have, the first included; `None`
-    /// leaves it to the first one (see [`HnswIndex::declare_dimension`]).
+    /// leaves it to the first one (see [`HnswIndex::new_of_dimension`]).
+    /// Never another than the node store's once there is one.
     declared_dimension: Option<usize>,
     /// Contiguous per-node RaBitQ code + scalar header, read by the cosine
     /// search fast path so a neighbour visit touches one stride-addressed
@@ -1024,11 +1025,30 @@ impl HnswIndex {
         self.vector_tier = tier;
     }
 
-    /// Take only vectors of `dimension` from now on, the first one included.
-    /// `None`, as an index starts, leaves it to the first vector indexed to
-    /// fix the dimension of the ones after it.
-    pub fn declare_dimension(&mut self, dimension: Option<usize>) {
+    /// [`Self::new`], taking only vectors of `dimension`, the first one
+    /// included; `None` leaves it to the first vector indexed to fix the
+    /// dimension of the ones after it.
+    pub fn new_of_dimension(config: HnswConfig, dimension: Option<usize>) -> Self {
+        let mut index = Self::new(config);
+        index.declared_dimension = dimension;
+        index
+    }
+
+    /// Take only vectors of `dimension` from now on, as
+    /// [`Self::new_of_dimension`] does from the start.
+    ///
+    /// # Errors
+    ///
+    /// The vectors indexed so far have another dimension, which their storage
+    /// keeps for good; what was declared before stays.
+    pub fn declare_dimension(&mut self, dimension: Option<usize>) -> Result<(), VectorDomainError> {
+        if let (Some(left), Some(right)) = (self.dimension(), dimension)
+            && left != right
+        {
+            return Err(VectorDomainError::DimensionMismatch { left, right });
+        }
         self.declared_dimension = dimension;
+        Ok(())
     }
 
     /// Whether persistent vector tier is wired. Used by tests + by the
