@@ -1346,6 +1346,12 @@ impl HnswIndex {
             .map(data_level0::DataLevel0Block::dim)
     }
 
+    /// The dimension the index was declared with, its first vector included
+    /// (see [`Self::new_of_dimension`]); `None` when the first vector fixes it.
+    pub fn declared_dimension(&self) -> Option<usize> {
+        self.declared_dimension
+    }
+
     /// The dimension a vector must have to be indexed: the declared one, else
     /// the one the first indexed vector fixed, else none yet.
     fn required_dimension(&self) -> Option<usize> {

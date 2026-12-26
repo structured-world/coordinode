@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use coordinode_cluster::VectorShardRouter;
 use coordinode_core::budget::Meter;
@@ -135,10 +135,20 @@ pub(crate) struct Serving {
     health: Option<Arc<HealthSignal>>,
 }
 
-/// The graphs of an index about to be registered.
+/// The graphs of one registration of an index.
 enum Layout {
     Whole(HnswHandle),
-    Partitioned(ShardedLayout),
+    Partitioned(Arc<ShardedLayout>),
+}
+
+/// What one registration of an index holds a vector to.
+struct Admission {
+    metric: VectorMetric,
+    /// The dimension the index was declared with.
+    declared: Option<usize>,
+    /// The dimension its first vector fixed, looked for only while none is
+    /// declared.
+    established: Option<usize>,
 }
 
 impl Serving {
@@ -284,20 +294,39 @@ struct ShardedLayout {
     shards: Vec<HnswHandle>,
     /// Maps a vector to its partitions (build `assign` / query `route`).
     router: Arc<dyn VectorShardRouter>,
+    /// The metric every partition evaluates.
+    metric: VectorMetric,
+    /// The dimension every partition was declared with.
+    declared: Option<usize>,
+    /// The dimension the first batch admitted fixed for every partition, for
+    /// good, while none is declared. Here, not left to the graphs: two first
+    /// vectors going to different partitions would fix one each.
+    established: OnceLock<usize>,
 }
 
 impl ShardedLayout {
-    /// The metric every partition evaluates.
-    fn metric(&self) -> Option<VectorMetric> {
-        let shard = self.shards.first()?.read().ok()?;
-        Some(shard.config().metric)
-    }
-
-    /// The dimension a partition's first vector fixed, shared by them all.
-    fn dimension(&self) -> Option<usize> {
-        self.shards
-            .iter()
-            .find_map(|shard| shard.read().ok()?.dimension())
+    /// Check that every partition can take `items`, whichever of them each
+    /// goes to. The first batch to pass fixes the dimension, if none is
+    /// declared.
+    fn admit(&self, items: &[(u64, Vec<f32>)]) -> Result<(), AdmissionError> {
+        let dimension = self.declared.or_else(|| self.established.get().copied());
+        let vectors = items.iter().map(|(id, v)| (*id, v.as_slice()));
+        admit_all(self.metric, dimension, vectors)?;
+        let (None, Some((id, first))) = (dimension, items.first()) else {
+            return Ok(());
+        };
+        // Another first batch may have fixed it since it was looked for.
+        let established = *self.established.get_or_init(|| first.len());
+        if established != first.len() {
+            return Err(AdmissionError {
+                id: *id,
+                error: VectorDomainError::DimensionMismatch {
+                    left: first.len(),
+                    right: established,
+                },
+            });
+        }
+        Ok(())
     }
 }
 
@@ -369,25 +398,32 @@ impl<'r> CommittedVectors<'r> {
         property: &str,
         vector: &[f32],
     ) -> Result<(), VectorDomainError> {
-        let Some((metric, established)) = self.registry.admits(label, property) else {
+        let Some(index) = self.registry.admits(label, property) else {
             return Ok(());
         };
-        coordinode_vector::metrics::exact::admit(vector, metric)?;
+        coordinode_vector::metrics::exact::admit(vector, index.metric)?;
+        let of_dimension = |dimension: usize| {
+            if dimension == vector.len() {
+                return Ok(());
+            }
+            Err(VectorDomainError::DimensionMismatch {
+                left: vector.len(),
+                right: dimension,
+            })
+        };
+        if let Some(declared) = index.declared {
+            return of_dimension(declared);
+        }
         let first = self
             .first
             .iter()
             .find(|((l, p), _)| l == label && p == property)
             .map(|(_, dimension)| *dimension);
         // Both: another commit may have fixed the index's since the first.
-        for dimension in [established, first].into_iter().flatten() {
-            if dimension != vector.len() {
-                return Err(VectorDomainError::DimensionMismatch {
-                    left: vector.len(),
-                    right: dimension,
-                });
-            }
+        for dimension in [index.established, first].into_iter().flatten() {
+            of_dimension(dimension)?;
         }
-        if established.is_none() && first.is_none() {
+        if index.established.is_none() && first.is_none() {
             let index = (label.to_string(), property.to_string());
             self.first.push((index, vector.len()));
         }
@@ -415,7 +451,8 @@ pub struct VectorIndexRegistry {
     /// HNSW handles + router. A key is in exactly one of `indexes` (Unsharded)
     /// or `sharded` (partitioned), never both. Empty unless a label was
     /// registered with a multi-partition router via [`Self::register_sharded`].
-    sharded: RwLock<HashMap<VectorIndexKey, ShardedLayout>>,
+    /// Taken before `indexes` where both are held.
+    sharded: RwLock<HashMap<VectorIndexKey, Arc<ShardedLayout>>>,
     /// Index definitions keyed by (label, property) for metadata lookup.
     /// Write-locked through a registration or its removal, and taken before
     /// every other lock here: never while one of them is held.
@@ -1044,15 +1081,24 @@ impl VectorIndexRegistry {
             return;
         };
         let n = router.n_partitions().max(1);
+        let metric = config.metric;
+        let declared = declared_dimension(config);
         let shards: Vec<HnswHandle> = (0..n)
             .map(|_| {
-                Arc::new(RwLock::new(HnswIndex::new(
+                Arc::new(RwLock::new(HnswIndex::new_of_dimension(
                     self.hnsw_config_from(config, def.property()),
+                    declared,
                 )))
             })
             .collect();
 
-        let layout = Layout::Partitioned(ShardedLayout { shards, router });
+        let layout = Layout::Partitioned(Arc::new(ShardedLayout {
+            shards,
+            router,
+            metric,
+            declared,
+            established: OnceLock::new(),
+        }));
         self.register_layout(def, layout, HealthSignal::new_ready());
     }
 
@@ -1147,19 +1193,12 @@ impl VectorIndexRegistry {
     /// before any partition is written, so a refused batch changes none.
     fn insert_batch_sharded(
         layout: &ShardedLayout,
-        declared: Option<usize>,
         items: Vec<(u64, Vec<f32>)>,
     ) -> Result<usize, AdmissionError> {
         let n = layout.shards.len();
         // Routing reads the vector, so the whole batch is checked first,
         // against the one dimension every partition shares.
-        if let Some(metric) = layout.metric() {
-            admit_all(
-                metric,
-                declared.or_else(|| layout.dimension()),
-                items.iter().map(|(id, v)| (*id, v.as_slice())),
-            )?;
-        }
+        layout.admit(&items)?;
         let mut per_shard: Vec<Vec<(u64, Vec<f32>)>> = (0..n).map(|_| Vec::new()).collect();
         let count = items.len();
         for (id, vec) in items {
@@ -1604,12 +1643,12 @@ impl VectorIndexRegistry {
     /// Unsharded or the sharded layout.
     pub fn has_index(&self, label: &str, property: &str) -> bool {
         let key = (label.to_string(), property.to_string());
-        self.indexes
+        self.sharded
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .contains_key(&key)
             || self
-                .sharded
+                .indexes
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .contains_key(&key)
@@ -1618,12 +1657,12 @@ impl VectorIndexRegistry {
     /// Number of registered vector indexes (Unsharded + sharded). A sharded
     /// label counts once, not once per partition.
     pub fn len(&self) -> usize {
-        self.indexes
+        self.sharded
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .len()
             + self
-                .sharded
+                .indexes
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .len()
@@ -1631,12 +1670,12 @@ impl VectorIndexRegistry {
 
     /// Whether the registry is empty (no Unsharded and no sharded indexes).
     pub fn is_empty(&self) -> bool {
-        self.indexes
+        self.sharded
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .is_empty()
             && self
-                .sharded
+                .indexes
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .is_empty()
@@ -1687,38 +1726,49 @@ impl VectorIndexRegistry {
             .collect()
     }
 
-    /// The dimension the definition of `(label, property)` declares, if it
-    /// declares one.
-    fn declared_dimension(&self, key: &VectorIndexKey) -> Option<usize> {
-        self.definitions
+    /// The graphs of the index of `(label, property)` as one registration left
+    /// them, for a write to be judged by and to go to whatever replaces the
+    /// index meanwhile. `None` without an index.
+    fn layout(&self, label: &str, property: &str) -> Option<Layout> {
+        let key = (label.to_string(), property.to_string());
+        // Held over the other table too: an index changing its layout is put
+        // in one before it leaves the other, and would be missed in both.
+        let sharded = self.sharded.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(layout) = sharded.get(&key) {
+            return Some(Layout::Partitioned(Arc::clone(layout)));
+        }
+        self.indexes
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(key)?
-            .vector_config
-            .as_ref()
-            .and_then(declared_dimension)
+            .get(&key)
+            .map(|graph| Layout::Whole(Arc::clone(graph)))
     }
 
-    /// What the index of `(label, property)` holds a vector to: its metric,
-    /// and its dimension once that is declared or an indexed vector fixed it.
-    /// `None` without an index.
-    fn admits(&self, label: &str, property: &str) -> Option<(VectorMetric, Option<usize>)> {
-        let key = (label.to_string(), property.to_string());
-        let declared = self.declared_dimension(&key);
+    /// What the index of `(label, property)` holds a vector to, of one
+    /// registration. `None` without an index.
+    fn admits(&self, label: &str, property: &str) -> Option<Admission> {
+        let layout = self.layout(label, property)?;
         #[cfg(test)]
         while_admitting();
-        {
-            let sharded = self.sharded.read().unwrap_or_else(PoisonError::into_inner);
-            if let Some(layout) = sharded.get(&key) {
-                return Some((layout.metric()?, declared.or_else(|| layout.dimension())));
+        match layout {
+            Layout::Partitioned(layout) => Some(Admission {
+                metric: layout.metric,
+                declared: layout.declared,
+                established: layout.established.get().copied(),
+            }),
+            Layout::Whole(graph) => {
+                let graph = graph.read().ok()?;
+                let declared = graph.declared_dimension();
+                Some(Admission {
+                    metric: graph.config().metric,
+                    declared,
+                    established: match declared {
+                        Some(_) => None,
+                        None => graph.dimension(),
+                    },
+                })
             }
         }
-        let handle = self.get(label, property)?;
-        let graph = handle.read().ok()?;
-        Some((
-            graph.config().metric,
-            declared.or_else(|| graph.dimension()),
-        ))
     }
 
     /// Insert a vector into all applicable HNSW indexes for a node.
@@ -1771,32 +1821,28 @@ impl VectorIndexRegistry {
     }
 
     /// Insert `items` into the index of `(label, property)`, every vector
-    /// checked first against the declared dimension; the number inserted.
+    /// checked first against the declared dimension; the number inserted. No
+    /// table of the registry is locked meanwhile.
     fn insert_into(
         &self,
         label: &str,
         property: &str,
         items: Vec<(u64, Vec<f32>)>,
     ) -> Result<usize, AdmissionError> {
-        let key = (label.to_string(), property.to_string());
-        // Before the graphs are locked, as a registration locks them.
-        let declared = self.declared_dimension(&key);
+        let layout = self.layout(label, property);
         #[cfg(test)]
         while_admitting();
-        {
-            let sharded = self.sharded.read().unwrap_or_else(PoisonError::into_inner);
-            if let Some(layout) = sharded.get(&key) {
-                return Self::insert_batch_sharded(layout, declared, items);
+        match layout {
+            None => Ok(0),
+            Some(Layout::Partitioned(layout)) => Self::insert_batch_sharded(&layout, items),
+            // The graph itself checks every vector against the dimension it
+            // was declared with, before it takes any.
+            Some(Layout::Whole(graph)) => {
+                let count = items.len();
+                insert_many(&graph, items)?;
+                Ok(count)
             }
         }
-        let Some(handle) = self.get(label, property) else {
-            return Ok(0);
-        };
-        // The graph itself checks every vector against the dimension it was
-        // declared with, before it takes any.
-        let count = items.len();
-        insert_many(&handle, items)?;
-        Ok(count)
     }
 
     /// A statement deleted a node or its vector property, ahead of its
