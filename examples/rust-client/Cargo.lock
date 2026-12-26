@@ -227,7 +227,7 @@ checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
 name = "coordinode-client"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "h2",
  "http-body",

@@ -2,6 +2,23 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.21.0 - 2026-12-26
+
+### Fixed
+
+- *(vector)* claim freshness only for what the index holds
+- *(query)* read back the rows of a table made in the same transaction
+- *(restore)* hold a loaded type to what its label became
+- *(storage)* remove the rows a cut short table drop left
+- *(raft)* refuse a peer that lays the catalog out otherwise
+- *(raft)* pay for a definition only while an image check reads it
+- *(schema)* keep implications whole across drops and loads
+- *(schema)* find implying types by a reverse index
+
+### Testing
+
+- *(schema)* stage the records of declared implications
+
 ## v0.20.0 - 2026-12-26
 
 ### Documentation

@@ -2,6 +2,22 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.21.0 - 2026-12-26
+
+### Documentation
+
+- *(raft)* say who is told the members
+
+### Fixed
+
+- *(raft)* refuse a peer that lays the catalog out otherwise
+- *(raft)* pay for a definition only while an image check reads it
+- *(schema)* keep implications whole across drops and loads
+
+### Testing
+
+- *(raft)* ask an installed store what implies a label
+
 ## v0.20.0 - 2026-12-26
 
 ### Added

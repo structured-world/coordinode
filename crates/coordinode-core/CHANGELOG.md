@@ -2,6 +2,15 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.21.0 - 2026-12-26
+
+### Fixed
+
+- *(restore)* pay for the implications a cycle check reads
+- *(restore)* hold a loaded type to what its label became
+- *(schema)* keep implications whole across drops and loads
+- *(schema)* find implying types by a reverse index
+
 ## v0.20.0 - 2026-12-26
 
 ### Fixed

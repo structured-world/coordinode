@@ -1,5 +1,50 @@
 # Changelog
 
+## v0.21.0 - 2026-12-26
+
+### Documentation
+
+- *(raft)* say who is told the members
+
+### Fixed
+
+- *(vector)* claim freshness only for what the index holds
+- *(raft)* refuse a peer that lays the catalog out otherwise
+- *(restore)* pay for the implications a cycle check reads
+- *(restore)* hold a loaded type to what its label became
+- *(schema)* keep implications whole across drops and loads
+- *(schema)* find implying types by a reverse index
+- *(query)* read back the rows of a table made in the same transaction
+- *(restore)* pay for the labels a batch depends on
+- *(storage)* remove the rows a cut short table drop left
+- *(schema)* let a transaction see its own declarations
+- *(query)* let a rebuild wait for a commit it meets
+- *(raft)* pay for a definition only while an image check reads it
+
+### Performance
+
+- *(schema)* look for an own binding only after a schema change
+
+### Testing
+
+- *(server)* wait for a definition, not for its bound name
+- *(integration)* call segment transfer in the members' codec
+- *(vector)* the watermark covers only what the index holds
+- *(embed)* wait for a whole vector graph, not an empty delta
+- *(schema)* state what each refusal comes from
+- *(schema)* measure the check of a published cycle
+- *(embed)* tell a replacement's row from the old table's
+- *(embed)* drop a table beside what a replacement left
+- *(embed)* count catalog keys by the whole name
+- *(embed)* define a type beside a sibling put in force
+- *(schema)* read a definition once before counting its check
+- *(schema)* keep the block cache out of a check's memory
+- *(schema)* stage the records of declared implications
+- *(schema)* measure what a cycle check leaves the commit
+- *(query)* rebuild an index beside a catalog commit
+- *(query)* hold the catalog view of the reverse carriers
+- *(raft)* ask an installed store what implies a label
+
 ## v0.20.0 - 2026-12-26
 
 ### Added
