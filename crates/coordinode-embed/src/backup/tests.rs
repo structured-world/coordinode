@@ -2692,11 +2692,153 @@ fn a_binary_load_closes_no_cycle_with_a_label_changed_meanwhile() {
     binary_load_over_a_changed_label("note", true, Some("implies itself"));
 }
 
-/// Load a binary dump of `Thing` and of `Task` implying it in two batches,
-/// `Thing` gaining the property `gained` between them, and implying `Task`
-/// when `implies`. Refused, `refused_for` is in what the refusal says.
-fn binary_load_over_a_changed_label(gained: &str, implies: bool, refused_for: Option<&str>) {
+/// The same change coming into force once the batch bringing the type is
+/// staged and before it commits: the load accepted it as a candidate, and
+/// goes on over it in force.
+/// Bug prevented: the batch was refused for the revision the change came into
+/// force at, though the search for a cycle had counted with either outcome.
+#[test]
+fn a_binary_load_outlives_a_label_change_coming_into_force() {
+    let (db, _dir, loaded) = binary_load_while_a_change_settles(None);
+    loaded.unwrap();
+    assert!(!load_recorded(&db));
+    let after = agreeing_schemas(&db, "loaded");
+    assert_eq!(after["Task"].implies(), ["Thing"]);
+    assert!(after["Thing"].candidate().is_none());
+    assert!(after["Thing"].get_property("note").is_some());
+}
+
+/// The label changed once more in that same moment, to one the type does not
+/// fit: the batch is refused whole and the load stays recorded.
+#[test]
+fn a_binary_load_is_refused_for_what_a_label_became_after_it_settled() {
+    // A property the type lacks.
+    let (db, _dir, loaded) = binary_load_while_a_change_settles(Some(("due", &[])));
+    assert!(
+        matches!(&loaded, Err(restore::RestoreError::SchemaMismatch(why))
+            if why.contains("Task") && why.contains("due")),
+        "{loaded:?}"
+    );
+    assert!(!agreeing_schemas(&db, "due").contains_key("Task"));
+    assert!(load_recorded(&db));
+
+    // An implication closing a cycle with the type's.
+    let (db, _dir, loaded) = binary_load_while_a_change_settles(Some(("title", &["Task"])));
+    let refused = loaded.expect_err("a cycle").to_string();
+    assert!(refused.contains("Thing"), "{refused}");
+    assert!(!agreeing_schemas(&db, "a cycle").contains_key("Task"));
+    assert!(load_recorded(&db));
+}
+
+/// Load the dump of [`thing_then_task`], `Thing` gaining the property `note`
+/// between the batches as a candidate, which comes into force once the last
+/// record of the second batch is staged. `then` is what `Thing` is declared
+/// with right after, before that batch commits: a property and the labels it
+/// implies.
+fn binary_load_while_a_change_settles(
+    then: Option<(&str, &[&str])>,
+) -> (
+    Database,
+    tempfile::TempDir,
+    Result<restore::RestoreStats, restore::RestoreError>,
+) {
     use crate::{Intent, LabelDeclaration, SchemaPackage};
+    use coordinode_core::schema::definition::{PropertyDef, PropertyType};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    const WAIT: Duration = Duration::from_secs(30);
+
+    let (input, task_begins) = thing_then_task();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let declare = |property: &str, implies: &[&str]| {
+        let mut schema = agreeing_schemas(&db, property)["Thing"].clone();
+        let expected_revision = schema.schema_revision;
+        schema.add_property(PropertyDef::new(property, PropertyType::String));
+        schema.set_implies(implies.iter().map(ToString::to_string).collect());
+        db.publish_schema(SchemaPackage {
+            labels: vec![LabelDeclaration {
+                schema,
+                intent: Intent::Change { expected_revision },
+            }],
+            ..SchemaPackage::default()
+        })
+        .unwrap()
+    };
+    let settled = |published: &crate::SchemaPublication| {
+        let readiness = db.await_schema(published, WAIT).unwrap();
+        assert!(readiness.all_ready(), "{readiness:?}");
+    };
+
+    // The first change to be proved waits there until released.
+    let (proved, proof) = channel();
+    let (release, released) = channel::<()>();
+    *coordinode_query::index::lifecycle::AFTER_PROOF.lock() = Some(Box::new(move || {
+        proved.send(()).expect("the load waits for the proof");
+        released.recv_timeout(WAIT).expect("released");
+    }));
+    let changed = std::cell::RefCell::new(None);
+    let loaded = db.restore(
+        BackupFormat::Binary,
+        &Settling {
+            input: &input,
+            at: task_begins,
+            opened: std::cell::Cell::new(0),
+            between: &|| {
+                changed.replace(Some(declare("note", &[])));
+                proof.recv_timeout(WAIT).expect("the change is proved");
+                assert!(agreeing_schemas(&db, "held")["Thing"].candidate().is_some());
+                Ok(())
+            },
+            at_end: &|| {
+                release.send(()).expect("the proof waits");
+                settled(&changed.take().expect("changed between the batches"));
+                if let Some((property, implies)) = then {
+                    settled(&declare(property, implies));
+                }
+                Ok(())
+            },
+        },
+        &forced(),
+    );
+    (db, dir, loaded)
+}
+
+/// An input whose second pass does `between` once it has been read up to
+/// `at`, and `at_end` once all of it has been.
+struct Settling<'d> {
+    input: &'d [u8],
+    at: usize,
+    opened: std::cell::Cell<usize>,
+    between: &'d dyn Fn() -> std::io::Result<()>,
+    at_end: &'d dyn Fn() -> std::io::Result<()>,
+}
+
+impl restore::RestoreSource for Settling<'_> {
+    fn open(&self) -> std::io::Result<Box<dyn std::io::BufRead + '_>> {
+        use std::io::Read as _;
+        self.opened.set(self.opened.get() + 1);
+        if self.opened.get() != 2 {
+            return Ok(Box::new(self.input));
+        }
+        let (before, after) = self.input.split_at(self.at);
+        let after = After {
+            act: Some(self.between),
+            rest: after,
+        };
+        let end = After {
+            act: Some(self.at_end),
+            rest: &[],
+        };
+        Ok(Box::new(before.chain(after).chain(end)))
+    }
+}
+
+/// A binary dump of `Thing`, and of `Free` beside it, filling one batch of a
+/// load, then of `Task` implying `Thing`; and where the records of `Task`
+/// begin.
+fn thing_then_task() -> (Vec<u8>, usize) {
     use coordinode_core::schema::definition::{
         EDGE_TYPE_NAME_KEY_PREFIX, LabelSchema, PlacementPolicy, PropertyDef, PropertyType,
         encode_label_current_revision_key, encode_label_schema_key,
@@ -2751,7 +2893,21 @@ fn binary_load_over_a_changed_label(gained: &str, implies: bool, refused_for: Op
     let empty = tempfile::tempdir().unwrap();
     let mut input = dump(&Database::open(empty.path()).unwrap(), BackupFormat::Binary);
     input.extend(encode_dump(&entries));
+    let at = entry_offset(
+        &input,
+        |entry| matches!(entry, export::BackupEntry::Schema { key, .. } if *key == task_begins),
+    );
+    (input, at)
+}
 
+/// Load a binary dump of `Thing` and of `Task` implying it in two batches,
+/// `Thing` gaining the property `gained` between them, and implying `Task`
+/// when `implies`. Refused, `refused_for` is in what the refusal says.
+fn binary_load_over_a_changed_label(gained: &str, implies: bool, refused_for: Option<&str>) {
+    use crate::{Intent, LabelDeclaration, SchemaPackage};
+    use coordinode_core::schema::definition::{PropertyDef, PropertyType};
+
+    let (input, task_begins) = thing_then_task();
     let fits = refused_for.is_none();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path()).unwrap();
@@ -2760,10 +2916,7 @@ fn binary_load_over_a_changed_label(gained: &str, implies: bool, refused_for: Op
         BackupFormat::Binary,
         &Interposed {
             input: &input,
-            at: entry_offset(
-                &input,
-                |entry| matches!(entry, export::BackupEntry::Schema { key, .. } if *key == task_begins),
-            ),
+            at: task_begins,
             pass: 2,
             opened: std::cell::Cell::new(0),
             act: &|| {
