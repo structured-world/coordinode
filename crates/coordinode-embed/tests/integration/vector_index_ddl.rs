@@ -2922,10 +2922,12 @@ fn an_unevaluable_query_vector_is_a_domain_error() {
 /// An index created over stored data its metric cannot evaluate fails its
 /// build with the reason, rather than leave the node out of an index that then
 /// reports complete. No build is left to finish it, so a ranking by its metric
-/// is an error whatever the policy lets a read take during a build, whether it
-/// ranks the label or the rows a filter left. A ranking by another metric is
-/// not the index's to answer, and reads the nodes. Before, the policy that
-/// takes a graph still being filled took what the failed build had left.
+/// that goes to the index is an error whatever the policy lets a read take
+/// during a build: over the label, or over the rows of a filter that leaves
+/// enough of them for the index. One that evaluates the nodes themselves, for
+/// the few rows of a selective filter or by another metric, does not depend on
+/// the index and is answered. Before, the policy that takes a graph still
+/// being filled took what the failed build had left.
 #[test]
 fn a_build_over_unindexable_stored_data_goes_offline_with_the_reason() {
     for policy in ["block", "partial-recall", "offline"] {
@@ -2934,6 +2936,12 @@ fn a_build_over_unindexable_stored_data_goes_offline_with_the_reason() {
             .expect("create");
         db.execute_cypher("CREATE (:Embed {name: 'zero', vec: [0.0, 0.0]})")
             .expect("stored before any index");
+        // As many rows as a filtered ranking takes to the index.
+        db.execute_cypher(
+            "UNWIND range(1, 1000) AS i \
+             CREATE (:Embed {name: 'far' + toString(i), kind: 'k', vec: [1.0, 5.0 + i * 0.001]})",
+        )
+        .expect("bulk create");
         db.execute_cypher(&format!(
             "CREATE VECTOR INDEX cos_idx ON :Embed(vec) \
              OPTIONS {{metric: \"cosine\", online_during_build: \"{policy}\"}}"
@@ -2942,33 +2950,37 @@ fn a_build_over_unindexable_stored_data_goes_offline_with_the_reason() {
         let reason = offline_reason(&db);
         assert!(reason.contains("zero"), "{policy}: {reason}");
 
-        for kept in [
-            "vector_similarity(n.vec, [1.0, 0.0]) IS NOT NULL",
-            "n.name = 'ok'",
-        ] {
-            let read = format!(
+        const COSINE: &str = "vector_similarity(n.vec, [1.0, 0.0])";
+        const L2: &str = "vector_distance(n.vec, [1.0, 0.0])";
+        let mut best = |kept: &str, function: &str, order: &str| {
+            db.execute_cypher(&format!(
                 "MATCH (n:Embed) WHERE {kept} \
-                 WITH *, vector_similarity(n.vec, [1.0, 0.0]) AS s \
-                 ORDER BY s DESC LIMIT 1 RETURN n.name AS name"
-            );
-            let err = match db.execute_cypher(&read) {
+                 WITH *, {function} AS s ORDER BY s {order} LIMIT 1 RETURN n.name AS name"
+            ))
+        };
+
+        // Through the index: the label, and the thousand rows of a filter.
+        for kept in [&format!("{COSINE} IS NOT NULL"), "n.kind = 'k'"] {
+            let err = match best(kept, COSINE, "DESC") {
                 Err(e) => e.to_string(),
                 Ok(rows) => panic!("{policy}: {kept}: answered {rows:?}"),
             };
             assert!(err.contains("failed to build"), "{policy}: {kept}: {err}");
         }
-        let rows = db
-            .execute_cypher(
-                "MATCH (n:Embed) WHERE vector_distance(n.vec, [1.0, 0.0]) IS NOT NULL \
-                 WITH *, vector_distance(n.vec, [1.0, 0.0]) AS d \
-                 ORDER BY d LIMIT 1 RETURN n.name AS name",
-            )
-            .unwrap_or_else(|e| panic!("{policy}: ranked by the nodes: {e}"));
-        assert_eq!(
-            rows[0].get("name"),
-            Some(&Value::String("ok".into())),
-            "{policy}"
-        );
+        // By the nodes: the one row of a filter, and another metric.
+        for (kept, function, order) in [
+            ("n.name = 'ok'", COSINE, "DESC"),
+            (&format!("{L2} IS NOT NULL"), L2, "ASC"),
+        ] {
+            let rows = best(kept, function, order)
+                .unwrap_or_else(|e| panic!("{policy}: {kept}: by the nodes: {e}"));
+            assert_eq!(rows.len(), 1, "{policy}: {kept}");
+            assert_eq!(
+                rows[0].get("name"),
+                Some(&Value::String("ok".into())),
+                "{policy}: {kept}"
+            );
+        }
     }
 }
 
