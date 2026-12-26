@@ -18,6 +18,8 @@ pub mod vector_build;
 pub mod vector_registry;
 
 pub mod coverage;
+#[cfg(test)]
+mod held_commits;
 pub mod text_registry;
 
 pub use crate::planner::logical::{NumericCmp, VectorPredicate};

@@ -8,7 +8,7 @@ use coordinode_storage::engine::transaction::CommitContext;
 struct Fixture {
     _dir: tempfile::TempDir,
     engine: StorageEngine,
-    oracle: TimestampOracle,
+    oracle: std::sync::Arc<TimestampOracle>,
     interner: FieldInterner,
 }
 
@@ -24,10 +24,12 @@ fn fixture() -> Fixture {
         Durability::Durable,
         Tier::Warm,
     )]);
+    // One clock for the engine and its transactions, as a database has.
+    let oracle = std::sync::Arc::new(TimestampOracle::resume_from(Timestamp::from_raw(1)));
     Fixture {
-        engine: StorageEngine::open(&config).expect("open engine"),
+        engine: StorageEngine::open_with_oracle(&config, oracle.clone()).expect("open engine"),
         _dir: dir,
-        oracle: TimestampOracle::resume_from(Timestamp::from_raw(1)),
+        oracle,
         interner: FieldInterner::new(),
     }
 }
@@ -143,6 +145,113 @@ fn a_unique_backfill_stops_at_a_duplicate() {
         matches!(&err, BackfillError::Duplicate(v) if v.holder == NodeId::from_raw(1)),
         "expected a duplicate held by node 1, got {err:?}"
     );
+}
+
+/// A page refused because another commit in flight writes the entries it
+/// writes waits for that commit and is read again above it.
+/// Bug prevented: the page was read again at once, below the same commit,
+/// until its refusals ran out and the index was not built.
+#[test]
+fn a_page_waits_for_the_commit_in_flight_that_refuses_it() {
+    use crate::index::held_commits::{waited_for, writing_the_same};
+    let mut fx = fixture();
+    put_node(&mut fx, 1, "User", &email("alice@x"));
+    let index = bound(crate::index::IndexDescriptor::btree(
+        "user_email",
+        "User",
+        "email",
+    ));
+    let held = parking_lot::Mutex::new(None);
+    let mut attempts = 0;
+
+    let (waited, built) = std::thread::scope(|scope| {
+        let build = scope.spawn(|| {
+            backfill(&fx).run(&index, &mut |txn| {
+                attempts += 1;
+                if attempts == 1 {
+                    let writer = writing_the_same(&fx.engine, &fx.oracle, txn);
+                    *held.lock() = Some(writer.expect("hold a commit in flight"));
+                }
+                commit(txn)
+            })
+        });
+        let waited = waited_for(&fx.engine, || build.is_finished());
+        drop(held.lock().take());
+        (waited, build.join().expect("the build ends"))
+    });
+
+    assert!(
+        waited,
+        "the build ended below the commit after {attempts} attempts: {built:?}"
+    );
+    assert_eq!(built.expect("built"), 1);
+    // The page below the commit's admission, the one held below the commit,
+    // and the one above it.
+    assert_eq!(attempts, 3);
+    assert_eq!(lookup(&fx, &index, "alice@x"), vec![1]);
+}
+
+/// A commit that stays in flight holds a page no longer than the build may
+/// wait: the build then fails and leaves nothing of the page.
+#[test]
+fn a_page_refused_past_its_wait_fails_the_build() {
+    use crate::index::held_commits::writing_the_same;
+    let mut fx = fixture();
+    put_node(&mut fx, 1, "User", &email("alice@x"));
+    let index = bound(crate::index::IndexDescriptor::btree(
+        "user_email",
+        "User",
+        "email",
+    ));
+    let mut held = None;
+    let mut attempts = 0;
+
+    let built = Backfill {
+        older_transactions_wait: std::time::Duration::from_millis(20),
+        ..backfill(&fx)
+    }
+    .run(&index, &mut |txn| {
+        attempts += 1;
+        if attempts == 1 {
+            let writer = writing_the_same(&fx.engine, &fx.oracle, txn);
+            held = Some(writer.expect("hold a commit in flight"));
+        }
+        commit(txn)
+    });
+
+    assert!(matches!(built, Err(BackfillError::Contended)), "{built:?}");
+    assert_eq!(attempts, 2, "waited once, not read again and again");
+    drop(held);
+    assert!(lookup(&fx, &index, "alice@x").is_empty());
+}
+
+/// A page whose node writers keep changing, with no commit in flight to wait
+/// for, is refused a bounded number of times and then fails the build.
+#[test]
+fn a_page_losing_to_writers_gives_up() {
+    let mut fx = fixture();
+    put_node(&mut fx, 1, "User", &email("alice@x"));
+    let index = bound(crate::index::IndexDescriptor::btree(
+        "user_email",
+        "User",
+        "email",
+    ));
+    let mut node = NodeRecord::new(label_id(&fx, "User"));
+    node.set(fx.interner.intern("email"), Value::String("alice@x".into()));
+    let mut attempts = 0;
+
+    let built = backfill(&fx).run(&index, &mut |txn| {
+        attempts += 1;
+        let mut writer = Transaction::begin(&fx.engine, Some(&fx.oracle), fx.oracle.next());
+        LocalNodeStore
+            .put(&mut writer, 1, NodeId::from_raw(1), &node)
+            .expect("put");
+        commit(&mut writer).expect("the writer wins");
+        commit(txn)
+    });
+
+    assert!(matches!(built, Err(BackfillError::Contended)), "{built:?}");
+    assert_eq!(attempts, MAX_PAGE_CONFLICTS + 1);
 }
 
 /// A page whose repairs never end its duplicate (each one runs, and the page

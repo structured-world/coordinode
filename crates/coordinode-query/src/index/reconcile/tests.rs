@@ -325,15 +325,7 @@ impl Unfolded {
     /// Whether a thread waits for a commit in flight, asked until one does or
     /// `ended` says none will.
     fn waits(&self, ended: impl Fn() -> bool) -> bool {
-        loop {
-            if self.engine.pending_commits().wake_waiters() > 0 {
-                return true;
-            }
-            if ended() {
-                return false;
-            }
-            std::thread::yield_now();
-        }
+        crate::index::held_commits::waited_for(&self.engine, ended)
     }
 }
 
@@ -398,6 +390,86 @@ impl Holder {
 /// A commit of unknown effects, which any view stays below.
 fn unknown(_: &StorageEngine) -> (EffectOwner, Footprint) {
     (EffectOwner::Shared, Footprint::Unknown)
+}
+
+/// A page of a change's placement refused because another commit in flight
+/// writes the postings it writes waits for that commit and is read again
+/// above it.
+/// Bug prevented: the page was read again at once, below the same commit,
+/// until its refusals ran out and the change was refused.
+#[test]
+fn a_placement_waits_for_the_commit_in_flight_that_refuses_it() {
+    use crate::index::held_commits::{waited_for, writing_the_same};
+    use coordinode_core::schema::definition::{LabelCandidate, LabelSchema};
+    use coordinode_modality::SchemaStore as _;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let oracle = std::sync::Arc::new(TimestampOracle::resume_from(Timestamp::from_raw(1)));
+    let engine =
+        StorageEngine::open_with_oracle(&config(dir.path()), oracle.clone()).expect("open engine");
+    let begin = || Transaction::begin(&engine, Some(&oracle), oracle.next());
+    let schemas = LocalSchemaStore::new(&engine);
+    let [thing, task] = ["Thing", "Task"].map(|l| schemas.bind_label(l).expect("bind label"));
+    let operation = GenerationId::from_raw(1_000);
+    let mut txn = begin();
+    LocalIndexStore::new(&engine)
+        .publish_label_lookup_txn(&mut txn, IndexDescriptor::label_lookup())
+        .expect("publish the lookup")
+        .expect("a lookup");
+    LocalNodeStore
+        .put(&mut txn, 1, NodeId::from_raw(1), &NodeRecord::new(task))
+        .expect("put");
+    commit(&mut txn).expect("commit the lookup and the task");
+    let mut schema = LabelSchema::new_node_id("Task");
+    schema.set_candidate(LabelCandidate {
+        properties: schema.properties.clone(),
+        mode: schema.mode,
+        implies: Some(vec!["Thing".into()]),
+        operation,
+    });
+    let mut txn = begin();
+    schemas
+        .publish_candidate_txn(&mut txn, &schema)
+        .expect("publish the candidate");
+    propose_parts_txn(&engine, &mut txn, operation, &[(thing, "Thing".into())])
+        .expect("propose the parts");
+    commit(&mut txn).expect("commit the candidate");
+    let interner = FieldInterner::new();
+    let held = parking_lot::Mutex::new(None);
+    let mut attempts = 0;
+
+    let (waited, placed) = std::thread::scope(|scope| {
+        let place = scope.spawn(|| {
+            Reconcile {
+                engine: &engine,
+                oracle: Some(&oracle),
+                interner: &interner,
+                shard_id: 1,
+                operation,
+                page: 16,
+                page_bytes: 1 << 20,
+                lag_wait: std::time::Duration::from_secs(60),
+                stop: None,
+            }
+            .run(&mut |txn| {
+                attempts += 1;
+                if attempts == 1 {
+                    let writer = writing_the_same(&engine, &oracle, txn);
+                    *held.lock() = Some(writer.expect("hold a commit in flight"));
+                }
+                commit(txn)
+            })
+        });
+        let waited = waited_for(&engine, || place.is_finished());
+        drop(held.lock().take());
+        (waited, place.join().expect("the placement ends"))
+    });
+
+    assert!(
+        waited,
+        "the placement ended below the commit after {attempts} attempts: {placed:?}"
+    );
+    assert_eq!(placed.expect("placed"), 1);
+    assert_eq!(attempts, 3);
 }
 
 /// A fold whose view a commit in flight holds below the write of the
