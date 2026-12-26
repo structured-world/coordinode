@@ -11,7 +11,7 @@ use coordinode_core::txn::timestamp::TimestampOracle;
 use coordinode_core::txn::write_concern::WriteConcern;
 use coordinode_modality::{LocalSchemaStore, SchemaStore as _, StoreError};
 use coordinode_storage::engine::transaction::{CommitContext, Transaction};
-use coordinode_test_fixtures::alloc_peak::{peak_and_kept_of, peak_of};
+use coordinode_test_fixtures::alloc_peak::{held_against, peak_and_kept_of};
 
 #[global_allocator]
 static ALLOCATOR: tracking_allocator::Allocator<std::alloc::System> =
@@ -31,6 +31,9 @@ fn of(name: &str, implies: Vec<String>) -> LabelSchema {
 /// The bytes held at once by the check that publishing `Task` implying
 /// `Story` closes no cycle within `limit`, and what it found: `Story` is
 /// stored and implies `thing`, the stored label the check has to read last.
+/// What outlives the check is left out: the store's block cache, which its
+/// own limit bounds, keeps a definition read from a flushed table, and the
+/// conditions the transaction keeps are measured apart below.
 fn checked_over(thing: &LabelSchema, limit: u64) -> (Result<bool, StoreError>, usize, QueryBudget) {
     let fx = coordinode_test_fixtures::engine_for_logic();
     let oracle = TimestampOracle::new();
@@ -45,11 +48,12 @@ fn checked_over(thing: &LabelSchema, limit: u64) -> (Result<bool, StoreError>, u
         .publish_candidate_txn(&mut txn, &of("Task", vec!["Story".into()]))
         .unwrap();
     let mut stated = budget.empty_charge();
-    let (found, peak) =
-        peak_of(|| store.published_implication_cycle_txn(&mut txn, &budget, &mut stated));
+    let (found, held) = held_against(std::sync::Arc::new(|| 0), || {
+        store.published_implication_cycle_txn(&mut txn, &budget, &mut stated)
+    });
     drop(txn);
     drop(stated);
-    (found.map(|cycle| cycle.is_some()), peak, budget)
+    (found.map(|cycle| cycle.is_some()), held.transient, budget)
 }
 
 /// A property of a label reached costs the check nothing, large as it is: the
@@ -111,6 +115,9 @@ fn what_the_commit_rests_on_is_paid_for_until_it_is_over() {
     // None of them has a definition.
     let names = (0..NAMES).map(|n| format!("L{n}")).collect();
     store.save_label(&of("Story", names)).unwrap();
+    // Nothing read stays in the store's cache: what is kept below is the
+    // transaction's.
+    fx.engine.set_block_cache_bytes(0);
     let budget = QueryBudget::new(64 << 20);
     let task = of("Task", vec!["Story".into()]);
 
