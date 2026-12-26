@@ -531,6 +531,29 @@ impl Admitter {
         }
     }
 
+    /// What a read on a store without a group waits for before it runs, within
+    /// `waited`: its causal bound, then the time it names.
+    async fn await_standalone(
+        &self,
+        checked: &Checked,
+        waited: Option<WaitEnd>,
+    ) -> Result<(), DatabaseError> {
+        self.refuse_time_no_wait_brings(checked)?;
+        // A causal bound a read allows a wait for is waited for here, holding
+        // no thread, as its level needs it met: a durable read until the
+        // journal has synced it too. The store then finds it met.
+        if let (Some(after_ts), Some(waited)) = (checked.read_concern.after_ts, waited) {
+            let durable = checked.read_concern.level.is_durable();
+            self.await_in_flight_bound(after_ts, durable, waited, checked.cancel.as_ref())
+                .await?;
+        }
+        if let (Some(at), Some(waited)) = (checked.named_time, waited) {
+            self.await_named_time(at, waited, checked.cancel.as_ref())
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Fence a checked statement: the read preference and concern, then the
     /// causal position. A statement that needs the leader, on a member that
     /// knows who leads, is named for it unless it was routed once already.
@@ -547,19 +570,7 @@ impl Admitter {
         // wait whose end the clock cannot represent is refused before any.
         let waited = WaitEnd::of(checked.read_concern.readiness, checked.deadline)?;
         let Some(node) = self.node.as_ref() else {
-            self.refuse_time_no_wait_brings(&checked)?;
-            // A causal bound a read allows a wait for is waited for here,
-            // holding no thread, as its level needs it met: a durable read
-            // until the journal has synced it too. The store then finds it met.
-            if let (Some(after_ts), Some(waited)) = (checked.read_concern.after_ts, waited) {
-                let durable = checked.read_concern.level.is_durable();
-                self.await_in_flight_bound(after_ts, durable, waited, checked.cancel.as_ref())
-                    .await?;
-            }
-            if let (Some(at), Some(waited)) = (checked.named_time, waited) {
-                self.await_named_time(at, waited, checked.cancel.as_ref())
-                    .await?;
-            }
+            self.await_standalone(&checked, waited).await?;
             return Ok(Admission::Run(Box::new(self.admit_standalone(checked))));
         };
         // A statement reporting this member's live operations answers here:

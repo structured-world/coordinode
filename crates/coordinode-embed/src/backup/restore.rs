@@ -286,6 +286,26 @@ fn lease_token(digest: &[u8; 32]) -> [u8; NODE_LEASE_TOKEN_LEN] {
 /// means a lease was granted between the survey and its own grant.
 const MAX_SURVEYS: u32 = 8;
 
+/// Whether the load of the input `digest` goes on with the one recorded as
+/// `value`: the same input, some of which may be in. Refused when that load
+/// is of another input and may have written. One that stopped before taking
+/// its sequences wrote nothing and holds nothing.
+fn goes_on(engine: &StorageEngine, value: &[u8], digest: &[u8; 32]) -> Result<bool, RestoreError> {
+    let (recorded, max_sequence) = value
+        .split_first_chunk::<32>()
+        .and_then(|(d, rest)| Some((*d, u64::from_be_bytes(rest.try_into().ok()?))))
+        .ok_or(RestoreError::UnfinishedLoad)?;
+    // A load may have written records once its sequences were taken, or at
+    // once when it holds no identifier of hint 0.
+    let wrote = max_sequence == 0
+        || node_lease_holder(engine, max_sequence).map_err(storage_error)?
+            == Some(lease_token(&recorded));
+    if wrote && recorded != *digest {
+        return Err(RestoreError::UnfinishedLoad);
+    }
+    Ok(wrote)
+}
+
 /// Restore `source` in `format` into `target`.
 pub(crate) fn run(
     target: &RestoreTarget<'_>,
@@ -295,16 +315,6 @@ pub(crate) fn run(
 ) -> Result<RestoreStats, RestoreError> {
     let engine = target.engine;
     let storage = |e: coordinode_storage::error::StorageError| RestoreError::Storage(e.to_string());
-    // A load may have written records once its sequences were taken (or at
-    // once, when it holds no identifier of hint 0).
-    let may_have_written = |digest: &[u8; 32], max_sequence: u64| {
-        if max_sequence == 0 {
-            return Ok(true);
-        }
-        node_lease_holder(engine, max_sequence)
-            .map(|holder| holder == Some(lease_token(digest)))
-            .map_err(storage)
-    };
     let record_load = |value: &[u8]| {
         target.commit_one(|txn| txn.put(Partition::Schema, LOAD_KEY, value).map_err(storage))?;
         engine.persist_partition(Partition::Schema).map_err(storage)
@@ -351,23 +361,8 @@ pub(crate) fn run(
 
         let recorded = engine.get(Partition::Schema, LOAD_KEY).map_err(storage)?;
         let resume = match recorded.as_deref() {
+            Some(value) => goes_on(engine, value, &digest)?,
             None => false,
-            Some(value) => {
-                let (recorded_digest, recorded_max) = value
-                    .split_first_chunk::<32>()
-                    .and_then(|(d, rest)| Some((*d, u64::from_be_bytes(rest.try_into().ok()?))))
-                    .ok_or(RestoreError::UnfinishedLoad)?;
-                let wrote = may_have_written(&recorded_digest, recorded_max)?;
-                if recorded_digest == digest {
-                    wrote
-                } else if wrote {
-                    return Err(RestoreError::UnfinishedLoad);
-                } else {
-                    // That load stopped before taking its sequences, so it
-                    // wrote nothing and holds nothing.
-                    false
-                }
-            }
         };
         if let Some(manifest) = &checked.manifest {
             // A rerun meets the schema its own interrupted load wrote.
@@ -383,28 +378,26 @@ pub(crate) fn run(
             // Its own records are in the store and its sequences are taken.
             break judged_by;
         }
+        // A refusal leaves no record of a load that wrote nothing.
+        let refuse = |refusal| {
+            if recorded.is_some() {
+                forget_load()?;
+            }
+            Err(refusal)
+        };
         // Not asked of a rerun: what it would meet are its own relationships.
         if let Some(why) = checked.contradicted {
-            if recorded.is_some() {
-                forget_load()?;
-            }
-            return Err(RestoreError::SchemaMismatch(why));
+            return refuse(RestoreError::SchemaMismatch(why));
         }
         if checked.issued_count > 0 {
-            if recorded.is_some() {
-                forget_load()?;
-            }
-            return Err(RestoreError::IdentifiersIssued {
+            return refuse(RestoreError::IdentifiersIssued {
                 count: checked.issued_count,
                 first: checked.issued,
             });
         }
         let (judged_by, broken) = judge()?;
         if let Some(why) = broken {
-            if recorded.is_some() {
-                forget_load()?;
-            }
-            return Err(RestoreError::SchemaMismatch(why));
+            return refuse(RestoreError::SchemaMismatch(why));
         }
         // Durable before the grant: a crash after it must find the load, or
         // the rerun would take the load's own sequences for issued ones.
@@ -880,7 +873,6 @@ fn restore_binary<R: Read>(
     reader: &mut R,
     force: bool,
 ) -> Result<(), RestoreError> {
-    let storage = storage_error;
     let mut adopted = false;
     let mut entries = 0u64;
     // Asked of the input alone, in the survey of every run: what an earlier
@@ -897,77 +889,7 @@ fn restore_binary<R: Read>(
             return Err(missing_manifest());
         }
 
-        match entry {
-            BackupEntry::Manifest {
-                format_version,
-                producer,
-                schema_fingerprint,
-            } => restore_manifest(
-                load,
-                Manifest {
-                    format_version,
-                    producer,
-                    schema_fingerprint,
-                },
-            )?,
-            BackupEntry::Interner(data) => {
-                let bindings = FieldInterner::from_bytes(&data)
-                    .map_err(|e| RestoreError::Deserialization(e.to_string()))?;
-                if load.writes() {
-                    load.target
-                        .fields
-                        .adopt(&bindings)
-                        .map_err(|e| RestoreError::Storage(e.to_string()))?;
-                }
-                adopted = true;
-            }
-            BackupEntry::Node { .. } | BackupEntry::EdgeProp { .. } if !adopted => {
-                return Err(RestoreError::InvalidFormat(
-                    "the dump holds property records before the field dictionary \
-                     that encodes them"
-                        .into(),
-                ));
-            }
-            BackupEntry::Node { key, value } => restore_node(load, &key, &value)?,
-            BackupEntry::Adj { key, value } => {
-                // Read in the survey too: one that does not decode is refused
-                // before anything is written.
-                let posting = Posting::decode(&key, &value)?;
-                let edges = match posting.direction {
-                    AdjDirection::Out => posting.neighbours.len() as u64,
-                    AdjDirection::In => 0,
-                };
-                if load.writes() {
-                    load.posting(&posting.edge_type, &key, &value)?;
-                    load.stats.edges += edges;
-                }
-            }
-            BackupEntry::EdgeProp { key, value } => {
-                check_instance_key(key.len())?;
-                if load.writes() {
-                    load.stage(|_, txn| {
-                        txn.put(Partition::EdgeProp, &key, &value).map_err(storage)
-                    })?;
-                }
-            }
-            BackupEntry::Schema { key, value } if key.starts_with(CURRENT_REVISION_KEY_PREFIX) => {
-                if let Some(dumped) = &mut dumped {
-                    if let Some(body) = CurrentRevision::decode(&key, &value)?.body {
-                        dumped.current(key, body)?;
-                    }
-                } else {
-                    let published = load.current_revision(&key, &value)?;
-                    load.owes_revisions |= !published;
-                    load.stats.schema_entries += 1;
-                }
-            }
-            BackupEntry::Schema { key, value } => {
-                restore_schema_entry(load, &key, &value)?;
-                if let Some(dumped) = &mut dumped {
-                    dumped.record(key, &value)?;
-                }
-            }
-        }
+        restore_binary_entry(load, entry, &mut adopted, &mut dumped)?;
     }
     if let Some(key) = dumped.and_then(DumpedDefinitions::missing) {
         return Err(missing_definition(&key));
@@ -983,6 +905,89 @@ fn restore_binary<R: Read>(
                 "the input is empty: a binary dump leads with its manifest".into(),
             )
         });
+    }
+    Ok(())
+}
+
+/// Restore one `entry` of a binary dump. `adopted` is set once its field
+/// dictionary is in; `dumped` takes its definitions in the survey.
+fn restore_binary_entry(
+    load: &mut Load<'_, '_>,
+    entry: BackupEntry,
+    adopted: &mut bool,
+    dumped: &mut Option<DumpedDefinitions<'_>>,
+) -> Result<(), RestoreError> {
+    match entry {
+        BackupEntry::Manifest {
+            format_version,
+            producer,
+            schema_fingerprint,
+        } => restore_manifest(
+            load,
+            Manifest {
+                format_version,
+                producer,
+                schema_fingerprint,
+            },
+        )?,
+        BackupEntry::Interner(data) => {
+            let bindings = FieldInterner::from_bytes(&data)
+                .map_err(|e| RestoreError::Deserialization(e.to_string()))?;
+            if load.writes() {
+                load.target
+                    .fields
+                    .adopt(&bindings)
+                    .map_err(|e| RestoreError::Storage(e.to_string()))?;
+            }
+            *adopted = true;
+        }
+        BackupEntry::Node { .. } | BackupEntry::EdgeProp { .. } if !*adopted => {
+            return Err(RestoreError::InvalidFormat(
+                "the dump holds property records before the field dictionary \
+                 that encodes them"
+                    .into(),
+            ));
+        }
+        BackupEntry::Node { key, value } => restore_node(load, &key, &value)?,
+        BackupEntry::Adj { key, value } => {
+            // Read in the survey too: one that does not decode is refused
+            // before anything is written.
+            let posting = Posting::decode(&key, &value)?;
+            let edges = match posting.direction {
+                AdjDirection::Out => posting.neighbours.len() as u64,
+                AdjDirection::In => 0,
+            };
+            if load.writes() {
+                load.posting(&posting.edge_type, &key, &value)?;
+                load.stats.edges += edges;
+            }
+        }
+        BackupEntry::EdgeProp { key, value } => {
+            check_instance_key(key.len())?;
+            if load.writes() {
+                load.stage(|_, txn| {
+                    txn.put(Partition::EdgeProp, &key, &value)
+                        .map_err(storage_error)
+                })?;
+            }
+        }
+        BackupEntry::Schema { key, value } if key.starts_with(CURRENT_REVISION_KEY_PREFIX) => {
+            if let Some(dumped) = dumped {
+                if let Some(body) = CurrentRevision::decode(&key, &value)?.body {
+                    dumped.current(key, body)?;
+                }
+            } else {
+                let published = load.current_revision(&key, &value)?;
+                load.owes_revisions |= !published;
+                load.stats.schema_entries += 1;
+            }
+        }
+        BackupEntry::Schema { key, value } => {
+            restore_schema_entry(load, &key, &value)?;
+            if let Some(dumped) = dumped {
+                dumped.record(key, &value)?;
+            }
+        }
     }
     Ok(())
 }
