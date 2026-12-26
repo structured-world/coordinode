@@ -2959,6 +2959,155 @@ fn a_change_staged_on_a_building_lookup_keeps_it_ready() {
     );
 }
 
+/// The label lookup of a member, built and ready.
+fn built_lookup(env: &TestEnv, builds: &IndexBuildService) -> IndexDefinition {
+    let lookup = builds
+        .provision_label_lookup_for_change()
+        .expect("provision")
+        .expect("a new lookup");
+    let outcome = builds
+        .wait(lookup, Some(Duration::from_secs(20)))
+        .expect("wait");
+    assert!(
+        matches!(outcome, Some(IndexBuildOutcome::Published { .. })),
+        "{outcome:?}"
+    );
+    LocalIndexStore::new(&env.engine)
+        .label_lookup()
+        .expect("load")
+        .expect("the lookup")
+}
+
+/// Wait for the build of `rebuilt`, which replaced `retired`, and return the
+/// definition it published.
+fn assert_rebuilt(
+    env: &TestEnv,
+    builds: &IndexBuildService,
+    retired: &IndexDefinition,
+    rebuilt: &IndexDefinition,
+) -> IndexDefinition {
+    assert_ne!(rebuilt.generation, retired.generation);
+    let outcome = builds
+        .wait(rebuilt.generation, Some(Duration::from_secs(20)))
+        .expect("wait");
+    assert!(
+        matches!(outcome, Some(IndexBuildOutcome::Published { .. })),
+        "{outcome:?}"
+    );
+    let stored = env.stored(rebuilt).expect("defined");
+    assert_eq!(stored.generation, rebuilt.generation);
+    assert_eq!(stored.state, IndexState::Ready);
+    stored
+}
+
+/// A rebuild asked for while another commit is writing the index's
+/// definition, as the background publication of the label lookup does beside
+/// a restore, goes on once that commit ends. Bug prevented: refused for it,
+/// the rebuild was given up and the restore failed with a write conflict.
+#[test]
+fn a_rebuild_outlasts_a_commit_writing_its_definition() {
+    let env = env();
+    env.put_user(1, "a@x");
+    let builds = service(&env);
+    let def = built_lookup(&env, &builds);
+
+    let mut writing = env.begin();
+    LocalIndexStore::new(&env.engine)
+        .put_definition_txn(&mut writing, &def)
+        .expect("stage the definition");
+    let held = crate::index::held_commits::writing_the_same(
+        &env.engine,
+        env.oracle.as_ref().expect("an oracle"),
+        &writing,
+    )
+    .expect("hold the definition");
+    drop(writing);
+    let rebuild = std::thread::spawn({
+        let (builds, def) = (builds.clone(), def.clone());
+        move || builds.rebuild(def)
+    });
+    let pending = env.engine.pending_commits();
+    while pending.waiting() == 0 && !rebuild.is_finished() {
+        std::thread::yield_now();
+    }
+    let waited = pending.waiting();
+    drop(held);
+    let rebuilt = rebuild.join().expect("the rebuild thread");
+
+    assert_eq!(
+        waited, 1,
+        "the rebuild ended beside the commit in flight: {rebuilt:?}"
+    );
+    let rebuilt = rebuilt.expect("the rebuild goes on once the commit ends");
+    assert_rebuilt(&env, &builds, &def, &rebuilt);
+}
+
+/// A change of the definition landing between the rebuild's read of it and
+/// its commit is built on, not lost: the rebuilt index has the parts the
+/// change proposed. Bug prevented: the rebuild was given up as a conflict.
+#[test]
+fn a_rebuild_keeps_a_change_landing_under_it() {
+    use coordinode_modality::PartState;
+
+    let env = env();
+    env.put_user(1, "a@x");
+    let thing = env.label_id("Thing");
+    let builds = service(&env);
+    let def = built_lookup(&env, &builds);
+
+    env.before_moves({
+        let env = Arc::clone(&env);
+        move || {
+            let store = LocalIndexStore::new(&env.engine);
+            let mut txn = env.begin();
+            let operation = store.allocate_generation_txn(&mut txn).expect("operation");
+            crate::index::reconcile::propose_parts_txn(
+                &env.engine,
+                &mut txn,
+                operation,
+                &[(thing, "Thing".to_string())],
+            )
+            .expect("stage the parts");
+            commit(&mut txn).expect("the change lands under the rebuild");
+            true
+        }
+    });
+    let rebuilt = builds
+        .rebuild(def.clone())
+        .expect("the rebuild builds on the change");
+
+    let stored = assert_rebuilt(&env, &builds, &def, &rebuilt);
+    assert!(
+        stored
+            .selection
+            .iter()
+            .any(|p| p.label == thing && p.state == PartState::Proposed),
+        "{stored:?}"
+    );
+}
+
+/// A rebuild asked for a generation the index no longer serves from is
+/// refused at once: it replaces no other rebuild's generation.
+#[test]
+fn a_rebuild_of_a_replaced_generation_is_refused() {
+    let env = env();
+    env.put_user(1, "a@x");
+    let builds = service(&env);
+    let def = built_lookup(&env, &builds);
+    let rebuilt = builds.rebuild(def.clone()).expect("the first rebuild");
+    let stored = assert_rebuilt(&env, &builds, &def, &rebuilt);
+
+    let refused = builds.rebuild(def.clone());
+    assert!(
+        matches!(&refused, Err(why) if why.contains(&format!(
+            "no longer serves from generation {}",
+            def.generation.as_raw()
+        ))),
+        "{refused:?}"
+    );
+    assert_eq!(env.stored(&def), Some(stored), "the index is untouched");
+}
+
 /// A node stored before the label lookup existed and given another label
 /// after the lookup was registered, before the build read it, has both
 /// labels in the published lookup, one posting each: its writer staged only
