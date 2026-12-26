@@ -364,6 +364,73 @@ fn a_graph_is_found_with_its_own_signal_while_it_is_replaced() {
     }
 }
 
+/// What a search met stands for the state it began in, or is searched again.
+/// A ready answer is of the whole graph: a filling begun meanwhile, ended or
+/// not, takes that away under every policy. Where a read takes a graph being
+/// filled, an answer given as such stands: neither the progress of the
+/// filling, nor its end, nor a watermark has it searched again. A watermark
+/// alone changes nothing for a ready one either.
+#[test]
+fn an_answer_stands_for_the_state_its_search_began_in() {
+    type Step = fn(&VectorIndexRegistry, &HealthSignal);
+    fn refill(reg: &VectorIndexRegistry, signal: &HealthSignal) {
+        signal.report_rebuild_progress(0.0, 0);
+        reg.record_built("Doc", "embedding", None);
+    }
+    let nothing: Step = |_, _| {};
+    let rebuilding: Step = |reg, signal| {
+        refill(reg, signal);
+        signal.report_rebuild_progress(0.2, 100);
+    };
+    let further: Step = |_, signal| {
+        signal.report_rebuild_progress(0.6, 50);
+        signal.advance_indexed_hlc(9_000);
+    };
+    let folded: Step = |_, signal| signal.advance_indexed_hlc(9_000);
+    let ended: Step = |_, signal| signal.mark_ready();
+    let refilled: Step = |reg, signal| {
+        refill(reg, signal);
+        signal.mark_ready();
+    };
+    // The policy, the state before the search, what happens during it, and
+    // whether the answer stands.
+    let cases = [
+        ("ready, folds on", true, nothing, folded, true),
+        ("ready, rebuild begins", true, nothing, rebuilding, false),
+        ("ready, rebuilt", true, nothing, refilled, false),
+        ("rebuilding, goes on", true, rebuilding, further, true),
+        ("rebuilding, ends", true, rebuilding, ended, true),
+        ("whole: folds on", false, nothing, folded, true),
+        ("whole: rebuild begins", false, nothing, rebuilding, false),
+        ("whole: rebuilt", false, nothing, refilled, false),
+    ];
+    for (case, partial, before, during, stands) in cases {
+        let reg = VectorIndexRegistry::new();
+        let mut def = hnsw(1, "emb", "Doc", "embedding");
+        if partial {
+            def.online_during_build = OnlineDuringBuild::PartialRecall;
+        }
+        reg.register(def);
+        reg.record_built("Doc", "embedding", None);
+        let signal = reg.health_handle("Doc", "embedding").expect("registered");
+        before(&reg, &signal);
+        let judged = reg.serving("Doc", "embedding");
+        let state = judged.health();
+        during(&reg, &signal);
+        assert_eq!(
+            reg.still_serves(("Doc", "embedding"), &judged, state.as_ref()),
+            stands,
+            "{case}"
+        );
+        // Another index in its place answers for itself, under any policy.
+        reg.register(hnsw(2, "emb", "Doc", "embedding"));
+        assert!(
+            !reg.still_serves(("Doc", "embedding"), &judged, state.as_ref()),
+            "{case}: replaced"
+        );
+    }
+}
+
 /// An index registered under a key takes the place of the one there whichever
 /// layout either has: what a reader judges is what the search then asks. Left
 /// in its own table, a partitioned one went on answering for the whole graph

@@ -11697,7 +11697,8 @@ enum Searched {
     /// There is no such index, or it does not answer the reader.
     Absent,
     /// The index was filled again, or replaced, since it was judged: what was
-    /// found may be of a part of the nodes, or the nearest by another metric.
+    /// found may be of a part of the nodes, not to be answered as a ready
+    /// index's, or the nearest by another metric.
     Replaced,
 }
 
@@ -11730,7 +11731,7 @@ impl Searched {
         }
         if !matches!(found, Err(SearchError::Stopped(_))) {
             work.finish()?;
-            if !registry.still_serves(index, judged) {
+            if !registry.still_serves(index, judged, health.as_ref()) {
                 return Ok(Self::Replaced);
             }
         }

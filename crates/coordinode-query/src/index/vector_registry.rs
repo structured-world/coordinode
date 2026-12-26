@@ -106,16 +106,24 @@ type SearchWith<'a> = (
 /// (codec calibration, reorder, wholesale replacement).
 pub type HnswHandle = Arc<RwLock<HnswIndex>>;
 
-/// The graph an index answers from, and which filling of it.
+/// The graph an index answers from, and which filling of it, of one
+/// registration.
 pub(crate) struct Serving {
     /// `None` when there is no index.
     graph: Option<HnswHandle>,
-    /// The revision of the record of what the graph was filled with; `None`
-    /// when the index's policy lets a read take whatever the graph holds, so
-    /// a filling under way is no reason to judge it again.
-    filled: Option<Option<u64>>,
-    /// The signal of `graph`, or of the one registered in its place next.
+    /// The revision of the record of what the graph was filled with.
+    filled: Option<u64>,
+    /// Whether the index's policy lets a read take whatever the graph holds
+    /// while it is being filled.
+    partial: bool,
+    /// The signal of `graph`.
     health: Option<Arc<HealthSignal>>,
+}
+
+/// The graphs of an index about to be registered.
+enum Layout {
+    Whole(HnswHandle),
+    Partitioned(ShardedLayout),
 }
 
 impl Serving {
@@ -134,6 +142,15 @@ impl Serving {
         let graph = graph.read().unwrap_or_else(PoisonError::into_inner);
         Some(metric_ranks_by(graph.config().metric, function))
     }
+
+    /// Whether `self` and `other` are of one graph, or both of none.
+    fn one_graph(&self, other: &Self) -> bool {
+        match (&self.graph, &other.graph) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
 }
 
 /// Whether an index of `metric` orders vectors as `function` scores them.
@@ -147,18 +164,6 @@ pub(crate) fn metric_ranks_by(metric: VectorMetric, function: &str) -> bool {
             | ("vector_dot", VectorMetric::DotProduct)
             | ("vector_manhattan", VectorMetric::L1)
     )
-}
-
-impl PartialEq for Serving {
-    fn eq(&self, other: &Self) -> bool {
-        let one_graph = match (&self.graph, &other.graph) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        // A changed policy differs in `filled` as well.
-        one_graph && self.filled == other.filled
-    }
 }
 
 /// Insert one vector under the shared lock, concurrently with searches and
@@ -300,6 +305,8 @@ pub struct VectorIndexRegistry {
     /// registered with a multi-partition router via [`Self::register_sharded`].
     sharded: RwLock<HashMap<VectorIndexKey, ShardedLayout>>,
     /// Index definitions keyed by (label, property) for metadata lookup.
+    /// Write-locked through a registration or its removal, and taken before
+    /// every other lock here: never while one of them is held.
     definitions: RwLock<HashMap<VectorIndexKey, IndexDefinition>>,
     /// Per-index lifecycle + freshness signal. Held as an
     /// `Arc<HealthSignal>` so the read + serving path reads the current
@@ -683,7 +690,9 @@ impl VectorIndexRegistry {
     ///
     /// Uses interior mutability — safe to call via `&self`.
     pub fn register_with_tier(&self, def: IndexDefinition, tier: Option<VectorTierHandle>) {
-        self.insert_index(def, tier, HealthSignal::new_ready());
+        if let Some(hnsw) = self.new_graph(&def, tier) {
+            self.register_layout(def, Layout::Whole(hnsw), HealthSignal::new_ready());
+        }
     }
 
     /// [`Self::register_with_tier`] for an index a build is about to fill:
@@ -720,21 +729,69 @@ impl VectorIndexRegistry {
         // it is not waited for under the definitions lock, which the build it
         // waits for may need.
         let claim = self.claim_entries(&[&def], None, |_| {});
-        let health = HealthSignal::new_ready();
-        health.report_rebuild_progress(0.0, 0);
+        let health = HealthSignal::new_rebuilding();
+        self.publish(&mut definitions, def, Layout::Whole(hnsw), health);
+        Some(claim)
+    }
+
+    /// Put an index in the place of whatever is registered under its key, of
+    /// either layout, with nothing recorded yet of what it was filled with.
+    ///
+    /// `definitions` is the registry's own table, write-locked by the caller:
+    /// a reader taking a graph with its signal ([`Self::serving`]) holds it
+    /// too, and finds the index before this one or this one, never the graph
+    /// of one with the signal of the other.
+    fn publish(
+        &self,
+        definitions: &mut HashMap<VectorIndexKey, IndexDefinition>,
+        def: IndexDefinition,
+        layout: Layout,
+        health: Arc<HealthSignal>,
+    ) {
+        let key = (def.label.clone(), def.property().to_string());
         self.forget_selection(&key);
-        // The signal before the graph: whoever finds the empty graph finds it
-        // rebuilding.
+        // The signal before the graph: whoever goes straight for a graph a
+        // build is about to fill finds it rebuilding.
         self.health
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key.clone(), health);
-        self.indexes
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.clone(), hnsw);
+        #[cfg(test)]
+        while_registering();
+        // The graph before the other layout's goes, so writes always have one
+        // to go to.
+        match layout {
+            Layout::Whole(hnsw) => {
+                self.indexes
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(key.clone(), hnsw);
+                self.sharded
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&key);
+            }
+            Layout::Partitioned(layout) => {
+                self.sharded
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(key.clone(), layout);
+                self.indexes
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&key);
+            }
+        }
         definitions.insert(key, def);
-        Some(claim)
+    }
+
+    /// [`Self::publish`] for a caller holding no lock.
+    fn register_layout(&self, def: IndexDefinition, layout: Layout, health: Arc<HealthSignal>) {
+        let mut definitions = self
+            .definitions
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.publish(&mut definitions, def, layout, health);
     }
 
     /// Take the indexes of `defs` over for a build run by the caller on its
@@ -801,34 +858,6 @@ impl VectorIndexRegistry {
             token,
             generations,
         }
-    }
-
-    fn insert_index(
-        &self,
-        def: IndexDefinition,
-        tier: Option<VectorTierHandle>,
-        health: Arc<HealthSignal>,
-    ) {
-        let Some(hnsw) = self.new_graph(&def, tier) else {
-            return;
-        };
-        let key = (def.label.clone(), def.property().to_string());
-        self.forget_selection(&key);
-        // The signal first, as in `register_for_build`.
-        self.health
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.clone(), health);
-        #[cfg(test)]
-        while_registering();
-        self.indexes
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.clone(), hnsw);
-        self.definitions
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key, def);
     }
 
     /// An empty graph for `def` bound to `tier`, or `None` when `def` is not
@@ -911,23 +940,8 @@ impl VectorIndexRegistry {
             })
             .collect();
 
-        let key = (def.label.clone(), def.property().to_string());
-        self.forget_selection(&key);
-        // The signal first, as in `register_for_build`.
-        self.health
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.clone(), HealthSignal::new_ready());
-        #[cfg(test)]
-        while_registering();
-        self.sharded
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.clone(), ShardedLayout { shards, router });
-        self.definitions
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key, def);
+        let layout = Layout::Partitioned(ShardedLayout { shards, router });
+        self.register_layout(def, layout, HealthSignal::new_ready());
     }
 
     /// Whether `(label, property)` is a similarity-partitioned (sharded) index.
@@ -1068,23 +1082,8 @@ impl VectorIndexRegistry {
     ) -> Result<(), VectorDomainError> {
         hnsw.declare_dimension(def.vector_config.as_ref().and_then(declared_dimension))?;
         hnsw.set_retired_bytes_budget(self.retired_bytes_budget());
-        let key = (def.label.clone(), def.property().to_string());
-        self.forget_selection(&key);
-        // The signal first, as in `register_for_build`.
-        self.health
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.clone(), HealthSignal::new_ready());
-        #[cfg(test)]
-        while_registering();
-        self.indexes
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.clone(), Arc::new(RwLock::new(hnsw)));
-        self.definitions
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key, def);
+        let layout = Layout::Whole(Arc::new(RwLock::new(hnsw)));
+        self.register_layout(def, layout, HealthSignal::new_ready());
         Ok(())
     }
 
@@ -1093,6 +1092,11 @@ impl VectorIndexRegistry {
     /// Uses interior mutability — safe to call via `&self`.
     pub fn unregister(&self, label: &str, property: &str) {
         let key = (label.to_string(), property.to_string());
+        // Held to the end, as in `publish`.
+        let mut definitions = self
+            .definitions
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         self.forget_selection(&key);
         self.indexes
             .write()
@@ -1106,10 +1110,7 @@ impl VectorIndexRegistry {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&key);
-        self.definitions
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&key);
+        definitions.remove(&key);
     }
 
     /// Get a handle to the HNSW index for a (label, property) pair.
@@ -1126,10 +1127,13 @@ impl VectorIndexRegistry {
     /// [`Self::still_serves`].
     pub(crate) fn serving(&self, label: &str, property: &str) -> Serving {
         let key = (label.to_string(), property.to_string());
-        let partial = self
+        // Held until all of it is taken: what is found is of one registration
+        // (see `publish`).
+        let definitions = self
             .definitions
             .read()
-            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner);
+        let partial = definitions
             .get(&key)
             .is_some_and(|def| def.online_during_build == OnlineDuringBuild::PartialRecall);
         let whole = self
@@ -1138,8 +1142,8 @@ impl VectorIndexRegistry {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&key)
             .cloned();
-        // The partitions of one layout are registered together: the first
-        // names them all.
+        // An index is of one layout. The partitions of one are registered
+        // together: the first names them all.
         let graph = whole.or_else(|| {
             self.sharded
                 .read()
@@ -1147,8 +1151,6 @@ impl VectorIndexRegistry {
                 .get(&key)
                 .and_then(|layout| layout.shards.first().cloned())
         });
-        // After the graph: an index is registered with its signal first, so
-        // the signal found is never of a graph before this one.
         let health = self
             .health
             .read()
@@ -1157,22 +1159,33 @@ impl VectorIndexRegistry {
             .cloned();
         Serving {
             graph,
-            filled: (!partial).then(|| self.filled_at(&key)),
+            filled: self.filled_at(&key),
+            partial,
             health,
         }
     }
 
-    /// Whether a search made since `judged` was taken, and found ready, met
-    /// the graph that was judged: not one registered in its place under any
-    /// policy, nor, unless the policy lets a read take a graph being filled,
-    /// the same one being filled again. Says nothing of the commits the graph
-    /// followed meanwhile.
-    pub(crate) fn still_serves(&self, (label, property): (&str, &str), judged: &Serving) -> bool {
-        self.serving(label, property) == *judged
-            && (judged.filled.is_none()
-                || self
-                    .health_snapshot(label, property)
-                    .is_none_or(|health| health.is_ready()))
+    /// Whether a search made since `judged` was taken, and found in the state
+    /// `before`, met what that state is of: the graph judged, not one
+    /// registered in its place, and, when it is to answer as a ready one, not
+    /// filled again meanwhile. An answer the policy lets a read take from a
+    /// graph being filled stands as that, whatever the filling reached since.
+    /// Says nothing of the commits the graph followed meanwhile.
+    pub(crate) fn still_serves(
+        &self,
+        (label, property): (&str, &str),
+        judged: &Serving,
+        before: Option<&IndexHealthState>,
+    ) -> bool {
+        let now = self.serving(label, property);
+        if !now.one_graph(judged) {
+            return false;
+        }
+        let ready = |state: Option<&IndexHealthState>| state.is_none_or(|s| s.is_ready());
+        if judged.partial && !ready(before) {
+            return true;
+        }
+        now.filled == judged.filled && ready(now.health().as_ref())
     }
 
     /// Lock-free handle to a (label, property) index's lifecycle + freshness
@@ -1656,10 +1669,11 @@ impl VectorIndexRegistry {
         items: Vec<(u64, Vec<f32>)>,
     ) -> Result<usize, AdmissionError> {
         let key = (label.to_string(), property.to_string());
+        // Before the graphs are locked, as a registration locks them.
+        let declared = self.declared_dimension(&key);
         {
             let sharded = self.sharded.read().unwrap_or_else(PoisonError::into_inner);
             if let Some(layout) = sharded.get(&key) {
-                let declared = self.declared_dimension(&key);
                 return Self::insert_batch_sharded(layout, declared, items);
             }
         }
