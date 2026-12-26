@@ -1092,6 +1092,7 @@ fn a_stored_vector_of_an_undeclared_dimension_fails_the_build() {
     let refused = |fx: &Fixture, outcome: Result<BuildOutcome, String>| {
         let reason = outcome.expect_err("the build must fail");
         assert!(reason.contains("node 1"), "{reason}");
+        assert!(reason.contains("dimensions differ: 2 and 3"), "{reason}");
         assert_eq!(fx.graph_len(), 0, "the graph took the vector");
         assert!(!fx.health().snapshot().is_ready());
     };

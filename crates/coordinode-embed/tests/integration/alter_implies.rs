@@ -1358,8 +1358,10 @@ fn a_cancelled_query_stops_waiting_for_a_vector_index() {
     use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
     use std::time::{Duration, Instant};
 
-    const BOUND: Duration = Duration::from_secs(60);
-    const AT_ONCE: Duration = Duration::from_secs(20);
+    // A query deaf to its cancellation ends with this bound, inside the time
+    // a test may take.
+    const BOUND: Duration = Duration::from_secs(20);
+    const AT_ONCE: Duration = Duration::from_secs(10);
 
     let dir = tempfile::tempdir().expect("tempdir");
     let mut db = Database::open(dir.path()).expect("open");

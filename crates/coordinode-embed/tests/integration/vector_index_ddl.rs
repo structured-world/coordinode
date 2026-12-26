@@ -2910,7 +2910,7 @@ fn a_build_over_stored_vectors_of_another_dimension_goes_offline() {
     )
     .expect("create the index");
     let reason = offline_reason(&db);
-    assert!(reason.contains("node "), "{reason}");
+    assert!(reason.contains("dimensions differ: 2 and 3"), "{reason}");
 }
 
 /// Why the build of the index on `:Embed(vec)` failed, once it has.
