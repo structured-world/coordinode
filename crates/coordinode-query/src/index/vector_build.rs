@@ -79,6 +79,20 @@ fn before_ready(token: &BuildToken) {
     }
 }
 
+/// How many of the next reads of a label's carriers a build claims its
+/// freshness by fail, as a catalog that cannot be read for a moment.
+#[cfg(any(test, feature = "test-hooks"))]
+pub static CLAIM_READS_FAILING: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn claim_read_fails() -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    CLAIM_READS_FAILING
+        .try_update(SeqCst, SeqCst, |left| left.checked_sub(1))
+        .is_ok()
+}
+
 /// Why a scan did not complete.
 enum ScanFailure {
     /// The history under the scan's snapshot was released: a scan from a
@@ -252,7 +266,7 @@ impl VectorBuild<'_> {
     /// read after both cuts, so every change at or below them is in it.
     fn claim(&self, target: &BuildTarget<'_>, fresh: Option<u64>) {
         let cut = fresh.unwrap_or(0).max(target.health.claimed_unbuilt());
-        match super::membership::carriers_in_force(self.engine, target.label) {
+        match self.carriers_now(target.label) {
             Ok(now) if now.as_ref() == target.carriers => target.health.advance_indexed_hlc(cut),
             Ok(_) => tracing::debug!(
                 label = target.label,
@@ -264,6 +278,18 @@ impl VectorBuild<'_> {
                 "vector build cannot read the carriers of its label; no freshness claimed"
             ),
         }
+    }
+
+    /// The carriers of `label` in force, from the catalog as it stands.
+    fn carriers_now(
+        &self,
+        label: &str,
+    ) -> Result<Option<super::membership::LabelCarriers>, StoreError> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if claim_read_fails() {
+            return Err(StoreError::Invariant("the catalog is unavailable".into()));
+        }
+        super::membership::carriers_in_force(self.engine, label)
     }
 
     /// Scan at `at`, starting over from a fresh snapshot while the history

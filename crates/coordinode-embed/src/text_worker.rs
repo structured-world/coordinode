@@ -364,6 +364,10 @@ impl Worker {
         if definitions.is_empty() {
             return Ok(());
         }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if look_fails() {
+            return Err("the catalog is unavailable".into());
+        }
         let interner = self
             .fields
             .view()
@@ -664,6 +668,17 @@ fn while_preparing() {
     if let Some(hook) = hook {
         hook();
     }
+}
+
+/// Whether a look of the worker at the catalog fails, asked at each one while
+/// it is set, as a catalog that cannot be read for a while fails it.
+#[cfg(any(test, feature = "test-hooks"))]
+pub static LOOK_FAILS: parking_lot::Mutex<Option<crate::vector_worker::LookHook>> =
+    parking_lot::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn look_fails() -> bool {
+    LOOK_FAILS.lock().as_mut().is_some_and(|fails| fails())
 }
 
 /// A step a test runs once settling has decided what to drop and before it

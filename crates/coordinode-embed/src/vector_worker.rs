@@ -810,6 +810,10 @@ impl Worker {
                 },
             });
         }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if look_fails() {
+            return Err("the catalog is unavailable".into());
+        }
         let mut rebuild = false;
         // Taken before the snapshot, which therefore holds every commit at or
         // below it: on a member, an entry applied later can carry a commit
@@ -1033,6 +1037,20 @@ fn before_fold() {
     if let Some(hook) = hook {
         hook();
     }
+}
+
+/// Whether a look of the worker at the catalog fails, asked at each one while
+/// it is set, as a catalog that cannot be read for a while fails it.
+#[cfg(any(test, feature = "test-hooks"))]
+pub type LookHook = Box<dyn FnMut() -> bool + Send>;
+
+/// The answer [`LookHook`] names.
+#[cfg(any(test, feature = "test-hooks"))]
+pub static LOOK_FAILS: parking_lot::Mutex<Option<LookHook>> = parking_lot::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn look_fails() -> bool {
+    LOOK_FAILS.lock().as_mut().is_some_and(|fails| fails())
 }
 
 /// A step a test runs in the worker each time it raised the indexes'

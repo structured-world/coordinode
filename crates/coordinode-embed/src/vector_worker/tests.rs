@@ -1431,3 +1431,178 @@ fn a_change_found_before_a_failed_rebuild_is_followed_after_the_next_one() {
     assert_eq!(fx.await_indexed(1), 1, "the write is indexed");
     worker.shutdown();
 }
+
+/// How long a worker that has nothing left to wake it is given to show that
+/// it does no more.
+const QUIET: Duration = Duration::from_millis(300);
+
+/// A search of the index by a reader for whom `Item` has `carriers`.
+fn search_as(fx: &Fixture, carriers: &Option<LabelCarriers>) {
+    fx.registry
+        .search(
+            ("Item", "embedding"),
+            coordinode_query::index::vector_registry::Reader::Of(carriers.as_ref()),
+            &[1.0, 0.0, 0.0, 0.0],
+            1,
+            &mut coordinode_core::budget::Unmetered,
+        )
+        .expect("an evaluable query");
+}
+
+/// The one nudge that tells of a change is spent on a look at the catalog
+/// that fails, once. The change is followed all the same, with nothing
+/// written after and no other nudge. Before, it waited for the next write.
+#[test]
+fn one_failed_look_at_the_catalog_does_not_lose_the_change() {
+    let (fx, oracle) = fixture_with_commits_in_flight();
+    let (_, (before, after)) = declare_task(&fx);
+    fx.registry
+        .record_built("Item", "embedding", before.clone());
+    let (worker, nudge, coverage) = spawn_watched(&fx, 1024);
+    settle_first_round(&fx, &oracle, &coverage);
+
+    let mut fails = true;
+    *LOOK_FAILS.lock() = Some(Box::new(move || std::mem::take(&mut fails)));
+    propose_task_as_item(&fx);
+    nudge.nudge();
+    let followed = Some(Held {
+        base: Some(before),
+        candidate: Some((after, true)),
+    });
+    eventually("the change is followed", || {
+        fx.registry.held("Item", "embedding") == followed
+    });
+    worker.shutdown();
+}
+
+/// The catalog stays unreadable for longer than the worker looks at it. Once
+/// it reads again, a reader the index cannot answer brings the index to the
+/// change: nothing is written after, and nothing else nudges the worker.
+#[test]
+fn a_reader_the_index_cannot_answer_has_a_failed_look_taken_again() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    let (fx, oracle) = fixture_with_commits_in_flight();
+    let (_, (before, after)) = declare_task(&fx);
+    fx.registry
+        .record_built("Item", "embedding", before.clone());
+    let (worker, nudge, coverage) = spawn_watched(&fx, 1024);
+    settle_first_round(&fx, &oracle, &coverage);
+
+    let failing = Arc::new(AtomicBool::new(true));
+    let failed = Arc::new(AtomicUsize::new(0));
+    *LOOK_FAILS.lock() = Some(Box::new({
+        let (failing, failed) = (Arc::clone(&failing), Arc::clone(&failed));
+        move || {
+            let fails = failing.load(SeqCst);
+            failed.fetch_add(usize::from(fails), SeqCst);
+            fails
+        }
+    }));
+    propose_task_as_item(&fx);
+    nudge.nudge();
+    eventually("the look fails", || failed.load(SeqCst) >= 1);
+    std::thread::sleep(QUIET);
+    failing.store(false, SeqCst);
+    assert_eq!(
+        fx.registry.held("Item", "embedding"),
+        Some(Held::built(before.clone())),
+        "the change is not followed yet"
+    );
+
+    let followed = Some(Held {
+        base: Some(before),
+        candidate: Some((after.clone(), true)),
+    });
+    eventually("the change is followed for its reader", || {
+        search_as(&fx, &after);
+        fx.registry.held("Item", "embedding") == followed
+    });
+    worker.shutdown();
+}
+
+/// A rebuild that could not read what it needs touched no index: once the
+/// store reads again, a reader the index cannot answer has it taken again,
+/// with nothing written after.
+#[test]
+fn a_reader_the_index_cannot_answer_has_an_unread_rebuild_taken_again() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let fx = fixture();
+    let in_force = coordinode_query::index::membership::label_carriers(&fx.engine, "Item").unwrap();
+    fx.apply_at(1, vec![fx.put_item(1, 1.0)]);
+    // Filled while the label had no identity: a rebuild alone brings it back.
+    fx.registry.record_built("Item", "embedding", None);
+    let fields = Arc::new(FlakyFields {
+        inner: FixedFields(fx.fields.0.clone()),
+        failing: std::sync::atomic::AtomicBool::new(true),
+        refused: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let applied = fx.engine.subscribe_applied_retained(Partition::Node, 1024);
+    let coverage = Arc::new(IndexCoverage::new(applied.position()));
+    fx.registry.set_coverage(Arc::clone(&coverage));
+    let worker = VectorIndexWorker::spawn(
+        Arc::clone(&fx.engine),
+        applied,
+        Arc::clone(&fx.registry),
+        Arc::clone(&fields) as Arc<dyn FieldRegistrar>,
+        coverage,
+        SHARD,
+    );
+    eventually("the rebuild is refused", || {
+        fields.refused.load(SeqCst) >= 1
+    });
+    std::thread::sleep(QUIET);
+    fields.failing.store(false, SeqCst);
+
+    eventually("the index is filled for its reader", || {
+        search_as(&fx, &in_force);
+        fx.registry.held("Item", "embedding") == Some(Held::built(in_force.clone()))
+            && fx.registry.holds("Item", "embedding", NodeId::from_raw(1))
+    });
+    worker.shutdown();
+}
+
+/// An index that cannot take a stored vector stays offline: its readers are
+/// no reason to read the whole store again and be refused again.
+#[test]
+fn a_reader_does_not_repeat_a_rebuild_the_index_refused() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let fx = fixture();
+    let in_force = coordinode_query::index::membership::label_carriers(&fx.engine, "Item").unwrap();
+    let mut record = NodeRecord::new(fx.item);
+    // Of another dimension than the index declares.
+    record.props.insert(fx.field, Value::Vector(vec![1.0, 0.0]));
+    fx.apply_at(
+        1,
+        vec![Mutation::Put {
+            partition: PartitionId::Node,
+            key: encode_node_key(SHARD, NodeId::from_raw(1)),
+            value: record.to_msgpack().unwrap(),
+        }],
+    );
+    fx.registry.record_built("Item", "embedding", None);
+    let looks = Arc::new(AtomicUsize::new(0));
+    *LOOK_FAILS.lock() = Some(Box::new({
+        let looks = Arc::clone(&looks);
+        move || {
+            looks.fetch_add(1, SeqCst);
+            false
+        }
+    }));
+    let (worker, _nudge, _coverage) = spawn_watched(&fx, 1024);
+    let offline = || {
+        fx.registry
+            .health_snapshot("Item", "embedding")
+            .is_some_and(|health| health.is_offline())
+    };
+    eventually("the rebuild is refused", offline);
+    std::thread::sleep(QUIET);
+    let before = looks.load(SeqCst);
+    for _ in 0..5 {
+        search_as(&fx, &in_force);
+    }
+    std::thread::sleep(QUIET);
+    let after = looks.load(SeqCst);
+    worker.shutdown();
+    assert_eq!(after, before, "a reader sent the worker to the store again");
+    assert!(offline(), "the index stays offline");
+}

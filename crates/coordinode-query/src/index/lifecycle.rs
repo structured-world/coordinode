@@ -257,6 +257,8 @@ struct Shared {
 }
 
 mod certify;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use certify::TEST_SEARCH_RECHECK;
 mod folding;
 mod integrity;
 pub use integrity::{CheckOutcome, CheckRequestError, CheckStatus};

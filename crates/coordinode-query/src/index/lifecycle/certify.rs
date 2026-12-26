@@ -29,6 +29,19 @@ use super::{
 /// sooner, so this only bounds a wake-up lost to a worker that failed.
 const SEARCH_RECHECK: core::time::Duration = core::time::Duration::from_secs(30);
 
+/// [`SEARCH_RECHECK`] for a test that cannot wait it out.
+#[cfg(any(test, feature = "test-hooks"))]
+pub static TEST_SEARCH_RECHECK: parking_lot::Mutex<Option<core::time::Duration>> =
+    parking_lot::Mutex::new(None);
+
+fn search_recheck() -> core::time::Duration {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(recheck) = *TEST_SEARCH_RECHECK.lock() {
+        return recheck;
+    }
+    SEARCH_RECHECK
+}
+
 /// The labels a certification refuses, each with why, and the typed refusal
 /// that refused them all, when there is one.
 #[derive(Default)]
@@ -343,7 +356,7 @@ impl Shared {
                 "the change waits for search indexes to follow it"
             );
             if let (Some(changes), Some(seen)) = (waits[at], seen[at]) {
-                changes.wait_past(seen, SEARCH_RECHECK);
+                changes.wait_past(seen, search_recheck());
             }
         }
     }

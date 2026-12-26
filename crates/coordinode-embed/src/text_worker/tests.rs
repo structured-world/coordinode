@@ -1038,6 +1038,23 @@ fn a_change_followed_before_a_replacement_is_followed_after_the_rebuild() {
     run.finish();
 }
 
+/// The look that finds a change fails once, and no write or nudge follows:
+/// the change is followed all the same. Before, it waited for the next one.
+#[test]
+fn one_failed_look_at_the_catalog_does_not_lose_the_change() {
+    let rig = Rig::new();
+    let fields = std::sync::Arc::clone(&rig.worker.fields);
+    // The index holds the writes of the rig: no batch is queued.
+    while rig.worker.applied.try_next().is_some() {}
+    propose_task_as_thing(&rig.engine);
+    let mut fails = true;
+    *super::LOOK_FAILS.lock() = Some(Box::new(move || std::mem::take(&mut fails)));
+    let run = Running::start(rig, fields);
+    eventually("the change is followed", || run.held() == run.followed);
+    assert!(run.indexed(7), "the task the change gains is kept");
+    run.finish();
+}
+
 /// A look at the catalog that failed is taken again with the next writes: the
 /// nudge that asked for it is spent. Before, the change waited for another
 /// one, which nothing had to give.

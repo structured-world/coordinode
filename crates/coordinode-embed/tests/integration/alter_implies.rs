@@ -1238,6 +1238,94 @@ fn a_vector_index_follows_a_change_of_what_a_type_implies() {
     assert_eq!(nearest_things(&mut db, 3, None), things, "dropped again");
 }
 
+/// Make Task imply Thing over the search index `ddl` creates while the looks
+/// its worker takes at the catalog, asked through `looks`, fail, and until
+/// well after the change's own nudges are spent. The catalog reads again
+/// then, with nothing written: the waiting certification alone has the
+/// worker look, and the change goes in force.
+fn a_change_outlives_an_unread_catalog(
+    ddl: &str,
+    looks: &parking_lot::Mutex<Option<coordinode_embed::vector_worker::LookHook>>,
+) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    db.set_index_build_config(coordinode_query::index::IndexBuildConfig {
+        statement_wait: Duration::from_secs(20),
+        ..db.index_build_config()
+    });
+    for ddl in [
+        "CREATE NODE TYPE Thing WITH (title: STRING)",
+        "ALTER LABEL Thing SET SCHEMA FLEXIBLE",
+        "CREATE NODE TYPE Task WITH (title: STRING)",
+        "ALTER LABEL Task SET SCHEMA FLEXIBLE",
+        ddl,
+        "CREATE (:Thing {title: 'thing', emb: [0.0, 1.0]})",
+        "CREATE (:Task {title: 'task', emb: [1.0, 0.0]})",
+    ] {
+        db.execute_cypher(ddl)
+            .unwrap_or_else(|e| panic!("{ddl}: {e}"));
+    }
+    *coordinode_query::index::lifecycle::TEST_SEARCH_RECHECK.lock() =
+        Some(Duration::from_millis(50));
+    let failing = Arc::new(AtomicBool::new(true));
+    let failed = Arc::new(AtomicUsize::new(0));
+    *looks.lock() = Some(Box::new({
+        let (failing, failed) = (Arc::clone(&failing), Arc::clone(&failed));
+        move || {
+            let fails = failing.load(SeqCst);
+            failed.fetch_add(usize::from(fails), SeqCst);
+            fails
+        }
+    }));
+
+    let alter = std::thread::spawn(move || {
+        let altered = db.execute_cypher("ALTER NODE TYPE Task SET IMPLIES (Thing)");
+        (db, altered)
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while failed.load(SeqCst) == 0 {
+        assert!(std::time::Instant::now() < deadline, "no look failed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !alter.is_finished(),
+        "the change waits for the index to follow it"
+    );
+    failing.store(false, SeqCst);
+
+    let (db, altered) = alter.join().expect("the ALTER thread");
+    altered.expect("alter");
+    let carriers = coordinode_query::index::membership::label_carriers(db.engine(), "Thing")
+        .expect("carriers")
+        .expect("Thing has an identity");
+    assert_eq!(carriers.implying.len(), 1, "the change never went in force");
+}
+
+/// A certification waiting for a vector index has its worker look at the
+/// catalog again after a look that failed. Before, it waited for a write or
+/// another change of the catalog, neither of which had to come.
+#[test]
+fn a_change_waiting_for_a_vector_index_outlives_an_unread_catalog() {
+    a_change_outlives_an_unread_catalog(
+        r#"CREATE VECTOR INDEX thing_emb ON :Thing(emb) OPTIONS {metric: "l2"}"#,
+        &coordinode_embed::vector_worker::LOOK_FAILS,
+    );
+}
+
+/// The same for a certification waiting for a text index.
+#[test]
+fn a_change_waiting_for_a_text_index_outlives_an_unread_catalog() {
+    a_change_outlives_an_unread_catalog(
+        "CREATE TEXT INDEX thing_text ON :Thing(title)",
+        &coordinode_embed::text_worker::LOOK_FAILS,
+    );
+}
+
 /// A change stopped after its proof, before it places or concludes anything,
 /// as a close there stops it, leaves the text and vector indexes answering
 /// the implication in force until the close; the reopen takes the change

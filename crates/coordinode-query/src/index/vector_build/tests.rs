@@ -990,6 +990,40 @@ fn one_build_fills_every_index_of_the_shard() {
     assert!(img_health.snapshot().is_ready());
 }
 
+/// Build the index of a store holding one committed node while the next
+/// `failing` reads of the catalog the build claims its freshness by fail; the
+/// commit, and the freshness of the index once ready. No event was folded
+/// before, as when a database opens.
+fn freshness_with_claim_reads_failing(failing: usize) -> (u64, u64) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let fx = fixture();
+    let commit = fx.oracle.next().as_raw();
+    fx.apply_doc_at(1, [0.0, 1.0, 0.0], commit);
+    let hnsw = fx.registry.get("Doc", "embedding").expect("hnsw");
+    let health = fx.health();
+    let token = fx.registry.new_build_token();
+    super::CLAIM_READS_FAILING.store(failing, SeqCst);
+    let outcome = fx.build(&hnsw, &health, &token);
+    let unspent = super::CLAIM_READS_FAILING.swap(0, SeqCst);
+    assert_eq!(outcome, Ok(BuildOutcome::Complete { scanned: 1 }));
+    assert_eq!(unspent, 0, "every failure met a read");
+    assert!(health.is_ready());
+    (commit, health.indexed_hlc())
+}
+
+/// The build's last read of the catalog fails once, and nothing is written
+/// after: no maintainer has an event to claim by, so the build itself claims
+/// the cut its fold covers once the catalog reads again. Before, the index
+/// was ready with no freshness until the next write.
+#[test]
+fn one_failed_read_of_the_catalog_does_not_lose_the_freshness_of_a_build() {
+    let (commit, fresh) = freshness_with_claim_reads_failing(1);
+    assert!(
+        fresh >= commit,
+        "the freshness {fresh} stays below the commit at {commit}, which the build scanned"
+    );
+}
+
 /// A stored vector the index cannot take fails the build with the reason,
 /// instead of leaving the node out of a build that then reports complete: a
 /// zero vector under the cosine metric this fixture's index uses.
