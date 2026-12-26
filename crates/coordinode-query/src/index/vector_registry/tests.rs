@@ -949,49 +949,134 @@ fn one_partition_of(reg: &VectorIndexRegistry, id: u64, metric: VectorMetric, di
     reg.register_sharded(def, Arc::new(OnePartitionRouter));
 }
 
-/// A vector is held to the metric and the dimension of one registration, also
-/// when the index is replaced while the vector is judged. The zero vector of
-/// two components is one neither index takes: the cosine one for its metric,
-/// the one of three dimensions for its length. Judged by the dimension of the
-/// first and the metric of the second it would pass, and fix the dimension of
-/// a graph declared with another.
-#[test]
-fn a_vector_is_judged_by_one_registration_of_a_replaced_index() {
+/// A zero vector of two components, node 1's, brought by `bring` to a cosine
+/// index of two dimensions that becomes a Euclidean one of three meanwhile.
+/// Neither takes it: the first for its metric, the second for its length.
+/// Judged by the dimension of the first and the metric of the second it would
+/// pass, and fix the dimension of a graph declared with another.
+fn neither_of_two_registrations_takes(
+    bring: impl FnOnce(&VectorIndexRegistry) -> Result<(), coordinode_vector::hnsw::VectorDomainError>,
+) {
     use coordinode_vector::hnsw::VectorDomainError;
-    type Bring = fn(&VectorIndexRegistry) -> Result<(), VectorDomainError>;
-    let ways: [(&str, Bring); 2] = [
-        ("checked before the commit", |reg| {
-            CommittedVectors::new(reg).check("Doc", "embedding", &[0.0, 0.0])
-        }),
-        ("inserted", |reg| {
-            reg.on_vector_written("Doc", NodeId::from_raw(1), "embedding", &[0.0, 0.0])
-                .map_err(|refused| refused.error)
-        }),
-    ];
-    for (way, bring) in ways {
-        let reg = Arc::new(VectorIndexRegistry::new());
-        one_partition_of(&reg, 1, VectorMetric::Cosine, 2);
-        let replaced = Arc::clone(&reg);
-        WHILE_ADMITTING.set(Some(Box::new(move || {
-            one_partition_of(&replaced, 2, VectorMetric::L2, 3);
-        })));
-        let judged = bring(&reg);
-        assert!(
-            matches!(
-                judged,
-                Err(VectorDomainError::ZeroVectorCosine
-                    | VectorDomainError::DimensionMismatch { left: 2, right: 3 })
-            ),
-            "{way}: one of the two indexes refuses it: {judged:?}"
-        );
-        assert!(!reg.holds("Doc", "embedding", NodeId::from_raw(1)), "{way}");
-        assert_eq!(
-            reg.on_vector_written("Doc", NodeId::from_raw(2), "embedding", &[0.0, 1.0, 0.0]),
-            Ok(()),
-            "{way}: the new index takes a vector of its dimension"
-        );
-        assert!(reg.holds("Doc", "embedding", NodeId::from_raw(2)), "{way}");
+    let reg = Arc::new(VectorIndexRegistry::new());
+    one_partition_of(&reg, 1, VectorMetric::Cosine, 2);
+    let replaced = Arc::clone(&reg);
+    WHILE_ADMITTING.set(Some(Box::new(move || {
+        one_partition_of(&replaced, 2, VectorMetric::L2, 3);
+    })));
+    let judged = bring(&reg);
+    let registered: Vec<_> = reg
+        .all_definitions()
+        .iter()
+        .filter_map(|def| def.vector_config.as_ref())
+        .map(|config| (config.metric, config.dimensions))
+        .collect();
+    assert_eq!(
+        registered,
+        [(VectorMetric::L2, 3)],
+        "the index was replaced while the vector was judged"
+    );
+    assert!(
+        matches!(
+            judged,
+            Err(VectorDomainError::ZeroVectorCosine
+                | VectorDomainError::DimensionMismatch { left: 2, right: 3 })
+        ),
+        "one of the two indexes refuses it: {judged:?}"
+    );
+    assert!(!reg.holds("Doc", "embedding", NodeId::from_raw(1)));
+    assert_eq!(
+        reg.on_vector_written("Doc", NodeId::from_raw(2), "embedding", &[0.0, 1.0, 0.0]),
+        Ok(()),
+        "the new index takes a vector of its dimension"
+    );
+    assert!(reg.holds("Doc", "embedding", NodeId::from_raw(2)));
+}
+
+/// The check before a commit holds a vector to the metric and the dimension
+/// of one registration.
+#[test]
+fn a_vector_is_checked_against_one_registration_of_a_replaced_index() {
+    neither_of_two_registrations_takes(|reg| {
+        CommittedVectors::new(reg).check("Doc", "embedding", &[0.0, 0.0])
+    });
+}
+
+/// An insertion holds a vector to the metric and the dimension of one
+/// registration.
+#[test]
+fn a_vector_is_inserted_by_one_registration_of_a_replaced_index() {
+    neither_of_two_registrations_takes(|reg| {
+        reg.on_vector_written("Doc", NodeId::from_raw(1), "embedding", &[0.0, 0.0])
+            .map_err(|refused| refused.error)
+    });
+}
+
+/// [`TwoPartitionRouter`], whose first vector to be assigned waits in the
+/// middle: `reached` tells of it and `released` lets it go on.
+struct HeldRouter {
+    steps: std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+}
+
+impl VectorShardRouter for HeldRouter {
+    fn assign(&self, v: &[f32]) -> PartitionSet {
+        let steps = self.steps.lock().expect("no step panics").take();
+        if let Some((reached, released)) = steps {
+            reached.send(()).expect("the test waits");
+            released.recv().expect("the test lets it go on");
+        }
+        TwoPartitionRouter.assign(v)
     }
+
+    fn route(&self, q: &[f32], top_m: usize) -> PartitionSet {
+        TwoPartitionRouter.route(q, top_m)
+    }
+
+    fn n_partitions(&self) -> usize {
+        TwoPartitionRouter.n_partitions()
+    }
+}
+
+/// The partitions of an index declared without a dimension share the one its
+/// first vector fixes. Of two first vectors written at once, of different
+/// dimensions and to different partitions, one is taken and the other
+/// refused: no partition has seen the other's, so neither graph would tell.
+#[test]
+fn two_first_vectors_fix_one_dimension_for_all_partitions() {
+    use coordinode_vector::hnsw::VectorDomainError;
+    let (reached, waits) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let mut def = hnsw(1, "emb", "Doc", "embedding");
+    def.vector_config
+        .as_mut()
+        .expect("a vector index")
+        .dimensions = 0;
+    let reg = VectorIndexRegistry::new();
+    reg.register_sharded(
+        def,
+        Arc::new(HeldRouter {
+            steps: std::sync::Mutex::new(Some((reached, released))),
+        }),
+    );
+    let write = |id: u64, vector: &[f32]| {
+        reg.on_vector_written("Doc", NodeId::from_raw(id), "embedding", vector)
+            .map_err(|refused| (refused.id, refused.error))
+    };
+    let (plane, space) = std::thread::scope(|threads| {
+        let plane = threads.spawn(|| write(1, &[-1.0, 0.0]));
+        waits.recv().expect("the first vector is being assigned");
+        let space = write(2, &[1.0, 0.0, 0.0]);
+        release.send(()).expect("the first vector waits");
+        (plane.join().expect("the first write"), space)
+    });
+    let taken = [1, 2].map(|id| reg.holds("Doc", "embedding", NodeId::from_raw(id)));
+    let mismatch =
+        |id, left, right| Err((id, VectorDomainError::DimensionMismatch { left, right }));
+    assert!(
+        (plane == Ok(()) && space == mismatch(2, 3, 2) && taken == [true, false])
+            || (space == Ok(()) && plane == mismatch(1, 2, 3) && taken == [false, true]),
+        "one of the two is taken: {plane:?}, {space:?}, held {taken:?}"
+    );
 }
 
 /// A write of an unevaluable vector inserts nothing, through the single and
