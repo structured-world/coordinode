@@ -24,14 +24,19 @@ use coordinode_core::txn::proposal::{
     Mutation, PartitionId, ProposalIdGenerator, ProposalPipeline, RaftProposal,
 };
 use coordinode_core::txn::timestamp::Timestamp;
-use coordinode_raft::cluster::admission::{NOT_A_MEMBER, OTHER_DEPLOYMENT, ROLE, WRONG_MEMBER};
+use coordinode_raft::cluster::admission::{
+    NOT_A_MEMBER, OTHER_DEPLOYMENT, OTHER_LAYOUT, ROLE, WRONG_MEMBER,
+};
 use coordinode_raft::cluster::version::write_handshake;
 use coordinode_raft::cluster::{
     DEPLOYMENT_METADATA_KEY, DeploymentId, Enrollment, NodeOptions, PeerConnections, RaftNode,
-    RaftNodeError,
+    RaftNodeError, layout_and_deployment,
 };
+use coordinode_raft::proto::internode::HandshakeRecord;
+use coordinode_raft::proto::internode::version_handshake_client::VersionHandshakeClient;
 use coordinode_raft::proto::replication::RaftPayload;
 use coordinode_raft::proto::replication::raft_service_client::RaftServiceClient;
+use coordinode_raft::proto::replication::raft_service_server::RaftServiceServer;
 use coordinode_raft::storage::TypeConfig;
 use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
 use coordinode_storage::engine::core::StorageEngine;
@@ -315,29 +320,45 @@ fn client(
 }
 
 /// `body` as a call to `member` speaking for node `caller`, naming
-/// `deployment`.
+/// `deployment` as a member of this build does.
 fn call<T>(
     member: &Member,
     caller: u64,
     deployment: Option<DeploymentId>,
     body: T,
 ) -> tonic::Request<T> {
+    let named = deployment.map(layout_and_deployment);
+    call_naming(member, caller, named.as_ref().map(|n| n.as_slice()), body)
+}
+
+/// `body` as a call to `member` speaking for node `caller`, at the member's
+/// own numeric versions, with `named` where the deployment goes.
+fn call_naming<T>(
+    member: &Member,
+    caller: u64,
+    named: Option<&[u8]>,
+    body: T,
+) -> tonic::Request<T> {
     let mut request = tonic::Request::new(body);
     let mut record = member.node.version().local_handshake();
     record.node_id = caller;
     write_handshake(request.metadata_mut(), &record);
-    if let Some(deployment) = deployment {
+    if let Some(named) = named {
         request.metadata_mut().insert_bin(
             DEPLOYMENT_METADATA_KEY,
-            tonic::metadata::MetadataValue::from_bytes(deployment.as_bytes()),
+            tonic::metadata::MetadataValue::from_bytes(named),
         );
     }
     request
 }
 
 fn vote_for(candidate: u64) -> RaftPayload {
+    vote_in(1, candidate)
+}
+
+fn vote_in(term: u64, candidate: u64) -> RaftPayload {
     let request = openraft::raft::VoteRequest::<TypeConfig>::new(
-        openraft::type_config::alias::VoteOf::<TypeConfig>::new(1, candidate),
+        openraft::type_config::alias::VoteOf::<TypeConfig>::new(term, candidate),
         None,
     );
     RaftPayload {
@@ -490,6 +511,184 @@ async fn another_deployment_is_refused_under_a_host_adapter() {
         TEST_TIMEOUT,
         another_deployment_is_refused_under_a_shared_ca(Fixture::host()),
     )
+    .await
+    .expect("in time");
+}
+
+/// A voter whose build names its deployment alone, as those before the
+/// catalog kept implications under the implied label do, runs this member's
+/// numeric versions and is refused all the same: on every call that carries
+/// work, before any of it is read, whether this member knows it or not. The
+/// version exchange still answers it, and admits it to nothing: a call after
+/// it, on a connection made anew, is refused again.
+/// Bug prevented: equal numbers admitted a build whose log entries define
+/// types without the records this one decides a definition by.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_of_another_catalog_layout_is_refused_before_any_effect() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::spiffe();
+        let g = group(&fx, 2).await;
+        let deployment = g[0].node.deployment().expect("a deployment");
+        let bare = deployment.as_bytes().as_slice();
+        let vote = || g[1].node.raft().metrics().borrow_watched().vote;
+        let before = vote();
+
+        // One no member is bound to is refused for its build too, not looked
+        // for among members it could not join.
+        for caller in [1, 9] {
+            let connections = fx.connections(caller);
+            let mut c = client(&fx, &connections, &g[1]);
+            let one = || vote_in(1_000, caller);
+            let stream = || futures_util::stream::iter([one()]);
+            assert_refused(
+                c.vote(call_naming(&g[1], caller, Some(bare), one())).await,
+                OTHER_LAYOUT,
+            );
+            assert_refused(
+                c.pre_vote(call_naming(&g[1], caller, Some(bare), one()))
+                    .await,
+                OTHER_LAYOUT,
+            );
+            assert_refused(
+                c.stream_append(call_naming(&g[1], caller, Some(bare), stream()))
+                    .await
+                    .map(|_| ()),
+                OTHER_LAYOUT,
+            );
+            assert_refused(
+                c.snapshot(call_naming(&g[1], caller, Some(bare), stream()))
+                    .await,
+                OTHER_LAYOUT,
+            );
+            assert_refused(
+                c.transfer_leader(call_naming(&g[1], caller, Some(bare), one()))
+                    .await,
+                OTHER_LAYOUT,
+            );
+            assert_refused(
+                c.members(call_naming(&g[1], caller, Some(bare), members_query()))
+                    .await,
+                OTHER_LAYOUT,
+            );
+        }
+        assert_eq!(vote(), before, "a refused candidate moved the term");
+
+        let mut record = g[1].node.version().local_handshake();
+        record.node_id = 1;
+        let exchanged = HandshakeRecord {
+            record: record.encode(),
+        };
+        let channel = fx
+            .connections(1)
+            .channel(&fx.target(2, g[1].port))
+            .expect("channel");
+        VersionHandshakeClient::new(channel)
+            .exchange(call_naming(&g[1], 1, Some(bare), exchanged))
+            .await
+            .expect("the exchange answers a member of any build");
+        let anew = fx.connections(1);
+        let mut c = client(&fx, &anew, &g[1]);
+        assert_refused(
+            c.vote(call_naming(&g[1], 1, Some(bare), vote_in(1_000, 1)))
+                .await,
+            OTHER_LAYOUT,
+        );
+        assert_eq!(vote(), before);
+        // What refused it is the build alone.
+        c.vote(call(&g[1], 1, Some(deployment), vote_in(1_000, 1)))
+            .await
+            .expect("the same call of this build is taken");
+
+        for m in g {
+            m.node.shutdown().await.expect("shutdown");
+        }
+    })
+    .await
+    .expect("in time");
+}
+
+/// The other way round: a member that reads the value as a deployment alone
+/// finds none in what this build sends, so it refuses every call before it
+/// takes anything of it. The leader keeps trying, and the member catches up
+/// once it runs this build.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_knowing_only_deployments_takes_nothing_from_this_build() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let fx = Fixture::spiffe();
+        let founder = found(1, fx.connections(1)).await;
+        let dir = tempfile::tempdir().expect("dir");
+        let engine = member_engine_at(dir.path());
+        let connections = fx.connections(2);
+        let (node, handler) = RaftNode::open_joining_embedded(
+            2,
+            Arc::clone(&engine),
+            Arc::clone(&connections),
+            Enrollment {
+                deployment: founder.node.deployment().expect("a deployment"),
+                authorities: vec![fx.target(1, founder.port)],
+            },
+        )
+        .await
+        .expect("open a joining node");
+
+        // Its check of the deployment, as a build before this one makes it.
+        let (updated, refused) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let earlier = {
+            let (updated, refused) = (Arc::clone(&updated), Arc::clone(&refused));
+            move |request: tonic::Request<()>| {
+                let named = request.metadata().get_bin(DEPLOYMENT_METADATA_KEY);
+                let named = named.and_then(|value| value.to_bytes().ok());
+                let deployment = named.as_deref().and_then(DeploymentId::from_slice);
+                if deployment.is_none() && !updated.load(Ordering::Acquire) {
+                    refused.fetch_add(1, Ordering::AcqRel);
+                    return Err(tonic::Status::permission_denied("another deployment"));
+                }
+                Ok(request)
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let incoming = coordinode_wire::peer::incoming(
+            listener,
+            Some(connections.context()),
+            coordinode_wire::peer::Accept {
+                clients: None,
+                handshake_timeout: connections.timeouts().handshake,
+                keepalive: connections.timeouts().keepalive,
+            },
+        )
+        .expect("listener");
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(RaftServiceServer::with_interceptor(handler, earlier))
+                .serve_with_incoming(incoming),
+        );
+
+        founder
+            .node
+            .add_node(2, format!("127.0.0.1:{port}"), fx.identity(2))
+            .await
+            .expect("add the member");
+        let ids = ProposalIdGenerator::with_base(10 << 48);
+        write(&founder.node, &ids, "node:1:newer", 100);
+        assert!(!reaches(&engine, "node:1:newer", STAYS_AWAY).await);
+        assert!(refused.load(Ordering::Acquire) > 0, "it was called");
+        assert_eq!(node.member_identity(1), None, "it took no membership");
+
+        updated.store(true, Ordering::Release);
+        assert!(reaches(&engine, "node:1:newer", ARRIVES).await);
+
+        node.shutdown().await.expect("shutdown");
+        founder.node.shutdown().await.expect("shutdown");
+        server.abort();
+    })
     .await
     .expect("in time");
 }

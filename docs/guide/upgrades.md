@@ -1,5 +1,13 @@
 # Upgrading a Group
 
+**Before you start, check which kind of move it is.** The member-by-member
+update below is only for a move the release notes of the new release name as
+supported in place. Before 1.0 a release may store the catalog differently
+under the same version pair, so equal pairs in `GET /version` do not say that
+two releases can share a group. The move to this release from 0.20 or earlier
+is not supported in place: see
+[Moving a group that cannot be updated in place](#moving-a-group-that-cannot-be-updated-in-place).
+
 Members of one replica set never run mixed versions side by side. A group
 moves to a new version by majority: you update members one at a time, the
 side that holds a majority keeps writing, and a member that does not run the
@@ -15,12 +23,48 @@ Members are matched on a **version pair**:
 | Host format epoch | The application embedding CoordiNode | The application changes the format of what it stores. A server always runs epoch `0` |
 
 Two members whose pairs differ exchange only a version handshake, nothing
-else: no replication, no votes, no routed writes. A matching pair is what
-lets members talk; it does not make two different releases interchangeable,
-so a group runs one release on every member and moves to the next as
-described below.
+else: no replication, no votes, no routed writes. A matching pair does not
+make two different releases interchangeable, so a group runs one release on
+every member and moves to the next as described below.
+
+Besides the pair, every call between members other than that handshake names
+the layout of the catalog the caller keeps. A member refuses a caller of
+another layout before it reads anything of the call: with
+`FAILED_PRECONDITION` and reason `OTHER_LAYOUT` where the refusing member runs
+this release, and as a caller of another deployment (`OTHER_DEPLOYMENT`) where
+it runs one that does not know layouts. Seeing either right after one member
+was updated means the two releases cannot share a group: stop that member and
+follow the section below.
+
+## Moving a group that cannot be updated in place
+
+Do not update such a group one member at a time. The updated member is
+refused by the others and refuses them, so the group runs with one voter
+less, and updating a second one leaves neither side a majority: writes stop.
+
+1. **Stop writes**, let every member catch up, and stop the whole group.
+2. **Back up** the stopped store of the member that led, with the release the
+   group ran: `coordinode backup --format json --output FILE`, once per
+   namespace (`--namespace NS`). A logical backup holds the data as it stands:
+   neither the history `AS OF` reads nor the contents of blobs are in it.
+3. **Restore** every backup into one empty directory with the new release
+   (`coordinode restore --format json --input FILE`, with the same
+   `--namespace NS`), and start the first member on it. It forms the new group
+   from that data.
+4. **Add** the other members to the new group, each from an empty directory.
+5. **Point the clients** at the new group once the restored data is checked.
+   Keep the old directories until then: the old release still opens them.
+
+A group whose types declare no `IMPLIES` can keep its directories instead:
+stop every member, update all of them, and start them again. Nothing is
+written between, so no member meets one of the other layout. A member whose
+directory holds such a declaration refuses to open (see
+[Moving a directory from the previous release](#moving-a-directory-from-the-previous-release))
+and changes nothing in it; the old release still starts from it.
 
 ## Updating a replica set
+
+For a move the release notes name as supported in place.
 
 1. **Stage** the new release on every member before touching any of them.
 2. **Check** that every member is reachable and caught up, and that no

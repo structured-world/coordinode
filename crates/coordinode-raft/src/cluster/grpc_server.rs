@@ -1020,8 +1020,8 @@ impl RaftService for RaftGrpcHandler {
         &self,
         request: Request<RaftPayload>,
     ) -> Result<Response<RaftPayload>, Status> {
-        // Answered whatever version the caller runs, like the version
-        // exchange: a member updated before the group's log reached it must
+        // Answered whatever pair of versions the caller runs, as long as it
+        // keeps the catalog as this member does: a member updated before the group's log reached it must
         // learn who the members are to admit the leader whose handshake tells
         // it that it runs ahead.
         let (metadata, extensions, payload) = request.into_parts();

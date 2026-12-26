@@ -49,8 +49,12 @@ use coordinode_integration::proto::admin::{
 };
 use coordinode_integration::proto::internode::routing as routing_wire;
 use coordinode_integration::proto::query::ExecuteCypherRequest;
-use coordinode_integration::proto::replication::ReadConcern;
+use coordinode_integration::proto::replication::segment_transfer_service_client::SegmentTransferServiceClient;
+use coordinode_integration::proto::replication::{
+    PieceRequest, ReadConcern, SegmentManifestRequest,
+};
 use tonic::transport::Channel;
+use tonic_types::StatusExt;
 
 /// Decommissioning the only voter in a single-node cluster must fail
 /// with FAILED_PRECONDITION — the quorum gate must block it.
@@ -271,27 +275,19 @@ async fn the_leader_of_a_pair_is_refused_its_own_decommission_and_keeps_leading(
     // naming the deployment, the leader takes only the member's own graceful
     // decommission: another member's, or its own forced one, is refused by
     // the forwarding check itself.
-    let deployment: Vec<u8> = (0..after.deployment.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&after.deployment[i..i + 2], 16).expect("a hex deployment"))
-        .collect();
-    let as_member = |request: DecommissionNodeRequest| {
-        let mut request = tonic::Request::new(request);
-        request.metadata_mut().insert_bin(
-            "cn-deployment-bin",
-            tonic::metadata::MetadataValue::from_bytes(&deployment),
-        );
-        request
-    };
+    let deployment = as_members_name(&after.deployment);
     let mut from_member =
         ClusterServiceClient::new(coordinode_integration::harness::node_channel(p1, p2));
     let other = from_member
-        .decommission_node(as_member(DecommissionNodeRequest {
-            node_id: 1,
-            pruning: false,
-            force: false,
-            skip_confirmation: false,
-        }))
+        .decommission_node(naming(
+            &deployment,
+            DecommissionNodeRequest {
+                node_id: 1,
+                pruning: false,
+                force: false,
+                skip_confirmation: false,
+            },
+        ))
         .await
         .expect_err("a member decommissioning another");
     assert_eq!(other.code(), tonic::Code::PermissionDenied, "{other:?}");
@@ -302,12 +298,15 @@ async fn the_leader_of_a_pair_is_refused_its_own_decommission_and_keeps_leading(
         "{other:?}"
     );
     let forced = from_member
-        .decommission_node(as_member(DecommissionNodeRequest {
-            node_id: 2,
-            pruning: false,
-            force: true,
-            skip_confirmation: true,
-        }))
+        .decommission_node(naming(
+            &deployment,
+            DecommissionNodeRequest {
+                node_id: 2,
+                pruning: false,
+                force: true,
+                skip_confirmation: true,
+            },
+        ))
         .await
         .expect_err("a member forcing its own decommission");
     assert_eq!(forced.code(), tonic::Code::PermissionDenied, "{forced:?}");
@@ -315,6 +314,79 @@ async fn the_leader_of_a_pair_is_refused_its_own_decommission_and_keeps_leading(
         forced.message().contains("only a graceful decommission"),
         "{forced:?}"
     );
+
+    // As a member of a build that names the deployment alone, whose catalog
+    // is kept otherwise, it is refused for that build on each of the
+    // services members call each other by, its own graceful decommission,
+    // which the leader takes from a member of its build, included.
+    let bare = deployment_bytes(&after.deployment);
+    let own = DecommissionNodeRequest {
+        node_id: 2,
+        pruning: false,
+        force: false,
+        skip_confirmation: false,
+    };
+    let mut segments =
+        SegmentTransferServiceClient::new(coordinode_integration::harness::node_channel(p1, p2));
+    let refusals = [
+        (
+            "decommission",
+            from_member
+                .decommission_node(naming(&bare, own))
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "manifest",
+            segments
+                .get_segment_manifest(naming(&bare, SegmentManifestRequest::default()))
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "piece",
+            segments
+                .get_piece(naming(&bare, PieceRequest::default()))
+                .await
+                .map(|_| ()),
+        ),
+        ("routing", open_routing(p1, p2, &bare).await.map(|_| ())),
+    ];
+    for (service, refusal) in refusals {
+        let status = refusal.expect_err(service);
+        let info = status.get_details_error_info().expect("ErrorInfo");
+        assert_eq!(info.reason, "OTHER_LAYOUT", "{service}: {status:?}");
+    }
+    let last = leader
+        .get_cluster_status(GetClusterStatusRequest {})
+        .await
+        .expect("status")
+        .into_inner();
+    assert_eq!(last.nodes.len(), 2, "no refused call removed: {last:?}");
+}
+
+/// The bytes of `deployment` as cluster status writes it.
+fn deployment_bytes(deployment: &str) -> Vec<u8> {
+    (0..deployment.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&deployment[i..i + 2], 16).expect("a hex deployment"))
+        .collect()
+}
+
+/// What members of this build name `deployment` by in the calls they make to
+/// each other: the layout of the catalog they apply, then the deployment.
+fn as_members_name(deployment: &str) -> Vec<u8> {
+    [b"IMP1".as_slice(), &deployment_bytes(deployment)].concat()
+}
+
+/// `body` as a call between members, with `named` where the deployment goes.
+fn naming<T>(named: &[u8], body: T) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(body);
+    request.metadata_mut().insert_bin(
+        "cn-deployment-bin",
+        tonic::metadata::MetadataValue::from_bytes(named),
+    );
+    request
 }
 
 /// One routing session a member's ingress holds to another member: the
@@ -326,8 +398,8 @@ struct RoutingSession {
 }
 
 /// Open a routing session to the member on `port` as the member on
-/// `as_port` does: under its node identity, naming `deployment`. The
-/// member's refusal of the opening is the error.
+/// `as_port` does: under its node identity, naming `deployment` as given
+/// ([`as_members_name`]). The member's refusal of the opening is the error.
 async fn open_routing(
     port: u16,
     as_port: u16,
@@ -336,17 +408,14 @@ async fn open_routing(
     use routing_wire::command_routing_service_client::CommandRoutingServiceClient;
 
     let (requests, outbound) = tokio::sync::mpsc::unbounded_channel();
-    let mut request = tonic::Request::new(tokio_stream::wrappers::UnboundedReceiverStream::new(
-        outbound,
-    ));
+    let mut request = naming(
+        deployment,
+        tokio_stream::wrappers::UnboundedReceiverStream::new(outbound),
+    );
     // The routed error encoding an ingress of this version reads.
     request.metadata_mut().insert(
         "cn-routed-error-codec",
         tonic::metadata::MetadataValue::from_static("2"),
-    );
-    request.metadata_mut().insert_bin(
-        "cn-deployment-bin",
-        tonic::metadata::MetadataValue::from_bytes(deployment),
     );
     let replies = CommandRoutingServiceClient::new(coordinode_integration::harness::node_channel(
         port, as_port,
@@ -471,10 +540,7 @@ async fn a_removed_member_routes_nothing_and_a_removed_executor_runs_nothing() {
         .await
         .expect("status")
         .into_inner();
-    let deployment: Vec<u8> = (0..status.deployment.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&status.deployment[i..i + 2], 16).expect("a hex deployment"))
-        .collect();
+    let deployment = as_members_name(&status.deployment);
 
     // One session each, open and serving before any removal.
     let mut from_two = open_routing(p1, p2, &deployment).await.expect("2 routes");

@@ -3437,7 +3437,9 @@ async fn append_stream_to_stopped_node_ends_with_an_error() {
         coordinode_raft::cluster::version::write_handshake(request.metadata_mut(), &record);
         request.metadata_mut().insert_bin(
             coordinode_raft::cluster::DEPLOYMENT_METADATA_KEY,
-            tonic::metadata::MetadataValue::from_bytes(deployment.as_bytes()),
+            tonic::metadata::MetadataValue::from_bytes(
+                &coordinode_raft::cluster::layout_and_deployment(deployment),
+            ),
         );
         let mut replies = client
             .stream_append(request)

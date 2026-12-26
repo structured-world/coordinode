@@ -28,7 +28,9 @@ use coordinode_wire::peer::PeerTarget;
 
 use coordinode_wire::peer::PeerConnections;
 
-use super::admission::{DeploymentView, member_target, write_deployment};
+use super::admission::{
+    DeploymentView, member_target, write_deployment, write_exchange_deployment,
+};
 use super::append_reply::AppendReply;
 use super::version::{VersionGate, read_handshake, write_handshake};
 use crate::member::MemberNode;
@@ -69,7 +71,8 @@ fn tonic_to_rpc_error(status: tonic::Status) -> RPCError<C> {
 
 // ── Version records ────────────────────────────────────────────────
 
-/// A call carrying this member's version record and its deployment.
+/// A call carrying this member's version record, its catalog layout and its
+/// deployment.
 fn stamped<T>(gate: &VersionGate, deployment: &DeploymentView, body: T) -> tonic::Request<T> {
     let mut request = tonic::Request::new(body);
     write_handshake(request.metadata_mut(), &gate.local_handshake());
@@ -304,14 +307,16 @@ impl GrpcNetwork {
         }
         let channel = self.channel(&self.peer()?)?;
         let mut exchange = VersionHandshakeClient::new(channel);
+        let record = self.gate.local_handshake();
+        let mut request = tonic::Request::new(HandshakeRecord {
+            record: record.encode(),
+        });
+        write_handshake(request.metadata_mut(), &record);
+        if let Some(deployment) = self.deployment.get() {
+            write_exchange_deployment(request.metadata_mut(), deployment);
+        }
         let answer = exchange
-            .exchange(stamped(
-                &self.gate,
-                &self.deployment,
-                HandshakeRecord {
-                    record: self.gate.local_handshake().encode(),
-                },
-            ))
+            .exchange(request)
             .await
             .map_err(tonic_to_rpc_error)?;
         if let Ok(peer) = Handshake::decode(&answer.into_inner().record) {

@@ -58,7 +58,7 @@ use crate::wait_majority::{BatchConfig, WaitForMajorityService};
 use catch_up::CatchUp;
 use compaction::{Compacted, Compaction};
 
-pub use admission::{Admission, DEPLOYMENT_METADATA_KEY, Enrollment};
+pub use admission::{Admission, DEPLOYMENT_METADATA_KEY, Enrollment, layout_and_deployment};
 pub use grpc_server::RaftGrpcHandler;
 use network::{GrpcNetworkFactory, StubNetworkFactory};
 pub use readiness::{DEFAULT_SOLE_VOTER_READY_TIMEOUT, NotReady};

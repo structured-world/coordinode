@@ -462,12 +462,13 @@ fn client(port: u16) -> RaftServiceClient<tonic::transport::Channel> {
     RaftServiceClient::new(channel)
 }
 
-/// Name the deployment of `node` in a call.
+/// Name the deployment of `node` in a call, as its members do.
 fn stamp<T>(request: &mut tonic::Request<T>, node: &RaftNode) {
+    let deployment = node.deployment().expect("a deployment");
     request.metadata_mut().insert_bin(
         coordinode_raft::cluster::DEPLOYMENT_METADATA_KEY,
         tonic::metadata::MetadataValue::from_bytes(
-            node.deployment().expect("a deployment").as_bytes(),
+            &coordinode_raft::cluster::layout_and_deployment(deployment),
         ),
     );
 }

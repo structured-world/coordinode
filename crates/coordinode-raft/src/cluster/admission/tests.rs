@@ -23,22 +23,91 @@ fn reason(status: &Status) -> String {
         .unwrap_or_default()
 }
 
-/// A call's deployment travels in its metadata and reads back as written;
-/// a call naming none, or bytes that are not one, names no deployment.
-#[test]
-fn the_deployment_header_round_trips() {
-    let id = DeploymentId([9; 16]);
+/// `named` as a call carries it.
+fn naming(named: &[u8]) -> MetadataMap {
     let mut metadata = MetadataMap::new();
-    assert_eq!(read_deployment(&metadata), None);
-    write_deployment(&mut metadata, id);
-    assert_eq!(read_deployment(&metadata), Some(id));
-
-    let mut short = MetadataMap::new();
-    short.insert_bin(
+    metadata.insert_bin(
         DEPLOYMENT_METADATA_KEY,
-        tonic::metadata::MetadataValue::from_bytes(&[1, 2, 3]),
+        tonic::metadata::MetadataValue::from_bytes(named),
     );
-    assert_eq!(read_deployment(&short), None);
+    metadata
+}
+
+/// Every operation that carries work between members.
+const ORDINARY: [Operation; 6] = [
+    Operation::Vote,
+    Operation::Append,
+    Operation::Snapshot,
+    Operation::TransferLeader,
+    Operation::Members,
+    Operation::Service,
+];
+
+/// A member of the caller's layout and deployment is admitted by what it
+/// writes, on every call; a deployment of its own is another's, and naming
+/// none is naming none of ours.
+#[test]
+fn a_call_is_admitted_by_the_layout_and_deployment_it_names() {
+    let (ours, theirs) = (DeploymentId([9; 16]), DeploymentId([7; 16]));
+    let mut exchange = MetadataMap::new();
+    write_exchange_deployment(&mut exchange, ours);
+    let mut ordinary = MetadataMap::new();
+    write_deployment(&mut ordinary, ours);
+    let calls = ORDINARY.map(|op| (op, &ordinary)).into_iter();
+    for (op, metadata) in calls.chain([(Operation::Exchange, &exchange)]) {
+        check_deployment(metadata, ours, op).unwrap();
+        for refused in [
+            check_deployment(metadata, theirs, op),
+            check_deployment(&MetadataMap::new(), ours, op),
+        ] {
+            let refused = refused.expect_err("another deployment, or none");
+            assert_eq!(reason(&refused), OTHER_DEPLOYMENT, "{op:?}");
+            assert_eq!(refused.code(), Code::PermissionDenied, "{op:?}");
+        }
+    }
+}
+
+/// A build naming its deployment alone, or after another layout, is refused
+/// for its layout on every call but the version exchange, and by its
+/// deployment nowhere: whose member it is changes nothing.
+/// Bug prevented: two builds of one numeric pair, one of which records no
+/// implication, replicated to each other.
+#[test]
+fn a_build_of_another_layout_is_refused_whatever_deployment_it_names() {
+    let ours = DeploymentId([9; 16]);
+    let envelope = layout_and_deployment(ours);
+    let mut other_layout = envelope;
+    other_layout[3] ^= 1;
+    for op in ORDINARY {
+        for named in [
+            ours.as_bytes().as_slice(),
+            [7; 16].as_slice(),
+            &other_layout,
+            &envelope[..19],
+            &[envelope.as_slice(), &[0]].concat(),
+            &CATALOG_LAYOUT,
+            &[],
+        ] {
+            let refused = check_deployment(&naming(named), ours, op).expect_err("another layout");
+            assert_eq!(reason(&refused), OTHER_LAYOUT, "{op:?} {named:?}");
+            assert_eq!(refused.code(), Code::FailedPrecondition, "{op:?}");
+        }
+    }
+    // The exchange keeps the form every build knows, and takes no other.
+    check_deployment(&naming(ours.as_bytes()), ours, Operation::Exchange).unwrap();
+    let refused = check_deployment(&naming(&envelope), ours, Operation::Exchange)
+        .expect_err("no deployment in it");
+    assert_eq!(reason(&refused), OTHER_DEPLOYMENT);
+}
+
+/// What an earlier build does with the calls of this one: it reads the value
+/// as a deployment of 16 bytes and finds none, whatever the deployment is.
+#[test]
+fn a_build_knowing_only_deployments_finds_none_in_an_ordinary_call() {
+    for id in [[9; 16], [0; 16]] {
+        let id = DeploymentId(id);
+        assert_eq!(DeploymentId::from_slice(&layout_and_deployment(id)), None);
+    }
 }
 
 /// An identity binds to the member that records it, with that member's
