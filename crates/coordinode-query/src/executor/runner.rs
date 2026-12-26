@@ -797,17 +797,32 @@ pub fn check_post_state(
         // together: its type's, those of the labels its type implies and
         // those of its auxiliary labels.
         let lookup = crate::index::registry::record_lookup(&record, interner);
+        let mut moves = false;
         for &label in &carried {
             let Some(schema) = catalog.schema_of(&mut TxnReads { store: &store, txn }, label)?
             else {
                 continue;
             };
+            moves |= schema.candidate_changes_implies();
             if let Err(e) =
                 coordinode_core::schema::validation::check_node_constraints(schema, &lookup)
             {
                 let name = schema.name.clone();
                 return Err(constraint_violation(e, &name, node_of(&key)?));
             }
+        }
+        // While a change of what a label implies is proved, the node is held
+        // to the vector indexes of the labels it would come to carry as well.
+        // The explicit constraints of those are the commit's to check.
+        if moves && let Some(vectors) = vectors {
+            let gained = catalog.gained(
+                &mut TxnReads { store: &store, txn },
+                &record.labels,
+                &carried,
+            )?;
+            check_vectors(vectors, &gained, &catalog.view, &record, interner, || {
+                node_of(&key)
+            })?;
         }
     }
     Ok(())
@@ -942,15 +957,19 @@ impl LabelCatalog {
         Ok(self.schemas.get(&name).and_then(Option::as_ref))
     }
 
-    /// What the catalog says about label `id`.
+    /// What the catalog says about label `id`: the facts in force, or with
+    /// `candidates` those of the candidate published for it, when one is.
     fn facts(
         &mut self,
         reads: &mut impl CatalogReads,
         id: LabelId,
+        candidates: bool,
     ) -> Result<LabelFacts, ExecutionError> {
         let Some(schema) = self.schema_of(reads, id)? else {
             return Ok(LabelFacts::default());
         };
+        let candidate = candidates.then(|| schema.candidate_schema()).flatten();
+        let schema = candidate.as_ref().unwrap_or(schema);
         let (kind, implies) = (schema.kind(), schema.implies().to_vec());
         let mut implied = smallvec::SmallVec::new();
         for name in &implies {
@@ -979,14 +998,9 @@ impl LabelCatalog {
         };
         if self.view.implied().implied(primary).is_none() {
             let mut implied = std::mem::take(self.view.implied_mut());
-            let compiled = implied.compile(primary, |label| self.facts(reads, label));
+            let compiled = implied.compile(primary, |label| self.facts(reads, label, false));
             *self.view.implied_mut() = implied;
-            if let Err(e) = compiled? {
-                let view = &self.view;
-                return Err(ExecutionError::SchemaViolation(e.describe(|id| {
-                    view.name(id).map_or_else(|| id.to_string(), str::to_string)
-                })));
-            }
+            compiled?.map_err(|e| self.implication_error(&e))?;
         }
         let carried: smallvec::SmallVec<[LabelId; 8]> = self
             .view
@@ -999,6 +1013,60 @@ impl LabelCatalog {
         }
         Ok(())
     }
+
+    /// The labels a node storing `stored`, which carries `carried`, would
+    /// carry besides with every published candidate put in force, each named.
+    /// Called for a node carrying a label whose candidate changes what it
+    /// implies; of any other node there are none.
+    fn gained(
+        &mut self,
+        reads: &mut impl CatalogReads,
+        stored: &[LabelId],
+        carried: &[LabelId],
+    ) -> Result<smallvec::SmallVec<[LabelId; 4]>, ExecutionError> {
+        let Some(&primary) = stored.first() else {
+            return Ok(smallvec::SmallVec::new());
+        };
+        if self.view.candidate_implied().implied(primary).is_none() {
+            let mut implied = std::mem::take(self.view.candidate_implied_mut());
+            let compiled = implied.compile(primary, |label| self.facts(reads, label, true));
+            *self.view.candidate_implied_mut() = implied;
+            compiled?.map_err(|e| self.implication_error(&e))?;
+        }
+        let gained: smallvec::SmallVec<[LabelId; 4]> = self
+            .view
+            .candidate_implied()
+            .membership(stored)
+            .map(|m| m.iter().filter(|l| !carried.contains(l)).collect())
+            .unwrap_or_default();
+        for &label in &gained {
+            self.name(reads, label)?;
+        }
+        Ok(gained)
+    }
+
+    /// The refusal of implications that do not compile, naming the labels.
+    fn implication_error(
+        &self,
+        e: &coordinode_core::schema::labels::LabelKindError,
+    ) -> ExecutionError {
+        ExecutionError::SchemaViolation(e.describe(|id| {
+            self.view
+                .name(id)
+                .map_or_else(|| id.to_string(), str::to_string)
+        }))
+    }
+}
+
+/// The labels a statement read of a stored node, kept for its other writes of
+/// that node.
+#[derive(Debug, Default)]
+pub struct StoredLabels {
+    /// As the record stores them, the primary one first.
+    labels: smallvec::SmallVec<[LabelId; 4]>,
+    /// Whether a delta of the statement was judged by them already
+    /// ([`ExecutionContext::mvcc_merge_node_delta`]).
+    judged: bool,
 }
 
 /// Refuse `record` when one of the vector indexes of a label it carries cannot
@@ -1680,7 +1748,7 @@ pub struct ExecutionContext<'a> {
     /// leading `WITH` can project imported outer variables. `None` everywhere
     /// else, so ordinary plans are unaffected.
     pub foreach_scope: Option<Row>,
-    /// Per-statement cache: NodeId → primary label string.
+    /// Per-statement cache: NodeId → the labels its record stores.
     ///
     /// Schema checks in PropertyPath and DocFunction SET items read the node's
     /// primary label via `schema_peek_node`. For a statement like
@@ -1692,9 +1760,10 @@ pub struct ExecutionContext<'a> {
     /// (O(1) HashMap lookup, no engine read, no deserialization).
     ///
     /// Primary labels are immutable within a transaction (no Cypher clause
-    /// changes the primary label after node creation), so the cache is always
-    /// valid for the lifetime of the statement. No invalidation required.
-    pub schema_label_cache: HashMap<NodeId, String>,
+    /// changes the primary label after node creation), and an auxiliary one
+    /// the statement adds or takes is written with the whole record, which is
+    /// checked by the labels it then has, so no entry is ever invalidated.
+    pub schema_label_cache: HashMap<NodeId, StoredLabels>,
     /// Per-statement cache: label → its schema, `None` for a label without
     /// one. Read on the first node write of a label, which binds the
     /// statement's commit to that schema revision; dropped for a label whose
@@ -1968,14 +2037,8 @@ impl<'a> ExecutionContext<'a> {
         })
     }
 
-    /// Return the primary label for a node, using the per-statement cache.
-    ///
-    /// On first access for a given `node_id`, reads the node bytes via
-    /// `schema_peek_node` and deserializes the `NodeRecord` to extract the
-    /// primary label, then stores it in `schema_label_cache`.
-    ///
-    /// Subsequent calls for the same `node_id` within the same statement return
-    /// the cached label without any engine I/O or deserialization.
+    /// Return the primary label for a node, through [`Self::stored_labels`]:
+    /// the node is read once per statement.
     ///
     /// Returns `None` if the node does not exist (deleted or never created).
     pub fn schema_label_for_node(
@@ -1983,19 +2046,37 @@ impl<'a> ExecutionContext<'a> {
         shard_id: u16,
         node_id: NodeId,
     ) -> Result<Option<String>, ExecutionError> {
-        if let Some(label) = self.schema_label_cache.get(&node_id) {
-            return Ok(Some(label.clone()));
-        }
-        let Some(record) = self.schema_peek_node_typed(shard_id, node_id)? else {
+        let Some(stored) = self.stored_labels(shard_id, node_id)? else {
             return Ok(None);
         };
         // A record without labels has no type, and no schema answers for it.
-        let label = match record.primary_label() {
-            Some(primary) => self.label_name(primary)?.to_string(),
-            None => String::new(),
+        let Some(&primary) = stored.labels.first() else {
+            return Ok(Some(String::new()));
         };
-        self.schema_label_cache.insert(node_id, label.clone());
-        Ok(Some(label))
+        Ok(Some(self.label_name(primary)?.to_string()))
+    }
+
+    /// The labels node `node_id` stores, read ([`Self::schema_peek_node_typed`])
+    /// at the first call for it in the statement and kept in
+    /// `schema_label_cache`; `None` if the node does not exist.
+    fn stored_labels(
+        &mut self,
+        shard_id: u16,
+        node_id: NodeId,
+    ) -> Result<Option<&mut StoredLabels>, ExecutionError> {
+        if !self.schema_label_cache.contains_key(&node_id) {
+            let Some(record) = self.schema_peek_node_typed(shard_id, node_id)? else {
+                return Ok(None);
+            };
+            self.schema_label_cache.insert(
+                node_id,
+                StoredLabels {
+                    labels: record.labels.iter().copied().collect(),
+                    judged: false,
+                },
+            );
+        }
+        Ok(self.schema_label_cache.get_mut(&node_id))
     }
 
     /// Lazily materialise the Layer-3 OCC scope for this transaction.
@@ -4523,7 +4604,7 @@ impl<'a> ExecutionContext<'a> {
         // Delegate to Layer-4 LocalNodeStore (owns key encoding + msgpack);
         // the put buffers on the transaction for atomic flush.
         use coordinode_modality::{LocalNodeStore, NodeStore as _};
-        if self.record_checks_writes(record)? {
+        if self.labels_check_writes(&record.labels)? {
             self.txn
                 .note_post_state_check(&coordinode_core::graph::node::encode_node_key(
                     shard_id, node_id,
@@ -4560,18 +4641,77 @@ impl<'a> ExecutionContext<'a> {
         Ok(())
     }
 
-    /// Whether `record` is checked before the commit under any label it
-    /// carries ([`Self::label_checks_writes`]), its type's implied ones
-    /// included.
-    fn record_checks_writes(&mut self, record: &NodeRecord) -> Result<bool, ExecutionError> {
+    /// Whether a node storing `stored` is checked before the commit
+    /// ([`check_post_state`]): a label it carries, its type's implied ones
+    /// included, has a presence or type constraint or a vector index, or one
+    /// it would come to carry by a change being proved has a vector index.
+    /// Reading the labels' schemas binds this statement's commit to their
+    /// revisions, so a constraint enabled or a change published meanwhile
+    /// refuses the commit instead of missing the write.
+    fn labels_check_writes(&mut self, stored: &[LabelId]) -> Result<bool, ExecutionError> {
+        use coordinode_core::schema::definition::NodeConstraint;
         // Compiling what the type implies names every label the node carries
         // and loads each implied label's schema; each stored label's is
         // loaded here.
-        self.bind_membership(&record.labels)?;
-        for &label in &record.labels {
+        self.bind_membership(stored)?;
+        for &label in stored {
             self.load_schema_of(label)?;
         }
-        Ok(carried_names(&self.labels, record).any(|l| self.loaded_label_checks_writes(l)))
+        let membership = self
+            .labels
+            .implied()
+            .membership(stored)
+            .unwrap_or_else(|| Membership::stored_only(stored));
+        let mut moves = false;
+        for label in membership.iter().filter_map(|id| self.labels.name(id)) {
+            if self.has_vector_index(label) {
+                return Ok(true);
+            }
+            if let Some(Some(schema)) = self.label_schema_cache.get(label) {
+                if schema
+                    .constraints()
+                    .iter()
+                    .any(NodeConstraint::checks_each_node)
+                {
+                    return Ok(true);
+                }
+                moves |= schema.candidate_changes_implies();
+            }
+        }
+        if !moves || self.vector_indexes.is_none() {
+            return Ok(false);
+        }
+        let gained = self.labels_gained_by_candidates(stored)?;
+        Ok(gained
+            .iter()
+            .filter_map(|id| self.labels.name(*id))
+            .any(|label| self.has_vector_index(label)))
+    }
+
+    /// Whether some vector index covers the nodes carrying `label`.
+    fn has_vector_index(&self, label: &str) -> bool {
+        self.vector_indexes
+            .as_ref()
+            .is_some_and(|v| v.registry.indexes_label(label))
+    }
+
+    /// The labels a node storing `stored` carries only with every published
+    /// candidate put in force, each named. Asked for a node carrying a label
+    /// whose candidate changes what it implies; of any other there are none.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::compile_implied`].
+    fn labels_gained_by_candidates(
+        &mut self,
+        stored: &[LabelId],
+    ) -> Result<Vec<LabelId>, ExecutionError> {
+        let mut gained = self.candidate_carried_labels(stored)?;
+        if let Some(in_force) = self.labels.implied().membership(stored) {
+            gained.retain(|&l| !in_force.contains(l));
+        }
+        self.name_labels(&gained)?;
+        Ok(gained)
     }
 
     /// Load the schema of label `id` into the statement's cache, under its
@@ -4601,21 +4741,6 @@ impl<'a> ExecutionContext<'a> {
             return None;
         }
         self.label_schema_cache.get(name).and_then(Option::as_ref)
-    }
-
-    /// [`Self::label_checks_writes`] for a label whose schema the statement
-    /// has already read.
-    fn loaded_label_checks_writes(&self, label: &str) -> bool {
-        use coordinode_core::schema::definition::NodeConstraint;
-        let indexed = self
-            .vector_indexes
-            .as_ref()
-            .is_some_and(|v| v.registry.indexes_label(label));
-        indexed
-            || matches!(
-                self.label_schema_cache.get(label),
-                Some(Some(schema)) if schema.constraints().iter().any(NodeConstraint::checks_each_node)
-            )
     }
 
     /// Stage the label lookup postings of node `node_id` moving from the
@@ -4686,35 +4811,6 @@ impl<'a> ExecutionContext<'a> {
         Ok(())
     }
 
-    /// Whether `label` has a presence or type constraint, which every node
-    /// written under it is checked against before the commit. Reading the
-    /// label's schema binds this statement's commit to that revision, so a
-    /// constraint enabled meanwhile refuses the commit instead of missing
-    /// the write.
-    pub fn label_checks_nodes(&mut self, label: &str) -> Result<bool, ExecutionError> {
-        use coordinode_core::schema::definition::NodeConstraint;
-        if label.is_empty() {
-            return Ok(false);
-        }
-        Ok(matches!(
-            self.cached_label_schema(label)?,
-            Some(schema) if schema.constraints().iter().any(NodeConstraint::checks_each_node)
-        ))
-    }
-
-    /// Whether a node written under `label` is checked before the commit:
-    /// the label has a presence or type constraint
-    /// ([`Self::label_checks_nodes`]) or a vector index, which refuses a
-    /// vector it cannot take before it is committed rather than after.
-    fn label_checks_writes(&mut self, label: &str) -> Result<bool, ExecutionError> {
-        let indexed = !label.is_empty()
-            && self
-                .vector_indexes
-                .as_ref()
-                .is_some_and(|v| v.registry.indexes_label(label));
-        Ok(indexed || self.label_checks_nodes(label)?)
-    }
-
     /// Refuse `record`, the state node `node_id` is stored in by a write that
     /// lands at once, outside the transaction, when it breaks a presence or
     /// type constraint of a label it carries or carries a vector one of the
@@ -4740,6 +4836,26 @@ impl<'a> ExecutionContext<'a> {
         // node's values, read once for every label that checks them.
         for &label in &carried {
             self.load_schema_of(label)?;
+        }
+        // Held as well to the vector indexes of the labels a change being
+        // proved would have the node carry.
+        if self.vector_indexes.is_some()
+            && carried.iter().any(|l| {
+                self.loaded_schema(*l)
+                    .is_some_and(|s| s.candidate_changes_implies())
+            })
+        {
+            let gained = self.labels_gained_by_candidates(&record.labels)?;
+            if let Some(vectors) = &self.vector_indexes {
+                check_vectors(
+                    vectors.registry,
+                    &gained,
+                    &self.labels,
+                    record,
+                    self.interner,
+                    || Ok(node_id),
+                )?;
+            }
         }
         let checks = |schema: &&Arc<LabelSchema>| {
             schema
@@ -4982,7 +5098,7 @@ impl<'a> ExecutionContext<'a> {
         record: &NodeRecord,
     ) -> Result<(), ExecutionError> {
         use coordinode_modality::{LocalNodeStore, NodeStore as _};
-        if self.record_checks_writes(record)? {
+        if self.labels_check_writes(&record.labels)? {
             self.txn.note_post_state_check(
                 &coordinode_core::graph::node::encode_temporal_node_key(
                     shard_id,
@@ -5415,25 +5531,44 @@ impl<'a> ExecutionContext<'a> {
         node_id: NodeId,
         operand: Vec<u8>,
     ) -> Result<(), ExecutionError> {
+        // Judged once per node and statement, by the first of its deltas: the
+        // check runs once, over the state the transaction leaves.
+        let labels = match self.stored_labels(shard_id, node_id)? {
+            Some(stored) if !stored.judged => {
+                stored.judged = true;
+                Some(stored.labels.clone())
+            }
+            _ => None,
+        };
+        self.merge_node_deltas(shard_id, node_id, labels.as_deref(), [operand])
+    }
+
+    /// Merge the `operands` of one node, encoded property or document
+    /// deltas, into it, `labels` being the ones its record stores: the node
+    /// is recorded for the check of the state the transaction leaves it in
+    /// when one of them asks for it ([`Self::labels_check_writes`]), as a
+    /// whole write is. `None` for a node an earlier delta of the statement
+    /// was judged by, or one that is not stored.
+    fn merge_node_deltas(
+        &mut self,
+        shard_id: u16,
+        node_id: NodeId,
+        labels: Option<&[LabelId]>,
+        operands: impl IntoIterator<Item = Vec<u8>>,
+    ) -> Result<(), ExecutionError> {
         use coordinode_modality::{LocalNodeStore, NodeStore as _};
-        if let Some(label) = self.schema_label_for_node(shard_id, node_id)? {
-            // The delta is routed by the node's labels, its type's implied
-            // ones included.
-            if let Some(id) = self.label_id(&label)? {
-                self.compile_implied(id)?;
-            }
-            if self.label_checks_writes(&label)? {
-                self.txn
-                    .note_post_state_check(&coordinode_core::graph::node::encode_node_key(
-                        shard_id, node_id,
-                    ));
-            }
+        let key = coordinode_core::graph::node::encode_node_key(shard_id, node_id);
+        // The deltas are routed by the node's labels, its type's implied ones
+        // included, which judging the write compiles.
+        if let Some(labels) = labels
+            && self.labels_check_writes(labels)?
+        {
+            self.txn.note_post_state_check(&key);
         }
-        LocalNodeStore.buffer_node_delta(&mut self.txn, shard_id, node_id, operand)?;
-        self.route_node_change(
-            &coordinode_core::graph::node::encode_node_key(shard_id, node_id),
-            None,
-        )
+        for operand in operands {
+            LocalNodeStore.buffer_node_delta(&mut self.txn, shard_id, node_id, operand)?;
+        }
+        self.route_node_change(&key, None)
     }
 
     /// The node as this transaction leaves it, through a tracked read that
@@ -22873,11 +23008,11 @@ impl DocumentHolder {
         ctx: &mut ExecutionContext<'_>,
     ) -> Result<(), ExecutionError> {
         match self {
-            Self::Node { node_id, .. } => {
+            Self::Node { node_id, record } => {
                 let operand = delta
                     .encode()
                     .map_err(|e| ExecutionError::Serialization(format!("DocDelta encode: {e}")))?;
-                ctx.mvcc_merge_node_delta(ctx.shard_id, node_id, operand)
+                ctx.merge_node_deltas(ctx.shard_id, node_id, Some(&record.labels), [operand])
             }
             Self::Version(mut matched) => {
                 let now_us = current_hlc_us() as i64;
@@ -23678,9 +23813,7 @@ fn write_property_changes(
     }
     let delta_bytes = operands.iter().map(Vec::len).sum();
     if ctx.writes_property_delta(shard_id, node_id, stored_bytes, delta_bytes) {
-        for operand in operands {
-            ctx.mvcc_merge_node_delta(shard_id, node_id, operand)?;
-        }
+        ctx.merge_node_deltas(shard_id, node_id, Some(&record.labels), operands)?;
         ctx.note_property_write(shard_id, node_id, true);
         return Ok(());
     }

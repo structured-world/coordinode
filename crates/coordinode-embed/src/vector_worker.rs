@@ -22,9 +22,7 @@ use coordinode_core::graph::intern::FieldRegistrar;
 use coordinode_core::graph::node::NodeId;
 use coordinode_core::schema::label_id::LabelId;
 use coordinode_core::txn::timestamp::Timestamp;
-use coordinode_modality::{
-    GenerationId, IndexStore as _, LocalIndexStore, LocalNodeStore, NodeStore as _,
-};
+use coordinode_modality::{GenerationId, LocalNodeStore, NodeStore as _};
 use coordinode_query::index::membership::LabelCarriers;
 use coordinode_query::index::selection::{BothCarriers, FollowError, Held, read_again_if_unread};
 use coordinode_query::index::{
@@ -672,8 +670,9 @@ impl Worker {
             self.registry
                 .on_vectors_written(&def.label, property, upserts)
                 .map_err(refused)?;
-            // Of a label the node does not carry yet no write is refused: the
-            // change that would have it carry the label is, and the index
+            // A write is held to a change from its publication on. One stored
+            // before is folded here when the pass preparing the index has met
+            // its vector already: the change is refused by it, and the index
             // stays as it is for the facts in force.
             if let Err(e) = self
                 .registry
@@ -881,7 +880,9 @@ impl Worker {
     /// The carriers of the label of each of `definitions`, in their order,
     /// and the certification moving them, all of one catalog state.
     fn read_catalog(&self, definitions: &[IndexDefinition]) -> Result<Catalog, FollowError> {
-        use coordinode_query::index::membership::{CatalogMembership, implied_carriers_at};
+        use coordinode_query::index::membership::{
+            CatalogMembership, implied_carriers_at, label_lookup_at,
+        };
         #[cfg(any(test, feature = "test-hooks"))]
         if hook_fails(&LOOK_FAILS) {
             return Err(FollowError::Unread("the catalog is unavailable".into()));
@@ -914,13 +915,10 @@ impl Worker {
                 &mut CatalogMembership::candidates_at(&self.engine, snapshot),
             )
             .map_err(failed)?;
-            // The label lookup keeps parts for every label a certification
-            // moves, whichever type's implication does it; one label is moved
-            // by one certification at a time.
             let operation = match candidate.as_ref().or(in_force.as_ref()) {
                 Some(moved) if candidate != in_force => {
                     if lookup.is_none() {
-                        lookup = Some(self.label_lookup_at(snapshot).map_err(failed)?);
+                        lookup = Some(label_lookup_at(&self.engine, snapshot).map_err(failed)?);
                     }
                     lookup
                         .as_ref()
@@ -932,21 +930,6 @@ impl Worker {
             carriers.push(((in_force, candidate), operation));
         }
         Ok(Catalog { through, carriers })
-    }
-
-    /// The label lookup's definition as `snapshot` has it.
-    fn label_lookup_at(
-        &self,
-        snapshot: coordinode_storage::engine::StorageSnapshot,
-    ) -> Result<Option<IndexDefinition>, coordinode_modality::StoreError> {
-        let store = LocalIndexStore::new(&self.engine);
-        // Published once under one id, which the latest state tells.
-        let Some(latest) = store.label_lookup()? else {
-            return Ok(None);
-        };
-        Ok(store
-            .definition_versioned_at(snapshot, latest.id)?
-            .map(|(lookup, _)| lookup))
     }
 
     /// Bring every index in line with the interpretations the catalog holds

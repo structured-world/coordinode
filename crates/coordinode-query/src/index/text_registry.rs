@@ -579,21 +579,24 @@ impl TextIndexRegistry {
         &self.held_changes
     }
 
-    /// The text indexes not yet answering readers of both the carriers in
-    /// force and those with every published candidate put in force, each
-    /// as `(label, property)`: `carriers` gives both for a label, read from
+    /// The text indexes a change is to be waited for that do not answer
+    /// readers of both the carriers in force and those with every published
+    /// candidate put in force yet, each as `(label, property)`: `moved` gives
+    /// both for a label the change moves and `None` for any other, read from
     /// one catalog state.
     ///
     /// # Errors
     ///
-    /// What `carriers` fails with.
+    /// What `moved` fails with.
     pub fn unprepared<E>(
         &self,
-        carriers: &mut impl FnMut(&str) -> Result<crate::index::selection::BothCarriers, E>,
+        moved: &mut impl FnMut(&str) -> Result<Option<crate::index::selection::BothCarriers>, E>,
     ) -> Result<Vec<(String, String)>, E> {
         let mut unprepared = Vec::new();
         for def in self.definitions() {
-            let (in_force, candidate) = carriers(&def.label)?;
+            let Some((in_force, candidate)) = moved(&def.label)? else {
+                continue;
+            };
             for property in &def.properties {
                 let held = self.held(&def.label, property).unwrap_or_default();
                 if !crate::index::selection::prepared(&held, &in_force, &candidate) {

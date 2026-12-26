@@ -316,17 +316,21 @@ impl Shared {
     /// them prepare each from the catalog, and every change of what one
     /// holds wakes this wait. A worker that could not read the store when it
     /// was told of the change is asked to look again from here, while this
-    /// waits for it. A vector index that cannot take a node the change
-    /// `generation` proves would bring it ends the wait at once: no other
-    /// look of its worker prepares it.
+    /// waits for it. Only the indexes of labels `generation` moves are waited
+    /// for: another change's are its own to wait for, or to be refused by.
+    ///
+    /// A vector index that cannot take a node the change would bring it ends
+    /// the wait: no other look of its worker prepares it. The vector indexes
+    /// are therefore waited for before the text ones, which refuse nothing.
     fn await_search_prepared(&self, generation: GenerationId) -> Result<SearchIndexes, String> {
-        use crate::index::membership::{CatalogMembership, implied_carriers_at};
+        use crate::index::membership::{CatalogMembership, implied_carriers_at, label_lookup_at};
         use crate::index::selection::{BothCarriers, HeldChanges};
+        use crate::index::vector_registry::Following;
         let env = self.env.as_ref();
         let engine = env.engine();
         let waits: [Option<&HeldChanges>; 2] = [
-            env.text_registry().map(|r| r.held_changes()),
             env.vector_registry().map(|r| r.held_changes().as_ref()),
+            env.text_registry().map(|r| r.held_changes()),
         ];
         loop {
             if self.stopping.load(core::sync::atomic::Ordering::Acquire) {
@@ -335,38 +339,41 @@ impl Shared {
             // Read before what the indexes hold is: a change after the read
             // ends the wait below.
             let seen = waits.map(|w| w.map(HeldChanges::seen));
-            if let Some(refused) = env.vector_registry().and_then(|r| r.refusal_of(generation)) {
-                return Ok(SearchIndexes::Refused(refused));
-            }
             // The carriers are read from the catalog alone: the types and
             // the implications, no node.
             let (snapshot, pin) = LocalSchemaStore::new(engine).pin_catalog_view();
-            let mut carriers = |label: &str| -> Result<BothCarriers, StoreError> {
-                Ok((
-                    implied_carriers_at(
-                        engine,
-                        snapshot,
-                        label,
-                        &mut CatalogMembership::at(engine, snapshot),
-                    )?,
+            let lookup = label_lookup_at(engine, snapshot).map_err(text)?;
+            let mut moved = |label: &str| -> Result<Option<BothCarriers>, StoreError> {
+                let mut in_force = CatalogMembership::at(engine, snapshot);
+                let Some(id) = in_force.label_id(label)? else {
+                    return Ok(None);
+                };
+                if lookup.as_ref().and_then(|l| l.proposed_operation(id)) != Some(generation) {
+                    return Ok(None);
+                }
+                Ok(Some((
+                    implied_carriers_at(engine, snapshot, label, &mut in_force)?,
                     implied_carriers_at(
                         engine,
                         snapshot,
                         label,
                         &mut CatalogMembership::candidates_at(engine, snapshot),
                     )?,
-                ))
+                )))
             };
-            let unprepared = [
-                match env.text_registry() {
-                    Some(r) => r.unprepared(&mut carriers).map_err(text)?,
-                    None => Vec::new(),
+            let vectors = match env.vector_registry() {
+                Some(r) => match r.following(generation, &mut moved).map_err(text)? {
+                    Following::Refused(refused) => return Ok(SearchIndexes::Refused(refused)),
+                    Following::Unprepared(indexes) => indexes,
+                    Following::Prepared => Vec::new(),
                 },
-                match env.vector_registry() {
-                    Some(r) => r.unprepared(&mut carriers).map_err(text)?,
-                    None => Vec::new(),
-                },
-            ];
+                None => Vec::new(),
+            };
+            let texts = match env.text_registry() {
+                Some(r) => r.unprepared(&mut moved).map_err(text)?,
+                None => Vec::new(),
+            };
+            let unprepared = [vectors, texts];
             // The view is not held through the wait below.
             drop(pin);
             let Some(at) = unprepared.iter().position(|u| !u.is_empty()) else {

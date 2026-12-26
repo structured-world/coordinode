@@ -6,7 +6,10 @@
 use coordinode_core::graph::node::NodeRecord;
 use coordinode_core::schema::label_id::LabelId;
 use coordinode_core::schema::labels::{ImpliedCache, LabelFacts, Membership};
-use coordinode_modality::{LocalSchemaStore, SchemaStore as _, StoreError};
+use coordinode_modality::{
+    IndexDefinition, IndexStore as _, LocalIndexStore, LocalSchemaStore, SchemaStore as _,
+    StoreError,
+};
 use coordinode_storage::engine::StorageSnapshot;
 use coordinode_storage::engine::core::StorageEngine;
 
@@ -125,6 +128,28 @@ pub fn implied_carriers_at(
         }
     }
     Ok(Some(LabelCarriers { label, implying }))
+}
+
+/// The label lookup's definition as `snapshot` has it. It keeps parts for
+/// every label a certification moves, whichever type's implication does it,
+/// and one certification at a time moves a label: which one, its
+/// [`IndexDefinition::proposed_operation`] tells.
+///
+/// # Errors
+///
+/// A storage or decode failure; the snapshot is no longer retained.
+pub fn label_lookup_at(
+    engine: &StorageEngine,
+    snapshot: StorageSnapshot,
+) -> Result<Option<IndexDefinition>, StoreError> {
+    let store = LocalIndexStore::new(engine);
+    // Published once under one id, which the latest state tells.
+    let Some(latest) = store.label_lookup()? else {
+        return Ok(None);
+    };
+    Ok(store
+        .definition_versioned_at(snapshot, latest.id)?
+        .map(|(lookup, _)| lookup))
 }
 
 /// [`implied_carriers_at`] in the latest catalog, held readable for the read.

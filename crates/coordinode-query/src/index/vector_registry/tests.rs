@@ -757,9 +757,12 @@ fn answered(reg: &VectorIndexRegistry, reader: Reader<'_>, k: usize) -> Option<V
 
 /// What an index refused of a change is told to the certification proving
 /// that change and to no other: not to a later one of the same carriers, nor
-/// from a pass of a record that moved on, and it is gone once the change is
-/// settled. Until then the index counts as unprepared, the first refusal
-/// standing.
+/// from a pass of a record that moved on, nor to a change moving other
+/// labels, and it is gone once the change is settled. The first refusal
+/// stands. Being prepared belongs to the certification the same way: what
+/// the index kept for an earlier one of the same carriers does not answer for
+/// a later one before the index has followed that. Before, it did, and a node
+/// written between the two went unnoticed.
 #[test]
 fn a_refusal_belongs_to_the_certification_it_was_met_under() {
     use coordinode_core::schema::label_id::LabelId;
@@ -791,14 +794,39 @@ fn a_refusal_belongs_to_the_certification_it_was_met_under() {
         .expect("begun at its revision")
     };
 
+    // The certification `operation` as it moves the index's label.
+    let following = |operation| {
+        reg.following(operation, &mut |label: &str| {
+            assert_eq!(label, "Doc");
+            Ok::<_, core::convert::Infallible>(Some((base.clone(), candidate.clone())))
+        })
+        .expect("the carriers are at hand")
+    };
+    let unprepared = || Following::Unprepared(vec![("Doc".into(), "embedding".into())]);
+    let refused = |id| {
+        Following::Refused(RefusedChange {
+            label: "Doc".into(),
+            property: "embedding".into(),
+            refused: of_node(id),
+        })
+    };
+
+    assert_eq!(following(earlier), unprepared(), "not followed yet");
     let first = begin(earlier);
+    assert_eq!(following(earlier), unprepared(), "being prepared");
     assert!(reg.finish_change(key, first));
-    assert_eq!(reg.refusal_of(earlier), None, "nothing refused yet");
+    assert_eq!(following(earlier), Following::Prepared);
+    assert_eq!(following(later), unprepared(), "prepared for another");
     assert!(reg.refuse_change(key, first, of_node(10)));
     assert!(reg.refuse_change(key, first, of_node(11)));
-    let refused = reg.refusal_of(earlier).expect("refused");
-    assert_eq!(refused.refused, of_node(10), "the first stands");
-    assert_eq!(reg.refusal_of(later), None, "it is not another's");
+    assert_eq!(following(earlier), refused(10), "the first stands");
+    assert_eq!(following(later), unprepared(), "it is not another's");
+    let elsewhere = reg
+        .following(earlier, &mut |_: &str| {
+            Ok::<_, core::convert::Infallible>(None)
+        })
+        .expect("no carriers to read");
+    assert_eq!(elsewhere, Following::Prepared, "a change of other labels");
     assert_eq!(
         reg.held("Doc", "embedding").expect("recorded").candidate,
         Some((candidate.clone(), false)),
@@ -807,13 +835,15 @@ fn a_refusal_belongs_to_the_certification_it_was_met_under() {
 
     // The same carriers proposed again.
     let second = begin(later);
-    assert_eq!(reg.refusal_of(earlier), None);
+    assert_eq!(following(earlier), unprepared(), "no longer followed");
     assert!(!reg.refuse_change(key, first, of_node(10)), "a late one");
-    assert_eq!(reg.refusal_of(later), None, "refuses nothing");
+    assert!(!reg.finish_change(key, first), "a late one");
+    assert_eq!(following(later), unprepared(), "neither says anything");
 
     assert!(reg.refuse_change(key, second, of_node(12)));
+    assert_eq!(following(later), refused(12));
     assert!(reg.settle_change(key, second, Scope::Gained, base.clone()));
-    assert_eq!(reg.refusal_of(later), None, "gone with the change");
+    assert_eq!(following(later), unprepared(), "gone with the change");
     let (_, settled) = reg.held_at("Doc", "embedding").expect("recorded");
     assert!(
         !reg.refuse_change(key, settled, of_node(12)),

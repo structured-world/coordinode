@@ -18,7 +18,7 @@ use rustc_hash::FxHashMap;
 
 use super::{VectorIndexKey, VectorIndexRegistry};
 use crate::index::membership::LabelCarriers;
-use crate::index::selection::{Answer, BothCarriers, Held, answer};
+use crate::index::selection::{Answer, BothCarriers, Held, answer, prepared};
 
 /// The interpretations an index holds of its label and the members only one
 /// of them carries.
@@ -56,6 +56,17 @@ pub struct RefusedChange {
     pub property: String,
     /// The node and what is wrong with its vector.
     pub refused: AdmissionError,
+}
+
+/// How far the vector indexes are with the change a certification proves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Following {
+    /// Each answers readers of the facts in force and of the candidates.
+    Prepared,
+    /// These, as `(label, property)`, do not yet, and none refused it.
+    Unprepared(Vec<(String, String)>),
+    /// This one cannot take a node the change would bring it.
+    Refused(RefusedChange),
 }
 
 impl core::fmt::Display for RefusedChange {
@@ -99,31 +110,55 @@ impl VectorIndexRegistry {
         &self.held_changes
     }
 
-    /// The vector indexes with a record not yet answering readers of both
-    /// the carriers in force and those with every published candidate put
-    /// in force, each as `(label, property)`: `carriers` gives both for a
-    /// label, read from one catalog state. An index without a record is
-    /// filled by its own build, which reads the catalog as it then stands.
+    /// How far the vector indexes are with the change the certification
+    /// `operation` proves: `moved` gives, for a label it moves, the carriers
+    /// in force and those with every published candidate put in force, and
+    /// `None` for any other label, read from one catalog state.
+    ///
+    /// An index is judged by one state of its record. What it kept for an
+    /// earlier certification of the same carriers does not count: nodes may
+    /// have been written since that this one has to answer for. An index
+    /// without a record is filled by its own build, which reads the catalog
+    /// as it then stands.
     ///
     /// # Errors
     ///
-    /// What `carriers` fails with.
-    pub fn unprepared<E>(
+    /// What `moved` fails with.
+    pub fn following<E>(
         &self,
-        carriers: &mut impl FnMut(&str) -> Result<crate::index::selection::BothCarriers, E>,
-    ) -> Result<Vec<(String, String)>, E> {
+        operation: GenerationId,
+        moved: &mut impl FnMut(&str) -> Result<Option<BothCarriers>, E>,
+    ) -> Result<Following, E> {
         let mut unprepared = Vec::new();
         for def in self.all_definitions() {
             let property = def.property();
-            let Some(held) = self.held(&def.label, property) else {
+            // The catalog is read with no record locked.
+            let Some((in_force, candidate)) = moved(&def.label)? else {
                 continue;
             };
-            let (in_force, candidate) = carriers(&def.label)?;
-            if !crate::index::selection::prepared(&held, &in_force, &candidate) {
+            let selections = self.selections.read().unwrap_or_else(|e| e.into_inner());
+            let Some(selection) = selections.get(&(def.label.clone(), property.to_string())) else {
+                continue;
+            };
+            let certified = selection.certified.filter(|c| c.operation == operation);
+            if let Some(refused) = certified.and_then(|c| c.refused) {
+                return Ok(Following::Refused(RefusedChange {
+                    label: def.label.clone(),
+                    property: property.to_string(),
+                    refused,
+                }));
+            }
+            let prepared = in_force == candidate
+                || (certified.is_some() && prepared(&selection.held, &in_force, &candidate));
+            if !prepared {
                 unprepared.push((def.label.clone(), property.to_string()));
             }
         }
-        Ok(unprepared)
+        Ok(if unprepared.is_empty() {
+            Following::Prepared
+        } else {
+            Following::Unprepared(unprepared)
+        })
     }
 
     /// The interpretations the index of `(label, property)` holds; `None`
@@ -285,26 +320,6 @@ impl VectorIndexRegistry {
         drop(selections);
         self.held_changes.changed();
         true
-    }
-
-    /// An index that refused the change the certification `operation`
-    /// proves, if one did.
-    pub fn refusal_of(&self, operation: GenerationId) -> Option<RefusedChange> {
-        self.selections
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .find_map(|((label, property), selection)| {
-                let refused = selection
-                    .certified
-                    .filter(|c| c.operation == operation)?
-                    .refused?;
-                Some(RefusedChange {
-                    label: label.clone(),
-                    property: property.clone(),
-                    refused,
-                })
-            })
     }
 
     /// Record which interpretation alone carries member `id` of the index of
