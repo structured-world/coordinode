@@ -898,6 +898,16 @@ fn writers_racing_for_a_value_of_a_suspect_unique_index_leave_one_holder() {
         let [committed] = committed[..] else {
             panic!("round {round}: exactly one writer commits {email}: {outcomes:?}");
         };
+        assert!(
+            outcomes.iter().filter_map(|o| o.as_ref().err()).all(|e| {
+                matches!(
+                    e,
+                    DatabaseError::UniqueViolation { .. }
+                        | DatabaseError::TransactionConflict { .. }
+                )
+            }),
+            "round {round}: the other is refused over the value {email}: {outcomes:?}"
+        );
         // Records alone and records of the label, in views holding the commit:
         // a node missing from the second only has lost its label's posting.
         let records = ids(&read_after(
