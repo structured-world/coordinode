@@ -1588,6 +1588,18 @@ impl<'a> Transaction<'a> {
         (self.read_ts.as_raw(), self.tables.created_here(table))
     }
 
+    /// The stamp of the tree this transaction created for `table` declared as
+    /// `label`, for [`StorageEngine::columnar_for_each`] to read whole; `None`
+    /// for a table others may write to.
+    #[cfg(feature = "columnar")]
+    pub fn private_table_tree(
+        &self,
+        table: &str,
+        label: coordinode_core::schema::label_id::LabelId,
+    ) -> Option<lsm_tree::SeqNo> {
+        self.tables.private(table, label)
+    }
+
     /// Whether this transaction creates or drops `STORAGE COLUMNAR` tables.
     fn changes_tables(&self) -> bool {
         #[cfg(feature = "columnar")]

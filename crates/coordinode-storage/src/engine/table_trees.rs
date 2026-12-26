@@ -114,6 +114,18 @@ impl TableTrees {
         self.own(table).map(|created| created.stamp)
     }
 
+    /// The stamp of the tree the transaction created for `table` declared as
+    /// `label`, while nobody else can reach it: until the commit is handed
+    /// over every row in it is this transaction's.
+    pub(crate) fn private(&self, table: &str, label: LabelId) -> Option<u64> {
+        if self.settled {
+            return None;
+        }
+        self.own(table)
+            .filter(|created| created.label == label)
+            .map(|created| created.stamp)
+    }
+
     /// Create the tree of `table`, the transaction's own until it commits.
     /// `staged` holds the transaction's declaration of it.
     pub(crate) fn create(

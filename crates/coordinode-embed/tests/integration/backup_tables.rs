@@ -60,8 +60,13 @@ fn run(db: &Database, query: &str) -> Result<(), coordinode_embed::DatabaseError
 
 /// The tables the catalog of the database at `dir` declares and the table
 /// trees it holds agree: no table without its tree, no tree without its
-/// table. Returns the rows of `table`, none when it is not there.
+/// table. Returns how many rows `table` has, none when it is not there.
 fn open_consistent(dir: &Path, table: &str) -> usize {
+    rows_held(dir, table).len()
+}
+
+/// The ids of the rows of `table`, with the check of [`open_consistent`].
+fn rows_held(dir: &Path, table: &str) -> Vec<i64> {
     let mut db = Database::open(dir).expect("the backup opens");
     let declared = db
         .label_schemas()
@@ -75,11 +80,11 @@ fn open_consistent(dir: &Path, table: &str) -> usize {
         "the backup holds {table} declared {declared}, its tree {tree}"
     );
     if !declared {
-        return 0;
+        return Vec::new();
     }
-    db.execute_cypher(&format!("MATCH (t:{table}) RETURN t.id AS id"))
-        .expect("read the table")
-        .len()
+    ids(&db
+        .execute_cypher(&format!("MATCH (t:{table}) RETURN t.id AS id"))
+        .expect("read the table"))
 }
 
 /// Take a backup of `db` into `target` on its own thread once `started`
@@ -417,12 +422,50 @@ fn ids(rows: &[coordinode_query::executor::row::Row]) -> Vec<i64> {
     ids
 }
 
+/// While a transaction has a table replaced, another writes to the one it
+/// replaces. Each reads its own rows alone, and a rollback leaves the old
+/// table with every row written to it.
+/// Bug prevented: the rows a transaction reads back from a table it made
+/// bring in those another wrote under the same name.
+#[test]
+fn a_replaced_table_and_the_one_in_force_keep_their_rows_apart() {
+    const CREATE: &str = "CREATE TABLE Trade (id BIGINT PRIMARY KEY, qty INT) STORAGE COLUMNAR";
+    const READ: &str = "MATCH (t:Trade) RETURN t.id AS id";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(dir.path()).expect("open");
+    run(&db, CREATE).expect("create");
+    run(&db, "CREATE (:Trade {id: 1, qty: 10})").expect("row");
+
+    let txn = db.begin_transaction().expect("begin");
+    for statement in [
+        "DROP TABLE Trade",
+        CREATE,
+        "CREATE (:Trade {id: 3, qty: 30})",
+    ] {
+        db.execute_in_transaction(txn, statement, None)
+            .expect(statement);
+    }
+    run(&db, "CREATE (:Trade {id: 9, qty: 90})").expect("another's row");
+    let own = db
+        .execute_in_transaction(txn, READ, None)
+        .expect("own read");
+    let others = || {
+        db.execute_cypher_shared(READ, None, None, None, None)
+            .expect("read")
+            .rows
+    };
+    assert_eq!(ids(&own), [3], "the transaction's own table");
+    assert_eq!(ids(&others()), [1, 9], "the table in force");
+    db.rollback_transaction(txn).expect("rollback");
+    assert_eq!(ids(&others()), [1, 9], "after the rollback");
+}
+
 /// A transaction drops a table and creates another of the name, twice over,
 /// and writes a row to the last. It reads its own row alone; everyone else
 /// reads the old table until it commits. Rolled back, the old table is there
 /// with its row, committed, the new one with its own, on a store with a
 /// journal and one without, before and after a reopen, and either way a
-/// backup is taken.
+/// backup taken holds that row.
 /// Bug prevented: the old tree went with the drop and a rollback found the
 /// table empty, or the new table opened the old one's tree.
 #[test]
@@ -478,7 +521,7 @@ fn a_table_is_dropped_and_created_again_in_one_transaction() {
             assert_eq!(read(&db), left, "{case}");
             let target = backups.path().join("b");
             db.physical_backup(&target).expect("backup");
-            assert_eq!(open_consistent(&target, "Trade"), 1, "{case}: the backup");
+            assert_eq!(rows_held(&target, "Trade"), left, "{case}: the backup");
             drop(db);
 
             let db = open();

@@ -658,12 +658,12 @@ impl ColumnarTableRegistry {
         self.lock().id_of(name, label)
     }
 
-    /// The tree of the table `name` declared as `label`; `None` when it has
-    /// none here.
-    pub(crate) fn get_declared(&self, name: &str, label: LabelId) -> Option<AnyTree> {
+    /// The tree of the table `name` declared as `label`, with the stamp of its
+    /// creation; `None` when it has none here.
+    pub(crate) fn get_declared(&self, name: &str, label: LabelId) -> Option<(AnyTree, u64)> {
         let tables = self.lock();
         let entry = tables.live.get(&*tables.id_of(name, label))?;
-        Some(entry.tree.clone())
+        Some((entry.tree.clone(), entry.created_at))
     }
 
     /// The id of the tree of the table `name` declared as `label`, with its

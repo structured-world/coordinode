@@ -2777,6 +2777,12 @@ impl StorageEngine {
     /// beyond a batch. Each batch's rows are charged to `budget` while they are visited, and
     /// each row counts one unit of its work.
     ///
+    /// `private` is the stamp of the tree the reader's own transaction created
+    /// for the table
+    /// ([`Transaction::private_table_tree`](crate::engine::transaction::Transaction::private_table_tree)).
+    /// That very tree is read whole: its rows are newer than `snapshot`, and
+    /// all of them the reader's own. Any other is read at `snapshot`.
+    ///
     /// # Errors
     ///
     /// A block read or decode failure, the budget's refusal, or the first
@@ -2786,6 +2792,7 @@ impl StorageEngine {
         &self,
         (table, label): (&str, coordinode_core::schema::label_id::LabelId),
         snapshot: lsm_tree::SeqNo,
+        private: Option<lsm_tree::SeqNo>,
         budget: &coordinode_core::budget::QueryBudget,
         mut visit: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
     ) -> Result<(), E>
@@ -2794,8 +2801,13 @@ impl StorageEngine {
     {
         use lsm_tree::table::columnar::{COL_SEQNO, COL_USER_KEY, COL_VALUE, COL_VALUE_TYPE};
 
-        let Some(tree) = self.columnar()?.get_declared(table, label) else {
+        let Some((tree, created_at)) = self.columnar()?.get_declared(table, label) else {
             return Ok(());
+        };
+        let snapshot = if private == Some(created_at) {
+            lsm_tree::SeqNo::MAX
+        } else {
+            snapshot
         };
         for batch in tree
             .columnar_scan(

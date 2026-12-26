@@ -4769,8 +4769,9 @@ impl<'a> ExecutionContext<'a> {
     /// Columnar tables live outside the Partition-based transaction, so the
     /// write goes straight to the table's columnar tree at a fresh oracle
     /// timestamp (the engine reconstructs rows from columnar blocks on read).
-    /// Visible to subsequent statements (read-committed across statements), not
-    /// snapshot-isolated within an open transaction. The write is journalled to
+    /// Visible to whoever reads at a later snapshot, committed or not; the
+    /// transaction itself reads it back only from a table it created
+    /// ([`Transaction::private_table_tree`]). The write is journalled to
     /// the retained oplog at its commit_ts before it touches the tree, so an
     /// un-flushed row is replayed on the next open (crash recovery); without
     /// a journal the statement's end flushes the table. The transaction
@@ -9066,6 +9067,7 @@ fn execute_node_scan(
         ctx.engine.columnar_for_each(
             (&table, label),
             ctx.mvcc_read_ts.as_raw(),
+            ctx.txn.private_table_tree(&table, label),
             &budget,
             |key, value| fold.row(key, value, &env),
         )?;
