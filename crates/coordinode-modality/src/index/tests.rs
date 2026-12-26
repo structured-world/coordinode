@@ -1266,6 +1266,84 @@ fn a_label_change_keeps_only_its_difference_apart() {
     );
 }
 
+/// Merging the scopes of a label counts each posting it reads as work of the
+/// query, those a resumed scope reads again included, and a query cancelled
+/// while it reads one merged page gets nothing of the next.
+#[test]
+fn a_merge_of_label_scopes_works_within_the_query_budget() {
+    use coordinode_core::budget::{BudgetStop, CancelFlag};
+    use core::ops::ControlFlow;
+    let fx = open_engine();
+    let engine = &fx.engine;
+    let oracle = TimestampOracle::resume_from(Timestamp::from_raw(1));
+    let store = LocalIndexStore::new(engine);
+    let thing = coordinode_core::schema::label_id::LabelId::new(10).expect("nonzero");
+    let mut lookup =
+        IndexDescriptor::label_lookup().bind(IndexId::from_raw(1), GenerationId::from_raw(4));
+    lookup.propose_parts(
+        thing,
+        GenerationId::from_raw(20),
+        GenerationId::from_raw(21),
+        GenerationId::from_raw(22),
+    );
+    // Nodes 1..=2000 carry the label: the odd ones in the retired part, the
+    // even ones in the lookup's own scope, a thousand each.
+    let labels = [thing];
+    let mut t = Transaction::begin(engine, Some(&oracle), oracle.next());
+    for n in 1..=2000 {
+        let held = if n % 2 == 1 {
+            both(&labels, &[])
+        } else {
+            settled(&labels)
+        };
+        store
+            .stage_label_postings_txn(&mut t, &lookup, 0, id(n), settled(&[]), held)
+            .unwrap();
+    }
+    commit(&mut t).unwrap();
+
+    let t = Transaction::begin(engine, Some(&oracle), oracle.next());
+    let read = |budget: &coordinode_core::budget::QueryBudget, first: &mut dyn FnMut()| {
+        let mut nodes = Vec::new();
+        let ended = store.label_members(
+            &t,
+            LabelScope {
+                lookup: &lookup,
+                shard: 0,
+                label: thing,
+                interpretation: Interpretation::InForce,
+            },
+            None,
+            budget,
+            |node| {
+                if nodes.is_empty() {
+                    first();
+                }
+                nodes.push(node.as_raw());
+                Ok::<_, StoreError>(ControlFlow::Continue(()))
+            },
+        );
+        (nodes, ended)
+    };
+
+    let whole = budget();
+    let (nodes, ended) = read(&whole, &mut || {});
+    ended.unwrap();
+    assert_eq!(nodes, (1..=2000).collect::<Vec<_>>());
+    // Of two full pages one ends a node past the other, and that node is
+    // read again: once in each of the three rounds that read two.
+    assert_eq!(whole.work_done(), 2003);
+
+    let cancel = CancelFlag::new();
+    let cancelled = budget().with_cancel(cancel.clone());
+    let (nodes, ended) = read(&cancelled, &mut || cancel.cancel());
+    assert!(
+        matches!(ended, Err(StoreError::Budget(BudgetStop::Cancelled))),
+        "{ended:?}"
+    );
+    assert_eq!(nodes, (1..=511).collect::<Vec<_>>(), "the page being read");
+}
+
 /// A fold moving a gained posting into the lookup's own scope races a writer
 /// that takes the node out of the label after the change was put in force.
 /// The writer clears the posting from every scope of the label, so both
