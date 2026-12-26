@@ -551,7 +551,38 @@ fn a_tree_left_after_a_committed_drop_is_removed_at_the_next_open() {
         "DROP TABLE Trade",
         "CREATE TABLE Trade (id BIGINT PRIMARY KEY)",
     ];
-    for (statements, rows) in [(&replaced[..1], 0), (replaced, 1), (&row_table[..], 0)] {
+    // The rows of the table, whatever tree they come from: the old one's row
+    // has another id and quantity than the replacement's.
+    let rows_of = |db: &Database| {
+        let rows = db
+            .execute_cypher_shared(
+                "MATCH (t:Trade) RETURN t.id AS id, t.qty AS qty",
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("read the table")
+            .rows;
+        let int = |row: &coordinode_query::executor::row::Row, name| match row.get(name) {
+            Some(coordinode_core::graph::types::Value::Int(value)) => *value,
+            other => panic!("{name}: {other:?}"),
+        };
+        rows.iter()
+            .map(|row| (int(row, "id"), int(row, "qty")))
+            .collect::<Vec<_>>()
+    };
+    let columnar = |db: &Database| {
+        let schemas = db.label_schemas().expect("catalog");
+        schemas
+            .iter()
+            .any(|schema| schema.name == "Trade" && schema.is_columnar())
+    };
+    for (statements, rows) in [
+        (&replaced[..1], &[][..]),
+        (replaced, &[(2, 20)][..]),
+        (&row_table[..], &[][..]),
+    ] {
         for journalled in [false, true] {
             let case = format!("{} statements, journalled {journalled}", statements.len());
             let dir = tempfile::tempdir().expect("tempdir");
@@ -588,11 +619,17 @@ fn a_tree_left_after_a_committed_drop_is_removed_at_the_next_open() {
             copy_files(&kept, &tree);
 
             let db = open();
+            // The commit is there after the reopen: what is left is only the
+            // tree.
+            assert_eq!(columnar(&db), !rows.is_empty(), "{case}: the catalog");
+            assert_eq!(rows_of(&db), rows, "{case}: reopened");
             assert!(!tree.exists(), "{case}: the open removed it");
             let target = copies.path().join("backup");
             db.physical_backup(&target).expect(&case);
             drop(db);
-            assert_eq!(open_consistent(&target, "Trade"), rows, "{case}");
+            assert_eq!(open_consistent(&target, "Trade"), rows.len(), "{case}");
+            let copy = Database::open(&target).expect("the backup opens");
+            assert_eq!(rows_of(&copy), rows, "{case}: the backup");
         }
     }
 }
