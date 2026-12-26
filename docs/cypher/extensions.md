@@ -53,7 +53,7 @@ DROP VECTOR INDEX product_embedding
 | `m` | 16 | Bi-directional links per HNSW node |
 | `ef_construction` | 200 | Dynamic list size during build |
 | `metric` | `"cosine"` | Distance metric: `cosine`, `euclidean`, `dot` |
-| `dimensions` | — | Vector dimensionality: every vector the index takes has it. Without it, the first vector indexed fixes it |
+| `dimensions` | — | Vector dimensionality: every vector the index takes has it. Without it, the first vector indexed fixes it, and a transaction bringing the first ones is refused when they differ |
 | `quantization` | `"none"` | In-RAM codec: `none`, `sq8`, `rabitq`, `rabitq-2bit`, `rabitq-3bit`, `rabitq-4bit` |
 | `ef_search` | 200 | Dynamic candidate-list size during search. Raise for higher recall (especially with low-bit quantization or sparsely connected data) at a latency cost |
 | `rerank_candidates` | 100 | Approximate candidates re-scored exactly (binary64 over the stored values) before returning the top-k |

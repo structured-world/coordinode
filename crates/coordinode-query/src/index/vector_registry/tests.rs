@@ -863,11 +863,7 @@ fn admission_checks_the_declared_dimension_and_the_metric() {
     use coordinode_vector::hnsw::VectorDomainError;
     let reg = VectorIndexRegistry::new();
     reg.register(hnsw(1, "emb", "Doc", "embedding"));
-    let node = NodeId::from_raw(9);
-    let check = |v: &[f32]| {
-        reg.check_admission("Doc", "embedding", node, v)
-            .map_err(|e| e.error)
-    };
+    let check = |v: &[f32]| CommittedVectors::new(&reg).check("Doc", "embedding", v);
 
     assert_eq!(
         check(&[1.0, 0.0]),
@@ -892,7 +888,55 @@ fn admission_checks_the_declared_dimension_and_the_metric() {
         0
     );
     // No index, nothing to check.
-    assert!(reg.check_admission("Doc", "other", node, &[0.0]).is_ok());
+    assert_eq!(
+        CommittedVectors::new(&reg).check("Doc", "other", &[0.0]),
+        Ok(())
+    );
+}
+
+/// The vectors of one commit fix the dimension of an index that has none
+/// among themselves, each index its own: the first binds the others, also
+/// once another commit has given the index another dimension meanwhile. What
+/// one commit was held to is nothing to the next.
+#[test]
+fn the_first_vector_of_a_commit_binds_the_others() {
+    use coordinode_vector::hnsw::VectorDomainError;
+    let undeclared = |id, name, property| {
+        let mut def = hnsw(id, name, "Doc", property);
+        if let Some(config) = def.vector_config.as_mut() {
+            config.dimensions = 0;
+        }
+        def
+    };
+    let reg = VectorIndexRegistry::new();
+    reg.register(undeclared(1, "emb", "embedding"));
+    reg.register(undeclared(2, "title", "title"));
+    let mismatch = |left, right| Err(VectorDomainError::DimensionMismatch { left, right });
+
+    let mut commit = CommittedVectors::new(&reg);
+    assert_eq!(commit.check("Doc", "embedding", &[1.0, 0.0]), Ok(()));
+    assert_eq!(commit.check("Doc", "title", &[1.0, 0.0, 0.0]), Ok(()));
+    assert_eq!(commit.check("Doc", "embedding", &[0.0, 1.0]), Ok(()));
+    assert_eq!(
+        commit.check("Doc", "embedding", &[1.0, 0.0, 0.0]),
+        mismatch(3, 2)
+    );
+    assert_eq!(
+        CommittedVectors::new(&reg).check("Doc", "embedding", &[1.0, 0.0, 0.0]),
+        Ok(()),
+        "no vector of another commit was indexed"
+    );
+
+    reg.on_vector_written("Doc", NodeId::from_raw(1), "embedding", &[1.0, 0.0, 0.0])
+        .expect("the index has no dimension yet");
+    assert_eq!(
+        commit.check("Doc", "embedding", &[0.0, 1.0]),
+        mismatch(2, 3)
+    );
+    assert_eq!(
+        commit.check("Doc", "embedding", &[0.0, 1.0, 0.0]),
+        mismatch(3, 2)
+    );
 }
 
 /// A write of an unevaluable vector inserts nothing, through the single and

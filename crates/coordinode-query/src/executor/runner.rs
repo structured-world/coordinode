@@ -42,6 +42,7 @@ use coordinode_storage::engine::transaction::Transaction;
 use super::eval::{EvalError, eval_binary_op, eval_unary_op, is_truthy};
 use super::eval_neutral::{eval_neutral, eval_neutral_in};
 use super::row::Row;
+use crate::index::vector_registry::CommittedVectors;
 use crate::index::{IndexDelta, IndexState, OnlineDuringBuild};
 use crate::plan::ViolationMode;
 use crate::plan::{Direction, LengthBound};
@@ -748,8 +749,9 @@ fn constraint_violation(
 /// of that label, as the transaction leaves it: its buffered record with its
 /// pending document deltas applied. Called once, right before the commit, so
 /// a node built up over several writes or statements is judged as it lands,
-/// never mid-way. Reading each label's schema binds the commit to the
-/// revision checked against.
+/// never mid-way. The nodes are judged together where the first vectors of an
+/// index are to fix its dimension. Reading each label's schema binds the
+/// commit to the revision checked against.
 ///
 /// # Errors
 ///
@@ -769,6 +771,7 @@ pub fn check_post_state(
     }
     keys.sort_unstable();
     keys.dedup();
+    let mut vectors = vectors.map(CommittedVectors::new);
     let store = LocalSchemaStore::new(engine);
     let mut catalog = LabelCatalog::default();
     let node_of = |key: &[u8]| {
@@ -788,7 +791,7 @@ pub fn check_post_state(
             bound_membership(catalog.view.implied(), &record)
                 .iter()
                 .collect();
-        if let Some(vectors) = vectors {
+        if let Some(vectors) = &mut vectors {
             check_vectors(vectors, &carried, &catalog.view, &record, interner, || {
                 node_of(&key)
             })?;
@@ -814,7 +817,7 @@ pub fn check_post_state(
         // While a change of what a label implies is proved, the node is held
         // to the vector indexes of the labels it would come to carry as well.
         // The explicit constraints of those are the commit's to check.
-        if moves && let Some(vectors) = vectors {
+        if moves && let Some(vectors) = &mut vectors {
             let gained = catalog.gained(
                 &mut TxnReads { store: &store, txn },
                 &record.labels,
@@ -1076,7 +1079,7 @@ pub struct StoredLabels {
 /// carries, each named in `view`. `node` names the node, read only on a
 /// refusal.
 fn check_vectors(
-    vectors: &crate::index::VectorIndexRegistry,
+    vectors: &mut CommittedVectors<'_>,
     carried: &[LabelId],
     view: &coordinode_core::schema::labels::LabelView,
     record: &NodeRecord,
@@ -1084,7 +1087,7 @@ fn check_vectors(
     node: impl Fn() -> Result<NodeId, ExecutionError>,
 ) -> Result<(), ExecutionError> {
     for label in carried.iter().filter_map(|l| view.name(*l)) {
-        if vectors.indexes_label(label) {
+        if vectors.registry().indexes_label(label) {
             check_label_vectors(vectors, label, record, interner, &node)?;
         }
     }
@@ -1093,13 +1096,13 @@ fn check_vectors(
 
 /// [`check_vectors`] for the vector indexes of one `label`.
 fn check_label_vectors(
-    vectors: &crate::index::VectorIndexRegistry,
+    vectors: &mut CommittedVectors<'_>,
     label: &str,
     record: &NodeRecord,
     interner: &FieldInterner,
     node: &dyn Fn() -> Result<NodeId, ExecutionError>,
 ) -> Result<(), ExecutionError> {
-    for property in vectors.indexed_properties(label) {
+    for property in vectors.registry().indexed_properties(label) {
         let Some(vector) = interner
             .lookup(&property)
             .and_then(|field| record.props.get(&field))
@@ -1107,15 +1110,12 @@ fn check_label_vectors(
         else {
             continue;
         };
-        // The id only names the node in a refusal; the check never reads it.
-        if let Err(refused) =
-            vectors.check_admission(label, &property, NodeId::from_raw(0), &vector)
-        {
+        if let Err(error) = vectors.check(label, &property, &vector) {
             return Err(ExecutionError::VectorRefused {
                 label: label.to_string(),
                 property,
                 element_id: node()?.to_element_id(),
-                error: refused.error,
+                error,
             });
         }
     }
@@ -4825,9 +4825,14 @@ impl<'a> ExecutionContext<'a> {
     ) -> Result<(), ExecutionError> {
         self.bind_membership(&record.labels)?;
         let carried = self.carried_labels(&record.labels)?;
-        if let Some(vectors) = &self.vector_indexes {
+        // A commit of its own: this one node's.
+        let mut vectors = self
+            .vector_indexes
+            .as_ref()
+            .map(|v| CommittedVectors::new(v.registry));
+        if let Some(vectors) = &mut vectors {
             check_vectors(
-                vectors.registry,
+                vectors,
                 &carried,
                 &self.labels,
                 record,
@@ -4849,9 +4854,9 @@ impl<'a> ExecutionContext<'a> {
             })
         {
             let gained = self.labels_gained_by_candidates(&record.labels)?;
-            if let Some(vectors) = &self.vector_indexes {
+            if let Some(vectors) = &mut vectors {
                 check_vectors(
-                    vectors.registry,
+                    vectors,
                     &gained,
                     &self.labels,
                     record,

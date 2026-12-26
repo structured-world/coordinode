@@ -319,6 +319,70 @@ fn admit_all<'v>(
     Ok(())
 }
 
+/// The vectors one commit brings to the indexes of a registry, checked before
+/// it lands so that every vector committed is one its index takes. No index
+/// is changed.
+pub(crate) struct CommittedVectors<'r> {
+    registry: &'r VectorIndexRegistry,
+    /// The dimension of the first vector brought to each index that had none
+    /// yet, which the others of the commit are held to as well. Empty while
+    /// every index has its own.
+    first: Vec<(VectorIndexKey, usize)>,
+}
+
+impl<'r> CommittedVectors<'r> {
+    pub(crate) fn new(registry: &'r VectorIndexRegistry) -> Self {
+        Self {
+            registry,
+            first: Vec::new(),
+        }
+    }
+
+    /// The registry of the indexes checked.
+    pub(crate) fn registry(&self) -> &'r VectorIndexRegistry {
+        self.registry
+    }
+
+    /// Check that the index of `(label, property)` can take `vector` beside
+    /// those of the commit checked before. No index: nothing to check.
+    ///
+    /// # Errors
+    ///
+    /// The reason the index refuses the vector: non-finite, empty, zero under
+    /// cosine, or of another dimension than the declared or established one,
+    /// or, while there is none, than the commit's first.
+    pub(crate) fn check(
+        &mut self,
+        label: &str,
+        property: &str,
+        vector: &[f32],
+    ) -> Result<(), VectorDomainError> {
+        let Some((metric, established)) = self.registry.admits(label, property) else {
+            return Ok(());
+        };
+        coordinode_vector::metrics::exact::admit(vector, metric)?;
+        let first = self
+            .first
+            .iter()
+            .find(|((l, p), _)| l == label && p == property)
+            .map(|(_, dimension)| *dimension);
+        // Both: another commit may have fixed the index's since the first.
+        for dimension in [established, first].into_iter().flatten() {
+            if dimension != vector.len() {
+                return Err(VectorDomainError::DimensionMismatch {
+                    left: vector.len(),
+                    right: dimension,
+                });
+            }
+        }
+        if established.is_none() && first.is_none() {
+            let index = (label.to_string(), property.to_string());
+            self.first.push((index, vector.len()));
+        }
+        Ok(())
+    }
+}
+
 /// Registry of active HNSW vector indexes.
 ///
 /// Uses interior mutability (`RwLock`) so `register` / `unregister` can be
@@ -1623,49 +1687,24 @@ impl VectorIndexRegistry {
             .and_then(declared_dimension)
     }
 
-    /// Check, without changing the index, that the index of `(label,
-    /// property)` can take `vector` for `node_id`. A write is refused with
-    /// this before it commits, so every committed vector of an indexed
-    /// property is one its index takes. No index: nothing to check.
-    ///
-    /// # Errors
-    ///
-    /// The reason the index refuses the vector: non-finite, empty, zero under
-    /// cosine, or of another dimension than the declared or established one.
-    pub fn check_admission(
-        &self,
-        label: &str,
-        property: &str,
-        node_id: NodeId,
-        vector: &[f32],
-    ) -> Result<(), AdmissionError> {
+    /// What the index of `(label, property)` holds a vector to: its metric,
+    /// and its dimension once that is declared or an indexed vector fixed it.
+    /// `None` without an index.
+    fn admits(&self, label: &str, property: &str) -> Option<(VectorMetric, Option<usize>)> {
         let key = (label.to_string(), property.to_string());
         let declared = self.declared_dimension(&key);
-        let id = node_id.as_raw();
         {
             let sharded = self.sharded.read().unwrap_or_else(PoisonError::into_inner);
             if let Some(layout) = sharded.get(&key) {
-                return match layout.metric() {
-                    Some(metric) => admit_all(
-                        metric,
-                        declared.or_else(|| layout.dimension()),
-                        [(id, vector)],
-                    ),
-                    None => Ok(()),
-                };
+                return Some((layout.metric()?, declared.or_else(|| layout.dimension())));
             }
         }
-        let Some(handle) = self.get(label, property) else {
-            return Ok(());
-        };
-        let Ok(graph) = handle.read() else {
-            return Ok(());
-        };
-        admit_all(
+        let handle = self.get(label, property)?;
+        let graph = handle.read().ok()?;
+        Some((
             graph.config().metric,
             declared.or_else(|| graph.dimension()),
-            [(id, vector)],
-        )
+        ))
     }
 
     /// Insert a vector into all applicable HNSW indexes for a node.
@@ -1676,8 +1715,9 @@ impl VectorIndexRegistry {
     ///
     /// # Errors
     ///
-    /// The vector the index refuses (see [`Self::check_admission`]); the
-    /// index is unchanged.
+    /// The vector the index refuses: non-finite, empty, zero under cosine, or
+    /// of another dimension than the declared or established one; the index
+    /// is unchanged.
     pub fn on_vector_written(
         &self,
         label: &str,
