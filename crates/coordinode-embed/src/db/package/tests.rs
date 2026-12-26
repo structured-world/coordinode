@@ -1988,6 +1988,106 @@ fn a_publication_waits_for_the_fold_it_overlaps() {
     }
 }
 
+/// A type implying a label another type implies too commits at its first
+/// attempt, though the other's implication came into view between the
+/// opening of its transaction and its admission: the two share a parent and
+/// nothing else.
+/// Bug prevented: admission found the other type in the newer catalog, read
+/// it in the older view, and the commit was refused for a revision the new
+/// type does not depend on.
+#[test]
+fn a_sibling_put_in_force_beside_a_definition_does_not_refuse_it() {
+    use coordinode_core::graph::types::Value;
+    use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
+    use std::sync::mpsc::channel;
+
+    let (mut db, _dir) = open();
+    for ddl in [
+        "CREATE NODE TYPE Thing WITH (title: STRING)",
+        "CREATE NODE TYPE Task WITH (title: STRING)",
+    ] {
+        db.execute_cypher(ddl).expect(ddl);
+    }
+    // A commit held in flight across the activation of Task's implication
+    // keeps that activation out of every view opened meanwhile.
+    let engine = db.engine_shared();
+    let (admitted, admission) = channel();
+    let (end, ended) = channel::<()>();
+    let (released, release) = channel();
+    *coordinode_query::index::lifecycle::AFTER_PROOF.lock() = Some(Box::new(move || {
+        std::thread::spawn(move || {
+            let oracle = engine.oracle().expect("oracle");
+            let (_, held) = engine
+                .pending_commits()
+                .admit_allocated(|| oracle.next().as_raw(), Vec::new(), Vec::new(), None)
+                .expect("hold a commit in flight");
+            admitted.send(()).expect("the proof waits for it");
+            ended.recv().unwrap_or_default();
+            drop(held);
+            released.send(()).unwrap_or_default();
+        });
+        admission.recv().expect("the commit is admitted");
+    }));
+    put_in_force_beside(&db, "ALTER NODE TYPE Task SET IMPLIES (Thing)");
+
+    let mut errand = LabelSchema::new_node_id("Errand");
+    errand.add_property(PropertyDef::new("title", PropertyType::String));
+    errand.set_implies(vec!["Thing".into()]);
+    db.bind_declared_labels(None, std::iter::once(&errand), std::iter::empty())
+        .expect("bind");
+    let mut txn = db.begin_catalog_txn();
+    // Asked of another transaction of the same view: a read in the
+    // definition's own would be a dependency the product did not state.
+    let task = LocalSchemaStore::new(db.engine())
+        .load_label_txn(&mut db.begin_catalog_txn(), "Task")
+        .expect("read Task")
+        .expect("Task is declared");
+    assert!(
+        task.implies().is_empty() && task.candidate_changes_implies(),
+        "the definition's view holds the implication as a candidate: {task:?}"
+    );
+
+    end.send(()).expect("the commit is in flight");
+    release.recv_timeout(WAIT).expect("the commit ended");
+    assert_eq!(
+        user_named(&db, "Task").implies(),
+        ["Thing"],
+        "in force for whoever reads the catalog now"
+    );
+
+    let staged = db
+        .stage_declarations(
+            &mut txn,
+            vec![(errand, super::Existing::Refuse)],
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap_or_else(|_| panic!("the definition is not admitted"));
+    if let Err(refused) = db.finish_publication(txn, staged) {
+        panic!("the first attempt was refused: {refused:?}");
+    }
+
+    assert_eq!(user_named(&db, "Task").implies(), ["Thing"]);
+    assert_eq!(user_named(&db, "Errand").implies(), ["Thing"]);
+    for create in [
+        "CREATE (:Task {title: 't'})",
+        "CREATE (:Errand {title: 'e'})",
+    ] {
+        db.execute_cypher(create).expect(create);
+    }
+    let titles: Vec<_> = db
+        .execute_cypher("MATCH (n:Thing) RETURN n.title AS title ORDER BY title")
+        .expect("members")
+        .iter()
+        .map(|row| row.get("title").cloned())
+        .collect();
+    assert_eq!(
+        titles,
+        ["e", "t"].map(|title| Some(Value::String(title.into()))),
+        "one node of each type is carried by the label both imply"
+    );
+}
+
 /// A definition whose label is defined by another between its staging and its
 /// commit is refused as a conflict to run again; run again it is refused as
 /// already defined, and the other definition stands.
