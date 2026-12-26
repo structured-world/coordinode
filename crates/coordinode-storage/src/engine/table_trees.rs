@@ -1,0 +1,235 @@
+//! The `STORAGE COLUMNAR` table trees one transaction creates and drops,
+//! made to follow its outcome.
+//!
+//! A tree is no part of a commit: it is a directory of its own. A table's
+//! creation needs its tree before the commit, for the rows the transaction
+//! writes, so a transaction that does not commit removes the trees it made.
+//! A drop removes nothing until the commit is decided: a refused one, or a
+//! rollback, leaves the table with every row. A transaction that drops a
+//! table and creates another of the name has both trees until then, the new
+//! one under an id of its own ([`tree_id`]); others read the one the catalog
+//! declares. Trees are told apart by the stamp of their creation, so nothing
+//! here reaches a table made under the name by another transaction.
+//!
+//! A commit whose outcome is not known leaves both kinds of tree in place,
+//! as does a crash between a commit and the removal: the next creation of a
+//! table under the name removes what was left
+//! ([`ColumnarTableRegistry::create_undecided`]).
+//!
+//! [`ColumnarTableRegistry::create_undecided`]: crate::columnar::ColumnarTableRegistry::create_undecided
+
+use std::sync::Weak;
+
+use coordinode_core::schema::label_id::LabelId;
+
+use crate::columnar::{ColumnarTableRegistry, tree_id};
+use crate::engine::claims::evaluate::current_binding;
+use crate::engine::core::StorageEngine;
+use crate::engine::transaction::WriteBuffer;
+use crate::engine::tree_set::TreeSetHold;
+use crate::error::{StorageError, StorageResult};
+
+/// The identity a table or type `name` is declared under in the catalog as
+/// committed now.
+pub(crate) fn declared_label(engine: &StorageEngine, name: &str) -> StorageResult<Option<LabelId>> {
+    Ok(current_binding(engine, name, &WriteBuffer::new())?
+        .filter(|binding| binding.declared_revision() != 0)
+        .map(|binding| binding.id))
+}
+
+/// The identity `name` has in the catalog as committed now.
+pub(crate) fn live_label(engine: &StorageEngine, name: &str) -> StorageResult<Option<LabelId>> {
+    Ok(current_binding(engine, name, &WriteBuffer::new())?.and_then(|binding| binding.live_id()))
+}
+
+/// A tree a transaction created, for `table` as it declares it.
+struct Created {
+    table: String,
+    tree: String,
+    stamp: u64,
+    label: LabelId,
+}
+
+/// A table a transaction drops: its tree is removed once `label` is retired.
+struct Dropped {
+    table: String,
+    tree: String,
+    stamp: u64,
+    label: LabelId,
+}
+
+/// See the [module docs](self). Undoes what it holds when it drops
+/// undecided.
+#[derive(Default)]
+pub(crate) struct TableTrees {
+    /// Held from the first change of a tree until the last is settled or
+    /// undone, so a capture sees the trees and the catalog agree.
+    hold: Option<TreeSetHold>,
+    registry: Weak<ColumnarTableRegistry>,
+    created: Vec<Created>,
+    dropped: Vec<Dropped>,
+    /// The commit was handed over: what it created is no longer this
+    /// transaction's to remove.
+    settled: bool,
+}
+
+impl TableTrees {
+    /// The hold on the set of trees, taken with the first call.
+    pub(crate) fn hold(&mut self, engine: &StorageEngine) -> &TreeSetHold {
+        self.hold.get_or_insert_with(|| engine.hold_tree_set())
+    }
+
+    /// Neither creates nor drops a table.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.created.is_empty() && self.dropped.is_empty()
+    }
+
+    fn own(&self, table: &str) -> Option<&Created> {
+        self.created.iter().find(|created| created.table == table)
+    }
+
+    /// The stamp of the tree the transaction created for `table`.
+    pub(crate) fn created_here(&self, table: &str) -> Option<u64> {
+        self.own(table).map(|created| created.stamp)
+    }
+
+    /// Create the tree of `table`, the transaction's own until it commits.
+    /// `staged` holds the transaction's declaration of it.
+    pub(crate) fn create(
+        &mut self,
+        engine: &StorageEngine,
+        table: &str,
+        staged: &WriteBuffer,
+    ) -> StorageResult<()> {
+        self.hold(engine);
+        self.registry = engine.table_registry()?;
+        let label = current_binding(engine, table, staged)?
+            .and_then(|binding| binding.live_id())
+            .ok_or_else(|| StorageError::InvalidConfig(format!("table {table} is not declared")))?;
+        let replaces = self
+            .dropped
+            .iter()
+            .find(|dropped| dropped.table == table)
+            .map(|dropped| (dropped.tree.as_str(), dropped.label));
+        let tree = tree_id(table, label, replaces.is_some());
+        let stamp = engine.create_undecided_table(&tree, replaces)?;
+        self.created.push(Created {
+            table: table.to_owned(),
+            tree,
+            stamp,
+            label,
+        });
+        self.settled = false;
+        Ok(())
+    }
+
+    /// Drop the tree of `table`: at once when the transaction created it, a
+    /// tree nobody else has; otherwise when the commit is decided. `staged`
+    /// holds the transaction's drop of it, which names the identity the table
+    /// has in the transaction's view, whatever the name is bound to since.
+    pub(crate) fn drop_table(
+        &mut self,
+        engine: &StorageEngine,
+        table: &str,
+        staged: &WriteBuffer,
+    ) -> StorageResult<()> {
+        self.hold(engine);
+        let registry = engine.table_registry()?;
+        self.registry = registry.clone();
+        let Some(registry) = registry.upgrade() else {
+            return Ok(());
+        };
+        if let Some(own) = self.created.iter().position(|own| own.table == table) {
+            registry.drop_stamped(&self.created[own].tree, self.created[own].stamp)?;
+            self.created.swap_remove(own);
+            return Ok(());
+        }
+        let Some(label) = current_binding(engine, table, staged)?.map(|binding| binding.id) else {
+            return Ok(());
+        };
+        let tree = registry.id_of(table, label);
+        if let Some(stamp) = registry.stamp(&tree) {
+            self.dropped.push(Dropped {
+                table: table.to_owned(),
+                tree: tree.into_owned(),
+                stamp,
+                label,
+            });
+        }
+        Ok(())
+    }
+
+    /// The commit was handed over, and applied or may yet: leave each
+    /// created tree to the table the catalog now declares, and remove each
+    /// dropped one whose table it no longer does. What the catalog does not
+    /// show yet stays as it is.
+    ///
+    /// The commit stands whatever happens here: a tree that cannot be
+    /// removed is left for the next creation under its name.
+    pub(crate) fn settle(&mut self, engine: &StorageEngine) {
+        self.settled = true;
+        let Some(registry) = self.registry.upgrade() else {
+            return;
+        };
+        for created in &self.created {
+            let table = &created.table;
+            match live_label(engine, table) {
+                Ok(live) if live == Some(created.label) => {
+                    registry.decide(&created.tree, created.stamp);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%table, %error, "a created table is not confirmed");
+                }
+            }
+        }
+        // One commit retired them all, so one sync covers every tree.
+        let mut synced = false;
+        for dropped in std::mem::take(&mut self.dropped) {
+            let table = &dropped.table;
+            let removed = live_label(engine, table).and_then(|live| {
+                if live == Some(dropped.label) {
+                    return Ok(());
+                }
+                // The rows go only once a crash cannot take the drop back.
+                if !synced {
+                    engine.sync_applied()?;
+                    synced = true;
+                }
+                registry.drop_stamped(&dropped.tree, dropped.stamp)?;
+                engine.table_dropped();
+                Ok(())
+            });
+            if let Err(error) = removed {
+                tracing::warn!(%table, %error, "the tree of a dropped table is left behind");
+            }
+        }
+    }
+
+    /// Nothing of the transaction applies: remove the trees it created and
+    /// keep the ones it would have dropped.
+    pub(crate) fn undo(&mut self) {
+        self.dropped.clear();
+        let created = std::mem::take(&mut self.created);
+        if self.settled || created.is_empty() {
+            return;
+        }
+        let Some(registry) = self.registry.upgrade() else {
+            return;
+        };
+        for Created {
+            table, tree, stamp, ..
+        } in created
+        {
+            if let Err(error) = registry.drop_stamped(&tree, stamp) {
+                tracing::warn!(%table, %error, "the tree of a table not created is left behind");
+            }
+        }
+    }
+}
+
+impl Drop for TableTrees {
+    fn drop(&mut self) {
+        self.undo();
+    }
+}

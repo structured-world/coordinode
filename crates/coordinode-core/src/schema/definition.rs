@@ -950,6 +950,8 @@ impl LabelSchema {
 
     /// Deserialize from MessagePack.
     pub fn from_msgpack(data: &[u8]) -> Result<Self, rmp_serde::decode::Error> {
+        #[cfg(feature = "count-decodes")]
+        DEFINITIONS_DECODED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         rmp_serde::from_slice(data)
     }
 
@@ -966,6 +968,8 @@ impl LabelSchema {
         data: &[u8],
         candidate: bool,
     ) -> Result<ImplicationFacts, rmp_serde::decode::Error> {
+        #[cfg(feature = "count-decodes")]
+        DEFINITIONS_DECODED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let view: ImplicationView = rmp_serde::from_slice(data)?;
         let implies = match view.candidate {
             Some(CandidateView {
@@ -1004,6 +1008,18 @@ impl LabelSchema {
             .map(|list| list.bytes + 2 * list.names * core::mem::size_of::<String>())
             .sum())
     }
+}
+
+#[cfg(feature = "count-decodes")]
+static DEFINITIONS_DECODED: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// The label definitions this process decoded since the last call, whole or
+/// for their implications alone. Process-wide: for a test in a process of its
+/// own.
+#[cfg(feature = "count-decodes")]
+pub fn take_definitions_decoded() -> usize {
+    DEFINITIONS_DECODED.swap(0, core::sync::atomic::Ordering::Relaxed)
 }
 
 /// What decides the labels a node of a label carries besides its stored
@@ -1574,12 +1590,15 @@ pub const CURRENT_REVISION_KEY_PREFIX: &[u8] = b"schema:current_revision:";
 /// Key prefix of the pointer of an edge type to its current revision.
 pub const EDGE_TYPE_CURRENT_REVISION_KEY_PREFIX: &[u8] = b"schema:current_revision:edge_type:";
 
+/// Key prefix of the name binding of a label.
+pub const LABEL_CURRENT_REVISION_KEY_PREFIX: &[u8] = b"schema:current_revision:label:";
+
 /// Encode the name binding key of a label:
 /// `schema:current_revision:label:<name>`. Value: a
 /// [`crate::schema::label_id::LabelBinding`].
 pub fn encode_label_current_revision_key(name: &str) -> Vec<u8> {
-    let mut key = Vec::with_capacity(30 + name.len());
-    key.extend_from_slice(b"schema:current_revision:label:");
+    let mut key = Vec::with_capacity(LABEL_CURRENT_REVISION_KEY_PREFIX.len() + name.len());
+    key.extend_from_slice(LABEL_CURRENT_REVISION_KEY_PREFIX);
     key.extend_from_slice(name.as_bytes());
     key
 }

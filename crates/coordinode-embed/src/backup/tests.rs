@@ -2523,6 +2523,242 @@ fn a_binary_load_interrupted_among_its_definitions_completes() {
     }
 }
 
+/// A binary load cut after a type was made current, before the label it
+/// implies was, leaves the implication known: an ordinary definition of that
+/// label the type does not fit is refused, and the load completes. The same
+/// when a body takes the place of the one at its revision, which is in force
+/// without its record being written again.
+/// Bug prevented: which types imply a label was recorded once the whole
+/// catalog was in, so until then any definition of the label was accepted.
+#[test]
+fn a_binary_load_interrupted_after_an_implying_type_keeps_its_implication() {
+    use coordinode_core::schema::definition::{
+        EDGE_TYPE_NAME_KEY_PREFIX, LabelSchema, PlacementPolicy, PropertyDef, PropertyType,
+        encode_label_current_revision_key, encode_label_schema_key,
+    };
+    use coordinode_core::schema::label_id::{
+        BindingState, IMPLIED_BY_KEY_PREFIX, LabelBinding, LabelId, decode_implied_by_key,
+        label_id_key,
+    };
+    use coordinode_storage::engine::partition::Partition;
+
+    let id = |raw| LabelId::new(raw).unwrap();
+    let [task, thing, other] = [id(70), id(80), id(90)];
+    // Task implies `implied`; both labels it may imply have no definition.
+    let load = |implied: &str| {
+        let mut schema = LabelSchema::new("Task", PlacementPolicy::NodeId);
+        schema.add_property(PropertyDef::new("title", PropertyType::String));
+        schema.set_implies(vec![implied.to_string()]);
+        let binding = |name, id, revision, state| {
+            let binding = LabelBinding {
+                id,
+                revision,
+                state,
+            };
+            (
+                encode_label_current_revision_key(name),
+                binding.encode().to_vec(),
+            )
+        };
+        let names = [("Task", task), ("Thing", thing), ("Other", other)];
+        let last = binding("Thing", thing, 0, BindingState::Implicit);
+        let between = (0..restore::BATCH_RECORDS).map(|n| {
+            let name = [EDGE_TYPE_NAME_KEY_PREFIX, format!("T{n}").as_bytes()].concat();
+            (name, Vec::new())
+        });
+        let revision = schema.schema_revision;
+        let entries: Vec<_> = names
+            .map(|(name, id)| (label_id_key(id).to_vec(), name.as_bytes().to_vec()))
+            .into_iter()
+            .chain([
+                (
+                    encode_label_schema_key(task, revision),
+                    schema.to_msgpack().unwrap(),
+                ),
+                binding("Task", task, revision, BindingState::Declared),
+            ])
+            // Enough records for a batch to end before the labels implied.
+            .chain(between)
+            .chain([
+                last.clone(),
+                binding("Other", other, 0, BindingState::Implicit),
+            ])
+            .map(|(key, value)| export::BackupEntry::Schema { key, value })
+            .collect();
+        let empty = tempfile::tempdir().unwrap();
+        let mut input = dump(&Database::open(empty.path()).unwrap(), BackupFormat::Binary);
+        input.extend(encode_dump(&entries));
+        (input, last.0)
+    };
+    let implications = |db: &Database| -> Vec<_> {
+        db.engine()
+            .prefix_scan(Partition::Schema, IMPLIED_BY_KEY_PREFIX)
+            .unwrap()
+            .map(|guard| decode_implied_by_key(&guard.into_inner().unwrap().0).unwrap())
+            .collect()
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    // The second load finds the type in force at the same revision.
+    for (implied, parent) in [("Thing", thing), ("Other", other)] {
+        let (input, last) = load(implied);
+        let cut = db.restore(
+            BackupFormat::Binary,
+            &Interposed {
+                input: &input,
+                at: entry_offset(
+                    &input,
+                    |entry| matches!(entry, export::BackupEntry::Schema { key, .. } if *key == last),
+                ),
+                pass: 2,
+                opened: std::cell::Cell::new(0),
+                act: &|| Err(std::io::Error::other("cut")),
+            },
+            &forced(),
+        );
+        assert!(
+            matches!(&cut, Err(restore::RestoreError::Io(e)) if e.to_string() == "cut"),
+            "{implied}: {cut:?}"
+        );
+        assert!(load_recorded(&db), "{implied}");
+        let current = db.label_schemas().unwrap();
+        let current = current.iter().find(|schema| schema.name == "Task");
+        assert_eq!(
+            current
+                .expect("in force")
+                .implications()
+                .into_keys()
+                .collect::<Vec<_>>(),
+            [implied]
+        );
+
+        let unfit = db.execute_cypher(&format!("CREATE NODE TYPE {implied} WITH (due: INT)"));
+        assert!(
+            matches!(&unfit, Err(crate::DatabaseError::CatalogRefused(why))
+                if why.contains("Task")),
+            "{implied}: {unfit:?}"
+        );
+        assert_eq!(implications(&db), [(parent, task)], "{implied}");
+
+        db.restore(BackupFormat::Binary, &input, &forced()).unwrap();
+        assert!(!load_recorded(&db), "{implied}");
+        assert_eq!(implications(&db), [(parent, task)], "{implied}");
+    }
+    // Nothing implies the first label any more.
+    db.execute_cypher("CREATE NODE TYPE Thing WITH (due: INT)")
+        .unwrap();
+}
+
+/// A type declared to imply a label while a load gives that label the dump's
+/// identity: the batch is refused whole, leaving the label and the records
+/// of the types implying it as they were, and the load recorded. Loaded
+/// again, every type implying the label goes over with it, and a definition
+/// contradicting the late one is refused.
+/// Bug prevented: the late type's record stayed under the identity the label
+/// lost, so the label could be defined against it.
+#[test]
+fn a_type_declared_while_a_load_rebinds_its_label_keeps_its_implication() {
+    use coordinode_core::schema::definition::encode_label_current_revision_key;
+    use coordinode_core::schema::label_id::{
+        BindingState, IMPLIED_BY_KEY_PREFIX, LabelBinding, LabelId, decode_implied_by_key,
+        label_id_key,
+    };
+    use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
+    use coordinode_storage::engine::partition::Partition;
+
+    let becomes = LabelId::new(80).unwrap();
+    let binding = |name: &str, raw| {
+        let binding = LabelBinding {
+            id: LabelId::new(raw).unwrap(),
+            revision: 0,
+            state: BindingState::Implicit,
+        };
+        (
+            encode_label_current_revision_key(name),
+            binding.encode().to_vec(),
+        )
+    };
+    let after = binding("Unrelated", 81);
+    let entries: Vec<_> = [("Thing", 80), ("Unrelated", 81)]
+        .map(|(name, raw)| {
+            let key = label_id_key(LabelId::new(raw).unwrap()).to_vec();
+            (key, name.as_bytes().to_vec())
+        })
+        .into_iter()
+        .chain([binding("Thing", 80), after.clone()])
+        .map(|(key, value)| export::BackupEntry::Schema { key, value })
+        .collect();
+    let empty = tempfile::tempdir().unwrap();
+    let mut input = dump(&Database::open(empty.path()).unwrap(), BackupFormat::Binary);
+    input.extend(encode_dump(&entries));
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.execute_cypher("CREATE NODE TYPE Own IMPLIES (Thing) WITH (title: STRING)")
+        .unwrap();
+    let id = |db: &Database, name: &str| {
+        LocalSchemaStore::new(db.engine())
+            .label_id(name)
+            .unwrap()
+            .expect("bound")
+    };
+    let recorded = |db: &Database| -> Vec<_> {
+        db.engine()
+            .prefix_scan(Partition::Schema, IMPLIED_BY_KEY_PREFIX)
+            .unwrap()
+            .map(|guard| decode_implied_by_key(&guard.into_inner().unwrap().0).unwrap())
+            .collect()
+    };
+    let was = id(&db, "Thing");
+    assert_ne!(was, becomes);
+
+    let refused = db.restore(
+        BackupFormat::Binary,
+        &Interposed {
+            input: &input,
+            // The label's change is staged, its batch not yet committed.
+            at: entry_offset(
+                &input,
+                |entry| matches!(entry, export::BackupEntry::Schema { key, .. } if *key == after.0),
+            ),
+            pass: 2,
+            opened: std::cell::Cell::new(0),
+            act: &|| {
+                db.execute_cypher_shared(
+                    "CREATE NODE TYPE Child IMPLIES (Thing) WITH (title: STRING, note: STRING)",
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                Ok(())
+            },
+        },
+        &forced(),
+    );
+    assert!(
+        matches!(&refused, Err(restore::RestoreError::Storage(why))
+            if why.contains("ImplyingTypesComplete")),
+        "{refused:?}"
+    );
+    assert!(load_recorded(&db));
+    let types = [id(&db, "Own"), id(&db, "Child")];
+    assert_eq!(id(&db, "Thing"), was);
+    assert_eq!(recorded(&db), types.map(|child| (was, child)));
+
+    db.restore(BackupFormat::Binary, &input, &forced()).unwrap();
+    assert!(!load_recorded(&db));
+    assert_eq!(id(&db, "Thing"), becomes);
+    assert_eq!(recorded(&db), types.map(|child| (becomes, child)));
+    let unfit = db.execute_cypher("CREATE NODE TYPE Thing WITH (note: INT)");
+    assert!(
+        matches!(&unfit, Err(crate::DatabaseError::CatalogRefused(why)) if why.contains("Child")),
+        "{unfit:?}"
+    );
+}
+
 /// A batch refused for a reservation of another commit in flight is no
 /// mismatch of the input and the schema: no definition changed. The load
 /// completes once the reservation is gone.

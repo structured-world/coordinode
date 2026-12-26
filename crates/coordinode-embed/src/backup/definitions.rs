@@ -8,6 +8,7 @@
 
 use coordinode_core::budget::{BudgetStop, MemoryCharge, QueryBudget};
 use coordinode_core::schema::definition::{EDGE_TYPE_SCHEMA_KEY_PREFIX, LABEL_SCHEMA_KEY_PREFIX};
+use coordinode_core::schema::label_id::LabelId;
 
 /// The keys of the definitions a dump holds and of those its current
 /// revisions name, in whichever order it lists them. Only keys are kept, and
@@ -16,6 +17,26 @@ pub(super) struct DumpedDefinitions<'b> {
     held: Vec<Box<[u8]>>,
     named: Vec<Named>,
     charge: MemoryCharge<'b>,
+    labels: DumpedLabels<'b>,
+}
+
+/// The identity a dump binds each of its label names to. Empty for an input
+/// that binds none.
+#[derive(Default)]
+pub(super) struct DumpedLabels<'b> {
+    /// Sorted by name once the dump is read.
+    names: Vec<(Box<str>, LabelId)>,
+    charge: Option<MemoryCharge<'b>>,
+}
+
+impl DumpedLabels<'_> {
+    pub(super) fn id(&self, name: &str) -> Option<LabelId> {
+        let at = self
+            .names
+            .binary_search_by(|(known, _)| known.as_ref().cmp(name))
+            .ok()?;
+        self.names.get(at).map(|(_, id)| *id)
+    }
 }
 
 /// A definition a current revision names.
@@ -31,7 +52,21 @@ impl<'b> DumpedDefinitions<'b> {
             held: Vec::new(),
             named: Vec::new(),
             charge: budget.empty_charge(),
+            labels: DumpedLabels {
+                names: Vec::new(),
+                charge: Some(budget.empty_charge()),
+            },
         }
+    }
+
+    /// The dump binds label `name` to `id`.
+    pub(super) fn label(&mut self, name: &str, id: LabelId) -> Result<(), BudgetStop> {
+        let DumpedLabels { names, charge } = &mut self.labels;
+        let Some(charge) = charge else {
+            return Ok(());
+        };
+        charge.grow(name.len() as u64)?;
+        push_paid(names, (name.into(), id), charge)
     }
 
     /// The dump's record `value` at `key`: kept when it is the body of a
@@ -56,15 +91,20 @@ impl<'b> DumpedDefinitions<'b> {
         push_paid(&mut self.named, named, &mut self.charge)
     }
 
-    /// Once the dump is read: the key of a record naming a definition the
-    /// dump does not hold.
-    pub(super) fn missing(mut self) -> Option<Box<[u8]>> {
+    /// Once the dump is read: the labels it binds, or the key of a record
+    /// naming a definition the dump does not hold.
+    pub(super) fn whole(mut self) -> Result<DumpedLabels<'b>, Box<[u8]>> {
         self.held.sort_unstable();
         let held = &self.held;
-        self.named
+        let missing = self
+            .named
             .into_iter()
-            .find(|named| held.binary_search(&named.body).is_err())
-            .map(|named| named.by)
+            .find(|named| held.binary_search(&named.body).is_err());
+        if let Some(named) = missing {
+            return Err(named.by);
+        }
+        self.labels.names.sort_unstable();
+        Ok(self.labels)
     }
 }
 

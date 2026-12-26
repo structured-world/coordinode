@@ -4767,9 +4767,11 @@ impl<'a> ExecutionContext<'a> {
     /// a journal the statement's end flushes the table. The transaction
     /// holds the engine's set of trees from its first such row until it
     /// ends, so a checkpoint never takes part of the statement's rows.
+    /// `tree` is the id of the table's tree
+    /// ([`StorageEngine::columnar_write_target`]).
     pub fn columnar_put_node(
         &mut self,
-        label: &str,
+        (label, tree): (&str, &str),
         node_id: NodeId,
         record: &NodeRecord,
     ) -> Result<(), ExecutionError> {
@@ -4791,7 +4793,7 @@ impl<'a> ExecutionContext<'a> {
             held,
             read_at,
             created_here,
-            label,
+            tree,
             key,
             bytes,
             seqno,
@@ -9050,10 +9052,10 @@ fn execute_node_scan(
     if let Some(scan) = lookup {
         let cap = cap.as_ref().map(|cap| cap.rows);
         scan_label_members(&scan, paging, cap, &mut fold, &budget, ctx)?;
-    } else if let Some(label) = columnar_label {
+    } else if let (Some(table), Some(&label)) = (columnar_label, label_ids.first()) {
         let env = NodeRowEnv::of(ctx);
         ctx.engine.columnar_for_each(
-            &label,
+            (&table, label),
             ctx.mvcc_read_ts.as_raw(),
             &budget,
             |key, value| fold.row(key, value, &env),
@@ -19121,12 +19123,15 @@ fn execute_create_node(
     // A columnar table's rows land one by one as they are made, outside the
     // commit that gates the partitions' writes: its own verdict refuses the
     // statement before the first, so none of it lands.
-    if table_columnar
-        && ctx.engine.columnar_write_pressure(&table_label)
-            == coordinode_storage::engine::core::WritePressure::Stop
-    {
-        return Err(ExecutionError::Backpressure);
-    }
+    let table_tree = if table_columnar {
+        let (tree, pressure) = ctx.engine.columnar_write_target(&table_label, stored[0])?;
+        if pressure == coordinode_storage::engine::core::WritePressure::Stop {
+            return Err(ExecutionError::Backpressure);
+        }
+        Some(tree)
+    } else {
+        None
+    };
 
     // Every name stored under an id is registered in one batch, once for all
     // rows. An undeclared property of a VALIDATED label is stored by name in
@@ -19215,10 +19220,10 @@ fn execute_create_node(
             ctx.claim_table_key(&table_label, row_key, node_id)?;
         }
 
-        if table_columnar {
+        if let Some(tree) = &table_tree {
             // COLUMNAR table row → its own columnar tree (read back by the
             // columnar scan branch of NodeScan), not the node path.
-            ctx.columnar_put_node(&table_label, node_id, &record)?;
+            ctx.columnar_put_node((&table_label, tree), node_id, &record)?;
         } else {
             // `valid_from_for_key` is `Some(_)` for temporal labels and
             // `None` otherwise — the typed dispatch helper picks the
@@ -19246,8 +19251,8 @@ fn execute_create_node(
 
     // A columnar table's rows are made durable once per statement, not per
     // row.
-    if table_columnar {
-        ctx.engine.finish_columnar_statement(&table_label)?;
+    if let Some(tree) = &table_tree {
+        ctx.engine.finish_columnar_statement(tree)?;
     }
 
     Ok(results)
@@ -25342,17 +25347,10 @@ fn execute_create_table(
 
     ctx.save_current_label_schema(&schema)?;
 
-    // A columnar table is backed by its own columnar-mode tree; open it now so
-    // it exists before any write. Row tables stay on the node path. The tree
-    // exists before the catalog change commits, so the transaction holds the
-    // engine's set of trees until it ends: a checkpoint takes both or neither.
+    // A columnar table is backed by its own columnar-mode tree; made now so it
+    // exists before any write. Row tables stay on the node path.
     if columnar {
-        let held = ctx.txn.hold_tree_set();
-        // The stamp of the tree this creation got, read with it: this
-        // transaction's rows go into that tree, and into no tree made under
-        // the name after.
-        let created_at = ctx.engine.create_columnar_table_held(name, held)?;
-        ctx.txn.note_table_created(name, created_at);
+        ctx.txn.create_table_tree(name)?;
     }
 
     let mut row = Row::new();
@@ -25405,12 +25403,9 @@ fn execute_drop_table(
     }
     ctx.release_all_table_keys(name)?;
     ctx.drop_current_label_schema(name)?;
-    // The tree goes before the catalog change commits, so the transaction
-    // holds the engine's set of trees until it ends: a checkpoint never takes
-    // the table declared without its tree.
+    // The commit may still refuse the drop: the tree goes when it is decided.
     if columnar {
-        let held = ctx.txn.hold_tree_set();
-        ctx.engine.drop_columnar_table_held(name, held)?;
+        ctx.txn.drop_table_tree(name)?;
     }
 
     let mut row = Row::new();

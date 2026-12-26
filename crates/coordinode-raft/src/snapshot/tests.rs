@@ -665,6 +665,91 @@ fn an_image_in_the_earlier_temporal_layout_is_refused_before_the_target_changes(
     assert!(target.get(Partition::Node, &version).unwrap().is_none());
 }
 
+/// An image whose schema declares an implication without its record under the
+/// implied label is refused by the check a restore makes before it claims its
+/// target and by a member's install before the receiver changes; with the
+/// record both take it, and the receiver then holds it. What the check keeps
+/// of the schema is paid from its budget.
+/// Bug prevented: an image without the records installed into a store whose marker says
+/// every implication is recorded, where a definition contradicting the type
+/// is then accepted.
+#[test]
+fn an_image_declaring_an_unrecorded_implication_is_refused_before_the_target_changes() {
+    use coordinode_core::schema::definition::{
+        LabelSchema, PlacementPolicy, encode_label_current_revision_key, encode_label_schema_key,
+    };
+    use coordinode_core::schema::label_id::{
+        BindingState, ImplicationState, LabelBinding, LabelId, implied_by_key,
+    };
+
+    let dir = tempdir().unwrap();
+    let source = open_engine(dir.path());
+    let [task, thing] = [10, 11].map(|raw| LabelId::new(raw).unwrap());
+    let bind = |name: &str, id, revision, state| {
+        let binding = LabelBinding {
+            id,
+            revision,
+            state,
+        };
+        let key = encode_label_current_revision_key(name);
+        source
+            .put(Partition::Schema, &key, &binding.encode())
+            .unwrap();
+    };
+    let mut schema = LabelSchema::new("Task", PlacementPolicy::NodeId);
+    schema.set_implies(vec!["Thing".into()]);
+    let definition = encode_label_schema_key(task, schema.schema_revision);
+    source
+        .put(
+            Partition::Schema,
+            &definition,
+            &schema.to_msgpack().unwrap(),
+        )
+        .unwrap();
+    bind("Thing", thing, 0, BindingState::Implicit);
+    bind("Task", task, 1, BindingState::Declared);
+    let unrecorded = build_full_snapshot(&source).unwrap();
+
+    let target_dir = tempdir().unwrap();
+    let target = open_engine(target_dir.path());
+    target.put(Partition::Node, b"node:mine", b"kept").unwrap();
+    let budget = QueryBudget::new(1 << 20);
+    for refused in [
+        check_image(&mut io::Cursor::new(&unrecorded), &budget)
+            .map(drop)
+            .expect_err("unrecorded"),
+        install_full_snapshot(&target, &unrecorded)
+            .map(drop)
+            .expect_err("unrecorded"),
+    ] {
+        assert!(
+            refused.to_string().contains(":Task IMPLIES :Thing"),
+            "{refused}"
+        );
+    }
+    assert!(target.get(Partition::Node, b"node:mine").unwrap().is_some());
+    assert!(
+        target
+            .get(Partition::Schema, &definition)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(budget.memory_used(), 0, "a refused check holds nothing");
+
+    let record = implied_by_key(thing, task);
+    source
+        .put(
+            Partition::Schema,
+            &record,
+            &ImplicationState::Active.encode(),
+        )
+        .unwrap();
+    let recorded = build_full_snapshot(&source).unwrap();
+    drop(check_image(&mut io::Cursor::new(&recorded), &budget).unwrap());
+    install_full_snapshot(&target, &recorded).unwrap();
+    assert!(target.get(Partition::Schema, &record).unwrap().is_some());
+}
+
 /// History a snapshot names no domain for is refused: a receiver cannot
 /// tell whose it is, and adopting none would leave it unbound.
 #[test]

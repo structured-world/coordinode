@@ -5686,6 +5686,73 @@ fn a_consensus_entry_with_an_earlier_layout_row_in_its_second_unit_is_refused() 
     );
 }
 
+/// A consensus entry whose second unit declares `Task IMPLIES Thing`
+/// with no record of it under `Thing`: the store is refused on open
+/// and keeps every file as it was, its trees holding nothing of the type.
+/// Bug prevented: the check reading only the envelope or the first unit, and
+/// a member catching up from this log to a catalog without the record.
+#[test]
+fn a_consensus_entry_declaring_an_unrecorded_implication_is_refused() {
+    use coordinode_core::schema::definition::{
+        LabelSchema, PlacementPolicy, encode_label_current_revision_key, encode_label_schema_key,
+    };
+    use coordinode_core::schema::label_id::{BindingState, LabelBinding, LabelId};
+    use openraft::entry::RaftEntry as _;
+
+    let [task, thing] = [10, 11].map(|raw| LabelId::new(raw).expect("an id"));
+    let put = |key, value| Mutation::Put {
+        partition: PartitionId::Schema,
+        key,
+        value,
+    };
+    let bind = |name: &str, id, revision, state| {
+        let binding = LabelBinding {
+            id,
+            revision,
+            state,
+        };
+        put(
+            encode_label_current_revision_key(name),
+            binding.encode().to_vec(),
+        )
+    };
+    let mut schema = LabelSchema::new("Task", PlacementPolicy::NodeId);
+    schema.set_implies(vec!["Thing".into()]);
+    let mut declaring = node_key_put(2, 101, node_key(3));
+    declaring.mutations = unit![
+        bind("Thing", thing, 0, BindingState::Implicit),
+        put(
+            encode_label_schema_key(task, schema.schema_revision),
+            schema.to_msgpack().expect("encode"),
+        ),
+        bind("Task", task, 1, BindingState::Declared),
+    ];
+    let entry = Entry::new_normal(
+        log_id(1, 1),
+        Request::batch(vec![node_key_put(1, 100, node_key(2)), declaring]),
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = store_with_log(dir.path(), &[entry]);
+    let before = tree_of(dir.path());
+    let refusal = coordinode_storage::engine::core::Deployment::open(&config)
+        .err()
+        .expect("a store whose log declares it unrecorded is refused");
+    assert!(
+        matches!(
+            &refusal,
+            coordinode_storage::error::StorageError::ImplicationUnrecorded { place, .. }
+                if place.contains("entry 1 of log shard 0")
+        ),
+        "refused for another reason: {refusal}"
+    );
+    assert_eq!(
+        before,
+        tree_of(dir.path()),
+        "the refused open changed the store"
+    );
+}
+
 /// The same log with every unit in this build's layout, and a membership
 /// entry that carries no unit, opens and records its layout.
 #[test]
@@ -5711,6 +5778,6 @@ fn a_consensus_log_in_this_layout_opens() {
     drop(coordinode_storage::engine::core::Deployment::open(&config).expect("opens"));
     assert_eq!(
         coordinode_storage::format::marker_layout(dir.path()).expect("marker"),
-        Some(coordinode_storage::format::MarkerLayout::Timeline)
+        Some(coordinode_storage::format::MarkerLayout::TimelineAndImplications)
     );
 }

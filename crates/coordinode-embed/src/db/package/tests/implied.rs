@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use coordinode_core::graph::types::Value;
 use coordinode_core::schema::definition::{
     LabelSchema, PropertyDef, PropertyType, SchemaMode, encode_label_current_revision_key,
     encode_label_schema_key,
@@ -430,6 +431,241 @@ fn a_dropped_table_is_implied_by_nothing_and_its_name_starts_anew() {
     );
 }
 
+/// A type is staged while an implied name nothing declares is of one
+/// identity, and the name is declared, dropped, and in one case used again,
+/// before the type commits: the type is refused rather than recorded under
+/// the retired identity. Made again it implies the name as it is now, and a
+/// definition of the name it does not fit is refused.
+/// Bug prevented: a name declared by nobody and one dropped both read as
+/// "no definition", so the record stood under an identity no declaration of
+/// the name would ever look under.
+#[test]
+fn a_type_staged_over_a_name_dropped_meanwhile_does_not_imply_the_old_label() {
+    for used_again in [true, false] {
+        let (mut db, _dir) = open();
+        let venue = declared(
+            "Venue",
+            SchemaMode::Flexible,
+            &["Place"],
+            &[("title", PropertyType::String)],
+        );
+        let bound = |db: &Database| {
+            LocalSchemaStore::new(db.engine())
+                .label_id("Place")
+                .expect("binding")
+        };
+        let (txn, staged) = staged(&db, &venue);
+        let old = bound(&db).expect("bound on being implied");
+        for sql in [
+            "CREATE TABLE Place (id BIGINT PRIMARY KEY)",
+            "DROP TABLE Place",
+        ] {
+            db.execute_sql(sql).expect(sql);
+        }
+        if used_again {
+            db.execute_cypher_shared("CREATE (:Place {title: 'p'})", None, None, None, None)
+                .expect("the name used again");
+            assert_ne!(bound(&db).expect("bound"), old);
+        }
+
+        let refused = db.finish_publication(txn, staged).map(|p| p.report);
+        assert!(refused.is_err(), "used again {used_again}: {refused:?}");
+        assert!(recorded(&db).is_empty(), "used again {used_again}");
+
+        publish_ready(
+            &db,
+            vec![LabelDeclaration {
+                schema: venue,
+                intent: Intent::Ensure,
+            }],
+        );
+        assert_recorded_as_defined(&db, "made again");
+        assert_ne!(bound(&db).expect("bound"), old);
+        let unfit = db.execute_cypher("CREATE NODE TYPE Place WITH (due: INT)");
+        assert!(
+            matches!(&unfit, Err(DatabaseError::CatalogRefused(why)) if why.contains("Venue")),
+            "used again {used_again}: {unfit:?}"
+        );
+    }
+}
+
+/// A table a type implies is not dropped by a transaction that declares it
+/// anew either, though the name has a definition again when it commits: the
+/// type would imply a retired label.
+#[test]
+fn a_table_dropped_and_declared_anew_in_one_transaction_is_still_implied() {
+    let (mut db, _dir) = open();
+    let create = "CREATE TABLE Place (id BIGINT PRIMARY KEY, title STRING)";
+    db.execute_sql(create).expect(create);
+    db.execute_cypher("CREATE NODE TYPE Venue IMPLIES (Place) WITH (id: INT, title: STRING)")
+        .expect("Venue");
+    let before = recorded(&db);
+
+    let txn = db.begin_transaction().expect("begin");
+    let ended = ["DROP TABLE Place", create]
+        .into_iter()
+        .try_for_each(|ddl| db.execute_in_transaction(txn, ddl, None).map(drop))
+        .and_then(|()| db.commit_transaction(txn).map(drop));
+    assert!(
+        matches!(&ended, Err(DatabaseError::CatalogRefused(why)) if why.contains("Venue")),
+        "{ended:?}"
+    );
+    assert_eq!(recorded(&db), before);
+    assert_recorded_as_defined(&db, "after the refusal");
+}
+
+/// A refusal of a `STORAGE COLUMNAR` table's drop, for a type implying it,
+/// leaves the table with its row, the type's dependency and a store that
+/// reopens to both, whether the type was there when the drop was made or came
+/// before it committed. The drop goes through once nothing implies the table.
+/// Bug prevented: the tree was removed before the commit was decided.
+#[test]
+fn a_refused_drop_of_a_columnar_table_keeps_its_rows() {
+    for came_later in [false, true] {
+        let (mut db, dir) = open();
+        // Cypher's: the SQL statement declares a row table whatever it says.
+        let create = "CREATE TABLE Place (id BIGINT PRIMARY KEY, title STRING) STORAGE COLUMNAR";
+        let venue = "CREATE NODE TYPE Venue IMPLIES (Place) WITH (id: INT, title: STRING)";
+        db.execute_cypher(create).expect(create);
+        db.execute_cypher("CREATE (:Place {id: 1, title: 'p'})")
+            .expect("row");
+        // In the table's own tree, as many as there are, and as read.
+        let rows = |db: &Database| {
+            db.engine()
+                .columnar_scan("Place", u64::MAX)
+                .expect("scan")
+                .len()
+        };
+        let read = |db: &mut Database| -> Vec<(Option<Value>, Option<Value>)> {
+            db.execute_cypher("MATCH (p:Place) RETURN p.id AS id, p.title AS title")
+                .expect("read")
+                .iter()
+                .map(|row| (row.get("id").cloned(), row.get("title").cloned()))
+                .collect()
+        };
+        let made = vec![(Some(Value::Int(1)), Some(Value::String("p".into())))];
+        assert!(db.engine().columnar_table_tree("Place").is_some());
+        assert_eq!(rows(&db), 1, "the row is in the table's tree");
+        assert_eq!(read(&mut db), made);
+
+        let refused = if came_later {
+            let txn = db.begin_transaction().expect("begin");
+            db.execute_in_transaction(txn, "DROP TABLE Place", None)
+                .expect("nothing implies it yet");
+            db.execute_cypher(venue).expect(venue);
+            db.commit_transaction(txn).map(drop)
+        } else {
+            db.execute_cypher(venue).expect(venue);
+            db.execute_cypher("DROP TABLE Place").map(drop)
+        };
+        assert!(
+            matches!(&refused, Err(DatabaseError::CatalogRefused(why)) if why.contains("Venue")),
+            "came later {came_later}: {refused:?}"
+        );
+        assert_eq!(rows(&db), 1, "came later {came_later}");
+        assert_eq!(read(&mut db), made, "came later {came_later}");
+        assert_eq!(recorded(&db).len(), 1);
+        assert_recorded_as_defined(&db, "after the refusal");
+        drop(db);
+
+        let mut db = Database::open(dir.path()).expect("reopen");
+        assert_eq!(rows(&db), 1, "reopened, came later {came_later}");
+        assert_eq!(read(&mut db), made, "reopened, came later {came_later}");
+        assert_recorded_as_defined(&db, "reopened");
+
+        db.execute_cypher("ALTER NODE TYPE Venue SET IMPLIES ()")
+            .expect("implies nothing");
+        db.execute_cypher("DROP TABLE Place").expect("drop");
+        assert!(db.engine().columnar_table_tree("Place").is_none());
+        db.execute_cypher(create).expect("again");
+        assert_eq!(rows(&db), 0, "none of the old rows");
+        db.engine()
+            .create_checkpoint(&dir.path().join("copy"))
+            .expect("the trees and the catalog agree");
+    }
+}
+
+/// A `STORAGE COLUMNAR` table refused for a type implying its name with other
+/// columns leaves no tree, and the store is copied and reopened without one.
+#[test]
+fn a_refused_columnar_table_leaves_no_tree() {
+    let (mut db, dir) = open();
+    db.execute_cypher("CREATE NODE TYPE Venue IMPLIES (Spot) WITH (title: STRING)")
+        .expect("Venue");
+    // The same table under a name nothing implies does get a tree.
+    db.execute_cypher("CREATE TABLE Free (seat BIGINT PRIMARY KEY) STORAGE COLUMNAR")
+        .expect("Free");
+    assert!(db.engine().columnar_table_tree("Free").is_some());
+    let refused = db.execute_cypher("CREATE TABLE Spot (seat BIGINT PRIMARY KEY) STORAGE COLUMNAR");
+    assert!(
+        matches!(&refused, Err(DatabaseError::CatalogRefused(why)) if why.contains("seat")),
+        "{refused:?}"
+    );
+    assert!(db.engine().columnar_table_tree("Spot").is_none());
+    db.engine()
+        .create_checkpoint(&dir.path().join("copy"))
+        .expect("the trees and the catalog agree");
+    drop(db);
+    let db = Database::open(dir.path()).expect("reopen");
+    assert!(db.engine().columnar_table_tree("Spot").is_none());
+    assert_recorded_as_defined(&db, "reopened");
+}
+
+/// A database written by a release that keeps no record of a type under the
+/// label it implies is refused by name, each time, and no file of it changes.
+/// Bug prevented: it opened, and a definition its implying type does not fit
+/// was accepted.
+#[test]
+fn a_database_declaring_implications_without_their_records_does_not_open() {
+    fn files(dir: &std::path::Path, out: &mut BTreeMap<std::path::PathBuf, Vec<u8>>) {
+        for entry in std::fs::read_dir(dir).expect("list") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                files(&path, out);
+            } else {
+                let bytes = std::fs::read(&path).expect("read");
+                out.insert(path, bytes);
+            }
+        }
+    }
+    let (mut db, dir) = open();
+    db.execute_cypher("CREATE NODE TYPE Task IMPLIES (Thing) WITH (title: STRING)")
+        .expect("Task");
+    for (implied, implying) in recorded(&db).into_keys() {
+        let key = coordinode_core::schema::label_id::implied_by_key(implied, implying);
+        db.engine()
+            .delete(Partition::Schema, &key)
+            .expect("as such a release wrote it");
+    }
+    db.engine().persist().expect("persist");
+    drop(db);
+    let marker = format!(
+        "{}\nrecord-revisions\ntemporal-timeline\n",
+        coordinode_core::version::engine_format_version()
+    );
+    std::fs::write(
+        dir.path().join(coordinode_storage::format::MARKER_FILE),
+        marker,
+    )
+    .expect("its marker");
+
+    let mut before = BTreeMap::new();
+    files(dir.path(), &mut before);
+    for attempt in 1..=2 {
+        let refused = match Database::open(dir.path()) {
+            Err(refused) => refused.to_string(),
+            Ok(mut db) => panic!(
+                "attempt {attempt}: opened, and a definition Task does not fit gives {:?}",
+                db.execute_cypher("CREATE NODE TYPE Thing WITH (due: INT)")
+            ),
+        };
+        assert!(refused.contains(":Task IMPLIES :Thing"), "{refused}");
+        let mut after = BTreeMap::new();
+        files(dir.path(), &mut after);
+        assert!(before == after, "attempt {attempt}: a file changed");
+    }
+}
+
 /// What a type implies in one namespace asks nothing of the label of that
 /// name in another.
 #[cfg(feature = "tenancy")]
@@ -531,30 +767,47 @@ fn assert_beside(what: &str, work: &CatalogWork, unrelated: &[(String, LabelId)]
     }
 }
 
-/// What a statement cost the catalog: keys looked up, definitions among
-/// them, records its scans gave, commits, and their claims.
+/// What a statement cost the catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Cost {
+    /// Keys looked up, and the bodies of definitions among them.
     lookups: usize,
-    definitions: usize,
+    bodies: usize,
+    /// Definitions decoded, whichever way their bytes were reached.
+    decoded: usize,
+    /// Records the scans gave, and the scans that gave none: each of those
+    /// is a set found empty, which costs its seek.
     scanned: usize,
+    empty_scans: usize,
     commits: usize,
     claims: usize,
 }
 
-fn cost(work: &CatalogWork) -> Cost {
+/// Watch what `db` does to the catalog from here to [`traced`].
+fn trace(db: &Database) {
+    db.engine().trace_catalog();
+    coordinode_core::schema::definition::take_definitions_decoded();
+}
+
+/// The work since [`trace`], and its cost.
+fn traced(db: &Database) -> (CatalogWork, Cost) {
     use coordinode_core::schema::definition::LABEL_SCHEMA_KEY_PREFIX;
-    Cost {
+    let decoded = coordinode_core::schema::definition::take_definitions_decoded();
+    let work = db.engine().take_catalog_trace();
+    let cost = Cost {
         lookups: work.lookups.len(),
-        definitions: work
+        bodies: work
             .lookups
             .iter()
             .filter(|key| key.starts_with(LABEL_SCHEMA_KEY_PREFIX))
             .count(),
+        decoded,
         scanned: work.scans.iter().map(|(_, given)| given).sum(),
+        empty_scans: work.scans.iter().filter(|(_, given)| *given == 0).count(),
         commits: work.commits.len(),
         claims: work.commits.iter().map(Vec::len).sum(),
-    }
+    };
+    (work, cost)
 }
 
 /// The labels whose implying types some commit of `work` rests on having
@@ -604,10 +857,10 @@ fn a_change_of_an_implication_reads_only_what_is_linked_to_it() {
         let unrelated = unrelated_catalog(&mut db, size);
         assert!(unrelated.len() >= 4 * size);
 
-        db.engine().trace_catalog();
+        trace(&db);
         db.execute_cypher("CREATE NODE TYPE Errand IMPLIES (Thing) WITH (title: STRING)")
             .expect("Errand");
-        let created = db.engine().take_catalog_trace();
+        let (created, create_cost) = traced(&db);
         assert_beside("CREATE", &created, &unrelated);
 
         let ensure = |schema| LabelDeclaration {
@@ -615,7 +868,7 @@ fn a_change_of_an_implication_reads_only_what_is_linked_to_it() {
             intent: Intent::Ensure,
         };
         let title = [("title", PropertyType::String)];
-        db.engine().trace_catalog();
+        trace(&db);
         publish_ready(
             &db,
             vec![
@@ -623,7 +876,7 @@ fn a_change_of_an_implication_reads_only_what_is_linked_to_it() {
                 ensure(declared("Duty", SchemaMode::Strict, &["Thing"], &title)),
             ],
         );
-        let package = db.engine().take_catalog_trace();
+        let (package, package_cost) = traced(&db);
         assert_beside("package", &package, &unrelated);
 
         let older = db.begin_catalog_txn();
@@ -634,7 +887,7 @@ fn a_change_of_an_implication_reads_only_what_is_linked_to_it() {
                 s.add_property(PropertyDef::new("note", PropertyType::String));
             }),
         ];
-        db.engine().trace_catalog();
+        trace(&db);
         let published = publish(&db, change).expect("publish");
         let beside = declared(
             "Reminder",
@@ -653,7 +906,7 @@ fn a_change_of_an_implication_reads_only_what_is_linked_to_it() {
         drop(older);
         let readiness = db.await_schema(&published, WAIT).expect("await");
         assert!(readiness.all_ready(), "{readiness:?}");
-        let activated = db.engine().take_catalog_trace();
+        let (activated, activation_cost) = traced(&db);
         assert_beside("activation", &activated, &unrelated);
         assert_eq!(
             enumerated(&db, &activated),
@@ -662,13 +915,11 @@ fn a_change_of_an_implication_reads_only_what_is_linked_to_it() {
         );
         assert_recorded_as_defined(&db, "in force");
 
-        costs.push([cost(&created), cost(&package)]);
+        costs.push([create_cost, package_cost]);
         println!(
-            "unrelated {}: CREATE {:?}, package {:?}, one branch {:?}",
+            "unrelated {}: CREATE {create_cost:?}, package {package_cost:?}, \
+             one branch {activation_cost:?}",
             unrelated.len(),
-            cost(&created),
-            cost(&package),
-            cost(&activated)
         );
     }
     assert_eq!(costs[0], costs[1], "no cost grows with the catalog");
@@ -696,10 +947,10 @@ fn node_writes_have_nothing_to_do_with_reverse_implications() {
     let write_all = |db: &mut Database, when: &str| {
         let before = recorded(db);
         for write in writes {
-            db.engine().trace_catalog();
+            trace(db);
             db.execute_cypher(write).expect(write);
-            let work = db.engine().take_catalog_trace();
-            println!("{when}: {write}: {:?}", cost(&work));
+            let (work, cost) = traced(db);
+            println!("{when}: {write}: {cost:?}");
             let reverse = |key: &[u8]| {
                 key.starts_with(IMPLIED_BY_KEY_PREFIX) || IMPLIED_BY_KEY_PREFIX.starts_with(key)
             };

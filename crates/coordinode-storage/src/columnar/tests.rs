@@ -465,6 +465,290 @@ fn a_name_whose_drop_failed_is_refused_until_a_drop_finishes() {
     assert!(reg.get("t").is_some());
 }
 
+/// Create `table` for a transaction, `declared` telling whether the catalog
+/// declares it, stamped `stamp`.
+fn create_for(
+    reg: &ColumnarTableRegistry,
+    table: &str,
+    declared: bool,
+    stamp: u64,
+) -> StorageResult<u64> {
+    let declared = || Ok(LabelId::new(1).filter(|_| declared));
+    reg.create_undecided(table, None, declared, || stamp, |_| Ok(()))
+}
+
+/// One creation finds what an unfinished drop left and gives the lock back to
+/// remove it; another creation of the name comes in that moment. One of them
+/// gets the name, and its tree, undecided or not, with the row in it, is not
+/// removed by the other.
+/// Bug prevented: the first decided to clear the name, let go of the lock,
+/// and then dropped whatever stood under the name, the second's tree
+/// included.
+#[test]
+fn a_leftover_is_never_removed_from_under_a_later_creation() {
+    use lsm_tree::AbstractTree as _;
+    use lsm_tree::fs::{Fault, FaultInjector, FaultOp, FaultRule};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let injector = Arc::new(FaultInjector::new());
+    let fs: Arc<dyn Fs> = Arc::new(lsm_tree::fs::FaultFs::with_injector(
+        lsm_tree::fs::StdFs,
+        Arc::clone(&injector),
+    ));
+    let reg = Arc::new(
+        ColumnarTableRegistry::open(
+            Arc::clone(&fs),
+            settings(vec![dir.path().to_path_buf()], fs, SyncMode::Normal),
+        )
+        .unwrap()
+        .0,
+    );
+    reg.create_or_open("t").unwrap();
+    injector.arm(
+        FaultRule::new(
+            FaultOp::RemoveDirAll,
+            Fault::Error(lsm_tree::io::ErrorKind::PermissionDenied),
+        )
+        .once(),
+    );
+    assert!(reg.drop_table("t").is_err(), "the armed removal fails");
+
+    /// Create `t` stamped `stamp` and write the stamp as its row.
+    fn create(reg: &ColumnarTableRegistry, stamp: u64) -> StorageResult<u64> {
+        create_for(reg, "t", false, stamp)?;
+        let value = stamp.to_be_bytes();
+        let row = ColumnarRow {
+            key: b"k",
+            value: &value,
+        };
+        write_columnar_rows(&reg.get("t").unwrap(), &[row]).unwrap();
+        Ok(stamp)
+    }
+
+    let (answer, answered) = mpsc::channel();
+    let second = Arc::clone(&reg);
+    *reg.before_leftover_removal.lock().unwrap() = Some(Box::new(move || {
+        let (done, finished) = mpsc::channel();
+        let creating = Arc::clone(&second);
+        std::thread::spawn(move || {
+            answer.send(create(&creating, 2)).unwrap();
+            done.send(()).unwrap();
+        });
+        // It either finishes here or waits for the removal under way.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while finished.try_recv().is_err() && second.retirement_state("t").1 == 0 {
+            assert!(Instant::now() < deadline, "the second creation is stuck");
+            std::thread::yield_now();
+        }
+    }));
+    let first = create(&reg, 1);
+    let second = answered.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    let winner = match (first, second) {
+        (Ok(stamp), Err(StorageError::Conflict)) | (Err(StorageError::Conflict), Ok(stamp)) => {
+            stamp
+        }
+        other => panic!("one creation gets the name: {other:?}"),
+    };
+    assert_eq!(reg.stamp("t"), Some(winner));
+    let row = reg.get("t").unwrap().get(b"k", u64::MAX).unwrap();
+    assert_eq!(row.as_deref(), Some(&winner.to_be_bytes()[..]));
+}
+
+/// A table's replacement stands beside it under an id of its own, and which
+/// of the two the name means follows the identity the catalog gives it. A
+/// transaction that set out to replace the old table is refused from the
+/// moment the replacement is declared, while the old tree still stands, and
+/// the replacement keeps its rows whatever becomes of that transaction. What
+/// a crash left of either tree is found once the identity in force is known.
+/// Bug prevented: with the replacement decided and the old tree not removed
+/// yet, a stale replacer took the tree in force for a leftover and removed it.
+#[test]
+fn a_replacement_stands_beside_the_table_it_replaces() {
+    use lsm_tree::AbstractTree as _;
+
+    let label = |raw: u32| LabelId::new(raw);
+    let (old, winner) = (label(5).unwrap(), label(9).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let reg = new_registry(dir.path());
+    create_for(&reg, "t", false, 1).unwrap();
+    reg.decide("t", 1);
+    let new = tree_id("t", winner, true);
+    assert_eq!(table_of_tree(&new), "t");
+    let replace = |tree: &str, declared: LabelId, stamp: u64| {
+        reg.create_undecided(
+            tree,
+            Some(("t", old)),
+            || Ok(Some(declared)),
+            || stamp,
+            |_| Ok(()),
+        )
+    };
+    replace(&new, old, 2).unwrap();
+    let row = ColumnarRow {
+        key: b"k",
+        value: b"winner",
+    };
+    write_columnar_rows(&reg.get(&new).unwrap(), &[row]).unwrap();
+
+    assert_eq!(reg.id_of("t", old), "t");
+    assert_eq!(reg.id_of("t", winner), new);
+    // A third transaction replaces neither while the second is undecided.
+    let third = tree_id("t", label(10).unwrap(), true);
+    assert!(matches!(
+        replace(&third, old, 3),
+        Err(StorageError::Conflict)
+    ));
+    assert!(reg.left_beside(|_| Ok(label(9))).unwrap() == [("t".to_owned(), 1)]);
+    assert!(
+        reg.left_beside(|_| Ok(label(5))).unwrap().is_empty(),
+        "a tree a transaction holds is its own"
+    );
+
+    // The second is declared, and its removal of the old tree is still to
+    // come: the third, which dropped the old table in its own view, comes in
+    // between and then ends.
+    reg.decide(&new, 2);
+    assert!(reg.get("t").is_some());
+    assert!(matches!(
+        replace(&third, winner, 4),
+        Err(StorageError::Conflict)
+    ));
+    reg.drop_stamped(&third, 4).unwrap();
+    let kept = reg.get(&new).expect("the tree in force stands");
+    let kept_row = kept.get(b"k", u64::MAX).unwrap();
+    assert_eq!(kept_row.as_deref(), Some(&b"winner"[..]));
+    drop(kept);
+    drop(reg);
+
+    let reg = new_registry(dir.path());
+    assert_eq!(
+        reg.left_beside(|_| Ok(label(5))).unwrap(),
+        [(new.clone(), 0)]
+    );
+    assert!(reg.left_beside(|_| Ok(None)).unwrap().is_empty());
+    reg.drop_table("t").unwrap();
+    assert_eq!(reg.id_of("t", winner), new);
+    assert!(
+        reg.get_declared("t", old).is_none(),
+        "a view of the old table does not reach the new one's tree"
+    );
+}
+
+/// The tree of a table named as another's tree id is never mistaken for it:
+/// `t` replaced under the identity 9 lives in `t@9`, the table `t@9` under
+/// the identity 12 in a tree of its own.
+#[test]
+fn a_table_named_as_a_tree_id_keeps_its_own_tree() {
+    let of_t = LabelId::new(9).unwrap();
+    let of_named = LabelId::new(12).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let reg = new_registry(dir.path());
+    let replaced = tree_id("t", of_t, true);
+    let named = tree_id("t@9", of_named, false);
+    for id in [&replaced, &named] {
+        create_for(&reg, id, false, 1).unwrap();
+    }
+    assert_eq!(replaced, "t@9");
+    assert_eq!(reg.id_of("t", of_t), replaced);
+    assert_eq!(reg.id_of("t@9", of_named), named);
+    reg.drop_stamped(&named, 1).unwrap();
+    assert!(
+        reg.get_declared("t@9", of_named).is_none(),
+        "without its tree the table does not fall back to another's"
+    );
+}
+
+/// A name that reads as an id with an identity is told apart from one: its
+/// tree always carries its own.
+#[test]
+fn a_name_that_reads_as_a_tree_id_is_qualified() {
+    let label = LabelId::new(4).unwrap();
+    assert_eq!(tree_id("t", label, false), "t");
+    for name in ["t@9", "@9", "t@9@4294967295"] {
+        let id = tree_id(name, label, false);
+        assert_ne!(id, name);
+        assert_eq!(table_of_tree(&id), name);
+    }
+    for plain in ["t@", "t@09", "t@0", "t@x", "t@4294967296", "a@b"] {
+        assert_eq!(tree_id(plain, label, false), plain);
+        assert_eq!(table_of_tree(plain), plain);
+    }
+}
+
+/// A table being created is refused to everyone else until it is decided,
+/// and then for as long as it is declared; a drop meant for another table of
+/// the name, by its stamp, leaves it.
+#[test]
+fn a_table_being_created_is_kept_from_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let reg = new_registry(dir.path());
+    assert_eq!(create_for(&reg, "t", false, 7).unwrap(), 7);
+    assert!(matches!(
+        create_for(&reg, "t", false, 8),
+        Err(StorageError::Conflict)
+    ));
+    reg.drop_stamped("t", 8).unwrap();
+    assert_eq!(reg.stamp("t"), Some(7));
+
+    reg.decide("t", 7);
+    assert!(matches!(
+        create_for(&reg, "t", true, 8),
+        Err(StorageError::Conflict)
+    ));
+    reg.drop_stamped("t", 7).unwrap();
+    assert_eq!(reg.stamp("t"), None);
+}
+
+/// A tree found under a name no table is declared by, left by a drop cut short
+/// after its commit or by a removal that failed, is removed before a new one
+/// is made: none of its rows show in the new table.
+#[test]
+fn a_new_table_starts_without_what_an_old_one_left() {
+    use lsm_tree::AbstractTree as _;
+    use lsm_tree::fs::{Fault, FaultInjector, FaultOp, FaultRule};
+
+    let dir = tempfile::tempdir().unwrap();
+    let injector = Arc::new(FaultInjector::new());
+    let fs: Arc<dyn Fs> = Arc::new(lsm_tree::fs::FaultFs::with_injector(
+        lsm_tree::fs::StdFs,
+        Arc::clone(&injector),
+    ));
+    let reg = ColumnarTableRegistry::open(
+        Arc::clone(&fs),
+        settings(vec![dir.path().to_path_buf()], fs, SyncMode::Normal),
+    )
+    .unwrap()
+    .0;
+    for removal_failed in [false, true] {
+        let row = ColumnarRow {
+            key: b"k1",
+            value: b"v1",
+        };
+        write_columnar_rows(&reg.create_or_open("t").unwrap(), &[row]).unwrap();
+        if removal_failed {
+            injector.arm(
+                FaultRule::new(
+                    FaultOp::RemoveDirAll,
+                    Fault::Error(lsm_tree::io::ErrorKind::PermissionDenied),
+                )
+                .once(),
+            );
+            assert!(reg.drop_table("t").is_err(), "the armed removal fails");
+        }
+        let stamp = create_for(&reg, "t", false, 9).unwrap();
+        let tree = reg.get("t").unwrap();
+        assert!(
+            tree.get(b"k1", u64::MAX).unwrap().is_none(),
+            "removal failed {removal_failed}"
+        );
+        drop(tree);
+        reg.drop_stamped("t", stamp).unwrap();
+    }
+}
+
 #[test]
 fn registry_recovers_tables_on_reopen() {
     let dir = tempfile::tempdir().unwrap();

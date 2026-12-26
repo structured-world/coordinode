@@ -1017,47 +1017,281 @@ fn the_types_reaching_a_label_are_those_of_the_view() {
     ));
 }
 
-/// A rebuild leaves exactly what the definitions state: a missing record is
-/// written, one no definition states removed, a wrong state corrected, and a
-/// second rebuild has nothing to write.
+/// A definition of a dump goes in with what it implies: a name nothing binds
+/// yet takes the dump's identity, one bound otherwise brings the types that
+/// imply it along to the dump's identity, a body put over the one in force
+/// changes the records with it, and a name dropped in the dump stays bound
+/// while a type here implies it. What is in already stages nothing.
 #[test]
-fn a_rebuild_restores_the_reverse_implications_of_the_definitions() {
+fn a_dumped_definition_goes_in_with_its_implications() {
     let fx = open_engine();
     let engine = &fx.engine;
     let oracle = coordinode_core::txn::timestamp::TimestampOracle::new();
     let store = LocalSchemaStore::new(engine);
+    let budget = std::sync::Arc::new(QueryBudget::new(1 << 20));
+    let restore = |txn: &mut Transaction<'_>, name: &str, binding, dumped: &dyn Fn(&str) -> _| {
+        store.restore_label_binding_txn(txn, name, binding, dumped, &budget)
+    };
+    let label = |raw| LabelId::new(raw).expect("an id");
+    let declared = |raw, state| LabelBinding {
+        id: label(raw),
+        revision: 1,
+        state,
+    };
+    // The dump's identities, far from what this store hands out.
+    let dumped = |name: &str| match name {
+        "Task" => LabelId::new(80),
+        "Thing" => LabelId::new(90),
+        "Other" => LabelId::new(91),
+        _ => None,
+    };
+    let active = |parent: &str, child: &str| {
+        (
+            parent.to_string(),
+            child.to_string(),
+            ImplicationState::Active,
+        )
+    };
+    // A type of this store implying a label the dump brings.
     store
-        .save_label(&implying("Task", &["Base", "Thing"], 1))
+        .save_label(&implying("Own", &["Thing"], 1))
         .expect("save");
-    let stated = recorded(engine);
-    let id = |name: &str| store.label_id(name).expect("read").expect("bound");
-    engine
-        .delete(Partition::Schema, &implied_by_key(id("Base"), id("Task")))
-        .expect("lose one");
-    engine
-        .put(
-            Partition::Schema,
-            &implied_by_key(id("Task"), id("Base")),
-            b"",
-        )
-        .expect("one nothing states");
-    engine
-        .put(
-            Partition::Schema,
-            &implied_by_key(id("Thing"), id("Task")),
-            &7u64.to_be_bytes(),
-        )
-        .expect("a wrong state");
-    assert_ne!(recorded(engine), stated);
+    let own_thing = store.label_id("Thing").expect("read").expect("bound");
+    assert_ne!(own_thing, label(90));
+    for name in ["Task", "Thing", "Other"] {
+        let id = dumped(name).expect("dumped");
+        engine
+            .put(Partition::Schema, &label_id_key(id), name.as_bytes())
+            .expect("identity");
+    }
 
+    // Its body is not in yet.
     let mut txn = identity_txn(engine, &oracle);
-    store.rebuild_implying_types_txn(&mut txn).expect("rebuild");
+    let task = declared(80, BindingState::Declared);
+    assert!(!restore(&mut txn, "Task", task, &dumped).expect("stage"));
+    assert!(txn.write_buffer_is_empty(), "nothing is made current");
+
+    let key = encode_label_schema_key(label(80), 1);
+    let body = |implies: &[&str]| implying("Task", implies, 1).to_msgpack().expect("encode");
+    store
+        .restore_label_body_txn(&mut txn, &key, &body(&["Other", "Thing"]), &dumped)
+        .expect("stage");
+    assert!(restore(&mut txn, "Task", task, &dumped).expect("stage"));
     commit_identity(&mut txn).expect("commit");
+    assert_eq!(store.label_id("Other").expect("read"), Some(label(91)));
+    assert_eq!(store.label_id("Thing").expect("read"), Some(own_thing));
+    assert_eq!(
+        recorded(engine),
+        [
+            active("Other", "Task"),
+            active("Thing", "Own"),
+            active("Thing", "Task"),
+        ]
+    );
+
+    // The dump's own record of the implied name.
+    let mut txn = identity_txn(engine, &oracle);
+    let thing = LabelBinding {
+        id: label(90),
+        revision: 0,
+        state: BindingState::Implicit,
+    };
+    assert!(restore(&mut txn, "Thing", thing, &dumped).expect("stage"));
+    commit_identity(&mut txn).expect("commit");
+    let under = |parent| {
+        engine
+            .prefix_scan(Partition::Schema, &implied_by_prefix(parent))
+            .expect("scan")
+            .count()
+    };
+    assert_eq!((under(own_thing), under(label(90))), (0, 2));
+
+    // Another body at the revision in force.
+    let mut txn = identity_txn(engine, &oracle);
+    store
+        .restore_label_body_txn(&mut txn, &key, &body(&["Thing"]), &dumped)
+        .expect("stage");
+    commit_identity(&mut txn).expect("commit");
+    let stated = [active("Thing", "Own"), active("Thing", "Task")];
     assert_eq!(recorded(engine), stated);
 
+    // All of it is in.
     let mut txn = identity_txn(engine, &oracle);
-    store.rebuild_implying_types_txn(&mut txn).expect("rebuild");
-    assert!(txn.write_buffer_is_empty(), "already as stated");
+    store
+        .restore_label_body_txn(&mut txn, &key, &body(&["Thing"]), &dumped)
+        .expect("stage");
+    assert!(restore(&mut txn, "Task", task, &dumped).expect("stage"));
+    // Dropped where the dump was made, implied here.
+    let dropped = declared(90, BindingState::Retired);
+    assert!(restore(&mut txn, "Thing", dropped, &dumped).expect("stage"));
+    assert!(txn.write_buffer_is_empty());
+
+    // A dropped type takes what it implied along.
+    for name in ["Own", "Task"] {
+        let id = store.label_id(name).expect("read").expect("bound");
+        let mut txn = identity_txn(engine, &oracle);
+        let dropped = LabelBinding {
+            id,
+            revision: 1,
+            state: BindingState::Retired,
+        };
+        assert!(restore(&mut txn, name, dropped, &dumped).expect("stage"));
+        commit_identity(&mut txn).expect("commit");
+    }
+    assert_eq!(recorded(engine), []);
+}
+
+/// A dump gives an implied name another identity, or drops the name, from a
+/// view that shows the types implying it. A type declared to imply it after
+/// that view, and before the commit, refuses the commit: its record is under
+/// the identity the name would lose. Read again, the change takes that type
+/// along, or leaves the name bound. The empty set is held to as well.
+/// Bug prevented: the change was held to nothing, so the new type's record
+/// stayed under an identity no name has, where no definition of the label
+/// finds it.
+#[test]
+fn a_type_declared_while_a_dump_rebinds_its_label_is_not_left_behind() {
+    use coordinode_storage::engine::transaction::CommitError;
+
+    let budget = std::sync::Arc::new(QueryBudget::new(1 << 20));
+    let dumped = |name: &str| (name == "Thing").then(|| LabelId::new(90)).flatten();
+    for (already, state) in [
+        (true, BindingState::Implicit),
+        (false, BindingState::Implicit),
+        (false, BindingState::Retired),
+    ] {
+        let case = format!("implied before: {already}, {state:?}");
+        let fx = open_engine();
+        let engine = &fx.engine;
+        let oracle = coordinode_core::txn::timestamp::TimestampOracle::new();
+        let store = LocalSchemaStore::new(engine);
+        if already {
+            store
+                .save_label(&implying("Own", &["Thing"], 1))
+                .expect("save");
+        }
+        let was = store.bind_label("Thing").expect("bind");
+        let becomes = LabelId::new(90).expect("an id");
+        engine
+            .put(Partition::Schema, &label_id_key(becomes), b"Thing")
+            .expect("identity");
+        let binding = LabelBinding {
+            id: becomes,
+            revision: 0,
+            state,
+        };
+
+        let restore = |txn: &mut Transaction<'_>| {
+            store
+                .restore_label_binding_txn(txn, "Thing", binding, &dumped, &budget)
+                .expect("stage")
+        };
+        let mut txn = identity_txn(engine, &oracle);
+        assert!(restore(&mut txn), "{case}");
+        assert!(!txn.write_buffer_is_empty(), "{case}");
+        store
+            .save_label(&implying("Child", &["Thing"], 1))
+            .expect("declared meanwhile");
+        let refused = commit_identity(&mut txn).expect_err("held to the types it read");
+        assert!(
+            matches!(&refused, CommitError::InvariantRefused { reason }
+                if reason.contains("ImplyingTypesComplete")),
+            "{case}: {refused:?}"
+        );
+        assert_eq!(store.label_id("Thing").expect("read"), Some(was), "{case}");
+
+        let mut txn = identity_txn(engine, &oracle);
+        assert!(restore(&mut txn), "{case}");
+        let now = if state == BindingState::Retired {
+            assert!(txn.write_buffer_is_empty(), "{case}");
+            was
+        } else {
+            commit_identity(&mut txn).expect("commit");
+            becomes
+        };
+        assert_eq!(store.label_id("Thing").expect("read"), Some(now), "{case}");
+        let child = store.label_id("Child").expect("read").expect("bound");
+        let under = |parent| {
+            engine
+                .get(Partition::Schema, &implied_by_key(parent, child))
+                .expect("read")
+                .is_some()
+        };
+        assert!(under(now), "{case}");
+        assert_eq!(under(was), now == was, "{case}");
+        assert_eq!(recorded(engine).len(), 1 + usize::from(already), "{case}");
+    }
+}
+
+/// The implications a label takes along to another identity are paid for: a
+/// budget too small for them refuses the change, whose transaction then
+/// commits nothing, and one with room holds them until it is let go.
+#[test]
+fn moving_many_implications_stays_within_the_budget() {
+    use coordinode_core::budget::BudgetStop;
+
+    const TYPES: usize = 200;
+    let fx = open_engine();
+    let engine = &fx.engine;
+    let oracle = coordinode_core::txn::timestamp::TimestampOracle::new();
+    let store = LocalSchemaStore::new(engine);
+    for n in 0..TYPES {
+        store
+            .save_label(&implying(&format!("Type{n}"), &["Thing"], 1))
+            .expect("save");
+    }
+    let was = store.label_id("Thing").expect("read").expect("bound");
+    let becomes = LabelId::new(9_000).expect("an id");
+    engine
+        .put(Partition::Schema, &label_id_key(becomes), b"Thing")
+        .expect("identity");
+    let binding = LabelBinding {
+        id: becomes,
+        revision: 0,
+        state: BindingState::Implicit,
+    };
+    let dumped = |_: &str| None;
+    let before = recorded(engine);
+    let under = |parent| {
+        engine
+            .prefix_scan(Partition::Schema, &implied_by_prefix(parent))
+            .expect("scan")
+            .count()
+    };
+
+    // Room for the list read, not for the records staged from it.
+    let small = std::sync::Arc::new(QueryBudget::new(10 << 10));
+    let mut txn = identity_txn(engine, &oracle);
+    let refused = store.restore_label_binding_txn(&mut txn, "Thing", binding, &dumped, &small);
+    assert!(
+        matches!(
+            &refused,
+            Err(StoreError::Budget(BudgetStop::Memory { .. })
+                | StoreError::Storage(coordinode_storage::error::StorageError::Budget(
+                    BudgetStop::Memory { .. }
+                )))
+        ),
+        "{refused:?}"
+    );
+    commit_identity(&mut txn).expect_err("a part of the change is not committed");
+    assert_eq!(recorded(engine), before);
+    assert_eq!((under(was), under(becomes)), (TYPES, 0));
+
+    let whole = std::sync::Arc::new(QueryBudget::new(1 << 20));
+    let batch = std::sync::Arc::new(whole.part());
+    let mut txn = identity_txn(engine, &oracle);
+    assert!(
+        store
+            .restore_label_binding_txn(&mut txn, "Thing", binding, &dumped, &batch)
+            .expect("stage")
+    );
+    assert!(whole.memory_used() > 0, "held while staged");
+    commit_identity(&mut txn).expect("commit");
+    drop(txn);
+    drop(batch);
+    assert_eq!(whole.memory_used(), 0, "let go with the batch");
+    assert_eq!(recorded(engine), before);
+    assert_eq!((under(was), under(becomes)), (0, TYPES));
 }
 
 /// An identity is never handed out twice: the next one follows the newest

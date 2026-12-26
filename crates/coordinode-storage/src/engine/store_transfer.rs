@@ -711,10 +711,15 @@ impl Deployment {
         };
         // Each namespace's catalog declares its own tables.
         for (namespace, _) in self.live_namespaces()? {
-            let declared: std::collections::BTreeSet<String> = catalog
-                .columnar_tables(&self.engine(namespace)?)?
-                .into_iter()
-                .collect();
+            let engine = self.engine(namespace)?;
+            let tables = catalog.columnar_tables(&engine)?;
+            #[cfg(feature = "columnar")]
+            let declared = tables
+                .iter()
+                .map(|table| engine.table_tree_id(table).map(String::from))
+                .collect::<StorageResult<std::collections::BTreeSet<String>>>()?;
+            #[cfg(not(feature = "columnar"))]
+            let declared: std::collections::BTreeSet<String> = tables.into_iter().collect();
             let pinned: std::collections::BTreeSet<String> = trees
                 .iter()
                 .filter_map(|tree| match &tree.name {

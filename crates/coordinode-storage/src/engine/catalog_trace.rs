@@ -10,15 +10,14 @@ use parking_lot::Mutex;
 use crate::engine::StorageIter;
 use crate::engine::partition::Partition;
 
-/// The catalog work done between [`StorageEngine::trace_catalog`] and
-/// [`StorageEngine::take_catalog_trace`], by every thread of the engine.
+/// The catalog work done between [`Deployment::trace_catalog`] and
+/// [`Deployment::take_catalog_trace`], by every thread of the engine.
 ///
-/// [`StorageEngine::trace_catalog`]: crate::engine::core::StorageEngine::trace_catalog
-/// [`StorageEngine::take_catalog_trace`]: crate::engine::core::StorageEngine::take_catalog_trace
+/// [`Deployment::trace_catalog`]: crate::engine::core::Deployment::trace_catalog
+/// [`Deployment::take_catalog_trace`]: crate::engine::core::Deployment::take_catalog_trace
 #[derive(Debug, Default, Clone)]
 pub struct CatalogWork {
-    /// Each catalog key looked up, as often as it was. A definition is
-    /// decoded from each lookup of its body.
+    /// Each catalog key looked up, as often as it was, found or not.
     pub lookups: Vec<Vec<u8>>,
     /// The prefix of each catalog scan, with how many records it gave.
     pub scans: Vec<(Vec<u8>, usize)>,

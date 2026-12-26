@@ -5,7 +5,7 @@
 //! whole or absent at the checkpoint's cut. Some operations change the
 //! trees in steps no commit gathers: a statement writing `STORAGE COLUMNAR`
 //! rows (each lands as it is made), one creating or dropping such a table
-//! (its tree is made or removed before its catalog entry commits), a repair
+//! (its tree is made before its catalog entry commits, or removed after), a repair
 //! rebuilding a tree (cleared, then filled again). Each such operation holds
 //! the set for its whole span ([`TreeSetHold`]); a capture holds it alone
 //! until every tree is pinned ([`TreeSetGate::exclusive`]), and so never

@@ -11,10 +11,12 @@ use std::ops::Bound;
 
 use coordinode_core::budget::QueryBudget;
 use coordinode_core::schema::definition::LabelSchema;
-use coordinode_core::schema::label_id::{LabelId, decode_implied_by_key, implied_by_prefix};
+use coordinode_core::schema::label_id::{
+    LabelId, decode_implied_by_key, implied_by_key, implied_by_prefix,
+};
 use coordinode_core::schema::labels::direct_implication_conflict;
 
-use super::{Closures, StagedPoints, Verdict, current_binding, label_body};
+use super::{Closures, StagedPoints, Verdict, current_binding, label_body, staged_schema_read};
 use crate::engine::core::StorageEngine;
 use crate::engine::partition::Partition;
 use crate::engine::transaction::WriteBuffer;
@@ -42,22 +44,42 @@ pub(super) fn agrees(
             Verdict::Undecidable
         });
     };
-    let implying = Implying {
+    let implying = |parent| Implying {
         engine,
         staged_points,
-        parent: binding.id,
+        parent,
         budget,
     };
+    // Dropped and made again in one attempt, the name is of another identity,
+    // and the one the attempt retires is judged like any dropped label.
+    let in_force = current_binding(engine, label, &WriteBuffer::new())?.and_then(|b| b.live_id());
+    let retired = in_force
+        .filter(|before| binding.live_id() != Some(*before))
+        .or((revision == 0).then_some(binding.id));
+    if let Some(retired) = retired
+        && let Some(child) = implying(retired).find(|child| Some(child.name.clone()))?
+    {
+        return Ok(Verdict::Contradicts(format!(":{child} implies it")));
+    }
     if revision == 0 {
-        return Ok(match implying.find(|child| Some(child.name.clone()))? {
-            Some(child) => Verdict::Contradicts(format!(":{child} implies it")),
-            None => Verdict::Holds,
-        });
+        return Ok(Verdict::Holds);
     }
     let Some(schema) = label_body(engine, label, revision, staged_points)? else {
         return Ok(Verdict::Undecidable);
     };
     for implied in schema.implications().into_keys() {
+        // The record was staged under the identity the name had for the
+        // attempt. A name dropped since, or used again, is of none or another:
+        // the attempt is made again rather than left implying a retired label.
+        let Some(parent) = current_binding(engine, implied, staged_points)?
+            .and_then(|b| b.live_id())
+            .map(|parent| implied_by_key(parent, binding.id))
+        else {
+            return Ok(Verdict::Broken);
+        };
+        if staged_schema_read(engine, staged_points, &parent)?.is_none() {
+            return Ok(Verdict::Broken);
+        }
         if let Some(parent) = definition(engine, implied, staged_points)?
             && let Some(conflict) = direct_implication_conflict(&schema, &parent)
         {
@@ -67,7 +89,7 @@ pub(super) fn agrees(
     if !requires_more(engine, &schema)? {
         return Ok(Verdict::Holds);
     }
-    let conflict = implying
+    let conflict = implying(binding.id)
         .find(|child| direct_implication_conflict(child, &schema).map(|why| why.to_string()))?;
     Ok(match conflict {
         Some(why) => Verdict::Contradicts(why),

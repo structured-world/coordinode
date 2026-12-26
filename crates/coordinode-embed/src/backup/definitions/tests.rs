@@ -23,7 +23,7 @@ fn a_definition_is_held_only_by_its_own_body() {
         if !pointer_first {
             dumped.current(POINTER.to_vec(), BODY.to_vec()).unwrap();
         }
-        dumped.missing()
+        dumped.whole().err()
     };
     for pointer_first in [true, false] {
         assert_eq!(missing(&[(BODY, b"x")], pointer_first), None);
@@ -40,6 +40,34 @@ fn a_definition_is_held_only_by_its_own_body() {
         }
     }
     assert_eq!(budget.memory_used(), 0, "all returned");
+}
+
+/// The labels a dump binds are found by name whatever order it lists them
+/// in, are paid for while they are held, and are refused past the limit.
+#[test]
+fn the_labels_of_a_dump_are_found_by_name_within_the_budget() {
+    use coordinode_core::schema::label_id::LabelId;
+    let id = |raw| LabelId::new(raw).unwrap();
+    let budget = QueryBudget::new(4096);
+    let mut dumped = DumpedDefinitions::new(&budget);
+    for (name, raw) in [("Thing", 9), ("Base", 3), ("Task", 5)] {
+        dumped.label(name, id(raw)).unwrap();
+    }
+    let labels = dumped.whole().map_err(drop).unwrap();
+    for (name, raw) in [("Base", Some(3)), ("Task", Some(5)), ("Thing", Some(9))] {
+        assert_eq!(labels.id(name).map(LabelId::get), raw);
+    }
+    assert_eq!(labels.id("Other"), None);
+    assert!(budget.memory_used() > 0);
+    drop(labels);
+    assert_eq!(budget.memory_used(), 0);
+
+    let mut dumped = DumpedDefinitions::new(&budget);
+    let refused = (1..).find_map(|raw| dumped.label(&format!("L{raw}"), id(raw)).err());
+    assert!(
+        matches!(refused, Some(BudgetStop::Memory { .. })),
+        "{refused:?}"
+    );
 }
 
 /// The keys are paid for as they are kept, and refused past the limit.

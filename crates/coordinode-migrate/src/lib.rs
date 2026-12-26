@@ -220,8 +220,8 @@ pub fn open_store(dir: &Path) -> anyhow::Result<coordinode_storage::engine::core
 
 /// The check every run makes first, the engine's own: every check an open
 /// makes before it writes (restore claims, engine format and revisions,
-/// placement of the trees, temporal layout), run in place and writing
-/// nothing. A store an open would refuse is refused here for the same
+/// placement of the trees, temporal layout, records of the implications),
+/// run in place and writing nothing. A store an open would refuse is refused here for the same
 /// reason.
 pub static STORE_FORMAT: Migration = Migration {
     name: "store-format",
@@ -247,7 +247,8 @@ fn survey_store_format(data: &Path) -> anyhow::Result<Vec<Finding>> {
                 | StorageError::UnsupportedFormat { .. }
                 | StorageError::RevisionsMissing { .. }
                 | StorageError::UnsupportedLayout { .. }
-                | StorageError::PreTimelineLayout { .. }),
+                | StorageError::PreTimelineLayout { .. }
+                | StorageError::ImplicationUnrecorded { .. }),
             ) => findings.push(Finding {
                 path: dir,
                 detail: refusal.to_string(),

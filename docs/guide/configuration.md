@@ -883,9 +883,11 @@ the tables' total debt), and each table also as its own
 where `namespace` is the id of the namespace the table is named in: two
 namespaces may each hold a table of one name, and each is judged, flushed
 and compacted on its own. A table's series exists exactly while the table
-does: `DROP TABLE` removes it at once, leaving a table of the same name in
-another namespace untouched, and a table created again under the name
-starts a series of its own. `DROP NAMESPACE` removes the series of all its
+does: `DROP TABLE` removes it once its transaction commits, leaving a table
+of the same name in another namespace untouched, and a table created again
+under the name starts a series of its own. One created in the transaction
+that dropped its predecessor is labelled `table="name@id"`, where `id` is the
+new table's label id. `DROP NAMESPACE` removes the series of all its
 tables at once, before their files are gone; a namespace closed for being
 idle keeps them. The warning logged on a stop names the table and
 its namespace. Read-only traffic is unaffected, and replicated (Raft) entry

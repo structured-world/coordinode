@@ -87,11 +87,34 @@ refused before the member or restore target it was meant for changes. This
 release does not convert that layout; the store stays with the release that
 reads it.
 
+The file also records that every declared `IMPLIES` is stored under the label
+it implies as well as in the type declaring it, on a line
+`record-revisions reverse-implications`. This release decides by those
+records whether a changed label still fits the types implying it. A directory
+this release creates carries the line. In one that does not, the first open
+reads the label definitions of every namespace and every entry of the
+retained log for an implication without its record. When there is none, the
+marker is updated and later opens read only the marker. From then on every
+release that looks for a line reading `record-revisions` alone refuses the
+directory: it would change definitions without keeping those records.
+
 ## Moving a directory from the previous release
 
-A directory the previous release (0.17) wrote holds nothing this release
-reads differently: it opens as it is, and its first open records its layout
-as described above. No conversion runs.
+What decides is the `ENGINE_FORMAT` file. A directory whose file has the line
+`record-revisions` alone was written by a release that keeps no records of
+implications. When no node type in it declares `IMPLIES`, it opens as it is,
+and its first open records its layout as described above.
+
+When some type declares `IMPLIES`, the directory is refused, with an error
+naming the type, the label it implies and where the definition was found.
+Nothing in it is changed, and the release that wrote it still opens it. The
+retained log counts like the trees: a definition in it refuses the directory
+even when the type was dropped since. A snapshot or image of such a store is
+refused before the member or restore target it was meant for changes. To
+move the data, take a logical backup with the release that wrote the
+directory and restore it into a new one with this release: the restore writes
+the records along with the definitions. No conversion runs on the directory
+itself.
 
 `coordinode-migrate`, built from the same source tree, checks the stores of a
 data directory offline, with the server stopped:

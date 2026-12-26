@@ -72,17 +72,7 @@ pub fn find_pre_timeline_row(config: &StorageConfig) -> StorageResult<Option<Pre
 fn find_in_trees(config: &StorageConfig) -> StorageResult<Option<PreTimelineFinding>> {
     use lsm_tree::{AbstractTree as _, Guard as _};
     let view = crate::engine::rebuild::inspecting(config);
-    let seqno = || {
-        lsm_tree::SharedSequenceNumberGenerator::from(lsm_tree::SequenceNumberCounter::default())
-    };
-    let records = view
-        .tree_config_at(
-            Partition::Deployment,
-            &TreeId::system(Partition::Deployment).dir(),
-            seqno(),
-            None,
-        )
-        .open()?;
+    let records = deployment_records(&view)?;
     let node_routing = routing(&records, config, Partition::Node)?;
     let history_routing = routing(&records, config, Partition::NodeHistory)?;
     for namespace in namespaces(config, &records)? {
@@ -90,7 +80,7 @@ fn find_in_trees(config: &StorageConfig) -> StorageResult<Option<PreTimelineFind
             .tree_config_at(
                 Partition::Node,
                 &TreeId::namespace(namespace, Partition::Node).dir(),
-                seqno(),
+                fresh_seqno(),
                 Some(&node_routing),
             )
             .open()?;
@@ -106,7 +96,7 @@ fn find_in_trees(config: &StorageConfig) -> StorageResult<Option<PreTimelineFind
             .tree_config_at(
                 Partition::NodeHistory,
                 &TreeId::namespace(namespace, Partition::NodeHistory).dir(),
-                seqno(),
+                fresh_seqno(),
                 Some(&history_routing),
             )
             .open()?;
@@ -130,9 +120,27 @@ fn find_in_trees(config: &StorageConfig) -> StorageResult<Option<PreTimelineFind
     Ok(None)
 }
 
+/// A sequence of its own for a tree opened only to be read.
+pub(super) fn fresh_seqno() -> lsm_tree::SharedSequenceNumberGenerator {
+    lsm_tree::SharedSequenceNumberGenerator::from(lsm_tree::SequenceNumberCounter::default())
+}
+
+/// The tree of the deployment's own records, opened through `view`
+/// ([`crate::engine::rebuild::inspecting`]).
+pub(super) fn deployment_records(view: &StorageConfig) -> StorageResult<lsm_tree::AnyTree> {
+    Ok(view
+        .tree_config_at(
+            Partition::Deployment,
+            &TreeId::system(Partition::Deployment).dir(),
+            fresh_seqno(),
+            None,
+        )
+        .open()?)
+}
+
 /// Where the tables of `part` lie, as the store recorded it; the default
 /// for `config`'s endpoints when it recorded none, as its open would take.
-fn routing(
+pub(super) fn routing(
     records: &lsm_tree::AnyTree,
     config: &StorageConfig,
     part: Partition,
@@ -152,7 +160,7 @@ fn routing(
 /// The namespaces the store's open would open: every one whose directory
 /// lies under an endpoint and every one the catalog holds live, less those
 /// the catalog holds dropping, whose trees the open removes unread.
-fn namespaces(
+pub(super) fn namespaces(
     config: &StorageConfig,
     records: &lsm_tree::AnyTree,
 ) -> StorageResult<std::collections::BTreeSet<NamespaceId>> {
@@ -202,7 +210,7 @@ fn find_in_logs(config: &StorageConfig) -> StorageResult<Option<PreTimelineFindi
 ///
 /// A log directory or one of its entries cannot be read: a store not read
 /// whole is never taken for one read.
-fn shard_logs(
+pub(super) fn shard_logs(
     config: &StorageConfig,
 ) -> StorageResult<std::collections::BTreeMap<crate::oplog::entry::ShardId, Vec<PathBuf>>> {
     let mut shards: std::collections::BTreeMap<_, Vec<PathBuf>> = std::collections::BTreeMap::new();

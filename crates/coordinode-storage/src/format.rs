@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use crate::engine::config::{Durability, StorageConfig};
 use crate::error::{StorageError, StorageResult};
 
+pub mod implications;
 pub mod timeline;
 
 /// Name of the marker file in the primary endpoint's directory.
@@ -69,8 +70,8 @@ pub enum FormatOpen {
     Created,
     /// Already in the current format.
     Current {
-        /// What the marker records of the store's temporal layout as the
-        /// open found it.
+        /// What the marker records of the store's layout as the open found
+        /// it.
         layout: MarkerLayout,
     },
     /// Migrated from the named format to the current one; the marker moves
@@ -82,19 +83,25 @@ pub enum FormatOpen {
         from: u32,
         /// The format it is in now.
         to: u32,
-        /// What the old marker recorded of the store's temporal layout,
-        /// which the step leaves as it was.
+        /// What the old marker recorded of the store's layout, which the
+        /// step leaves as it was.
         layout: MarkerLayout,
     },
 }
 
-/// What a format marker records of the store's temporal layout.
+/// What a format marker records of the store's layout beyond its format
+/// number, each established by reading the store and its log, or true of a
+/// directory this build made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarkerLayout {
+    /// All this build reads a store by: [`Self::Timeline`], and every
+    /// declared `IMPLIES` is recorded under the label it implies
+    /// ([`IMPLICATIONS_LINE`]).
+    TimelineAndImplications,
     /// Every temporal node version lies in its timeline and every history
-    /// assertion in its directory ([`TIMELINE_LINE`]): established by
-    /// reading the whole store and its log, or true of a directory this
-    /// build made.
+    /// assertion in its directory ([`TIMELINE_LINE`]), as a release keeping
+    /// no records of implications writes it. Nothing is said of those: the
+    /// next open reads the schema for them once.
     Timeline,
     /// Not established: a store whose layout an open has not read yet, or
     /// files written from a source this build has not judged (a stream from
@@ -210,22 +217,22 @@ fn prepare_held(
     let runs = coordinode_core::version::engine_format_version();
     let format = match (examined.format, dirs.first()) {
         (FormatDecision::Volatile, _) | (_, None) => FormatOpen::Volatile,
-        // The layout was read whole by the examination: recorded, so no
-        // later open reads it again.
+        // What the marker did not record was read by the examination:
+        // recorded, so no later open reads it again.
         (
             FormatDecision::Current {
-                layout: MarkerLayout::Unverified,
+                layout: MarkerLayout::Unverified | MarkerLayout::Timeline,
             },
             Some(&primary),
         ) => {
             write_marker(
                 primary,
                 runs,
-                MarkerLayout::Timeline,
+                MarkerLayout::TimelineAndImplications,
                 &crate::engine::footprint::Footprints::default(),
             )?;
             FormatOpen::Current {
-                layout: MarkerLayout::Timeline,
+                layout: MarkerLayout::TimelineAndImplications,
             }
         }
         (decision, Some(&primary)) => carry_out(primary, runs, decision)?,
@@ -315,11 +322,11 @@ fn carry_out(dir: &Path, runs: u32, decision: FormatDecision<'_>) -> StorageResu
             std::fs::create_dir_all(dir).map_err(|e| io_at("create", dir, e))?;
             // Before the footprints are measured: open charges the marker
             // with the rest of the directory. A directory this build makes
-            // holds nothing of the earlier temporal layout.
+            // holds nothing of an earlier layout.
             write_marker(
                 dir,
                 runs,
-                MarkerLayout::Timeline,
+                MarkerLayout::TimelineAndImplications,
                 &crate::engine::footprint::Footprints::default(),
             )?;
             FormatOpen::Created
@@ -340,8 +347,8 @@ fn carry_out(dir: &Path, runs: u32, decision: FormatDecision<'_>) -> StorageResu
 
 /// What the checks of an open found of its directories, nothing written.
 struct Examined<'d> {
-    /// The primary's format decision; a store of this format whose marker
-    /// does not record its layout has had its layout read whole.
+    /// The primary's format decision; a store of this format has been read
+    /// for whatever of its layout the marker does not record.
     format: FormatDecision<'static>,
     /// The claims a published restore left, which an open removes once its
     /// checks have passed.
@@ -351,14 +358,15 @@ struct Examined<'d> {
 /// Every check an open makes before it writes, writing nothing: an
 /// unfinished restore or another set's claim refuses, the primary's marker
 /// (read once) decides the format, a tree outside the sets refuses, and a
-/// store of this format whose marker does not record its temporal layout is
-/// read whole for a row of the earlier one.
+/// store of this format is read for what its marker does not record: a row
+/// of the earlier temporal layout, an implication without its record.
 ///
 /// # Errors
 ///
 /// [`StorageError::RestoreIncomplete`], [`StorageError::RestoreTarget`], a
 /// format refusal, [`StorageError::UnsupportedLayout`],
-/// [`StorageError::PreTimelineLayout`], or a directory, tree or log that
+/// [`StorageError::PreTimelineLayout`],
+/// [`StorageError::ImplicationUnrecorded`], or a directory, tree or log that
 /// cannot be read.
 fn examine<'d>(
     config: &StorageConfig,
@@ -439,6 +447,18 @@ fn examine<'d>(
     {
         return Err(found.refusal(primary));
     }
+    // One whose marker does not record its implications is read for one the
+    // label it implies has no record of, its schema trees and its log.
+    if let (
+        FormatDecision::Current {
+            layout: MarkerLayout::Unverified | MarkerLayout::Timeline,
+        },
+        Some(primary),
+    ) = (&format, primary)
+        && let Some(found) = implications::find_unrecorded_implication(config)?
+    {
+        return Err(found.refusal(primary));
+    }
     Ok(Examined {
         format,
         left_by_published,
@@ -447,8 +467,8 @@ fn examine<'d>(
 
 /// Whether an open of the store `config` names would get past every check
 /// it makes before it writes: its restore claims, its engine
-/// format and revisions, the placement of its trees, and its temporal
-/// layout. Reads only, writes nothing, records nothing: what a tool that
+/// format and revisions, the placement of its trees, its temporal layout and
+/// the records of its implications. Reads only, writes nothing, records nothing: what a tool that
 /// reports on a stopped server's directories asks. A directory an open
 /// would create or migrate passes. It says nothing about what the open
 /// finds past these checks.
@@ -619,14 +639,22 @@ fn marker_text(dir: &Path) -> StorageResult<Option<String>> {
 /// in their timeline ([`MarkerLayout::Timeline`]).
 pub const TIMELINE_LINE: &str = "temporal-timeline";
 
+/// The line of the format marker saying what [`REVISIONS_LINE`] says and
+/// that every declared `IMPLIES` is recorded under the label it implies
+/// ([`MarkerLayout::TimelineAndImplications`]). It stands in place of that
+/// line, which a release keeping no such records requires as it is: it would
+/// change definitions without their records and leave the marker as it was,
+/// so it refuses the store instead of opening it.
+pub const IMPLICATIONS_LINE: &str = "record-revisions reverse-implications";
+
 /// What a directory's marker records, read once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Marker {
     /// The engine format it names.
     format: u32,
-    /// Whether it carries [`REVISIONS_LINE`].
+    /// Whether it carries [`REVISIONS_LINE`] or [`IMPLICATIONS_LINE`].
     revisions: bool,
-    /// Whether it carries [`TIMELINE_LINE`].
+    /// What [`TIMELINE_LINE`] and [`IMPLICATIONS_LINE`] record.
     layout: MarkerLayout,
 }
 
@@ -647,19 +675,24 @@ fn parse_marker(dir: &Path) -> StorageResult<Option<Marker>> {
                 dir.join(MARKER_FILE).display()
             ))
         })?;
-    let mut marker = Marker {
-        format,
-        revisions: false,
-        layout: MarkerLayout::Unverified,
-    };
+    let (mut revisions, mut implications, mut timeline) = (false, false, false);
     for line in lines {
-        if line == REVISIONS_LINE {
-            marker.revisions = true;
-        } else if line == TIMELINE_LINE {
-            marker.layout = MarkerLayout::Timeline;
+        match line {
+            REVISIONS_LINE => revisions = true,
+            IMPLICATIONS_LINE => implications = true,
+            TIMELINE_LINE => timeline = true,
+            _ => {}
         }
     }
-    Ok(Some(marker))
+    Ok(Some(Marker {
+        format,
+        revisions: revisions || implications,
+        layout: match (timeline, implications) {
+            (true, true) => MarkerLayout::TimelineAndImplications,
+            (true, false) => MarkerLayout::Timeline,
+            (false, _) => MarkerLayout::Unverified,
+        },
+    }))
 }
 
 /// The format a directory's marker names, `None` without a marker.
@@ -668,7 +701,7 @@ pub fn read_marker(dir: &Path) -> StorageResult<Option<u32>> {
 }
 
 /// Whether the directory's marker says its records carry their revisions
-/// ([`REVISIONS_LINE`]).
+/// ([`REVISIONS_LINE`], [`IMPLICATIONS_LINE`]).
 ///
 /// # Errors
 ///
@@ -677,8 +710,8 @@ pub fn marker_has_revisions(dir: &Path) -> StorageResult<bool> {
     Ok(parse_marker(dir)?.is_some_and(|marker| marker.revisions))
 }
 
-/// What the directory's marker records of the store's temporal layout,
-/// `None` without a marker.
+/// What the directory's marker records of the store's layout, `None` without
+/// a marker.
 ///
 /// # Errors
 ///
@@ -688,8 +721,7 @@ pub fn marker_layout(dir: &Path) -> StorageResult<Option<MarkerLayout>> {
 }
 
 /// Record `format` as the directory's format, its records carrying their
-/// revisions, and `layout` as what is established of its temporal layout:
-/// written aside, made durable, then renamed over the marker, so a crash
+/// revisions, and `layout` as what is established of its layout: written aside, made durable, then renamed over the marker, so a crash
 /// leaves the old marker or the new one and never a torn one. The marker is
 /// charged to `footprints` before it is written.
 pub fn write_marker(
@@ -699,6 +731,9 @@ pub fn write_marker(
     footprints: &crate::engine::footprint::Footprints,
 ) -> StorageResult<()> {
     let text = match layout {
+        MarkerLayout::TimelineAndImplications => {
+            format!("{format}\n{IMPLICATIONS_LINE}\n{TIMELINE_LINE}\n")
+        }
         MarkerLayout::Timeline => format!("{format}\n{REVISIONS_LINE}\n{TIMELINE_LINE}\n"),
         MarkerLayout::Unverified => format!("{format}\n{REVISIONS_LINE}\n"),
     };

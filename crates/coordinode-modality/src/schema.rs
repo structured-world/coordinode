@@ -19,6 +19,7 @@
 //! the caller already holds the appropriate write authority (leader,
 //! valid revision number, …).
 
+use coordinode_core::budget::QueryBudget;
 use coordinode_core::schema::definition::{
     EdgeTypeSchema, LabelSchema, decode_label_binding_history_commit, encode_constraint_name_key,
     encode_edge_type_current_revision_key, encode_edge_type_schema_key,
@@ -825,52 +826,128 @@ impl<'a> LocalSchemaStore<'a> {
         Ok(out)
     }
 
-    /// Stage the reverse implications of the whole catalog as the definitions
-    /// `txn` sees state them, whatever the records held: what a restore,
-    /// which writes definitions past the publication that maintains them,
-    /// ends with. Only records that differ are written.
+    /// Stage `binding` as what a dump binds label name `name` to, with the
+    /// reverse implications of the definition it makes current: a reader of
+    /// the catalog never finds the one without the other. `false`, and nothing
+    /// staged, when the store does not hold that definition yet.
+    ///
+    /// `dumped` tells the identity the dump binds a name to: an implied name
+    /// nothing binds here yet is bound to that one, so its own record finds
+    /// the implication in place. A name the dump dropped stays bound while a
+    /// type of this store implies it, as a drop of it would be refused.
+    ///
+    /// Where the name goes over to another identity, or loses the one it
+    /// has, the commit answers for the types implying it being those read
+    /// here: one declared meanwhile refuses it, and the load is run again.
+    /// The records moved to another identity stay charged to `budget`, which
+    /// the caller keeps as long as `txn`.
     ///
     /// # Errors
     ///
-    /// A storage failure, or a definition that does not decode.
-    pub fn rebuild_implying_types_txn(&self, txn: &mut Transaction) -> StoreResult<()> {
-        let mut stated = std::collections::BTreeMap::new();
-        // A name used again after a drop has several identities and one
-        // definition.
-        let names: std::collections::BTreeSet<String> = self
-            .label_names()?
-            .into_iter()
-            .map(|(_, name)| name)
-            .collect();
-        for name in names {
-            let Some(schema) = self.load_label_txn(txn, &name)? else {
-                continue;
-            };
-            let implications = schema.implications();
-            if implications.is_empty() {
-                continue;
-            }
-            let child = self.bind_label_txn(txn, &name)?;
-            for (implied, state) in implications {
-                let parent = self.bind_label_txn(txn, implied)?;
-                stated.insert(implied_by_key(parent, child).to_vec(), state.encode());
-            }
+    /// A storage failure, a definition that does not decode, or the refusal of
+    /// `budget`, after which `txn` commits nothing.
+    pub fn restore_label_binding_txn(
+        &self,
+        txn: &mut Transaction,
+        name: &str,
+        binding: LabelBinding,
+        dumped: &dyn Fn(&str) -> Option<LabelId>,
+        budget: &std::sync::Arc<QueryBudget>,
+    ) -> StoreResult<bool> {
+        let key = encode_label_current_revision_key(name);
+        let bound = binding_at_key(txn, name, &key)?;
+        if bound == Some(binding) {
+            return Ok(true);
         }
-        for (key, held) in txn.prefix_scan(
-            Partition::Schema,
-            coordinode_core::schema::label_id::IMPLIED_BY_KEY_PREFIX,
-        )? {
-            match stated.get(key.as_slice()) {
-                Some(state) if held.as_slice() == state.as_slice() => {
-                    stated.remove(key.as_slice());
+        let revision = binding.declared_revision();
+        let next = if revision == 0 {
+            None
+        } else {
+            let body = encode_label_schema_key(binding.id, revision);
+            match txn.get(Partition::Schema, &body)? {
+                Some(body) => Some(decode_label_body(name, revision, &body)?),
+                None => return Ok(false),
+            }
+        };
+        let previous = match bound {
+            Some(bound) => definition_txn(txn, name, bound)?,
+            None => None,
+        };
+        let was = bound.and_then(|b| b.live_id());
+        let becomes = binding.live_id();
+        if let Some(was) = was
+            && becomes != Some(was)
+        {
+            let Some(becomes) = becomes else {
+                if is_implied_txn(txn, was, budget)? {
+                    return Ok(true);
                 }
-                Some(_) => {}
-                None => txn.delete(Partition::Schema, &key)?,
+                claim_implying_types_complete(txn, was);
+                stage_implied_by(self.engine, txn, was, previous.as_ref(), None)?;
+                txn.put(Partition::Schema, &key, &binding.encode())?;
+                txn.note_schema_change();
+                return Ok(true);
+            };
+            // The types implying the name imply it under its new identity.
+            move_implying_types(txn, was, becomes, budget)?;
+            claim_implying_types_complete(txn, was);
+            claim_implication_change(txn, was);
+            claim_implication_change(txn, becomes);
+            stage_implied_by(self.engine, txn, was, previous.as_ref(), None)?;
+        }
+        // Raw, as every record of a dump: the history of what a name was
+        // bound to covers the bindings made here, not the dump's.
+        txn.put(Partition::Schema, &key, &binding.encode())?;
+        txn.note_schema_change();
+        if let Some(becomes) = becomes {
+            let previous = previous.as_ref().filter(|_| was == Some(becomes));
+            bind_implied_as_dumped(self, txn, next.as_ref(), dumped)?;
+            stage_implied_by(self.engine, txn, becomes, previous, next.as_ref())?;
+        }
+        Ok(true)
+    }
+
+    /// Stage `body`, a dump's label definition, at its key `key`. One that
+    /// takes the place of the definition in force changes the reverse
+    /// implications with it; the same body changes nothing. `dumped` as in
+    /// [`Self::restore_label_binding_txn`].
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, or either body does not decode.
+    pub fn restore_label_body_txn(
+        &self,
+        txn: &mut Transaction,
+        key: &[u8],
+        body: &[u8],
+        dumped: &dyn Fn(&str) -> Option<LabelId>,
+    ) -> StoreResult<()> {
+        let stored = txn.get(Partition::Schema, key)?;
+        if stored.as_deref() == Some(body) {
+            return Ok(());
+        }
+        if let Some(stored) = stored {
+            let decode = |bytes: &[u8]| {
+                LabelSchema::from_msgpack(bytes).map_err(|e| StoreError::Decode {
+                    kind: "label schema",
+                    message: format!(
+                        "decode {}: {e}",
+                        coordinode_storage::error::printable_key(key)
+                    ),
+                })
+            };
+            let previous = decode(&stored)?;
+            if let Some(binding) = binding_txn(txn, &previous.name)?
+                && binding.declared_revision() != 0
+                && encode_label_schema_key(binding.id, binding.revision) == key
+            {
+                let next = decode(body)?;
+                bind_implied_as_dumped(self, txn, Some(&next), dumped)?;
+                stage_implied_by(self.engine, txn, binding.id, Some(&previous), Some(&next))?;
             }
         }
-        for (key, state) in stated {
-            txn.put(Partition::Schema, &key, &state)?;
-        }
+        txn.put(Partition::Schema, key, body)?;
+        txn.note_schema_change();
         Ok(())
     }
 
@@ -1099,8 +1176,6 @@ fn stage_implied_by(
     previous: Option<&LabelSchema>,
     next: Option<&LabelSchema>,
 ) -> StoreResult<()> {
-    use coordinode_core::txn::invariant::{Claim, ClaimPredicate};
-
     let store = LocalSchemaStore::new(engine);
     for (label, state) in changed_implications(previous, next) {
         let parent = match state {
@@ -1123,12 +1198,128 @@ fn stage_implied_by(
                 parent.id
             }
         };
-        let claim = Claim::new(
-            txn.implying_types_scope(parent),
-            ClaimPredicate::ImplicationChanged,
-            txn.schema_generation(),
-        );
-        txn.claim(claim);
+        claim_implication_change(txn, parent);
+    }
+    Ok(())
+}
+
+/// State that `txn` changes which types imply label `parent`.
+fn claim_implication_change(txn: &mut Transaction, parent: LabelId) {
+    use coordinode_core::txn::invariant::{Claim, ClaimPredicate};
+    let claim = Claim::new(
+        txn.implying_types_scope(parent),
+        ClaimPredicate::ImplicationChanged,
+        txn.schema_generation(),
+    );
+    txn.claim(claim);
+}
+
+/// Hold `txn` to the types implying label `parent` being those its view
+/// shows, none included.
+fn claim_implying_types_complete(txn: &mut Transaction, parent: LabelId) {
+    use coordinode_core::txn::invariant::{Claim, ClaimPredicate};
+    let claim = Claim::new(
+        txn.implying_types_scope(parent),
+        ClaimPredicate::ImplyingTypesComplete,
+        txn.schema_generation(),
+    );
+    txn.claim(claim);
+}
+
+/// Whether some type implies label `parent`, as `txn` sees it: the first
+/// record answers.
+fn is_implied_txn(txn: &Transaction, parent: LabelId, budget: &QueryBudget) -> StoreResult<bool> {
+    let start = implied_by_prefix(parent);
+    // Past every record of the label: each is its prefix and four bytes.
+    let end = [start.as_slice(), &[0xFF; 5]].concat();
+    let mut implied = false;
+    txn.range_for_each(Partition::Schema, &start, &end, budget, |_, _| {
+        implied = true;
+        Ok::<_, StoreError>(std::ops::ControlFlow::Break(()))
+    })?;
+    Ok(implied)
+}
+
+/// Stage the reverse implications of label `from` under `to` instead. The
+/// list read first is charged to `budget` while it is held, the staged
+/// records until `budget` is let go.
+fn move_implying_types(
+    txn: &mut Transaction,
+    from: LabelId,
+    to: LabelId,
+    budget: &std::sync::Arc<QueryBudget>,
+) -> StoreResult<()> {
+    let mut held = budget.empty_charge();
+    let mut moving: Vec<(LabelId, ImplicationState)> = Vec::new();
+    txn.prefix_for_each(
+        Partition::Schema,
+        &implied_by_prefix(from),
+        budget,
+        |key, value| {
+            let record = decode_implied_by_key(key)
+                .and_then(|(_, child)| Some((child, ImplicationState::decode(value)?)))
+                .ok_or_else(|| StoreError::Decode {
+                    kind: "reverse implication",
+                    message: format!(
+                        "a record of label {from} has a key of {} and a value of {} bytes",
+                        key.len(),
+                        value.len()
+                    ),
+                })?;
+            if moving.len() == moving.capacity() {
+                let more = moving.len().max(4);
+                held.grow((more * core::mem::size_of_val(&record)) as u64)?;
+                moving.reserve_exact(more);
+            }
+            moving.push(record);
+            Ok::<_, StoreError>(())
+        },
+    )?;
+    let before = txn.write_budget();
+    txn.charge_writes_to(Some(std::sync::Arc::clone(budget)));
+    for (child, state) in moving {
+        txn.delete(Partition::Schema, &implied_by_key(from, child))?;
+        txn.put(
+            Partition::Schema,
+            &implied_by_key(to, child),
+            &state.encode(),
+        )?;
+    }
+    txn.charge_writes_to(before);
+    Ok(())
+}
+
+/// Bind each name the dumped definition `schema` implies, and nothing binds
+/// here, to the identity the dump binds it to: its own record comes later or
+/// never, and the identity it is recorded under must be the dump's. A name
+/// the dump does not bind is left for an ordinary allocation.
+fn bind_implied_as_dumped(
+    store: &LocalSchemaStore<'_>,
+    txn: &mut Transaction,
+    schema: Option<&LabelSchema>,
+    dumped: &dyn Fn(&str) -> Option<LabelId>,
+) -> StoreResult<()> {
+    let Some(schema) = schema else {
+        return Ok(());
+    };
+    for implied in schema.implications().into_keys() {
+        if store.label_id_txn(txn, implied)?.is_some() {
+            continue;
+        }
+        let Some(id) = dumped(implied) else {
+            continue;
+        };
+        txn.put(Partition::Schema, &label_id_key(id), implied.as_bytes())?;
+        let binding = LabelBinding {
+            id,
+            revision: 0,
+            state: BindingState::Implicit,
+        };
+        txn.put(
+            Partition::Schema,
+            &encode_label_current_revision_key(implied),
+            &binding.encode(),
+        )?;
     }
     Ok(())
 }

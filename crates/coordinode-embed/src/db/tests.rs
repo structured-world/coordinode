@@ -1367,7 +1367,7 @@ fn a_lease_granted_during_a_restore_sends_it_back_to_the_check() {
             .map_err(|e| e.to_string())
     };
     let commit = |txn| db.commit_restored(txn);
-    let budget = coordinode_core::budget::QueryBudget::new(1 << 20);
+    let budget = Arc::new(coordinode_core::budget::QueryBudget::new(1 << 20));
     let target = RestoreTarget {
         engine: &db.engine,
         budget: &budget,

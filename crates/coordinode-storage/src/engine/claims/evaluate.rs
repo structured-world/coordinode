@@ -1009,7 +1009,7 @@ fn staged_schema_read(
 }
 
 /// The binding of label `name` as the attempt leaves it.
-fn current_binding(
+pub(crate) fn current_binding(
     engine: &StorageEngine,
     name: &str,
     staged_points: StagedPoints<'_>,

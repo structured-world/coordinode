@@ -60,6 +60,7 @@ use coordinode_storage::engine::batch::WriteBatch;
 use coordinode_storage::engine::core::{ColumnarTable, Deployment, StorageEngine};
 use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::store_transfer::ReceivedStore;
+use coordinode_storage::format::implications::DeclaredImplications;
 
 use crate::storage::{SnapshotMeta, Vote};
 
@@ -482,6 +483,13 @@ fn parse_body(reader: &mut impl IoRead) -> io::Result<ParsedSnapshot> {
                 }
             }
         }
+        if partition == Partition::Schema {
+            let mut declared = DeclaredImplications::default();
+            for (key, value) in &entries {
+                declared.put(key, value).map_err(io::Error::other)?;
+            }
+            refuse_unrecorded("snapshot", &declared)?;
+        }
         if partition != Partition::Raft {
             partitions.push((partition, entries));
         }
@@ -541,6 +549,21 @@ fn parse_body(reader: &mut impl IoRead) -> io::Result<ParsedSnapshot> {
         index_inventory,
         domain,
     })
+}
+
+/// Refuse the `source` (a snapshot, an image) whose schema declares an
+/// implication it has no record of under the implied label, before anything
+/// of it is installed: the receiver would take that label for one nothing
+/// implies.
+fn refuse_unrecorded(source: &str, declared: &DeclaredImplications) -> io::Result<()> {
+    match declared.unrecorded() {
+        None => Ok(()),
+        Some(found) => Err(io::Error::other(format!(
+            "the {source} declares :{} IMPLIES :{} without recording it under :{}: this \
+             release judges changes of a label by those records and does not derive them",
+            found.label, found.implied, found.implied
+        ))),
+    }
 }
 
 fn read_u32(reader: &mut impl IoRead) -> io::Result<u32> {
@@ -1162,6 +1185,9 @@ pub fn check_image<'b>(
         names: u64,
         history: bool,
         longest_record: u64,
+        /// The implications of the image and their records, charged to
+        /// `held` like the dictionary.
+        declared: DeclaredImplications,
     }
     impl<'b> ImageVisit<'b> for Checking<'b> {
         fn entry(
@@ -1200,6 +1226,16 @@ pub fn check_image<'b>(
                     .transfer(bytes, &mut self.held)
                     .map_err(|e| io::Error::other(format!("dictionary charge: {e:?}")))?;
                 self.dictionary.push((key, value));
+            } else if partition == Partition::Schema
+                && let Some(more) =
+                    DeclaredImplications::bytes_beyond(&key, &value).map_err(io::Error::other)?
+            {
+                charge.grow(more).map_err(memory_refused)?;
+                self.declared.put(&key, &value).map_err(io::Error::other)?;
+                let bytes = charge.bytes();
+                charge
+                    .transfer(bytes, &mut self.held)
+                    .map_err(|e| io::Error::other(format!("implication charge: {e:?}")))?;
             }
             Ok(())
         }
@@ -1225,8 +1261,11 @@ pub fn check_image<'b>(
         names: 0,
         history: false,
         longest_record: 0,
+        declared: DeclaredImplications::default(),
     };
     let walked = walk(reader, budget, &mut checking)?;
+    refuse_unrecorded("image", &checking.declared)?;
+    drop(checking.declared);
     let records = checking.dictionary.len() as u64;
     {
         // What verifying builds: a copy of every name thrice over, with

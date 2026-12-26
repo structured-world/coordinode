@@ -218,6 +218,27 @@ pub enum StorageError {
         row: coordinode_core::graph::node_history::PreTimelineRow,
     },
 
+    /// The store or its retained log declares an `IMPLIES` that is not
+    /// recorded under the label it implies, as a release keeping no such records wrote it.
+    /// This release judges a change of a label by those records and derives
+    /// none for a store written without them. Refusing it changes nothing.
+    #[error(
+        "{path} declares :{label} IMPLIES :{implied} in {place} without recording it under \
+         :{implied}; this release judges changes of :{implied} by that record and does not \
+         derive it, so the store stays with the release that wrote it: export a logical \
+         backup there and restore it here"
+    )]
+    ImplicationUnrecorded {
+        /// The directory refused.
+        path: String,
+        /// Where the definition was found: a schema tree, a log entry.
+        place: String,
+        /// The type declaring the implication.
+        label: String,
+        /// The label it implies.
+        implied: String,
+    },
+
     /// A restore into the data directory began and has not finished: the
     /// image there may be partial, so nothing opens it but the restore of
     /// the same image, run again. Opening it changes nothing.
@@ -243,10 +264,10 @@ pub enum StorageError {
 
     /// The store's catalog and the `STORAGE COLUMNAR` table trees it holds
     /// disagree, so no copy of it is consistent: a table the catalog declares
-    /// has no tree (a drop removed it and its catalog change did not commit),
-    /// or a tree has no table in the catalog (a create made it and its
-    /// catalog change did not commit). Nothing is taken; the table is created
-    /// or dropped again, and the copy then taken.
+    /// has no tree, or a tree has no table in the catalog (the process ended
+    /// between a drop's commit and the removal of its tree, or before a
+    /// creation committed). Nothing is taken; the table is dropped or created
+    /// again, and the copy then taken.
     #[error(
         "the catalog and the table trees of {namespace} disagree: declared without a tree \
          {declared_only:?}, a tree without a declaration {trees_only:?}"
@@ -261,9 +282,9 @@ pub enum StorageError {
     },
 
     /// A `STORAGE COLUMNAR` table the catalog declares has no tree to write
-    /// a row to: a drop removed it and its catalog change did not commit.
-    /// No new tree is made in its place, which would hold none of the
-    /// table's rows under its name; the table is dropped again.
+    /// a row to: it was removed by other means than the table's drop. No new
+    /// tree is made in its place, which would hold none of the table's rows
+    /// under its name; the table is dropped again.
     #[error("table {table} has no tree: drop it again")]
     TableTreeMissing {
         /// The table.

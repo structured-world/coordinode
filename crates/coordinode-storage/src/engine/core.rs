@@ -2325,13 +2325,37 @@ impl StorageEngine {
     #[cfg(feature = "columnar")]
     #[must_use]
     pub fn columnar_write_pressure(&self, table_id: &str) -> WritePressure {
-        let table = self
-            .columnar()
-            .map_or(0, |registry| registry.pressure(table_id));
+        self.with_memtable_pressure(
+            self.columnar()
+                .map_or(0, |registry| registry.pressure(table_id)),
+        )
+    }
+
+    /// The verdict of a table at `tier` with the memtables' shared one.
+    #[cfg(feature = "columnar")]
+    fn with_memtable_pressure(&self, tier: u8) -> WritePressure {
         let memtables = self
             .memtable_pressure
             .load(std::sync::atomic::Ordering::Relaxed);
-        WritePressure::from_u8(table.max(memtables))
+        WritePressure::from_u8(tier.max(memtables))
+    }
+
+    /// What a statement writing the `STORAGE COLUMNAR` table `table`,
+    /// declared as `label` in its view, writes into: the id of the table's
+    /// tree, and the verdict its rows meet
+    /// ([`Self::columnar_write_pressure`]).
+    ///
+    /// # Errors
+    ///
+    /// The namespace is closed.
+    #[cfg(feature = "columnar")]
+    pub fn columnar_write_target<'n>(
+        &self,
+        table: &'n str,
+        label: coordinode_core::schema::label_id::LabelId,
+    ) -> StorageResult<(std::borrow::Cow<'n, str>, WritePressure)> {
+        let (tree, tier) = self.columnar()?.judged_declared(table, label);
+        Ok((tree, self.with_memtable_pressure(tier)))
     }
 
     /// The columnar tables whose tree an open repaired with loss and which
@@ -2375,25 +2399,59 @@ impl StorageEngine {
         self.open_columnar_table(table_id).map(|(tree, _, _)| tree)
     }
 
-    /// [`Self::create_columnar_table`] within an operation that holds the
-    /// set of trees as `_held` from before the tree is made until its
-    /// catalog change commits. Returns the stamp of the tree it got, read
-    /// with the tree under the registry's lock: the timestamp it was created
-    /// at in this process, 0 for a table the store held when it opened. A
-    /// transaction that creates the table keeps the stamp, so its rows go
-    /// into that tree and into no other made under the name. No handle of
-    /// the tree is kept: a drop of the table waits for every one.
+    /// The namespace's table registry, for a transaction to come back to its
+    /// tables' trees by: the set it belongs to may be closed meanwhile.
+    #[cfg(feature = "columnar")]
+    pub(crate) fn table_registry(
+        &self,
+    ) -> StorageResult<std::sync::Weak<crate::columnar::ColumnarTableRegistry>> {
+        self.columnar().map(Arc::downgrade)
+    }
+
+    /// The id of the tree that holds the rows of the `STORAGE COLUMNAR`
+    /// table `table` as the catalog declares it now. It is the table's name,
+    /// unless the table replaced another of the name in one transaction, and
+    /// for a name the catalog does not have. A statement asks by the identity
+    /// its view has ([`Self::columnar_write_target`],
+    /// [`Self::columnar_for_each`]) instead.
     ///
     /// # Errors
     ///
-    /// As [`Self::create_columnar_table`].
+    /// The catalog cannot be read.
     #[cfg(feature = "columnar")]
-    pub fn create_columnar_table_held(
+    pub fn table_tree_id<'n>(&self, table: &'n str) -> StorageResult<std::borrow::Cow<'n, str>> {
+        let registry = self.columnar()?;
+        Ok(match crate::engine::table_trees::live_label(self, table)? {
+            Some(label) => registry.id_of(table, label),
+            None => table.into(),
+        })
+    }
+
+    /// Create the tree `table_id` for a transaction declaring its table,
+    /// which holds the set of trees, and return its stamp: the timestamp it
+    /// was created at in this process. `replaces` is the tree and the
+    /// identity of the table the transaction drops under the name. The
+    /// transaction keeps the stamp, so
+    /// its rows go into that tree and into no other made under the name. No
+    /// handle of the tree is kept: a drop of the table waits for every one.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::columnar::ColumnarTableRegistry::create_undecided`].
+    #[cfg(feature = "columnar")]
+    pub(crate) fn create_undecided_table(
         &self,
         table_id: &str,
-        _held: &crate::engine::tree_set::TreeSetHold,
+        replaces: Option<(&str, coordinode_core::schema::label_id::LabelId)>,
     ) -> StorageResult<lsm_tree::SeqNo> {
-        let (_, _, created_at) = self.open_columnar_table(table_id)?;
+        let table = crate::columnar::table_of_tree(table_id);
+        let created_at = self.columnar()?.create_undecided(
+            table_id,
+            replaces,
+            || crate::engine::table_trees::declared_label(self, table),
+            || self.next_seqno(),
+            |tree| self.start_table_coverage(tree),
+        )?;
         // Taken once, and called with its lock given back: what it runs may
         // create a table itself.
         #[cfg(any(test, feature = "test-faults"))]
@@ -2407,77 +2465,94 @@ impl StorageEngine {
     }
 
     /// The tree of `table_id`, created on first use, with the table's own
-    /// write-pressure tier and the tree's stamp. A table created here holds none of the entries
-    /// journalled before it existed (those belonged to a dropped table of the
-    /// same name, if any), so on a journalled engine it gets a coverage base
-    /// at the journal's next index, made durable before any row can reach it.
+    /// write-pressure tier and the tree's stamp.
     #[cfg(feature = "columnar")]
     fn open_columnar_table(&self, table_id: &str) -> StorageResult<(lsm_tree::AnyTree, u8, u64)> {
         self.columnar()?.open_judged(
             table_id,
             || self.next_seqno(),
-            |tree| {
-                let Some(oplog) = &self.oplog else {
-                    return Ok(());
-                };
-                // Every row for this table is journalled only after its writer got
-                // the tree, which the registry lock held here prevents, so each of
-                // them gets an index at or above `next`. Other commits appending
-                // meanwhile touch other trees.
-                let next = oplog
-                    .lock()
-                    .map_err(|_| StorageError::Io("oplog journal mutex poisoned".into()))?
-                    .next_index();
-                tree.insert(
-                    Domain::Journal.base_key(),
-                    coverage::encode_base(next, &[]),
-                    self.next_seqno(),
-                );
-                tree.flush_active_memtable(0)?;
-                tree.persist_flushes()?;
-                Ok(())
-            },
+            |tree| self.start_table_coverage(tree),
         )
     }
 
-    /// Handle to an existing `STORAGE COLUMNAR` table tree, or `None` if no such
-    /// table is registered on this node.
+    /// Start the coverage record of a table's `tree` made just now. The table
+    /// holds none of the entries journalled before it existed (those belonged
+    /// to a dropped table of the same name, if any), so on a journalled
+    /// engine it gets a coverage base at the journal's next index, made
+    /// durable before any row can reach it. The caller holds the registry's
+    /// lock.
+    #[cfg(feature = "columnar")]
+    fn start_table_coverage(&self, tree: &lsm_tree::AnyTree) -> StorageResult<()> {
+        let Some(oplog) = &self.oplog else {
+            return Ok(());
+        };
+        // Every row for this table is journalled only after its writer got
+        // the tree, which the registry lock prevents, so each of them gets an
+        // index at or above `next`. Other commits appending meanwhile touch
+        // other trees.
+        let next = oplog
+            .lock()
+            .map_err(|_| StorageError::Io("oplog journal mutex poisoned".into()))?
+            .next_index();
+        tree.insert(
+            Domain::Journal.base_key(),
+            coverage::encode_base(next, &[]),
+            self.next_seqno(),
+        );
+        tree.flush_active_memtable(0)?;
+        tree.persist_flushes()?;
+        Ok(())
+    }
+
+    /// Handle to the existing `STORAGE COLUMNAR` table tree `table_id`
+    /// ([`Self::table_tree_id`]), or `None` if no such tree is registered on
+    /// this node.
     #[cfg(feature = "columnar")]
     pub fn columnar_table_tree(&self, table_id: &str) -> Option<lsm_tree::AnyTree> {
         self.columnar().ok()?.get(table_id)
     }
 
-    /// Drop a `STORAGE COLUMNAR` table: release its tree handle and delete its
-    /// on-disk directory. Idempotent.
+    /// Drop the `STORAGE COLUMNAR` table tree `table_id`: release its handle
+    /// and delete its on-disk directory. Idempotent.
     ///
     /// # Errors
     ///
     /// Returns [`StorageError::Engine`] if the directory removal fails.
     #[cfg(feature = "columnar")]
     pub fn drop_columnar_table(&self, table_id: &str) -> StorageResult<()> {
-        let held = self.hold_tree_set();
-        self.drop_columnar_table_held(table_id, &held)
+        let _held = self.hold_tree_set();
+        self.columnar()?.drop_table(table_id)
     }
 
-    /// [`Self::drop_columnar_table`] within an operation that holds the set
-    /// of trees as `_held` from before the tree is removed until its catalog
-    /// change commits.
+    /// Remove the table trees a crash left beside the one in force, when a
+    /// transaction was replacing a table: the old tree of one that committed,
+    /// the new one of one that did not. For a store whose catalog is whole
+    /// once its journal is replayed; the catalog of a group's member may
+    /// still have the commit ahead of it in the group's log.
     ///
     /// # Errors
     ///
-    /// As [`Self::drop_columnar_table`].
+    /// The catalog cannot be read, or a directory cannot be removed: what is
+    /// left is not read, and the next call removes it.
     #[cfg(feature = "columnar")]
-    pub fn drop_columnar_table_held(
-        &self,
-        table_id: &str,
-        _held: &crate::engine::tree_set::TreeSetHold,
-    ) -> StorageResult<()> {
-        self.columnar()?.drop_table(table_id)?;
+    pub fn remove_replaced_tables(&self) -> StorageResult<()> {
+        let _held = self.hold_tree_set();
+        let registry = self.columnar()?;
+        let left =
+            registry.left_beside(|name| crate::engine::table_trees::live_label(self, name))?;
+        for (tree, stamp) in left {
+            registry.drop_stamped(&tree, stamp)?;
+        }
+        Ok(())
+    }
+
+    /// The tree of a table whose drop committed is removed.
+    #[cfg(feature = "columnar")]
+    pub(crate) fn table_dropped(&self) {
         #[cfg(any(test, feature = "test-faults"))]
         if let Some(hook) = self.on_table_dropped.lock().as_mut() {
             hook();
         }
-        Ok(())
     }
 
     /// Insert a row `(key, value)` into a `STORAGE COLUMNAR` table's tree at
@@ -2520,13 +2595,15 @@ impl StorageEngine {
         self.insert_columnar_row(table_id, &tree, table_tier, key, value, seqno)
     }
 
-    /// [`Self::columnar_insert_held`] into a table whose tree exists: a statement
-    /// writes rows into the tree its table's creation made, never into a new
+    /// [`Self::columnar_insert_held`] into the tree `table_id`
+    /// ([`Self::columnar_write_target`]) of a table, when it exists: a
+    /// statement writes rows into the tree its table's creation made, never into a new
     /// one standing in for a tree a drop removed, so a tree under a table's
     /// name is the one that table was created with. `read_at` is the
     /// snapshot the statement read the table's definition at, and
     /// `created_here` the stamp of the tree its own transaction created
-    /// under the name, if it did ([`Self::create_columnar_table_held`]): a
+    /// under the name, if it did
+    /// ([`Transaction::create_table_tree`](crate::engine::transaction::Transaction::create_table_tree)): a
     /// tree newer than the snapshot and not that one belongs to a table
     /// created again under the name since, and the row is refused before it
     /// is written.
@@ -2549,16 +2626,13 @@ impl StorageEngine {
         value: Vec<u8>,
         seqno: lsm_tree::SeqNo,
     ) -> StorageResult<()> {
-        let (tree, table_tier, created_at) =
-            self.columnar()?.get_stamped(table_id).ok_or_else(|| {
-                StorageError::TableTreeMissing {
-                    table: table_id.to_owned(),
-                }
-            })?;
+        let table = || crate::columnar::table_of_tree(table_id).to_owned();
+        let (tree, table_tier, created_at) = self
+            .columnar()?
+            .get_stamped(table_id)
+            .ok_or_else(|| StorageError::TableTreeMissing { table: table() })?;
         if created_at > read_at && created_here != Some(created_at) {
-            return Err(StorageError::TableCreatedSinceRead {
-                table: table_id.to_owned(),
-            });
+            return Err(StorageError::TableCreatedSinceRead { table: table() });
         }
         self.insert_columnar_row(table_id, &tree, table_tier, key, value, seqno)
     }
@@ -2645,9 +2719,9 @@ impl StorageEngine {
             .unwrap_or(Ok(()))
     }
 
-    /// Scan every row of a `STORAGE COLUMNAR` table visible at `snapshot`,
-    /// returned as `(key, value)` byte pairs in key order. Empty if the table
-    /// has no tree yet.
+    /// Scan every row of the `STORAGE COLUMNAR` table tree `table_id`
+    /// ([`Self::table_tree_id`]) visible at `snapshot`, returned as
+    /// `(key, value)` byte pairs in key order. Empty if there is no such tree.
     ///
     /// # Errors
     ///
@@ -2687,9 +2761,10 @@ impl StorageEngine {
         Ok(out)
     }
 
-    /// The rows [`Self::columnar_scan`] returns, handed to `visit` in key
-    /// order one engine batch at a time and never collected beyond a batch.
-    /// Each batch's rows are charged to `budget` while they are visited, and
+    /// The rows of the table `table`, declared as `label` in the reader's
+    /// view, that [`Self::columnar_scan`] of its tree would return, handed to
+    /// `visit` in key order one engine batch at a time and never collected
+    /// beyond a batch. Each batch's rows are charged to `budget` while they are visited, and
     /// each row counts one unit of its work.
     ///
     /// # Errors
@@ -2699,7 +2774,7 @@ impl StorageEngine {
     #[cfg(feature = "columnar")]
     pub fn columnar_for_each<E>(
         &self,
-        table_id: &str,
+        (table, label): (&str, coordinode_core::schema::label_id::LabelId),
         snapshot: lsm_tree::SeqNo,
         budget: &coordinode_core::budget::QueryBudget,
         mut visit: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
@@ -2709,7 +2784,7 @@ impl StorageEngine {
     {
         use lsm_tree::table::columnar::{COL_SEQNO, COL_USER_KEY, COL_VALUE, COL_VALUE_TYPE};
 
-        let Some(tree) = self.columnar()?.get(table_id) else {
+        let Some(tree) = self.columnar()?.get_declared(table, label) else {
             return Ok(());
         };
         for batch in tree
@@ -2741,9 +2816,10 @@ impl StorageEngine {
         Ok(())
     }
 
-    /// Every `STORAGE COLUMNAR` table with its rows visible at `snapshot`, in
-    /// table-id order: the columnar half of a whole-store snapshot. Empty in
-    /// a build without columnar support.
+    /// Every `STORAGE COLUMNAR` table, by the id of its tree in force, with
+    /// its rows visible at `snapshot`, in id order: the columnar half of a
+    /// whole-store snapshot. A tree another replaced or is to replace is left
+    /// out. Empty in a build without columnar support.
     ///
     /// # Errors
     ///
@@ -2756,6 +2832,9 @@ impl StorageEngine {
         {
             let mut tables = Vec::new();
             for table_id in self.columnar()?.table_ids() {
+                if self.table_tree_id(crate::columnar::table_of_tree(&table_id))? != table_id {
+                    continue;
+                }
                 let rows = self.columnar_scan(&table_id, snapshot)?;
                 tables.push((table_id, rows));
             }
@@ -3819,7 +3898,7 @@ impl Deployment {
         crate::format::write_marker(
             target,
             coordinode_core::version::engine_format_version(),
-            crate::format::MarkerLayout::Timeline,
+            crate::format::MarkerLayout::TimelineAndImplications,
             &self.footprints,
         )
     }
@@ -9966,8 +10045,8 @@ impl Deployment {
         self.catalog_trace.take()
     }
 
-    /// Run `hook` once a drop within an operation
-    /// ([`StorageEngine::drop_columnar_table_held`]) has removed a table's tree. For
+    /// Run `hook` once a transaction whose drop of a table committed has
+    /// removed the table's tree, before it lets the set of trees go. For
     /// tests of what a capture sees of a drop under way.
     #[cfg(any(test, feature = "test-faults"))]
     pub fn set_table_dropped_hook(&self, hook: Option<Box<dyn FnMut() + Send>>) {
@@ -9981,10 +10060,9 @@ impl Deployment {
         *self.on_columnar_row.lock() = hook;
     }
 
-    /// Run `hook` once a creation within an operation
-    /// ([`StorageEngine::create_columnar_table_held`]) has its tree and stamp, before
-    /// the operation records them. For tests of a table dropped and created
-    /// again in between.
+    /// Run `hook` once a transaction creating a table has its tree and stamp,
+    /// before it records them. For tests of a table dropped and created again
+    /// in between.
     #[cfg(any(test, feature = "test-faults"))]
     pub fn set_table_created_hook(&self, hook: Option<Box<dyn FnMut() + Send>>) {
         *self.on_table_created.lock() = hook;

@@ -33,6 +33,9 @@ parking_lot = { workspace = true }
 # Lets COORDINODE_TEST_ENGINE_FORMAT_BUMP raise the engine format version,
 # so a test suite runs two versions side by side. Never in a shipped build.
 test-format-bump = []
+# Counts the label definitions the process decodes, for tests of what a
+# statement reads. Never in a shipped build.
+count-decodes = []
 
 [dev-dependencies]
 tempfile = { workspace = true }

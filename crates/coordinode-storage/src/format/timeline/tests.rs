@@ -210,7 +210,7 @@ fn a_store_in_this_layout_without_the_line_opens_and_is_recorded() {
     drop(Deployment::open(&config(dir.path())).expect("opens"));
     assert_eq!(
         marker_layout(dir.path()).expect("marker"),
-        Some(MarkerLayout::Timeline)
+        Some(MarkerLayout::TimelineAndImplications)
     );
     drop(Deployment::open(&config(dir.path())).expect("opens again"));
 }
@@ -222,7 +222,7 @@ fn a_new_store_records_its_layout() {
     drop(Deployment::open(&config(dir.path())).expect("open"));
     assert_eq!(
         marker_layout(dir.path()).expect("marker"),
-        Some(MarkerLayout::Timeline)
+        Some(MarkerLayout::TimelineAndImplications)
     );
 }
 
@@ -345,6 +345,6 @@ fn a_last_segment_without_a_whole_header_is_no_entry() {
     drop(Deployment::open(&config(dir.path())).expect("opens"));
     assert_eq!(
         marker_layout(dir.path()).expect("marker"),
-        Some(MarkerLayout::Timeline)
+        Some(MarkerLayout::TimelineAndImplications)
     );
 }

@@ -317,6 +317,29 @@ pub enum CommitError {
     },
 }
 
+#[cfg(feature = "columnar")]
+impl CommitError {
+    /// Whether this answer to writes already given to the log or the engine
+    /// says that none of them applied or will. Anything it leaves open,
+    /// a failure while they were being applied included, is `false`.
+    fn applied_nothing(&self) -> bool {
+        matches!(
+            self,
+            Self::NotLeader { .. }
+                | Self::Mismatched(_)
+                | Self::RefusedByLog(_)
+                | Self::LeadershipChanged { .. }
+                | Self::OperationSettled { .. }
+                | Self::Storage(
+                    StorageError::AccessRefused(_)
+                        | StorageError::UnknownNamespace { .. }
+                        | StorageError::CapacityExhausted { .. }
+                        | StorageError::OutOfSpace { .. }
+                )
+        )
+    }
+}
+
 /// Map a storage [`Partition`] to its wire [`PartitionId`] for Raft proposals.
 fn partition_to_id(p: Partition) -> PartitionId {
     match p {
@@ -586,17 +609,14 @@ pub struct Transaction<'a> {
     /// creation until its last state drops. `None` only once
     /// [`Self::take_state`] has moved it to the parked state.
     open: Option<OpenTransaction>,
-    /// The set of trees, held from the first change this transaction makes
-    /// to them outside its commit until its last state drops
-    /// ([`Self::hold_tree_set`]).
-    tree_set: Option<crate::engine::tree_set::TreeSetHold>,
-    /// Rows of this attempt landed in such a tree beside its commit
+    /// The `STORAGE COLUMNAR` tables this transaction creates and drops, and
+    /// the set of trees, held from the first change it makes to them outside
+    /// its commit until its last state drops ([`Self::hold_tree_set`]).
+    #[cfg(feature = "columnar")]
+    tables: crate::engine::table_trees::TableTrees,
+    /// Rows of this attempt landed in such a table's tree beside its commit
     /// ([`Self::note_rows_landed`]).
     rows_landed: bool,
-    /// `STORAGE COLUMNAR` tables this transaction created, each with the
-    /// stamp of the tree it made ([`Self::note_table_created`]): those trees
-    /// are newer than its snapshot, and its own.
-    created_tables: Vec<(String, lsm_tree::SeqNo)>,
     /// DERIVED index work: entries staged in the write buffer that the unit
     /// logs as sealed work rather than as mutations.
     derived: derived::DerivedLedger,
@@ -765,10 +785,10 @@ pub struct TransactionState {
     /// Parked with the rest: the transaction stays open between statements.
     open: Option<OpenTransaction>,
     /// Parked: a table one statement created or dropped commits with the
-    /// last, and the set stays held until then.
-    tree_set: Option<crate::engine::tree_set::TreeSetHold>,
-    /// Parked: a later statement writes the tables an earlier one created.
-    created_tables: Vec<(String, lsm_tree::SeqNo)>,
+    /// last, a later one writes the tables an earlier one created, and the
+    /// set of trees stays held until then.
+    #[cfg(feature = "columnar")]
+    tables: crate::engine::table_trees::TableTrees,
     /// Parked: the rows one statement landed stay whatever becomes of the
     /// commit, which says so when it is refused.
     rows_landed: bool,
@@ -1075,9 +1095,9 @@ impl<'a> Transaction<'a> {
             validate_from,
             opened_in,
             open: Some(engine.open_transaction()),
-            tree_set: None,
+            #[cfg(feature = "columnar")]
+            tables: Default::default(),
             rows_landed: false,
-            created_tables: Vec::new(),
             derived: derived::DerivedLedger::default(),
             range_removals: Vec::new(),
             stamped: BTreeMap::new(),
@@ -1384,8 +1404,8 @@ impl<'a> Transaction<'a> {
             validate_from: self.validate_from,
             opened_in: self.opened_in,
             open: self.open,
-            tree_set: self.tree_set,
-            created_tables: self.created_tables,
+            #[cfg(feature = "columnar")]
+            tables: self.tables,
             rows_landed: self.rows_landed,
             derived: self.derived,
             range_removals: self.range_removals,
@@ -1428,8 +1448,8 @@ impl<'a> Transaction<'a> {
             validate_from: self.validate_from,
             opened_in: self.opened_in,
             open: self.open.take(),
-            tree_set: self.tree_set.take(),
-            created_tables: std::mem::take(&mut self.created_tables),
+            #[cfg(feature = "columnar")]
+            tables: std::mem::take(&mut self.tables),
             rows_landed: self.rows_landed,
             derived: std::mem::take(&mut self.derived),
             range_removals: std::mem::take(&mut self.range_removals),
@@ -1480,9 +1500,9 @@ impl<'a> Transaction<'a> {
             validate_from: state.validate_from,
             opened_in: state.opened_in,
             open: state.open,
-            tree_set: state.tree_set,
+            #[cfg(feature = "columnar")]
+            tables: state.tables,
             rows_landed: state.rows_landed,
-            created_tables: state.created_tables,
             derived: state.derived,
             range_removals: state.range_removals,
             stamped: state.stamped,
@@ -1504,9 +1524,9 @@ impl<'a> Transaction<'a> {
     /// set stays held until the transaction's last state drops, after its
     /// commit or its abandonment, so a capture never sees it half done. Waits
     /// while a capture or a repair has the set.
+    #[cfg(feature = "columnar")]
     pub fn hold_tree_set(&mut self) -> &crate::engine::tree_set::TreeSetHold {
-        let engine = self.engine;
-        self.tree_set.get_or_insert_with(|| engine.hold_tree_set())
+        self.tables.hold(self.engine)
     }
 
     /// Record that a row landed in a `STORAGE COLUMNAR` table, where a
@@ -1521,26 +1541,61 @@ impl<'a> Transaction<'a> {
         self.rows_landed
     }
 
-    /// Record that this transaction created the `STORAGE COLUMNAR` table
-    /// `table`, its tree stamped `created_at`
-    /// ([`StorageEngine::create_columnar_table_held`]): its later rows go into
-    /// that tree, newer than its snapshot, and into no other made under the
-    /// name.
-    pub fn note_table_created(&mut self, table: &str, created_at: lsm_tree::SeqNo) {
-        self.created_tables.retain(|(name, _)| name != table);
-        self.created_tables.push((table.to_owned(), created_at));
+    /// Create the tree of the `STORAGE COLUMNAR` table `table`, whose
+    /// declaration this transaction staged. It exists before the commit, so
+    /// the set of trees is held until the transaction ends; its later rows go
+    /// into that tree and into no other made under the name, one the
+    /// transaction dropped included. The tree is removed when the transaction
+    /// does not commit.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Conflict`] when another transaction declared a table
+    /// of the name, or is creating one; the tree cannot be made.
+    #[cfg(feature = "columnar")]
+    pub fn create_table_tree(&mut self, table: &str) -> StorageResult<()> {
+        self.tables.create(self.engine, table, &self.write_buffer)?;
+        if self.oracle.is_none() {
+            // Its declaration is in force as it was written.
+            self.tables.settle(self.engine);
+        }
+        Ok(())
+    }
+
+    /// Drop the tree of the `STORAGE COLUMNAR` table `table` whose drop this
+    /// transaction staged: it is removed once the commit is decided, and
+    /// stays, every row in it, when the transaction does not commit.
+    ///
+    /// # Errors
+    ///
+    /// The catalog cannot be read, or a tree this transaction itself created
+    /// cannot be removed.
+    #[cfg(feature = "columnar")]
+    pub fn drop_table_tree(&mut self, table: &str) -> StorageResult<()> {
+        self.tables
+            .drop_table(self.engine, table, &self.write_buffer)?;
+        if self.oracle.is_none() {
+            self.tables.settle(self.engine);
+        }
+        Ok(())
     }
 
     /// What a row this transaction writes to `table` is checked against
     /// ([`StorageEngine::columnar_insert_existing`]): its snapshot, and the
     /// stamp of the tree it created under the name, if it did.
+    #[cfg(feature = "columnar")]
     pub fn table_read(&self, table: &str) -> (lsm_tree::SeqNo, Option<lsm_tree::SeqNo>) {
-        let created_here = self
-            .created_tables
-            .iter()
-            .find(|(name, _)| name == table)
-            .map(|&(_, created_at)| created_at);
-        (self.read_ts.as_raw(), created_here)
+        (self.read_ts.as_raw(), self.tables.created_here(table))
+    }
+
+    /// Whether this transaction creates or drops `STORAGE COLUMNAR` tables.
+    fn changes_tables(&self) -> bool {
+        #[cfg(feature = "columnar")]
+        {
+            !self.tables.is_empty()
+        }
+        #[cfg(not(feature = "columnar"))]
+        false
     }
 
     /// The read timestamp this transaction is pinned at.
@@ -3275,7 +3330,7 @@ impl<'a> Transaction<'a> {
             && self.stamped.is_empty()
             && self.derived.is_empty()
             && self.catalog_changes.is_empty()
-            && self.created_tables.is_empty()
+            && !self.changes_tables()
         {
             Footprint::SinglePoint
         } else {
@@ -3396,6 +3451,28 @@ impl<'a> Transaction<'a> {
     /// [`Deployment::view_receipt`](crate::engine::core::Deployment::view_receipt));
     /// one without a clock returns `None`.
     pub fn commit(&mut self, ctx: &CommitContext<'_>) -> Result<CommitOutcome, CommitError> {
+        let mut handed_over = false;
+        let outcome = self.commit_writes(ctx, &mut handed_over);
+        // The table trees follow the outcome while the set of them is still
+        // held: a capture sees the catalog and the trees agree.
+        #[cfg(feature = "columnar")]
+        if !self.tables.is_empty() {
+            match &outcome {
+                Err(refused) if !handed_over || refused.applied_nothing() => self.tables.undo(),
+                _ => self.tables.settle(self.engine),
+            }
+        }
+        outcome
+    }
+
+    /// [`Self::commit`] but for the table trees. `handed_over` is set once
+    /// the writes are given to the log or the engine: a failure after that
+    /// says by itself whether they applied.
+    fn commit_writes(
+        &mut self,
+        ctx: &CommitContext<'_>,
+        handed_over: &mut bool,
+    ) -> Result<CommitOutcome, CommitError> {
         #[cfg(feature = "stage-timing")]
         let stage_at = std::time::Instant::now();
         self.refuse_uncommittable()?;
@@ -3633,6 +3710,7 @@ impl<'a> Transaction<'a> {
             crate::stage_timing::record("txn.prepare", stage_at);
             #[cfg(feature = "stage-timing")]
             let proposed_at = std::time::Instant::now();
+            *handed_over = true;
             let outcome = pipeline
                 .propose_with_concern(&proposal, ctx.write_concern)
                 .map_err(proposal_err_to_commit)?;
@@ -3651,6 +3729,7 @@ impl<'a> Transaction<'a> {
             attempt = commit_ts.as_raw();
             mutations.extend(self.operation_binding(attempt));
             if self.engine.has_journal() {
+                *handed_over = true;
                 self.engine.commit_logged(
                     &mutations,
                     commit_ts.as_raw(),
@@ -3658,6 +3737,7 @@ impl<'a> Transaction<'a> {
                 )?;
             } else {
                 let _admitted = self.engine.admit_write(&mutations)?;
+                *handed_over = true;
                 self.engine
                     .apply_proposal_at(&mutations, commit_ts.as_raw())?;
             }

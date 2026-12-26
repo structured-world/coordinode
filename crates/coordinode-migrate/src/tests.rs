@@ -182,7 +182,7 @@ fn a_store_the_open_refuses_is_refused_by_the_tool_untouched() {
             coordinode_storage::format::write_marker(
                 data,
                 coordinode_core::version::engine_format_version(),
-                coordinode_storage::format::MarkerLayout::Timeline,
+                coordinode_storage::format::MarkerLayout::TimelineAndImplications,
                 &coordinode_storage::engine::footprint::Footprints::default(),
             )
             .expect("marker");

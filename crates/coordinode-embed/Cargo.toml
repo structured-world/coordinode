@@ -89,6 +89,8 @@ coordinode-workspace-hack = { version = "0.1", path = "../coordinode-workspace-h
 # The crate's own tests pause its index workers. Without its default
 # features, so a build without `tenancy` tests without it.
 coordinode-embed = { path = ".", default-features = false, features = ["test-hooks"] }
+# How many definitions a statement decodes.
+coordinode-core = { workspace = true, features = ["count-decodes"] }
 # RFC 3339 instants the time-travel tests name.
 time = { workspace = true, features = ["formatting"] }
 # Failure injection into the text indexes this crate's tests drive.

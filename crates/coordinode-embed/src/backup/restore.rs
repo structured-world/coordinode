@@ -10,7 +10,9 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Read};
+use std::sync::Arc;
 
+use coordinode_core::budget::QueryBudget;
 use coordinode_core::graph::edge::{
     AdjDirection, EdgeProperties, MAX_EDGEPROP_KEY_LEN, PostingList, edgeprop_instance_key_len,
     split_adj_key,
@@ -23,22 +25,23 @@ use coordinode_core::graph::node::{
 use coordinode_core::graph::types::Value;
 use coordinode_core::schema::definition::{
     CURRENT_REVISION_KEY_PREFIX, EDGE_TYPE_CURRENT_REVISION_KEY_PREFIX,
-    EDGE_TYPE_SCHEMA_KEY_PREFIX, LABEL_SCHEMA_KEY_PREFIX, LabelSchema, SchemaMode,
-    TEMPORAL_ENGINE_FIELDS, decode_edge_type_record_name, encode_edge_type_schema_key,
-    encode_label_schema_key,
+    EDGE_TYPE_SCHEMA_KEY_PREFIX, LABEL_CURRENT_REVISION_KEY_PREFIX, LABEL_SCHEMA_KEY_PREFIX,
+    LabelSchema, SchemaMode, TEMPORAL_ENGINE_FIELDS, decode_edge_type_record_name,
+    encode_edge_type_schema_key, encode_label_schema_key,
 };
-use coordinode_core::schema::label_id::{IMPLIED_BY_KEY_PREFIX, LabelBinding};
+use coordinode_core::schema::label_id::{IMPLIED_BY_KEY_PREFIX, LabelBinding, LabelId};
 use coordinode_core::txn::timestamp::TimestampOracle;
 use coordinode_modality::edge::{EdgeStore, LocalEdgeStore};
-use coordinode_modality::{LocalSchemaStore, SchemaStore};
+use coordinode_modality::{LocalSchemaStore, SchemaStore, StoreError, StoreResult};
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::metadata::{node_lease_ceiling, node_lease_holder};
 use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::transaction::Transaction;
+use coordinode_storage::error::StorageError;
 use sha2::{Digest as _, Sha256};
 
 use super::BackupFormat;
-use super::definitions::DumpedDefinitions;
+use super::definitions::{DumpedDefinitions, DumpedLabels};
 use super::export::BackupEntry;
 use super::incoming;
 use super::text_value;
@@ -105,9 +108,12 @@ pub enum RestoreError {
     #[error("not the leader; restore on the leader (node {leader_id:?})")]
     NotLeader { leader_id: Option<u64> },
 
-    /// The check of the input that precedes any write needs more memory than
-    /// the database allows a statement. The target is as it was.
-    #[error("check the input before writing it: {0}")]
+    /// The load needs more memory at once than the database allows a
+    /// statement. Met by the check of the input, it leaves the target as it
+    /// was. Met later, by a label whose identity changes with many types
+    /// implying it, it leaves the load recorded and that label as it was: a
+    /// rerun of the same input under a higher limit finishes it.
+    #[error("the restore was stopped: {0}")]
     Budget(#[from] coordinode_core::budget::BudgetStop),
 
     /// The format has no logical restore through this path.
@@ -183,8 +189,9 @@ impl Default for RestoreOptions<'_> {
 /// What a restore writes into.
 pub(crate) struct RestoreTarget<'a> {
     pub(crate) engine: &'a StorageEngine,
-    /// Pays for what the check of a binary dump keeps of its catalog.
-    pub(crate) budget: &'a coordinode_core::budget::QueryBudget,
+    /// Pays for what the check of a binary dump keeps of its catalog, and for
+    /// the implications a label takes along to another identity.
+    pub(crate) budget: &'a Arc<QueryBudget>,
     /// The clock the transactions a restore stages its writes in read at.
     pub(crate) oracle: &'a TimestampOracle,
     /// Commit a transaction of staged writes through the database's write
@@ -344,7 +351,7 @@ pub(crate) fn run(
     };
 
     let mut surveys = 0;
-    let judged_by = loop {
+    let (judged_by, labels) = loop {
         surveys += 1;
         // Pass one: read only, so a refusal leaves the target as it was.
         let ceiling = node_lease_ceiling(engine).map_err(storage)?;
@@ -376,7 +383,7 @@ pub(crate) fn run(
                 return Err(RestoreError::SchemaMismatch(why));
             }
             // Its own records are in the store and its sequences are taken.
-            break judged_by;
+            break (judged_by, checked.labels);
         }
         // A refusal leaves no record of a load that wrote nothing.
         let refuse = |refusal| {
@@ -406,7 +413,7 @@ pub(crate) fn run(
             || (target.raise_lease)(ceiling, checked.max_sequence, lease_token(&digest))
                 .map_err(RestoreError::Lease)?
         {
-            break judged_by;
+            break (judged_by, checked.labels);
         }
         // A lease was granted since the survey read the ceiling, and it may
         // hold identifiers of the input: check them again against it.
@@ -418,7 +425,7 @@ pub(crate) fn run(
     };
 
     // Pass two: write.
-    let mut write = Load::write(target, judged_by);
+    let mut write = Load::write(target, judged_by, labels);
     read_input(format, source, options, &mut write, None)?;
     if write.owes_revisions {
         publish_owed_revisions(&mut write, source)?;
@@ -426,14 +433,6 @@ pub(crate) fn run(
     write.flush()?;
     let stats = write.stats;
 
-    // The definitions of a binary dump went in as records, past the
-    // publication that keeps which types imply a label, and may have replaced
-    // some of the target's own.
-    target.commit_one(|txn| {
-        LocalSchemaStore::new(engine)
-            .rebuild_implying_types_txn(txn)
-            .map_err(|e| RestoreError::Storage(e.to_string()))
-    })?;
     // The rows went in past the write executor, so the planner's counters
     // never saw them, and no index did. Both are built while the load is
     // still recorded: a crash before they are whole reruns it, which builds
@@ -509,7 +508,7 @@ impl<R: BufRead> BufRead for HashingReader<'_, R> {
 }
 
 /// What the first pass found.
-struct Survey {
+struct Survey<'a> {
     /// The lease ceiling of the target: every sequence of hint 0 at or
     /// below it is issued.
     ceiling: u64,
@@ -528,9 +527,11 @@ struct Survey {
     /// Why a relationship type of the input does not fit the relationships
     /// the target stores, the first one met.
     contradicted: Option<String>,
+    /// The labels a binary dump binds.
+    labels: DumpedLabels<'a>,
 }
 
-impl Survey {
+impl Survey<'_> {
     fn new(engine: &StorageEngine, ceiling: u64) -> Result<Self, RestoreError> {
         let storage = |e: &dyn std::fmt::Display| RestoreError::Storage(e.to_string());
         // Nodes' own records, or versions of temporal nodes.
@@ -555,6 +556,7 @@ impl Survey {
             holds_nodes,
             manifest: None,
             contradicted: None,
+            labels: DumpedLabels::default(),
         })
     }
 }
@@ -574,12 +576,15 @@ const ISSUED_REPORTED: usize = 10;
 struct Load<'t, 'a> {
     target: &'t RestoreTarget<'a>,
     /// What the survey pass records into; absent in the write pass.
-    survey: Option<&'t mut Survey>,
+    survey: Option<&'t mut Survey<'a>>,
     stats: RestoreStats,
     /// The batch the write pass stages records in, committed whole.
     staged: Option<Transaction<'a>>,
     /// Records staged in the batch.
     staged_records: usize,
+    /// What the batch's implications moved between identities are charged
+    /// to, let go with the batch.
+    moved: Option<Arc<QueryBudget>>,
     /// The relationship types the write pass made known.
     known_types: HashSet<String>,
     /// The definitions the nodes of the batch are written under.
@@ -588,6 +593,8 @@ struct Load<'t, 'a> {
     judged_by: JudgedBy,
     /// The edge types whose definition the batch read as the judged one.
     confirmed: HashSet<String>,
+    /// The labels the dump binds, as the survey found them.
+    labels: DumpedLabels<'a>,
     /// Whether the write pass met a current revision ahead of its body and
     /// left it out: the input is then read again for those alone.
     owes_revisions: bool,
@@ -611,32 +618,36 @@ struct TextNode {
 }
 
 impl<'t, 'a> Load<'t, 'a> {
-    fn survey(target: &'t RestoreTarget<'a>, survey: &'t mut Survey) -> Self {
+    fn survey(target: &'t RestoreTarget<'a>, survey: &'t mut Survey<'a>) -> Self {
         Self {
             target,
             survey: Some(survey),
             stats: RestoreStats::default(),
             staged: None,
             staged_records: 0,
+            moved: None,
             known_types: HashSet::new(),
             definitions: Definitions::new(),
             judged_by: JudgedBy::new(),
             confirmed: HashSet::new(),
+            labels: DumpedLabels::default(),
             owes_revisions: false,
         }
     }
 
-    fn write(target: &'t RestoreTarget<'a>, judged_by: JudgedBy) -> Self {
+    fn write(target: &'t RestoreTarget<'a>, judged_by: JudgedBy, labels: DumpedLabels<'a>) -> Self {
         Self {
             target,
             survey: None,
             stats: RestoreStats::default(),
             staged: None,
             staged_records: 0,
+            moved: None,
             known_types: HashSet::new(),
             definitions: Definitions::new(),
             judged_by,
             confirmed: HashSet::new(),
+            labels,
             owes_revisions: false,
         }
     }
@@ -670,6 +681,8 @@ impl<'t, 'a> Load<'t, 'a> {
     fn flush(&mut self) -> Result<(), RestoreError> {
         self.staged_records = 0;
         self.confirmed.clear();
+        // Let go once the batch is committed.
+        let _moved = self.moved.take();
         match self.staged.take() {
             Some(txn) => (self.target.commit)(txn),
             None => Ok(()),
@@ -785,10 +798,32 @@ impl<'t, 'a> Load<'t, 'a> {
 
     /// Make a revision of a dump's definition the current one, by its record
     /// `value` at `key` (write pass). Only once its body is in: a load cut
-    /// between the two would leave a definition nobody can read. `false` when
-    /// the body is not there yet.
+    /// between the two would leave a definition nobody can read. A label's
+    /// goes with which types imply which of its own, in one batch: a load cut
+    /// after it leaves nothing for a definition made meanwhile to miss.
+    /// `false` when the body is not there yet.
     fn current_revision(&mut self, key: &[u8], value: &[u8]) -> Result<bool, RestoreError> {
-        let CurrentRevision { edge_type, body } = CurrentRevision::decode(key, value)?;
+        let (edge_type, body) = match CurrentRevision::decode(key, value)? {
+            CurrentRevision::EdgeType { name, body } => (name, body),
+            CurrentRevision::Label { name, binding } => {
+                let mut published = false;
+                let target = self.target;
+                let moved = Arc::clone(
+                    self.moved
+                        .get_or_insert_with(|| Arc::new(target.budget.part())),
+                );
+                self.stage_label(|store, txn, dumped| {
+                    published =
+                        store.restore_label_binding_txn(txn, name, binding, dumped, &moved)?;
+                    Ok(())
+                })?;
+                // One label can bring more than a batch holds.
+                if moved.memory_used() >= BATCH_BYTES as u64 {
+                    self.flush()?;
+                }
+                return Ok(published);
+            }
+        };
         let target = self.target;
         let txn = self.staged.get_or_insert_with(|| target.begin());
         let mut stored = |key: &[u8]| txn.get(Partition::Schema, key).map_err(storage_error);
@@ -797,14 +832,10 @@ impl<'t, 'a> Load<'t, 'a> {
             return Ok(true);
         }
         // An empty record only names an edge type.
-        if let Some(body) = body
-            && stored(&body)?.is_none_or(|body| body.is_empty())
-        {
+        if stored(&body)?.is_none_or(|body| body.is_empty()) {
             return Ok(false);
         }
-        if let Some(edge_type) = edge_type {
-            self.confirm(edge_type)?;
-        }
+        self.confirm(edge_type)?;
         self.stage(|_, txn| {
             txn.put(Partition::Schema, key, value)
                 .map_err(storage_error)?;
@@ -812,6 +843,32 @@ impl<'t, 'a> Load<'t, 'a> {
             Ok(())
         })?;
         Ok(true)
+    }
+
+    /// Stage one record of a label's catalog through `write`, which is told
+    /// the identity the dump binds a name to.
+    fn stage_label(
+        &mut self,
+        write: impl FnOnce(
+            &LocalSchemaStore<'a>,
+            &mut Transaction<'a>,
+            &dyn Fn(&str) -> Option<LabelId>,
+        ) -> StoreResult<()>,
+    ) -> Result<(), RestoreError> {
+        let labels = std::mem::take(&mut self.labels);
+        let staged = self.stage(|target, txn| {
+            write(&LocalSchemaStore::new(target.engine), txn, &|name| {
+                labels.id(name)
+            })
+            .map_err(|e| match e {
+                StoreError::Budget(stop) | StoreError::Storage(StorageError::Budget(stop)) => {
+                    RestoreError::Budget(stop)
+                }
+                e => RestoreError::Storage(e.to_string()),
+            })
+        });
+        self.labels = labels;
+        staged
     }
 
     /// A node of a text format: checked in the survey, written in the write
@@ -899,8 +956,11 @@ fn restore_binary<R: Read>(
 
         restore_binary_entry(load, entry, &mut adopted, &mut dumped)?;
     }
-    if let Some(key) = dumped.and_then(DumpedDefinitions::missing) {
-        return Err(missing_definition(&key));
+    if let Some(dumped) = dumped {
+        let labels = dumped.whole().map_err(|key| missing_definition(&key))?;
+        if let Some(survey) = load.survey.as_mut() {
+            survey.labels = labels;
+        }
     }
     // Even an empty database exports its manifest and its dictionary: an
     // input with no entry is no dump. Forcing admits whole entries without a
@@ -981,7 +1041,17 @@ fn restore_binary_entry(
         }
         BackupEntry::Schema { key, value } if key.starts_with(CURRENT_REVISION_KEY_PREFIX) => {
             if let Some(dumped) = dumped {
-                if let Some(body) = CurrentRevision::decode(&key, &value)?.body {
+                let body = match CurrentRevision::decode(&key, &value)? {
+                    CurrentRevision::EdgeType { body, .. } => Some(body),
+                    CurrentRevision::Label { name, binding } => {
+                        if let Some(id) = binding.live_id() {
+                            dumped.label(name, id)?;
+                        }
+                        let revision = binding.declared_revision();
+                        (revision != 0).then(|| encode_label_schema_key(binding.id, revision))
+                    }
+                };
+                if let Some(body) = body {
                     dumped.current(key, body)?;
                 }
             } else {
@@ -1001,12 +1071,14 @@ fn restore_binary_entry(
 }
 
 /// What a dump's record of a current revision names.
-struct CurrentRevision<'k> {
-    /// The edge type it is of; `None` for a label.
-    edge_type: Option<&'k str>,
-    /// The key of the body it makes current; `None` for a label without a
-    /// definition.
-    body: Option<Vec<u8>>,
+enum CurrentRevision<'k> {
+    /// The definition of edge type `name` stored at `body`.
+    EdgeType { name: &'k str, body: Vec<u8> },
+    /// What label `name` is bound to, its definition included.
+    Label {
+        name: &'k str,
+        binding: LabelBinding,
+    },
 }
 
 impl<'k> CurrentRevision<'k> {
@@ -1020,17 +1092,17 @@ impl<'k> CurrentRevision<'k> {
         if let Some(name) = key.strip_prefix(EDGE_TYPE_CURRENT_REVISION_KEY_PREFIX) {
             let name = std::str::from_utf8(name).map_err(|_| malformed())?;
             let revision = u64::from_be_bytes(value.try_into().map_err(|_| malformed())?);
-            return Ok(Self {
-                edge_type: Some(name),
-                body: Some(encode_edge_type_schema_key(name, revision)),
+            return Ok(Self::EdgeType {
+                name,
+                body: encode_edge_type_schema_key(name, revision),
             });
         }
+        let name = key
+            .strip_prefix(LABEL_CURRENT_REVISION_KEY_PREFIX)
+            .and_then(|name| std::str::from_utf8(name).ok())
+            .ok_or_else(malformed)?;
         let binding = LabelBinding::decode(value).ok_or_else(malformed)?;
-        let revision = binding.declared_revision();
-        Ok(Self {
-            edge_type: None,
-            body: (revision != 0).then(|| encode_label_schema_key(binding.id, revision)),
-        })
+        Ok(Self::Label { name, binding })
     }
 }
 
@@ -1204,7 +1276,7 @@ fn restore_schema_entry(
     // The source catalog's bookkeeping names its own identities, builds and
     // checks: an index is recreated in the target's catalog instead, and the
     // built-in label lookup is the target's own. Which types imply a label is
-    // derived from the definitions once they are all in.
+    // recorded with each definition as it is made current.
     let bookkeeping = key.starts_with(IMPLIED_BY_KEY_PREFIX)
         || key == IndexDefinition::ALLOCATOR_KEY
         || key == IndexDefinition::LABEL_LOOKUP_KEY
@@ -1241,6 +1313,13 @@ fn restore_schema_entry(
             .map_err(|e| RestoreError::Deserialization(format!("label: {e}")))?;
     }
     if load.writes() {
+        if key.starts_with(LABEL_SCHEMA_KEY_PREFIX) {
+            load.stage_label(|store, txn, dumped| {
+                store.restore_label_body_txn(txn, key, value, dumped)
+            })?;
+            load.stats.schema_entries += 1;
+            return Ok(());
+        }
         // A body takes the place of the one at its revision: not of one
         // published after the input was checked. The same body is in already
         // when a load is run again, which may have made it current itself.

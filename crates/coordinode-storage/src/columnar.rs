@@ -12,11 +12,13 @@
 //! Gated by the `columnar` feature (the lsm-tree columnar API is itself
 //! feature-gated).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
+use coordinode_core::schema::label_id::LabelId;
 use lsm_tree::config::{ColumnEncoding, ColumnEncodingPolicy};
 use lsm_tree::fs::Fs;
 use lsm_tree::rate_limiter::RateLimiter;
@@ -109,8 +111,9 @@ pub(crate) use crate::engine::scope::TABLES_DIR;
 /// A registry of per-table columnar trees, keyed by table id.
 ///
 /// Each `STORAGE COLUMNAR` table owns one columnar-mode tree under
-/// `<endpoint>/tables/<table_id>`. The registry opens those trees lazily,
-/// creating one on first use (`CREATE TABLE`), handing back a cheap `AnyTree`
+/// `<endpoint>/tables/<table_id>`, the id being the table's name or, for one
+/// that replaced a table in a single transaction, its name and identity
+/// (`name@id`). The registry opens those trees lazily, creating one on first use (`CREATE TABLE`), handing back a cheap `AnyTree`
 /// clone for reads/writes, and dropping the tree + its directories on
 /// `DROP TABLE`. On construction it re-opens every table tree already on disk
 /// so a restart recovers them, repairing one whose open fails structurally.
@@ -141,18 +144,122 @@ pub struct ColumnarTableRegistry {
     /// raises the tree again.
     #[cfg(test)]
     after_close: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Run, with the registry unlocked, by the next creation that found a
+    /// tree left under its name, before it removes it.
+    #[cfg(test)]
+    before_leftover_removal: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
-/// The tables the registry holds: the open ones, and the names whose drop
-/// has started and not finished. A drop removes its directories and series
-/// by name, so no table of that name may exist until it is done.
+/// The tables the registry holds, by tree id ([`tree_id`]): the open ones,
+/// and the ids whose drop has started and not finished. A drop removes its
+/// directories and series by id, so no tree of that id may exist until it is
+/// done.
 #[derive(Default)]
 struct Tables {
     live: HashMap<String, TableEntry>,
     retiring: HashMap<String, Retirement>,
+    /// The ids, live or retiring, that are not their table's name, by that
+    /// name. Empty unless a transaction replaced a table.
+    qualified: HashMap<String, Vec<String>>,
     /// Callers waiting for a drop to finish, for tests to see one waiting.
     #[cfg(test)]
     waiting: usize,
+}
+
+impl Tables {
+    /// Hold `entry` as the open tree `id`.
+    fn put(&mut self, id: &str, entry: TableEntry) {
+        if let Some((table, _)) = split_tree_id(id) {
+            let ids = self.qualified.entry(table.to_owned()).or_default();
+            if !ids.iter().any(|known| known == id) {
+                ids.push(id.to_owned());
+            }
+        }
+        self.live.insert(id.to_owned(), entry);
+    }
+
+    /// Take the open tree `id`, if there is one, for its removal: from here
+    /// until [`Self::retired`] the id belongs to the caller.
+    fn begin_retire(&mut self, id: &str) -> Option<TableEntry> {
+        self.retiring.insert(id.to_owned(), Retirement::Running);
+        self.live.remove(id)
+    }
+
+    /// The removal of the tree `id` ended, `whole` when nothing is left.
+    fn retired(&mut self, id: &str, whole: bool) {
+        if !whole {
+            self.retiring.insert(id.to_owned(), Retirement::Unfinished);
+            return;
+        }
+        self.retiring.remove(id);
+        if let Some((table, _)) = split_tree_id(id)
+            && let Some(ids) = self.qualified.get_mut(table)
+        {
+            ids.retain(|known| known != id);
+            if ids.is_empty() {
+                self.qualified.remove(table);
+            }
+        }
+    }
+
+    /// The id of a tree of `table`, open or being removed, other than `but`.
+    fn tree_other_than(&self, table: &str, but: Option<&str>) -> Option<String> {
+        let known = |id: &str| self.live.contains_key(id) || self.retiring.contains_key(id);
+        let own = split_tree_id(table).is_none() && Some(table) != but && known(table);
+        if own {
+            return Some(table.to_owned());
+        }
+        let ids = self.qualified.get(table)?;
+        ids.iter().find(|id| Some(id.as_str()) != but).cloned()
+    }
+
+    /// The id of the tree of the table `name` declared as `label`, open or
+    /// not: the one its creation gave it.
+    fn id_of<'n>(&self, name: &'n str, label: LabelId) -> Cow<'n, str> {
+        let qualified = self.qualified.get(name).and_then(|ids| {
+            ids.iter().find(|id| {
+                self.live.contains_key(*id) && split_tree_id(id).is_some_and(|(_, of)| of == label)
+            })
+        });
+        if let Some(id) = qualified {
+            return Cow::Owned(id.clone());
+        }
+        if split_tree_id(name).is_some() {
+            return Cow::Owned(tree_id(name, label, false));
+        }
+        Cow::Borrowed(name)
+    }
+}
+
+/// Separates a table's name from the identity of its label in a tree id.
+const IDENTITY_SEPARATOR: char = '@';
+
+/// The id of the tree of the table `name` declared as `label`: what its
+/// directory, journalled rows and series are named by. It is the name, unless
+/// the table `replaces` one whose tree stands until the transaction making
+/// both changes commits: the two then differ by the label's identity, which no
+/// two declarations of a name share. A name that would itself read as such an
+/// id is always qualified.
+pub(crate) fn tree_id(name: &str, label: LabelId, replaces: bool) -> String {
+    if replaces || split_tree_id(name).is_some() {
+        format!("{name}{IDENTITY_SEPARATOR}{label}", label = label.get())
+    } else {
+        name.to_owned()
+    }
+}
+
+/// The table's name and its label's identity in a tree id that carries one.
+fn split_tree_id(id: &str) -> Option<(&str, LabelId)> {
+    let (name, digits) = id.rsplit_once(IDENTITY_SEPARATOR)?;
+    let canonical = digits.bytes().all(|b| b.is_ascii_digit()) && !digits.starts_with('0');
+    let label = canonical.then(|| digits.parse().ok()).flatten()?;
+    Some((name, LabelId::new(label)?))
+}
+
+/// The name of the table the tree `id` belongs to.
+#[must_use]
+pub fn table_of_tree(id: &str) -> &str {
+    split_tree_id(id).map_or(id, |(table, _)| table)
 }
 
 /// Where the drop of a table name stands.
@@ -172,6 +279,9 @@ struct TableEntry {
     /// The commit timestamp the table was created at in this process; 0 for
     /// one the store held when it opened.
     created_at: u64,
+    /// The transaction that created the table has not ended, or its outcome
+    /// is not known here: nobody else creates a table of the name meanwhile.
+    undecided: bool,
 }
 
 /// A table tree repaired while the registry opened it: its open failed
@@ -270,8 +380,10 @@ impl ColumnarTableRegistry {
             pause_after_drop_wait: Mutex::new(None),
             #[cfg(test)]
             after_close: Mutex::new(None),
+            #[cfg(test)]
+            before_leftover_removal: Mutex::new(None),
         };
-        let mut trees = HashMap::new();
+        let mut trees = Tables::default();
         let mut repairs = Vec::new();
         for entry in registry
             .fs
@@ -295,9 +407,9 @@ impl ColumnarTableRegistry {
                     report,
                 });
             }
-            trees.insert(entry.file_name, TableEntry::new(tree, 0));
+            trees.put(&entry.file_name, TableEntry::new(tree, 0));
         }
-        registry.lock().live = trees;
+        *registry.lock() = trees;
         Ok((registry, repairs))
     }
 
@@ -428,16 +540,183 @@ impl ColumnarTableRegistry {
                 }
             }
         }
+        let entry = self.new_table(table_id, created_at, on_create)?;
+        let (tree, created_at) = (entry.tree.clone(), entry.created_at);
+        tables.put(table_id, entry);
+        Ok((tree, 0, created_at))
+    }
+
+    /// The entry of a table whose tree is made here, its caller holding the
+    /// registry's lock.
+    fn new_table(
+        &self,
+        table_id: &str,
+        created_at: impl FnOnce() -> u64,
+        on_create: impl FnOnce(&AnyTree) -> StorageResult<()>,
+    ) -> StorageResult<TableEntry> {
         // A new table's directory holds no tree to repair, and the monitor
         // has not judged it.
         let (tree, _) = self.open_tree(table_id)?;
         on_create(&tree)?;
-        let created_at = created_at();
-        tables.live.insert(
-            table_id.to_owned(),
-            TableEntry::new(tree.clone(), created_at),
-        );
-        Ok((tree, 0, created_at))
+        Ok(TableEntry::new(tree, created_at()))
+    }
+
+    /// Create the tree `table_id` ([`tree_id`]) for a transaction declaring
+    /// its table, and return its stamp. The tree is the transaction's until
+    /// [`Self::decide`] or [`Self::drop_stamped`] ends that: no other
+    /// transaction creates one for the table's name meanwhile. `replaces` is
+    /// the tree of the table the same transaction drops, with the identity
+    /// that table has: it stays as it is, for the commit may be refused.
+    /// `declared` tells the identity a table of the name is declared under
+    /// now.
+    ///
+    /// Any other tree of the name, when no table is declared under it but
+    /// the one replaced, was left by a drop that committed and did not get to
+    /// remove it, or by a creation cut short: it is removed first, so none of
+    /// its rows show in the new table.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Conflict`] when a table of the name is declared
+    /// already, one other than the table to replace included, another
+    /// transaction creating one is undecided, or the tree to replace is gone;
+    /// as [`Self::create_or_open_with`] and [`Self::drop_table`] otherwise.
+    pub(crate) fn create_undecided(
+        &self,
+        table_id: &str,
+        replaces: Option<(&str, LabelId)>,
+        declared: impl Fn() -> StorageResult<Option<LabelId>>,
+        created_at: impl FnOnce() -> u64,
+        on_create: impl FnOnce(&AnyTree) -> StorageResult<()>,
+    ) -> StorageResult<u64> {
+        let table = table_of_tree(table_id);
+        let mut tables = self.lock();
+        loop {
+            // The catalog is asked with the lock held: a creation is declared
+            // before it stops being undecided.
+            if let Some((old, label)) = replaces
+                && (!tables.live.contains_key(old) || declared()? != Some(label))
+            {
+                // Another transaction dropped or replaced that table: its own
+                // tree of the name is in force, whoever's still stands.
+                return Err(StorageError::Conflict);
+            }
+            let Some(other) = tables.tree_other_than(table, replaces.map(|(old, _)| old)) else {
+                break;
+            };
+            match tables.live.get(&other) {
+                Some(entry) if entry.undecided || (replaces.is_none() && declared()?.is_some()) => {
+                    return Err(StorageError::Conflict);
+                }
+                None if tables.retiring.get(&other) == Some(&Retirement::Running) => {
+                    tables = self.wait_retired(tables);
+                    continue;
+                }
+                _ => {}
+            }
+            // Taken before the lock is given back: whoever creates the table
+            // next waits for this removal, which never reaches their tree.
+            let left = tables.begin_retire(&other);
+            drop(tables);
+            #[cfg(test)]
+            {
+                let hook = self
+                    .before_leftover_removal
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            self.finish_retire(&other, left)?;
+            tables = self.lock();
+        }
+        let mut entry = self.new_table(table_id, created_at, on_create)?;
+        entry.undecided = true;
+        let created_at = entry.created_at;
+        tables.put(table_id, entry);
+        Ok(created_at)
+    }
+
+    /// The id of the tree of the table `name` declared as `label`. The two
+    /// name one table for as long as the catalog keeps identities, so a
+    /// reader and a writer of an older view never reach the tree of a table
+    /// that replaced theirs.
+    pub(crate) fn id_of<'n>(&self, name: &'n str, label: LabelId) -> Cow<'n, str> {
+        self.lock().id_of(name, label)
+    }
+
+    /// The tree of the table `name` declared as `label`; `None` when it has
+    /// none here.
+    pub(crate) fn get_declared(&self, name: &str, label: LabelId) -> Option<AnyTree> {
+        let tables = self.lock();
+        let entry = tables.live.get(&*tables.id_of(name, label))?;
+        Some(entry.tree.clone())
+    }
+
+    /// The id of the tree of the table `name` declared as `label`, with its
+    /// write-pressure tier ([`Self::pressure`]) read under the same lock.
+    pub(crate) fn judged_declared<'n>(&self, name: &'n str, label: LabelId) -> (Cow<'n, str>, u8) {
+        let tables = self.lock();
+        let id = tables.id_of(name, label);
+        let tier = tables
+            .live
+            .get(&*id)
+            .map_or(0, |entry| entry.pressure.load(Ordering::Relaxed));
+        (id, tier)
+    }
+
+    /// The trees, with their stamps, that a replacement cut short by a crash
+    /// left beside the one in force: `label` tells the identity a name has
+    /// now. A name whose tree in force is not here keeps every tree, and one a
+    /// transaction still holds is left to it.
+    ///
+    /// # Errors
+    ///
+    /// The one `label` returns.
+    pub(crate) fn left_beside(
+        &self,
+        label: impl Fn(&str) -> StorageResult<Option<LabelId>>,
+    ) -> StorageResult<Vec<(String, u64)>> {
+        let names: Vec<String> = self.lock().qualified.keys().cloned().collect();
+        let mut left = Vec::new();
+        for name in names {
+            let Some(live) = label(&name)? else {
+                continue;
+            };
+            let tables = self.lock();
+            let in_force = tables.id_of(&name, live);
+            if !tables.live.contains_key(&*in_force) {
+                continue;
+            }
+            let ids = tables.qualified.get(&name).into_iter().flatten();
+            let plain = split_tree_id(&name).is_none().then_some(&name);
+            for id in ids.chain(plain) {
+                if *id != in_force
+                    && let Some(entry) = tables.live.get(id)
+                    && !entry.undecided
+                {
+                    left.push((id.clone(), entry.created_at));
+                }
+            }
+        }
+        Ok(left)
+    }
+
+    /// The transaction that created the tree of `table_id` stamped `stamp`
+    /// has declared the table.
+    pub(crate) fn decide(&self, table_id: &str, stamp: u64) {
+        if let Some(entry) = self.lock().live.get_mut(table_id)
+            && entry.created_at == stamp
+        {
+            entry.undecided = false;
+        }
+    }
+
+    /// The stamp of the tree of `table_id` ([`Self::get_stamped`]).
+    pub(crate) fn stamp(&self, table_id: &str) -> Option<u64> {
+        self.lock().live.get(table_id).map(|entry| entry.created_at)
     }
 
     /// The tree of `table_id`, its write-pressure tier and the timestamp it
@@ -502,6 +781,28 @@ impl ColumnarTableRegistry {
     ///
     /// Returns [`StorageError::Engine`] if a directory removal fails.
     pub fn drop_table(&self, table_id: &str) -> StorageResult<()> {
+        self.drop_judged(table_id, |_| true)
+    }
+
+    /// [`Self::drop_table`] for the table whose tree is stamped `stamp`
+    /// ([`Self::get_stamped`]) alone: one created under the name since stays.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::drop_table`].
+    pub(crate) fn drop_stamped(&self, table_id: &str, stamp: u64) -> StorageResult<()> {
+        self.drop_judged(table_id, |live| {
+            live.is_some_and(|entry| entry.created_at == stamp)
+        })
+    }
+
+    /// [`Self::drop_table`] when `is_meant` answers for what is open under
+    /// the name, once no drop of it is running.
+    fn drop_judged(
+        &self,
+        table_id: &str,
+        is_meant: impl FnOnce(Option<&TableEntry>) -> bool,
+    ) -> StorageResult<()> {
         let entry = {
             let mut tables = self.lock();
             if tables.retiring.get(table_id) == Some(&Retirement::Running) {
@@ -527,19 +828,19 @@ impl ColumnarTableRegistry {
                     return Ok(());
                 }
             }
-            tables
-                .retiring
-                .insert(table_id.to_owned(), Retirement::Running);
-            tables.live.remove(table_id)
+            if !is_meant(tables.live.get(table_id)) {
+                return Ok(());
+            }
+            tables.begin_retire(table_id)
         };
+        self.finish_retire(table_id, entry)
+    }
+
+    /// Remove what [`Tables::begin_retire`] took, and let those waiting for
+    /// the id go on.
+    fn finish_retire(&self, table_id: &str, entry: Option<TableEntry>) -> StorageResult<()> {
         let outcome = self.retire(table_id, entry);
-        let mut tables = self.lock();
-        match outcome {
-            Ok(()) => tables.retiring.remove(table_id),
-            Err(_) => tables
-                .retiring
-                .insert(table_id.to_owned(), Retirement::Unfinished),
-        };
+        self.lock().retired(table_id, outcome.is_ok());
         self.retired.notify_all();
         outcome
     }
@@ -586,6 +887,7 @@ impl ColumnarTableRegistry {
     /// touches its directory.
     pub(crate) fn close_all(&self) -> Vec<lsm_tree::TreeClose> {
         let mut tables = self.lock();
+        tables.qualified.clear();
         tables
             .live
             .drain()
@@ -639,6 +941,7 @@ impl TableEntry {
             tree,
             pressure: Arc::new(AtomicU8::new(0)),
             created_at,
+            undecided: false,
         }
     }
 }

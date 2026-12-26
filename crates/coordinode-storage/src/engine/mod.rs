@@ -56,6 +56,8 @@ pub mod scope;
 pub mod space;
 pub mod stats;
 pub mod store_transfer;
+#[cfg(feature = "columnar")]
+pub(crate) mod table_trees;
 pub mod tap;
 #[cfg(test)]
 pub(crate) mod test_labels;

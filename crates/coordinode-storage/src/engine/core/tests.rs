@@ -3056,9 +3056,7 @@ fn a_checkpoint_holds_a_table_operation_whole() {
         let (engine, oracle) = (Arc::clone(&engine), Arc::clone(&oracle));
         std::thread::spawn(move || {
             let held = engine.hold_tree_set();
-            engine
-                .create_columnar_table_held("late", &held)
-                .expect("create");
+            engine.open_columnar_table("late").expect("create");
             let row = |i: u8| {
                 engine
                     .columnar_insert_held(

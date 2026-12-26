@@ -1094,6 +1094,48 @@ fn a_published_definition_agrees_with_the_types_implying_it() {
     );
 }
 
+/// A definition implying a label is published only with its record under the
+/// identity the label's name has now: without one, or with the name retired,
+/// the attempt is made again.
+#[test]
+fn a_published_implication_is_recorded_under_the_live_identity() {
+    use coordinode_core::schema::definition::{LabelSchema, encode_label_current_revision_key};
+
+    let (engine, _d) = engine();
+    let thing = bind(&engine, "Thing");
+    let task_id = bind(&engine, "Task");
+    let mut task = LabelSchema::new_node_id("Task");
+    task.set_implies(vec!["Thing".to_string()]);
+    let body = (
+        (
+            Partition::Schema,
+            body_key(&engine, "Task", task.schema_revision),
+        ),
+        Some(task.to_msgpack().expect("encode")),
+    );
+    let record = (
+        (
+            Partition::Schema,
+            coordinode_core::schema::label_id::implied_by_key(thing, task_id).to_vec(),
+        ),
+        Some(Vec::new()),
+    );
+    let agrees = |points: &BTreeMap<_, _>| {
+        implication::agrees(&engine, "Task", task.schema_revision, points, None).expect("decide")
+    };
+    assert_eq!(agrees(&BTreeMap::from([body.clone()])), Verdict::Broken);
+    let mut points = BTreeMap::from([body, record]);
+    assert_eq!(agrees(&points), Verdict::Holds);
+    points.insert(
+        (
+            Partition::Schema,
+            encode_label_current_revision_key("Thing"),
+        ),
+        None,
+    );
+    assert_eq!(agrees(&points), Verdict::Broken, "the name is unbound");
+}
+
 /// A record whose type has no definition is a commit not wholly applied: the
 /// attempt is to be made again, never decided as if nothing implied the
 /// label. A record that is none is reported.

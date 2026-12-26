@@ -1802,6 +1802,14 @@ impl Database {
             }
         }
 
+        // What a table replaced in one transaction left if a crash cut it
+        // short. It is never read, so a failure to remove it is not fatal.
+        if engine.has_journal()
+            && let Err(e) = engine.remove_replaced_tables()
+        {
+            tracing::warn!(error = %e, "the tree of a replaced table is left behind");
+        }
+
         // The index catalog, before anything in this open writes: a definition
         // this build cannot read refuses the open, rather than serving the
         // database without that index and the uniqueness it enforces.
@@ -6295,8 +6303,10 @@ impl Database {
     /// database; [`RestoreError::Unsupported`](crate::backup::restore::RestoreError::Unsupported)
     /// for a snapshot;
     /// [`RestoreError::Budget`](crate::backup::restore::RestoreError::Budget)
-    /// when checking the catalog of a binary dump needs more than the query
-    /// memory limit, before anything is written; otherwise a malformed or
+    /// when the catalog of a binary dump needs more than the query memory
+    /// limit: to check it, before anything is written, or to take the types
+    /// implying one label over to the dump's identity of it, which leaves
+    /// the load recorded for a rerun; otherwise a malformed or
     /// incompatible input, or a storage or lease failure.
     pub fn restore(
         &self,
@@ -6318,7 +6328,9 @@ impl Database {
         let build_indexes = || self.build_indexes_over_stored_nodes();
         let check_constraints = || self.check_constraints_over_stored_nodes();
         let commit = |txn| self.commit_restored(txn);
-        let budget = coordinode_core::budget::QueryBudget::new(self.query_memory_limit);
+        let budget = Arc::new(coordinode_core::budget::QueryBudget::new(
+            self.query_memory_limit,
+        ));
         let target = crate::backup::restore::RestoreTarget {
             engine: &self.engine,
             budget: &budget,

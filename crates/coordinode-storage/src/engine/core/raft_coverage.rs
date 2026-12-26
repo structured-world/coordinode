@@ -718,7 +718,7 @@ impl StorageEngine {
         crate::format::write_marker(
             target,
             coordinode_core::version::engine_format_version(),
-            crate::format::MarkerLayout::Timeline,
+            crate::format::MarkerLayout::TimelineAndImplications,
             &self.footprints,
         )
     }

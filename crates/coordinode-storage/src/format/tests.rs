@@ -312,8 +312,34 @@ fn a_new_directory_is_marked_with_the_current_format() {
     assert_eq!(
         prepare_dir(&dir, 5, STEPS).expect("reopen"),
         FormatOpen::Current {
-            layout: MarkerLayout::Timeline
+            layout: MarkerLayout::TimelineAndImplications
         }
+    );
+}
+
+/// The marker of a store this build certified lacks the line a release that
+/// keeps no records of implications requires, which compares whole lines: it
+/// refuses the store rather than change definitions without their records.
+/// The marker such a release wrote is read as saying nothing of them.
+#[test]
+fn a_certified_store_is_refused_by_a_release_without_the_records() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let dir = root.path().join("data");
+    prepare_dir(&dir, 5, STEPS).expect("prepare");
+    let text = std::fs::read_to_string(dir.join(MARKER_FILE)).expect("read");
+    assert_eq!(text.lines().next(), Some("5"));
+    assert!(!text.lines().any(|line| line == REVISIONS_LINE), "{text}");
+    assert!(marker_has_revisions(&dir).expect("read"));
+
+    std::fs::write(
+        dir.join(MARKER_FILE),
+        "5\nrecord-revisions\ntemporal-timeline\n",
+    )
+    .expect("the marker without implications");
+    assert!(marker_has_revisions(&dir).expect("read"));
+    assert_eq!(
+        marker_layout(&dir).expect("read"),
+        Some(MarkerLayout::Timeline)
     );
 }
 

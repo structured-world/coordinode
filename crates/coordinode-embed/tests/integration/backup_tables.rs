@@ -68,7 +68,8 @@ fn open_consistent(dir: &Path, table: &str) -> usize {
         .expect("catalog")
         .into_iter()
         .any(|schema| schema.name == table && schema.is_columnar());
-    let tree = db.engine().columnar_table_tree(table).is_some();
+    let id = db.engine().table_tree_id(table).expect("the tree's id");
+    let tree = db.engine().columnar_table_tree(&id).is_some();
     assert_eq!(
         declared, tree,
         "the backup holds {table} declared {declared}, its tree {tree}"
@@ -101,10 +102,9 @@ fn backup_racing(
     })
 }
 
-/// A backup taken while a drop has removed the table's tree and not yet
-/// committed its catalog change waits for the drop: it holds the table with
-/// its rows or not at all. Before, it held the table declared without a
-/// tree.
+/// A backup taken while a drop has committed and removed the table's tree,
+/// the drop's hold on the trees not yet given back, waits for it: it holds the
+/// table with its rows or not at all, never declared without a tree.
 #[test]
 fn a_backup_waits_for_a_drop_between_its_tree_and_its_catalog() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -246,13 +246,12 @@ fn a_backup_journal_ends_at_its_pins() {
     }
 }
 
-/// A drop whose catalog change never commits (its transaction rolled back)
-/// leaves the table declared without its tree. A backup of that store is
-/// refused, the catalog and the trees named; a row written to the table is
-/// refused too rather than written to a new tree under its name. Before, the
-/// backup was taken.
+/// A drop whose transaction rolls back leaves the table as it was: its row,
+/// its tree and a backup of both, and it takes new rows.
+/// Bug prevented: the drop removed the tree at once, and the rollback left
+/// the table declared with every row gone.
 #[test]
-fn a_backup_of_a_table_a_rolled_back_drop_left_is_refused() {
+fn a_rolled_back_drop_keeps_the_table_and_its_rows() {
     let dir = tempfile::tempdir().expect("tempdir");
     let backups = tempfile::tempdir().expect("tempdir");
     let db = journal_less(dir.path());
@@ -267,6 +266,40 @@ fn a_backup_of_a_table_a_rolled_back_drop_left_is_refused() {
     db.execute_in_transaction(txn, "DROP TABLE Trade", None)
         .expect("drop in the transaction");
     db.rollback_transaction(txn).expect("rollback");
+
+    let target = backups.path().join("b");
+    db.physical_backup(&target).expect("backup");
+    assert_eq!(open_consistent(&target, "Trade"), 1, "the backup");
+    run(&db, "CREATE (:Trade {id: 2, qty: 20})").expect("a row after the rollback");
+    drop(db);
+    let db = journal_less(dir.path());
+    assert_eq!(
+        db.engine()
+            .columnar_scan("Trade", u64::MAX)
+            .expect("scan")
+            .len(),
+        2,
+        "both rows after a reopen"
+    );
+}
+
+/// A store whose catalog declares a table that has no tree is not backed up:
+/// the backup is refused, naming the table, and leaves nothing; a row
+/// written to the table is refused too rather than written to a new tree
+/// under its name.
+#[test]
+fn a_backup_of_a_table_without_its_tree_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backups = tempfile::tempdir().expect("tempdir");
+    let db = journal_less(dir.path());
+    run(
+        &db,
+        "CREATE TABLE Trade (id BIGINT PRIMARY KEY, qty INT) STORAGE COLUMNAR",
+    )
+    .expect("create");
+    db.engine()
+        .drop_columnar_table("Trade")
+        .expect("lose the tree");
 
     let refused = db
         .physical_backup(&backups.path().join("b"))
@@ -286,7 +319,7 @@ fn a_backup_of_a_table_a_rolled_back_drop_left_is_refused() {
         "the refused backup left nothing"
     );
     let row = run(&db, "CREATE (:Trade {id: 2, qty: 20})")
-        .expect_err("no new tree stands in for the dropped one");
+        .expect_err("no new tree stands in for the lost one");
     assert!(
         matches!(
             row.storage_cause(),
@@ -294,6 +327,221 @@ fn a_backup_of_a_table_a_rolled_back_drop_left_is_refused() {
         ),
         "{row:?}"
     );
+}
+
+/// A table created in a transaction that rolls back leaves no tree: the store
+/// is backed up, and the name is free for a table with none of its rows. One
+/// created and dropped in the same transaction leaves none either.
+#[test]
+fn a_rolled_back_creation_leaves_no_tree() {
+    const CREATE: &str = "CREATE TABLE Trade (id BIGINT PRIMARY KEY, qty INT) STORAGE COLUMNAR";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backups = tempfile::tempdir().expect("tempdir");
+    let db = journal_less(dir.path());
+
+    let txn = db.begin_transaction().expect("begin");
+    for statement in [CREATE, "CREATE (:Trade {id: 1, qty: 10})"] {
+        db.execute_in_transaction(txn, statement, None)
+            .expect(statement);
+    }
+    db.rollback_transaction(txn).expect("rollback");
+    assert!(db.engine().columnar_table_tree("Trade").is_none());
+
+    let txn = db.begin_transaction().expect("begin");
+    for statement in [CREATE, "DROP TABLE Trade"] {
+        db.execute_in_transaction(txn, statement, None)
+            .expect(statement);
+    }
+    assert!(db.engine().columnar_table_tree("Trade").is_none());
+    db.commit_transaction(txn).expect("commit");
+
+    let target = backups.path().join("b");
+    db.physical_backup(&target).expect("backup");
+    assert_eq!(open_consistent(&target, "Trade"), 0);
+    run(&db, CREATE).expect("the name is free");
+    assert!(
+        db.engine()
+            .columnar_scan("Trade", u64::MAX)
+            .expect("scan")
+            .is_empty(),
+        "no row of the table rolled back"
+    );
+}
+
+/// While one transaction creates a table, another creating one of the name
+/// neither gets its tree nor, by failing, removes it.
+#[test]
+fn a_table_being_created_is_no_one_elses() {
+    const CREATE: &str = "CREATE TABLE Trade (id BIGINT PRIMARY KEY, qty INT) STORAGE COLUMNAR";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = journal_less(dir.path());
+    let first = db.begin_transaction().expect("begin");
+    let second = db.begin_transaction().expect("begin");
+    for statement in [CREATE, "CREATE (:Trade {id: 1, qty: 10})"] {
+        db.execute_in_transaction(first, statement, None)
+            .expect(statement);
+    }
+    let refused = db
+        .execute_in_transaction(second, CREATE, None)
+        .expect_err("the name is taken for as long as the first is undecided");
+    assert!(
+        matches!(refused.storage_cause(), Some(StorageError::Conflict)),
+        "{refused:?}"
+    );
+    // The statement's failure ended the transaction; nothing to roll back.
+    let _ended = db.rollback_transaction(second).is_ok();
+    db.commit_transaction(first).expect("commit");
+    assert_eq!(
+        db.engine()
+            .columnar_scan("Trade", u64::MAX)
+            .expect("scan")
+            .len(),
+        1,
+        "the first keeps its row"
+    );
+}
+
+/// The ids `rows` name, sorted.
+fn ids(rows: &[coordinode_query::executor::row::Row]) -> Vec<i64> {
+    let mut ids: Vec<i64> = rows
+        .iter()
+        .map(|row| match row.get("id") {
+            Some(coordinode_core::graph::types::Value::Int(id)) => *id,
+            other => panic!("an id: {other:?}"),
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// A transaction drops a table and creates another of the name, twice over,
+/// and writes a row to the last. It reads its own row alone; everyone else
+/// reads the old table until it commits. Rolled back, the old table is there
+/// with its row, committed, the new one with its own, on a store with a
+/// journal and one without, before and after a reopen, and either way a
+/// backup is taken.
+/// Bug prevented: the old tree went with the drop and a rollback found the
+/// table empty, or the new table opened the old one's tree.
+#[test]
+fn a_table_is_dropped_and_created_again_in_one_transaction() {
+    const CREATE: &str = "CREATE TABLE Trade (id BIGINT PRIMARY KEY, qty INT) STORAGE COLUMNAR";
+    const READ: &str = "MATCH (t:Trade) RETURN t.id AS id";
+    for journalled in [false, true] {
+        for commits in [false, true] {
+            let case = format!("journalled {journalled}, commits {commits}");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let backups = tempfile::tempdir().expect("tempdir");
+            let open = || {
+                if journalled {
+                    Arc::new(Database::open(dir.path()).expect("open"))
+                } else {
+                    journal_less(dir.path())
+                }
+            };
+            let read = |db: &Database| {
+                ids(&db
+                    .execute_cypher_shared(READ, None, None, None, None)
+                    .expect("read")
+                    .rows)
+            };
+            let db = open();
+            run(&db, CREATE).expect("create");
+            run(&db, "CREATE (:Trade {id: 1, qty: 10})").expect("row");
+
+            let txn = db.begin_transaction().expect("begin");
+            for statement in [
+                "DROP TABLE Trade",
+                CREATE,
+                "CREATE (:Trade {id: 2, qty: 20})",
+                "DROP TABLE Trade",
+                CREATE,
+                "CREATE (:Trade {id: 3, qty: 30})",
+            ] {
+                db.execute_in_transaction(txn, statement, None)
+                    .expect(statement);
+            }
+            let own = db
+                .execute_in_transaction(txn, READ, None)
+                .expect("own read");
+            assert_eq!(ids(&own), [3], "{case}: the transaction's own table");
+            assert_eq!(read(&db), [1], "{case}: everyone else's");
+            let left = if commits {
+                db.commit_transaction(txn).expect("commit");
+                [3]
+            } else {
+                db.rollback_transaction(txn).expect("rollback");
+                [1]
+            };
+            assert_eq!(read(&db), left, "{case}");
+            let target = backups.path().join("b");
+            db.physical_backup(&target).expect("backup");
+            assert_eq!(open_consistent(&target, "Trade"), 1, "{case}: the backup");
+            drop(db);
+
+            let db = open();
+            assert_eq!(read(&db), left, "{case}: reopened");
+            run(&db, "CREATE (:Trade {id: 4, qty: 40})").expect("a later row");
+            assert_eq!(read(&db), [left[0], 4], "{case}: a later row");
+            run(&db, "DROP TABLE Trade").expect("drop");
+            // A tree of any id left without its table refuses the backup.
+            let dropped = backups.path().join("dropped");
+            db.physical_backup(&dropped).expect("no tree is left");
+            assert_eq!(open_consistent(&dropped, "Trade"), 0, "{case}");
+            run(&db, CREATE).expect("create once more");
+            assert!(read(&db).is_empty(), "{case}: a table of its own");
+        }
+    }
+}
+
+/// A process that ends in the middle of replacing a table, before the commit,
+/// opens again with the old table whole: the journalled rows of the
+/// replacement reach neither it nor a backup.
+#[test]
+fn a_replacement_cut_short_leaves_the_old_table() {
+    const CREATE: &str = "CREATE TABLE Trade (id BIGINT PRIMARY KEY, qty INT) STORAGE COLUMNAR";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let copies = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(dir.path()).expect("open");
+    run(&db, CREATE).expect("create");
+    run(&db, "CREATE (:Trade {id: 1, qty: 10})").expect("row");
+    let txn = db.begin_transaction().expect("begin");
+    for statement in [
+        "DROP TABLE Trade",
+        CREATE,
+        "CREATE (:Trade {id: 2, qty: 20})",
+    ] {
+        db.execute_in_transaction(txn, statement, None)
+            .expect(statement);
+    }
+    // The files as a process ending here leaves them.
+    let ended = copies.path().join("ended");
+    copy_files(dir.path(), &ended);
+    db.rollback_transaction(txn).expect("rollback");
+    drop(db);
+
+    let mut db = Database::open(&ended).expect("open after the end");
+    let rows = db
+        .execute_cypher("MATCH (t:Trade) RETURN t.id AS id")
+        .expect("read");
+    assert_eq!(ids(&rows), [1]);
+    let target = copies.path().join("backup");
+    db.physical_backup(&target)
+        .expect("nothing of the replacement is left");
+    assert_eq!(open_consistent(&target, "Trade"), 1);
+}
+
+/// Copy the files under `from` to `to`.
+fn copy_files(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("directory");
+    for entry in std::fs::read_dir(from).expect("list") {
+        let entry = entry.expect("entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("kind").is_dir() {
+            copy_files(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).expect("copy");
+        }
+    }
 }
 
 /// A transaction that read a table before it was dropped and created again

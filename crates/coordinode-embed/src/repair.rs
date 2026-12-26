@@ -310,10 +310,11 @@ fn repair(
     let mut refused_tables = Vec::new();
     for table in &corrupt_tables {
         let (namespace, id) = table;
-        // A columnar table's id is its label name, and its catalog entry is
+        // A columnar table's name is its label's, and its catalog entry is
         // the label's current-revision pointer: CREATE, ALTER and DROP all
         // write it.
-        let catalog_keys = [encode_label_current_revision_key(id)];
+        let name = coordinode_storage::columnar::table_of_tree(id);
+        let catalog_keys = [encode_label_current_revision_key(name)];
         match engine
             .deployment()
             .engine(*namespace)?
