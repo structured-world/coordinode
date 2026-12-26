@@ -793,6 +793,7 @@ fn an_activation_changing_what_a_typed_label_implies_is_refused() {
     let mut goal = LabelSchema::new_node_id("Goal");
     goal.set_implies(vec!["Base".to_string()]);
     store_label_schema(&engine, &goal);
+    record_implication(&engine, "Base", "Goal");
     let record = NodeRecord::with_labels(ids(&engine, &["Goal"]));
     engine
         .put(
@@ -830,10 +831,11 @@ fn an_activation_changing_what_a_typed_label_implies_is_refused() {
     );
 
     let mut more = same_implication.clone();
-    bind(&engine, "Extra");
     more.set_implies(vec!["Base".to_string(), "Extra".to_string()]);
+    let mut with_record = staged(&more);
+    with_record.extend([staged_implication(&engine, "Extra", "Goal")]);
     assert_eq!(
-        evaluate(&engine, &activation, &[], &staged(&more), view).expect("evaluate"),
+        evaluate(&engine, &activation, &[], &with_record, view).expect("evaluate"),
         Verdict::Broken,
         "node 1 would carry Extra without its lookup postings and index entries"
     );
@@ -853,6 +855,7 @@ fn an_activation_is_refused_only_by_a_node_its_kind_cannot_type() {
     middle.set_implies(vec!["Base".to_string()]);
     bind(&engine, "Base");
     store_label_schema(&engine, &middle);
+    record_implication(&engine, "Base", "Middle");
     let mut top = LabelSchema::new_node_id("Top");
     top.set_implies(vec!["Middle".to_string()]);
     top.schema_revision = 1;
@@ -861,6 +864,7 @@ fn an_activation_is_refused_only_by_a_node_its_kind_cannot_type() {
         (Partition::Schema, body_key(&engine, "Top", 1)),
         Some(top.to_msgpack().expect("encode")),
     );
+    points.extend([staged_implication(&engine, "Middle", "Top")]);
     let view = engine.snapshot();
     let put_node = |id: u64, labels: &[&str]| {
         let record = NodeRecord::with_labels(ids(&engine, labels));
@@ -1033,15 +1037,25 @@ fn a_candidate_holds_only_the_nodes_the_attempt_writes() {
     assert_eq!(decide_with(&points), Verdict::Holds);
 }
 
-/// Record that `child` directly implies `parent`, as the definition's commit
-/// does.
-fn record_implication(engine: &StorageEngine, parent: &str, child: &str) -> Vec<u8> {
+/// The record that `child` directly implies `parent`, as an attempt declaring
+/// it stages it.
+fn staged_implication(
+    engine: &StorageEngine,
+    parent: &str,
+    child: &str,
+) -> ((Partition, Vec<u8>), Option<Vec<u8>>) {
     let key = coordinode_core::schema::label_id::implied_by_key(
         bind(engine, parent),
         bind(engine, child),
-    )
-    .to_vec();
-    engine.put(Partition::Schema, &key, b"").expect("record");
+    );
+    ((Partition::Schema, key.to_vec()), Some(Vec::new()))
+}
+
+/// Record that `child` directly implies `parent`, as the definition's commit
+/// does.
+fn record_implication(engine: &StorageEngine, parent: &str, child: &str) -> Vec<u8> {
+    let ((part, key), _) = staged_implication(engine, parent, child);
+    engine.put(part, &key, b"").expect("record");
     key
 }
 

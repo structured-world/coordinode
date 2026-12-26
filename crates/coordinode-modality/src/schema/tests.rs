@@ -935,9 +935,9 @@ fn saving_and_dropping_a_type_keeps_its_reverse_implications() {
         matches!(
             &refused,
             Err(CommitError::ImplicationContradicted { label, reason })
-                if label == "Thing" && reason.contains("Chore")
+                if label == "Thing" && reason.contains("Task")
         ),
-        "{refused:?}"
+        "the first bound of the types implying it is named: {refused:?}"
     );
     for (name, left) in [("Task", 1), ("Chore", 0)] {
         let mut txn = identity_txn(engine, &oracle);
