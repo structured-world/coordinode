@@ -142,8 +142,10 @@ fn a_claim_on_an_unfinished_index_is_left_for_its_build() {
     assert!(h.claim_once_built(25), "an older cut changes nothing");
     assert_eq!(h.snapshot().indexed_hlc(), Some(10));
     assert_eq!(h.claimed_unbuilt(), 30);
+    assert_eq!(h.claim_left(), None, "its build is still to publish it");
 
     assert!(h.mark_ready_after_handover());
+    assert_eq!(h.claim_left(), Some(30), "and has not yet");
     assert!(!h.claim_once_built(40), "no build is left to publish it");
     assert_eq!(h.indexed_hlc(), 10, "and it is no freshness by itself");
 

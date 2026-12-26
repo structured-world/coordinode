@@ -1024,6 +1024,41 @@ fn one_failed_read_of_the_catalog_does_not_lose_the_freshness_of_a_build() {
     );
 }
 
+/// A catalog that stays unreadable proves nothing: the build claims no
+/// freshness, and leaves the cut its fold covers for whoever reads it next.
+#[test]
+fn a_claim_the_catalog_cannot_confirm_is_left_and_not_made() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let fx = fixture();
+    let commit = fx.oracle.next().as_raw();
+    fx.apply_doc_at(1, [0.0, 1.0, 0.0], commit);
+    let hnsw = fx.registry.get("Doc", "embedding").expect("hnsw");
+    let health = fx.health();
+    let token = fx.registry.new_build_token();
+    super::CLAIM_READS_FAILING.store(2, SeqCst);
+    let outcome = fx.build(&hnsw, &health, &token);
+    assert_eq!(super::CLAIM_READS_FAILING.swap(0, SeqCst), 0);
+    assert_eq!(outcome, Ok(BuildOutcome::Complete { scanned: 1 }));
+    assert_eq!(health.indexed_hlc(), 0, "nothing confirms the carriers");
+    assert!(health.claim_left().is_some_and(|left| left >= commit));
+}
+
+/// A build cancelled as it turns its index ready claims nothing for it: the
+/// index is its new owner's by then.
+#[test]
+fn a_cancelled_build_claims_no_freshness() {
+    let fx = fixture();
+    fx.apply_doc_at(1, [0.0, 1.0, 0.0], fx.oracle.next().as_raw());
+    let hnsw = fx.registry.get("Doc", "embedding").expect("hnsw");
+    let health = fx.health();
+    let token = fx.registry.new_build_token();
+    *super::BEFORE_READY.lock() = Some(Box::new(|token| token.cancel()));
+    let outcome = fx.build(&hnsw, &health, &token);
+    assert_eq!(outcome, Ok(BuildOutcome::Complete { scanned: 1 }));
+    assert_eq!(health.indexed_hlc(), 0);
+    assert_eq!(health.claim_left(), None);
+}
+
 /// A stored vector the index cannot take fails the build with the reason,
 /// instead of leaving the node out of a build that then reports complete: a
 /// zero vector under the cosine metric this fixture's index uses.

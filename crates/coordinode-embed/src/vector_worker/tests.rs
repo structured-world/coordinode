@@ -1327,6 +1327,62 @@ fn a_claim_made_before_the_index_turns_ready_stands_once_it_does() {
     );
 }
 
+/// A build that could not read the catalog to check its claim leaves it, and
+/// the worker, which owes nothing by then, publishes it: with nothing written
+/// after and no word of the catalog.
+#[test]
+fn a_claim_a_build_could_not_check_is_published_without_a_write() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (fx, oracle) = fixture_with_commits_in_flight();
+    start_rebuilding(&fx);
+    let (worker, _nudge, coverage) = spawn_watched(&fx, 1024);
+    let commit = oracle.next().as_raw();
+    fx.apply_at(commit, vec![fx.put_item(1, 1.0)]);
+    eventually("the worker leaves the write to the build", || {
+        !coverage.delta(SHARD).contains(NodeId::from_raw(1))
+    });
+    assert!(fx.watermark() < commit, "no build folded it yet");
+
+    let failing = &coordinode_query::index::vector_build::CLAIM_READS_FAILING;
+    failing.store(2, SeqCst);
+    let definitions = fx.registry.all_definitions();
+    let claim = fx.registry.claim_build(
+        &definitions.iter().collect::<Vec<_>>(),
+        &fx.registry.new_build_token(),
+    );
+    let carriers = coordinode_query::index::membership::label_carriers(&fx.engine, "Item").unwrap();
+    let hnsw = fx.registry.get("Item", "embedding").unwrap();
+    let health = fx.registry.health_handle("Item", "embedding").unwrap();
+    let (engine, field_id) = (Arc::clone(&fx.engine), fx.field);
+    fx.registry
+        .spawn_build(claim, "build-under-test".into(), move |token| {
+            VectorBuild {
+                engine: &engine,
+                token: &token,
+                shard_id: SHARD,
+                targets: &[BuildTarget {
+                    hnsw: hnsw.as_ref(),
+                    health: health.as_ref(),
+                    label: "Item",
+                    carriers: carriers.as_ref(),
+                    field_id,
+                }],
+            }
+            .run()
+            .unwrap();
+        })
+        .unwrap();
+    let reached = fx.await_watermark(commit);
+    let unspent = failing.swap(0, SeqCst);
+    worker.shutdown();
+    assert_eq!(unspent, 0, "both reads of the build failed");
+    assert!(
+        reached >= commit,
+        "the watermark {reached} stays below the commit at {commit}, which the build indexed"
+    );
+    assert!(fx.registry.holds("Item", "embedding", NodeId::from_raw(1)));
+}
+
 /// The index follows a change, and the look that found it is spent. The queue
 /// then overflows and the index is rebuilt, for the facts in force alone: the
 /// change is followed again though the catalog did not move and nothing

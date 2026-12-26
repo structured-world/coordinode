@@ -264,19 +264,34 @@ impl VectorBuild<'_> {
     /// left out the nodes only a change since carries, and the maintainer,
     /// told of the change, claims once the index holds them. The catalog is
     /// read after both cuts, so every change at or below them is in it.
+    ///
+    /// A read that fails is taken once more, for the same cut: no write need
+    /// come after it for the maintainer to claim by. After a second failure
+    /// the cut is left on the index ([`HealthSignal::claim_left`]) for the
+    /// maintainer's next look at the catalog to publish.
     fn claim(&self, target: &BuildTarget<'_>, fresh: Option<u64>) {
         let cut = fresh.unwrap_or(0).max(target.health.claimed_unbuilt());
-        match self.carriers_now(target.label) {
+        let now = self
+            .carriers_now(target.label)
+            .or_else(|_| self.carriers_now(target.label));
+        // Whoever cancelled the build owns the index, and claims for it.
+        if self.token.is_cancelled() {
+            return;
+        }
+        match now {
             Ok(now) if now.as_ref() == target.carriers => target.health.advance_indexed_hlc(cut),
             Ok(_) => tracing::debug!(
                 label = target.label,
                 "vector build: the label's carriers changed; no freshness claimed"
             ),
-            Err(error) => tracing::warn!(
-                label = target.label,
-                %error,
-                "vector build cannot read the carriers of its label; no freshness claimed"
-            ),
+            Err(error) => {
+                tracing::warn!(
+                    label = target.label,
+                    %error,
+                    "vector build cannot read the carriers of its label; its freshness is left to the maintainer"
+                );
+                target.health.claim_once_built(cut);
+            }
         }
     }
 

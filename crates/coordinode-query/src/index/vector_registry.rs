@@ -311,7 +311,8 @@ pub struct VectorIndexRegistry {
     /// begun under one record never finishes under another.
     revisions: std::sync::atomic::AtomicU64,
     /// Moves whenever a record in [`Self::selections`] changes.
-    held_changes: crate::index::selection::HeldChanges,
+    /// Shared with the builds the registry starts, which outlive its borrow.
+    held_changes: Arc<crate::index::selection::HeldChanges>,
 }
 
 /// The build owning one generation's index.
@@ -1176,6 +1177,9 @@ impl VectorIndexRegistry {
     /// index is that owner's, and a build starting now would fill it under
     /// what it was given at registration.
     ///
+    /// A build that left a freshness claim it could not check has the
+    /// maintainer look at the catalog, which publishes it.
+    ///
     /// # Errors
     ///
     /// The thread could not be spawned; the claim is let go.
@@ -1187,6 +1191,8 @@ impl VectorIndexRegistry {
     ) -> std::io::Result<()> {
         #[cfg(any(test, feature = "test-hooks"))]
         before_start(claim.token());
+        let built = self.signals_of(&claim);
+        let held_changes = Arc::clone(&self.held_changes);
         std::thread::Builder::new().name(thread).spawn(move || {
             let token = claim.token().clone();
             if token.is_cancelled() {
@@ -1196,9 +1202,30 @@ impl VectorIndexRegistry {
             } else {
                 build(token);
             }
+            // Let go first: a look finding the index still owned by a build
+            // takes it for one to be rebuilt after a change.
             drop(claim);
+            if built.iter().any(|health| health.claim_left().is_some()) {
+                held_changes.look();
+            }
         })?;
         Ok(())
+    }
+
+    /// The freshness signals of the indexes `claim` owns.
+    fn signals_of(&self, claim: &BuildClaim) -> Vec<Arc<HealthSignal>> {
+        let builds = self.builds.lock().unwrap_or_else(PoisonError::into_inner);
+        let named: Vec<(String, String)> = claim
+            .generations
+            .iter()
+            .filter_map(|generation| builds.get(generation))
+            .map(|entry| (entry.label.clone(), entry.property.clone()))
+            .collect();
+        drop(builds);
+        named
+            .iter()
+            .filter_map(|(label, property)| self.health_handle(label, property))
+            .collect()
     }
 
     /// Whether a build owns `generation`'s index: registered for it, or

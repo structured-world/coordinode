@@ -244,6 +244,14 @@ impl HealthSignal {
         self.claimed_unbuilt.load(Ordering::SeqCst)
     }
 
+    /// The claim a build left unpublished as it turned the index ready: it
+    /// could not tell whether the carriers it judged by were still in force.
+    /// Every write at or below it that those carry is in the graph.
+    pub fn claim_left(&self) -> Option<u64> {
+        let left = self.claimed_unbuilt();
+        (left > self.indexed_hlc() && self.is_ready()).then_some(left)
+    }
+
     /// Transition to `Ready`. Clears any stored offline reason. Leaves the
     /// freshness watermark untouched — readiness and freshness are orthogonal.
     pub fn mark_ready(&self) {

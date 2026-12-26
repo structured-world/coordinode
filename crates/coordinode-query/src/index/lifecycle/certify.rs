@@ -26,10 +26,12 @@ use super::{
 
 /// The longest a certification waiting for search indexes sleeps without a
 /// change of what they hold: every change and the service's stop wake it
-/// sooner, so this only bounds a wake-up lost to a worker that failed.
+/// sooner. Also the least time between two looks it asks of a maintainer
+/// whose looks at the catalog fail, the first asked for at once.
 const SEARCH_RECHECK: core::time::Duration = core::time::Duration::from_secs(30);
 
-/// [`SEARCH_RECHECK`] for a test that cannot wait it out.
+/// The time a certification sleeps before it checks the search indexes again,
+/// for a test that cannot wait out the one in the product.
 #[cfg(any(test, feature = "test-hooks"))]
 pub static TEST_SEARCH_RECHECK: parking_lot::Mutex<Option<core::time::Duration>> =
     parking_lot::Mutex::new(None);
@@ -300,7 +302,9 @@ impl Shared {
     /// readers of both the facts in force and the published candidates
     /// (see [`crate::index::selection::prepared`]): the workers maintaining
     /// them prepare each from the catalog, and every change of what one
-    /// holds wakes this wait. `false` when the process is closing.
+    /// holds wakes this wait. A worker that could not read the catalog when
+    /// it was told of the change is asked to look again from here, while
+    /// this waits for it. `false` when the process is closing.
     fn await_search_prepared(&self) -> Result<bool, String> {
         use crate::index::membership::{CatalogMembership, implied_carriers_at};
         use crate::index::selection::{BothCarriers, HeldChanges};
@@ -310,6 +314,7 @@ impl Shared {
             env.text_registry().map(|r| r.held_changes()),
             env.vector_registry().map(|r| r.held_changes()),
         ];
+        let mut asked: [Option<std::time::Instant>; 2] = [None; 2];
         loop {
             if self.stopping.load(core::sync::atomic::Ordering::Acquire) {
                 return Ok(false);
@@ -356,6 +361,11 @@ impl Shared {
                 "the change waits for search indexes to follow it"
             );
             if let (Some(changes), Some(seen)) = (waits[at], seen[at]) {
+                if asked[at].is_none_or(|last| last.elapsed() >= search_recheck())
+                    && changes.ask_again()
+                {
+                    asked[at] = Some(std::time::Instant::now());
+                }
                 changes.wait_past(seen, search_recheck());
             }
         }

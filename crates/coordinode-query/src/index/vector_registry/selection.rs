@@ -325,8 +325,14 @@ impl VectorIndexRegistry {
                 // and the ones it gains not inserted yet are what a reader
                 // admitted under the index's build policy misses, as during
                 // a build.
-                Answer::Preparing => Scope::Retired,
-                Answer::Unable => return Ok(None),
+                Answer::Preparing => {
+                    self.held_changes.ask_again();
+                    Scope::Retired
+                }
+                Answer::Unable => {
+                    self.held_changes.ask_again();
+                    return Ok(None);
+                }
             },
         };
         let admits = |id: u64| selection.admits(Some(without), id);

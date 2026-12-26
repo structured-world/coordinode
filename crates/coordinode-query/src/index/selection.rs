@@ -11,7 +11,10 @@
 //! own documents out; any other reader, however its view relates in time,
 //! is read from the store instead.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use coordinode_search::tantivy::Scope;
+use coordinode_storage::engine::applied::AppliedNudge;
 
 use super::membership::LabelCarriers;
 
@@ -80,13 +83,56 @@ pub fn prepared(
 /// Counts the changes of what a registry's indexes hold, so a caller
 /// waiting for one to hold an interpretation sleeps until something
 /// changed rather than asking again on a timer.
+///
+/// It also carries the way back to the indexes' maintainer. A change of the
+/// catalog wakes the maintainer once; when it could not read the catalog
+/// then, whoever waits for an index to follow the change asks it to look
+/// again ([`Self::ask_again`]), and nothing looks while nobody waits.
 #[derive(Debug, Default)]
 pub struct HeldChanges {
     count: parking_lot::Mutex<u64>,
     changed: parking_lot::Condvar,
+    /// The maintainer's last look failed, and nobody asked for another yet.
+    look_failed: AtomicBool,
+    maintainer: parking_lot::Mutex<Option<AppliedNudge>>,
 }
 
 impl HeldChanges {
+    /// Have `maintainer` woken by those who ask for another look.
+    pub fn maintained_by(&self, maintainer: AppliedNudge) {
+        *self.maintainer.lock() = Some(maintainer);
+    }
+
+    /// Record how the maintainer's look at the catalog ended. A failed one
+    /// wakes every waiter, for one of them to ask for the next.
+    pub fn looked(&self, failed: bool) {
+        self.look_failed.store(failed, Ordering::Release);
+        if failed {
+            self.changed();
+        }
+    }
+
+    /// Have the maintainer look at the catalog again if its last look failed
+    /// and nobody asked since: whether it was asked. For a caller the
+    /// indexes cannot answer, never on the way of one they do.
+    pub fn ask_again(&self) -> bool {
+        // Read first: with nothing owed, the callers share the flag.
+        let owed = self.look_failed.load(Ordering::Relaxed)
+            && self.look_failed.swap(false, Ordering::AcqRel);
+        if owed {
+            self.look();
+        }
+        owed
+    }
+
+    /// Have the maintainer, if there is one yet, look at the catalog: its
+    /// first look comes as it starts.
+    pub fn look(&self) {
+        if let Some(maintainer) = &*self.maintainer.lock() {
+            maintainer.nudge();
+        }
+    }
+
     /// Record a change and wake every waiter.
     pub fn changed(&self) {
         let mut count = self.count.lock();

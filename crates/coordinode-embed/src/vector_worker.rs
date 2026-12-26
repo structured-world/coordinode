@@ -68,6 +68,7 @@ impl VectorIndexWorker {
     ) -> Self {
         let stop = registry.new_build_token();
         let applied_stop = applied.stopper();
+        registry.held_changes().maintained_by(applied.nudger());
         let worker = Worker {
             engine,
             position: applied.position(),
@@ -221,7 +222,7 @@ impl Worker {
                     Some(Synced { stale: true, .. }) => {
                         followed = None;
                         match self.rebuild() {
-                            Some(seq) => {
+                            Refilled::Covered(seq) => {
                                 behind = false;
                                 self.coverage.release(seq);
                                 unfollowed = true;
@@ -230,20 +231,29 @@ impl Worker {
                                 for debt in [&mut owed, &mut folded].into_iter().flatten() {
                                     debt.seq = debt.seq.max(seq);
                                 }
+                                continue;
+                            }
+                            // Nothing was touched: a look that failed, taken
+                            // again by the next wake-up, which a reader the
+                            // index cannot answer asks for.
+                            Refilled::Unread => {
+                                unfollowed = true;
+                                self.registry.held_changes().looked(true);
                             }
                             // The next round rebuilds, and the look follows
                             // it. Nothing proven carries past the failure.
-                            None => {
+                            Refilled::Failed => {
                                 behind = true;
                                 unfollowed = false;
                                 owed = None;
                                 folded = None;
+                                continue;
                             }
                         }
-                        continue;
                     }
                     Some(synced) => {
                         unfollowed = false;
+                        self.publish_left_claims(&synced.followed);
                         followed = Some(synced.followed);
                         owed = owed.or(folded);
                     }
@@ -276,7 +286,10 @@ impl Worker {
                 // and one that fails may have refilled some of them.
                 unfollowed = true;
                 followed = None;
-                self.rebuild()
+                match self.rebuild() {
+                    Refilled::Covered(seq) => Some(seq),
+                    Refilled::Unread | Refilled::Failed => None,
+                }
             });
             // A failed rebuild releases nothing and claims nothing: searches
             // keep answering those nodes from the store until a later round's
@@ -490,6 +503,21 @@ impl Worker {
         covered
     }
 
+    /// Publish the claims builds left because they could not read the catalog
+    /// they had to check them by: for an index filled under the carriers
+    /// `followed` found in force, up to where they are proven to be.
+    fn publish_left_claims(&self, followed: &Followed) {
+        self.registry.for_each_maintained(|key, health, held| {
+            let Some(left) = health.claim_left() else {
+                return;
+            };
+            let filled_under = held.and_then(|held| held.base.as_ref());
+            if filled_under.is_some() && filled_under == followed.carriers.get(key) {
+                health.advance_indexed_hlc(self.proven_by(followed, left));
+            }
+        });
+    }
+
     /// How far up to `cut` the carriers `followed` names are known to be the
     /// ones in force.
     fn proven_by(&self, followed: &Followed, cut: u64) -> u64 {
@@ -616,24 +644,23 @@ impl Worker {
         Ok(())
     }
 
-    /// Rebuild every index from the store, since what changed is not known;
-    /// the event the rebuilt indexes cover, or `None` when the rebuild
-    /// failed or the worker is stopping.
-    fn rebuild(&self) -> Option<u64> {
+    /// Rebuild every index from the store, since what changed is not known.
+    fn rebuild(&self) -> Refilled {
         loop {
             match self.rebuild_once() {
-                Rebuilt::Covered(covered) => return Some(covered),
-                Rebuilt::Failed => return None,
+                Some(refilled) => return refilled,
                 // An owner took one of the indexes over (its DROP, a
                 // cancel): the others are incomplete, so the rebuild runs
                 // again over the indexes there are now.
-                Rebuilt::TakenOver if !self.stop.is_cancelled() => {}
-                Rebuilt::TakenOver => return None,
+                None if !self.stop.is_cancelled() => {}
+                None => return Refilled::Failed,
             }
         }
     }
 
-    fn rebuild_once(&self) -> Rebuilt {
+    /// One attempt at [`Self::rebuild`]; `None` when it was stopped: the
+    /// worker is stopping, or an index was taken over.
+    fn rebuild_once(&self) -> Option<Refilled> {
         // Every event numbered up to here is in the store the build reads.
         let covered = self.position.delivered();
         let definitions = self.registry.all_definitions();
@@ -641,7 +668,7 @@ impl Worker {
             Ok(view) => view,
             Err(e) => {
                 tracing::error!(error = %e, "vector index worker cannot read the field dictionary");
-                return Rebuilt::Failed;
+                return Some(Refilled::Unread);
             }
         };
         let mut members = Vec::with_capacity(definitions.len());
@@ -660,14 +687,14 @@ impl Worker {
                 Ok(carriers) => carriers,
                 Err(e) => {
                     tracing::error!(index = %def, error = %e, "vector index worker cannot read the carriers of its label");
-                    return Rebuilt::Failed;
+                    return Some(Refilled::Unread);
                 }
             };
             members.push((def, hnsw, health, field_id, carriers));
         }
         drop(interner);
         if members.is_empty() {
-            return Rebuilt::Covered(covered);
+            return Some(Refilled::Covered(covered));
         }
         // A build owning an index (the one its CREATE registered, started or
         // not) fills it under the carriers it read when it began: its last
@@ -710,30 +737,32 @@ impl Worker {
         }
         .run();
         match outcome {
-            Ok(BuildOutcome::Cancelled) => Rebuilt::TakenOver,
+            Ok(BuildOutcome::Cancelled) => None,
             Ok(outcome) => {
                 tracing::info!(?outcome, "vector index worker rebuild done");
-                Rebuilt::Covered(covered)
+                Some(Refilled::Covered(covered))
             }
             Err(reason) => {
                 tracing::warn!(%reason, "vector index worker rebuild failed");
                 for (_, _, health, _, _) in &members {
                     health.mark_offline(reason.clone());
                 }
-                Rebuilt::Failed
+                Some(Refilled::Failed)
             }
         }
     }
 }
 
-/// How one attempt at rebuilding the indexes ended.
-enum Rebuilt {
+/// How rebuilding the indexes ended.
+enum Refilled {
     /// Every index holds the store up to this event.
     Covered(u64),
-    /// The store could not be read, or an index could not take a vector.
+    /// The field dictionary or a label's carriers could not be read: no
+    /// index was touched, and each still answers as it did.
+    Unread,
+    /// The build failed, its indexes offline with the reason, or the worker
+    /// is stopping.
     Failed,
-    /// Stopped: the worker is stopping, or an index was taken over.
-    TakenOver,
 }
 
 /// The interpretations of its label a fold judges a node's membership in an
@@ -782,15 +811,21 @@ impl Interpretations {
 }
 
 impl Worker {
-    /// [`Self::sync_selections`], a failure logged and `None`. Searches stay
-    /// exact after a failure, reading from the store what the indexes do not
-    /// hold, and the next round or wake-up tries again.
+    /// [`Self::sync_selections`], taken once more at once when it fails, and
+    /// a second failure logged and `None`. Searches stay exact after a
+    /// failure, reading from the store what the indexes do not hold, and the
+    /// next round or wake-up tries again, one asked for by whoever waits for
+    /// an index to follow the change included.
     fn sync_selections_logged(&self) -> Option<Synced> {
-        self.sync_selections()
-            .map_err(|e| {
+        let synced = self
+            .sync_selections()
+            .or_else(|_| self.sync_selections())
+            .inspect_err(|e| {
                 tracing::warn!(error = %e, "vector index worker could not follow a change of what a type implies");
             })
-            .ok()
+            .ok();
+        self.registry.held_changes().looked(synced.is_none());
+        synced
     }
 
     /// Bring every index in line with the interpretations the catalog holds

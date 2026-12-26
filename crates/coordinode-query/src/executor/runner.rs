@@ -19005,6 +19005,9 @@ fn gate_vector_index_read(
     // A wait too long to add to the clock is no bound at all.
     let deadline = std::time::Instant::now().checked_add(wait);
     let poll_step = std::time::Duration::from_millis(25);
+    // One look asked for per read: a catalog that stays unreadable is not
+    // read again on every step of the wait.
+    let mut asked = false;
     loop {
         let state = health.as_ref().map(|h| h.snapshot());
         if state.as_ref().is_none_or(|s| s.is_ready())
@@ -19024,6 +19027,7 @@ fn gate_vector_index_read(
                 )));
             }
             OnlineDuringBuild::Block => {
+                asked = asked || registry.held_changes().ask_again();
                 let Some(step) = build_poll_step(deadline, std::time::Instant::now(), poll_step)
                 else {
                     return Err(ExecutionError::Unsupported(format!(

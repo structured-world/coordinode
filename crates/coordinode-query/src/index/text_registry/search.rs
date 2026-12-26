@@ -665,11 +665,15 @@ impl TextIndexRegistry {
                 Answer::Whole => (None, false),
                 Answer::Without(scope) => (Some(scope), false),
                 Answer::Preparing => {
+                    self.held_changes.ask_again();
                     let reason = "the index is still following a change of what a type implies";
                     indexes.push(target.taken(Err(target.not_ready(reason))));
                     continue;
                 }
-                Answer::Unable => (None, true),
+                Answer::Unable => {
+                    self.held_changes.ask_again();
+                    (None, true)
+                }
             };
             let view = match held.view(of) {
                 Ok(view) => view,

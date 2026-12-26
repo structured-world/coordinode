@@ -61,6 +61,7 @@ impl TextIndexWorker {
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let applied_stop = applied.stopper();
+        registry.held_changes().maintained_by(applied.nudger());
         let worker = Worker {
             engine,
             position: applied.position(),
@@ -164,8 +165,8 @@ impl Worker {
                 if !self.stop.load(Ordering::Acquire) {
                     self.registry.catch_up_lagging();
                     // Woken for a change of what a type implies, or for
-                    // ended temporal states.
-                    unfollowed = !self.sync_selections_logged();
+                    // ended temporal states: the next turn looks.
+                    unfollowed = true;
                     refold_failed = self.refold_ended().is_err();
                 }
                 continue;
@@ -344,15 +345,21 @@ impl Worker {
         Ok((in_force, candidate))
     }
 
-    /// [`Self::sync_selections`], a failure logged: whether it succeeded.
-    /// Searches stay exact after a failure, reading from the store what the
-    /// indexes do not hold, and the next batch or wake-up tries again.
+    /// [`Self::sync_selections`], taken once more at once when it fails, and
+    /// a second failure logged: whether it succeeded. Searches stay exact
+    /// after a failure, reading from the store what the indexes do not hold,
+    /// and the next batch or wake-up tries again, one asked for by whoever
+    /// waits for an index to follow the change included.
     fn sync_selections_logged(&self) -> bool {
-        self.sync_selections()
+        let followed = self
+            .sync_selections()
+            .or_else(|_| self.sync_selections())
             .inspect_err(|e| {
                 tracing::warn!(error = %e, "text index worker could not follow a change of what a type implies");
             })
-            .is_ok()
+            .is_ok();
+        self.registry.held_changes().looked(!followed);
+        followed
     }
 
     /// Bring every index in line with the interpretations the catalog holds
