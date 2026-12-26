@@ -266,44 +266,55 @@ impl<'e> Search<'e> {
                     None => groups.insert(self.grouped(places)?),
                 };
                 for group in groups.iter() {
-                    key_of_row.clear();
-                    // A computed value is another at another instant: each
-                    // place is asked about with its own.
-                    let (mut whole, mut computed) = (true, false);
-                    for &(name, field) in &group.properties {
-                        if self.computed(&record, name)?.is_some() {
-                            computed = true;
-                        } else if let Some(value) = held(&record, name, field) {
-                            SoughtNode::append_lookup_key(value, &mut key_of_row);
-                        } else {
-                            whole = false;
-                            break;
-                        }
-                    }
-                    if !whole {
-                        continue;
-                    }
-                    let every = computed.then(|| group.wanted.values());
-                    let equal = if computed {
-                        None
-                    } else {
-                        group.wanted.get(key_of_row.as_slice())
-                    };
-                    for place in every.into_iter().flatten().chain(equal).flatten() {
-                        let matches = self.matches(place.pattern, node, &record)?
-                            && match place.on_path {
-                                None => true,
-                                Some((at, place)) => paths.leads_through(at, place, node, self)?,
-                            };
-                        if matches {
-                            self.latest = later(self.latest, UnseenMatch { node, commit_ts });
-                            break;
-                        }
+                    if self.matches_in(group, node, &record, &mut key_of_row, paths)? {
+                        self.latest = later(self.latest, UnseenMatch { node, commit_ts });
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Whether `node`, written as `record`, is a match at one of the places
+    /// of `group`. `key` is scratch for what it is looked up by.
+    fn matches_in(
+        &mut self,
+        group: &SameProperties<'_>,
+        node: NodeId,
+        record: &NodeRecord,
+        key: &mut Vec<u8>,
+        paths: &mut Paths<'_>,
+    ) -> StorageResult<bool> {
+        key.clear();
+        // A computed value is another at another instant: each place is asked
+        // about with its own.
+        let mut computed = false;
+        for &(name, field) in &group.properties {
+            if self.computed(record, name)?.is_some() {
+                computed = true;
+            } else if let Some(value) = held(record, name, field) {
+                SoughtNode::append_lookup_key(value, key);
+            } else {
+                return Ok(false);
+            }
+        }
+        let every = computed.then(|| group.wanted.values());
+        let equal = if computed {
+            None
+        } else {
+            group.wanted.get(key.as_slice())
+        };
+        for place in every.into_iter().flatten().chain(equal).flatten() {
+            let matches = self.matches(place.pattern, node, record)?
+                && match place.on_path {
+                    None => true,
+                    Some((at, place)) => paths.leads_through(at, place, node, self)?,
+                };
+            if matches {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn grouped<'s>(&mut self, places: &[Place<'s>]) -> StorageResult<Vec<SameProperties<'s>>> {
