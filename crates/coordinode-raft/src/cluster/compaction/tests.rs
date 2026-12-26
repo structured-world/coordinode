@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::cluster::{Enrollment, RaftNode};
-use crate::limited_store::limited_engine;
+use crate::limited_store::{limited_config, limited_engine};
 use crate::snapshot::SnapshotData;
 use crate::storage::{BUILD_GATE, HeldBuilds, PERSIST_FAILS, Snapshot, Vote};
 use coordinode_core::txn::proposal::{
@@ -128,10 +128,13 @@ async fn snapshot_for(leader: &RaftNode, engine: &StorageEngine) -> (Vote, Snaps
     (vote, received)
 }
 
+/// The member a group forms around, whose store brings the namespace the
+/// others get with its catalog.
 async fn founder(path: &Path, pki: &TestPki, port: u16) -> RaftNode {
+    let engine = StorageEngine::open(&limited_config(path)).expect("open the store");
     RaftNode::open_cluster(
         1,
-        member_engine_at(path),
+        Arc::new(engine),
         format!("127.0.0.1:{port}").parse().expect("addr"),
         format!("http://127.0.0.1:{port}"),
         pki.connections(1),
@@ -249,6 +252,8 @@ async fn a_leader_snapshot_takes_the_place_of_one_being_flushed() {
 async fn a_failed_flush_stops_the_member_under_a_leader_snapshot() {
     let at = overtaken().await;
     PERSIST_FAILS.store(true, Ordering::SeqCst);
+    // Asked for before the failure is out. Whether it waits for its turn by
+    // then or not, it finds the member stopped.
     let asked = {
         let (compaction, raft) = (at.member.compaction.clone(), Arc::clone(&at.member.raft));
         let later = at.through + 1;
