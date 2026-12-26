@@ -35,7 +35,8 @@ use super::registry::{IndexWriteError, UniqueViolation, record_lookup, stage_nod
 const PAGE: usize = 512;
 
 /// Conflicts one page may meet in a row before the backfill gives up. Each
-/// one means a writer changed a node of the page while it was being read.
+/// one means a writer changed a node of the page while it was being read; a
+/// refusal whose commit in flight was waited for is not one.
 const MAX_PAGE_CONFLICTS: u32 = 64;
 
 /// How often the backfill looks whether the transactions opened before the
@@ -394,11 +395,12 @@ impl<'a> Backfill<'a> {
     }
 
     /// Wait for the commits of this namespace in flight at or below
-    /// `snapshot`, a page's snapshot that stood below a write of the
-    /// definition the build reads, so the next page's snapshot reaches past
-    /// them: within the wait the backfill takes for older transactions,
-    /// stopping when the process closes. A page read on a snapshot that is
-    /// not held below anything goes on at once.
+    /// `snapshot`, a page's snapshot that stood below a write of what the
+    /// page reads or writes, so the next page's snapshot reaches past them:
+    /// within the wait the backfill takes for older transactions, stopping
+    /// when the process closes. Returns whether there was one to wait for; a
+    /// page read on a snapshot that is not held below anything goes on at
+    /// once.
     ///
     /// `deadline` is the one wait of a page that lags: set at its first lag
     /// and cleared by the caller once a page commits.
@@ -407,12 +409,12 @@ impl<'a> Backfill<'a> {
         snapshot: Option<u64>,
         scan: NodeScan<'_>,
         deadline: &mut Option<std::time::Instant>,
-    ) -> Result<(), BackfillError> {
+    ) -> Result<bool, BackfillError> {
         use coordinode_storage::engine::pending::AwaitEnd;
         // A transaction straight on the engine reads the latest: it lags
         // nothing.
         let Some(snapshot) = snapshot else {
-            return Ok(());
+            return Ok(false);
         };
         let until = *deadline
             .get_or_insert_with(|| std::time::Instant::now() + self.older_transactions_wait);
@@ -423,7 +425,7 @@ impl<'a> Backfill<'a> {
             Some(until),
             self.stop.unwrap_or(&NEVER_STOPPED),
         ) {
-            Ok(_) => Ok(()),
+            Ok(waited) => Ok(waited),
             Err(AwaitEnd::Stopped) => Err(BackfillError::Stopped),
             Err(AwaitEnd::TimedOut(_)) => Err(BackfillError::Contended),
         }
@@ -679,7 +681,12 @@ impl<'a> Backfill<'a> {
                     continue;
                 }
                 PageCommit::Refused => {
-                    pace.conflicted()?;
+                    // Read again below the commit in flight that refused it,
+                    // the page would be refused again at once.
+                    drop(txn);
+                    if !self.await_view_past(snapshot, scan, &mut lag_deadline)? {
+                        pace.conflicted()?;
+                    }
                     continue;
                 }
             }

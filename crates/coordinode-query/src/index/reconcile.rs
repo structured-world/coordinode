@@ -265,17 +265,18 @@ struct StagedPage {
 
 impl Reconcile<'_> {
     /// Wait for the commits a page of `scan` at `view` stays below, so the
-    /// next page's snapshot holds the definitions it places under: within
+    /// next page's snapshot holds what they write: within
     /// [`Self::lag_wait`] from the first lag until a page commits
-    /// (`deadline`), ending when the process closes.
+    /// (`deadline`), ending when the process closes. Returns whether there
+    /// was one to wait for.
     fn await_view_past(
         &self,
         view: u64,
         scan: NodeScan<'_>,
         deadline: &mut Option<std::time::Instant>,
-    ) -> Result<(), BackfillError> {
+    ) -> Result<bool, BackfillError> {
         let until = *deadline.get_or_insert_with(|| std::time::Instant::now() + self.lag_wait);
-        await_landed(self.engine, view, scan, Some(until), self.stop).map(|_| ())
+        await_landed(self.engine, view, scan, Some(until), self.stop)
     }
 
     /// Place the postings and entries of every stored node of the shard
@@ -370,7 +371,12 @@ impl Reconcile<'_> {
             if !LocalNodeStore.condition_unchanged(&mut txn, &page.read)?
                 || !landed(commit(&mut txn))?
             {
-                pace.conflicted()?;
+                // Read again below the commit in flight that refused it, the
+                // page would be refused again at once.
+                drop(txn);
+                if !self.await_view_past(view, scan, &mut lag_deadline)? {
+                    pace.conflicted()?;
+                }
                 continue;
             }
             pace.committed();
