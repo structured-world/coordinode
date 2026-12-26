@@ -46,7 +46,9 @@ fn carriers_by_reverse_implications_are_those_of_the_whole_catalog() {
     ] {
         schemas.save_label(&schema).expect("declare");
     }
-    let view = engine.snapshot();
+    // Held through every case, as the catalog's own work holds it: each cache
+    // pins the view for itself alone, and its end lets collection move past.
+    let (view, _pin) = schemas.pin_catalog_view();
     for (label, implying) in [("Thing", 3), ("Left", 1), ("Both", 0), ("Elsewhere", 1)] {
         let mut cache = CatalogMembership::at(&engine, view);
         let found = implied_carriers_at(&engine, view, label, &mut cache)
