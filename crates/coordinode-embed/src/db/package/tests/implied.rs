@@ -267,6 +267,79 @@ fn a_label_changed_under_a_pending_implication_still_fits_it() {
     assert_recorded_as_defined(&db, "in force");
 }
 
+/// Two implications still being proved close no cycle, neither the third one
+/// closing it over both nor two made beside each other, each the reverse of
+/// the other: whichever comes last is refused. Once the pending one is
+/// withdrawn, its reverse is admitted.
+#[test]
+fn implications_still_being_proved_close_no_cycle() {
+    let (mut db, _dir) = open();
+    for name in ["Draft", "Issue", "Story"] {
+        db.execute_cypher(&format!("CREATE NODE TYPE {name} WITH (title: STRING)"))
+            .expect(name);
+    }
+    let older = db.begin_catalog_txn();
+    occupy_the_only_seat(&db);
+    let implying =
+        |child: &str, parent: &str| changing(&db, child, |s| s.set_implies(vec![parent.into()]));
+    let staging = |child: &str, parent: &str| {
+        let LabelDeclaration { schema, intent } = implying(child, parent);
+        let mut txn = db.begin_catalog_txn();
+        let staged = db
+            .stage_declarations(
+                &mut txn,
+                vec![(schema, intent.into())],
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap_or_else(|_| panic!("{child} sees nothing of the other"));
+        (txn, staged)
+    };
+
+    // Beside each other: neither saw the other's.
+    let (first, first_staged) = staging("Draft", "Issue");
+    let (second, second_staged) = staging("Issue", "Draft");
+    let one = db
+        .finish_publication(first, first_staged)
+        .expect("the first of the two");
+    let refused = db
+        .finish_publication(second, second_staged)
+        .map(|p| p.report);
+    assert!(refused.is_err(), "both published: {refused:?}");
+    assert_recorded_as_defined(&db, "one of the two");
+
+    let two = publish(&db, vec![implying("Issue", "Story")]).expect("a chain is no cycle");
+    let pending = recorded(&db);
+    assert_eq!(pending.len(), 2);
+    assert!(
+        pending
+            .values()
+            .all(|state| matches!(state, ImplicationState::Candidate(_))),
+        "{pending:?}"
+    );
+    for (child, parent) in [("Issue", "Draft"), ("Story", "Draft")] {
+        let closes = publish(&db, vec![implying(child, parent)]);
+        assert!(
+            matches!(&closes, Err(DatabaseError::CatalogRefused(why))
+                if why.contains("implies itself")),
+            "{child} to {parent}: {closes:?}"
+        );
+        assert_eq!(recorded(&db), pending, "{child} to {parent}");
+    }
+
+    let operation = one.report.objects[0].operation.expect("certified");
+    assert!(db.cancel_index_build(operation).expect("cancel"));
+    let closes_no_more = publish(&db, vec![implying("Story", "Draft")]).expect("withdrawn");
+    drop(older);
+    for published in [&two, &closes_no_more] {
+        let readiness = db.await_schema(published, WAIT).expect("await");
+        assert!(readiness.all_ready(), "{readiness:?}");
+    }
+    assert!(user_named(&db, "Draft").implies().is_empty());
+    assert_eq!(user_named(&db, "Story").implies(), ["Draft"]);
+    assert_recorded_as_defined(&db, "in force");
+}
+
 /// The records follow a type's implication through a rollback, a withdrawn
 /// candidate, the same change again, a change of one of several, a reopen and
 /// the end of it; none outlives the definition stating it.
@@ -724,28 +797,37 @@ fn unrelated_catalog(db: &mut Database, size: usize) -> Vec<(String, LabelId)> {
 }
 
 /// Every catalog record of label `name` under identity `id` a reader could
-/// come to it by.
-fn records_of(name: &str, id: LabelId) -> [Vec<u8>; 4] {
-    // A definition's key without its revision.
+/// come to it by: the whole keys, and what the keys of the others begin with.
+fn records_of(name: &str, id: LabelId) -> ([Vec<u8>; 2], [Vec<u8>; 2]) {
+    // A definition's key without its revision, which is written in decimal:
+    // the separator after the identity stays, so 1 is no beginning of 12.
     let mut body = encode_label_schema_key(id, 0);
-    body.truncate(body.len() - 8);
-    [
-        encode_label_current_revision_key(name),
-        label_id_key(id).to_vec(),
-        body,
-        implied_by_prefix(id).to_vec(),
-    ]
+    assert_eq!(body.pop(), Some(b'0'));
+    assert_eq!(body.last(), Some(&b':'));
+    (
+        [
+            encode_label_current_revision_key(name),
+            label_id_key(id).to_vec(),
+        ],
+        [body, implied_by_prefix(id).to_vec()],
+    )
 }
 
 /// `work` looked up no record of the `unrelated` labels, scanned no range
 /// holding one, and claimed nothing on them.
 fn assert_beside(what: &str, work: &CatalogWork, unrelated: &[(String, LabelId)]) {
     for (name, id) in unrelated {
-        for record in records_of(name, *id) {
-            assert!(
-                !work.lookups.iter().any(|key| key.starts_with(&record)),
-                "{what}: looked up {name}"
-            );
+        let (keys, beginnings) = records_of(name, *id);
+        // A name may begin another one, so a whole key is met only by itself.
+        let looked_up = work.lookups.iter().find(|&key| {
+            keys.contains(key) || beginnings.iter().any(|record| key.starts_with(record))
+        });
+        assert!(
+            looked_up.is_none(),
+            "{what}: looked up {name} by {:?}",
+            looked_up.map(|key| String::from_utf8_lossy(key))
+        );
+        for record in keys.into_iter().chain(beginnings) {
             let through = work
                 .scans
                 .iter()
