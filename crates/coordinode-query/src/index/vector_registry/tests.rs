@@ -140,6 +140,61 @@ fn register_and_lookup() {
     assert_eq!(reg.len(), 1);
 }
 
+/// A graph under the test configuration, holding `vector` as node `id`.
+fn graph_holding(id: u64, vector: Vec<f32>) -> HnswIndex {
+    let mut graph = HnswIndex::new(HnswConfig {
+        metric: VectorMetric::Cosine,
+        ..HnswConfig::default()
+    });
+    graph
+        .insert(id, vector)
+        .expect("the graph takes its first vector");
+    graph
+}
+
+/// A filled graph whose vectors have another dimension than the definition
+/// declares does not take the place of the index that serves: published as
+/// ready, it could take no vector of the declared dimension. The index
+/// before it goes on with its graph, health, definition and record of what
+/// it holds.
+#[test]
+fn a_filled_graph_of_another_dimension_leaves_the_index_serving() {
+    let carriers = Some(crate::index::membership::LabelCarriers::stored_only(
+        coordinode_core::schema::label_id::LabelId::new(1).expect("label id"),
+    ));
+    let reg = VectorIndexRegistry::new();
+    reg.register(hnsw(1, "emb", "Doc", "embedding"));
+    reg.on_vector_written("Doc", NodeId::from_raw(7), "embedding", &[1.0, 0.0, 0.0])
+        .expect("a vector of the declared dimension");
+    reg.record_built("Doc", "embedding", carriers);
+    let graph = reg.get("Doc", "embedding").expect("registered");
+    let health = reg.health_handle("Doc", "embedding").expect("registered");
+    let held = reg.held_at("Doc", "embedding");
+    assert!(held.is_some(), "what the graph holds is recorded");
+
+    reg.register_with_index(
+        hnsw(2, "emb", "Doc", "embedding"),
+        graph_holding(9, vec![1.0, 0.0]),
+    );
+
+    let serving = reg.get("Doc", "embedding").expect("still registered");
+    assert!(Arc::ptr_eq(&graph, &serving), "the graph was replaced");
+    let signal = reg
+        .health_handle("Doc", "embedding")
+        .expect("still registered");
+    assert!(Arc::ptr_eq(&health, &signal), "the health was replaced");
+    assert_eq!(
+        reg.get_definition("Doc", "embedding")
+            .map(|def| def.generation),
+        Some(GenerationId::from_raw(1)),
+    );
+    assert_eq!(reg.held_at("Doc", "embedding"), held);
+    let hits = search(&reg, "Doc", "embedding", &[1.0, 0.0, 0.0], 1).expect("answered");
+    assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), [7]);
+    reg.on_vector_written("Doc", NodeId::from_raw(8), "embedding", &[0.0, 1.0, 0.0])
+        .expect("the index still takes the declared dimension");
+}
+
 /// A generation is registered for its build once. `CREATE VECTOR INDEX` and
 /// the member's own catalog follower both register the definition it
 /// published; a second registration that replaced the graph and its health
