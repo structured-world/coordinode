@@ -2524,22 +2524,32 @@ impl StorageEngine {
         self.columnar()?.drop_table(table_id)
     }
 
-    /// Remove the table trees a crash left beside the one in force, when a
-    /// transaction was replacing a table: the old tree of one that committed,
-    /// the new one of one that did not. For a store whose catalog is whole
-    /// once its journal is replayed; the catalog of a group's member may
-    /// still have the commit ahead of it in the group's log.
+    /// Remove the table trees a crash left when it cut a drop or a
+    /// replacement of a table short: the old tree of one that committed, the
+    /// new one of a replacement that did not. The catalog of a store outside
+    /// a group is whole once the store is open, so it tells which those are.
+    /// Nothing is removed from a group's member, whose catalog may still have
+    /// the commit ahead of it in the group's log, nor while a rebuild is
+    /// owed, for a salvaged catalog may have lost a declaration.
     ///
     /// # Errors
     ///
     /// The catalog cannot be read, or a directory cannot be removed: what is
     /// left is not read, and the next call removes it.
     #[cfg(feature = "columnar")]
-    pub fn remove_replaced_tables(&self) -> StorageResult<()> {
+    pub fn remove_left_tables(&self) -> StorageResult<()> {
+        if self.group_history || self.raft_fence().is_some() || !self.pending_rebuilds()?.is_empty()
+        {
+            return Ok(());
+        }
         let _held = self.hold_tree_set();
         let registry = self.columnar()?;
         let left =
-            registry.left_beside(|name| crate::engine::table_trees::live_label(self, name))?;
+            registry.left_over(|name| crate::engine::table_trees::declared_table(self, name))?;
+        if !left.is_empty() {
+            // Rows go only once a crash cannot take their table's drop back.
+            self.sync_applied()?;
+        }
         for (tree, stamp) in left {
             registry.drop_stamped(&tree, stamp)?;
         }

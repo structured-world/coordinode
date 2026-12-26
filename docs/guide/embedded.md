@@ -946,9 +946,10 @@ directory. A statement that writes `STORAGE COLUMNAR` rows, or creates or
 drops such a table, lands in steps no single commit gathers; a backup
 waits for one under way, as for a repair rebuilding a table, and holds it
 whole (after ten seconds it is refused instead and can be taken again).
-A backup is refused when the catalog and the tables disagree, as a drop
-whose transaction was rolled back after it removed the table's rows
-leaves them: drop the table again, then take the backup. Backups outside
+A backup is refused when the catalog and the tables disagree, naming the
+tables: one declared whose rows are gone, or rows no table is declared for.
+What a crash leaves of a table dropped or replaced is removed when the
+database next opens. Backups outside
 the endpoint directory are not counted against the hard limit. The backup
 directory is a
 complete database in one directory, whatever endpoint layout the original

@@ -1022,7 +1022,7 @@ pub(crate) fn current_binding(
 
 /// The definition of `label` at `revision`, as the attempt leaves it; `None`
 /// when the label has no identity or the revision is stored nowhere.
-fn label_body(
+pub(crate) fn label_body(
     engine: &StorageEngine,
     label: &str,
     revision: u64,

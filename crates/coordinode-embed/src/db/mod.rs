@@ -1802,12 +1802,10 @@ impl Database {
             }
         }
 
-        // What a table replaced in one transaction left if a crash cut it
-        // short. It is never read, so a failure to remove it is not fatal.
-        if engine.has_journal()
-            && let Err(e) = engine.remove_replaced_tables()
-        {
-            tracing::warn!(error = %e, "the tree of a replaced table is left behind");
+        // What a table's drop or replacement left if a crash cut it short. It
+        // is never read, so a failure to remove it is not fatal.
+        if let Err(e) = engine.remove_left_tables() {
+            tracing::warn!(error = %e, "the tree of a dropped or replaced table is left behind");
         }
 
         // The index catalog, before anything in this open writes: a definition

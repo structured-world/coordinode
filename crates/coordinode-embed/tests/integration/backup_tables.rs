@@ -530,6 +530,73 @@ fn a_replacement_cut_short_leaves_the_old_table() {
     assert_eq!(open_consistent(&target, "Trade"), 1);
 }
 
+/// A process that ends between the commit of a drop, or of a replacement, and
+/// the removal of the old table's tree leaves that tree. The next open removes
+/// it, on a store with a journal and one without, so a backup is taken and
+/// holds the replacement's row alone.
+/// Bug prevented: nothing told the tree from a table's, and every backup was
+/// refused until a table of the name was created and dropped again.
+#[test]
+fn a_tree_left_after_a_committed_drop_is_removed_at_the_next_open() {
+    use coordinode_storage::engine::scope::{STORE_NAMESPACE, Scope};
+
+    const CREATE: &str = "CREATE TABLE Trade (id BIGINT PRIMARY KEY, qty INT) STORAGE COLUMNAR";
+    let replaced: &[&str] = &[
+        "DROP TABLE Trade",
+        CREATE,
+        "CREATE (:Trade {id: 2, qty: 20})",
+    ];
+    // Nothing of the name is declared; a columnar table is; a ROW one is.
+    let row_table = &[
+        "DROP TABLE Trade",
+        "CREATE TABLE Trade (id BIGINT PRIMARY KEY)",
+    ];
+    for (statements, rows) in [(&replaced[..1], 0), (replaced, 1), (&row_table[..], 0)] {
+        for journalled in [false, true] {
+            let case = format!("{} statements, journalled {journalled}", statements.len());
+            let dir = tempfile::tempdir().expect("tempdir");
+            let copies = tempfile::tempdir().expect("tempdir");
+            let open = || {
+                if journalled {
+                    Arc::new(Database::open(dir.path()).expect("open"))
+                } else {
+                    journal_less(dir.path())
+                }
+            };
+            let tree = dir
+                .path()
+                .join(Scope::Namespace(STORE_NAMESPACE).dir())
+                .join("tables")
+                .join("Trade");
+            let kept = copies.path().join("Trade");
+
+            let db = open();
+            run(&db, CREATE).expect("create");
+            run(&db, "CREATE (:Trade {id: 1, qty: 10})").expect("row");
+            drop(db);
+            copy_files(&tree, &kept);
+            let db = open();
+            let txn = db.begin_transaction().expect("begin");
+            for statement in statements {
+                db.execute_in_transaction(txn, statement, None)
+                    .expect(statement);
+            }
+            db.commit_transaction(txn).expect("commit");
+            drop(db);
+            assert!(!tree.exists(), "{case}: the commit removed the old tree");
+            // As the process ending before that removal leaves it.
+            copy_files(&kept, &tree);
+
+            let db = open();
+            assert!(!tree.exists(), "{case}: the open removed it");
+            let target = copies.path().join("backup");
+            db.physical_backup(&target).expect(&case);
+            drop(db);
+            assert_eq!(open_consistent(&target, "Trade"), rows, "{case}");
+        }
+    }
+}
+
 /// Copy the files under `from` to `to`.
 fn copy_files(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).expect("directory");

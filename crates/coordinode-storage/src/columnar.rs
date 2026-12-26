@@ -262,6 +262,17 @@ pub fn table_of_tree(id: &str) -> &str {
     split_tree_id(id).map_or(id, |(table, _)| table)
 }
 
+/// What the catalog holds under a table's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Declared {
+    /// Nothing, and it never did.
+    Unbound,
+    /// The name was bound, and no `STORAGE COLUMNAR` table has it now.
+    NoTable,
+    /// The `STORAGE COLUMNAR` table of this identity.
+    Table(LabelId),
+}
+
 /// Where the drop of a table name stands.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Retirement {
@@ -667,39 +678,59 @@ impl ColumnarTableRegistry {
         (id, tier)
     }
 
-    /// The trees, with their stamps, that a replacement cut short by a crash
-    /// left beside the one in force: `label` tells the identity a name has
-    /// now. A name whose tree in force is not here keeps every tree, and one a
-    /// transaction still holds is left to it.
+    /// The trees of the table name `table` that no transaction holds, with
+    /// their stamps.
+    pub(crate) fn decided(&self, table: &str) -> Vec<(String, u64)> {
+        let tables = self.lock();
+        let ids = tables.qualified.get(table).into_iter().flatten();
+        let plain = split_tree_id(table).is_none().then_some(table);
+        ids.map(String::as_str)
+            .chain(plain)
+            .filter_map(|id| Some((id, tables.live.get(id)?)))
+            .filter(|(_, entry)| !entry.undecided)
+            .map(|(id, entry)| (id.to_owned(), entry.created_at))
+            .collect()
+    }
+
+    /// The trees, with their stamps, that a crash left of tables dropped or
+    /// replaced, `declared` telling what the catalog holds under a name. A
+    /// table whose own tree is not here keeps every tree of its name, and so
+    /// does a name the catalog never bound.
     ///
     /// # Errors
     ///
-    /// The one `label` returns.
-    pub(crate) fn left_beside(
+    /// The one `declared` returns.
+    pub(crate) fn left_over(
         &self,
-        label: impl Fn(&str) -> StorageResult<Option<LabelId>>,
+        declared: impl Fn(&str) -> StorageResult<Declared>,
     ) -> StorageResult<Vec<(String, u64)>> {
-        let names: Vec<String> = self.lock().qualified.keys().cloned().collect();
+        let names: std::collections::BTreeSet<String> = self
+            .lock()
+            .live
+            .keys()
+            .map(|id| table_of_tree(id).to_owned())
+            .collect();
         let mut left = Vec::new();
         for name in names {
-            let Some(live) = label(&name)? else {
-                continue;
-            };
-            let tables = self.lock();
-            let in_force = tables.id_of(&name, live);
-            if !tables.live.contains_key(&*in_force) {
-                continue;
-            }
-            let ids = tables.qualified.get(&name).into_iter().flatten();
-            let plain = split_tree_id(&name).is_none().then_some(&name);
-            for id in ids.chain(plain) {
-                if *id != in_force
-                    && let Some(entry) = tables.live.get(id)
-                    && !entry.undecided
-                {
-                    left.push((id.clone(), entry.created_at));
+            // Before the catalog is asked: a table created since is not among
+            // them.
+            let trees = self.decided(&name);
+            let in_force = match declared(&name)? {
+                Declared::Unbound => continue,
+                Declared::NoTable => None,
+                Declared::Table(label) => {
+                    let id = self.id_of(&name, label);
+                    if self.get(&id).is_none() {
+                        continue;
+                    }
+                    Some(id)
                 }
-            }
+            };
+            left.extend(
+                trees
+                    .into_iter()
+                    .filter(|(id, _)| in_force.as_deref() != Some(id)),
+            );
         }
         Ok(left)
     }

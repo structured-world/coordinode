@@ -12,9 +12,11 @@
 //! here reaches a table made under the name by another transaction.
 //!
 //! A commit whose outcome is not known leaves both kinds of tree in place,
-//! as does a crash between a commit and the removal: the next creation of a
-//! table under the name removes what was left
-//! ([`ColumnarTableRegistry::create_undecided`]).
+//! as does a crash between a commit and the removal. What was left goes with
+//! the next drop of a table of the name, whose commit comes after whatever
+//! decided it, or with the next creation of one
+//! ([`ColumnarTableRegistry::create_undecided`]); a store outside a group
+//! removes it when it opens ([`StorageEngine::remove_left_tables`]).
 //!
 //! [`ColumnarTableRegistry::create_undecided`]: crate::columnar::ColumnarTableRegistry::create_undecided
 
@@ -22,8 +24,8 @@ use std::sync::Weak;
 
 use coordinode_core::schema::label_id::LabelId;
 
-use crate::columnar::{ColumnarTableRegistry, tree_id};
-use crate::engine::claims::evaluate::current_binding;
+use crate::columnar::{ColumnarTableRegistry, Declared, tree_id};
+use crate::engine::claims::evaluate::{current_binding, label_body};
 use crate::engine::core::StorageEngine;
 use crate::engine::transaction::WriteBuffer;
 use crate::engine::tree_set::TreeSetHold;
@@ -40,6 +42,25 @@ pub(crate) fn declared_label(engine: &StorageEngine, name: &str) -> StorageResul
 /// The identity `name` has in the catalog as committed now.
 pub(crate) fn live_label(engine: &StorageEngine, name: &str) -> StorageResult<Option<LabelId>> {
     Ok(current_binding(engine, name, &WriteBuffer::new())?.and_then(|binding| binding.live_id()))
+}
+
+/// What the catalog as committed now holds under the table name `name`. A
+/// definition whose body is missing tells nothing of it.
+pub(crate) fn declared_table(engine: &StorageEngine, name: &str) -> StorageResult<Declared> {
+    let Some(binding) = current_binding(engine, name, &WriteBuffer::new())? else {
+        return Ok(Declared::Unbound);
+    };
+    let revision = binding.declared_revision();
+    if revision == 0 {
+        return Ok(Declared::NoTable);
+    }
+    Ok(
+        match label_body(engine, name, revision, &WriteBuffer::new())? {
+            Some(schema) if schema.is_columnar() => Declared::Table(binding.id),
+            Some(_) => Declared::NoTable,
+            None => Declared::Unbound,
+        },
+    )
 }
 
 /// A tree a transaction created, for `table` as it declares it.
@@ -187,6 +208,9 @@ impl TableTrees {
         let mut synced = false;
         for dropped in std::mem::take(&mut self.dropped) {
             let table = &dropped.table;
+            // Taken before the catalog is read: a tree decided by now is of a
+            // table that read shows, or of none.
+            let others = registry.decided(table);
             let removed = live_label(engine, table).and_then(|live| {
                 if live == Some(dropped.label) {
                     return Ok(());
@@ -198,6 +222,14 @@ impl TableTrees {
                 }
                 registry.drop_stamped(&dropped.tree, dropped.stamp)?;
                 engine.table_dropped();
+                // An earlier replacement of the table had committed or been
+                // refused before this drop could commit, so what it left when
+                // cut short is nobody's.
+                if declared_table(engine, table)? == Declared::NoTable {
+                    for (tree, stamp) in others {
+                        registry.drop_stamped(&tree, stamp)?;
+                    }
+                }
                 Ok(())
             });
             if let Err(error) = removed {

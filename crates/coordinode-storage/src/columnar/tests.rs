@@ -601,9 +601,11 @@ fn a_replacement_stands_beside_the_table_it_replaces() {
         replace(&third, old, 3),
         Err(StorageError::Conflict)
     ));
-    assert!(reg.left_beside(|_| Ok(label(9))).unwrap() == [("t".to_owned(), 1)]);
+    let left = |reg: &ColumnarTableRegistry, declared| reg.left_over(|_| Ok(declared)).unwrap();
+    assert_eq!(left(&reg, Declared::Table(winner)), [("t".to_owned(), 1)]);
+    assert_eq!(left(&reg, Declared::NoTable), [("t".to_owned(), 1)]);
     assert!(
-        reg.left_beside(|_| Ok(label(5))).unwrap().is_empty(),
+        left(&reg, Declared::Table(old)).is_empty(),
         "a tree a transaction holds is its own"
     );
 
@@ -624,12 +626,14 @@ fn a_replacement_stands_beside_the_table_it_replaces() {
     drop(reg);
 
     let reg = new_registry(dir.path());
+    assert_eq!(left(&reg, Declared::Table(old)), [(new.clone(), 0)]);
     assert_eq!(
-        reg.left_beside(|_| Ok(label(5))).unwrap(),
-        [(new.clone(), 0)]
+        left(&reg, Declared::NoTable),
+        [(new.clone(), 0), ("t".to_owned(), 0)]
     );
-    assert!(reg.left_beside(|_| Ok(None)).unwrap().is_empty());
+    assert!(left(&reg, Declared::Unbound).is_empty());
     reg.drop_table("t").unwrap();
+    assert!(left(&reg, Declared::Table(winner)).is_empty());
     assert_eq!(reg.id_of("t", winner), new);
     assert!(
         reg.get_declared("t", old).is_none(),

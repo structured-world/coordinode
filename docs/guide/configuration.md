@@ -1493,7 +1493,9 @@ the store cannot show that every partition holds every log entry its closed
 bound accounts for, as after a power cut that kept one tree's records and
 lost another's: start the member once so it replays its log, stop it, and
 back up again. A member's store with `STORAGE COLUMNAR` tables is refused, as
-is one whose state at the closed cut was already collected.
+is one whose state at the closed cut was already collected. The rows of a
+dropped table count as one while they are on disk, which a member that crashed
+as the drop committed leaves them: create a table of that name and drop it.
 
 - **The target must be empty.** Every configured directory must be absent or
   empty. A directory that holds a store, a group member's included, is refused
