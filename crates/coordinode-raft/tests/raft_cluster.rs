@@ -7935,11 +7935,12 @@ async fn the_last_member_shuts_down_after_the_others_are_gone() {
 
 /// A membership change behind one that cannot commit is refused once its wait
 /// runs out, naming the change in progress, rather than waiting for as long as
-/// the group has no quorum.
+/// the group has no quorum. The leader then stops when asked, the first change
+/// given up by its caller before that.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_behind_one_that_cannot_commit_is_refused_after_its_wait() {
     let _ = tracing_subscriber::fmt()
-        .with_env_filter("coordinode_raft=debug,openraft=off")
+        .with_env_filter("coordinode_raft=debug,openraft=debug")
         .with_test_writer()
         .try_init();
 
@@ -7972,18 +7973,28 @@ async fn a_change_behind_one_that_cannot_commit_is_refused_after_its_wait() {
             .set_membership_settle_timeout(Duration::from_secs(1));
         assert_eq!(n1.node.membership_settle_timeout(), Duration::from_secs(1));
 
-        let (_stuck, refused) = tokio::join!(
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                n1.node.change_membership(vec![1, 2]),
-            ),
-            async {
-                tokio::time::sleep(Duration::from_millis(200)).await;
+        // The first change is given up here, once the second is refused, as
+        // by a caller whose time ran out: nothing holds its turn after that.
+        let (refused, first_ended) = {
+            let mut first = std::pin::pin!(n1.node.change_membership(vec![1, 2]));
+            // How the first change ended, if it did: it may fail once the
+            // node steps down.
+            let mut first_ended = None;
+            let mut second = std::pin::pin!(async {
                 let started = std::time::Instant::now();
                 let outcome = n1.node.decommission_node(3, false, false).await;
                 (outcome, started.elapsed())
+            });
+            // Polled first, the first change has its turn, or has ended,
+            // before the second asks for one.
+            loop {
+                tokio::select! {
+                    biased;
+                    ended = &mut first, if first_ended.is_none() => first_ended = Some(ended),
+                    refused = &mut second => break (refused, first_ended),
+                }
             }
-        );
+        };
         // Two refusals are right here, and which one comes is a race the test
         // does not control: while the node still leads, the change waits for
         // the one in progress and is refused when its wait runs out; once the
@@ -8011,7 +8022,18 @@ async fn a_change_behind_one_that_cannot_commit_is_refused_after_its_wait() {
             "refused within its wait, never left hanging: {waited:?}"
         );
 
+        assert!(
+            !matches!(first_ended, Some(Ok(()))),
+            "a change committed without a quorum"
+        );
+
+        // Logged before the wait: a stop that never ends is seen to have
+        // begun.
+        let given_up = first_ended.is_none();
+        tracing::info!(given_up, "asking n1 to stop");
+        let asked = std::time::Instant::now();
         n1.node.shutdown().await.expect("n1 shutdown");
+        tracing::info!(stopped_in = ?asked.elapsed(), "n1 stopped");
     })
     .await;
 
