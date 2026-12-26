@@ -100,10 +100,15 @@ fn measures_wire_bytes_compressed_vs_uncompressed() {
 /// One thread's reused compressor and decoder carry nothing from one message
 /// into the next: messages of very different sizes, interleaved, with the
 /// level changed between them, each come back exactly; and a message larger
-/// than the scratch a thread keeps leaves the next one unaffected.
+/// than the scratch a thread keeps, or one it keeps whole, leaves the small
+/// and the empty one after it unaffected.
 #[test]
 fn reused_contexts_keep_messages_apart() {
-    let sizes = [0usize, 1, 70_000, 3, (5 << 20) + 17, 4096, 129];
+    let past_kept = SCRATCH_KEPT + (1 << 20) + 17;
+    let kept = SCRATCH_KEPT / 2;
+    let sizes = [
+        0usize, 1, 70_000, 3, past_kept, 129, 0, kept, 16, 0, 4096, 129,
+    ];
     for (i, size) in sizes.into_iter().enumerate() {
         let msg = TestMsg {
             data: (0..size)
@@ -131,6 +136,25 @@ fn reused_contexts_keep_messages_apart() {
     assert!(decode_compressed::<TestMsg>(&bad).is_err());
     let out: TestMsg = decode_compressed(&good).expect("decode after a refusal");
     assert_eq!(out.data, vec![1, 2, 3]);
+}
+
+/// A message larger than the scratch a thread keeps gives the rest back,
+/// whether it is read or refused. Bug prevented: a corrupt frame left the
+/// thread holding everything the size it declared had taken.
+#[test]
+fn a_refused_large_message_gives_its_scratch_back() {
+    let held = || CONTEXTS.with_borrow(|contexts| contexts.raw.capacity());
+    let msg = TestMsg {
+        data: vec![7u8; 2 * SCRATCH_KEPT],
+    };
+    let good = encode_compressed_vec(&msg, 3).expect("encode");
+    // The header still declares the whole size; the blocks end early.
+    let cut = &good[..good.len() - 8];
+    decode_compressed::<TestMsg>(cut).expect_err("a frame cut short");
+    assert!(held() <= SCRATCH_KEPT, "kept {} after a refusal", held());
+    let out: TestMsg = decode_compressed(&good).expect("decode");
+    assert!(out == msg, "a message past the kept scratch is read whole");
+    assert!(held() <= SCRATCH_KEPT, "kept {} after a message", held());
 }
 
 #[test]
