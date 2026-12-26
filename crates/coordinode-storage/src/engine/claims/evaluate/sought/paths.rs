@@ -236,47 +236,70 @@ impl<'s> Paths<'s> {
         rest: Option<Way>,
         search: &mut Search<'_>,
     ) -> StorageResult<bool> {
-        let path = self.paths[at].0;
-        let from = match way {
-            Way::Hop(from) => from,
+        match way {
+            Way::Hop(from) => self.follows_hop(at, route, from, rest, search),
             Way::From { side, place, node } => {
-                let Some(pattern) = path.node_at(place) else {
-                    return Ok(false);
-                };
-                let named = pattern.earlier_place().unwrap_or(place);
-                let known = route.nodes[named];
-                if known.is_some_and(|known| known != node) {
-                    return Ok(false);
-                }
-                route.nodes[named] = Some(node);
-                let follows = match hop_after(path, side, place) {
-                    None => match rest {
-                        Some(rest) => self.follows(at, route, rest, None, search)?,
-                        None => search.meets_conditions(path, route)?,
-                    },
-                    Some((hop, next)) => {
-                        let mut follows = false;
-                        for left in next.length.clone() {
-                            let way = Way::Hop(Crossed {
-                                side,
-                                hop,
-                                left,
-                                node,
-                            });
-                            follows = self.follows(at, route, way, rest, search)?;
-                            if follows {
-                                break;
-                            }
-                        }
-                        follows
+                self.follows_place(at, route, (side, place, node), rest, search)
+            }
+        }
+    }
+
+    /// [`Self::follows`] from `node` at the `place` reached going to `side`.
+    fn follows_place(
+        &mut self,
+        at: usize,
+        route: &mut Route,
+        (side, place, node): (Side, usize, NodeId),
+        rest: Option<Way>,
+        search: &mut Search<'_>,
+    ) -> StorageResult<bool> {
+        let path = self.paths[at].0;
+        let Some(pattern) = path.node_at(place) else {
+            return Ok(false);
+        };
+        let named = pattern.earlier_place().unwrap_or(place);
+        let known = route.nodes[named];
+        if known.is_some_and(|known| known != node) {
+            return Ok(false);
+        }
+        route.nodes[named] = Some(node);
+        let follows = match (hop_after(path, side, place), rest) {
+            (None, Some(rest)) => self.follows(at, route, rest, None, search)?,
+            (None, None) => search.meets_conditions(path, route)?,
+            (Some((hop, next)), _) => {
+                let mut follows = false;
+                for left in next.length.clone() {
+                    let from = Crossed {
+                        side,
+                        hop,
+                        left,
+                        node,
+                    };
+                    follows = self.follows_hop(at, route, from, rest, search)?;
+                    if follows {
+                        break;
                     }
-                };
-                if !follows {
-                    route.nodes[named] = known;
                 }
-                return Ok(follows);
+                follows
             }
         };
+        if !follows {
+            route.nodes[named] = known;
+        }
+        Ok(follows)
+    }
+
+    /// [`Self::follows`] from within a hop, over each relationship it can
+    /// cross next.
+    fn follows_hop(
+        &mut self,
+        at: usize,
+        route: &mut Route,
+        from: Crossed,
+        rest: Option<Way>,
+        search: &mut Search<'_>,
+    ) -> StorageResult<bool> {
+        let path = self.paths[at].0;
         if !self.crosses(at, from, search)? {
             return Ok(false);
         }
@@ -313,34 +336,52 @@ impl<'s> Paths<'s> {
                     if !self.crosses(at, to, search)? {
                         continue;
                     }
-                    let pair = (source, target);
-                    let told_apart = route.told_apart[hop];
-                    let (instances, _instances) =
-                        search.instances(wanted, &known, pair, told_apart)?;
-                    for instance in instances {
-                        let step = Step {
-                            of: std::rc::Rc::clone(&known),
-                            source,
-                            target,
-                            instance,
-                        };
-                        if route.crossed.iter().any(|(_, crossed)| crossed.is(&step)) {
-                            continue;
-                        }
-                        match side {
-                            Side::Start => route.crossed.push_front((hop, step)),
-                            Side::End => route.crossed.push_back((hop, step)),
-                        }
-                        if self.follows(at, route, Way::Hop(to), rest, search)? {
-                            return Ok(true);
-                        }
-                        match side {
-                            Side::Start => route.crossed.pop_front(),
-                            Side::End => route.crossed.pop_back(),
-                        };
+                    if self.crosses_over(at, route, (&known, source, target), to, rest, search)? {
+                        return Ok(true);
                     }
                 }
             }
+        }
+        Ok(false)
+    }
+
+    /// Whether the route goes on over a relationship of the type `known` from
+    /// `source` to `target` that it has not crossed yet, then from `to`.
+    fn crosses_over(
+        &mut self,
+        at: usize,
+        route: &mut Route,
+        (known, source, target): (&std::rc::Rc<KnownType>, NodeId, NodeId),
+        to: Crossed,
+        rest: Option<Way>,
+        search: &mut Search<'_>,
+    ) -> StorageResult<bool> {
+        let Crossed { side, hop, .. } = to;
+        let wanted = &self.paths[at].0.hops[hop].relationship;
+        let told_apart = route.told_apart[hop];
+        let (instances, _instances) =
+            search.instances(wanted, known, (source, target), told_apart)?;
+        for instance in instances {
+            let step = Step {
+                of: std::rc::Rc::clone(known),
+                source,
+                target,
+                instance,
+            };
+            if route.crossed.iter().any(|(_, crossed)| crossed.is(&step)) {
+                continue;
+            }
+            match side {
+                Side::Start => route.crossed.push_front((hop, step)),
+                Side::End => route.crossed.push_back((hop, step)),
+            }
+            if self.follows_hop(at, route, to, rest, search)? {
+                return Ok(true);
+            }
+            match side {
+                Side::Start => route.crossed.pop_front(),
+                Side::End => route.crossed.pop_back(),
+            };
         }
         Ok(false)
     }
@@ -354,7 +395,6 @@ impl<'s> Paths<'s> {
         search: &mut Search<'_>,
     ) -> StorageResult<()> {
         let path = self.paths[at].0;
-        let since = search.unseen_from;
         for (number, hop) in path.hops.iter().enumerate() {
             let asks_for_properties = asks_for_properties_of(path, number);
             let types = search.types_of(&hop.relationship)?;
@@ -362,44 +402,9 @@ impl<'s> Paths<'s> {
                 for (source, target) in orientations(hop.relationship.crossing, from, to) {
                     let relationship = (edge_type.as_str(), source, target);
                     search.work(1)?;
-                    let key = encode_adj_key_forward(edge_type, source);
-                    let mut commit_ts = None;
-                    if search
-                        .engine
-                        .written_since_snapshot(Partition::Adj, &key, since)?
-                    {
-                        let mut paid = search.budget.map(QueryBudget::empty_charge);
-                        let range = (
-                            core::ops::Bound::Included(key.clone()),
-                            core::ops::Bound::Included(key),
-                        );
-                        let added =
-                            search
-                                .engine
-                                .adjacency_added_since(range, since, paid.as_mut())?;
-                        commit_ts = added
-                            .iter()
-                            .filter(|added| added.members.contains(&target.as_raw()))
-                            .map(|added| added.commit_ts)
-                            .max();
-                    }
+                    let mut commit_ts = search.posted_since(relationship)?;
                     if asks_for_properties {
-                        let prefix = encode_edgeprop_key(edge_type, source, target);
-                        // The record of the pair, and those of its instances
-                        // beneath its key.
-                        for guard in search.engine.prefix_scan(Partition::EdgeProp, &prefix)? {
-                            let key = guard.key()?;
-                            search.work(1)?;
-                            if search.engine.written_since_snapshot(
-                                Partition::EdgeProp,
-                                &key,
-                                since,
-                            )? && let Some((_, written)) =
-                                search.engine.get_versioned(Partition::EdgeProp, &key)?
-                            {
-                                commit_ts = commit_ts.max(Some(written));
-                            }
-                        }
+                        commit_ts = commit_ts.max(search.described_since(relationship)?);
                     }
                     if let Some(commit_ts) = commit_ts
                         && self.goes_through(at, number, relationship, search)?
@@ -573,30 +578,47 @@ impl<'s> Paths<'s> {
                     if !there || !needs_route(path) {
                         return Ok(there);
                     }
-                    let _route = search.reserve_route(path)?;
-                    let mut route = Route::along(path);
-                    let known = search.known_type(relationship.0)?;
-                    let (_, source, target) = relationship;
-                    let told_apart = route.told_apart[hop];
-                    let (instances, _instances) =
-                        search.instances(wanted, &known, (source, target), told_apart)?;
-                    for instance in instances {
-                        let step = Step {
-                            of: std::rc::Rc::clone(&known),
-                            source,
-                            target,
-                            instance,
-                        };
-                        route.crossed.push_back((hop, step));
-                        let back = Way::Hop(place(Side::Start, before, from));
-                        let on = Way::Hop(place(Side::End, after, to));
-                        if self.follows(at, &mut route, back, Some(on), search)? {
-                            return Ok(true);
-                        }
-                        route.crossed.pop_back();
+                    let back = Way::Hop(place(Side::Start, before, from));
+                    let on = Way::Hop(place(Side::End, after, to));
+                    if self.routes_over(at, hop, relationship, (back, on), search)? {
+                        return Ok(true);
                     }
                 }
             }
+        }
+        Ok(false)
+    }
+
+    /// Whether a route crosses `relationship` in `hop`, leading `back` to
+    /// the start of the path and `on` to its end.
+    fn routes_over(
+        &mut self,
+        at: usize,
+        hop: usize,
+        (edge_type, source, target): Relationship<'_>,
+        (back, on): (Way, Way),
+        search: &mut Search<'_>,
+    ) -> StorageResult<bool> {
+        let path = self.paths[at].0;
+        let _route = search.reserve_route(path)?;
+        let mut route = Route::along(path);
+        let known = search.known_type(edge_type)?;
+        let told_apart = route.told_apart[hop];
+        let wanted = &path.hops[hop].relationship;
+        let (instances, _instances) =
+            search.instances(wanted, &known, (source, target), told_apart)?;
+        for instance in instances {
+            let step = Step {
+                of: std::rc::Rc::clone(&known),
+                source,
+                target,
+                instance,
+            };
+            route.crossed.push_back((hop, step));
+            if self.follows(at, &mut route, back, Some(on), search)? {
+                return Ok(true);
+            }
+            route.crossed.pop_back();
         }
         Ok(false)
     }
@@ -722,6 +744,57 @@ impl<'e> Search<'e> {
             crate::engine::metadata::edge_type_names(self.engine)?.into();
         self.edge_types = Some(std::rc::Rc::clone(&names));
         Ok(Types::Every(names))
+    }
+
+    /// When the adjacency from its source took `relationship` in since the
+    /// view; `None` when it did not.
+    fn posted_since(
+        &mut self,
+        (edge_type, source, target): Relationship<'_>,
+    ) -> StorageResult<Option<u64>> {
+        let since = self.unseen_from;
+        let key = encode_adj_key_forward(edge_type, source);
+        if !self
+            .engine
+            .written_since_snapshot(Partition::Adj, &key, since)?
+        {
+            return Ok(None);
+        }
+        let mut paid = self.budget.map(QueryBudget::empty_charge);
+        let range = (
+            core::ops::Bound::Included(key.clone()),
+            core::ops::Bound::Included(key),
+        );
+        let added = self
+            .engine
+            .adjacency_added_since(range, since, paid.as_mut())?;
+        Ok(added
+            .iter()
+            .filter(|added| added.members.contains(&target.as_raw()))
+            .map(|added| added.commit_ts)
+            .max())
+    }
+
+    /// When a record of `relationship` was written last since the view: that
+    /// of the pair, or one of its instances beneath its key.
+    fn described_since(
+        &mut self,
+        (edge_type, source, target): Relationship<'_>,
+    ) -> StorageResult<Option<u64>> {
+        let mut latest = None;
+        let prefix = encode_edgeprop_key(edge_type, source, target);
+        for guard in self.engine.prefix_scan(Partition::EdgeProp, &prefix)? {
+            let key = guard.key()?;
+            self.work(1)?;
+            if self
+                .engine
+                .written_since_snapshot(Partition::EdgeProp, &key, self.unseen_from)?
+                && let Some((_, written)) = self.engine.get_versioned(Partition::EdgeProp, &key)?
+            {
+                latest = latest.max(Some(written));
+            }
+        }
+        Ok(latest)
     }
 
     /// Whether `relationship` is there now and is what `wanted` asks for.
