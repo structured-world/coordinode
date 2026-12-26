@@ -384,6 +384,88 @@ async fn vector_search_without_index_omits_health() {
     assert!(resp.into_inner().index_health.is_none());
 }
 
+/// The health and the watermark in an answer are of the index that ranked
+/// it. An index of another metric cannot: the nodes are then ranked one by
+/// one, and the answer names no index, though one stands on the property.
+/// Before, a client was told how fresh an index was that had no part in what
+/// it was served. The same index, asked by its own metric, is reported.
+#[tokio::test]
+async fn an_index_that_did_not_rank_the_answer_is_not_reported() {
+    use query::DistanceMetric;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut database = Database::open(dir.path()).expect("open database");
+    for statement in [
+        "CREATE (:Vec {name: 'far', embedding: [10.0, 0.0, 0.0]})",
+        "CREATE (:Vec {name: 'close', embedding: [1.0, 0.1, 0.0]})",
+        "CREATE VECTOR INDEX vec_idx ON :Vec(embedding) \
+         OPTIONS {dimensions: 3, metric: \"cosine\"}",
+    ] {
+        database.execute_cypher(statement).expect(statement);
+    }
+    let built_by = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !database
+        .vector_index_registry()
+        .health_snapshot("Vec", "embedding")
+        .is_some_and(|h| h.is_ready())
+    {
+        assert!(std::time::Instant::now() < built_by, "never built");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let svc = VectorServiceImpl::new(Arc::new(RwLock::new(database)));
+
+    for (metric, nearest, by_index) in [
+        (DistanceMetric::Cosine, "far", true),
+        (DistanceMetric::L2, "close", false),
+    ] {
+        // Nothing left over from another statement on this thread.
+        coordinode_query::executor::runner::take_index_answer();
+        let response = svc
+            .vector_search(Request::new(query::VectorSearchRequest {
+                label: "Vec".to_string(),
+                property: "embedding".to_string(),
+                query_vector: Some(crate::proto::common::Vector {
+                    values: vec![1.0, 0.0, 0.0],
+                }),
+                top_k: 1,
+                metric: metric as i32,
+            }))
+            .await
+            .expect("vector search");
+        let from_index = coordinode_query::executor::runner::take_index_answer();
+        assert_eq!(
+            from_index.is_some_and(|nodes| !nodes.is_empty()),
+            by_index,
+            "{metric:?}: whether the index ranked the answer"
+        );
+
+        let header = response.metadata().get("coordinode-indexed-hlc").cloned();
+        let body = response.into_inner();
+        let names: Vec<_> = body
+            .results
+            .iter()
+            .filter_map(|r| r.node.as_ref()?.properties.get("name")?.value.clone())
+            .collect();
+        assert_eq!(
+            names,
+            [crate::proto::common::property_value::Value::StringValue(
+                nearest.to_string()
+            )],
+            "{metric:?}"
+        );
+        assert_eq!(
+            body.index_health.is_some(),
+            by_index,
+            "{metric:?}: {:?}",
+            body.index_health
+        );
+        assert_eq!(
+            header.map(|h| h.to_str().expect("ascii").to_string()),
+            body.index_health.map(|h| h.indexed_hlc.to_string()),
+            "{metric:?}: the header repeats the body"
+        );
+    }
+}
+
 /// With an HNSW index registered, vector_search routes through the HNSW path
 /// and returns correct top-K nearest neighbours.
 #[tokio::test]
