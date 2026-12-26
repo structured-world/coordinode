@@ -6482,6 +6482,88 @@ async fn a_leaders_view_of_a_namespace_outlives_its_leadership() {
     assert!(result.is_ok(), "TIMED OUT");
 }
 
+/// Which types imply a label is the same on every member: on one that joined
+/// after the types were declared and got them as stored state, and on one that
+/// applied their change from the log. Either refuses, once it leads, a
+/// definition such a type does not fit, and accepts one it does.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_member_knows_which_types_imply_a_label() {
+    use coordinode_core::schema::label_id::IMPLIED_BY_KEY_PREFIX;
+
+    fn implied(db: &ReplicatedDatabase) -> Vec<(Vec<u8>, Vec<u8>)> {
+        db.member()
+            .engine()
+            .prefix_scan(Partition::Schema, IMPLIED_BY_KEY_PREFIX)
+            .unwrap()
+            .map(|guard| {
+                let (key, value) = guard.into_inner().unwrap();
+                (key.to_vec(), value.to_vec())
+            })
+            .collect()
+    }
+
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        {
+            let mut alone = Database::open(dirs[0].path()).unwrap();
+            for ddl in [
+                "CREATE NODE TYPE Task IMPLIES (Thing) WITH (title: STRING)",
+                "CREATE NODE TYPE Chore WITH (title: STRING)",
+            ] {
+                alone.execute_cypher(ddl).unwrap();
+            }
+        }
+        let (members, _ports) = group(&dirs, None).await;
+        let declared = implied(&members[0]);
+        assert_eq!(declared.len(), 1);
+        wait_until("the joiner holds what was declared before it", || {
+            implied(&members[1]) == declared
+        })
+        .await;
+
+        for ddl in [
+            "ALTER NODE TYPE Chore SET IMPLIES (Thing)",
+            "ALTER NODE TYPE Task SET IMPLIES (Matter)",
+        ] {
+            members[0]
+                .database()
+                .write()
+                .execute_cypher(ddl)
+                .unwrap_or_else(|e| panic!("{ddl}: {e}"));
+        }
+        let changed = implied(&members[0]);
+        assert_eq!(changed.len(), 2);
+        assert_ne!(changed, declared);
+        wait_until("the joiner applies the change", || {
+            implied(&members[1]) == changed
+        })
+        .await;
+
+        members[0].transfer_leadership(2).await.unwrap();
+        {
+            let mut leader = members[1].database().write();
+            for (label, implying) in [("Thing", "Chore"), ("Matter", "Task")] {
+                let unfit =
+                    leader.execute_cypher(&format!("CREATE NODE TYPE {label} WITH (due: INT)"));
+                assert!(
+                    matches!(&unfit, Err(DatabaseError::CatalogRefused(why))
+                        if why.contains(implying)),
+                    "{unfit:?}"
+                );
+            }
+            leader
+                .execute_cypher("CREATE NODE TYPE Thing WITH (title: STRING)")
+                .unwrap();
+        }
+
+        for m in members.into_iter().rev() {
+            m.shutdown().await.unwrap();
+        }
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
 /// A count answered by a follower counts each carrier once while the fold
 /// that settles the label's counter applies there in the middle of it.
 /// Bug prevented: the follower read at its clock, past a commit its log had

@@ -411,6 +411,9 @@ pub struct Deployment {
     /// tree, before the operation goes on to its catalog change.
     #[cfg(any(test, feature = "test-faults"))]
     on_table_dropped: parking_lot::Mutex<Option<Box<dyn FnMut() + Send>>>,
+    /// The catalog work done, while a test asks for it.
+    #[cfg(any(test, feature = "test-faults"))]
+    pub(crate) catalog_trace: crate::engine::catalog_trace::CatalogTrace,
     /// Test hook: run once a `STORAGE COLUMNAR` row has landed in its tree.
     #[cfg(any(test, feature = "test-faults"))]
     on_columnar_row: parking_lot::Mutex<Option<Box<dyn FnMut() + Send>>>,
@@ -1883,6 +1886,8 @@ impl Deployment {
             on_rebuild_cleared: parking_lot::Mutex::new(None),
             #[cfg(any(test, feature = "test-faults"))]
             on_table_dropped: parking_lot::Mutex::new(None),
+            #[cfg(any(test, feature = "test-faults"))]
+            catalog_trace: crate::engine::catalog_trace::CatalogTrace::default(),
             #[cfg(any(test, feature = "test-faults"))]
             on_columnar_row: parking_lot::Mutex::new(None),
             #[cfg(any(test, feature = "test-faults"))]
@@ -3406,6 +3411,8 @@ impl StorageEngine {
         buf: &'a mut Vec<u8>,
     ) -> Option<&'a [u8]> {
         use crate::engine::installation::Located;
+        #[cfg(any(test, feature = "test-faults"))]
+        self.catalog_trace.looked_up(part, key);
         if part != Partition::Idx {
             return Some(key);
         }
@@ -3424,14 +3431,17 @@ impl StorageEngine {
         seqno: lsm_tree::SeqNo,
     ) -> StorageResult<StorageIter> {
         let tree = self.tree(part)?;
-        Ok(match part {
+        let entries = match part {
             Partition::Idx => {
                 let bindings = self.installations()?.current();
                 bindings.check_prefix_history(prefix, seqno)?;
                 crate::engine::installation::scan_prefix(part, tree, &bindings, prefix, seqno)
             }
             _ => coverage::user_prefix(part, tree, prefix, seqno),
-        })
+        };
+        #[cfg(any(test, feature = "test-faults"))]
+        let entries = self.catalog_trace.scanned(part, prefix, entries);
+        Ok(entries)
     }
 
     /// Scan the logical range `(lo, hi)` of `part` at `seqno`, never into
@@ -9941,6 +9951,19 @@ impl Deployment {
     #[cfg(any(test, feature = "test-faults"))]
     pub fn set_rebuild_cleared_hook(&self, hook: Option<Box<dyn FnMut() + Send>>) {
         *self.on_rebuild_cleared.lock() = hook;
+    }
+
+    /// Record the catalog work every thread does from now on, forgetting what
+    /// was recorded. For tests that bound it.
+    #[cfg(any(test, feature = "test-faults"))]
+    pub fn trace_catalog(&self) {
+        self.catalog_trace.start();
+    }
+
+    /// The catalog work since [`Self::trace_catalog`]; recording ends.
+    #[cfg(any(test, feature = "test-faults"))]
+    pub fn take_catalog_trace(&self) -> crate::engine::catalog_trace::CatalogWork {
+        self.catalog_trace.take()
     }
 
     /// Run `hook` once a drop within an operation

@@ -2,6 +2,7 @@ use super::*;
 use crate::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
 use crate::engine::merge::{encode_add, encode_remove};
 use crate::engine::transaction::AdjOp;
+use crate::error::StorageError;
 use coordinode_core::txn::invariant::ClaimScope;
 use std::collections::BTreeMap;
 use tempfile::TempDir;
@@ -1030,6 +1031,121 @@ fn a_candidate_holds_only_the_nodes_the_attempt_writes() {
     schema.take_candidate();
     store_label_schema(&engine, &schema);
     assert_eq!(decide_with(&points), Verdict::Holds);
+}
+
+/// Record that `child` directly implies `parent`, as the definition's commit
+/// does.
+fn record_implication(engine: &StorageEngine, parent: &str, child: &str) -> Vec<u8> {
+    let key = coordinode_core::schema::label_id::implied_by_key(
+        bind(engine, parent),
+        bind(engine, child),
+    )
+    .to_vec();
+    engine.put(Partition::Schema, &key, b"").expect("record");
+    key
+}
+
+/// A definition being published is held to every type recorded as implying
+/// the label, unless the same attempt removes the record; a label is not
+/// dropped from under one. What the types already satisfy is not asked again.
+#[test]
+fn a_published_definition_agrees_with_the_types_implying_it() {
+    use coordinode_core::schema::definition::{LabelSchema, PropertyDef, PropertyType};
+
+    let (engine, _d) = engine();
+    let mut thing = LabelSchema::new_node_id("Thing");
+    store_label_schema(&engine, &thing);
+    let mut task = LabelSchema::new_node_id("Task");
+    task.set_implies(vec!["Thing".to_string()]);
+    store_label_schema(&engine, &task);
+    let record = record_implication(&engine, "Thing", "Task");
+
+    thing.schema_revision += 1;
+    let revision = thing.schema_revision;
+    let staged = |schema: &LabelSchema| {
+        BTreeMap::from([(
+            (
+                Partition::Schema,
+                body_key(&engine, &schema.name, schema.schema_revision),
+            ),
+            Some(schema.to_msgpack().expect("encode")),
+        )])
+    };
+    let agrees = |revision: u64, points: &BTreeMap<_, _>| {
+        implication::agrees(&engine, "Thing", revision, points, None).expect("decide")
+    };
+    assert_eq!(agrees(revision, &staged(&thing)), Verdict::Holds);
+
+    thing.add_property(PropertyDef::new("due", PropertyType::Int));
+    let mut points = staged(&thing);
+    assert!(
+        matches!(agrees(revision, &points), Verdict::Contradicts(why)
+            if why.contains("Task") && why.contains("due"))
+    );
+    assert!(
+        matches!(agrees(0, &BTreeMap::new()), Verdict::Contradicts(why) if why.contains("Task")),
+        "dropped from under it"
+    );
+    points.insert((Partition::Schema, record.clone()), None);
+    assert_eq!(agrees(revision, &points), Verdict::Holds, "implied no more");
+    assert_eq!(
+        agrees(0, &BTreeMap::from([((Partition::Schema, record), None)])),
+        Verdict::Holds
+    );
+}
+
+/// A record whose type has no definition is a commit not wholly applied: the
+/// attempt is to be made again, never decided as if nothing implied the
+/// label. A record that is none is reported.
+#[test]
+fn a_reverse_implication_without_its_definition_is_never_an_absence() {
+    let (engine, _d) = engine();
+    bind(&engine, "Thing");
+    let key = record_implication(&engine, "Thing", "Unknown");
+    let decide = || implication::agrees(&engine, "Thing", 0, &BTreeMap::new(), None);
+    assert!(matches!(decide(), Err(StorageError::Conflict)));
+
+    engine
+        .put(Partition::Schema, &key[..key.len() - 1], b"")
+        .expect("a torn record");
+    assert!(matches!(decide(), Err(StorageError::Serialization(_))));
+}
+
+/// The set of types implying a label is unchanged only while no record of it
+/// came, went or changed since the view, the empty set included; records of
+/// another label are not its.
+#[test]
+fn a_set_of_implying_types_is_held_to_what_the_view_showed() {
+    let (engine, _d) = engine();
+    let thing = bind(&engine, "Thing");
+    bind(&engine, "Task");
+    bind(&engine, "Chore");
+    bind(&engine, "Other");
+    let unchanged = |view: u64| {
+        implication::implying_types_unchanged(&engine, thing, view, view).expect("decide")
+    };
+
+    let empty = engine.snapshot();
+    assert_eq!(unchanged(empty), Verdict::Holds);
+    record_implication(&engine, "Other", "Task");
+    assert_eq!(unchanged(empty), Verdict::Holds, "another label's");
+    let first = record_implication(&engine, "Thing", "Task");
+    assert_eq!(unchanged(empty), Verdict::Broken, "one came");
+
+    let one = engine.snapshot();
+    assert_eq!(unchanged(one), Verdict::Holds);
+    let second = record_implication(&engine, "Thing", "Chore");
+    assert_eq!(unchanged(one), Verdict::Broken, "another came");
+
+    let two = engine.snapshot();
+    engine
+        .put(Partition::Schema, &first, &3u64.to_be_bytes())
+        .expect("change");
+    assert_eq!(unchanged(two), Verdict::Broken, "one changed state");
+
+    let changed = engine.snapshot();
+    engine.delete(Partition::Schema, &second).expect("delete");
+    assert_eq!(unchanged(changed), Verdict::Broken, "one went");
 }
 
 /// Removing a label's schema admits every node, whatever they hold.

@@ -75,6 +75,42 @@ fn identity_keys_sort_by_id_and_decode() {
     );
 }
 
+/// The records of one parent are exactly the keys under its prefix, sorted by
+/// the implying type: a neighbouring id's records and other record families
+/// are not among them.
+#[test]
+fn reverse_implication_keys_group_by_parent() {
+    let key = implied_by_key(id(1), id(256));
+    assert_eq!(decode_implied_by_key(&key), Some((id(1), id(256))));
+    assert!(key.starts_with(&implied_by_prefix(id(1))));
+    assert!(implied_by_key(id(1), id(255)) < key);
+    assert!(key < implied_by_key(id(2), id(1)));
+    assert!(!implied_by_key(id(256), id(1)).starts_with(&implied_by_prefix(id(1))));
+
+    assert_eq!(decode_implied_by_key(&label_id_key(id(9))), None);
+    assert_eq!(decode_implied_by_key(&implied_by_prefix(id(1))), None);
+    assert_eq!(
+        decode_implied_by_key(b"schema:implied_by:\x00\x00\x00\x01\x00\x00\x00\x00"),
+        None,
+        "id 0"
+    );
+}
+
+/// An implication in force and a candidate's are told apart by the stored
+/// bytes, the candidate's naming its operation; other lengths are damage.
+#[test]
+fn implication_state_round_trips_and_refuses_garbage() {
+    for state in [
+        ImplicationState::Active,
+        ImplicationState::Candidate(GenerationId::from_raw(0)),
+        ImplicationState::Candidate(GenerationId::from_raw(u64::MAX)),
+    ] {
+        assert_eq!(ImplicationState::decode(&state.encode()), Some(state));
+    }
+    assert_eq!(ImplicationState::decode(&[1]), None);
+    assert_eq!(ImplicationState::decode(&[0; 9]), None);
+}
+
 /// A record stores an id as a plain MessagePack integer.
 #[test]
 fn label_id_serializes_as_an_integer() {

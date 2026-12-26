@@ -7,7 +7,7 @@
 //! the same name gets a new one. A record stores ids, so a record of the
 //! dropped label is never read as one of its successor.
 //!
-//! Three records live in the Schema partition:
+//! Four records live in the Schema partition:
 //!
 //! - the name binding at `schema:current_revision:label:<name>`, a
 //!   [`LabelBinding`]: the identity, whether it is declared, implicit or
@@ -17,9 +17,16 @@
 //!   allocated for, written once and never removed: it is what keeps an id
 //!   from being handed out twice and resolves the id of any stored record;
 //! - the allocation frontier at `schema:label_id_frontier`, the largest id
-//!   handed out.
+//!   handed out;
+//! - the reverse implication at `schema:implied_by:<parent id><child id>`,
+//!   an [`ImplicationState`]: one record per direct `IMPLIES` of the child's
+//!   current definition, written and removed with that definition. The
+//!   definition owns the implication; the record answers which types imply a
+//!   label without reading every definition.
 
 use core::num::NonZeroU32;
+
+use crate::index::identity::GenerationId;
 
 /// The identity of one incarnation of a label, as node records store it.
 /// Id 0 is never allocated.
@@ -147,6 +154,73 @@ pub fn label_id_key(id: LabelId) -> [u8; LABEL_ID_KEY_PREFIX.len() + 4] {
 pub fn decode_label_id_key(key: &[u8]) -> Option<LabelId> {
     let raw: [u8; 4] = key.strip_prefix(LABEL_ID_KEY_PREFIX)?.try_into().ok()?;
     LabelId::new(u32::from_be_bytes(raw))
+}
+
+/// Which interpretation of the implying type a direct implication belongs to.
+/// Putting a candidate in force rewrites the state in place, so a reader of
+/// the label's implying types finds the type whichever state it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImplicationState {
+    /// The definition in force declares it. A candidate that drops it leaves
+    /// the record as it is until the candidate is in force.
+    Active,
+    /// Only the candidate the named operation proves declares it.
+    Candidate(GenerationId),
+}
+
+impl ImplicationState {
+    /// The stored bytes: none for an implication in force, the operation's
+    /// number for a candidate's.
+    pub fn encode(self) -> Vec<u8> {
+        match self {
+            Self::Active => Vec::new(),
+            Self::Candidate(operation) => operation.as_raw().to_be_bytes().to_vec(),
+        }
+    }
+
+    /// Decode stored bytes; `None` when they are not a state.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.is_empty() {
+            return Some(Self::Active);
+        }
+        let operation = u64::from_be_bytes(bytes.try_into().ok()?);
+        Some(Self::Candidate(GenerationId::from_raw(operation)))
+    }
+}
+
+/// Key prefix of the reverse implications of every label.
+pub const IMPLIED_BY_KEY_PREFIX: &[u8] = b"schema:implied_by:";
+
+/// Key prefix of the types that directly imply `parent`, one record each,
+/// ordered by the implying type's id.
+pub fn implied_by_prefix(parent: LabelId) -> [u8; IMPLIED_BY_KEY_PREFIX.len() + 4] {
+    let mut key = [0u8; IMPLIED_BY_KEY_PREFIX.len() + 4];
+    key[..IMPLIED_BY_KEY_PREFIX.len()].copy_from_slice(IMPLIED_BY_KEY_PREFIX);
+    key[IMPLIED_BY_KEY_PREFIX.len()..].copy_from_slice(&parent.get().to_be_bytes());
+    key
+}
+
+/// Key of the record that `child` directly implies `parent`.
+pub fn implied_by_key(
+    parent: LabelId,
+    child: LabelId,
+) -> [u8; IMPLIED_BY_KEY_PREFIX.len() + 4 + 4] {
+    let mut key = [0u8; IMPLIED_BY_KEY_PREFIX.len() + 4 + 4];
+    let (prefix, rest) = key.split_at_mut(IMPLIED_BY_KEY_PREFIX.len() + 4);
+    prefix.copy_from_slice(&implied_by_prefix(parent));
+    rest.copy_from_slice(&child.get().to_be_bytes());
+    key
+}
+
+/// The `(parent, child)` a reverse implication key names, or `None` for any
+/// other key.
+pub fn decode_implied_by_key(key: &[u8]) -> Option<(LabelId, LabelId)> {
+    let raw: [u8; 8] = key.strip_prefix(IMPLIED_BY_KEY_PREFIX)?.try_into().ok()?;
+    let (parent, child) = raw.split_at(4);
+    Some((
+        LabelId::new(u32::from_be_bytes(parent.try_into().ok()?))?,
+        LabelId::new(u32::from_be_bytes(child.try_into().ok()?))?,
+    ))
 }
 
 /// The first id a database hands out.

@@ -838,6 +838,228 @@ fn a_label_keeps_its_identity_until_dropped_and_a_recreation_gets_a_new_one() {
     );
 }
 
+/// `name` implying `implies`, at `revision`.
+fn implying(name: &str, implies: &[&str], revision: u64) -> LabelSchema {
+    let mut schema = LabelSchema::new(name, PlacementPolicy::NodeId);
+    schema.set_implies(implies.iter().map(ToString::to_string).collect());
+    schema.schema_revision = revision;
+    schema
+}
+
+/// The recorded reverse implications, as names: implied, implying, state.
+fn recorded(engine: &StorageEngine) -> Vec<(String, String, ImplicationState)> {
+    let store = LocalSchemaStore::new(engine);
+    let name = |id| store.label_name(id).expect("name").expect("named");
+    let mut records: Vec<_> = engine
+        .prefix_scan(
+            Partition::Schema,
+            coordinode_core::schema::label_id::IMPLIED_BY_KEY_PREFIX,
+        )
+        .expect("scan")
+        .map(|guard| {
+            let (key, state) = guard.into_inner().expect("record");
+            let (parent, child) = decode_implied_by_key(&key).expect("key");
+            let state = ImplicationState::decode(&state).expect("state");
+            (name(parent), name(child), state)
+        })
+        .collect();
+    records.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    records
+}
+
+/// Each way of saving a definition records what it implies, changes only what
+/// the change of definition does, and a dropped type leaves nothing behind;
+/// a label a type still implies is not dropped.
+#[test]
+fn saving_and_dropping_a_type_keeps_its_reverse_implications() {
+    use coordinode_storage::engine::transaction::CommitError;
+
+    let fx = open_engine();
+    let engine = &fx.engine;
+    let oracle = coordinode_core::txn::timestamp::TimestampOracle::new();
+    let store = LocalSchemaStore::new(engine);
+    let active = |parent: &str, child: &str| {
+        (
+            parent.to_string(),
+            child.to_string(),
+            ImplicationState::Active,
+        )
+    };
+
+    store
+        .save_label(&implying("Task", &["Base", "Thing"], 1))
+        .expect("save");
+    assert_eq!(
+        recorded(engine),
+        [active("Base", "Task"), active("Thing", "Task")]
+    );
+    store
+        .save_label(&implying("Task", &["Thing"], 2))
+        .expect("save");
+    assert_eq!(recorded(engine), [active("Thing", "Task")]);
+
+    let mut txn = identity_txn(engine, &oracle);
+    store
+        .save_label_txn(&mut txn, &implying("Chore", &["Thing"], 1))
+        .expect("stage");
+    commit_identity(&mut txn).expect("commit");
+    let mut proposed = implying("Task", &["Thing"], 3);
+    proposed.set_candidate(coordinode_core::schema::definition::LabelCandidate {
+        properties: proposed.properties.clone(),
+        mode: proposed.mode,
+        implies: Some(vec!["Other".to_string()]),
+        operation: coordinode_core::index::identity::GenerationId::from_raw(9),
+    });
+    let mut txn = identity_txn(engine, &oracle);
+    store
+        .publish_candidate_txn(&mut txn, &proposed)
+        .expect("stage");
+    commit_identity(&mut txn).expect("commit");
+    let pending =
+        ImplicationState::Candidate(coordinode_core::index::identity::GenerationId::from_raw(9));
+    assert_eq!(
+        recorded(engine),
+        [
+            ("Other".to_string(), "Task".to_string(), pending),
+            active("Thing", "Chore"),
+            active("Thing", "Task"),
+        ],
+        "the implication in force stays beside the proposed one"
+    );
+
+    store.save_label(&implying("Thing", &[], 1)).expect("save");
+    let mut txn = identity_txn(engine, &oracle);
+    store.drop_label_txn(&mut txn, "Thing").expect("stage");
+    let refused = commit_identity(&mut txn);
+    assert!(
+        matches!(
+            &refused,
+            Err(CommitError::ImplicationContradicted { label, reason })
+                if label == "Thing" && reason.contains("Chore")
+        ),
+        "{refused:?}"
+    );
+    for (name, left) in [("Task", 1), ("Chore", 0)] {
+        let mut txn = identity_txn(engine, &oracle);
+        store.drop_label_txn(&mut txn, name).expect("stage");
+        commit_identity(&mut txn).expect("commit");
+        assert_eq!(recorded(engine).len(), left, "{name} dropped");
+    }
+    let mut txn = identity_txn(engine, &oracle);
+    store.drop_label_txn(&mut txn, "Thing").expect("stage");
+    commit_identity(&mut txn).expect("implied by nothing");
+}
+
+/// The types reaching a label are found through every path and candidate,
+/// each once, as the view holds them; a type of no path to it is not, and a
+/// record that names no type is an error, not an absence.
+#[test]
+fn the_types_reaching_a_label_are_those_of_the_view() {
+    let fx = open_engine();
+    let engine = &fx.engine;
+    let store = LocalSchemaStore::new(engine);
+    for schema in [
+        implying("Left", &["Top"], 1),
+        implying("Right", &["Top"], 1),
+        implying("Bottom", &["Left", "Right"], 1),
+        implying("Apart", &["Elsewhere"], 1),
+    ] {
+        store.save_label(&schema).expect("save");
+    }
+    let id = |name: &str| store.label_id(name).expect("read").expect("bound");
+    let sorted = |names: &[&str]| {
+        let mut ids: Vec<_> = names.iter().map(|name| id(name)).collect();
+        ids.sort();
+        ids
+    };
+    let before = engine.snapshot();
+    let whole = sorted(&["Top", "Left", "Right", "Bottom"]);
+    assert_eq!(
+        store.implying_types_at(before, &[id("Top")]).expect("read"),
+        whole
+    );
+    assert_eq!(
+        store
+            .implying_types_at(before, &[id("Bottom")])
+            .expect("read"),
+        sorted(&["Bottom"]),
+        "nothing implies it"
+    );
+    assert!(
+        store
+            .implying_types_at(before, &[])
+            .expect("read")
+            .is_empty()
+    );
+
+    store.save_label(&implying("Left", &[], 2)).expect("save");
+    assert_eq!(
+        store
+            .implying_types_at(engine.snapshot(), &[id("Top")])
+            .expect("read"),
+        sorted(&["Top", "Right", "Bottom"]),
+        "through the path left"
+    );
+    assert_eq!(
+        store.implying_types_at(before, &[id("Top")]).expect("read"),
+        whole,
+        "the older view keeps both"
+    );
+
+    let mut torn = implied_by_prefix(id("Top")).to_vec();
+    torn.push(1);
+    engine
+        .put(Partition::Schema, &torn, b"")
+        .expect("a torn record");
+    assert!(matches!(
+        store.implying_types_at(engine.snapshot(), &[id("Top")]),
+        Err(StoreError::Decode { .. })
+    ));
+}
+
+/// A rebuild leaves exactly what the definitions state: a missing record is
+/// written, one no definition states removed, a wrong state corrected, and a
+/// second rebuild has nothing to write.
+#[test]
+fn a_rebuild_restores_the_reverse_implications_of_the_definitions() {
+    let fx = open_engine();
+    let engine = &fx.engine;
+    let oracle = coordinode_core::txn::timestamp::TimestampOracle::new();
+    let store = LocalSchemaStore::new(engine);
+    store
+        .save_label(&implying("Task", &["Base", "Thing"], 1))
+        .expect("save");
+    let stated = recorded(engine);
+    let id = |name: &str| store.label_id(name).expect("read").expect("bound");
+    engine
+        .delete(Partition::Schema, &implied_by_key(id("Base"), id("Task")))
+        .expect("lose one");
+    engine
+        .put(
+            Partition::Schema,
+            &implied_by_key(id("Task"), id("Base")),
+            b"",
+        )
+        .expect("one nothing states");
+    engine
+        .put(
+            Partition::Schema,
+            &implied_by_key(id("Thing"), id("Task")),
+            &7u64.to_be_bytes(),
+        )
+        .expect("a wrong state");
+    assert_ne!(recorded(engine), stated);
+
+    let mut txn = identity_txn(engine, &oracle);
+    store.rebuild_implying_types_txn(&mut txn).expect("rebuild");
+    commit_identity(&mut txn).expect("commit");
+    assert_eq!(recorded(engine), stated);
+
+    let mut txn = identity_txn(engine, &oracle);
+    store.rebuild_implying_types_txn(&mut txn).expect("rebuild");
+    assert!(txn.write_buffer_is_empty(), "already as stated");
+}
+
 /// An identity is never handed out twice: the next one follows the newest
 /// identity record, even when the label holding it was dropped since, and a
 /// catalog allocation racing another of the same identity is a conflict.

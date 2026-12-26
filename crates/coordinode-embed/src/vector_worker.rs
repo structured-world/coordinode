@@ -666,7 +666,7 @@ impl Worker {
     /// ended, bring them back to the one now in force. Whether an index
     /// holds neither, which only a rebuild brings back.
     fn sync_selections(&self) -> Result<bool, String> {
-        use coordinode_query::index::membership::{CatalogMembership, label_carriers_in};
+        use coordinode_query::index::membership::{CatalogMembership, implied_carriers_at};
         let definitions = self.registry.all_definitions();
         if definitions.is_empty() {
             return Ok(false);
@@ -680,14 +680,16 @@ impl Worker {
             let failed = |e: coordinode_modality::StoreError| {
                 format!("read the carriers of :{}: {e}", def.label)
             };
-            let in_force = label_carriers_in(
+            let in_force = implied_carriers_at(
                 &self.engine,
+                snapshot,
                 &def.label,
                 &mut CatalogMembership::at(&self.engine, snapshot),
             )
             .map_err(failed)?;
-            let candidate = label_carriers_in(
+            let candidate = implied_carriers_at(
                 &self.engine,
+                snapshot,
                 &def.label,
                 &mut CatalogMembership::candidates_at(&self.engine, snapshot),
             )

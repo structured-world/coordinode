@@ -1123,3 +1123,43 @@ fn a_change_of_what_a_type_implies_reaches_its_scopes() {
             .collect::<Vec<_>>()[..]
     );
 }
+
+/// A type implying a label two ways is one scope change however many of them
+/// an activation moves, and none while one of them still stands.
+#[test]
+fn a_type_implying_a_label_two_ways_moves_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    for ddl in [
+        "CREATE NODE TYPE Thing WITH (title: STRING)",
+        "CREATE NODE TYPE Left IMPLIES (Thing) WITH (title: STRING)",
+        "CREATE NODE TYPE Right IMPLIES (Thing) WITH (title: STRING)",
+        "CREATE NODE TYPE Both IMPLIES (Left, Right) WITH (title: STRING)",
+    ] {
+        run(&mut db, ddl);
+    }
+    let mut thing = db
+        .change_cursor(&interest(Some(&["Thing"]), None))
+        .expect("cursor");
+    let mut moved = |db: &mut Database, change: &str| {
+        run(db, change);
+        let scopes = scope_changes(&events(&read_all(db, &mut thing)));
+        scopes.into_iter().map(|s| s.2).collect::<Vec<_>>()
+    };
+    // Both still implies Thing through Right.
+    assert_eq!(
+        moved(&mut db, "ALTER NODE TYPE Left SET IMPLIES ()"),
+        [Delivery::Leave],
+        "Left alone"
+    );
+    assert_eq!(
+        moved(&mut db, "ALTER NODE TYPE Right SET IMPLIES ()"),
+        [Delivery::Leave, Delivery::Leave],
+        "Right, and Both once"
+    );
+    assert_eq!(
+        moved(&mut db, "ALTER NODE TYPE Left SET IMPLIES (Thing)"),
+        [Delivery::Enter, Delivery::Enter],
+        "Left, and Both once"
+    );
+}

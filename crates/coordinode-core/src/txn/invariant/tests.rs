@@ -593,6 +593,38 @@ fn label_schemas_of_one_name_in_two_namespaces_are_apart() {
     assert!(!same.compatible_with(&activation));
 }
 
+/// Types declared over one label do not depend on each other, whichever
+/// catalog generation each read; a reader of the label's implying types
+/// excludes them, in its namespace and for its label only. No writer of nodes
+/// is kept apart from either.
+#[test]
+fn a_type_joining_an_implied_label_excludes_only_readers_of_its_set() {
+    let of = |namespace: u64, label: u32, predicate, generation| {
+        set(vec![Claim::new(
+            ClaimScope::ImplyingTypes {
+                namespace: crate::namespace::NamespaceId::from_raw(namespace),
+                label: crate::schema::label_id::LabelId::new(label).unwrap(),
+            },
+            predicate,
+            generation,
+        )])
+    };
+    let joins = of(1, 7, ClaimPredicate::ImplicationChanged, GEN);
+    let read = of(1, 7, ClaimPredicate::ImplyingTypesComplete, GEN);
+
+    assert!(joins.compatible_with(&joins));
+    assert!(joins.compatible_with(&of(1, 7, ClaimPredicate::ImplicationChanged, GEN + 1)));
+    assert!(read.compatible_with(&of(1, 7, ClaimPredicate::ImplyingTypesComplete, GEN + 1)));
+    assert!(!joins.compatible_with(&read));
+    assert!(!read.compatible_with(&joins));
+    assert!(!read.compatible_with(&of(1, 7, ClaimPredicate::ImplicationChanged, GEN + 1)));
+
+    assert!(read.compatible_with(&of(1, 8, ClaimPredicate::ImplicationChanged, GEN)));
+    assert!(read.compatible_with(&of(2, 7, ClaimPredicate::ImplicationChanged, GEN)));
+    let writer = label_schema("Doc", ClaimPredicate::SchemaRead { revision: 3 });
+    assert!(read.compatible_with(&writer) && joins.compatible_with(&writer));
+}
+
 /// Two attempts taking one unique value, or two values, are not kept apart
 /// by the registry.
 #[test]

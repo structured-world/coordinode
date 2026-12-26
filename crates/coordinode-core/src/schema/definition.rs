@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::graph::types::{Value, VectorMetric};
 use crate::schema::computed::ComputedSpec;
+use crate::schema::label_id::ImplicationState;
 
 /// Fields the engine writes itself into every version of a temporal node:
 /// the system-time stamp and a deletion's tombstone flag. A label definition
@@ -737,6 +738,24 @@ impl LabelSchema {
             .as_ref()
             .and_then(|c| c.implies.as_deref())
             .is_some_and(|implies| implies != self.implies.as_slice())
+    }
+
+    /// Every label this type directly implies under some interpretation of
+    /// it: those in force, and those only its candidate adds, sorted by name.
+    /// What the type's reverse implication records hold.
+    pub fn implications(&self) -> BTreeMap<&str, ImplicationState> {
+        let mut implications: BTreeMap<&str, ImplicationState> = BTreeMap::new();
+        if let Some(candidate) = &self.candidate {
+            let state = ImplicationState::Candidate(candidate.operation);
+            for label in candidate.implies.iter().flatten() {
+                implications.insert(label, state);
+            }
+        }
+        // One in force stays so whatever the candidate declares.
+        for label in &self.implies {
+            implications.insert(label, ImplicationState::Active);
+        }
+        implications
     }
 
     /// This definition as it would be with its candidate in force: what a

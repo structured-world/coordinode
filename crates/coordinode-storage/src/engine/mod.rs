@@ -12,6 +12,8 @@ pub mod batch;
 pub(crate) mod blocking_fs;
 pub mod capacity;
 pub mod cardinality;
+#[cfg(any(test, feature = "test-faults"))]
+pub mod catalog_trace;
 pub mod change_feed;
 pub mod claims;
 pub(crate) mod closure_ledger;

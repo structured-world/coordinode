@@ -395,9 +395,51 @@ struct StagedLabel {
     /// published as the candidate's implication while `schema` keeps the
     /// one in force, the carriers it moves reconciled before it is.
     implies_change: Option<Vec<String>>,
+    /// The facts in force before the package (those of no definition for a
+    /// new type), when the package declares others. `None` when it declares
+    /// no facts, and for a new auxiliary label, whose kind takes effect with
+    /// the commit or not at all.
+    before: Option<(BTreeMap<String, PropertyDef>, SchemaMode)>,
 }
 
 impl StagedLabel {
+    /// The definition in force right after the package's commit: the declared
+    /// one, but for what waits for its proof.
+    fn in_force(&self) -> LabelSchema {
+        let mut schema = self.schema.clone();
+        schema.take_candidate();
+        if let Some((properties, mode)) = &self.proved_over {
+            schema.properties = properties.clone();
+            schema.mode = *mode;
+        }
+        schema
+    }
+
+    /// Leave the facts from before the package in force until the package's
+    /// certification ends, though the declared ones could take effect with
+    /// the commit. `false` when nothing of the declaration takes effect
+    /// earlier already, or it cannot wait.
+    fn hold_back(&mut self) -> bool {
+        let Some(before) = &self.before else {
+            return false;
+        };
+        let new = self.read_revision.is_none();
+        let early_implies = new && !self.schema.implies().is_empty();
+        let early_facts = match &self.proved_over {
+            Some(kept) => kept != before,
+            None => (&self.schema.properties, self.schema.mode) != (&before.0, before.1),
+        };
+        if !early_implies && !early_facts {
+            return false;
+        }
+        if early_implies {
+            self.implies_change = Some(self.schema.implies().to_vec());
+            self.schema.set_implies(Vec::new());
+        }
+        self.proved_over = Some(before.clone());
+        true
+    }
+
     /// The definition as the package declares it, its implication included:
     /// what its kind and its implication are admitted as.
     fn declared(&self) -> LabelSchema {
@@ -675,6 +717,7 @@ impl Database {
         }
 
         self.admit_label_kinds(txn, &staged)?;
+        hold_back_mismatched(&mut staged);
         // The labels whose carriers the package's implication changes move,
         // judged with every one of them in place at once: they are put in
         // force together, so their moves are one change.
@@ -1290,10 +1333,11 @@ fn stage_label(
         let checked_at_commit = schema.is_auxiliary() || !schema.implies().is_empty();
         // Until proved, the label is held to nothing more than it was
         // without a definition.
-        let proved_over = (!checked_at_commit && schema.facts_can_refuse_nodes())
-            .then(|| (BTreeMap::new(), SchemaMode::Flexible));
+        let undeclared = || (BTreeMap::new(), SchemaMode::Flexible);
+        let proved_over = (!checked_at_commit && schema.facts_can_refuse_nodes()).then(undeclared);
         return Ok((
             StagedLabel {
+                before: (!schema.is_auxiliary()).then(undeclared),
                 schema,
                 read_revision: None,
                 dirty: true,
@@ -1322,6 +1366,7 @@ fn stage_label(
                 proved_over: None,
                 checked_at_commit: false,
                 implies_change: None,
+                before: None,
             },
             retained,
         ));
@@ -1376,11 +1421,11 @@ fn stage_label(
         }
         schema.add_constraint(constraint.clone());
     }
-    let proved_over = schema
-        .facts_can_refuse_nodes()
-        .then(|| (current.properties.clone(), current.mode));
+    let before = (current.properties, current.mode);
+    let proved_over = schema.facts_can_refuse_nodes().then(|| before.clone());
     Ok((
         StagedLabel {
+            before: Some(before),
             schema,
             read_revision: Some(read),
             dirty: true,
@@ -1556,9 +1601,47 @@ fn label_for_constraint<'s>(
                 proved_over: None,
                 checked_at_commit: false,
                 implies_change: None,
+                before: None,
             })
         }
     })
+}
+
+/// Hold back every declaration that would take effect with the commit while
+/// a type it implies, or one implying it, stays as it was until the package's
+/// certification ends, when the two disagree in between: they come into force
+/// together. What still disagrees after it, the commit refuses.
+fn hold_back_mismatched(staged: &mut BTreeMap<String, StagedLabel>) {
+    use coordinode_core::schema::labels::direct_implication_conflict;
+    let mut in_force: BTreeMap<String, LabelSchema> = staged
+        .iter()
+        .map(|(name, label)| (name.clone(), label.in_force()))
+        .collect();
+    loop {
+        let mut mismatched = std::collections::BTreeSet::new();
+        for child in in_force.values() {
+            for parent in child.implies().iter().filter_map(|p| in_force.get(p)) {
+                if direct_implication_conflict(child, parent).is_some() {
+                    mismatched.insert(child.name.clone());
+                    mismatched.insert(parent.name.clone());
+                }
+            }
+        }
+        // One held back can disagree with another that is not: again, until
+        // none is. Each is held back once at most.
+        let mut held = false;
+        for name in mismatched {
+            if let Some(label) = staged.get_mut(&name)
+                && label.hold_back()
+            {
+                in_force.insert(name, label.in_force());
+                held = true;
+            }
+        }
+        if !held {
+            return;
+        }
+    }
 }
 
 /// Write one created or changed label at its next revision: checked at the
@@ -1607,14 +1690,13 @@ fn save_staged_label(
         // Every stored node is checked against the definition at the commit,
         // with writers under the old one held out.
         store.save_label_txn(txn, &label.schema)?;
-    } else if label.schema.candidate().is_some() {
-        // Proved in the background; writers under the revision before are
-        // drained or refused at this commit, so the proof reads every node
-        // they wrote.
-        store.publish_candidate_txn(txn, &label.schema)?;
     } else {
-        // Refuses no stored node: nothing to prove.
-        store.save_label_admitting_txn(txn, &label.schema)?;
+        // A candidate is proved in the background; writers under the revision
+        // before are drained or refused at this commit, so the proof reads
+        // every node they wrote. Facts that refuse no stored node leave
+        // nothing to prove, but the commit still holds them to the types
+        // implying the label and the labels it implies.
+        store.publish_candidate_txn(txn, &label.schema)?;
     }
     Ok(certified)
 }

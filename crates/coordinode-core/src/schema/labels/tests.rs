@@ -420,6 +420,147 @@ fn an_undeclared_label_may_be_implied() {
     assert_eq!(Catalog::default().check(&schema), Ok(()));
 }
 
+/// `schema` with a candidate under `operation` declaring `props`, and
+/// `implies` when it changes them.
+fn with_candidate(
+    mut schema: LabelSchema,
+    operation: u64,
+    implies: Option<&[&str]>,
+    props: &[(&str, PropertyType)],
+) -> LabelSchema {
+    let declared = type_label(&schema.name, implies.unwrap_or_default(), props);
+    schema.set_candidate(crate::schema::definition::LabelCandidate {
+        properties: declared.properties.clone(),
+        mode: schema.mode,
+        implies: implies.map(|_| declared.implies().to_vec()),
+        operation: crate::index::identity::GenerationId::from_raw(operation),
+    });
+    schema
+}
+
+/// A declaration is checked against what an implied label may become: a
+/// property only its candidate declares is required, and an implication only
+/// its candidate declares closes a cycle.
+#[test]
+fn a_candidate_of_an_implied_label_is_checked_too() {
+    let thing = type_label("Thing", &[], &[]);
+    let gaining = with_candidate(thing.clone(), 1, None, &[("title", PropertyType::String)]);
+    let goal = type_label("Goal", &["Thing"], &[]);
+    assert!(matches!(
+        Catalog::default().with(gaining).check(&goal),
+        Err(LabelDeclarationError::ImpliedPropertyMissing { property, .. }) if property == "title"
+    ));
+
+    let closing = with_candidate(thing, 1, Some(&["Goal"]), &[]);
+    assert_eq!(
+        Catalog::default().with(closing).check(&goal),
+        Err(LabelDeclarationError::ImpliesItself {
+            label: "Goal".into(),
+            path: vec!["Thing".into()],
+        })
+    );
+}
+
+/// A pair is compatible only when every combination that can be in force is.
+/// The two candidates of one operation come into force together, so each
+/// needs to fit only the other's candidate; of two operations either may be
+/// first.
+#[test]
+fn a_direct_implication_holds_under_every_joint_interpretation() {
+    let title = [("title", PropertyType::String)];
+    let parent = type_label("Thing", &[], &[]);
+    let child = type_label("Goal", &["Thing"], &[]);
+    let missing = |found: Option<LabelDeclarationError>| {
+        matches!(
+            found,
+            Some(LabelDeclarationError::ImpliedPropertyMissing { .. })
+        )
+    };
+    assert_eq!(direct_implication_conflict(&child, &parent), None);
+
+    // The parent gains a property the child lacks.
+    let parent_gains = with_candidate(parent.clone(), 1, None, &title);
+    assert!(missing(direct_implication_conflict(&child, &parent_gains)));
+    let child_gains = with_candidate(child.clone(), 1, None, &title);
+    assert_eq!(
+        direct_implication_conflict(&child_gains, &parent_gains),
+        None,
+        "one operation puts both in force"
+    );
+    let child_gains_apart = with_candidate(child.clone(), 2, None, &title);
+    assert!(
+        missing(direct_implication_conflict(
+            &child_gains_apart,
+            &parent_gains
+        )),
+        "the parent's operation may finish first"
+    );
+
+    // The child only starts to imply the parent with its candidate.
+    let titled = type_label("Thing", &[], &title);
+    let unrelated = type_label("Goal", &[], &[]);
+    assert_eq!(direct_implication_conflict(&unrelated, &titled), None);
+    let joining = with_candidate(unrelated, 1, Some(&["Thing"]), &[]);
+    assert!(missing(direct_implication_conflict(&joining, &titled)));
+
+    // The child leaves the parent, but only once its candidate is in force.
+    let leaving = with_candidate(child, 2, Some(&[]), &[]);
+    assert!(missing(direct_implication_conflict(
+        &leaving,
+        &parent_gains
+    )));
+    assert_eq!(
+        direct_implication_conflict(&type_label("Goal", &[], &[]), &parent_gains),
+        None
+    );
+}
+
+/// Two candidates need one commit only where either alone would leave the
+/// pair disagreeing; candidates that fit the other's definition as it is, or
+/// labels without an implication between them, are put in force apart.
+#[test]
+fn candidates_come_together_only_where_either_alone_disagrees() {
+    let title = [("title", PropertyType::String)];
+    let parent = type_label("Thing", &[], &[]);
+    let child = type_label("Goal", &["Thing"], &[]);
+    let parent_gains = with_candidate(parent.clone(), 1, None, &title);
+    let child_gains = with_candidate(child.clone(), 1, None, &title);
+    assert!(!candidates_come_together(&child, &parent));
+    assert!(candidates_come_together(&child_gains, &parent_gains));
+    assert!(
+        !candidates_come_together(&child_gains, &parent),
+        "the type may gain a property alone"
+    );
+
+    let has_title = type_label("Goal", &["Thing"], &title);
+    let gains_more = with_candidate(
+        has_title,
+        1,
+        None,
+        &[("title", PropertyType::String), ("due", PropertyType::Int)],
+    );
+    assert!(
+        !candidates_come_together(&gains_more, &parent_gains),
+        "the type fits the label's candidate already"
+    );
+
+    let unrelated = with_candidate(type_label("Goal", &[], &[]), 1, None, &title);
+    assert!(!candidates_come_together(&unrelated, &parent_gains));
+}
+
+/// An auxiliary label cannot be directly implied whatever it declares.
+#[test]
+fn a_direct_implication_of_an_auxiliary_label_conflicts() {
+    let child = type_label("Goal", &["Policy"], &[]);
+    assert_eq!(
+        direct_implication_conflict(&child, &auxiliary("Policy")),
+        Some(LabelDeclarationError::ImpliesAuxiliary {
+            label: "Goal".into(),
+            implied: "Policy".into(),
+        })
+    );
+}
+
 /// IMPLIES is stored sorted and without repeats, so equal declarations are
 /// equal definitions.
 #[test]

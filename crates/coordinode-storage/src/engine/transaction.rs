@@ -285,6 +285,16 @@ pub enum CommitError {
         /// The identity or rule that does not fit, and where.
         reason: String,
     },
+    /// The definition of a label this attempt publishes, or its drop, does not
+    /// fit the labels it implies or the types implying it. Nothing was
+    /// applied; the same definition is refused the same way while they stand.
+    #[error("label :{label} cannot be changed so: {reason}")]
+    ImplicationContradicted {
+        /// The label.
+        label: String,
+        /// The two labels that disagree, and over what.
+        reason: String,
+    },
     /// The definition of a relationship type this attempt writes relationships
     /// of was published past its view. Nothing was applied; a new attempt
     /// writes them under the definition it reads.
@@ -2252,6 +2262,8 @@ impl<'a> Transaction<'a> {
     fn evaluate_claims(&self) -> Result<(), CommitError> {
         use crate::engine::claims::evaluate::{Evaluation, Verdict};
 
+        #[cfg(any(test, feature = "test-faults"))]
+        self.engine.catalog_trace.claimed(self.claims.claims());
         if self.claims.claims().iter().all(decided_before_admission) {
             return Ok(());
         }
@@ -2327,6 +2339,12 @@ impl<'a> Transaction<'a> {
                             ..
                         } => CommitError::DefinitionContradicted {
                             edge_type: edge_type.clone(),
+                            reason,
+                        },
+                        coordinode_core::txn::invariant::ClaimScope::LabelSchema {
+                            label, ..
+                        } => CommitError::ImplicationContradicted {
+                            label: label.clone(),
                             reason,
                         },
                         scope => CommitError::InvariantRefused {
@@ -2505,6 +2523,19 @@ impl<'a> Transaction<'a> {
         coordinode_core::txn::invariant::ClaimScope::LabelSchema {
             namespace: self.engine.namespace(),
             label: label.to_string(),
+        }
+    }
+
+    /// The claim scope of the types directly implying `label` in the
+    /// namespace this attempt reads and writes.
+    #[must_use]
+    pub fn implying_types_scope(
+        &self,
+        label: coordinode_core::schema::label_id::LabelId,
+    ) -> coordinode_core::txn::invariant::ClaimScope {
+        coordinode_core::txn::invariant::ClaimScope::ImplyingTypes {
+            namespace: self.engine.namespace(),
+            label,
         }
     }
 
@@ -3516,7 +3547,11 @@ impl<'a> Transaction<'a> {
             // Judged against the definition in force, which may not be the
             // one the attempt read: then the attempt lost to that change and
             // contradicts nothing it knew of.
-            if matches!(refused, CommitError::DefinitionContradicted { .. }) {
+            if matches!(
+                refused,
+                CommitError::DefinitionContradicted { .. }
+                    | CommitError::ImplicationContradicted { .. }
+            ) {
                 self.check_expected_versions()?;
             }
             return Err(refused);

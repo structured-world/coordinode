@@ -1449,8 +1449,10 @@ impl Database {
             | CommitError::RelationshipViolation { .. }) => {
                 DatabaseError::SchemaViolation(e.to_string())
             }
-            // Not retryable: the stored relationships stand.
-            e @ CommitError::DefinitionContradicted { .. } => {
+            // Not retryable: the stored relationships, or the labels linked
+            // by IMPLIES, stand.
+            e @ (CommitError::DefinitionContradicted { .. }
+            | CommitError::ImplicationContradicted { .. }) => {
                 DatabaseError::CatalogRefused(e.to_string())
             }
             // Retryable once the build is done.

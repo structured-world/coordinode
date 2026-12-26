@@ -21,6 +21,53 @@ fn declared(name: &str, implies: &[&str], revision: u64) -> LabelSchema {
     schema
 }
 
+/// The carriers found through the reverse implications are those a walk of
+/// the whole catalog finds: a type reached two ways once, one implying the
+/// label only by a candidate not at all, and none for a label nothing binds.
+#[test]
+fn carriers_by_reverse_implications_are_those_of_the_whole_catalog() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = test_engine(dir.path());
+    let schemas = LocalSchemaStore::new(&engine);
+    let mut proposing = declared("Proposing", &[], 1);
+    proposing.set_candidate(coordinode_core::schema::definition::LabelCandidate {
+        properties: proposing.properties.clone(),
+        mode: proposing.mode,
+        implies: Some(vec!["Thing".to_string()]),
+        operation: coordinode_core::index::identity::GenerationId::from_raw(5),
+    });
+    for schema in [
+        declared("Thing", &[], 1),
+        declared("Left", &["Thing"], 1),
+        declared("Right", &["Thing"], 1),
+        declared("Both", &["Left", "Right"], 1),
+        declared("Apart", &["Elsewhere"], 1),
+        proposing,
+    ] {
+        schemas.save_label(&schema).expect("declare");
+    }
+    let view = engine.snapshot();
+    for (label, implying) in [("Thing", 3), ("Left", 1), ("Both", 0), ("Elsewhere", 1)] {
+        let mut cache = CatalogMembership::at(&engine, view);
+        let found = implied_carriers_at(&engine, view, label, &mut cache)
+            .expect("carriers")
+            .expect("bound");
+        let mut walked = label_carriers_in(&engine, label, &mut cache)
+            .expect("carriers")
+            .expect("bound");
+        walked.implying.sort();
+        assert_eq!(found.label, walked.label, "{label}");
+        assert_eq!(found.implying, walked.implying, "{label}");
+        assert_eq!(found.implying.len(), implying, "{label}");
+    }
+    let mut cache = CatalogMembership::at(&engine, view);
+    assert!(
+        implied_carriers_at(&engine, view, "Nowhere", &mut cache)
+            .expect("carriers")
+            .is_none()
+    );
+}
+
 /// A view of the catalog is one committed state for its whole pass. The
 /// implication of Thing moves from Task to Chore after the view is taken;
 /// the carriers it gives are those of the state it was taken at, never a

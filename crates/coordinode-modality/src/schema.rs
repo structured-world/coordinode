@@ -25,7 +25,10 @@ use coordinode_core::schema::definition::{
     encode_label_binding_history_prefix, encode_label_current_revision_key,
     encode_label_schema_key,
 };
-use coordinode_core::schema::label_id::{BindingState, LabelBinding, LabelId, label_id_key};
+use coordinode_core::schema::label_id::{
+    BindingState, ImplicationState, LabelBinding, LabelId, decode_implied_by_key, implied_by_key,
+    implied_by_prefix, label_id_key,
+};
 use coordinode_core::schema::names::GraphNameKind;
 use coordinode_storage::engine::batch::WriteBatch;
 use coordinode_storage::engine::core::StorageEngine;
@@ -209,12 +212,14 @@ pub trait SchemaStore {
         schema: &LabelSchema,
     ) -> StoreResult<()>;
 
-    /// Persist a revision carrying a candidate to prove over the stored
-    /// nodes, without checking them at this commit: the proof does, after
-    /// it. Writers validated under the current revision that are still on
-    /// their way to the store are waited for or refused at this commit, so
-    /// the proof reads every node they wrote; later ones read this revision
-    /// and are held to the candidate.
+    /// Persist a revision without checking the stored nodes against it at
+    /// this commit: it carries a candidate the proof checks them against
+    /// after it, or facts that refuse none. The commit does hold it to the
+    /// labels it implies and to the types implying it. Writers validated
+    /// under the current revision that are still on their way to the store
+    /// are waited for or refused at this commit, so the proof reads every
+    /// node they wrote; later ones read this revision and are held to the
+    /// candidate.
     fn publish_candidate_txn(&self, txn: &mut Transaction, schema: &LabelSchema)
     -> StoreResult<()>;
 
@@ -820,6 +825,55 @@ impl<'a> LocalSchemaStore<'a> {
         Ok(out)
     }
 
+    /// Stage the reverse implications of the whole catalog as the definitions
+    /// `txn` sees state them, whatever the records held: what a restore,
+    /// which writes definitions past the publication that maintains them,
+    /// ends with. Only records that differ are written.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, or a definition that does not decode.
+    pub fn rebuild_implying_types_txn(&self, txn: &mut Transaction) -> StoreResult<()> {
+        let mut stated = std::collections::BTreeMap::new();
+        // A name used again after a drop has several identities and one
+        // definition.
+        let names: std::collections::BTreeSet<String> = self
+            .label_names()?
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        for name in names {
+            let Some(schema) = self.load_label_txn(txn, &name)? else {
+                continue;
+            };
+            let implications = schema.implications();
+            if implications.is_empty() {
+                continue;
+            }
+            let child = self.bind_label_txn(txn, &name)?;
+            for (implied, state) in implications {
+                let parent = self.bind_label_txn(txn, implied)?;
+                stated.insert(implied_by_key(parent, child).to_vec(), state.encode());
+            }
+        }
+        for (key, held) in txn.prefix_scan(
+            Partition::Schema,
+            coordinode_core::schema::label_id::IMPLIED_BY_KEY_PREFIX,
+        )? {
+            match stated.get(key.as_slice()) {
+                Some(state) if held.as_slice() == state.as_slice() => {
+                    stated.remove(key.as_slice());
+                }
+                Some(_) => {}
+                None => txn.delete(Partition::Schema, &key)?,
+            }
+        }
+        for (key, state) in stated {
+            txn.put(Partition::Schema, &key, &state)?;
+        }
+        Ok(())
+    }
+
     /// The binding of `name` at the latest committed state.
     fn binding(&self, name: &str) -> StoreResult<Option<LabelBinding>> {
         self.engine
@@ -968,7 +1022,12 @@ fn stage_label_definition(
     // transaction's view when the name was bound since (a first use binds it
     // outside any transaction). Reading the two at different points could
     // give one name a second identity.
-    let live = match binding_txn(txn, &schema.name)?.and_then(|b| b.live_id()) {
+    let bound = binding_txn(txn, &schema.name)?;
+    let previous = match bound {
+        Some(binding) => definition_txn(txn, &schema.name, binding)?,
+        None => None,
+    };
+    let live = match bound.and_then(|b| b.live_id()) {
         Some(id) => Some(id),
         None => LocalSchemaStore::new(engine).label_id(&schema.name)?,
     };
@@ -986,7 +1045,92 @@ fn stage_label_definition(
         revision: schema.schema_revision,
         state: BindingState::Declared,
     };
-    bind_name_txn(txn, &schema.name, binding)
+    bind_name_txn(txn, &schema.name, binding)?;
+    stage_implied_by(engine, txn, id, previous.as_ref(), Some(schema))
+}
+
+/// The definition `binding` of `name` names, as `txn` sees it; `None` for a
+/// binding that declares nothing.
+fn definition_txn(
+    txn: &mut Transaction,
+    name: &str,
+    binding: LabelBinding,
+) -> StoreResult<Option<LabelSchema>> {
+    let revision = binding.declared_revision();
+    if revision == 0 {
+        return Ok(None);
+    }
+    let body = txn
+        .get(
+            Partition::Schema,
+            &encode_label_schema_key(binding.id, revision),
+        )?
+        .ok_or_else(|| missing_revision(name, revision))?;
+    decode_label_body(name, revision, &body).map(Some)
+}
+
+/// What replacing `previous` by `next` changes among a type's recorded
+/// implications: each label with the state its record gets, `None` where the
+/// record goes. An implication both hold in the same state is not among them.
+fn changed_implications<'a>(
+    previous: Option<&'a LabelSchema>,
+    next: Option<&'a LabelSchema>,
+) -> Vec<(&'a str, Option<ImplicationState>)> {
+    let mut before = previous.map(LabelSchema::implications).unwrap_or_default();
+    let mut changed: Vec<_> = next
+        .map(LabelSchema::implications)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(label, state)| before.remove(label) != Some(*state))
+        .map(|(label, state)| (label, Some(state)))
+        .collect();
+    changed.extend(before.into_keys().map(|label| (label, None)));
+    changed
+}
+
+/// Stage the reverse implication records of type `child` as its definition
+/// goes from `previous` to `next` (`None` once dropped): only the changed
+/// ones are written, each under the identity the implied name is bound to,
+/// which a name nothing binds yet gets here.
+fn stage_implied_by(
+    engine: &StorageEngine,
+    txn: &mut Transaction,
+    child: LabelId,
+    previous: Option<&LabelSchema>,
+    next: Option<&LabelSchema>,
+) -> StoreResult<()> {
+    use coordinode_core::txn::invariant::{Claim, ClaimPredicate};
+
+    let store = LocalSchemaStore::new(engine);
+    for (label, state) in changed_implications(previous, next) {
+        let parent = match state {
+            Some(state) => {
+                let parent = store.bind_label_txn(txn, label)?;
+                txn.put(
+                    Partition::Schema,
+                    &implied_by_key(parent, child),
+                    &state.encode(),
+                )?;
+                parent
+            }
+            None => {
+                // An implied label is not dropped while a type implies it, so
+                // its name still holds the identity the record is under.
+                let parent = binding_txn(txn, label)?.ok_or_else(|| {
+                    StoreError::Invariant(format!("implied label '{label}' has no identity"))
+                })?;
+                txn.delete(Partition::Schema, &implied_by_key(parent.id, child))?;
+                parent.id
+            }
+        };
+        let claim = Claim::new(
+            txn.implying_types_scope(parent),
+            ClaimPredicate::ImplicationChanged,
+            txn.schema_generation(),
+        );
+        txn.claim(claim);
+    }
+    Ok(())
 }
 
 /// Stage `binding` as what label name `name` is bound to, and keep it in the
@@ -1107,6 +1251,45 @@ impl LocalSchemaStore<'_> {
             })
     }
 
+    /// Every type from which one of `labels` can be reached by `IMPLIES`, by
+    /// the definitions in force or by candidates still being proved, as the
+    /// view at `view` holds the catalog: `labels` themselves among them, each
+    /// type once, in id order. Which of them imply a label under one
+    /// interpretation is for the caller to judge. Reads the reverse
+    /// implications of the types it reaches and no other part of the catalog.
+    /// The caller holds the view.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, or a reverse implication record that is not one.
+    pub fn implying_types_at(
+        &self,
+        view: coordinode_storage::engine::StorageSnapshot,
+        labels: &[LabelId],
+    ) -> StoreResult<Vec<LabelId>> {
+        let mut reached: std::collections::BTreeSet<LabelId> = labels.iter().copied().collect();
+        let mut pending: Vec<LabelId> = reached.iter().copied().collect();
+        while let Some(parent) = pending.pop() {
+            for guard in self.engine.snapshot_prefix_iter(
+                &view,
+                Partition::Schema,
+                &implied_by_prefix(parent),
+            )? {
+                let (key, _) = guard.into_inner()?;
+                let Some((_, child)) = decode_implied_by_key(&key) else {
+                    return Err(StoreError::Decode {
+                        kind: "reverse implication",
+                        message: format!("a record of label {parent} has {} bytes", key.len()),
+                    });
+                };
+                if reached.insert(child) {
+                    pending.push(child);
+                }
+            }
+        }
+        Ok(reached.into_iter().collect())
+    }
+
     /// [`SchemaStore::list_labels`] as the view at `view` holds the catalog.
     /// The caller holds the view.
     pub fn list_labels_at(
@@ -1197,8 +1380,19 @@ impl SchemaStore for LocalSchemaStore<'_> {
 
     fn save_label(&self, schema: &LabelSchema) -> StoreResult<()> {
         let body = encode_label_body(schema)?;
+        // The implied labels are bound first: a batch binds none, and the
+        // identity taken below must be past theirs.
+        let bound = self.binding(&schema.name)?;
+        let previous = match bound {
+            Some(binding) => self.definition_bound_by(&schema.name, binding)?,
+            None => None,
+        };
+        let mut implied_by = Vec::new();
+        for (label, state) in changed_implications(previous.as_ref(), Some(schema)) {
+            implied_by.push((self.bind_label(label)?, state));
+        }
         let mut batch = WriteBatch::new(self.engine);
-        let id = match self.binding(&schema.name)?.and_then(|b| b.live_id()) {
+        let id = match bound.and_then(|b| b.live_id()) {
             Some(id) => id,
             None => {
                 // The batch commits unconditionally: this path serves a
@@ -1228,6 +1422,13 @@ impl SchemaStore for LocalSchemaStore<'_> {
             encode_label_current_revision_key(&schema.name),
             binding.encode().to_vec(),
         );
+        for (parent, state) in implied_by {
+            let key = implied_by_key(parent, id).to_vec();
+            match state {
+                Some(state) => batch.put(Partition::Schema, key, state.encode()),
+                None => batch.delete(Partition::Schema, key),
+            }
+        }
         batch.commit()?;
         Ok(())
     }
@@ -1450,6 +1651,10 @@ impl SchemaStore for LocalSchemaStore<'_> {
             if let Some(id) = binding.live_id() {
                 txn.note_label_dropped(id);
             }
+            // What the type implied goes with it. A type implying this label
+            // refuses the drop where the commit decides.
+            let previous = definition_txn(txn, name, binding)?;
+            stage_implied_by(self.engine, txn, binding.id, previous.as_ref(), None)?;
             let retired = LabelBinding {
                 state: BindingState::Retired,
                 ..binding

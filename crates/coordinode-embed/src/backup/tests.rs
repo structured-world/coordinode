@@ -148,6 +148,61 @@ fn binary_restore_keeps_the_dump_ids_and_refuses_contradicting_targets() {
     );
 }
 
+/// Who implies a label is known to a restored catalog as to the one that was
+/// dumped: a definition of an implied label the restored type does not fit is
+/// refused, one it fits is made, in every format that carries definitions.
+/// Bug prevented: definitions restored as records left nothing saying which
+/// types imply a label, so any definition of it was accepted.
+#[test]
+fn a_restored_catalog_knows_which_types_imply_a_label() {
+    use coordinode_core::schema::label_id::IMPLIED_BY_KEY_PREFIX;
+    use coordinode_storage::engine::partition::Partition;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = Database::open(dir.path()).unwrap();
+    for query in [
+        "CREATE NODE TYPE Task IMPLIES (Thing) WITH (title: STRING)",
+        "CREATE NODE TYPE Sub IMPLIES (Task) WITH (title: STRING)",
+        "CREATE (:Sub {title: 'a'})",
+    ] {
+        source.execute_cypher(query).unwrap();
+    }
+    for format in OWN_FORMATS {
+        if format == BackupFormat::Cypher {
+            continue;
+        }
+        let input = dump(&source, format);
+        let dir = tempfile::tempdir().unwrap();
+        let mut restored = Database::open(dir.path()).unwrap();
+        restored
+            .restore(format, &input, &RestoreOptions::default())
+            .unwrap();
+        let entries = restored
+            .engine()
+            .prefix_scan(Partition::Schema, IMPLIED_BY_KEY_PREFIX)
+            .unwrap()
+            .count();
+        assert_eq!(entries, 2, "{format:?}");
+        let unfit = restored.execute_cypher("CREATE NODE TYPE Thing WITH (due: INT)");
+        assert!(
+            matches!(&unfit, Err(crate::DatabaseError::CatalogRefused(why))
+                if why.contains("Task")),
+            "{format:?}: {unfit:?}"
+        );
+        restored
+            .execute_cypher("CREATE NODE TYPE Thing WITH (title: STRING)")
+            .unwrap();
+        assert_eq!(
+            restored
+                .execute_cypher("MATCH (n:Thing) RETURN n")
+                .unwrap()
+                .len(),
+            1,
+            "{format:?}"
+        );
+    }
+}
+
 /// A restored database tells the planner how much it holds.
 ///
 /// The node and label counts the cost estimator reads are counter rows

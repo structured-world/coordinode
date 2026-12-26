@@ -27,7 +27,7 @@ use coordinode_core::schema::definition::{
     TEMPORAL_ENGINE_FIELDS, decode_edge_type_record_name, encode_edge_type_schema_key,
     encode_label_schema_key,
 };
-use coordinode_core::schema::label_id::LabelBinding;
+use coordinode_core::schema::label_id::{IMPLIED_BY_KEY_PREFIX, LabelBinding};
 use coordinode_core::txn::timestamp::TimestampOracle;
 use coordinode_modality::edge::{EdgeStore, LocalEdgeStore};
 use coordinode_modality::{LocalSchemaStore, SchemaStore};
@@ -426,6 +426,14 @@ pub(crate) fn run(
     write.flush()?;
     let stats = write.stats;
 
+    // The definitions of a binary dump went in as records, past the
+    // publication that keeps which types imply a label, and may have replaced
+    // some of the target's own.
+    target.commit_one(|txn| {
+        LocalSchemaStore::new(engine)
+            .rebuild_implying_types_txn(txn)
+            .map_err(|e| RestoreError::Storage(e.to_string()))
+    })?;
     // The rows went in past the write executor, so the planner's counters
     // never saw them, and no index did. Both are built while the load is
     // still recorded: a crash before they are whole reruns it, which builds
@@ -1195,8 +1203,10 @@ fn restore_schema_entry(
     };
     // The source catalog's bookkeeping names its own identities, builds and
     // checks: an index is recreated in the target's catalog instead, and the
-    // built-in label lookup is the target's own.
-    let bookkeeping = key == IndexDefinition::ALLOCATOR_KEY
+    // built-in label lookup is the target's own. Which types imply a label is
+    // derived from the definitions once they are all in.
+    let bookkeeping = key.starts_with(IMPLIED_BY_KEY_PREFIX)
+        || key == IndexDefinition::ALLOCATOR_KEY
         || key == IndexDefinition::LABEL_LOOKUP_KEY
         || key.starts_with(IndexDefinition::NAME_PREFIX)
         || key.starts_with(IndexBuildRecord::PREFIX)

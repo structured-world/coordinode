@@ -27955,8 +27955,10 @@ pub fn commit_err_to_execution(
         @ (CommitError::CandidateViolation { .. } | CommitError::RelationshipViolation { .. }) => {
             ExecutionError::SchemaViolation(e.to_string())
         }
-        // The stored relationships stand; the definition has to change.
-        e @ CommitError::DefinitionContradicted { .. } => {
+        // The stored relationships, or the labels linked by IMPLIES, stand;
+        // the definition has to change.
+        e @ (CommitError::DefinitionContradicted { .. }
+        | CommitError::ImplicationContradicted { .. }) => {
             ExecutionError::CatalogRefused(e.to_string())
         }
         CommitError::UniquenessUnresolved { generation, limit } => {

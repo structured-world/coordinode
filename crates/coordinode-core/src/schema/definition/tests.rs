@@ -954,6 +954,38 @@ fn a_candidate_replaces_the_implications_only_when_activated() {
     let bytes = schema.to_msgpack().expect("serialize");
     assert_eq!(LabelSchema::from_msgpack(&bytes).expect("decode"), schema);
 
+    // Both interpretations' implications are recorded, the shared one as in
+    // force; one the candidate drops stays until it is activated.
+    let operation = crate::index::identity::GenerationId::from_raw(4);
+    let recorded = |schema: &LabelSchema| -> Vec<(String, ImplicationState)> {
+        schema
+            .implications()
+            .into_iter()
+            .map(|(label, state)| (label.to_string(), state))
+            .collect()
+    };
+    assert_eq!(
+        recorded(&schema),
+        [
+            ("Thing".to_string(), ImplicationState::Active),
+            ("Work".to_string(), ImplicationState::Candidate(operation)),
+        ]
+    );
+    let mut dropping = same.clone();
+    dropping.take_candidate();
+    dropping.set_candidate(super::LabelCandidate {
+        properties: std::collections::BTreeMap::new(),
+        mode: dropping.mode,
+        implies: Some(Vec::new()),
+        operation,
+    });
+    assert_eq!(
+        recorded(&dropping),
+        [("Thing".to_string(), ImplicationState::Active)]
+    );
+    assert!(dropping.activate_candidate());
+    assert!(recorded(&dropping).is_empty());
+
     assert!(schema.activate_candidate());
     assert_eq!(schema.implies(), ["Thing", "Work"]);
     unchanged.activate_candidate();

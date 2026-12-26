@@ -98,6 +98,35 @@ pub fn label_carriers_of(
     Ok(LabelCarriers { label, implying })
 }
 
+/// [`label_carriers_in`] for the catalog's own work (a definition being put
+/// in force, an index following it): the types implying `label` are found
+/// through the reverse implications as `snapshot` reads them, never through
+/// every identity the catalog ever allocated. `cache` judges each under its
+/// interpretation and reads the same snapshot.
+///
+/// # Errors
+///
+/// As [`label_carriers`].
+pub fn implied_carriers_at(
+    engine: &StorageEngine,
+    snapshot: StorageSnapshot,
+    label: &str,
+    cache: &mut CatalogMembership<'_>,
+) -> Result<Option<LabelCarriers>, StoreError> {
+    let Some(label) = cache.label_id(label)? else {
+        return Ok(None);
+    };
+    let mut implying = Vec::new();
+    for id in LocalSchemaStore::new(engine).implying_types_at(snapshot, &[label])? {
+        // One reached only through a candidate the view does not put in
+        // force, or through one that drops the implication, does not count.
+        if id != label && cache.of_stored(&[id])?.contains(label) {
+            implying.push(id);
+        }
+    }
+    Ok(Some(LabelCarriers { label, implying }))
+}
+
 /// Which state of the catalog a membership judges by.
 #[derive(Debug, Clone, Copy)]
 enum CatalogView {

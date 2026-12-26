@@ -1,6 +1,8 @@
 //! Admission of a label declaration's kind: what it may declare, what the
-//! declarations implying it require of it, and the stored nodes it must leave
+//! labels it implies require of it, and the stored nodes it must leave
 //! valid. Every surface that declares a label runs it before publishing.
+//! What the declaration requires of the types implying the label is decided
+//! by the commit, where no such type can still be on its way.
 
 use coordinode_core::schema::definition::{LabelKind, LabelSchema};
 use coordinode_core::schema::labels::check_label_declaration;
@@ -15,8 +17,6 @@ use super::runner::ExecutionError;
 /// - It may declare only what its kind allows, and its `IMPLIES` reaches
 ///   neither itself nor an auxiliary label, with every property of an
 ///   implied label declared with the same type.
-/// - Every other declared type implying it, directly or not, still declares
-///   every property it declares.
 /// - When `created`, no stored node it types is left invalid: an auxiliary
 ///   label types none, and a type gains implied labels only while it types
 ///   none, since its stored nodes would carry them without the indexes and
@@ -52,19 +52,6 @@ pub fn admit_label_kind(
 
     check_label_declaration(schema, |label| lookup(txn, label))?
         .map_err(|e| ExecutionError::CatalogRefused(e.to_string()))?;
-
-    // A type implying this label, directly or through others, must still
-    // declare its properties; checking each implying type whole covers both.
-    for other in store.list_labels()? {
-        if other.name == schema.name || other.implies().is_empty() {
-            continue;
-        }
-        let Some(other) = lookup(txn, &other.name)? else {
-            continue;
-        };
-        check_label_declaration(&other, |label| lookup(txn, label))?
-            .map_err(|e| ExecutionError::CatalogRefused(e.to_string()))?;
-    }
 
     // A label without an identity yet types no stored node.
     if created

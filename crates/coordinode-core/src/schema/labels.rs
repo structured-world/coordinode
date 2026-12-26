@@ -557,7 +557,9 @@ pub enum LabelDeclarationError {
 /// and for a type label that its `IMPLIES` reaches neither itself nor an
 /// auxiliary label and that it declares every property an implied label
 /// declares, with the same type. `schema_of` answers for the other labels,
-/// `None` for one without a definition.
+/// `None` for one without a definition. A label it answers with a candidate
+/// is checked under both of its interpretations: the candidate may come into
+/// force after `schema` does.
 ///
 /// # Errors
 ///
@@ -615,19 +617,78 @@ pub fn check_label_declaration<E>(
                     implied: label,
                 }));
             }
-            if let Some(conflict) = implied_property_conflict(schema, implied) {
+            let conflict = implied_property_conflict(schema, implied).or_else(|| {
+                let next = implied.candidate_schema()?;
+                implied_property_conflict(schema, &next)
+            });
+            if let Some(conflict) = conflict {
                 return Ok(Err(conflict));
             }
         }
         path.push(label.clone());
         if let Some(implied) = implied {
-            for next in implied.implies() {
-                pending.push_back((next.clone(), path.clone()));
+            for next in implied.implications().into_keys() {
+                pending.push_back((next.to_string(), path.clone()));
             }
         }
         seen.push((label, path));
     }
     Ok(Ok(()))
+}
+
+/// Why `child` cannot directly imply `parent` under some pair of their
+/// interpretations that can be in force together, or `None` when it can under
+/// every one. Two candidates of one operation are put in force together, so
+/// neither is ever beside the other's definition in force; candidates of
+/// different operations are independent, and each may come into force first.
+/// An interpretation of `child` that does not imply `parent` asks nothing.
+pub fn direct_implication_conflict(
+    child: &LabelSchema,
+    parent: &LabelSchema,
+) -> Option<LabelDeclarationError> {
+    let together = match (child.candidate(), parent.candidate()) {
+        (Some(child), Some(parent)) => child.operation == parent.operation,
+        _ => false,
+    };
+    conflict_in_force(child, parent)
+        .or_else(|| conflict_in_force(&child.candidate_schema()?, &parent.candidate_schema()?))
+        .or_else(|| {
+            if together {
+                None
+            } else {
+                conflict_apart(child, parent)
+            }
+        })
+}
+
+/// Whether the candidates of `child` and `parent`, published by one
+/// operation, must come into force together: either one alone would leave
+/// `child` implying a `parent` it does not fit.
+pub fn candidates_come_together(child: &LabelSchema, parent: &LabelSchema) -> bool {
+    conflict_apart(child, parent).is_some()
+}
+
+/// Why `child` as it is in force cannot imply `parent` as it is; `None` when
+/// it can or does not.
+fn conflict_in_force(child: &LabelSchema, parent: &LabelSchema) -> Option<LabelDeclarationError> {
+    if !child.implies().contains(&parent.name) {
+        return None;
+    }
+    if parent.is_auxiliary() {
+        return Some(LabelDeclarationError::ImpliesAuxiliary {
+            label: child.name.clone(),
+            implied: parent.name.clone(),
+        });
+    }
+    implied_property_conflict(child, parent)
+}
+
+/// [`conflict_in_force`] with the candidate of only one of the two in force.
+fn conflict_apart(child: &LabelSchema, parent: &LabelSchema) -> Option<LabelDeclarationError> {
+    let child_first = child
+        .candidate_schema()
+        .and_then(|next| conflict_in_force(&next, parent));
+    child_first.or_else(|| conflict_in_force(child, &parent.candidate_schema()?))
 }
 
 /// The first property `implied` declares that `implying` does not declare

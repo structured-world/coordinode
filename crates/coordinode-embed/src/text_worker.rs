@@ -324,17 +324,19 @@ impl Worker {
         label: &str,
         snapshot: coordinode_storage::engine::StorageSnapshot,
     ) -> Result<(Option<LabelCarriers>, Option<LabelCarriers>), String> {
-        use coordinode_query::index::membership::{CatalogMembership, label_carriers_in};
+        use coordinode_query::index::membership::{CatalogMembership, implied_carriers_at};
         let failed =
             |e: coordinode_modality::StoreError| format!("read the carriers of :{label}: {e}");
-        let in_force = label_carriers_in(
+        let in_force = implied_carriers_at(
             &self.engine,
+            snapshot,
             label,
             &mut CatalogMembership::at(&self.engine, snapshot),
         )
         .map_err(failed)?;
-        let candidate = label_carriers_in(
+        let candidate = implied_carriers_at(
             &self.engine,
+            snapshot,
             label,
             &mut CatalogMembership::candidates_at(&self.engine, snapshot),
         )

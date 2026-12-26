@@ -12,6 +12,8 @@ use super::{
 };
 use crate::db::{Database, DatabaseError};
 
+mod implied;
+
 const WAIT: Duration = Duration::from_secs(30);
 
 fn open() -> (Database, tempfile::TempDir) {

@@ -27,6 +27,7 @@ use crate::engine::partition::Partition;
 use crate::error::StorageResult;
 
 pub(crate) mod edge_type;
+mod implication;
 pub mod sought;
 
 pub use edge_type::{IncomingRules, definition_contradiction, identity_contradiction};
@@ -371,11 +372,30 @@ impl<'a> Evaluation<'a> {
             // The new schema governs the nodes already stored, so every one of
             // them must satisfy it. The registry keeps writers validated under
             // the old schema out while this runs, and those that committed
-            // before are in the state read here.
+            // before are in the state read here. The types linked to the label
+            // by IMPLIES must agree with it too, which reads no node and so
+            // is asked first.
             (
                 ClaimScope::LabelSchema { label, .. },
                 ClaimPredicate::SchemaActivated { revision },
-            ) => label_schema_admits_stored_nodes(engine, label, *revision, staged_points),
+            ) => match implication::agrees(engine, label, *revision, staged_points, self.budget)? {
+                Verdict::Holds => {
+                    label_schema_admits_stored_nodes(engine, label, *revision, staged_points)
+                }
+                refused => Ok(refused),
+            },
+
+            // A footprint: it keeps a reader of the set out while the type
+            // joins or leaves it.
+            (ClaimScope::ImplyingTypes { .. }, ClaimPredicate::ImplicationChanged) => {
+                Ok(Verdict::Holds)
+            }
+
+            // The registry keeps changes in flight out; this answers for
+            // those already committed past the attempt's view.
+            (ClaimScope::ImplyingTypes { label, .. }, ClaimPredicate::ImplyingTypesComplete) => {
+                implication::implying_types_unchanged(engine, *label, read_ts, unseen_from)
+            }
 
             // Relationships are stored in the shape their type's definition
             // gives them, so they stand only under the one the view showed.
@@ -393,10 +413,13 @@ impl<'a> Evaluation<'a> {
 
             // Publishing a candidate decides nothing over the data: its proof
             // does, after the commit. The registry is what keeps writers
-            // under the previous revision out while it lands.
-            (ClaimScope::LabelSchema { .. }, ClaimPredicate::CandidatePublished { .. }) => {
-                Ok(Verdict::Holds)
-            }
+            // under the previous revision out while it lands. The types
+            // linked to the label by IMPLIES are decided now: they need no
+            // node to disagree, and the proof reads only nodes.
+            (
+                ClaimScope::LabelSchema { label, .. },
+                ClaimPredicate::CandidatePublished { revision },
+            ) => implication::agrees(engine, label, *revision, staged_points, self.budget),
 
             // The proof of a candidate covers what was stored when it began;
             // a node written after it is held to the candidate here, so the

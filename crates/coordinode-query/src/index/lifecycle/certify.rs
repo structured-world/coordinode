@@ -289,7 +289,7 @@ impl Shared {
     /// them prepare each from the catalog, and every change of what one
     /// holds wakes this wait. `false` when the process is closing.
     fn await_search_prepared(&self) -> Result<bool, String> {
-        use crate::index::membership::{CatalogMembership, label_carriers_in};
+        use crate::index::membership::{CatalogMembership, implied_carriers_at};
         use crate::index::selection::{BothCarriers, HeldChanges};
         let env = self.env.as_ref();
         let engine = env.engine();
@@ -309,9 +309,15 @@ impl Shared {
             let (snapshot, pin) = LocalSchemaStore::new(engine).pin_catalog_view();
             let mut carriers = |label: &str| -> Result<BothCarriers, StoreError> {
                 Ok((
-                    label_carriers_in(engine, label, &mut CatalogMembership::at(engine, snapshot))?,
-                    label_carriers_in(
+                    implied_carriers_at(
                         engine,
+                        snapshot,
+                        label,
+                        &mut CatalogMembership::at(engine, snapshot),
+                    )?,
+                    implied_carriers_at(
+                        engine,
+                        snapshot,
                         label,
                         &mut CatalogMembership::candidates_at(engine, snapshot),
                     )?,
@@ -548,8 +554,10 @@ impl Shared {
     }
 }
 
-/// Whether the certification `generation` holds a candidate of `labels`
-/// changing what a type implies, which couples the whole set.
+/// Whether the certification `generation` couples the whole set `labels`: it
+/// holds a candidate changing what a type implies, or two of its candidates
+/// are of a type and a label it implies and neither fits the other's
+/// definition as it is now, so one may not come into force without the other.
 fn is_coupled(
     engine: &coordinode_storage::engine::core::StorageEngine,
     labels: &[String],
@@ -558,16 +566,26 @@ fn is_coupled(
     let schemas = LocalSchemaStore::new(engine);
     // The set's labels are read at one view of the catalog.
     let (view, _pin) = schemas.pin_catalog_view();
+    let mut published = std::collections::BTreeMap::new();
     for label in labels {
-        let couples = schemas.load_label_at(view, label)?.is_some_and(|s| {
-            s.candidate().is_some_and(|c| c.operation == generation)
-                && s.candidate_changes_implies()
-        });
-        if couples {
+        let Some(schema) = schemas
+            .load_label_at(view, label)?
+            .filter(|s| s.candidate().is_some_and(|c| c.operation == generation))
+        else {
+            continue;
+        };
+        if schema.candidate_changes_implies() {
             return Ok(true);
         }
+        published.insert(label.as_str(), schema);
     }
-    Ok(false)
+    Ok(published.values().any(|child| {
+        child
+            .implies()
+            .iter()
+            .filter_map(|parent| published.get(parent.as_str()))
+            .any(|parent| coordinode_core::schema::labels::candidates_come_together(child, parent))
+    }))
 }
 
 /// Add to `refused` every label of the coupled set `labels` it does not name
@@ -732,25 +750,50 @@ fn stage_scope_changes(
     generation: GenerationId,
 ) -> Result<(), StoreError> {
     use crate::index::membership::CatalogMembership;
+    use coordinode_core::txn::invariant::{Claim, ClaimPredicate};
     let Some(snapshot) = txn.snapshot() else {
         return Err(StoreError::Invariant(
             "an activation reads the catalog at no snapshot".to_string(),
         ));
     };
+    let schemas = LocalSchemaStore::new(engine);
     let mut before = CatalogMembership::at(engine, snapshot);
-    let mut activated = Vec::with_capacity(labels.len());
+    // Only these move what a type implies: a label activated with them whose
+    // properties alone change brings neither its descendants in nor a
+    // dependence of this commit on them.
+    let mut activated = Vec::new();
     for label in labels {
-        if let Some(id) = before.label_id(label)? {
+        let changes = schemas.load_label_at(snapshot, label)?.is_some_and(|s| {
+            s.candidate().is_some_and(|c| c.operation == generation)
+                && s.candidate_changes_implies()
+        });
+        if changes && let Some(id) = before.label_id(label)? {
             activated.push(id);
         }
     }
+    if activated.is_empty() {
+        return Ok(());
+    }
+    // A type implying an altered one, at any depth, changes with it: every
+    // type that reaches one through what is in force or a candidate, each
+    // judged once however many ways it does.
+    let affected = schemas.implying_types_at(snapshot, &activated)?;
     let mut after = CatalogMembership::at(engine, snapshot).with_candidates_of(activated);
-    // Every type is judged, not only the altered ones: a type implying an
-    // altered one, at any depth, changes with it. Identity records are never
-    // removed, so none is missed.
-    for (id, _) in LocalSchemaStore::new(engine).label_names()? {
+    // The labels whose definitions the comparison rests on.
+    let mut read: std::collections::BTreeSet<_> = affected.iter().copied().collect();
+    for id in affected {
+        // A type that comes to imply one of them, or stops to, past the view
+        // would be missing from the changes, or be in them with implications
+        // it does not have.
+        let claim = Claim::new(
+            txn.implying_types_scope(id),
+            ClaimPredicate::ImplyingTypesComplete,
+            txn.schema_generation(),
+        );
+        txn.claim(claim);
         let was = before.implied_by(id)?;
         let is = after.implied_by(id)?;
+        read.extend(was.iter().chain(&is));
         if was != is {
             txn.note_scope_change(coordinode_core::txn::proposal::ScopeChange {
                 label: id,
@@ -759,6 +802,11 @@ fn stage_scope_changes(
                 after: is,
             });
         }
+    }
+    for id in read {
+        // Read again through the transaction, which holds the commit to the
+        // definition the comparison used.
+        schemas.load_label_txn(txn, &before.name_of(id)?)?;
     }
     Ok(())
 }

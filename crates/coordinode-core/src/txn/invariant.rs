@@ -151,6 +151,15 @@ pub enum ClaimScope {
     /// One record addressed by its storage key, for a condition that names a
     /// particular row rather than a graph shape.
     Record(Vec<u8>),
+    /// The set of types that directly imply one label. Apart from the
+    /// label's schema: only catalog commits change or read the set, so no
+    /// writer of nodes is ever kept waiting for one.
+    ImplyingTypes {
+        /// The namespace the label is of.
+        namespace: crate::namespace::NamespaceId,
+        /// The implied label's identity.
+        label: crate::schema::label_id::LabelId,
+    },
     /// The schema of one node label: what a node whose primary label it is
     /// must satisfy. A label's schema belongs to its namespace's catalog, so
     /// labels of one name in two namespaces are two schemas.
@@ -290,14 +299,22 @@ pub enum ClaimPredicate {
         revision: u64,
     },
     /// The attempt publishes this revision of the label's schema with a
-    /// candidate to prove over the stored nodes. The proof reads the store
-    /// after this commit, so no write validated under the previous revision
-    /// may still be on its way to the store beside it; what the commit
-    /// itself decides is nothing more.
+    /// candidate to prove over the stored nodes, or with facts that refuse
+    /// none. The proof reads the store after this commit, so no write
+    /// validated under the previous revision may still be on its way to the
+    /// store beside it. The commit itself decides only that the revision
+    /// agrees with the labels it implies and the types implying the label.
     CandidatePublished {
         /// The revision being published.
         revision: u64,
     },
+    /// The attempt adds a type to the set its scope names, takes one out, or
+    /// puts a candidate's implication in force. Attempts doing so do not
+    /// depend on each other: each writes the record of its own type.
+    ImplicationChanged,
+    /// The attempt enumerated the whole set its scope names at its view, the
+    /// empty one included, and its result depends on no change of it since.
+    ImplyingTypesComplete,
     /// The attempt makes this revision the schema of the label, or of the
     /// relationship type, its scope names (`0` removes it). Its result
     /// depends on every stored node or relationship satisfying the new
@@ -417,7 +434,20 @@ impl Claim {
             // one is held to the label's schema it read by its own evaluation
             // at commit, so a schema change elsewhere that moved the
             // generation between their reads leaves them independent.
-            if self.predicate.is_writer_schema_read() && other.predicate.is_writer_schema_read() {
+            // Neither do changes of one set of implying types, each of the
+            // record of its own type, nor enumerations of it.
+            if (self.predicate.is_writer_schema_read() && other.predicate.is_writer_schema_read())
+                || matches!(
+                    (&self.predicate, &other.predicate),
+                    (
+                        ClaimPredicate::ImplicationChanged,
+                        ClaimPredicate::ImplicationChanged
+                    ) | (
+                        ClaimPredicate::ImplyingTypesComplete,
+                        ClaimPredicate::ImplyingTypesComplete
+                    )
+                )
+            {
                 return true;
             }
             // One of the two evaluated its predicate under a schema the other
@@ -598,6 +628,14 @@ impl Claim {
                 | CandidatePublished { .. },
             ) => false,
 
+            // Sibling types declared over one label are independent, and so
+            // are two readers of its implying types; a type joining or
+            // leaving beside a reader is one the reader did not see right.
+            (ImplicationChanged, ImplicationChanged)
+            | (ImplyingTypesComplete, ImplyingTypesComplete) => true,
+            (ImplicationChanged, ImplyingTypesComplete)
+            | (ImplyingTypesComplete, ImplicationChanged) => false,
+
             // Two attempts taking one value both write its entry key, and the
             // commit that lands second is refused there as a conflict its
             // caller can explain by the holder. Refusing here would only
@@ -657,6 +695,16 @@ impl ClaimScope {
                     label: l1,
                 },
                 LabelSchema {
+                    namespace: n2,
+                    label: l2,
+                },
+            ) => n1 == n2 && l1 == l2,
+            (
+                ImplyingTypes {
+                    namespace: n1,
+                    label: l1,
+                },
+                ImplyingTypes {
                     namespace: n2,
                     label: l2,
                 },
