@@ -36,6 +36,15 @@ pub mod replication {
     include!(concat!(env!("OUT_DIR"), "/coordinode.v1.replication.rs"));
 }
 
+/// Segment transfer, in the members' own transport codec.
+#[allow(clippy::all, dead_code)]
+pub mod transfer {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/transfer/coordinode.v1.replication.rs"
+    ));
+}
+
 #[allow(clippy::all, dead_code)]
 pub mod query {
     include!(concat!(env!("OUT_DIR"), "/coordinode.v1.query.rs"));

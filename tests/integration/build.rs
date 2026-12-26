@@ -71,7 +71,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // The inter-node services, called as a client would to check
                 // that only nodes are served.
                 format!("{proto_root_str}/coordinode/v1/replication/raft.proto"),
-                format!("{proto_root_str}/coordinode/v1/replication/transfer.proto"),
                 // Change streams, subscribed to as a consumer does.
                 format!("{proto_root_str}/coordinode/v1/replication/cdc.proto"),
                 format!("{proto_root_str}/coordinode/internode/handshake.proto"),
@@ -89,6 +88,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .compile_protos(
             &[format!(
                 "{proto_root_str}/coordinode/internode/routing/routing.proto"
+            )],
+            &includes,
+        )?;
+
+    // Segment transfer speaks that codec too: a message in another is refused
+    // unread, before the call's admission. Its package is the one of the
+    // services above, so its bindings go to a directory of their own.
+    let transfer = std::path::PathBuf::from(std::env::var("OUT_DIR")?).join("transfer");
+    std::fs::create_dir_all(&transfer)?;
+    tonic_prost_build::configure()
+        .build_server(false)
+        .build_client(true)
+        .codec_path("coordinode_wire::ZstdCodec")
+        .out_dir(&transfer)
+        .compile_protos(
+            &[format!(
+                "{proto_root_str}/coordinode/v1/replication/transfer.proto"
             )],
             &includes,
         )?;

@@ -49,10 +49,9 @@ use coordinode_integration::proto::admin::{
 };
 use coordinode_integration::proto::internode::routing as routing_wire;
 use coordinode_integration::proto::query::ExecuteCypherRequest;
-use coordinode_integration::proto::replication::segment_transfer_service_client::SegmentTransferServiceClient;
-use coordinode_integration::proto::replication::{
-    PieceRequest, ReadConcern, SegmentManifestRequest,
-};
+use coordinode_integration::proto::replication::ReadConcern;
+use coordinode_integration::proto::transfer::segment_transfer_service_client::SegmentTransferServiceClient;
+use coordinode_integration::proto::transfer::{PieceRequest, SegmentManifestRequest};
 use tonic::transport::Channel;
 use tonic_types::StatusExt;
 
@@ -354,8 +353,12 @@ async fn the_leader_of_a_pair_is_refused_its_own_decommission_and_keeps_leading(
     ];
     for (service, refusal) in refusals {
         let status = refusal.expect_err(service);
-        let info = status.get_details_error_info().expect("ErrorInfo");
-        assert_eq!(info.reason, "OTHER_LAYOUT", "{service}: {status:?}");
+        let reason = status.get_details_error_info().map(|info| info.reason);
+        assert_eq!(
+            reason.as_deref(),
+            Some("OTHER_LAYOUT"),
+            "{service}: {status:?}"
+        );
     }
     let last = leader
         .get_cluster_status(GetClusterStatusRequest {})

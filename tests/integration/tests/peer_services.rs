@@ -11,11 +11,10 @@ use coordinode_integration::harness::{CoordinodeProcess, free_port};
 use coordinode_integration::proto::internode::HandshakeRecord;
 use coordinode_integration::proto::internode::version_handshake_client::VersionHandshakeClient;
 use coordinode_integration::proto::query::ExecuteCypherRequest;
+use coordinode_integration::proto::replication::RaftPayload;
 use coordinode_integration::proto::replication::raft_service_client::RaftServiceClient;
-use coordinode_integration::proto::replication::segment_transfer_service_client::SegmentTransferServiceClient;
-use coordinode_integration::proto::replication::{
-    PieceData, PieceRequest, RaftPayload, SegmentManifestRequest,
-};
+use coordinode_integration::proto::transfer::segment_transfer_service_client::SegmentTransferServiceClient;
+use coordinode_integration::proto::transfer::{PieceData, PieceRequest, SegmentManifestRequest};
 
 /// The refusal a call without a node identity gets.
 fn assert_refused<T: std::fmt::Debug>(service: &str, outcome: Result<T, tonic::Status>) {
