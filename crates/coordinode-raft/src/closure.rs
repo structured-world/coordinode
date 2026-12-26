@@ -124,9 +124,19 @@ impl StampedUnder {
         }
         match handed.answer().await {
             Some(Ok(response)) => Ok(response),
-            Some(Err(ClientWriteError::ForwardToLeader(to))) => Err(ProposalError::NotLeader {
-                leader_id: to.leader_id,
-            }),
+            Some(Err(ClientWriteError::ForwardToLeader(to))) => {
+                // A leader whose lease ran out refuses as a follower does and
+                // names no leader: only the reason tells the two apart.
+                tracing::debug!(
+                    reason = ?to.reason,
+                    leader = ?to.leader_id,
+                    term,
+                    "a write was refused before the log took it"
+                );
+                Err(ProposalError::NotLeader {
+                    leader_id: to.leader_id,
+                })
+            }
             Some(Err(discarded @ ClientWriteError::LogEntryDiscarded(_))) => {
                 tracing::warn!(error = %discarded, "an appended entry was given up");
                 Err(ProposalError::LeadershipLost { term })
