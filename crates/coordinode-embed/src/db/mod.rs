@@ -1467,7 +1467,7 @@ impl Database {
         let engine = Arc::new(engine);
         let pipeline: Arc<dyn coordinode_core::txn::proposal::ProposalPipeline> =
             Arc::new(OwnedLocalProposalPipeline::new(&engine));
-        // Embedded: HNSW updated inline, no oplog-tailing worker.
+        // Embedded: the writes are local, no Raft entries to follow.
         Self::finish_open(&path, oracle, engine, pipeline, false, None, None)
     }
 
@@ -1506,7 +1506,7 @@ impl Database {
         let engine = Arc::new(engine);
         let pipeline: Arc<dyn coordinode_core::txn::proposal::ProposalPipeline> =
             Arc::new(OwnedLocalProposalPipeline::new(&engine));
-        // Embedded in-memory: HNSW updated inline, no oplog-tailing worker.
+        // Embedded in-memory: the writes are local, no Raft entries to follow.
         Self::finish_open(&virtual_path, oracle, engine, pipeline, false, None, None)
     }
 
@@ -1561,8 +1561,8 @@ impl Database {
                     .to_string(),
             ));
         }
-        // Cluster mode (RaftProposalPipeline): the state machine applies writes,
-        // so the oplog-tailing worker maintains HNSW (no inline index path).
+        // Cluster mode (RaftProposalPipeline): the state machine applies the
+        // writes.
         Self::finish_open(
             path.as_ref(),
             oracle,
@@ -1736,9 +1736,8 @@ impl Database {
         oracle: Arc<TimestampOracle>,
         engine: Arc<StorageEngine>,
         pipeline: Arc<dyn coordinode_core::txn::proposal::ProposalPipeline>,
-        // Whether a Raft state machine applies the writes, so the vector
-        // indexes follow the applied entries through a worker. Embedded mode
-        // updates HNSW inline on the write path and applies no Raft entries.
+        // Whether a Raft state machine applies the writes. The vector indexes
+        // follow what is applied through a worker either way.
         follow_raft_applies: bool,
         // The deployment's services when this opens a further namespace's
         // session of a deployment already open; `None` opens the deployment.
