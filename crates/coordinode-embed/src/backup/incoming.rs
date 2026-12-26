@@ -75,31 +75,12 @@ pub(super) fn contradiction(
                 continue;
             };
             in_order(&last, &key)?;
-            let Posting {
-                edge_type,
-                direction: AdjDirection::Out,
-                node,
-                neighbours,
-            } = Posting::decode(&key, &value)?
-            else {
-                last = key;
-                continue;
-            };
-            if let Some(why) = needing.get(&*edge_type) {
-                for target in neighbours.iter().map(NodeId::from_raw) {
-                    let wanted = encode_edgeprop_key(&edge_type, node, target);
-                    while records.next.as_ref().is_some_and(|key| *key < wanted) {
-                        if let Some(broken) = records.advance()? {
-                            return Ok(Some(broken));
-                        }
-                    }
-                    // What identifies one of several follows the pair.
-                    if !matches!(&records.next, Some(key) if key.starts_with(&wanted)) {
-                        return Ok(Some(format!(
-                            "edge type '{edge_type}': {node} -> {target}: {why}"
-                        )));
-                    }
-                }
+            let posting = Posting::decode(&key, &value)?;
+            if posting.direction == AdjDirection::Out
+                && let Some(why) = needing.get(&*posting.edge_type)
+                && let Some(broken) = records.broken_beside(&posting, why)?
+            {
+                return Ok(Some(broken));
             }
             last = key;
         }
@@ -153,6 +134,34 @@ struct Records<'r, 's> {
 }
 
 impl Records<'_, '_> {
+    /// What the edges of `posting` and the records up to theirs break, first
+    /// in key order. Each of the edges needs a record: `why` is what one
+    /// without it breaks.
+    fn broken_beside(
+        &mut self,
+        posting: &Posting<'_>,
+        why: &str,
+    ) -> Result<Option<String>, RestoreError> {
+        let Posting {
+            edge_type, node, ..
+        } = posting;
+        for target in posting.neighbours.iter().map(NodeId::from_raw) {
+            let wanted = encode_edgeprop_key(edge_type, *node, target);
+            while self.next.as_ref().is_some_and(|key| *key < wanted) {
+                if let Some(broken) = self.advance()? {
+                    return Ok(Some(broken));
+                }
+            }
+            // What identifies one of several follows the pair.
+            if !matches!(&self.next, Some(key) if key.starts_with(&wanted)) {
+                return Ok(Some(format!(
+                    "edge type '{edge_type}': {node} -> {target}: {why}"
+                )));
+            }
+        }
+        Ok(None)
+    }
+
     /// Read up to the next record of a defined type: what it breaks, or
     /// `None` when it fits or there is no more.
     fn advance(&mut self) -> Result<Option<String>, RestoreError> {

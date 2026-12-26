@@ -612,29 +612,9 @@ impl Fold<'_> {
             // One budget per step, before anything is read: the definitions
             // it reads, then what it stages and the scratch it grows.
             let step_budget = std::sync::Arc::new(QueryBudget::new(self.page_bytes));
-            let next = store
-                .definitions_with_part(|p| p.state != PartState::Proposed, &step_budget)?
-                .into_iter()
-                .find_map(|def| {
-                    let part = *def
-                        .selection
-                        .iter()
-                        .find(|p| p.state != PartState::Proposed)?;
-                    Some((def, part))
-                });
-            let Some((def, part)) = next else {
+            let Some((def, part)) = concluded_part(&store, &step_budget)? else {
                 return Ok(dropped);
             };
-            // Read without its vector and text configurations, and written
-            // back below: only a label lookup or a B-tree index, which have
-            // none, keeps parts.
-            if !matches!(def.index_type, IndexType::Labels | IndexType::BTree) {
-                return Err(StoreError::Invariant(format!(
-                    "index {} of kind {:?} keeps parts of a label's implication change",
-                    def.id, def.index_type
-                ))
-                .into());
-            }
             let Some(version) = store.definition_version_as(&def)? else {
                 continue;
             };
@@ -682,18 +662,9 @@ impl Fold<'_> {
                 drop(txn);
                 drop(committing);
                 // The definition's write may be above several commits in
-                // flight, any other only shows that the view is held. Nothing
-                // in flight below either: another writer won, or the leader
-                // changed.
-                let waited = match view {
-                    Some(view) if refused_for_a_write => {
-                        await_landed(self.engine, view.max(version), scan, None, self.stop)?
-                    }
-                    _ => false,
-                };
-                if !waited {
-                    pace.conflicted()?;
-                }
+                // flight, any other only shows that the view is held.
+                let below = view.filter(|_| refused_for_a_write);
+                self.await_refusing(below.map(|view| view.max(version)), scan, &mut pace)?;
                 continue;
             }
             pace.committed();
@@ -714,6 +685,22 @@ impl Fold<'_> {
         }
     }
 
+    /// Wait for the commits in flight below `below` that refused a step
+    /// reading `scan`. With none, another writer won or the leader changed,
+    /// which `pace` counts.
+    fn await_refusing(
+        &self,
+        below: Option<u64>,
+        scan: NodeScan<'_>,
+        pace: &mut PagePace,
+    ) -> Result<(), BackfillError> {
+        let waited = match below {
+            Some(below) => await_landed(self.engine, below, scan, None, self.stop)?,
+            None => false,
+        };
+        if waited { Ok(()) } else { pace.conflicted() }
+    }
+
     /// The transaction of one step, reading `scan`.
     fn begin(&self, scan: NodeScan<'_>) -> Transaction<'_> {
         let Some(oracle) = self.oracle else {
@@ -721,6 +708,34 @@ impl Fold<'_> {
         };
         Transaction::begin_for_scan(self.engine, Some(oracle), oracle.next(), scan)
     }
+}
+
+/// An index with a part of a change to its label that is concluded, and that
+/// part; `None` when there is no such part. The definition comes without its
+/// vector and text configurations and is written back by the step: only a
+/// label lookup or a B-tree index, which have none, keeps parts.
+fn concluded_part(
+    store: &LocalIndexStore<'_>,
+    budget: &QueryBudget,
+) -> Result<Option<(IndexDefinition, SelectionPart)>, BackfillError> {
+    let concluded = |p: &SelectionPart| p.state != PartState::Proposed;
+    let next = store
+        .definitions_with_part(concluded, budget)?
+        .into_iter()
+        .find_map(|def| {
+            let part = *def.selection.iter().find(|p| concluded(p))?;
+            Some((def, part))
+        });
+    if let Some((def, _)) = &next
+        && !matches!(def.index_type, IndexType::Labels | IndexType::BTree)
+    {
+        return Err(StoreError::Invariant(format!(
+            "index {} of kind {:?} keeps parts of a label's implication change",
+            def.id, def.index_type
+        ))
+        .into());
+    }
+    Ok(next)
 }
 
 /// Whether the entries of the concluded `part` are members of the index:
