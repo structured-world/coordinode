@@ -126,6 +126,18 @@ pub struct Checked {
 }
 
 impl Checked {
+    /// Sends the read to the member named, with what of its fence travels.
+    fn read_route(&self) -> impl Fn(u64) -> Admission + Send + use<> {
+        let (preference, readiness) = (self.read_preference, self.read_concern.readiness);
+        move |to| {
+            Admission::ForwardRead(ReadForward {
+                to,
+                preference,
+                readiness,
+            })
+        }
+    }
+
     /// Whether the statement writes, as its plan says before it runs.
     pub fn writes(&self) -> bool {
         self.writes
@@ -554,6 +566,74 @@ impl Admitter {
         Ok(())
     }
 
+    /// Bring the member's log as far as the statement's read preference and
+    /// concern ask, within `waited`. Answers where the statement goes instead
+    /// when this member cannot serve it and another may; `None` when it goes
+    /// on here.
+    async fn apply_or_route(
+        &self,
+        node: &RaftNode,
+        fence: &mut coordinode_raft::read_fence::ReadFence,
+        checked: &Checked,
+        waited: Option<WaitEnd>,
+        already_forwarded: bool,
+    ) -> Result<Option<Admission>, DatabaseError> {
+        // Proving authority for a linearizable read waits on the group, and
+        // then for the log applied through its read point: both only as the
+        // read allows, with no shorter bound of the fence's own. The fixed
+        // end, not a duration: what the proof spends comes out of the same
+        // budget.
+        let apply_until = waited.map(|w| w.at);
+        loop {
+            let applied = within_deadline_and_cancel(
+                checked.deadline,
+                checked.cancel.as_ref(),
+                fence.apply(
+                    checked.read_preference,
+                    fence_concern(checked.read_concern.level),
+                    None,
+                    apply_until,
+                ),
+            )
+            .await?;
+            let refused = match applied {
+                Ok(()) => return Ok(None),
+                Err(refused) => refused,
+            };
+            if let ReadFenceError::NotReady { waited: spent, .. } = refused {
+                if let Some(to) = unready_route(node, fence, checked, already_forwarded) {
+                    return Ok(Some(checked.read_route()(to)));
+                }
+                self.refuse_time_no_wait_brings(checked)?;
+                match waited {
+                    Some(waited) if waited.passed_deadline() => {
+                        return Err(DatabaseError::Budget(BudgetStop::Deadline));
+                    }
+                    // Refused with nothing waited for: a snapshot is being
+                    // installed. No view is settled from before it is told
+                    // until after it is over, so one settled now says it is
+                    // over already, and one settled later wakes this wait:
+                    // either way the fence looks again.
+                    Some(waited) if waited.cut && !spent => {
+                        self.await_closed_bound(
+                            fence,
+                            Some(waited),
+                            checked.cancel.as_ref(),
+                            checked.read_concern.after_ts,
+                        )
+                        .await?;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            // A leader handing its lead over still names itself: the read is
+            // refused for the caller to retry, never sent back here.
+            let elsewhere = node.current_leader().filter(|l| *l != node.node_id());
+            return fence_refusal(refused, elsewhere, already_forwarded).map(Some);
+        }
+    }
+
     /// Fence a checked statement: the read preference and concern, then the
     /// causal position. A statement that needs the leader, on a member that
     /// knows who leads, is named for it unless it was routed once already.
@@ -596,70 +676,15 @@ impl Admitter {
             }
         }
         let mut fence = self.read_fence(node)?;
-        // Proving authority for a linearizable read waits on the group, and
-        // then for the log applied through its read point: both only as the
-        // read allows, with no shorter bound of the fence's own. The fixed
-        // end, not a duration: what the proof spends comes out of the same
-        // budget.
-        let apply_until = waited.map(|w| w.at);
-        let (preference, readiness) = (checked.read_preference, checked.read_concern.readiness);
-        let send_to = |to| {
-            Ok(Admission::ForwardRead(ReadForward {
-                to,
-                preference,
-                readiness,
-            }))
-        };
         #[cfg(feature = "stage-timing")]
         let applying = std::time::Instant::now();
-        loop {
-            let applied = within_deadline_and_cancel(
-                checked.deadline,
-                checked.cancel.as_ref(),
-                fence.apply(
-                    checked.read_preference,
-                    fence_concern(checked.read_concern.level),
-                    None,
-                    apply_until,
-                ),
-            )
-            .await?;
-            let refused = match applied {
-                Ok(()) => break,
-                Err(refused) => refused,
-            };
-            if let ReadFenceError::NotReady { waited: spent, .. } = refused {
-                if let Some(to) = unready_route(node, &fence, &checked, already_forwarded) {
-                    return send_to(to);
-                }
-                self.refuse_time_no_wait_brings(&checked)?;
-                match waited {
-                    Some(waited) if waited.passed_deadline() => {
-                        return Err(DatabaseError::Budget(BudgetStop::Deadline));
-                    }
-                    // Refused with nothing waited for: a snapshot is being
-                    // installed. No view is settled from before it is told
-                    // until after it is over, so one settled now says it is
-                    // over already, and one settled later wakes this wait:
-                    // either way the fence looks again.
-                    Some(waited) if waited.cut && !spent => {
-                        self.await_closed_bound(
-                            &mut fence,
-                            Some(waited),
-                            checked.cancel.as_ref(),
-                            checked.read_concern.after_ts,
-                        )
-                        .await?;
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            // A leader handing its lead over still names itself: the read is
-            // refused for the caller to retry, never sent back here.
-            let elsewhere = node.current_leader().filter(|l| *l != node.node_id());
-            return fence_refusal(refused, elsewhere, already_forwarded);
+        if let Some(settled) = self
+            .apply_or_route(node, &mut fence, &checked, waited, already_forwarded)
+            .await?
+        {
+            return Ok(settled);
         }
+        let send_to = checked.read_route();
         #[cfg(feature = "stage-timing")]
         coordinode_storage::stage_timing::record("admit.apply", applying);
         // A member whose log has carried no closed bound yet proves nothing
@@ -673,9 +698,7 @@ impl Admitter {
             if let Some(to) = unready_route(node, &fence, &checked, already_forwarded) {
                 match fence.await_closed_bound(None).await {
                     Ok(()) => {}
-                    Err(ReadFenceError::NotReady { .. }) => {
-                        return send_to(to);
-                    }
+                    Err(ReadFenceError::NotReady { .. }) => return Ok(send_to(to)),
                     Err(e) => return Err(fence_error(e)),
                 }
             } else {
@@ -702,7 +725,7 @@ impl Admitter {
             && !self.database()?.read().answers_time_now(at)
         {
             if let Some(to) = unready_route(node, &fence, &checked, already_forwarded) {
-                return send_to(to);
+                return Ok(send_to(to));
             }
             self.await_named_time(at, waited, checked.cancel.as_ref())
                 .await?;
@@ -741,10 +764,10 @@ impl Admitter {
                                 .complete_through()
                                 .is_none_or(|through| through < bound) =>
                     {
-                        return send_to(to);
+                        return Ok(send_to(to));
                     }
                     Ok(bound) => read_concern.after_ts = bound,
-                    Err(ReadFenceError::NotReady { .. }) => return send_to(to),
+                    Err(ReadFenceError::NotReady { .. }) => return Ok(send_to(to)),
                     Err(e) => return Err(fence_error(e)),
                 }
             } else {

@@ -1321,6 +1321,36 @@ where
     })
 }
 
+/// Fill the empty `page` with the next postings of `label` in `generation`
+/// after `after`, [`MERGE_PAGE`] at most. A full page answers its last node:
+/// the range may hold more past it.
+fn read_label_page<E>(
+    txn: &Transaction,
+    generation: GenerationId,
+    (shard, label): (u16, LabelId),
+    after: Option<NodeId>,
+    budget: &coordinode_core::budget::QueryBudget,
+    page: &mut Vec<NodeId>,
+) -> Result<Option<NodeId>, E>
+where
+    E: From<coordinode_storage::error::StorageError> + From<coordinode_core::budget::BudgetStop>,
+{
+    use core::ops::ControlFlow;
+    read_label_range::<E>(txn, generation, shard, label, after, budget, |node| {
+        page.push(node);
+        Ok(if page.len() == MERGE_PAGE {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        })
+    })?;
+    Ok(if page.len() == MERGE_PAGE {
+        page.last().copied()
+    } else {
+        None
+    })
+}
+
 /// `staged`, a rewrite of the definition `read` that changes only its
 /// parts, written over `standing` when `standing` is `read` moved on by the
 /// index's own executors alone ([`IndexDefinition::is_upkeep_of`]): in the
@@ -2162,7 +2192,6 @@ impl IndexStore for LocalIndexStore<'_> {
         E: From<coordinode_storage::error::StorageError>
             + From<coordinode_core::budget::BudgetStop>,
     {
-        use core::ops::ControlFlow;
         let scopes = def.eligible_scopes(label, interpretation);
         if let [generation] = scopes.as_slice() {
             return read_label_range(txn, *generation, shard, label, after, budget, |node| {
@@ -2187,18 +2216,15 @@ impl IndexStore for LocalIndexStore<'_> {
                 if at == 1 {
                     between_label_scopes();
                 }
-                let page = &mut pages[at];
-                read_label_range::<E>(txn, generation, shard, label, cursor, budget, |node| {
-                    page.push(node);
-                    Ok(if page.len() == MERGE_PAGE {
-                        ControlFlow::Break(())
-                    } else {
-                        ControlFlow::Continue(())
-                    })
-                })?;
-                if page.len() == MERGE_PAGE
-                    && let Some(&last) = page.last()
-                {
+                let full = read_label_page::<E>(
+                    txn,
+                    generation,
+                    (shard, label),
+                    cursor,
+                    budget,
+                    &mut pages[at],
+                )?;
+                if let Some(last) = full {
                     frontier = Some(frontier.map_or(last, |f| f.min(last)));
                 }
             }

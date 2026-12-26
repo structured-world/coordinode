@@ -1272,6 +1272,34 @@ impl Deployment {
         Self::finish_open_with(config, seqno, gc_watermark, oracle, journal_config, None)
     }
 
+    /// The closed bound the deployment's records hold, `0` for none: the
+    /// ledger's stored end goes to `closure_held`, and nothing the open or its
+    /// maintenance collects goes past the bound.
+    fn restore_closed_bound(
+        records: &lsm_tree::AnyTree,
+        seqno: lsm_tree::SeqNo,
+        closure_held: &AtomicU64,
+        gc_controller: &crate::engine::coordinator::GcWatermarkController,
+    ) -> StorageResult<u64> {
+        use crate::engine::closure_ledger::{ClosureLedger, HEAD_KEY};
+        let head = records
+            .get(HEAD_KEY, seqno)
+            .map_err(|e| StorageError::Io(format!("schema get closed bound: {e}")))?;
+        let Some(head) = head else {
+            return Ok(0);
+        };
+        closure_held.store(
+            ClosureLedger::stored_held(&head)?,
+            std::sync::atomic::Ordering::Release,
+        );
+        // A capture of the store reads at its closed bound.
+        let below = ClosureLedger::stored_below(&head)?;
+        if below > 0 {
+            gc_controller.hold_closed_bound(below);
+        }
+        Ok(below)
+    }
+
     fn finish_open_with(
         config: &StorageConfig,
         seqno: lsm_tree::SharedSequenceNumberGenerator,
@@ -1419,26 +1447,12 @@ impl Deployment {
         }
         .settle()?;
         let deployment_verified = settled.verified;
-        let closed_below = {
-            let head = deployment_tree
-                .get(crate::engine::closure_ledger::HEAD_KEY, seqno.get())
-                .map_err(|e| StorageError::Io(format!("schema get closed bound: {e}")))?;
-            if let Some(head) = head {
-                closure_held.store(
-                    crate::engine::closure_ledger::ClosureLedger::stored_held(&head)?,
-                    std::sync::atomic::Ordering::Release,
-                );
-                // A capture of the store reads at its closed bound: nothing
-                // the open or its maintenance collects goes past it.
-                let below = crate::engine::closure_ledger::ClosureLedger::stored_below(&head)?;
-                if below > 0 {
-                    gc_controller.hold_closed_bound(below);
-                }
-                below
-            } else {
-                0
-            }
-        };
+        let closed_below = Self::restore_closed_bound(
+            &deployment_tree,
+            seqno.get(),
+            &closure_held,
+            &gc_controller,
+        )?;
 
         // Intents live as files of the data directory itself: a store whose
         // directory is not one on disk (a memory filesystem) keeps none.
