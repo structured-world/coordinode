@@ -2225,6 +2225,33 @@ fn a_changed_vector_is_held_to_the_indexes_the_type_implies() {
     assert_served_by_the_graph(&mut db, &["task", "thing"]);
 }
 
+/// The statement was refused for vectors of two and of three dimensions meant
+/// for the index on `:Thing(emb)`, whichever of them came first.
+fn assert_two_and_three_differ<T: std::fmt::Debug>(
+    answered: Result<T, coordinode_embed::DatabaseError>,
+    what: &str,
+) {
+    use coordinode_vector::hnsw::VectorDomainError::DimensionMismatch;
+    match answered {
+        Err(coordinode_embed::DatabaseError::VectorRefused {
+            label,
+            property,
+            error: DimensionMismatch { left, right },
+            ..
+        }) => assert_eq!(
+            (
+                label.as_str(),
+                property.as_str(),
+                left.min(right),
+                left.max(right)
+            ),
+            ("Thing", "emb", 2, 3),
+            "{what}"
+        ),
+        other => panic!("{what}: {other:?}"),
+    }
+}
+
 /// The first vectors of an index that declares no dimension agree with one
 /// another whichever way their nodes carry its label: tasks that would come
 /// to carry it by a change being proved, and once that is in force, a task
@@ -2269,7 +2296,7 @@ fn the_first_vectors_share_one_dimension_through_an_implication() {
             assert!(std::time::Instant::now() < deadline, "never prepared");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert_vector_refused(run(two), "under the change");
+        assert_two_and_three_differ(run(two), "under the change");
         go.send(()).expect("the certification is held");
         altering.join().expect("the ALTER thread")
     });
@@ -2284,7 +2311,7 @@ fn the_first_vectors_share_one_dimension_through_an_implication() {
         db.execute_in_transaction(tx, statement, None)
             .unwrap_or_else(|e| panic!("{statement}: the commit judges: {e}"));
     }
-    assert_vector_refused(db.commit_transaction(tx).map(|_| ()), "in force");
+    assert_two_and_three_differ(db.commit_transaction(tx).map(|_| ()), "in force");
     assert_eq!(count(&mut db, "MATCH (n) RETURN n"), 0, "nothing landed");
 
     for statement in [
