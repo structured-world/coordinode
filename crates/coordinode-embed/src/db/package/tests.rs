@@ -1838,12 +1838,13 @@ fn a_resumed_executor_of_a_cancelled_change_changes_nothing() {
 }
 
 /// The schema of label `name` as the catalog holds it.
+#[track_caller]
 fn user_named(db: &Database, name: &str) -> LabelSchema {
     db.label_schemas()
         .expect("schemas")
         .into_iter()
         .find(|s| s.name == name)
-        .expect("declared")
+        .unwrap_or_else(|| panic!("the catalog lists no {name}"))
 }
 
 /// A publication under a client operation takes effect once: retrying it
@@ -2065,9 +2066,31 @@ fn a_sibling_put_in_force_beside_a_definition_does_not_refuse_it() {
             Vec::new(),
         )
         .unwrap_or_else(|_| panic!("the definition is not admitted"));
-    if let Err(refused) = db.finish_publication(txn, staged) {
-        panic!("the first attempt was refused: {refused:?}");
-    }
+    // Another commit in flight below the definition's own, as the fold of
+    // Task's change may be: the definition commits beside it, and the views
+    // stay below both until it ends.
+    let (held_at, in_flight) = db
+        .engine()
+        .pending_commits()
+        .admit_allocated(|| db.oracle.next().as_raw(), Vec::new(), Vec::new(), None)
+        .expect("hold a commit in flight");
+    let published = db
+        .finish_publication(txn, staged)
+        .unwrap_or_else(|refused| panic!("the first attempt was refused: {refused:?}"));
+    let defined_at = published.report.in_force_ts.expect("committed");
+    assert!(defined_at > held_at, "{defined_at} above {held_at}");
+    let in_view = published.in_view.as_ref().expect("a commit to view");
+    assert!(!in_view.is_met(), "a view holds what is above the commit");
+    let listed: Vec<_> = db
+        .label_schemas()
+        .expect("schemas")
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(listed, ["Task", "Thing"], "the view below the definition");
+    drop(in_flight);
+    let readiness = db.await_schema(&published.report, WAIT).expect("await");
+    assert!(readiness.all_ready(), "{readiness:?}");
 
     assert_eq!(user_named(&db, "Task").implies(), ["Thing"]);
     assert_eq!(user_named(&db, "Errand").implies(), ["Thing"]);
