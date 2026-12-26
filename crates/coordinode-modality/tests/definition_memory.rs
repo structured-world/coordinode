@@ -8,9 +8,10 @@
 use coordinode_core::budget::{BudgetStop, QueryBudget};
 use coordinode_core::schema::definition::{LabelSchema, PropertyDef, PropertyType};
 use coordinode_core::txn::timestamp::TimestampOracle;
+use coordinode_core::txn::write_concern::WriteConcern;
 use coordinode_modality::{LocalSchemaStore, SchemaStore as _, StoreError};
-use coordinode_storage::engine::transaction::Transaction;
-use coordinode_test_fixtures::alloc_peak::peak_of;
+use coordinode_storage::engine::transaction::{CommitContext, Transaction};
+use coordinode_test_fixtures::alloc_peak::{peak_and_kept_of, peak_of};
 
 #[global_allocator]
 static ALLOCATOR: tracking_allocator::Allocator<std::alloc::System> =
@@ -89,5 +90,65 @@ fn the_names_an_ancestor_implies_are_paid_for_before_they_are_read() {
         peak <= LIMIT + AROUND,
         "{peak} bytes held within a limit of {LIMIT}"
     );
+    assert_eq!(budget.memory_used(), 0, "all of it is given back");
+}
+
+/// What the commit depends on after the check is paid for as long as the
+/// transaction holds it: a label is one condition whether it has a definition
+/// or not, so a type published alone can bring any number of them.
+/// Bug prevented: the search gave its memory back while the transaction kept
+/// the name of every label it reached, outside the limit of the restore.
+#[test]
+fn what_the_commit_rests_on_is_paid_for_until_it_is_over() {
+    const NAMES: usize = 4_000;
+    let fx = coordinode_test_fixtures::engine_for_logic();
+    let oracle = TimestampOracle::new();
+    let store = LocalSchemaStore::new(&fx.engine);
+    // None of them has a definition.
+    let names = (0..NAMES).map(|n| format!("L{n}")).collect();
+    store.save_label(&of("Story", names)).unwrap();
+    let budget = QueryBudget::new(64 << 20);
+    let task = of("Task", vec!["Story".into()]);
+
+    // Given up after the check, as a refused batch is.
+    let mut txn = Transaction::begin(&fx.engine, Some(&oracle), oracle.next());
+    store.publish_candidate_txn(&mut txn, &task).unwrap();
+    let stated = budget.empty_charge();
+    let (found, _, kept) =
+        peak_and_kept_of(|| store.published_implication_cycle_txn(&mut txn, &budget));
+    assert_eq!(found.unwrap(), None);
+    assert!(kept > NAMES * 8, "{kept} bytes hold no condition per label");
+    // Once in the transaction, once more in the table of attempts in flight
+    // while it commits.
+    let paid = budget.memory_used();
+    assert!(
+        2 * kept as u64 <= paid,
+        "{kept} bytes kept by the transaction, {paid} paid for"
+    );
+    drop(txn);
+    drop(stated);
+    assert_eq!(budget.memory_used(), 0, "all of it is given back");
+
+    // Committed: what the check stated ends with the transaction.
+    let mut txn = Transaction::begin(&fx.engine, Some(&oracle), oracle.next());
+    store.publish_candidate_txn(&mut txn, &task).unwrap();
+    let stated = budget.empty_charge();
+    let (committed, _, left) = peak_and_kept_of(|| {
+        let found = store.published_implication_cycle_txn(&mut txn, &budget);
+        assert_eq!(found.unwrap(), None);
+        let committed = txn.commit(&CommitContext {
+            write_concern: &WriteConcern::majority(),
+            pipeline: None,
+            id_gen: None,
+        });
+        drop(txn);
+        committed.map(drop)
+    });
+    committed.unwrap();
+    assert!(
+        left < kept / 2,
+        "{left} bytes outlive the commit, the conditions took {kept}"
+    );
+    drop(stated);
     assert_eq!(budget.memory_used(), 0, "all of it is given back");
 }
