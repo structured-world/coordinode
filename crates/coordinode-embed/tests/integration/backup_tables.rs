@@ -597,6 +597,37 @@ fn a_tree_left_after_a_committed_drop_is_removed_at_the_next_open() {
     }
 }
 
+/// The tree a replacement cut short left beside a table goes with the next
+/// drop of the table that commits, without an open in between: a store that
+/// removes nothing when it opens has no other way to be rid of it. A drop
+/// rolled back removes neither tree, and another table's stays throughout.
+#[test]
+fn a_committed_drop_takes_what_an_earlier_replacement_left() {
+    // The ids of replacements, under identities no label here has.
+    const LEFT: &str = "Trade@4000000000";
+    const OTHERS: &str = "Trades@4000000000";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = journal_less(dir.path());
+    let held = |id| db.engine().columnar_table_tree(id).is_some();
+    let create =
+        |name| format!("CREATE TABLE {name} (id BIGINT PRIMARY KEY, qty INT) STORAGE COLUMNAR");
+    run(&db, &create("Trade")).expect("create");
+    run(&db, &create("Trades")).expect("create");
+    for id in [LEFT, OTHERS] {
+        db.engine().create_columnar_table(id).expect("tree");
+    }
+
+    let txn = db.begin_transaction().expect("begin");
+    db.execute_in_transaction(txn, "DROP TABLE Trade", None)
+        .expect("drop");
+    db.rollback_transaction(txn).expect("rollback");
+    assert_eq!(["Trade", LEFT, OTHERS].map(held), [true; 3], "rolled back");
+
+    run(&db, "DROP TABLE Trade").expect("drop");
+    assert_eq!(["Trade", LEFT].map(held), [false; 2], "committed");
+    assert_eq!(["Trades", OTHERS].map(held), [true; 2], "another table");
+}
+
 /// Copy the files under `from` to `to`.
 fn copy_files(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).expect("directory");
