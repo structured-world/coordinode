@@ -986,7 +986,7 @@ fn a_published_cycle_is_told_from_what_the_attempt_sees_and_rests_on_it() {
             store.publish_candidate_txn(&mut txn, thing).expect("stage");
         }
         let found = store
-            .published_implication_cycle_txn(&mut txn, &budget)
+            .published_implication_cycle_txn(&mut txn, &budget, &mut budget.empty_charge())
             .expect("check");
         found.map(|cycle| match cycle {
             LabelDeclarationError::ImpliesItself { label, path } => (label, path),
@@ -1030,7 +1030,7 @@ fn a_published_cycle_is_told_from_what_the_attempt_sees_and_rests_on_it() {
         let mut txn = identity_txn(&fx.engine, &oracle);
         store.publish_candidate_txn(&mut txn, &task).expect("stage");
         let found = store
-            .published_implication_cycle_txn(&mut txn, &budget)
+            .published_implication_cycle_txn(&mut txn, &budget, &mut budget.empty_charge())
             .expect("check");
         assert_eq!(found, None, "{name}");
         store.save_label(&declared).expect("declared meanwhile");

@@ -44,7 +44,11 @@ fn checked_over(thing: &LabelSchema, limit: u64) -> (Result<bool, StoreError>, u
     store
         .publish_candidate_txn(&mut txn, &of("Task", vec!["Story".into()]))
         .unwrap();
-    let (found, peak) = peak_of(|| store.published_implication_cycle_txn(&mut txn, &budget));
+    let mut stated = budget.empty_charge();
+    let (found, peak) =
+        peak_of(|| store.published_implication_cycle_txn(&mut txn, &budget, &mut stated));
+    drop(txn);
+    drop(stated);
     (found.map(|cycle| cycle.is_some()), peak, budget)
 }
 
@@ -113,9 +117,9 @@ fn what_the_commit_rests_on_is_paid_for_until_it_is_over() {
     // Given up after the check, as a refused batch is.
     let mut txn = Transaction::begin(&fx.engine, Some(&oracle), oracle.next());
     store.publish_candidate_txn(&mut txn, &task).unwrap();
-    let stated = budget.empty_charge();
+    let mut stated = budget.empty_charge();
     let (found, _, kept) =
-        peak_and_kept_of(|| store.published_implication_cycle_txn(&mut txn, &budget));
+        peak_and_kept_of(|| store.published_implication_cycle_txn(&mut txn, &budget, &mut stated));
     assert_eq!(found.unwrap(), None);
     assert!(kept > NAMES * 8, "{kept} bytes hold no condition per label");
     // Once in the transaction, once more in the table of attempts in flight
@@ -132,9 +136,9 @@ fn what_the_commit_rests_on_is_paid_for_until_it_is_over() {
     // Committed: what the check stated ends with the transaction.
     let mut txn = Transaction::begin(&fx.engine, Some(&oracle), oracle.next());
     store.publish_candidate_txn(&mut txn, &task).unwrap();
-    let stated = budget.empty_charge();
+    let mut stated = budget.empty_charge();
     let (committed, _, left) = peak_and_kept_of(|| {
-        let found = store.published_implication_cycle_txn(&mut txn, &budget);
+        let found = store.published_implication_cycle_txn(&mut txn, &budget, &mut stated);
         assert_eq!(found.unwrap(), None);
         let committed = txn.commit(&CommitContext {
             write_concern: &WriteConcern::majority(),

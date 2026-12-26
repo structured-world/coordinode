@@ -1462,9 +1462,8 @@ type and every version of a temporal node under its own discriminator or
   error names, then run the restore again with the same input.
 - **A `json` or `binary` dump brings its schema.** Node types, edge types and
   indexes are those of the moment the data was read at, and are declared in the
-  target with it. A target that already
-  declares one of them differently, or already stores edges that an edge type of
-  the dump does not fit, is refused before anything is written. A
+  target with it. A target that already stores edges an edge type of the dump
+  does not fit is refused before anything is written. A
   `cypher` dump is portable OpenCypher and holds nodes and edges only: declare
   its types and indexes in the target (`CREATE NODE TYPE ...`,
   `CREATE EDGE TYPE ...`, `CREATE INDEX ...`) before restoring it.

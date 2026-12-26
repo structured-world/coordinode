@@ -211,7 +211,8 @@ pub(crate) struct RestoreTarget<'a> {
     pub(crate) engine: &'a StorageEngine,
     /// Pays for what the check of a binary dump keeps of its catalog, for the
     /// implications a label takes along to another identity, and for the
-    /// search of a batch's types for a cycle of them.
+    /// search of a batch's types for a cycle of them, with the labels the
+    /// batch then depends on until it is committed.
     pub(crate) budget: &'a Arc<QueryBudget>,
     /// The clock the transactions a restore stages its writes in read at.
     pub(crate) oracle: &'a TimestampOracle,
@@ -704,13 +705,14 @@ impl<'t, 'a> Load<'t, 'a> {
         self.confirmed.clear();
         // Let go once the batch is committed.
         let _moved = self.moved.take();
+        let mut depended = self.target.budget.empty_charge();
         let Some(mut txn) = self.staged.take() else {
             return Ok(());
         };
         // Definitions each at one with those next to it can close a cycle
         // with one the target came to have, which the commit does not walk.
         let cycle = LocalSchemaStore::new(self.target.engine)
-            .published_implication_cycle_txn(&mut txn, self.target.budget)
+            .published_implication_cycle_txn(&mut txn, self.target.budget, &mut depended)
             .map_err(catalog_error)?;
         if let Some(cycle) = cycle {
             return Err(RestoreError::implication_cycle(&cycle));

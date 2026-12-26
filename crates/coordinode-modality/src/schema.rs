@@ -19,10 +19,10 @@
 //! the caller already holds the appropriate write authority (leader,
 //! valid revision number, …).
 
-use coordinode_core::budget::QueryBudget;
+use coordinode_core::budget::{MemoryCharge, QueryBudget};
 use coordinode_core::schema::definition::{
-    EdgeTypeSchema, LabelSchema, decode_label_binding_history_commit, encode_constraint_name_key,
-    encode_edge_type_current_revision_key, encode_edge_type_schema_key,
+    EdgeTypeSchema, ImplicationOutcomes, LabelSchema, decode_label_binding_history_commit,
+    encode_constraint_name_key, encode_edge_type_current_revision_key, encode_edge_type_schema_key,
     encode_label_binding_history_prefix, encode_label_current_revision_key,
     encode_label_schema_key,
 };
@@ -32,6 +32,7 @@ use coordinode_core::schema::label_id::{
 };
 use coordinode_core::schema::labels::{LabelDeclarationError, implication_cycle};
 use coordinode_core::schema::names::GraphNameKind;
+use coordinode_core::txn::invariant::{Claim, ClaimPredicate, ClaimScope, ClaimSet};
 use coordinode_storage::engine::batch::WriteBatch;
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::partition::Partition;
@@ -966,7 +967,8 @@ impl<'a> LocalSchemaStore<'a> {
     /// of the commit: one changed past the view, or beside the commit,
     /// refuses it. Asked once everything is staged, for a publication not
     /// declared through DDL, which asks it of each declaration. `budget` pays
-    /// for the search.
+    /// for the search. The dependences outlive it with `txn`: `stated`, a
+    /// charge on the same budget, pays for them, and is let go once `txn` is.
     ///
     /// # Errors
     ///
@@ -976,8 +978,8 @@ impl<'a> LocalSchemaStore<'a> {
         &self,
         txn: &mut Transaction,
         budget: &QueryBudget,
+        stated: &mut MemoryCharge<'_>,
     ) -> StoreResult<Option<LabelDeclarationError>> {
-        use coordinode_core::txn::invariant::{ClaimPredicate, ClaimScope};
         let mut held = budget.empty_charge();
         let mut published: Vec<String> = Vec::new();
         for claim in txn.claims().claims() {
@@ -992,9 +994,10 @@ impl<'a> LocalSchemaStore<'a> {
         // What the answer in hand holds: the one before it is let go by the
         // time the next is asked for.
         let mut read = budget.empty_charge();
+        let mut dependences = PaidDependences::new(txn, stated);
         implication_cycle(published.iter().map(String::as_str), budget, move |name| {
             read.shrink(read.bytes());
-            implication_outcomes_txn(txn, name, &mut read)
+            implication_outcomes_txn(txn, name, &mut read, &mut dependences)
         })
     }
 
@@ -1050,7 +1053,6 @@ fn decode_edge_type_body(name: &str, revision: u64, body: &[u8]) -> StoreResult<
 
 /// State that `txn` makes `revision` the schema of `label` (`0` removes it).
 fn claim_activation(txn: &mut Transaction, label: &str, revision: u64) {
-    use coordinode_core::txn::invariant::{Claim, ClaimPredicate};
     let generation = txn.schema_generation();
     let scope = txn.label_schema_scope(label);
     txn.claim(Claim::new(
@@ -1064,7 +1066,6 @@ fn claim_activation(txn: &mut Transaction, label: &str, revision: u64) {
 /// answering for the stored nodes: its commit holds it to the labels it
 /// implies and to the types implying it alone.
 fn claim_publication(txn: &mut Transaction, label: &str, revision: u64) {
-    use coordinode_core::txn::invariant::{Claim, ClaimPredicate};
     let claim = Claim::new(
         txn.label_schema_scope(label),
         ClaimPredicate::CandidatePublished { revision },
@@ -1122,14 +1123,22 @@ fn binding_at_key(
     })?
 }
 
-/// Where the definition of label `name` that `txn` sees is stored, its
-/// revision, and whether the attempt staged the binding naming it itself;
-/// `None` when the label has no definition. The attempt's commit depends on
-/// what it read from the store.
-fn declared_body_txn(
-    txn: &mut Transaction,
-    name: &str,
-) -> StoreResult<Option<(Vec<u8>, u64, bool)>> {
+/// The definition of a label as a transaction sees it, before its body is
+/// read.
+struct DeclaredLabel {
+    /// Where the body is stored and its revision; `None` without a
+    /// definition.
+    body: Option<(Vec<u8>, u64)>,
+    /// Whether the attempt staged the binding naming it itself.
+    own_pointer: bool,
+    /// The revision the attempt read from the store, `0` for no definition,
+    /// which its commit depends on; `None` for what it staged itself. The
+    /// reader states it.
+    depends_on: Option<u64>,
+}
+
+/// Find the definition of label `name` that `txn` sees.
+fn declared_label_txn(txn: &mut Transaction, name: &str) -> StoreResult<DeclaredLabel> {
     let pointer_key = encode_label_current_revision_key(name);
     // A schema this attempt staged itself is covered by its own
     // activation; one it read from the store is what its writes are
@@ -1140,16 +1149,85 @@ fn declared_body_txn(
     let binding = binding_at_key(txn, name, &pointer_key)?;
     let revision = binding.map_or(0, |b| b.declared_revision());
     let Some(binding) = binding.filter(|_| revision != 0) else {
-        if !own_pointer {
-            txn.note_label_schema_read(name, 0);
-        }
-        return Ok(None);
+        return Ok(DeclaredLabel {
+            body: None,
+            own_pointer,
+            depends_on: (!own_pointer).then_some(0),
+        });
     };
     let schema_key = encode_label_schema_key(binding.id, revision);
-    if !own_pointer && txn.buffered(Partition::Schema, &schema_key).is_none() {
-        txn.note_label_schema_read(name, revision);
+    let stored = !own_pointer && txn.buffered(Partition::Schema, &schema_key).is_none();
+    Ok(DeclaredLabel {
+        body: Some((schema_key, revision)),
+        own_pointer,
+        depends_on: stored.then_some(revision),
+    })
+}
+
+/// The dependences on label definitions a transaction known to write takes
+/// on, stated as conditions of its commit at once: kept as reads, each would
+/// be copied into them there. `charge` pays for each before it is stated,
+/// twice over: while the transaction commits, the table of attempts in
+/// flight holds a copy of its conditions. Until then that half covers the
+/// set moving as it grows.
+struct PaidDependences<'c, 'b> {
+    charge: &'c mut MemoryCharge<'b>,
+    /// The conditions the transaction held before, not paid for here.
+    before: usize,
+    /// What `charge` holds for the room of the set, the names apart.
+    paid_room: u64,
+    /// Conditions the set has paid room for.
+    room: usize,
+}
+
+impl<'c, 'b> PaidDependences<'c, 'b> {
+    /// The transaction's own set and the table's copy of it.
+    const COPIES: u64 = 2;
+    /// The least room taken at once.
+    const FEWEST: usize = 16;
+
+    fn new(txn: &Transaction, charge: &'c mut MemoryCharge<'b>) -> Self {
+        Self {
+            charge,
+            before: txn.claims().len(),
+            paid_room: 0,
+            room: 0,
+        }
     }
-    Ok(Some((schema_key, revision, own_pointer)))
+
+    /// Have the commit of `txn` depend on `predicate` holding of the
+    /// definition of label `name`.
+    fn state(
+        &mut self,
+        txn: &mut Transaction,
+        name: &str,
+        predicate: ClaimPredicate,
+    ) -> StoreResult<()> {
+        if self.room == 0 {
+            // Doubling, so a condition is moved a bounded number of times.
+            let held = txn.claims().len();
+            let more = held.max(Self::FEWEST);
+            let whole = |claims| ClaimSet::new().room_for(claims) as u64;
+            let room = Self::COPIES * (whole(held + more) - whole(self.before));
+            self.charge.grow(room - self.paid_room)?;
+            self.paid_room = room;
+            txn.reserve_claims(more)?;
+            self.room = more;
+        }
+        let named = Self::COPIES * name.len() as u64;
+        self.charge.grow(named)?;
+        let claim = Claim::new(
+            txn.label_schema_scope(name),
+            predicate,
+            txn.schema_generation(),
+        );
+        if txn.claim(claim) {
+            self.room -= 1;
+        } else {
+            self.charge.shrink(named);
+        }
+        Ok(())
+    }
 }
 
 /// What label `name` implies as `txn` sees it, under each outcome of its
@@ -1159,9 +1237,14 @@ fn declared_body_txn(
 fn implication_outcomes_txn(
     txn: &mut Transaction,
     name: &str,
-    charge: &mut coordinode_core::budget::MemoryCharge<'_>,
-) -> StoreResult<Option<coordinode_core::schema::definition::ImplicationOutcomes>> {
-    let Some((schema_key, revision, own_pointer)) = declared_body_txn(txn, name)? else {
+    charge: &mut MemoryCharge<'_>,
+    dependences: &mut PaidDependences<'_, '_>,
+) -> StoreResult<Option<ImplicationOutcomes>> {
+    let declared = declared_label_txn(txn, name)?;
+    if let Some(revision) = declared.depends_on {
+        dependences.state(txn, name, ClaimPredicate::SchemaRead { revision })?;
+    }
+    let Some((schema_key, revision)) = declared.body else {
         return Ok(None);
     };
     let decode_error = |e: rmp_serde::decode::Error| StoreError::Decode {
@@ -1176,8 +1259,8 @@ fn implication_outcomes_txn(
     })??;
     // As for the whole definition: a write under a candidate being proved is
     // held to it as well.
-    if !own_pointer && implications.has_candidate() {
-        txn.note_label_candidate_read(name, revision);
+    if !declared.own_pointer && implications.has_candidate() {
+        dependences.state(txn, name, ClaimPredicate::CandidateAdmits { revision })?;
     }
     Ok(Some(implications))
 }
@@ -1325,7 +1408,6 @@ fn stage_implied_by(
 
 /// State that `txn` changes which types imply label `parent`.
 fn claim_implication_change(txn: &mut Transaction, parent: LabelId) {
-    use coordinode_core::txn::invariant::{Claim, ClaimPredicate};
     let claim = Claim::new(
         txn.implying_types_scope(parent),
         ClaimPredicate::ImplicationChanged,
@@ -1337,7 +1419,6 @@ fn claim_implication_change(txn: &mut Transaction, parent: LabelId) {
 /// Hold `txn` to the types implying label `parent` being those its view
 /// shows, none included.
 fn claim_implying_types_complete(txn: &mut Transaction, parent: LabelId) {
-    use coordinode_core::txn::invariant::{Claim, ClaimPredicate};
     let claim = Claim::new(
         txn.implying_types_scope(parent),
         ClaimPredicate::ImplyingTypesComplete,
@@ -1798,7 +1879,11 @@ impl SchemaStore for LocalSchemaStore<'_> {
         txn: &mut Transaction,
         name: &str,
     ) -> StoreResult<Option<LabelSchema>> {
-        let Some((schema_key, revision, own_pointer)) = declared_body_txn(txn, name)? else {
+        let declared = declared_label_txn(txn, name)?;
+        if let Some(revision) = declared.depends_on {
+            txn.note_label_schema_read(name, revision);
+        }
+        let Some((schema_key, revision)) = declared.body else {
             return Ok(None);
         };
         let Some(schema_bytes) = txn.get(Partition::Schema, &schema_key)? else {
@@ -1807,7 +1892,7 @@ impl SchemaStore for LocalSchemaStore<'_> {
         let schema = decode_label_body(name, revision, &schema_bytes)?;
         // A write under a schema whose candidate is being proved is held to
         // the candidate as well, since the proof never sees it.
-        if !own_pointer && schema.candidate().is_some() {
+        if !declared.own_pointer && schema.candidate().is_some() {
             txn.note_label_candidate_read(name, revision);
         }
         Ok(Some(schema))
@@ -2001,7 +2086,6 @@ impl SchemaStore for LocalSchemaStore<'_> {
         schema: &EdgeTypeSchema,
     ) -> StoreResult<()> {
         use coordinode_core::graph::cardinality::encode_cardinality_profile_key;
-        use coordinode_core::txn::invariant::{Claim, ClaimPredicate};
 
         let body = edge_type_body(schema)?;
         let profile_key = encode_cardinality_profile_key(&schema.name);
