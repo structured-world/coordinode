@@ -971,8 +971,9 @@ impl VectorIndexRegistry {
             .clone()
     }
 
-    /// The nodes of `shard_id` written by commits applied before this call
-    /// that the indexes may not hold yet; none when no worker maintains them.
+    /// The outstanding changes retained by the feed the indexes' worker
+    /// follows ([`IndexCoverage::delta`]), [`IndexDelta::Unknown`] included;
+    /// none when no worker maintains them.
     pub fn delta(&self, shard_id: u16) -> IndexDelta {
         match self.coverage() {
             Some(coverage) => coverage.delta(shard_id),

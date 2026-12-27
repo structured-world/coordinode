@@ -1,11 +1,12 @@
-//! Which committed writes an index maintained from the applied commits does
-//! not hold yet.
+//! Which changes a search evaluates from the store and not from an index.
 //!
 //! The full-text and vector indexes are maintained from the entries applied
-//! to the store, each kind by a worker that follows them. A search never
-//! waits for the worker: it answers from the index for every node outside
-//! the worker's unfolded writes and evaluates the nodes those writes touched
-//! exactly, from the store at its own snapshot.
+//! to the store, each kind by a worker that follows them. The feed retains
+//! the changes the worker's coverage does not reach yet; a search does not
+//! wait for them, it evaluates the nodes they touched exactly, from the store
+//! at its own snapshot. The changes written past that snapshot and those of
+//! the transaction itself come on top, and whether the index can serve the
+//! reader at all is judged apart from any of them.
 
 use coordinode_core::budget::{BudgetStop, QueryBudget};
 use coordinode_core::graph::node::NodeId;
@@ -14,20 +15,22 @@ use coordinode_storage::engine::applied::{AppliedPosition, AppliedWatch, Pending
 use coordinode_storage::engine::core::StorageEngine;
 use rustc_hash::FxHashSet;
 
-/// The writes an index does not hold yet, as one search sees them.
+/// A set of changes an index's entries cannot be trusted for, from one source
+/// of them or several put together.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IndexDelta {
-    /// The nodes written since the index's position: the index's entries for
-    /// them may be stale or missing, and it answers for every other node.
+    /// The nodes changed: the index's entries for them may be stale, missing
+    /// or later than the reader's view.
     Nodes(FxHashSet<NodeId>),
     /// Which nodes changed is not known (writes were dropped from the feed or
-    /// the store was replaced, until the rebuild covers that): the index
-    /// answers for no node.
+    /// the store was replaced, until the rebuild covers that): no entry of
+    /// the index can be trusted.
     Unknown,
 }
 
 impl IndexDelta {
-    /// No write is outstanding: the index answers alone.
+    /// Whether this delta has no change. It says nothing of the changes other
+    /// deltas have, nor that an index can serve a reader.
     pub fn is_empty(&self) -> bool {
         matches!(self, Self::Nodes(nodes) if nodes.is_empty())
     }
@@ -106,13 +109,16 @@ impl IndexCoverage {
         Self { applied }
     }
 
-    /// Record that every applied event up to `seq` is in the indexes.
+    /// Advance the worker's coverage through `seq`. This does not establish
+    /// that an index can serve a particular reader.
     pub fn release(&self, seq: u64) {
         self.applied.release(seq);
     }
 
-    /// The nodes of `shard_id` written by entries applied before this call
-    /// that the indexes may not hold yet.
+    /// The outstanding changes the feed retains, of the entries applied before
+    /// this call: the nodes of `shard_id` they wrote, or [`IndexDelta::Unknown`]
+    /// while the feed cannot name them. Events the worker was given and has
+    /// not [released](Self::release) are among them.
     pub fn delta(&self, shard_id: u16) -> IndexDelta {
         nodes_of(self.applied.pending(), shard_id)
     }
