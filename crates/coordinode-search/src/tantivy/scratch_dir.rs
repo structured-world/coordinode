@@ -34,6 +34,7 @@ use tantivy::directory::{
 /// index rebuilt from its source whenever it is opened.
 #[derive(Clone, Debug)]
 pub struct ScratchDirectory {
+    /// Everything but mapping files.
     inner: MmapDirectory,
     root: PathBuf,
     footprints: Footprints,
@@ -41,7 +42,46 @@ pub struct ScratchDirectory {
     /// account, and while a file is mapped and its charge looked up: a
     /// mapping is joined to the charge of the file it maps, not of one that
     /// took the name in between.
-    names: Arc<Mutex<()>>,
+    names: Arc<Mutex<Names>>,
+}
+
+/// The files mapped under the names they were opened by.
+#[derive(Debug, Default)]
+struct Names {
+    /// Finds the live mapping of a name instead of making a second one. It
+    /// goes by the name alone and forgets one only once its mapping is gone,
+    /// so it is given up when a file that is still mapped loses its name, and
+    /// opened again for the next file read.
+    maps: Option<MmapDirectory>,
+}
+
+impl Names {
+    /// The file at `path` under `root`, mapped.
+    fn map(&mut self, root: &Path, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
+        let maps = match &self.maps {
+            Some(maps) => maps,
+            None => {
+                let opened = MmapDirectory::open(root).map_err(|e| {
+                    OpenReadError::wrap_io_error(io::Error::other(e), path.to_path_buf())
+                })?;
+                self.maps.insert(opened)
+            }
+        };
+        maps.get_file_handle(path)
+    }
+
+    /// The file at `path` was removed: the name must open nothing, not the
+    /// removed file a search may still map. Asked for it now, the cache can
+    /// answer only from a live mapping; otherwise it forgets the name.
+    fn removed(&mut self, path: &Path) {
+        if self
+            .maps
+            .as_ref()
+            .is_some_and(|maps| maps.get_file_handle(path).is_ok())
+        {
+            self.maps = None;
+        }
+    }
 }
 
 /// A mapped file with its charge. The fields drop in this order: the bytes
@@ -139,8 +179,8 @@ impl Drop for UnsyncedWriter {
 
 impl Directory for ScratchDirectory {
     fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
-        let _named = self.names.lock();
-        let handle = self.inner.get_file_handle(path)?;
+        let mut names = self.names.lock();
+        let handle = names.map(&self.root, path)?;
         let Some(charge) = self.footprints.file(&self.root.join(path)) else {
             // No limit to hold the file to.
             return Ok(handle);
@@ -152,8 +192,9 @@ impl Directory for ScratchDirectory {
     }
 
     fn delete(&self, path: &Path) -> Result<(), DeleteError> {
-        let _named = self.names.lock();
+        let mut names = self.names.lock();
         self.inner.delete(path)?;
+        names.removed(path);
         self.footprints.removed(&self.root.join(path));
         Ok(())
     }
