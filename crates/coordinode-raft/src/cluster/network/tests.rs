@@ -297,3 +297,25 @@ async fn a_cancelled_snapshot_asking_for_a_version_frees_its_pinned_store() {
 async fn a_dropped_snapshot_still_dialing_frees_its_pinned_store() {
     snapshot_lets_go(Before::Nothing, End::Dropped).await;
 }
+
+/// A transport that read part of the requests and stopped, as under flow
+/// control on an open stream, keeps the stream but not its source once the
+/// call ends; asked again, it finds the end. Until then it reads every
+/// request in order.
+#[tokio::test]
+async fn a_source_is_taken_back_from_a_transport_that_stopped_reading() {
+    let work = EngineWork::default();
+    let reader = work.start();
+    let source = futures_util::stream::iter(1..=3).map(move |request| {
+        let _reads = &reader;
+        request
+    });
+    let (lender, mut lent) = lend(source);
+    assert_eq!(lent.next().await, Some(1));
+    assert_eq!(lent.next().await, Some(2));
+    assert!(!work.wait_idle(Duration::ZERO).await);
+
+    drop(lender);
+    assert!(work.wait_idle(Duration::ZERO).await);
+    assert_eq!(lent.next().await, None);
+}

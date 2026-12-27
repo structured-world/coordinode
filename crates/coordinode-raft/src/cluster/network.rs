@@ -7,6 +7,8 @@
 //! records: the address there is only where to find it. A member that
 //! records no identity is never dialed.
 
+use core::pin::Pin;
+use core::task::{Context, Poll};
 use std::future::Future;
 use std::time::Duration;
 
@@ -138,6 +140,54 @@ async fn unless_closing<T>(
         () = closing.clone().closed() => {
             Err(RPCError::Unreachable(Unreachable::new(&shutting_down())))
         }
+    }
+}
+
+// ── Request sources ────────────────────────────────────────────────
+
+/// What a streaming call reads its requests from, lent to the transport.
+///
+/// A call given up is not dropped by the transport at once: tonic queues it
+/// behind the connection being dialed and looks at it again only when the
+/// dial ends, up to the connect timeout later. The source, a reader of the
+/// log or of a pinned store, would hold the engine all that time, so it goes
+/// with the call: once the [`Lender`] drops, the transport is left with an
+/// empty one.
+///
+/// To the transport the requests then end. That is no message to the peer: a
+/// call given up is reset, append entries stand each on their own, and a
+/// snapshot cut short is refused for its size.
+struct Lent<S>(Arc<parking_lot::Mutex<Option<S>>>);
+
+/// The caller's end of a [`Lent`] source, which takes it back when dropped.
+struct Lender<S>(Arc<parking_lot::Mutex<Option<S>>>);
+
+/// Lend `source` for as long as the returned lender lives. Requests are
+/// encoded outside of it: taking it back waits for one item to be read, never
+/// for a large one to be encoded.
+fn lend<S>(source: S) -> (Lender<S>, Lent<S>) {
+    // no-std: spin::Mutex; taken once per request sent, contended only by
+    // the end of the call.
+    let shared = Arc::new(parking_lot::Mutex::new(Some(source)));
+    (Lender(Arc::clone(&shared)), Lent(shared))
+}
+
+impl<S: futures_util::Stream + Unpin> futures_util::Stream for Lent<S> {
+    type Item = S::Item;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<S::Item>> {
+        match self.0.lock().as_mut() {
+            Some(source) => source.poll_next_unpin(cx),
+            None => Poll::Ready(None),
+        }
+    }
+}
+
+impl<S> Drop for Lender<S> {
+    fn drop(&mut self) {
+        // Dropped with the lock released: it may let go of the engine.
+        let taken = self.0.lock().take();
+        drop(taken);
     }
 }
 
@@ -483,7 +533,8 @@ impl NetStreamAppend<C> for GrpcNetwork {
             if let Some(e) = partition {
                 return Err(e);
             }
-            let client = self.get_client().await?;
+            let client = unless_closing(&closing, self.get_client()).await?;
+            let (lender, input) = lend(input);
 
             // Map openraft AppendEntriesRequest stream → msgpack bytes → RaftPayload stream.
             // A partition cuts a stream that is already open too: the request
@@ -519,6 +570,8 @@ impl NetStreamAppend<C> for GrpcNetwork {
             // Map response stream: RaftPayload → AppendReply → AppendResult.
             // A reply across a blocked link is lost, as it would be on the wire.
             let output = response.into_inner().map(move |result| {
+                // The requests are lent for as long as the replies are read.
+                let _lent = &lender;
                 if super::nemesis::is_blocked(target, local) {
                     return Err(RPCError::Unreachable(Unreachable::new(
                         &std::io::Error::new(
@@ -579,6 +632,34 @@ impl NetSnapshot<C> for GrpcNetwork {
         }
         let target_addr = self.addr();
         let closing = self.closing.clone();
+        // Everything that waits on the peer, its version record included, ends
+        // when replication is cancelled (leader steps down, follower removed)
+        // and when the node shuts down. The snapshot goes with it.
+        tokio::select! {
+            sent = self.send_snapshot(vote, snapshot, &target_addr) => sent,
+            closed = cancel => {
+                tracing::warn!(
+                    target = %target_addr,
+                    "snapshot transfer cancelled by openraft"
+                );
+                Err(openraft::error::StreamingError::Closed(closed))
+            }
+            () = closing.closed() => Err(openraft::error::StreamingError::Unreachable(
+                Unreachable::new(&shutting_down()),
+            )),
+        }
+    }
+}
+
+impl GrpcNetwork {
+    /// Send `snapshot` and wait for the peer to install it. Dropping the
+    /// future lets the pinned store go, wherever the call stands.
+    async fn send_snapshot(
+        &mut self,
+        vote: openraft::type_config::alias::VoteOf<C>,
+        snapshot: openraft::type_config::alias::SnapshotOf<C, crate::snapshot::SnapshotData>,
+        target_addr: &str,
+    ) -> Result<openraft::raft::SnapshotResponse<C>, openraft::error::StreamingError<C>> {
         let gate = Arc::clone(&self.gate);
         let deployment = self.deployment.clone();
         let group = self.group;
@@ -647,19 +728,22 @@ impl NetSnapshot<C> for GrpcNetwork {
 
         // A read failure ends the stream early and a chunk that fails to
         // encode is left out: the receiver then refuses the transfer for its
-        // short size and the RPC fails.
-        let chunks = futures_util::stream::poll_fn(move |cx| chunk_rx.poll_recv(cx)).filter_map(
-            move |chunk| async move {
-                let message = crate::snapshot::SnapshotChunkMessage::DataChunk(chunk);
-                match rmp_serde::to_vec(&message) {
-                    Ok(data) => Some(RaftPayload { data, group }),
-                    Err(e) => {
-                        tracing::warn!(%e, "encoding a snapshot chunk");
-                        None
-                    }
+        // short size and the RPC fails. Taken back when the call ends, however
+        // it does: the reader of the pinned store then finds nobody to send
+        // to and lets it go.
+        let (_lender, chunks) = lend(futures_util::stream::poll_fn(move |cx| {
+            chunk_rx.poll_recv(cx)
+        }));
+        let chunks = chunks.filter_map(move |chunk| async move {
+            let message = crate::snapshot::SnapshotChunkMessage::DataChunk(chunk);
+            match rmp_serde::to_vec(&message) {
+                Ok(data) => Some(RaftPayload { data, group }),
+                Err(e) => {
+                    tracing::warn!(%e, "encoding a snapshot chunk");
+                    None
                 }
-            },
-        );
+            }
+        });
         let request_stream = futures_util::stream::once(async move {
             RaftPayload {
                 data: header_bytes,
@@ -668,37 +752,18 @@ impl NetSnapshot<C> for GrpcNetwork {
         })
         .chain(chunks);
 
-        // Race the gRPC call against openraft's cancel signal.
-        // If replication is cancelled (leader steps down, follower removed),
-        // abort the transfer immediately instead of blocking on send.
-        let cancel_boxed = Box::pin(cancel);
-        let grpc_fut = client.snapshot(stamped(&gate, &deployment, request_stream));
-
-        let response = tokio::select! {
-            result = grpc_fut => {
-                result.map_err(|status| {
-                    learn(&gate, status.metadata());
-                    openraft::error::StreamingError::Unreachable(Unreachable::new(
-                        &std::io::Error::new(
-                            std::io::ErrorKind::ConnectionAborted,
-                            format!("snapshot gRPC error: {status}"),
-                        ),
-                    ))
-                })?
-            }
-            closed = cancel_boxed => {
-                tracing::warn!(
-                    target = %target_addr,
-                    "snapshot transfer cancelled by openraft"
-                );
-                return Err(openraft::error::StreamingError::Closed(closed));
-            }
-            () = closing.closed() => {
-                return Err(openraft::error::StreamingError::Unreachable(Unreachable::new(
-                    &shutting_down(),
-                )));
-            }
-        };
+        let response = client
+            .snapshot(stamped(&gate, &deployment, request_stream))
+            .await
+            .map_err(|status| {
+                learn(&gate, status.metadata());
+                openraft::error::StreamingError::Unreachable(Unreachable::new(
+                    &std::io::Error::new(
+                        std::io::ErrorKind::ConnectionAborted,
+                        format!("snapshot gRPC error: {status}"),
+                    ),
+                ))
+            })?;
 
         learn(&gate, response.metadata());
         let resp_data = response.into_inner().data;
