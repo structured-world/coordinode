@@ -122,6 +122,8 @@ pub struct Evaluation<'a> {
     /// the definitions there are now, searched for once however many of
     /// those it read have changed.
     published_cycle: core::cell::OnceCell<Verdict>,
+    /// The labels the nodes the attempt writes carry, found on first use.
+    carried: core::cell::OnceCell<implication::Carried<'a>>,
     /// The attempt's document deltas in key order, a key's own in the order
     /// they were made, built on first use.
     deltas_by_key: core::cell::OnceCell<Vec<(&'a [u8], &'a [u8])>>,
@@ -147,6 +149,7 @@ impl<'a> Evaluation<'a> {
             claims: None,
             edge_types: core::cell::OnceCell::new(),
             published_cycle: core::cell::OnceCell::new(),
+            carried: core::cell::OnceCell::new(),
             deltas_by_key: core::cell::OnceCell::new(),
         }
     }
@@ -219,13 +222,14 @@ impl<'a> Evaluation<'a> {
         id: Option<coordinode_core::schema::label_id::LabelId>,
         revision: u64,
     ) -> StorageResult<Verdict> {
-        let binding = stored_binding(self.engine, label)?;
+        let pointer = coordinode_core::schema::definition::encode_label_current_revision_key(label);
+        let binding = stored_binding(self.engine, label, &pointer)?;
         let now = binding.and_then(|b| b.live_id());
         // The first identity a name gets takes no other's place.
         if id.is_some() && now != id {
             return Ok(Verdict::Broken);
         }
-        if definition_unwritten(self.engine, label, binding, revision, self.unseen_from)? {
+        if definition_unwritten(self.engine, &pointer, binding, revision, self.unseen_from)? {
             return Ok(Verdict::Holds);
         }
         let cycle = match (self.published_cycle.get(), self.claims) {
@@ -244,37 +248,56 @@ impl<'a> Evaluation<'a> {
         if *cycle != Verdict::Holds {
             return Ok(cycle.clone());
         }
-        let Some(id) = now else {
+        let Some(binding) = binding.filter(|b| b.live_id().is_some()) else {
             return Ok(Verdict::Holds);
         };
-        if !self.writes_a_carrier(id)? || self.only_settled(label, id, revision)? {
+        if !self.writes_a_carrier(binding.id)? || self.only_settled(label, binding, revision)? {
             return Ok(Verdict::Holds);
         }
         Ok(Verdict::Broken)
     }
 
-    /// Whether all that became of `label`, bound to `id`, since its
-    /// definition at `revision` is that its candidate was decided.
+    /// Whether all that became of `label`, bound by `now`, since the attempt
+    /// read its definition at `revision` is that its candidate was decided.
     fn only_settled(
         &self,
         label: &str,
-        id: coordinode_core::schema::label_id::LabelId,
+        now: coordinode_core::schema::label_id::LabelBinding,
         revision: u64,
     ) -> StorageResult<bool> {
-        let committed = crate::engine::transaction::WriteBuffer::new();
-        let Some(now) = stored_binding(self.engine, label)?.filter(|b| b.live_id() == Some(id))
-        else {
+        use coordinode_core::schema::definition::{LabelSchema, encode_label_schema_key};
+
+        if revision == 0 {
+            return Ok(false);
+        }
+        let read_key = encode_label_schema_key(now.id, revision);
+        let current_key = encode_label_schema_key(now.id, now.declared_revision());
+        let (Some(read), Some(current)) = (
+            self.engine.get(Partition::Schema, &read_key)?,
+            self.engine.get(Partition::Schema, &current_key)?,
+        ) else {
             return Ok(false);
         };
-        let read = label_body(self.engine, label, revision, &committed)?;
-        let current = label_body(self.engine, label, now.declared_revision(), &committed)?;
-        Ok(read
-            .zip(current)
-            .is_some_and(|(read, current)| current.only_settles(&read)))
+        // Rewritten in place since, the body no longer says what candidate
+        // the attempt saw. Present, it is asked without reading history.
+        if self
+            .engine
+            .written_since_snapshot(Partition::Schema, &read_key, self.unseen_from)?
+        {
+            return Ok(false);
+        }
+        let bound = LabelSchema::decode_bound(&read) + LabelSchema::decode_bound(&current);
+        let _paid = self.budget.map(|b| b.reserve(bound as u64)).transpose()?;
+        let decode = |body: &[u8]| {
+            LabelSchema::from_msgpack(body).map_err(|e| {
+                crate::error::StorageError::Serialization(format!("label schema '{label}': {e}"))
+            })
+        };
+        Ok(decode(&current)?.only_settles(decode(&read)?))
     }
 
-    /// Whether the attempt writes a node that carries `label`, or would once
-    /// the candidates there are come into force.
+    /// Whether the attempt writes a node that carries `label`, or may once
+    /// the candidates there are have been decided.
     fn writes_a_carrier(
         &self,
         label: coordinode_core::schema::label_id::LabelId,
@@ -284,21 +307,27 @@ impl<'a> Evaluation<'a> {
         if !self.node_deltas.is_empty() {
             return Ok(true);
         }
-        let mut in_force = Closures::new(self.engine, self.staged_points);
-        let mut proposed = Closures::of_candidates(self.engine, self.staged_points);
-        for ((part, key), value) in self.staged_points {
-            let Some(bytes) = value.as_ref().filter(|_| is_node_row(*part, key)) else {
-                continue;
-            };
-            let record = coordinode_core::graph::node::NodeRecord::from_msgpack(bytes)
-                .map_err(|e| crate::error::StorageError::Serialization(format!("node: {e}")))?;
-            if in_force.carries(&record.labels, label)?
-                || proposed.carries(&record.labels, label)?
-            {
-                return Ok(true);
+        let carried = match self.carried.get() {
+            Some(carried) => carried,
+            None => {
+                let found = implication::carried(self.engine, self.staged_points, self.budget)?;
+                self.carried.get_or_init(|| found)
             }
-        }
-        Ok(false)
+        };
+        Ok(carried.contains(label))
+    }
+
+    /// Whether the labels of the nodes the attempt writes were found already,
+    /// and `label` is none of them. Never looks for them itself: an attempt
+    /// that had no other need to has its nodes read once, by the check asked
+    /// for.
+    fn known_to_write_no_carrier(&self, label: &str) -> StorageResult<bool> {
+        let Some(carried) = self.carried.get().filter(|_| self.node_deltas.is_empty()) else {
+            return Ok(false);
+        };
+        Ok(current_binding(self.engine, label, self.staged_points)?
+            .and_then(|b| b.live_id())
+            .is_none_or(|id| !carried.contains(id)))
     }
 
     /// Every edge type the store knows by name, listed on first use.
@@ -545,6 +574,11 @@ impl<'a> Evaluation<'a> {
             // The proof of a candidate covers what was stored when it began;
             // a node written after it is held to the candidate here, so the
             // records read are only the attempt's own.
+            (ClaimScope::LabelSchema { label, .. }, ClaimPredicate::CandidateAdmits { .. })
+                if self.known_to_write_no_carrier(label)? =>
+            {
+                Ok(Verdict::Holds)
+            }
             (
                 ClaimScope::LabelSchema { label, .. },
                 ClaimPredicate::CandidateAdmits { revision },
@@ -1073,9 +1107,10 @@ fn label_schema_unchanged(
     revision: u64,
     unseen_from: u64,
 ) -> StorageResult<Verdict> {
-    let binding = stored_binding(engine, label)?;
+    let pointer = coordinode_core::schema::definition::encode_label_current_revision_key(label);
+    let binding = stored_binding(engine, label, &pointer)?;
     Ok(
-        if definition_unwritten(engine, label, binding, revision, unseen_from)? {
+        if definition_unwritten(engine, &pointer, binding, revision, unseen_from)? {
             Verdict::Holds
         } else {
             Verdict::Broken
@@ -1083,29 +1118,28 @@ fn label_schema_unchanged(
     )
 }
 
-/// The binding of label `name` as committed now.
+/// The binding of label `name`, stored at `pointer`, as committed now.
 fn stored_binding(
     engine: &StorageEngine,
     name: &str,
+    pointer: &[u8],
 ) -> StorageResult<Option<coordinode_core::schema::label_id::LabelBinding>> {
-    let pointer = coordinode_core::schema::definition::encode_label_current_revision_key(name);
     engine
-        .get(Partition::Schema, &pointer)?
+        .get(Partition::Schema, pointer)?
         .map(|bytes| decode_binding(name, &bytes))
         .transpose()
 }
 
-/// [`label_schema_unchanged`], given what `label` is bound to now.
+/// [`label_schema_unchanged`] for the label whose binding is stored at
+/// `pointer`, given what that is now.
 fn definition_unwritten(
     engine: &StorageEngine,
-    label: &str,
+    pointer: &[u8],
     binding: Option<coordinode_core::schema::label_id::LabelBinding>,
     revision: u64,
     unseen_from: u64,
 ) -> StorageResult<bool> {
-    use coordinode_core::schema::definition::{
-        encode_label_current_revision_key, encode_label_schema_key,
-    };
+    use coordinode_core::schema::definition::encode_label_schema_key;
 
     // No definition now (no binding, or one without a definition): the read
     // stands only if it saw none either.
@@ -1119,10 +1153,9 @@ fn definition_unwritten(
     // The binding names the same revision; a rewrite of it or of the body
     // in place since the view is still a different schema. The body of the
     // revision the binding names is present, so neither probe reads history.
-    let pointer = encode_label_current_revision_key(label);
     let body = encode_label_schema_key(binding.id, revision);
     Ok(
-        !engine.written_since_snapshot(Partition::Schema, &pointer, unseen_from)?
+        !engine.written_since_snapshot(Partition::Schema, pointer, unseen_from)?
             && !engine.written_since_snapshot(Partition::Schema, &body, unseen_from)?,
     )
 }
@@ -1140,17 +1173,57 @@ fn decode_binding(
     })
 }
 
+/// A Schema record as an attempt leaves it, read where it is held.
+enum SchemaRecord<'s> {
+    Staged(&'s [u8]),
+    Stored(bytes::Bytes),
+}
+
+impl core::ops::Deref for SchemaRecord<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Staged(bytes) => bytes,
+            Self::Stored(bytes) => bytes,
+        }
+    }
+}
+
 /// A Schema record as the attempt leaves it: its own staged write over the
 /// stored one.
-fn staged_schema_read(
+fn staged_schema_read<'s>(
     engine: &StorageEngine,
-    staged_points: StagedPoints<'_>,
-    key: &[u8],
-) -> StorageResult<Option<Vec<u8>>> {
-    match staged_points.get(&(Partition::Schema, key.to_vec())) {
-        Some(value) => Ok(value.clone()),
-        None => Ok(engine.get(Partition::Schema, key)?.map(|b| b.to_vec())),
+    staged_points: StagedPoints<'s>,
+    key: Vec<u8>,
+) -> StorageResult<Option<SchemaRecord<'s>>> {
+    let at = (Partition::Schema, key);
+    match staged_points.get(&at) {
+        Some(value) => Ok(value.as_deref().map(SchemaRecord::Staged)),
+        None => Ok(engine.get(at.0, &at.1)?.map(SchemaRecord::Stored)),
     }
+}
+
+/// The identity record of label `id`, holding its name: every label a node
+/// stores has one.
+fn identity_record<'s>(
+    engine: &StorageEngine,
+    staged_points: StagedPoints<'s>,
+    id: coordinode_core::schema::label_id::LabelId,
+) -> StorageResult<SchemaRecord<'s>> {
+    let key = coordinode_core::schema::label_id::label_id_key(id).to_vec();
+    staged_schema_read(engine, staged_points, key)?.ok_or_else(|| {
+        crate::error::StorageError::Serialization(format!("label {id} has no identity record"))
+    })
+}
+
+/// The name in `record`, the [`identity_record`] of label `id`.
+fn identity_name(
+    id: coordinode_core::schema::label_id::LabelId,
+    record: &[u8],
+) -> StorageResult<&str> {
+    core::str::from_utf8(record)
+        .map_err(|e| crate::error::StorageError::Serialization(format!("name of label {id}: {e}")))
 }
 
 /// The binding of label `name` as the attempt leaves it.
@@ -1160,7 +1233,7 @@ pub(crate) fn current_binding(
     staged_points: StagedPoints<'_>,
 ) -> StorageResult<Option<coordinode_core::schema::label_id::LabelBinding>> {
     let key = coordinode_core::schema::definition::encode_label_current_revision_key(name);
-    staged_schema_read(engine, staged_points, &key)?
+    staged_schema_read(engine, staged_points, key)?
         .map(|bytes| decode_binding(name, &bytes))
         .transpose()
 }
@@ -1179,7 +1252,7 @@ pub(crate) fn label_body(
         return Ok(None);
     };
     let key = encode_label_schema_key(binding.id, revision);
-    let Some(body) = staged_schema_read(engine, staged_points, &key)? else {
+    let Some(body) = staged_schema_read(engine, staged_points, key)? else {
         return Ok(None);
     };
     LabelSchema::from_msgpack(&body).map(Some).map_err(|e| {
@@ -1373,15 +1446,8 @@ impl<'e> Closures<'e> {
         &self,
         id: coordinode_core::schema::label_id::LabelId,
     ) -> StorageResult<String> {
-        let key = coordinode_core::schema::label_id::label_id_key(id);
-        let Some(name) = staged_schema_read(self.engine, self.staged_points, &key)? else {
-            return Err(crate::error::StorageError::Serialization(format!(
-                "label {id} has no identity record"
-            )));
-        };
-        String::from_utf8(name).map_err(|e| {
-            crate::error::StorageError::Serialization(format!("name of label {id}: {e}"))
-        })
+        let record = identity_record(self.engine, self.staged_points, id)?;
+        identity_name(id, &record).map(str::to_string)
     }
 
     /// Whether a node storing `stored` carries `label`: stored, or implied

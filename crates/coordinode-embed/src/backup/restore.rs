@@ -710,7 +710,8 @@ impl<'t, 'a> Load<'t, 'a> {
             return Ok(());
         };
         // Definitions each at one with those next to it can close a cycle
-        // with one the target came to have, which the commit does not walk.
+        // with one the target came to have. The commit rests on the search:
+        // it makes it again only over a definition changed since.
         let cycle = LocalSchemaStore::new(self.target.engine)
             .published_implication_cycle_txn(&mut txn, self.target.budget, &mut depended)
             .map_err(catalog_error)?;

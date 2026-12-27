@@ -10,6 +10,7 @@
 use std::ops::Bound;
 
 use coordinode_core::budget::{BudgetStop, MemoryCharge, QueryBudget};
+use coordinode_core::graph::node::NodeRecord;
 use coordinode_core::schema::definition::{
     ImplicationOutcomes, LabelSchema, encode_label_current_revision_key, encode_label_schema_key,
 };
@@ -18,10 +19,11 @@ use coordinode_core::schema::label_id::{
 };
 use coordinode_core::schema::labels::{direct_implication_conflict, implication_cycle};
 use coordinode_core::txn::invariant::{ClaimPredicate, ClaimScope, ClaimSet};
+use rustc_hash::FxHashMap;
 
 use super::{
-    Closures, StagedPoints, Verdict, current_binding, label_body, staged_schema_read,
-    stored_binding,
+    Closures, StagedPoints, Verdict, current_binding, identity_name, identity_record, is_node_row,
+    label_body, staged_schema_read, stored_binding,
 };
 use crate::engine::core::StorageEngine;
 use crate::engine::partition::Partition;
@@ -88,7 +90,7 @@ pub(super) fn agrees(
         else {
             return Ok(Verdict::Broken);
         };
-        if staged_schema_read(engine, staged_points, &parent)?.is_none() {
+        if staged_schema_read(engine, staged_points, parent.to_vec())?.is_none() {
             return Ok(Verdict::Broken);
         }
         if let Some(parent) = definition(engine, implied, staged_points)?
@@ -179,7 +181,7 @@ pub(super) fn published_cycle(
                 held.grow((name.len() + 4 * size_of::<(String, Option<LabelBinding>)>()) as u64)?;
                 read.push((name.to_string(), binding));
             }
-            outcomes(engine, name, binding, staged_points, &mut answer)
+            Ok(outcomes(engine, binding, staged_points, &mut answer)?)
         });
         let cycle = match found {
             Ok(None) => return Ok(Verdict::Holds),
@@ -193,7 +195,8 @@ pub(super) fn published_cycle(
         // the search is made again no oftener than there are candidates.
         let mut settled = false;
         for (name, binding) in &read {
-            settled |= stored_binding(engine, name)? != *binding;
+            let pointer = encode_label_current_revision_key(name);
+            settled |= stored_binding(engine, name, &pointer)? != *binding;
         }
         if !settled {
             return Ok(Verdict::Contradicts(cycle.to_string()));
@@ -201,38 +204,138 @@ pub(super) fn published_cycle(
     }
 }
 
-/// What label `name`, bound to `binding`, implies once the attempt commits,
-/// under each outcome of its candidate; `None` without a definition. Only the
+/// What the label bound by `binding` implies once the attempt commits, under
+/// each outcome of its candidate; `None` without a definition. Only the
 /// implied names are taken out of the definition, and `charge` pays for them
 /// first.
 fn outcomes(
     engine: &StorageEngine,
-    name: &str,
     binding: Option<LabelBinding>,
     staged_points: StagedPoints<'_>,
     charge: &mut MemoryCharge<'_>,
-) -> Result<Option<ImplicationOutcomes>, Unsearched> {
+) -> StorageResult<Option<ImplicationOutcomes>> {
     let Some(binding) = binding.filter(|b| b.declared_revision() != 0) else {
         return Ok(None);
     };
     let key = encode_label_schema_key(binding.id, binding.revision);
-    let stored;
-    let body: &[u8] = match staged_points.get(&(Partition::Schema, key.clone())) {
-        Some(staged) => staged.as_deref().ok_or(StorageError::Conflict)?,
-        None => {
-            stored = engine
-                .get(Partition::Schema, &key)?
-                .ok_or(StorageError::Conflict)?;
-            &stored
-        }
-    };
+    let body = staged_schema_read(engine, staged_points, key)?.ok_or(StorageError::Conflict)?;
     let undecodable =
-        |e| StorageError::Serialization(format!("what label '{name}' implies: {e:?}"));
-    let bound = LabelSchema::implication_facts_bound(body).map_err(undecodable)?;
+        |e| StorageError::Serialization(format!("what label {} implies: {e:?}", binding.id));
+    let bound = LabelSchema::implication_facts_bound(&body).map_err(undecodable)?;
     charge.grow(bound as u64)?;
     Ok(Some(
-        LabelSchema::implication_outcomes_from_msgpack(body).map_err(undecodable)?,
+        LabelSchema::implication_outcomes_from_msgpack(&body).map_err(undecodable)?,
     ))
+}
+
+/// The labels the nodes an attempt writes carry, stored or implied by their
+/// types under some outcome of the candidates there are, and what pays for
+/// the set while it is held.
+pub(super) struct Carried<'b> {
+    /// Each with whether what it implies was gone through.
+    labels: FxHashMap<LabelId, bool>,
+    _paid: Option<MemoryCharge<'b>>,
+}
+
+impl Carried<'_> {
+    pub(super) fn contains(&self, label: LabelId) -> bool {
+        self.labels.contains_key(&label)
+    }
+}
+
+/// What a label takes at most in [`Carried`] and in the queue of those to go
+/// through, each growing by doubling with the one it outgrew beside it.
+const PER_CARRIED: usize = 4 * size_of::<(LabelId, bool)>() + 4 + 3 * size_of::<LabelBinding>();
+
+/// What the first label takes besides: both start with room for four, and the
+/// table keeps a spare group of control bytes, sixteen and as many again of
+/// padding, in itself and in the one it outgrew.
+const FIRST_CARRIED: usize =
+    4 * size_of::<LabelBinding>() + 4 * size_of::<(LabelId, bool)>() + 2 * 2 * 16;
+
+/// The [`Carried`] labels of the nodes staged in `staged_points`. A record's
+/// properties are not read, and each definition is read once for all of them,
+/// for what it implies alone. `budget` pays for everything before it is
+/// taken.
+pub(super) fn carried<'b>(
+    engine: &StorageEngine,
+    staged_points: StagedPoints<'_>,
+    budget: Option<&'b QueryBudget>,
+) -> StorageResult<Carried<'b>> {
+    let unlimited = QueryBudget::new(u64::MAX);
+    let spending = budget.unwrap_or(&unlimited);
+    // What is held for one record, or for one definition, at a time.
+    let mut passing = spending.empty_charge();
+    let mut paid = budget.map(QueryBudget::empty_charge);
+    let mut labels: FxHashMap<LabelId, bool> = FxHashMap::default();
+    let mut queue: Vec<LabelBinding> = Vec::new();
+    // For one label more than the `held` there are.
+    let mut pay = |held: usize| match &mut paid {
+        Some(paid) if held == 0 => paid.grow((FIRST_CARRIED + PER_CARRIED) as u64),
+        Some(paid) => paid.grow(PER_CARRIED as u64),
+        None => Ok(()),
+    };
+
+    for ((part, key), value) in staged_points {
+        let Some(record) = value.as_ref().filter(|_| is_node_row(*part, key)) else {
+            continue;
+        };
+        spending.work(1)?;
+        let undecodable = |e| StorageError::Serialization(format!("labels of a node: {e}"));
+        passing.shrink(passing.bytes());
+        let len = NodeRecord::labels_len_from_msgpack(record).map_err(undecodable)?;
+        passing.grow((len * size_of::<LabelId>()) as u64)?;
+        let stored = NodeRecord::labels_from_msgpack(record).map_err(undecodable)?;
+        for label in &stored {
+            if !labels.contains_key(label) {
+                pay(labels.len())?;
+                labels.insert(*label, false);
+            }
+        }
+        // Only the type implies others. The list goes with what paid for it,
+        // before that pays for a definition.
+        let primary = stored.first().copied();
+        drop(stored);
+        if let Some(primary) = primary
+            && labels.insert(primary, true) == Some(false)
+        {
+            let identity = identity_record(engine, staged_points, primary)?;
+            let name = identity_name(primary, &identity)?;
+            // A name of another label by now defines nothing for this one.
+            queue.extend(
+                current_binding(engine, name, staged_points)?
+                    .filter(|b| b.live_id() == Some(primary)),
+            );
+        }
+        while let Some(binding) = queue.pop() {
+            spending.work(1)?;
+            passing.shrink(passing.bytes());
+            let Some(outcomes) = outcomes(engine, Some(binding), staged_points, &mut passing)?
+            else {
+                continue;
+            };
+            for (name, _) in outcomes.by_outcome() {
+                let implied = current_binding(engine, name, staged_points)?
+                    .filter(|b| b.live_id().is_some())
+                    .ok_or_else(|| {
+                        StorageError::Serialization(format!(
+                            "label {} implies :{name}, which has no identity",
+                            binding.id
+                        ))
+                    })?;
+                if !labels.contains_key(&implied.id) {
+                    pay(labels.len())?;
+                }
+                if labels.insert(implied.id, true) != Some(true) {
+                    queue.push(implied);
+                }
+            }
+        }
+    }
+    Ok(Carried {
+        labels,
+        _paid: paid,
+    })
 }
 
 /// Whether the types directly implying `label`, and the interpretation each

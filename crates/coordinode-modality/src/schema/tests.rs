@@ -1119,6 +1119,57 @@ fn a_cycle_is_judged_over_what_every_label_became_together() {
     );
 }
 
+/// A commit whose search for a cycle met a candidate that has since come into
+/// force decides all it states without reading the properties of a node of
+/// another label: one whose properties could not be decoded lands.
+/// Bug prevented: the claim on the candidate decoded every node of the batch
+/// whole before asking for its labels.
+#[test]
+fn a_settled_candidate_has_no_other_node_of_the_commit_decoded() {
+    use coordinode_core::graph::node::{NodeId, NodeRecord, encode_node_key};
+    use coordinode_core::graph::types::Value;
+    use coordinode_core::index::identity::GenerationId;
+    use coordinode_core::schema::definition::LabelCandidate;
+
+    let fx = open_engine();
+    let oracle = coordinode_core::txn::timestamp::TimestampOracle::new();
+    let store = LocalSchemaStore::new(&fx.engine);
+    let mut proving = implying("Thing", &[], 1);
+    proving.set_candidate(LabelCandidate {
+        properties: proving.properties.clone(),
+        mode: proving.mode,
+        implies: None,
+        operation: GenerationId::from_raw(7),
+    });
+    for schema in [&proving, &implying("User", &[], 1)] {
+        store.save_label(schema).expect("save");
+    }
+    let user = store.label_id("User").expect("read").expect("bound");
+    let mut record = NodeRecord::with_labels(vec![user]);
+    record.set(1, Value::String("y".repeat(1 << 10)));
+    let mut torn = record.to_msgpack().expect("encode");
+    torn.truncate(64);
+    assert!(NodeRecord::from_msgpack(&torn).is_err());
+
+    let budget = QueryBudget::new(1 << 20);
+    let mut txn = identity_txn(&fx.engine, &oracle);
+    let key = encode_node_key(0, NodeId::from_raw(1));
+    txn.put(Partition::Node, &key, &torn).expect("stage");
+    store
+        .publish_candidate_txn(&mut txn, &implying("Task", &["Thing"], 1))
+        .expect("stage");
+    let found = store
+        .published_implication_cycle_txn(&mut txn, &budget, &mut budget.empty_charge())
+        .expect("check");
+    assert_eq!(found, None);
+    store
+        .save_label(&implying("Thing", &[], 2))
+        .expect("in force meanwhile");
+    commit_identity(&mut txn).expect("commit");
+    let stored = fx.engine.get(Partition::Node, &key).expect("read");
+    assert_eq!(stored.as_deref(), Some(torn.as_slice()));
+}
+
 /// The types reaching a label are found through every path and candidate,
 /// each once, as the view holds them; a type of no path to it is not, and a
 /// record that names no type is an error, not an absence.

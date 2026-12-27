@@ -2759,8 +2759,8 @@ fn binary_load_while_a_change_settles(
     const WAIT: Duration = Duration::from_secs(30);
 
     // The identity the target gives `Task` where `Thing` comes to imply it
-    // first: the one after the newest of the dump.
-    let (input, task_begins) = thing_then_task(91);
+    // first: the one after the newest it has, the last of the first batch.
+    let (input, task_begins) = thing_then_task(|last| last + 1);
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path()).unwrap();
     let declare = |property: &str, implies: &[&str]| {
@@ -2847,9 +2847,9 @@ impl restore::RestoreSource for Settling<'_> {
 }
 
 /// A binary dump of `Thing`, and of `Free` beside it, filling one batch of a
-/// load, then of `Task` implying `Thing`, under the identity `task_id`; and
-/// where the records of `Task` begin.
-fn thing_then_task(task_id: u32) -> (Vec<u8>, usize) {
+/// load, then of `Task` implying `Thing`, under the identity `task_id` gives
+/// it for the last of the first batch; and where the records of `Task` begin.
+fn thing_then_task(task_id: impl FnOnce(u32) -> u32) -> (Vec<u8>, usize) {
     use coordinode_core::schema::definition::{
         EDGE_TYPE_NAME_KEY_PREFIX, LabelSchema, PlacementPolicy, PropertyDef, PropertyType,
         encode_label_current_revision_key, encode_label_schema_key,
@@ -2884,15 +2884,16 @@ fn thing_then_task(task_id: u32) -> (Vec<u8>, usize) {
             ),
         ]
     };
-    let first: Vec<_> = records(&of("Thing", &["title"], &[]), 80)
+    const LAST: u32 = 90;
+    let first: Vec<_> = records(&of("Thing", &["title"], &[]), LAST - 10)
         .into_iter()
-        .chain(records(&of("Free", &["title"], &[]), 90))
+        .chain(records(&of("Free", &["title"], &[]), LAST))
         .collect();
     let between = (first.len()..restore::BATCH_RECORDS).map(|n| {
         let name = [EDGE_TYPE_NAME_KEY_PREFIX, format!("T{n}").as_bytes()].concat();
         (name, Vec::new())
     });
-    let task = records(&of("Task", &["title", "note"], &["Thing"]), task_id);
+    let task = records(&of("Task", &["title", "note"], &["Thing"]), task_id(LAST));
     let task_begins = task[0].0.clone();
     let entries: Vec<_> = first
         .clone()
@@ -2918,7 +2919,7 @@ fn binary_load_over_a_changed_label(gained: &str, implies: bool, refused_for: Op
     use crate::{Intent, LabelDeclaration, SchemaPackage};
     use coordinode_core::schema::definition::{PropertyDef, PropertyType};
 
-    let (input, task_begins) = thing_then_task(70);
+    let (input, task_begins) = thing_then_task(|_| 70);
     let fits = refused_for.is_none();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path()).unwrap();

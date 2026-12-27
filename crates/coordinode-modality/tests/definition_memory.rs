@@ -6,13 +6,17 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use coordinode_core::budget::{BudgetStop, QueryBudget};
-use coordinode_core::schema::definition::{LabelSchema, PropertyDef, PropertyType};
+use coordinode_core::index::identity::GenerationId;
+use coordinode_core::schema::definition::{
+    ConstraintKind, ConstraintState, LabelCandidate, LabelSchema, NodeConstraint, PropertyDef,
+    PropertyType, SchemaMode,
+};
 use coordinode_core::txn::timestamp::TimestampOracle;
 use coordinode_core::txn::write_concern::WriteConcern;
 use coordinode_modality::{LocalSchemaStore, SchemaStore as _, StoreError};
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::transaction::{CommitContext, Transaction};
-use coordinode_test_fixtures::alloc_peak::{held_against, kept_and_left_of};
+use coordinode_test_fixtures::alloc_peak::{held_against, kept_and_left_of, peak_of};
 
 #[global_allocator]
 static ALLOCATOR: tracking_allocator::Allocator<std::alloc::System> =
@@ -112,6 +116,61 @@ fn the_names_an_ancestor_implies_are_paid_for_before_they_are_read() {
         "{peak} bytes held within a limit of {LIMIT}"
     );
     assert_eq!(budget.memory_used(), 0, "all of it is given back");
+}
+
+/// A definition never takes more memory decoded than is paid for before it
+/// is, whichever part of it there is the most of, the empty one included.
+#[test]
+fn a_definition_decodes_within_its_bound() {
+    const PARTS: usize = 2_000;
+    let properties = |schema: &mut LabelSchema| {
+        for n in 0..PARTS {
+            schema.add_property(PropertyDef::new(format!("{n:x}"), PropertyType::Int));
+        }
+    };
+    let mut declaring = of("Thing", Vec::new());
+    properties(&mut declaring);
+    let mut proving = declaring.clone();
+    proving.set_candidate(LabelCandidate {
+        properties: declaring.properties.clone(),
+        mode: SchemaMode::Strict,
+        implies: Some(vec![String::new(); PARTS]),
+        operation: GenerationId::from_raw(1),
+    });
+    let mut constrained = of("Thing", Vec::new());
+    for _ in 0..PARTS {
+        constrained.add_constraint(NodeConstraint {
+            name: String::new(),
+            properties: Vec::new(),
+            kind: ConstraintKind::Unique,
+            state: ConstraintState::Active,
+            scope: None,
+        });
+    }
+    let implying = |names: Vec<String>| {
+        let mut schema = of("Thing", Vec::new());
+        schema.set_implies(names);
+        schema
+    };
+    for (what, schema) in [
+        ("nothing", of("Thing", Vec::new())),
+        ("properties", declaring),
+        ("a candidate", proving),
+        ("constraints", constrained),
+        (
+            "implied labels",
+            implying((0..PARTS).map(|n| format!("{n:x}")).collect()),
+        ),
+    ] {
+        let bytes = schema.to_msgpack().unwrap();
+        let bound = LabelSchema::decode_bound(&bytes);
+        let (decoded, peak) = peak_of(|| LabelSchema::from_msgpack(&bytes));
+        assert_eq!(decoded.unwrap(), schema, "{what}");
+        assert!(
+            peak <= bound,
+            "{what}: {peak} bytes over a bound of {bound}"
+        );
+    }
 }
 
 /// What the commit depends on after the check is paid for as long as the

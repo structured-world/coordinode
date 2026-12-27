@@ -1281,7 +1281,7 @@ fn searched(
         ClaimPredicate::CandidatePublished { revision: 1 },
     ));
     for label in read {
-        let binding = stored_binding(engine, label).expect("binding");
+        let binding = current_binding(engine, label, &BTreeMap::new()).expect("binding");
         claims.insert(claim(
             label,
             ClaimPredicate::ImplicationsRead {
@@ -1438,7 +1438,9 @@ fn a_search_for_a_cycle_made_again_is_paid_for() {
 
 /// A node the attempt writes answered to the definition read and to its
 /// candidate: the candidate settling asks nothing more of it, any further
-/// change refuses the attempt. One of another label is not asked about.
+/// change refuses the attempt, and so does one rewritten in place before it
+/// settled, whose candidate the node never answered to. One of another label
+/// is not asked about.
 #[test]
 fn a_node_written_beside_a_search_for_a_cycle_keeps_its_definition() {
     use coordinode_core::graph::node::{NodeRecord, encode_node_key};
@@ -1465,7 +1467,17 @@ fn a_node_written_beside_a_search_for_a_cycle_keeps_its_definition() {
     further.add_property(due());
     further.schema_revision = 3;
 
-    let after = |became: &coordinode_core::schema::definition::LabelSchema, written: &str| {
+    // The same revision with another candidate, and that one put in force.
+    let mut rewritten = read.clone();
+    let mut other = read.candidate().expect("a candidate").clone();
+    other.properties.insert("due".into(), due());
+    rewritten.set_candidate(other);
+    let mut other_activated = rewritten.clone();
+    assert!(other_activated.activate_candidate());
+    other_activated.schema_revision = 2;
+
+    let after_all = |became: &[&coordinode_core::schema::definition::LabelSchema],
+                     written: &str| {
         let (engine, _d) = engine();
         store_label_schema(&engine, &read);
         let (mut points, claims) = searched(&engine, &["B"]);
@@ -1475,17 +1487,129 @@ fn a_node_written_beside_a_search_for_a_cycle_keeps_its_definition() {
             Some(record.to_msgpack().expect("encode")),
         );
         let view = engine.snapshot();
-        store_label_schema(&engine, became);
+        for became in became {
+            store_label_schema(&engine, became);
+        }
         Evaluation::new(&engine, &[], &points, view)
             .with_claims(&claims)
             .decide(&claims.claims()[1])
             .expect("decide")
     };
+    let after = |became, written| after_all(&[became], written);
     assert_eq!(after(&withdrawn, "B"), Verdict::Holds);
     assert_eq!(after(&activated, "B"), Verdict::Holds);
     assert_eq!(after(&further, "B"), Verdict::Broken);
     assert_eq!(after(&further, "A"), Verdict::Broken, "A comes to imply B");
     assert_eq!(after(&further, "User"), Verdict::Holds);
+
+    let substituted = [&rewritten, &other_activated];
+    assert_eq!(after_all(&substituted, "B"), Verdict::Broken);
+    assert_eq!(after_all(&substituted, "User"), Verdict::Holds);
+}
+
+/// What tells whether the attempt writes a node under a changed label takes
+/// the labels of the nodes alone: a large property costs nothing, and one
+/// that could not even be decoded is not met. The definitions compared for
+/// such a node are paid for before they are decoded, and a budget too narrow
+/// for them is that refusal.
+/// Bug prevented: every node of the batch was decoded whole, outside the
+/// memory limit of the restore, for each definition that changed.
+#[test]
+fn a_node_beside_a_search_for_a_cycle_costs_its_labels_alone() {
+    use coordinode_core::budget::QueryBudget;
+    use coordinode_core::graph::node::{NodeRecord, encode_node_key};
+    use coordinode_core::graph::types::Value;
+    use coordinode_core::index::identity::GenerationId;
+    use coordinode_core::schema::definition::{
+        LabelCandidate, PropertyDef, PropertyType, SchemaMode,
+    };
+
+    const NAME: usize = 1 << 10;
+    const PROPERTY: usize = 1 << 20;
+    let mut read = implying("B", &[], 1);
+    read.add_property(PropertyDef::new("x".repeat(NAME), PropertyType::String));
+    read.set_candidate(LabelCandidate {
+        properties: read.properties.clone(),
+        mode: SchemaMode::Validated,
+        implies: None,
+        operation: GenerationId::from_raw(7),
+    });
+    let mut activated = read.clone();
+    assert!(activated.activate_candidate());
+    activated.schema_revision = 2;
+
+    // The verdict and the most it took within `limit`, `kept` bytes of the
+    // record of a node of `written` being there.
+    let decided = |written: &str, property: usize, kept: usize, limit: u64| {
+        let (engine, _d) = engine();
+        store_label_schema(&engine, &read);
+        let (mut points, claims) = searched(&engine, &["B"]);
+        let mut record = NodeRecord::with_labels(ids(&engine, &[written]));
+        record.set(1, Value::String("y".repeat(property)));
+        let mut bytes = record.to_msgpack().expect("encode");
+        bytes.truncate(kept);
+        points.insert((Partition::Node, encode_node_key(0, node(1))), Some(bytes));
+        let view = engine.snapshot();
+        store_label_schema(&engine, &activated);
+        let budget = QueryBudget::new(limit);
+        let verdict = Evaluation::new(&engine, &[], &points, view)
+            .with_claims(&claims)
+            .with_budget(Some(&budget))
+            .decide(&claims.claims()[1]);
+        assert_eq!(budget.memory_used(), 0, "all of it is given back");
+        (verdict, budget.memory_peak())
+    };
+    let whole = usize::MAX;
+    let (small, peak) = decided("B", 1, whole, u64::MAX);
+    assert_eq!(small.expect("decide"), Verdict::Holds);
+    let (large, over_large) = decided("B", PROPERTY, whole, u64::MAX);
+    assert_eq!(large.expect("decide"), Verdict::Holds);
+    assert_eq!(over_large, peak, "the property is not paid for");
+    let (torn, _) = decided("B", PROPERTY, 64, u64::MAX);
+    assert_eq!(torn.expect("decide"), Verdict::Holds, "nor read");
+
+    // The candidate read is a claim of its own, decided after: over a node of
+    // another label it reads no more, over one of the label it still does.
+    let held_to_the_candidate = |written: &str| {
+        let (engine, _d) = engine();
+        store_label_schema(&engine, &read);
+        let (mut points, claims) = searched(&engine, &["B"]);
+        let mut record = NodeRecord::with_labels(ids(&engine, &[written]));
+        record.set(1, Value::String("y".repeat(PROPERTY)));
+        let mut bytes = record.to_msgpack().expect("encode");
+        bytes.truncate(64);
+        points.insert((Partition::Node, encode_node_key(0, node(1))), Some(bytes));
+        let view = engine.snapshot();
+        store_label_schema(&engine, &activated);
+        let evaluation = Evaluation::new(&engine, &[], &points, view).with_claims(&claims);
+        let searched = evaluation.decide(&claims.claims()[1]);
+        assert_eq!(searched.expect("decide"), Verdict::Holds);
+        evaluation.decide(&schema_claim(
+            "B",
+            ClaimPredicate::CandidateAdmits { revision: 1 },
+        ))
+    };
+    let other = held_to_the_candidate("User");
+    assert_eq!(other.expect("decide"), Verdict::Holds);
+    let carrier = held_to_the_candidate("B");
+    assert!(
+        matches!(&carrier, Err(StorageError::Serialization(_))),
+        "{carrier:?}"
+    );
+
+    // Wide enough for all but the definitions, which only a node of the label
+    // has compared.
+    let (other, without) = decided("User", 1, whole, u64::MAX);
+    assert_eq!(other.expect("decide"), Verdict::Holds);
+    assert!(without + (2 * NAME as u64) < peak, "{without} of {peak}");
+    let limit = without + NAME as u64;
+    let (other, _) = decided("User", 1, whole, limit);
+    assert_eq!(other.expect("decide"), Verdict::Holds);
+    let (refused, _) = decided("B", 1, whole, limit);
+    assert!(
+        matches!(&refused, Err(StorageError::Budget(_))),
+        "{refused:?}"
+    );
 }
 
 /// Removing a label's schema admits every node, whatever they hold.

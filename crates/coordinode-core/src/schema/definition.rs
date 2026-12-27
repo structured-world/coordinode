@@ -770,30 +770,34 @@ impl LabelSchema {
     /// Whether this definition does nothing to `earlier` but decide its
     /// candidate: in force now or withdrawn, and with it the presence and
     /// type constraints the same proof was to establish. A node that
-    /// satisfied `earlier` and its candidate satisfies this one.
-    pub fn only_settles(&self, earlier: &Self) -> bool {
-        if earlier.candidate.is_none() || self.candidate.is_some() {
+    /// satisfied `earlier` and its candidate satisfies this one. Neither is
+    /// copied: both are taken apart.
+    pub fn only_settles(mut self, mut earlier: Self) -> bool {
+        let candidate = earlier.candidate.take();
+        if candidate.is_none() || self.candidate.is_some() {
             return false;
         }
         let proved_with_it = |c: &NodeConstraint| {
             c.state == ConstraintState::Validating && c.checks_each_node() && !c.owns_index()
         };
-        let mut withdrawn = earlier.clone();
-        withdrawn.schema_revision = self.schema_revision;
-        let mut activated = withdrawn.clone();
+        earlier.schema_revision = self.schema_revision;
+        // The constraints are compared apart from the rest, for each outcome
+        // leaves its own of them.
+        let now = core::mem::take(&mut self.constraints);
+        let mut before = core::mem::take(&mut earlier.constraints);
 
-        withdrawn.candidate = None;
-        withdrawn.constraints.retain(|c| !proved_with_it(c));
-        if *self == withdrawn {
+        let withdrawn = before.iter().filter(|c| !proved_with_it(c)).eq(now.iter());
+        if withdrawn && self == earlier {
             return true;
         }
-        activated.activate_candidate();
-        for constraint in &mut activated.constraints {
+        earlier.candidate = candidate;
+        earlier.activate_candidate();
+        for constraint in &mut before {
             if proved_with_it(constraint) {
                 constraint.state = ConstraintState::Active;
             }
         }
-        *self == activated
+        before == now && self == earlier
     }
 
     /// Whether some stored node could break this definition. A FLEXIBLE one
@@ -983,6 +987,22 @@ impl LabelSchema {
         #[cfg(feature = "count-decodes")]
         DEFINITIONS_DECODED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         rmp_serde::from_slice(data)
+    }
+
+    /// The most memory [`Self::from_msgpack`] allocates for `data`, known
+    /// from its length alone, so it can be paid for before the decoding.
+    pub fn decode_bound(data: &[u8]) -> usize {
+        // A constraint takes seventeen bytes at least: a header, an empty
+        // name, an empty list, the names of its kind and of its state, and no
+        // scope.
+        const CONSTRAINTS: usize = (3 * size_of::<NodeConstraint>()).div_ceil(17);
+        const PER_BYTE: usize = if CONSTRAINTS > DECODED_PER_BYTE {
+            CONSTRAINTS
+        } else {
+            DECODED_PER_BYTE
+        };
+        // The properties in force and the candidate's.
+        data.len() * PER_BYTE + 2 * PROPERTY_NODE
     }
 
     /// The kind and the implied labels of the definition encoded in `data`,
@@ -1625,24 +1645,30 @@ impl EdgeTypeSchema {
     /// The most memory [`Self::from_msgpack`] allocates for `data`, known
     /// from its length alone, so it can be paid for before the decoding.
     pub fn decode_bound(data: &[u8]) -> usize {
-        // A list of empty strings holds a `String` for each byte, in a
-        // buffer that doubles as it grows with the one it is copied from
-        // beside it.
-        const STRINGS: usize = 3 * size_of::<String>();
-        // A declared property takes seven bytes at least: its name twice and
-        // its five fields behind a header. The tree keeps its entries in
-        // nodes of eleven, half full at least but for the first, which is
-        // allocated whole for one entry.
-        const PROPERTY: usize = size_of::<(String, PropertyDef)>();
-        const PROPERTIES: usize = (3 * PROPERTY).div_ceil(7);
-        const PER_BYTE: usize = if STRINGS > PROPERTIES {
-            STRINGS
-        } else {
-            PROPERTIES
-        };
-        data.len() * PER_BYTE + 12 * PROPERTY
+        data.len() * DECODED_PER_BYTE + PROPERTY_NODE
     }
 }
+
+/// The most memory the names and the property definitions of a definition
+/// take decoded, for each byte they are encoded in.
+const DECODED_PER_BYTE: usize = {
+    // A list of empty strings holds a `String` for each byte, in a buffer
+    // that doubles as it grows with the one it is copied from beside it.
+    const STRINGS: usize = 3 * size_of::<String>();
+    // A declared property takes seven bytes at least: its name twice and its
+    // five fields behind a header. The tree keeps its entries in nodes of
+    // eleven, half full at least but for the first, which is allocated whole
+    // for one entry: [`PROPERTY_NODE`].
+    const PROPERTIES: usize = (3 * size_of::<(String, PropertyDef)>()).div_ceil(7);
+    if STRINGS > PROPERTIES {
+        STRINGS
+    } else {
+        PROPERTIES
+    }
+};
+
+/// A node of the tree a definition's properties are decoded into.
+const PROPERTY_NODE: usize = 12 * size_of::<(String, PropertyDef)>();
 
 // -- Key encoding --
 

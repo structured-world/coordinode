@@ -100,7 +100,7 @@ pub(super) fn admits_stored(
     budget: Option<&QueryBudget>,
 ) -> StorageResult<Verdict> {
     let key = encode_edge_type_schema_key(edge_type, revision);
-    let Some(body) = staged_schema_read(engine, staged_points, &key)? else {
+    let Some(body) = staged_schema_read(engine, staged_points, key.clone())? else {
         // An activation of a revision that is nowhere describes nothing the
         // relationships could be checked against.
         return Ok(Verdict::Undecidable);

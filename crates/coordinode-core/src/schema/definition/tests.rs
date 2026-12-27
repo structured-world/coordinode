@@ -964,28 +964,36 @@ fn a_definition_only_settles_a_candidate_put_in_force_or_withdrawn() {
         operation: crate::index::identity::GenerationId::from_raw(4),
     });
 
+    let settles =
+        |now: &LabelSchema, earlier: &LabelSchema| now.clone().only_settles(earlier.clone());
     let mut withdrawn = plain.clone();
     withdrawn.schema_revision = earlier.schema_revision + 1;
-    assert!(withdrawn.only_settles(&earlier));
+    assert!(settles(&withdrawn, &earlier));
+    let mut kept = withdrawn.clone();
+    kept.constraints = earlier.constraints.clone();
+    assert!(!settles(&kept, &earlier), "its check left behind");
 
     let mut activated = earlier.clone();
     activated.activate_candidate();
     activated.schema_revision += 1;
     assert!(
-        !activated.only_settles(&earlier),
+        !settles(&activated, &earlier),
         "a proved check left unestablished"
     );
     activated.constraints[1].state = ConstraintState::Active;
-    assert!(activated.only_settles(&earlier));
+    assert!(settles(&activated, &earlier));
 
     let mut indexed = activated.clone();
     indexed.constraints[0].state = ConstraintState::Active;
-    assert!(!indexed.only_settles(&earlier), "an index build as well");
+    assert!(!settles(&indexed, &earlier), "an index build as well");
     let mut further = activated.clone();
     further.add_property(PropertyDef::new("due", PropertyType::Int).not_null());
-    assert!(!further.only_settles(&earlier), "another change as well");
-    assert!(!earlier.only_settles(&earlier), "nothing decided");
-    assert!(!plain.only_settles(&plain), "nothing to decide");
+    assert!(!settles(&further, &earlier), "another change as well");
+    let mut mixed = withdrawn;
+    mixed.constraints = activated.constraints;
+    assert!(!settles(&mixed, &earlier), "one outcome's checks alone");
+    assert!(!settles(&earlier, &earlier), "nothing decided");
+    assert!(!settles(&plain, &plain), "nothing to decide");
 }
 
 /// A candidate changing what a type implies keeps the implications in force
