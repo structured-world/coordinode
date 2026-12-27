@@ -305,7 +305,7 @@ impl Shared {
             super::BuildPhase::Indexing { indexed: None },
         );
         if let Some(registry) = self.env.vector_registry() {
-            registry.follow_dimension(def);
+            registry.survey_begins(def);
         }
         let executed = Executed::caught(|| {
             self.try_execute_vector(def, claim).unwrap_or_else(|e| {
@@ -428,7 +428,7 @@ impl Shared {
                 Surveyed::Stopped => return Ok(None),
                 // What was met was met for other nodes: a commit let through
                 // by it and not admitted yet is judged again.
-                Surveyed::CarriersMoved => registry.follow_dimension(def),
+                Surveyed::CarriersMoved => registry.survey_begins(def),
             }
         }
     }

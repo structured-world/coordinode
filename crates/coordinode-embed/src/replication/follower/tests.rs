@@ -51,11 +51,11 @@ fn a_first_vector_waiting_for_another_members_build_ends_with_its_outcome() {
     const SOON: Duration = Duration::from_secs(20);
     for withdrawn in [false, true] {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut db = Database::open(dir.path()).expect("open");
-        db.execute_cypher("CREATE (:Probe {vec: [1.0, 0.0]})")
+        let db = Database::open(dir.path()).expect("open");
+        // As the other member's CREATE binds them, before its definition.
+        db.field_registrar()
+            .register(&["Probe", "vec"], None)
             .expect("bind the names");
-        db.execute_cypher("MATCH (n:Probe) DELETE n")
-            .expect("leave none stored");
         let mut published = None;
         db.commit_catalog_unseen(|txn| {
             let config = VectorIndexConfig {

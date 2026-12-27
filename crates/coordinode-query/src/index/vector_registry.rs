@@ -741,9 +741,11 @@ pub struct VectorIndexRegistry {
     /// Shared with the builds the registry starts, which outlive its borrow.
     held_changes: Arc<crate::index::selection::HeldChanges>,
     /// What the catalog said of each index declared without a dimension that
-    /// is followed ([`Self::follow_dimension`]). By identity, so nothing said
-    /// of an index removed since reaches the one in its place.
-    dimensions: RwLock<HashMap<IndexId, CatalogDimension>>,
+    /// is followed ([`Self::follow_dimension`]), beside the latest generation
+    /// it was followed at. By identity, so nothing said of an index removed
+    /// since reaches the one in its place, nor of the survey of an earlier
+    /// generation a later one.
+    dimensions: RwLock<HashMap<IndexId, (GenerationId, CatalogDimension)>>,
 }
 
 /// The build owning one generation's index.
@@ -2122,21 +2124,40 @@ impl VectorIndexRegistry {
     /// without one, from before its registration to its removal: a commit
     /// with a vector of it is judged by the catalog, not by what the graphs
     /// here reached. An index that declares its dimension has nothing to
-    /// follow. A dimension taken stays; what an earlier survey met, or that it
-    /// did not end, is forgotten: another one begins.
+    /// follow. What is known of the generation of `def` stays, a survey that
+    /// failed before the index was registered too; of an earlier one only a
+    /// dimension taken does. A definition read before a later generation was
+    /// followed changes nothing.
     pub fn follow_dimension(&self, def: &IndexDefinition) {
-        if coordinode_modality::takes_first_dimension(def) {
-            self.dimensions
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .entry(def.id)
-                .and_modify(|known| {
-                    if !matches!(known, CatalogDimension::Bound(_)) {
-                        *known = CatalogDimension::Open;
-                    }
-                })
-                .or_insert(CatalogDimension::Open);
+        self.follow(def, false);
+    }
+
+    /// [`Self::follow_dimension`] as a survey of the vectors stored for `def`
+    /// begins: what one before it met, or that it did not end, is forgotten.
+    pub(crate) fn survey_begins(&self, def: &IndexDefinition) {
+        self.follow(def, true);
+    }
+
+    fn follow(&self, def: &IndexDefinition, surveyed_anew: bool) {
+        if !coordinode_modality::takes_first_dimension(def) {
+            return;
         }
+        self.dimensions
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(def.id)
+            .and_modify(|(generation, known)| {
+                // Generations are numbered upwards.
+                if def.generation < *generation {
+                    return;
+                }
+                let afresh = surveyed_anew || def.generation > *generation;
+                *generation = def.generation;
+                if afresh && !matches!(known, CatalogDimension::Bound(_)) {
+                    *known = CatalogDimension::Open;
+                }
+            })
+            .or_insert((def.generation, CatalogDimension::Open));
     }
 
     /// What is known here of the dimension of the index `id`; `None` when it
@@ -2146,31 +2167,26 @@ impl VectorIndexRegistry {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&id)
-            .copied()
+            .map(|(_, known)| *known)
     }
 
     /// Tell the commits waiting for the survey `generation` that its executor
-    /// here failed without an outcome. Nothing for a generation not
-    /// registered, or of an index whose dimension is taken.
+    /// here failed without an outcome, whether the index has a graph
+    /// registered yet or not: one registered later meets it. Nothing for a
+    /// generation not followed or no longer the latest, or of an index whose
+    /// dimension is taken.
     pub(crate) fn survey_unended(&self, generation: GenerationId) {
-        let index = self
-            .definitions
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .find(|def| def.generation == generation)
-            .map(|def| def.id);
-        let Some(index) = index else {
-            return;
-        };
         {
             let mut dimensions = self
                 .dimensions
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
-            match dimensions.get_mut(&index) {
-                None | Some(CatalogDimension::Bound(_)) => return,
-                Some(known) => *known = CatalogDimension::Unended,
+            let surveyed = dimensions
+                .values_mut()
+                .find(|(followed, _)| *followed == generation);
+            match surveyed {
+                None | Some((_, CatalogDimension::Bound(_))) => return,
+                Some((_, known)) => *known = CatalogDimension::Unended,
             }
         }
         self.held_changes.changed();
@@ -2186,7 +2202,7 @@ impl VectorIndexRegistry {
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
             match dimensions.get_mut(&id) {
-                Some(known @ CatalogDimension::Open) => {
+                Some((_, known @ CatalogDimension::Open)) => {
                     *known = CatalogDimension::Surveyed(dimension);
                 }
                 _ => return,
@@ -2213,8 +2229,8 @@ impl VectorIndexRegistry {
                     .write()
                     .unwrap_or_else(PoisonError::into_inner);
                 match dimensions.get_mut(&id) {
-                    None | Some(CatalogDimension::Bound(_)) => return,
-                    Some(known) => *known = CatalogDimension::Bound(dimension),
+                    None | Some((_, CatalogDimension::Bound(_))) => return,
+                    Some((_, known)) => *known = CatalogDimension::Bound(dimension),
                 }
             }
             definitions

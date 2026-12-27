@@ -237,6 +237,13 @@ fn a_survey_that_could_not_be_recorded_is_told_and_taken_up_again() {
         Some(CatalogDimension::Unended)
     );
     assert_ne!(env.known().held_changes().seen(), seen, "nobody was woken");
+    // The registration that follows, as a member makes it, does not begin
+    // another survey: a commit waiting for one would never be woken.
+    env.known().follow_dimension(&def);
+    assert_eq!(
+        env.known().dimension_of(def.id),
+        Some(CatalogDimension::Unended)
+    );
 
     env.inject(None);
     build(&builds, &def);

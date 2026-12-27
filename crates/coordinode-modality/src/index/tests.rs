@@ -891,7 +891,21 @@ fn a_vector_index_takes_one_dimension_for_good() {
     let mut other = begin();
     store.bind_dimension_txn(&mut other, raced.id, 2).unwrap();
     commit(&mut other).unwrap();
-    assert!(matches!(commit(&mut build), Err(CommitError::Conflict(_))));
+    let key = encode_vector_dimension_key(raced.id.as_raw());
+    let (_, taken_at) = fx
+        .engine
+        .get_conditioned(Partition::Idx, &key)
+        .unwrap()
+        .expect("taken by the other");
+    let lost = commit(&mut build);
+    assert!(
+        matches!(
+            lost,
+            Err(CommitError::RevisionMismatch { expected: None, current: Some(at) })
+                if at == taken_at
+        ),
+        "{lost:?}"
+    );
     assert_eq!(store.bound_dimension(raced.id).unwrap(), Some(2));
 
     assert_eq!(
@@ -966,12 +980,20 @@ fn a_proposed_dimension_is_of_one_change_and_ends_with_it() {
         .unwrap();
     let read = version_of(lookup.id);
     write(read, b"n1", 2).unwrap();
-    assert!(matches!(commit(&mut blind), Err(CommitError::Conflict(_))));
+    let lost = commit(&mut blind);
     let (dimension, at) = store
         .proposed_dimension(def.id, change)
         .unwrap()
         .expect("recorded");
     assert_eq!(dimension, 2);
+    assert!(
+        matches!(
+            lost,
+            Err(CommitError::RevisionMismatch { expected: None, current: Some(current) })
+                if current == at
+        ),
+        "{lost:?}"
+    );
     assert_eq!(store.proposed_dimension(def.id, other).unwrap(), None);
     assert_eq!(store.bound_dimension(def.id).unwrap(), None);
 

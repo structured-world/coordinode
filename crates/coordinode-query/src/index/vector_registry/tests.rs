@@ -1169,7 +1169,7 @@ fn nothing_told_of_a_replaced_index_reaches_the_new_one() {
         assert_eq!(reg.dimension_of(id(2)), Some(CatalogDimension::Surveyed(3)));
         reg.survey_unended(GenerationId::from_raw(2));
         assert_eq!(reg.dimension_of(id(2)), Some(CatalogDimension::Unended));
-        reg.follow_dimension(&undeclared(2));
+        reg.survey_begins(&undeclared(2));
         assert_eq!(
             reg.dimension_of(id(2)),
             Some(CatalogDimension::Open),
@@ -1181,7 +1181,7 @@ fn nothing_told_of_a_replaced_index_reaches_the_new_one() {
         reg.take_dimension(id(2), 2);
         reg.survey_met(id(2), 2);
         reg.survey_unended(GenerationId::from_raw(2));
-        reg.follow_dimension(&undeclared(2));
+        reg.survey_begins(&undeclared(2));
         assert_eq!(reg.dimension_of(id(2)), Some(CatalogDimension::Bound(3)));
         assert_eq!(
             write(&reg, 2, &[1.0, 0.0]),
@@ -1190,6 +1190,40 @@ fn nothing_told_of_a_replaced_index_reaches_the_new_one() {
         assert!(reg.unregister_index(id(2)));
         assert!(!reg.has_index("Doc", "embedding"));
     }
+}
+
+/// A survey that failed before its index was registered here is known to the
+/// registration that follows, so no commit waits for it. What is told of the
+/// survey of an earlier generation, and a definition read before the later
+/// one was followed, change nothing of the later one's.
+#[test]
+fn a_failed_survey_is_known_by_its_generation_before_the_index_is_registered() {
+    let id = crate::index::IndexId::from_raw(1);
+    let (earlier, mut later) = (undeclared(1), undeclared(1));
+    later.generation = GenerationId::from_raw(earlier.generation.as_raw() + 1);
+    let reg = VectorIndexRegistry::new();
+
+    reg.survey_unended(earlier.generation);
+    assert_eq!(reg.dimension_of(id), None, "not followed");
+
+    reg.follow_dimension(&earlier);
+    let seen = reg.held_changes().seen();
+    reg.survey_unended(earlier.generation);
+    assert_eq!(reg.dimension_of(id), Some(CatalogDimension::Unended));
+    assert_ne!(reg.held_changes().seen(), seen, "nobody was woken");
+    follow_undeclared(&reg, 1, false);
+    assert_eq!(reg.dimension_of(id), Some(CatalogDimension::Unended));
+    reg.survey_begins(&earlier);
+    assert_eq!(reg.dimension_of(id), Some(CatalogDimension::Open));
+
+    reg.follow_dimension(&later);
+    assert_eq!(reg.dimension_of(id), Some(CatalogDimension::Open));
+    reg.survey_unended(earlier.generation);
+    assert_eq!(reg.dimension_of(id), Some(CatalogDimension::Open));
+    reg.survey_unended(later.generation);
+    reg.follow_dimension(&earlier);
+    reg.survey_begins(&earlier);
+    assert_eq!(reg.dimension_of(id), Some(CatalogDimension::Unended));
 }
 
 /// An index that takes its dimension while it is prepared for a change drops

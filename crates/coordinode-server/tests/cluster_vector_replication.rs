@@ -569,7 +569,7 @@ async fn writes_replicated_during_a_follower_build_reach_its_index() {
 async fn the_dimension_a_first_vector_takes_applies_on_a_follower() {
     use coordinode_core::txn::command::{ActingContext, Principal};
     use coordinode_embed::DatabaseError;
-    use coordinode_embed::db::{StatementOptions, TransactionOptions};
+    use coordinode_embed::db::{CommitOptions, StatementOptions, TransactionOptions};
     use coordinode_embed::operation::IssuerId;
     use coordinode_modality::{IndexStore as _, LocalIndexStore};
     use coordinode_vector::hnsw::VectorDomainError;
@@ -626,7 +626,7 @@ async fn the_dimension_a_first_vector_takes_applies_on_a_follower() {
     let tx = n1
         .db
         .begin_transaction_with(&TransactionOptions {
-            actor: Some(wes),
+            actor: Some(wes.clone()),
             ..TransactionOptions::trusted()
         })
         .unwrap();
@@ -641,7 +641,16 @@ async fn the_dimension_a_first_vector_takes_applies_on_a_follower() {
     n1.db
         .execute_cypher("REVOKE ALL ON NAMESPACE default FROM PRINCIPAL 'wes' IN 'idp'")
         .unwrap();
-    let refused = n1.db.commit_transaction_as(tx, &issuer.next().unwrap());
+    // Committed by its own principal: the host's trusted access does not reach
+    // another's transaction.
+    let refused = n1.db.commit_transaction_with(
+        tx,
+        &CommitOptions {
+            operation: Some(&issuer.next().unwrap()),
+            actor: Some(&wes),
+            ..CommitOptions::default()
+        },
+    );
     assert!(
         matches!(refused, Err(DatabaseError::AccessRefused(_))),
         "{refused:?}"
