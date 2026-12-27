@@ -43,7 +43,7 @@ use openraft::async_runtime::watch::WatchReceiver as _;
 /// Hard timeout for cluster tests.
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-use coordinode_test_fixtures::{TestPki, alloc_port, member_engine, member_engine_at};
+use coordinode_test_fixtures::{SilentPeer, TestPki, alloc_port, member_engine, member_engine_at};
 
 /// The CA the members of a test's group prove their identities under.
 static PKI: std::sync::LazyLock<TestPki> = std::sync::LazyLock::new(TestPki::new);
@@ -3299,43 +3299,49 @@ async fn a_peer_that_refuses_every_call_is_retried_at_the_backoff() {
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_does_not_wait_out_a_peer_that_never_answers() {
     let result = tokio::time::timeout(Duration::from_secs(60), async {
-        // Accepts connections and never reads from or answers them.
-        let black_hole = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let hole = black_hole.local_addr().expect("local addr");
-        let holder = tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Ok((conn, _)) = black_hole.accept().await {
-                held.push(conn);
-            }
-        });
+        let peer = SilentPeer::listen().await;
 
-        let n1 = create_leader(1, alloc_port()).await;
-        await_leadership(&n1.node).await;
+        // Far past the bound below, so a shutdown that waits the dial out
+        // cannot pass for one that is merely slow.
+        let port = alloc_port();
+        let connections = PeerConnections::new(PKI.context(1)).with_timeouts(
+            coordinode_wire::peer::PeerTimeouts {
+                connect: Duration::from_secs(20),
+                ..Default::default()
+            },
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine =
+            Arc::new(StorageEngine::open(&node_storage(dir.path(), 0)).expect("open the store"));
+        let node = RaftNode::open_cluster(
+            1,
+            Arc::clone(&engine),
+            format!("127.0.0.1:{port}").parse().expect("addr"),
+            format!("http://127.0.0.1:{port}"),
+            Arc::new(connections),
+        )
+        .await
+        .expect("open the leader");
+        await_leadership(&node).await;
         // Not blocking: the learner never catches up. Its connection stalls
-        // in the TLS handshake the hole never answers.
-        n1.node
-            .raft()
+        // in the TLS handshake the peer never answers.
+        node.raft()
             .add_learner(
                 2,
                 coordinode_raft::member::MemberNode::new(
-                    format!("http://{hole}"),
+                    format!("http://{}", peer.addr()),
                     Some(coordinode_raft::member::MemberIdentity::from(&ident(2))),
                 ),
                 false,
             )
             .await
             .expect("add learner");
-        // Let replication reach the peer and stall there.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // The connection is dialed only for a call waiting to travel on it.
+        peer.dialed().await;
 
         let started = tokio::time::Instant::now();
-        n1.node.shutdown().await.expect("shutdown");
+        node.shutdown().await.expect("shutdown");
         let took = started.elapsed();
-        let TestNode {
-            node, engine, _dir, ..
-        } = n1;
         drop(node);
 
         assert_eq!(
@@ -3348,7 +3354,6 @@ async fn shutdown_does_not_wait_out_a_peer_that_never_answers() {
             took < Duration::from_secs(5),
             "shutdown waited {took:?} on a peer that never answers"
         );
-        holder.abort();
     })
     .await;
 
