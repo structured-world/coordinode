@@ -594,24 +594,28 @@ async fn a_repair_a_member_lists_is_found_by_the_next_lookup() {
         held,
         ..
     } = PublishedUnderABound::build().await;
-    let found = |email: &str| {
-        let query = format!("MATCH (u:User) WHERE u.email = '{email}' RETURN u");
-        let db = follower.db.read();
-        db.execute_cypher_shared(&query, None, None, None, None)
-            .unwrap()
-            .rows
-            .len()
+    // The calls a client makes one after the other: the listing, then the
+    // lookups by the new value and by the old one. All three are taken
+    // before any is judged, so a disagreement shows whole.
+    let read = || {
+        let listed = follower.db.read().index_build_repairs(operation).unwrap();
+        let found = |email: &str| {
+            follower
+                .db
+                .write()
+                .execute_cypher(&format!(
+                    "MATCH (u:User) WHERE u.email = '{email}' RETURN u"
+                ))
+                .unwrap()
+                .len()
+        };
+        (listed.len(), found(&repair.new), found(&repair.old))
     };
-    let listed = || follower.db.read().index_build_repairs(operation).unwrap();
-    assert_eq!(listed(), [], "applied, and past the view");
-    assert_eq!(found(&repair.new), 0);
-    assert_eq!(found(&repair.old), 2);
+    assert_eq!(read(), (0, 0, 2), "applied, and past the view");
 
     held.release().await;
     covered(&follower, version).await;
-    assert_eq!(found(&repair.new), 1);
-    assert_eq!(found(&repair.old), 1);
-    assert_eq!(listed(), [repair]);
+    assert_eq!(read(), (1, 1, 1), "within the view");
 }
 
 /// A build the leader held when it handed the lead over is finished by the

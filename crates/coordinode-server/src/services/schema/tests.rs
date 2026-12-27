@@ -790,6 +790,115 @@ async fn a_constraint_build_repairs_a_duplicate_and_lists_it() {
     assert_eq!(reason(&refused), "CATALOG_CHANGE_REFUSED");
 }
 
+/// What ListIndexBuildRepairs answers for `operation`.
+async fn repairs_of(
+    svc: &SchemaServiceImpl,
+    operation: u64,
+) -> Result<Vec<schema::IndexBuildRepair>, Status> {
+    svc.list_index_build_repairs(Request::new(schema::ListIndexBuildRepairsRequest {
+        operation: Some(operation),
+    }))
+    .await
+    .map(|listed| listed.into_inner().repairs)
+}
+
+/// The operation a CREATE INDEX statement answered with.
+fn created_operation(svc: &SchemaServiceImpl, statement: &str) -> u64 {
+    let rows = svc
+        .database()
+        .write()
+        .execute_cypher(statement)
+        .expect("create the index");
+    match rows.first().and_then(|row| row.get("operation")) {
+        Some(Value::Int(operation)) => u64::try_from(*operation).expect("an operation"),
+        other => panic!("operation: {other:?}"),
+    }
+}
+
+/// A build that repaired nothing is answered with an empty list; an
+/// operation no build has is NOT_FOUND.
+#[tokio::test]
+async fn repairs_of_an_unknown_build_are_told_from_none() {
+    let (svc, _dir) = test_service();
+    let operation = created_operation(&svc, "CREATE INDEX c_city ON :Customer(city)");
+    assert_eq!(repairs_of(&svc, operation).await.expect("known"), []);
+
+    let unknown = repairs_of(&svc, operation + 1000)
+        .await
+        .expect_err("no such build");
+    assert_eq!(unknown.code(), tonic::Code::NotFound);
+    assert_eq!(reason(&unknown), "CATALOG_OBJECT_NOT_FOUND");
+}
+
+/// Dropping an index takes its finished build and the build's repairs away
+/// in one commit, so a reader is told of both or of neither: the repair
+/// while the drop is applied but past the view reads are answered at, and
+/// NOT_FOUND once the view holds the drop.
+/// Bug prevented: whether the operation exists was asked of the latest state
+/// and its repairs of the view, so the call failed with NOT_FOUND while the
+/// view still held both, and a drop between the two reads could be answered
+/// with an empty list, a state the build was never in.
+#[tokio::test]
+async fn a_dropped_build_is_listed_with_its_repair_until_the_view_holds_the_drop() {
+    let (svc, _dir) = test_service();
+    svc.database()
+        .write()
+        .execute_cypher("CREATE (:Customer {email: 'same@x'}), (:Customer {email: 'same@x'})")
+        .expect("seed");
+    let operation = created_operation(
+        &svc,
+        "CREATE UNIQUE INDEX c_email ON :Customer(email) ON DUPLICATE RENAME email",
+    );
+    let before = repairs_of(&svc, operation).await.expect("known");
+    assert_eq!(before.len(), 1, "one duplicate: {before:?}");
+
+    // A timestamp allocated and not yet in the log: no view passes it.
+    let (_, held) = {
+        let db = svc.database().read();
+        let engine = db.engine();
+        let oracle = engine.oracle().expect("an oracle");
+        engine.pending_commits().obligate(|| oracle.next().as_raw())
+    };
+    // The statement may answer only once the view covers it.
+    let db = Arc::clone(svc.database());
+    let dropping = std::thread::spawn(move || {
+        db.read()
+            .execute_cypher_shared("DROP INDEX c_email", None, None, None, None)
+            .map(drop)
+    });
+    let generation = coordinode_query::index::GenerationId::from_raw(operation);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while svc
+        .database()
+        .read()
+        .index_build(generation, Duration::ZERO)
+        .expect("the latest state")
+        .is_some()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the drop never applied"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let under_the_view = repairs_of(&svc, operation).await;
+
+    drop(held);
+    dropping
+        .join()
+        .expect("the statement's thread")
+        .expect("dropped");
+    let gone = repairs_of(&svc, operation).await;
+
+    assert_eq!(
+        under_the_view.expect("the view still holds the build"),
+        before
+    );
+    let gone = gone.expect_err("the view holds the drop");
+    assert_eq!(gone.code(), tonic::Code::NotFound);
+    assert_eq!(reason(&gone), "CATALOG_OBJECT_NOT_FOUND");
+}
+
 /// A uniqueness declared with a scope holds only among the nodes it admits:
 /// it is listed with the scope, enforced inside it and not outside, and a
 /// scope on a constraint other than UNIQUE is refused.
