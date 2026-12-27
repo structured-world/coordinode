@@ -830,10 +830,10 @@ async fn repairs_of_an_unknown_build_are_told_from_none() {
     assert_eq!(reason(&unknown), "CATALOG_OBJECT_NOT_FOUND");
 }
 
-/// Dropping an index takes its finished build and the build's repairs away
-/// in one commit, so a reader is told of both or of neither: the repair
-/// while the drop is applied but past the view reads are answered at, and
-/// NOT_FOUND once the view holds the drop.
+/// Dropping a uniqueness takes the finished build of its index and the
+/// build's repairs away in one commit, so a reader is told of both or of
+/// neither: the repair while the drop is applied but past the view reads are
+/// answered at, and NOT_FOUND once the view holds the drop.
 /// Bug prevented: whether the operation exists was asked of the latest state
 /// and its repairs of the view, so the call failed with NOT_FOUND while the
 /// view still held both, and a drop between the two reads could be answered
@@ -863,18 +863,25 @@ async fn a_dropped_build_is_listed_with_its_repair_until_the_view_holds_the_drop
     let db = Arc::clone(svc.database());
     let dropping = std::thread::spawn(move || {
         db.read()
-            .execute_cypher_shared("DROP INDEX c_email", None, None, None, None)
+            .execute_cypher_shared("DROP CONSTRAINT c_email", None, None, None, None)
             .map(drop)
     });
     let generation = coordinode_query::index::GenerationId::from_raw(operation);
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while svc
-        .database()
-        .read()
-        .index_build(generation, Duration::ZERO)
-        .expect("the latest state")
-        .is_some()
-    {
+    loop {
+        // Asked before the state is read: a statement over by then has
+        // applied its drop, or was refused.
+        let over = dropping.is_finished();
+        if svc
+            .database()
+            .read()
+            .index_build(generation, Duration::ZERO)
+            .expect("the latest state")
+            .is_none()
+        {
+            break;
+        }
+        assert!(!over, "the drop was refused: {:?}", dropping.join());
         assert!(
             std::time::Instant::now() < deadline,
             "the drop never applied"

@@ -121,7 +121,9 @@ fn repairs_are_listed_as_the_statements_snapshot_holds_the_build() {
     };
 
     let older = db.begin_transaction().expect("begin");
-    db.execute_cypher("DROP INDEX user_email").expect("drop");
+    // A unique index is a constraint's: the build goes with the constraint.
+    db.execute_cypher("DROP CONSTRAINT user_email")
+        .expect("drop");
     one(&db
         .execute_in_transaction(older, &list, None)
         .expect("the transaction's snapshot holds the build"));
