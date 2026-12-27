@@ -2048,8 +2048,10 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
             history,
             ..
         } = *admitted;
-        // A write reports its own commit and entry, never the index the read
-        // fence sampled, which does not cover it; a read its view.
+        // A write reports its own entry, never the index the read fence
+        // sampled, which does not cover it, and its own commit or the later
+        // one that put in force a definition it answers with; a read what its
+        // view saw.
         let receipt = super::causal::receipt(
             write_stats.commit_ts,
             write_stats.applied_index,
