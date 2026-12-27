@@ -229,6 +229,16 @@ enum Concluded {
     Moved,
 }
 
+/// A failed build as its executor told the catalog.
+struct Failure {
+    error: BuildError,
+    /// What the record leaves of the index.
+    on_failure: BuildFailure,
+    /// How the move went; the error of one the catalog did not take, which
+    /// leaves the index and the record as they were.
+    concluded: Result<Concluded, String>,
+}
+
 struct Shared {
     env: Arc<dyn BuildEnvironment>,
     /// Retunable while builds run: a seat and a backfill read it when they
@@ -1799,8 +1809,19 @@ impl Shared {
         taken: &Taken,
         error: BuildError,
     ) -> Result<Executed, String> {
+        let failure = self.record_failure(generation, taken, error);
+        self.settle_failure(generation, taken, failure)
+    }
+
+    /// The catalog's part of [`Self::fail`]. It waits for no build's claim on
+    /// a graph, so an executor filling one can make it.
+    fn record_failure(
+        &self,
+        generation: GenerationId,
+        taken: &Taken,
+        error: BuildError,
+    ) -> Failure {
         let env = self.env.as_ref();
-        let def = &taken.def;
         let reason = error.to_string();
         let mut on_failure = BuildFailure::Withdraw;
         let concluded = self.conclude(generation, taken, |txn, record, current| {
@@ -1811,9 +1832,32 @@ impl Shared {
             on_failure = record.on_failure;
             stage_failure(env, txn, current, record.on_failure, &reason)
         });
+        Failure {
+            error,
+            on_failure,
+            concluded,
+        }
+    }
+
+    /// The rest of [`Self::fail`]: this member's registry brought in line
+    /// with the recorded `failure`, and the outcome. It may wait for whoever
+    /// fills the graph, so the executor has let its own claim go.
+    fn settle_failure(
+        &self,
+        generation: GenerationId,
+        taken: &Taken,
+        failure: Failure,
+    ) -> Result<Executed, String> {
+        let def = &taken.def;
+        let Failure {
+            error,
+            on_failure,
+            concluded,
+        } = failure;
+        let reason = error.to_string();
         match concluded {
             Ok(Concluded::Landed(current)) => {
-                settle_registry(env, *current, on_failure, &reason).map_err(text)?;
+                settle_registry(self.env.as_ref(), *current, on_failure, &reason).map_err(text)?;
                 Ok(Executed::Outcome(IndexBuildOutcome::Failed(error)))
             }
             Ok(Concluded::Ended(outcome)) => Ok(Executed::Outcome(outcome)),

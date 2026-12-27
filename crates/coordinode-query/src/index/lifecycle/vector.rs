@@ -27,9 +27,9 @@ use coordinode_storage::engine::transaction::Transaction;
 use coordinode_vector::hnsw::VectorDomainError;
 
 use super::{
-    BuildEnvironment, BuildError, Concluded, Executed, IndexBuildOutcome, IndexBuildService,
-    IndexDefinition, IndexState, Shared, Slot, Taken, begin_catalog_move, cannot_move_here,
-    is_being_applied, is_contention, move_attempts, panic_message, text,
+    BuildEnvironment, BuildError, Concluded, Executed, Failure, IndexBuildOutcome,
+    IndexBuildService, IndexDefinition, IndexState, Shared, Slot, Taken, begin_catalog_move,
+    cannot_move_here, is_being_applied, is_contention, move_attempts, panic_message, text,
 };
 use crate::index::dimension::kept_dimension;
 use crate::index::membership::{
@@ -299,6 +299,8 @@ fn index_read_fails() -> bool {
 enum Surveyed {
     /// The build has an outcome.
     Concluded(Concluded),
+    /// The outcome could not be recorded, and the build failed by that.
+    Unpublished(Failure),
     /// Other nodes carry the label since: they are to be read.
     CarriersMoved,
     /// The process is closing, or the index was dropped.
@@ -406,7 +408,7 @@ impl Shared {
         match self.survey(registry, &taken, claim) {
             // The claim is let go by now: ending the build for good may wait
             // for whatever fills the graph.
-            Ok(Some(concluded)) => match concluded {
+            Ok(Some(Ok(concluded))) => match concluded {
                 Concluded::Landed(_) => Ok(Executed::Outcome(IndexBuildOutcome::Published {
                     indexed: None,
                 })),
@@ -414,22 +416,20 @@ impl Shared {
                 Concluded::Lost => Ok(Executed::Lost),
                 Concluded::Moved => self.lost_to_mover(def.generation, taken.token),
             },
+            Ok(Some(Err(failure))) => self.settle_failure(def.generation, &taken, failure),
             Ok(None) if self.stopping.load(core::sync::atomic::Ordering::Acquire) => {
                 // The record stays running, for the next process to take.
                 Ok(Executed::Lost)
             }
             // The index was dropped.
             Ok(None) => self.lost_to_mover(def.generation, taken.token),
-            Err(reason) => self.fail(
-                def.generation,
-                &taken,
-                BuildError::Other(format!("build index '{def}': {reason}")),
-            ),
+            Err(reason) => self.fail(def.generation, &taken, survey_failed(def, &reason)),
         }
     }
 
     /// Survey the vectors stored for the index `taken` names and conclude
-    /// with what they have; `None` when stopped first.
+    /// with what they have, or with the failure recorded for a conclusion the
+    /// catalog did not take; `None` when stopped first.
     ///
     /// # Errors
     ///
@@ -439,7 +439,7 @@ impl Shared {
         registry: &VectorIndexRegistry,
         taken: &Taken,
         claim: Option<BuildClaim>,
-    ) -> Result<Option<Concluded>, String> {
+    ) -> Result<Option<Result<Concluded, Failure>>, String> {
         let env = self.env.as_ref();
         let engine = env.engine();
         let def = &taken.def;
@@ -457,7 +457,8 @@ impl Shared {
         loop {
             crate::index::dimension::judge_by_registered(engine, &def.label);
             match self.survey_carriers(registry, taken, field, claim.take())? {
-                Surveyed::Concluded(concluded) => return Ok(Some(concluded)),
+                Surveyed::Concluded(concluded) => return Ok(Some(Ok(concluded))),
+                Surveyed::Unpublished(failure) => return Ok(Some(Err(failure))),
                 Surveyed::Stopped => return Ok(None),
                 // What was met was met for other nodes: a commit let through
                 // by it and not admitted yet is judged again.
@@ -500,31 +501,41 @@ impl Shared {
         }
 
         let found = Cell::new(SurveyedDimension::None);
-        let concluded: RefCell<Option<Result<Surveyed, String>>> = RefCell::new(None);
+        let concluded: RefCell<Option<Surveyed>> = RefCell::new(None);
         let met = |dimension| registry.survey_met(def, dimension);
         let conclude = |surveyed, vectors| {
             found.set(surveyed);
             if matches!(surveyed, SurveyedDimension::Mixed(..)) {
                 return false;
             }
-            let ended =
-                self.publish_surveyed(registry, taken, carriers.as_ref(), (surveyed, vectors));
+            let ended = self
+                .publish_surveyed(registry, taken, carriers.as_ref(), (surveyed, vectors))
+                .unwrap_or_else(|reason| {
+                    // Recorded, and the waiting commits told, before the graph
+                    // is built on, as an outcome is: they do not wait for it.
+                    let failure =
+                        self.record_failure(def.generation, taken, survey_failed(def, &reason));
+                    if failure.concluded.is_err() {
+                        self.tell_unended_survey(def);
+                    }
+                    registry.held_changes().changed();
+                    Surveyed::Unpublished(failure)
+                });
             // The graph is this member's to fill while the index stands,
             // whoever ended its build; filled for carriers that moved since,
-            // it follows them as any other does. An outcome the catalog did
-            // not take leaves the index standing too, and whoever takes the
-            // build up again may be another member, or find it registered
-            // here: neither fills this graph.
-            let stands = matches!(
-                ended,
-                Err(_)
-                    | Ok(Surveyed::CarriersMoved
-                        | Surveyed::Concluded(
-                            Concluded::Landed(_)
-                                | Concluded::Lost
-                                | Concluded::Ended(IndexBuildOutcome::Published { .. })
-                        ))
-            );
+            // it follows them as any other does. A build the catalog took no
+            // outcome of leaves the index standing too, and whoever takes it
+            // up again may be another member, or find it registered here:
+            // neither fills this graph.
+            let stands = match &ended {
+                Surveyed::CarriersMoved | Surveyed::Concluded(Concluded::Landed(_)) => true,
+                Surveyed::Concluded(concluded) => concluded.leaves_the_index(),
+                Surveyed::Unpublished(failure) => failure
+                    .concluded
+                    .as_ref()
+                    .map_or(true, Concluded::leaves_the_index),
+                Surveyed::Stopped => false,
+            };
             *concluded.borrow_mut() = Some(ended);
             stands
         };
@@ -555,7 +566,7 @@ impl Shared {
         if let SurveyedDimension::Mixed(first, other) = found.get() {
             return Err(more_than_one(first, other));
         }
-        concluded.into_inner().unwrap_or(Ok(Surveyed::Stopped))
+        Ok(concluded.into_inner().unwrap_or(Surveyed::Stopped))
     }
 
     /// End the build `taken` holds with what its survey found: one commit
@@ -674,6 +685,22 @@ impl Shared {
             registry.held_changes().look();
         }
     }
+}
+
+impl Concluded {
+    /// Whether the index stands after a move of its build that did not land:
+    /// another mover published it, or has the build.
+    fn leaves_the_index(&self) -> bool {
+        matches!(
+            self,
+            Self::Lost | Self::Ended(IndexBuildOutcome::Published { .. })
+        )
+    }
+}
+
+/// The error of the build of `def` whose survey ended by `reason`.
+fn survey_failed(def: &IndexDefinition, reason: &str) -> BuildError {
+    BuildError::Other(format!("build index '{def}': {reason}"))
 }
 
 /// Why an index cannot hold stored vectors of the dimensions `first` and
