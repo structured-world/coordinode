@@ -785,7 +785,7 @@ fn judge_post_state(
     keys.sort_unstable();
     keys.dedup();
     let mut vectors = vectors.map(|registry| {
-        CommittedVectors::settling(registry, &coordinode_modality::dropped_definitions(txn))
+        CommittedVectors::settling(registry, coordinode_modality::dropped_definitions(txn))
     });
     let store = LocalSchemaStore::new(engine);
     let mut catalog = LabelCatalog::default();

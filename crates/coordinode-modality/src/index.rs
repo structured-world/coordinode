@@ -1506,8 +1506,9 @@ pub fn takes_first_dimension(def: &IndexDescriptor) -> bool {
 /// process keeps for them stays until then: a transaction rolled back or
 /// refused drops nothing.
 pub fn dropped_definitions(txn: &Transaction<'_>) -> Vec<IndexId> {
-    // An empty key takes no memory: a commit that changes no catalog record
-    // pays for one look into its writes.
+    if !txn.removes_definitions() {
+        return Vec::new();
+    }
     txn.write_buffer()
         .range((Partition::Schema, Vec::new())..)
         .take_while(|((part, _), _)| *part == Partition::Schema)
@@ -2531,6 +2532,7 @@ impl IndexStore for LocalIndexStore<'_> {
         def: &IndexDefinition,
     ) -> StoreResult<()> {
         txn.delete(Partition::Schema, &def.schema_key())?;
+        txn.note_definition_removal();
         // The values' ownership revisions go with the index: an identity is
         // never handed out again, so no later index meets them.
         if def.unique {

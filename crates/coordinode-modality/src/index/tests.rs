@@ -1904,7 +1904,8 @@ fn dropped_builds_go_whatever_their_state_and_while_they_move() {
 }
 
 /// A transaction names the definitions it drops, and those alone: neither
-/// one it writes nor any other catalog record it removes.
+/// one it writes nor any other catalog record it removes. Parked between its
+/// statements, it still does.
 #[test]
 fn a_transaction_names_the_definitions_it_drops() {
     let fx = open_engine();
@@ -1924,6 +1925,11 @@ fn a_transaction_names_the_definitions_it_drops() {
     store.put_definition_txn(&mut t, &kept).expect("put");
     store.delete_definition_txn(&mut t, &dropped).expect("drop");
     assert_eq!(dropped_definitions(&t), [dropped.id]);
+
+    let mut t = Transaction::resume(engine, Some(&oracle), t.into_state());
+    assert_eq!(dropped_definitions(&t), [dropped.id], "parked whole");
+    let t = Transaction::resume(engine, Some(&oracle), t.take_state());
+    assert_eq!(dropped_definitions(&t), [dropped.id], "parked in place");
 }
 
 /// An index build record this build cannot read refuses the listing, naming

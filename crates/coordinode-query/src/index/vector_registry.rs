@@ -501,7 +501,7 @@ pub(crate) struct CommittedVectors<'r> {
     /// ([`Self::to_settle`]), not from what the graphs here reached.
     settling: bool,
     /// The indexes the commit itself drops: they hold its vectors to nothing.
-    dropped: Vec<VectorIndexKey>,
+    dropped: Vec<IndexId>,
 }
 
 /// The first vector one commit brings to an index without a dimension.
@@ -544,17 +544,7 @@ impl<'r> CommittedVectors<'r> {
     /// index holds decides nothing: it follows the commits, and a build may
     /// be filling it with vectors that will refuse the index itself. The
     /// commit drops the indexes `dropped`, registered here until it lands.
-    pub(crate) fn settling(registry: &'r VectorIndexRegistry, dropped: &[IndexId]) -> Self {
-        let dropped = if dropped.is_empty() {
-            Vec::new()
-        } else {
-            registry
-                .all_definitions()
-                .into_iter()
-                .filter(|def| dropped.contains(&def.id))
-                .map(|def| (def.label.clone(), def.property().to_string()))
-                .collect()
-        };
+    pub(crate) fn settling(registry: &'r VectorIndexRegistry, dropped: Vec<IndexId>) -> Self {
         Self {
             settling: true,
             dropped,
@@ -581,14 +571,7 @@ impl<'r> CommittedVectors<'r> {
         property: &str,
         vector: &[f32],
     ) -> Result<(), VectorDomainError> {
-        if self
-            .dropped
-            .iter()
-            .any(|index| index.0 == label && index.1 == property)
-        {
-            return Ok(());
-        }
-        let Some(index) = self.registry.admits(label, property) else {
+        let Some(index) = self.registry.admits(label, property, &self.dropped) else {
             return Ok(());
         };
         coordinode_vector::metrics::exact::admit(vector, index.metric)?;
@@ -2103,8 +2086,8 @@ impl VectorIndexRegistry {
     }
 
     /// What the index of `(label, property)` holds a vector to, of one
-    /// registration. `None` without an index.
-    fn admits(&self, label: &str, property: &str) -> Option<Admission> {
+    /// registration. `None` without an index, or with one among `dropped`.
+    fn admits(&self, label: &str, property: &str, dropped: &[IndexId]) -> Option<Admission> {
         let key = (label.to_string(), property.to_string());
         // The graphs with the identity they were registered under: what the
         // catalog says of that index, never of one that took its place.
@@ -2113,7 +2096,9 @@ impl VectorIndexRegistry {
                 .definitions
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
-            let def = definitions.get(&key)?;
+            let def = definitions
+                .get(&key)
+                .filter(|def| !dropped.contains(&def.id))?;
             (self.layout_of(&key)?, self.dimension_followed(def))
         };
         #[cfg(test)]

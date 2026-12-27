@@ -615,6 +615,9 @@ pub struct Transaction<'a> {
     /// Whether this attempt changes a schema definition. Set by the writer
     /// that stages the change, acted on once the commit lands.
     schema_changed: bool,
+    /// Whether an index definition may be among the staged removals
+    /// ([`Self::note_definition_removal`]).
+    removes_definitions: bool,
     /// GC-watermark pin at `snapshot`, held for the transaction's life (and
     /// parked with its state between interactive statements) so compaction
     /// never collects the history this transaction reads. `None` in legacy
@@ -815,6 +818,7 @@ pub struct TransactionState {
     /// attempt, and the attempt spans the statements.
     schema_generation: u64,
     schema_changed: bool,
+    removes_definitions: bool,
     snapshot_pin: Option<SnapshotPin>,
     validate_from: Option<StorageSnapshot>,
     /// Parked: the attempt began once, whatever leads when it goes on.
@@ -1130,6 +1134,7 @@ impl<'a> Transaction<'a> {
             reading_for_update: false,
             schema_generation: engine.schema_generation(),
             schema_changed: false,
+            removes_definitions: false,
             snapshot_pin,
             validate_from,
             opened_in,
@@ -1440,6 +1445,7 @@ impl<'a> Transaction<'a> {
             reading_for_update: self.reading_for_update,
             schema_generation: self.schema_generation,
             schema_changed: self.schema_changed,
+            removes_definitions: self.removes_definitions,
             merge_node_deltas: self.merge_node_deltas,
             merge_counter_deltas: self.merge_counter_deltas,
             snapshot_pin: self.snapshot_pin,
@@ -1485,6 +1491,7 @@ impl<'a> Transaction<'a> {
             reading_for_update: self.reading_for_update,
             schema_generation: self.schema_generation,
             schema_changed: std::mem::take(&mut self.schema_changed),
+            removes_definitions: std::mem::take(&mut self.removes_definitions),
             merge_node_deltas: std::mem::take(&mut self.merge_node_deltas),
             merge_counter_deltas: std::mem::take(&mut self.merge_counter_deltas),
             snapshot_pin: self.snapshot_pin.take(),
@@ -1538,6 +1545,7 @@ impl<'a> Transaction<'a> {
             reading_for_update: state.reading_for_update,
             schema_generation: state.schema_generation,
             schema_changed: state.schema_changed,
+            removes_definitions: state.removes_definitions,
             merge_node_deltas: state.merge_node_deltas,
             merge_counter_deltas: state.merge_counter_deltas,
             snapshot_pin: state.snapshot_pin,
@@ -3392,6 +3400,18 @@ impl<'a> Transaction<'a> {
     /// parallel reader cannot resolve those through committed storage alone.
     pub fn has_schema_changes(&self) -> bool {
         self.schema_changed
+    }
+
+    /// Record that this attempt stages the removal of an index definition, so
+    /// a commit of any other pays nothing to learn that it drops none.
+    pub fn note_definition_removal(&mut self) {
+        self.removes_definitions = true;
+    }
+
+    /// Whether the removal of an index definition was staged by this attempt.
+    /// The staged writes say which ones it leaves removed.
+    pub fn removes_definitions(&self) -> bool {
+        self.removes_definitions
     }
 
     /// The conditions stated so far.
