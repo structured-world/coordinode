@@ -39,21 +39,23 @@ enum Answer {
 #[derive(Clone)]
 struct Member {
     node: u64,
-    /// How long the probe takes here: orders the client's endpoints.
-    probe_delay: Duration,
     script: Arc<parking_lot::Mutex<VecDeque<Answer>>>,
     /// Every read that reached this member.
     received: Arc<parking_lot::Mutex<Vec<query::ExecuteCypherRequest>>>,
 }
 
 impl Member {
-    fn new(node: u64, probe_delay: Duration, script: impl IntoIterator<Item = Answer>) -> Self {
+    fn new(node: u64) -> Self {
         Self {
             node,
-            probe_delay,
-            script: Arc::new(parking_lot::Mutex::new(script.into_iter().collect())),
+            script: Arc::default(),
             received: Arc::default(),
         }
+    }
+
+    /// Answer the next reads with `answers`, in turn.
+    fn script(&self, answers: impl IntoIterator<Item = Answer>) {
+        self.script.lock().extend(answers);
     }
 
     fn reads(&self) -> usize {
@@ -111,7 +113,6 @@ impl CypherService for Member {
     ) -> Result<Response<query::ExecuteCypherResponse>, Status> {
         let request = request.into_inner();
         if request.query == PROBE {
-            tokio::time::sleep(self.probe_delay).await;
             return Ok(self.rows(0, None));
         }
         self.received.lock().push(request);
@@ -270,19 +271,32 @@ fn url(port: u16) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
-async fn client(near: u16, leader: u16) -> CoordinodeClient {
-    let client = CoordinodeClient::builder(url(near))
-        .endpoints([url(leader)])
+/// A client of the two members served at the given ports, and what came with
+/// each port: first the near member's, whose probe took less time and which
+/// the client reads from, then the other's, which is to lead. Which of them
+/// is nearer is the client's measurement, so the roles follow it.
+async fn client<T>(members: [(u16, T); 2]) -> (CoordinodeClient, T, T) {
+    let [(a, at_a), (b, at_b)] = members;
+    let client = CoordinodeClient::builder(url(a))
+        .endpoints([url(b)])
         .immediate_reads()
         .build()
         .await
         .unwrap();
-    assert_eq!(
-        client.endpoints_by_latency(),
-        vec![url(near), url(leader)],
-        "the near member answers the probe first"
-    );
-    client
+    let order = client.endpoints_by_latency();
+    if order == [url(a), url(b)] {
+        (client, at_a, at_b)
+    } else {
+        assert_eq!(order, [url(b), url(a)], "both members answer the probe");
+        (client, at_b, at_a)
+    }
+}
+
+/// [`client`] of two members reached with nothing between.
+async fn connected() -> (CoordinodeClient, Member, Member) {
+    let (a, b) = (Member::new(3), Member::new(1));
+    let ports = (serve(a.clone()).await, serve(b.clone()).await);
+    client([(ports.0, a), (ports.1, b)]).await
 }
 
 async fn read(client: &mut CoordinodeClient) -> Result<usize, coordinode_client::ClientError> {
@@ -297,10 +311,10 @@ async fn read(client: &mut CoordinodeClient) -> Result<usize, coordinode_client:
         .map(|(rows, _)| rows.len())
 }
 
-fn served_after_a_hop() -> Answer {
+fn served_after_a_hop_to(leader: &Member) -> Answer {
     Answer::Rows {
         hops: 1,
-        leader: Some(1),
+        leader: Some(leader.node),
     }
 }
 
@@ -323,13 +337,9 @@ async fn a_typed_refusal_on_the_direct_route_is_the_answer_and_keeps_the_route()
         error_details::Reason::ReadNotReady,
         [("requested_ts", BOUND.to_string())],
     );
-    let near = Member::new(3, Duration::ZERO, [served_after_a_hop()]);
-    let leader = Member::new(
-        1,
-        Duration::from_millis(80),
-        [Answer::Refuse(not_ready), served_here()],
-    );
-    let mut client = client(serve(near.clone()).await, serve(leader.clone()).await).await;
+    let (mut client, near, leader) = connected().await;
+    near.script([served_after_a_hop_to(&leader)]);
+    leader.script([Answer::Refuse(not_ready), served_here()]);
 
     // Served after a hop, naming the leader: later reads go straight there.
     assert_eq!(read(&mut client).await.unwrap(), 1);
@@ -370,18 +380,15 @@ async fn a_typed_refusal_on_the_direct_route_is_the_answer_and_keeps_the_route()
 /// there, so it passes the answer on as it came and sends nothing else.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unavailable_answer_from_the_direct_route_is_the_answer() {
-    let near = Member::new(3, Duration::ZERO, [served_after_a_hop()]);
-    let leader = Member::new(
-        1,
-        Duration::from_millis(80),
-        [
-            Answer::Refuse(Status::unavailable("stale read fence")),
-            served_here(),
-        ],
-    );
-    let mut client = client(serve(near.clone()).await, serve(leader.clone()).await).await;
+    let (mut client, near, leader) = connected().await;
+    near.script([served_after_a_hop_to(&leader)]);
+    leader.script([
+        Answer::Refuse(Status::unavailable("stale read fence")),
+        served_here(),
+    ]);
 
     assert_eq!(read(&mut client).await.unwrap(), 1);
+    assert_eq!((near.reads(), leader.reads()), (1, 0));
     let answered = read(&mut client).await.expect_err("the leader's answer");
     let server = answered.server().expect("a server answer");
     assert_eq!(
@@ -406,13 +413,18 @@ async fn an_unavailable_answer_from_the_direct_route_is_the_answer() {
 /// that never had a connection to take it.)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_lost_after_the_leader_received_it_is_not_sent_again() {
-    let near = Member::new(3, Duration::ZERO, [served_after_a_hop()]);
+    // Either member may turn out to be the one to lead: both paths can be cut.
+    let (a, b) = (Member::new(3), Member::new(1));
+    let path_a = relay(serve(a.clone()).await).await;
+    let path_b = relay(serve(b.clone()).await).await;
+    let members = [(path_a.port, (a, path_a)), (path_b.port, (b, path_b))];
+    let (mut client, (near, _near_path), (leader, mut path)) = client(members).await;
     let (received, arrived) = tokio::sync::oneshot::channel();
-    let leader = Member::new(1, Duration::from_millis(80), [Answer::Hold(received)]);
-    let mut path = relay(serve(leader.clone()).await).await;
-    let mut client = client(serve(near.clone()).await, path.port).await;
+    near.script([served_after_a_hop_to(&leader)]);
+    leader.script([Answer::Hold(received)]);
 
     assert_eq!(read(&mut client).await.unwrap(), 1);
+    assert_eq!((near.reads(), leader.reads()), (1, 0));
     let (answered, ()) = tokio::join!(read(&mut client), async {
         arrived.await.expect("the leader received the read");
         path.cut().await;
