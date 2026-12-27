@@ -1293,9 +1293,10 @@ fn searched(
     (points, claims)
 }
 
-/// While no definition a search for a cycle read has changed, none is read
-/// again; once some have, all of them are gone through once, however many of
-/// the search's claims find theirs changed.
+/// While no definition a search for a cycle read has changed, each is asked
+/// once whether it was written since and none is read; once some have, all of
+/// them are gone through once, however many of the search's claims find
+/// theirs changed.
 #[test]
 fn a_changed_search_for_a_cycle_is_made_again_once() {
     use coordinode_core::schema::definition::LABEL_SCHEMA_KEY_PREFIX;
@@ -1303,9 +1304,17 @@ fn a_changed_search_for_a_cycle_is_made_again_once() {
     let (engine, _d) = engine();
     store_label_schema(&engine, &implying("B", &["C"], 1));
     store_label_schema(&engine, &implying("C", &[], 1));
+    let bodies_at = |revision| ["B", "C"].map(|name| body_key(&engine, name, revision));
+    // The trace shows a key asked about its last write as it does one read:
+    // a body that does not decode tells the two apart.
+    for body in bodies_at(1) {
+        engine
+            .put(Partition::Schema, &body, &[0xc1])
+            .expect("a torn body");
+    }
     let (points, claims) = searched(&engine, &["B", "C"]);
     let view = engine.snapshot();
-    let definitions_read = || {
+    let definitions_looked_up = || {
         let evaluation = Evaluation::new(&engine, &[], &points, view).with_claims(&claims);
         engine.trace_catalog();
         for claim in &claims.claims()[1..] {
@@ -1314,14 +1323,22 @@ fn a_changed_search_for_a_cycle_is_made_again_once() {
         engine
             .take_catalog_trace()
             .lookups
-            .iter()
+            .into_iter()
             .filter(|key| key.starts_with(LABEL_SCHEMA_KEY_PREFIX))
-            .count()
+            .collect::<Vec<_>>()
     };
-    assert_eq!(definitions_read(), 0, "unchanged");
+    assert_eq!(
+        definitions_looked_up(),
+        bodies_at(1),
+        "each asked about its last write, by its own claim"
+    );
     store_label_schema(&engine, &implying("B", &["C"], 2));
     store_label_schema(&engine, &implying("C", &[], 2));
-    assert_eq!(definitions_read(), 2, "B and C, for both claims together");
+    assert_eq!(
+        definitions_looked_up(),
+        bodies_at(2),
+        "each read once, for both claims together"
+    );
 }
 
 /// A changed definition is refused for the cycle it closes with what the
