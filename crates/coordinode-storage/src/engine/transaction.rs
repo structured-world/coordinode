@@ -501,6 +501,19 @@ pub struct SettledRule {
 pub type Judge<'j, 'a> =
     dyn FnMut(&mut Transaction<'a>, Vec<Vec<u8>>) -> Result<(), CommitError> + 'j;
 
+/// An attempt let in to commit ([`Transaction::admit_attempt`]): what it holds
+/// until its writes are local state.
+struct AdmittedAttempt<'e> {
+    /// The conditions it declared; `None` when it declared none.
+    reservation: Option<crate::engine::claims::Reservation>,
+    /// The keys it writes.
+    scope: Vec<crate::engine::pending::TreeKey>,
+    /// The timestamp its writes land at.
+    commit_ts: Timestamp,
+    /// The registration of `scope` at `commit_ts`.
+    admission: crate::engine::pending::Admission<'e>,
+}
+
 /// Who stated a version condition, which decides what a record whose commit
 /// is not known answers it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3723,7 +3736,7 @@ impl<'a> Transaction<'a> {
     fn commit_writes(
         &mut self,
         ctx: &CommitContext<'_>,
-        mut judge: Option<&mut Judge<'_, 'a>>,
+        judge: Option<&mut Judge<'_, 'a>>,
         handed_over: &mut bool,
     ) -> Result<CommitOutcome, CommitError> {
         #[cfg(feature = "stage-timing")]
@@ -3807,110 +3820,24 @@ impl<'a> Transaction<'a> {
         // A statement's commit waits no longer than the statement may.
         let stop = self.write_budget.clone();
         let stop = stop.as_deref();
-        let pending = self.engine.pending_commits();
-
-        // The scope this commit is about to write, registered together with
-        // the timestamp it will land at and held until its writes are there.
-        //
-        // Validation below reads committed state, and a commit in flight is
-        // exactly what committed state does not contain yet. Without this
-        // registration two commits validate in the same window, each finding
-        // the other's keys untouched, and both apply: the later one replaces
-        // the earlier, which is the lost update first-committer-wins exists to
-        // prevent. Registering first is what leaves no interval in which a
-        // writer sees neither the effect nor the obligation.
-        let wait = match overlap_until {
-            Some(until) if self.overlap_in_turn => {
-                crate::engine::pending::AdmissionWait::InTurn(until)
-            }
-            Some(until) => crate::engine::pending::AdmissionWait::Waiting(until),
-            None => crate::engine::pending::AdmissionWait::Refuse,
-        };
-        let (mut reservation, scope, commit_ts_raw, admission) = loop {
-            // Rules changed since it was judged: the nodes it leaves are
-            // judged by those in force, before anything is reserved, since
-            // the judging may wait for what only another commit settles.
-            if let Some(judge) = judge.as_deref_mut()
-                && self.is_outdated()
-            {
-                let keys = self.take_post_state_checks().map_err(CommitError::Budget)?;
-                judge(self, keys)?;
-                self.claim_schema_reads();
-            }
-            let reservation = self.reserve_conditions(overlap_until, stop)?;
-            let scope = self.written_scope();
-            let guards = self.guarded_records(&scope);
-            let rules = self.settled_rule_keys();
-            let changed = |versions: &_| self.rules_changed_where_written(versions);
-            let effects = crate::engine::pending::CommitEffects {
-                owner: self.effect_owner(),
-                footprint: if self.settled_rules.is_empty() {
-                    self.footprint(&scope, has_merge_ops, counts.is_empty())
-                } else {
-                    crate::engine::pending::Footprint::Unknown
-                },
-                judged: judge.is_some().then_some(crate::engine::pending::Judged {
-                    under: self.judged_under,
-                    changed: &changed,
-                }),
-                rules: rules.clone(),
-                changes: self
-                    .settled_rules
-                    .iter()
-                    .map(|rule| rule.scope.clone())
-                    .collect(),
-            };
-            match pending.admit(
-                || oracle.next().as_raw(),
-                scope.clone(),
-                guards,
-                effects,
-                wait,
-                stop,
-            ) {
-                // A rule settled otherwise since it was judged, or whose
-                // ground moved: withdrawn, this attempt changed the rules
-                // where it writes and is judged by them as they stand now.
-                Ok((_, admission)) if !self.settled_rules_stand()? => {
-                    drop(admission);
-                    if judge.is_none() {
-                        return Err(admission_refusal_to_commit(
-                            crate::engine::pending::Refusal::RulesChanged,
-                        ));
-                    }
-                }
-                Ok((commit_ts, admission)) => break (reservation, scope, commit_ts, admission),
-                Err(crate::engine::pending::Refusal::RulesChanged) => {}
-                // Another commit holds a record of a rule this one settles:
-                // once it ended, this one goes on by what it left. The
-                // conditions are let go meanwhile, so a catalog change that
-                // conflicts with them is not kept waiting too.
-                Err(crate::engine::pending::Refusal::RuleHeld) => {
-                    drop(reservation);
-                    pending
-                        .await_rules(&rules, wait, stop)
-                        .map_err(admission_refusal_to_commit)?;
-                }
-                Err(refusal) => return Err(admission_refusal_to_commit(refusal)),
-            }
-        };
-        let commit_ts = Timestamp::from_raw(commit_ts_raw);
+        let AdmittedAttempt {
+            mut reservation,
+            scope,
+            commit_ts,
+            admission,
+        } = self.admit_attempt(
+            oracle,
+            judge,
+            has_merge_ops,
+            counts.is_empty(),
+            overlap_until,
+            stop,
+        )?;
 
         // The count changes, taken against the pairs as they stand now that
         // no other count of them can land: derived before the bounds are
         // decided, which read the counts these changes leave.
-        self.kept_counts.clear();
-        if !counts.is_empty() {
-            match crate::engine::cardinality::deltas(
-                self.engine,
-                &counts,
-                &self.merge_adj_ops,
-                &self.write_buffer,
-            )? {
-                Ok(kept) => self.kept_counts = kept,
-                Err(reason) => return Err(CommitError::InvariantRefused { reason }),
-            }
-        }
+        self.take_count_changes(&counts)?;
 
         // Before the claims: a match the attempt did not see can hold a unique
         // value it takes too, or be the pair it read as not adjacent, and what
@@ -3922,21 +3849,7 @@ impl<'a> Transaction<'a> {
         // and this sees the state they have all committed. Neither is
         // sufficient alone, and the evaluation reads storage, so it belongs
         // outside the tables rather than inside them.
-        if !self.claims.is_empty()
-            && let Err(refused) = self.evaluate_claims()
-        {
-            // Judged against the definition in force, which may not be the
-            // one the attempt read: then the attempt lost to that change and
-            // contradicts nothing it knew of.
-            if matches!(
-                refused,
-                CommitError::DefinitionContradicted { .. }
-                    | CommitError::ImplicationContradicted { .. }
-            ) {
-                self.check_expected_versions()?;
-            }
-            return Err(refused);
-        }
+        self.check_claims()?;
 
         // Records written on the condition of their version. Checked here,
         // under the same admission as the write set, because this is where
@@ -4037,19 +3950,12 @@ impl<'a> Transaction<'a> {
             // names it.
             attempt = commit_ts.as_raw();
             mutations.extend(self.operation_binding(attempt));
-            if self.engine.has_journal() {
-                *handed_over = true;
-                self.engine.commit_logged(
-                    &mutations,
-                    commit_ts.as_raw(),
-                    ctx.write_concern.journal,
-                )?;
-            } else {
-                let _admitted = self.engine.admit_write(&mutations)?;
-                *handed_over = true;
-                self.engine
-                    .apply_proposal_at(&mutations, commit_ts.as_raw())?;
-            }
+            self.apply_directly(
+                &mutations,
+                commit_ts,
+                ctx.write_concern.journal,
+                handed_over,
+            )?;
         }
 
         // Released where the writes become local state, not where the caller
@@ -4066,23 +3972,7 @@ impl<'a> Transaction<'a> {
         drop(admission);
         drop(reservation);
 
-        // j:journal on a member with neither a Raft log nor a journal (a store
-        // opened without one, written directly): force the fsync after
-        // commit. With
-        // FlushPolicy::SyncPerBatch this is already done by WriteBatch; with
-        // Periodic/Manual policies the explicit persist is what makes the
-        // journal promise true. A journal already synced the commit above. A
-        // caller that waits for nobody (w:0) is not held for it.
-        if ctx.write_concern.journal == Journal::Journal
-            && !ctx.write_concern.w.is_fire_and_forget()
-            && ctx.pipeline.is_none()
-            && !self.engine.has_journal()
-            && self.engine.flush_policy() != crate::engine::config::FlushPolicy::SyncPerBatch
-        {
-            self.engine
-                .persist()
-                .map_err(|e| CommitError::Serialization(format!("journal fsync failed: {e}")))?;
-        }
+        self.sync_unjournalled(ctx)?;
 
         // The binding decided where the unit applied: another attempt of the
         // operation may have taken effect since the caller's check, and then
@@ -4098,6 +3988,196 @@ impl<'a> Transaction<'a> {
             commit_ts: Some(commit_ts),
             applied_index,
         })
+    }
+
+    /// Reserve the conditions of this attempt and register the scope it is
+    /// about to write together with the timestamp it will land at, both held
+    /// until its writes are there. `has_merge_ops` and `uncounted` say what
+    /// kinds of effect it has; `overlap_until` and `stop` bound every wait.
+    ///
+    /// Validation after this reads committed state, and a commit in flight is
+    /// exactly what committed state does not contain yet. Without this
+    /// registration two commits validate in the same window, each finding
+    /// the other's keys untouched, and both apply: the later one replaces
+    /// the earlier, which is the lost update first-committer-wins exists to
+    /// prevent. Registering first is what leaves no interval in which a
+    /// writer sees neither the effect nor the obligation.
+    fn admit_attempt(
+        &mut self,
+        oracle: &TimestampOracle,
+        mut judge: Option<&mut Judge<'_, 'a>>,
+        has_merge_ops: bool,
+        uncounted: bool,
+        overlap_until: Option<std::time::Instant>,
+        stop: Option<&coordinode_core::budget::QueryBudget>,
+    ) -> Result<AdmittedAttempt<'a>, CommitError> {
+        let pending = self.engine.pending_commits();
+        let wait = match overlap_until {
+            Some(until) if self.overlap_in_turn => {
+                crate::engine::pending::AdmissionWait::InTurn(until)
+            }
+            Some(until) => crate::engine::pending::AdmissionWait::Waiting(until),
+            None => crate::engine::pending::AdmissionWait::Refuse,
+        };
+        loop {
+            // Rules changed since it was judged: the nodes it leaves are
+            // judged by those in force, before anything is reserved, since
+            // the judging may wait for what only another commit settles.
+            if let Some(judge) = judge.as_deref_mut()
+                && self.is_outdated()
+            {
+                let keys = self.take_post_state_checks().map_err(CommitError::Budget)?;
+                judge(self, keys)?;
+                self.claim_schema_reads();
+            }
+            let reservation = self.reserve_conditions(overlap_until, stop)?;
+            let scope = self.written_scope();
+            let guards = self.guarded_records(&scope);
+            let rules = self.settled_rule_keys();
+            let changed = |versions: &_| self.rules_changed_where_written(versions);
+            let effects = crate::engine::pending::CommitEffects {
+                owner: self.effect_owner(),
+                footprint: if self.settled_rules.is_empty() {
+                    self.footprint(&scope, has_merge_ops, uncounted)
+                } else {
+                    crate::engine::pending::Footprint::Unknown
+                },
+                judged: judge.is_some().then_some(crate::engine::pending::Judged {
+                    under: self.judged_under,
+                    changed: &changed,
+                }),
+                rules: rules.clone(),
+                changes: self
+                    .settled_rules
+                    .iter()
+                    .map(|rule| rule.scope.clone())
+                    .collect(),
+            };
+            match pending.admit(
+                || oracle.next().as_raw(),
+                scope.clone(),
+                guards,
+                effects,
+                wait,
+                stop,
+            ) {
+                // A rule settled otherwise since it was judged, or whose
+                // ground moved: withdrawn, this attempt changed the rules
+                // where it writes and is judged by them as they stand now.
+                Ok((_, admission)) if !self.settled_rules_stand()? => {
+                    drop(admission);
+                    if judge.is_none() {
+                        return Err(admission_refusal_to_commit(
+                            crate::engine::pending::Refusal::RulesChanged,
+                        ));
+                    }
+                }
+                Ok((commit_ts, admission)) => {
+                    return Ok(AdmittedAttempt {
+                        reservation,
+                        scope,
+                        commit_ts: Timestamp::from_raw(commit_ts),
+                        admission,
+                    });
+                }
+                Err(crate::engine::pending::Refusal::RulesChanged) => {}
+                // Another commit holds a record of a rule this one settles:
+                // once it ended, this one goes on by what it left. The
+                // conditions are let go meanwhile, so a catalog change that
+                // conflicts with them is not kept waiting too.
+                Err(crate::engine::pending::Refusal::RuleHeld) => {
+                    drop(reservation);
+                    pending
+                        .await_rules(&rules, wait, stop)
+                        .map_err(admission_refusal_to_commit)?;
+                }
+                Err(refusal) => return Err(admission_refusal_to_commit(refusal)),
+            }
+        }
+    }
+
+    /// Derive the changes this attempt makes to the kept counts of the pairs
+    /// in `counts`. Asked under the admission that holds those pairs, so no
+    /// other count of them lands beside it.
+    fn take_count_changes(
+        &mut self,
+        counts: &crate::engine::cardinality::CommitCounts,
+    ) -> Result<(), CommitError> {
+        self.kept_counts.clear();
+        if counts.is_empty() {
+            return Ok(());
+        }
+        self.kept_counts = crate::engine::cardinality::deltas(
+            self.engine,
+            counts,
+            &self.merge_adj_ops,
+            &self.write_buffer,
+        )?
+        .map_err(|reason| CommitError::InvariantRefused { reason })?;
+        Ok(())
+    }
+
+    /// Check the conditions this attempt declared against committed state.
+    fn check_claims(&mut self) -> Result<(), CommitError> {
+        if self.claims.is_empty() {
+            return Ok(());
+        }
+        let Err(refused) = self.evaluate_claims() else {
+            return Ok(());
+        };
+        // Judged against the definition in force, which may not be the
+        // one the attempt read: then the attempt lost to that change and
+        // contradicts nothing it knew of.
+        if matches!(
+            refused,
+            CommitError::DefinitionContradicted { .. }
+                | CommitError::ImplicationContradicted { .. }
+        ) {
+            self.check_expected_versions()?;
+        }
+        Err(refused)
+    }
+
+    /// Apply `mutations` to the engine at `commit_ts`, through its journal
+    /// when it keeps one. `handed_over` is set once they are given to it.
+    fn apply_directly(
+        &self,
+        mutations: &[Mutation],
+        commit_ts: Timestamp,
+        journal: Journal,
+        handed_over: &mut bool,
+    ) -> Result<(), CommitError> {
+        if self.engine.has_journal() {
+            *handed_over = true;
+            self.engine
+                .commit_logged(mutations, commit_ts.as_raw(), journal)?;
+        } else {
+            let _admitted = self.engine.admit_write(mutations)?;
+            *handed_over = true;
+            self.engine
+                .apply_proposal_at(mutations, commit_ts.as_raw())?;
+        }
+        Ok(())
+    }
+
+    /// j:journal on a member with neither a Raft log nor a journal (a store
+    /// opened without one, written directly): force the fsync after commit.
+    /// With `FlushPolicy::SyncPerBatch` this is already done by the write;
+    /// with Periodic/Manual policies the explicit persist is what makes the
+    /// journal promise true. A journal already synced the commit. A caller
+    /// that waits for nobody (w:0) is not held for it.
+    fn sync_unjournalled(&self, ctx: &CommitContext<'_>) -> Result<(), CommitError> {
+        if ctx.write_concern.journal == Journal::Journal
+            && !ctx.write_concern.w.is_fire_and_forget()
+            && ctx.pipeline.is_none()
+            && !self.engine.has_journal()
+            && self.engine.flush_policy() != crate::engine::config::FlushPolicy::SyncPerBatch
+        {
+            self.engine
+                .persist()
+                .map_err(|e| CommitError::Serialization(format!("journal fsync failed: {e}")))?;
+        }
+        Ok(())
     }
 
     /// Make the schemas read so far conditions of the commit, if it writes.
