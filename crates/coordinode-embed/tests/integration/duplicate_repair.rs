@@ -96,6 +96,56 @@ fn a_unique_index_renames_a_stored_duplicate_and_enforces_after() {
     );
 }
 
+/// A build and its repairs are read on the statement's snapshot: a
+/// transaction begun before the index was dropped still lists them, and a
+/// statement after the drop knows no such operation. A build that repaired
+/// nothing is known, with nothing to list.
+/// Bug prevented: the operation was looked up in the latest state, so the
+/// older transaction was told that a build it could see did not exist.
+#[test]
+fn repairs_are_listed_as_the_statements_snapshot_holds_the_build() {
+    let (mut db, _dir) = open_db();
+    db.execute_cypher("CREATE (:User {email: 'same@x'}), (:User {email: 'same@x'})")
+        .expect("seed");
+    let rows = db
+        .execute_cypher("CREATE UNIQUE INDEX user_email ON :User(email) ON DUPLICATE RENAME email")
+        .expect("the build repairs the duplicate");
+    let op = operation(&rows);
+    let list = format!("CALL db.indexBuildRepairs({op}) YIELD oldValue RETURN oldValue");
+    let one = |rows: &[coordinode_query::executor::row::Row]| {
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            rows[0].get("oldValue"),
+            Some(&Value::String("same@x".into()))
+        );
+    };
+
+    let older = db.begin_transaction().expect("begin");
+    db.execute_cypher("DROP INDEX user_email").expect("drop");
+    one(&db
+        .execute_in_transaction(older, &list, None)
+        .expect("the transaction's snapshot holds the build"));
+    db.rollback_transaction(older).expect("end it");
+
+    let gone = db.execute_cypher(&list).expect_err("dropped");
+    assert!(
+        gone.to_string()
+            .contains(&format!("no index build has operation {op}")),
+        "{gone}"
+    );
+
+    let plain = db
+        .execute_cypher("CREATE INDEX user_name ON :User(name)")
+        .expect("a build with nothing to repair");
+    let listed = db
+        .execute_cypher(&format!(
+            "CALL db.indexBuildRepairs({}) YIELD oldValue RETURN oldValue",
+            operation(&plain)
+        ))
+        .expect("known");
+    assert!(listed.is_empty(), "{listed:?}");
+}
+
 /// The constraint form repairs every extra holder of a value: of three
 /// nodes sharing one, two are renamed, each to a value of its own, and the
 /// constraint ends active.

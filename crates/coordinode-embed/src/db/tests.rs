@@ -5295,3 +5295,49 @@ fn a_local_read_across_modalities_sees_a_journaled_edge_past_a_late_unsynced_ent
         .expect("durable weighted read after the sync");
     assert_eq!(synced.len(), 1, "synced, the durable read holds the edge");
 }
+
+/// A build a member runs for itself keeps no record in any view: while it
+/// runs its operation is known and has repaired nothing, and once it is over
+/// nothing names it.
+#[test]
+fn a_build_without_a_record_has_no_repairs_while_it_runs() {
+    use coordinode_query::index::GenerationId;
+    use std::sync::mpsc::channel;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(dir.path()).expect("open");
+    let operation = GenerationId::from_raw(900_000);
+    let list = |db: &Database| {
+        let query = format!(
+            "CALL db.indexBuildRepairs({}) YIELD node RETURN node",
+            operation.as_raw()
+        );
+        db.execute_cypher_shared(&query, None, None, None, None)
+            .map(|answered| answered.rows.len())
+            .map_err(|e| e.to_string())
+    };
+    let (started, running) = channel();
+    let (finish, finished) = channel::<()>();
+    db.index_builds
+        .run_local(
+            operation,
+            Box::new(move |_| {
+                started.send(()).expect("the test waits");
+                // Ended by the test, or by its end.
+                Ok(finished.recv().map_or(0, |()| 1))
+            }),
+        )
+        .expect("an executor");
+    running.recv().expect("the build runs");
+    assert_eq!(list(&db), Ok(0));
+
+    finish.send(()).expect("the build waits");
+    db.index_builds
+        .wait(operation, None)
+        .expect("the build ends");
+    let over = list(&db).expect_err("over");
+    assert!(
+        over.contains("no index build has operation 900000"),
+        "{over}"
+    );
+}

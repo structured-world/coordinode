@@ -357,7 +357,10 @@ impl PublishedUnderABound {
 
         let (repair, version) = {
             let db = follower.db.read();
-            let mut repairs = db.index_build_repairs(waiting.generation).unwrap();
+            // As applied, which the follower's view does not hold yet.
+            let mut repairs = LocalIndexStore::new(db.engine())
+                .list_repairs(waiting.generation)
+                .unwrap();
             assert_eq!(repairs.len(), 1, "one duplicate: {repairs:?}");
             let repair = repairs.remove(0);
             let node = coordinode_core::graph::node::NodeId::from_raw(repair.node);
@@ -573,6 +576,42 @@ async fn a_statement_reads_repairs_and_their_nodes_on_one_snapshot() {
     covered(&follower, version).await;
     let new = Value::String(repair.new);
     assert_eq!(listed(), [(new.clone(), new)]);
+}
+
+/// A repair a member lists is there for the client's next ordinary lookup on
+/// it, which names no bound: the listing shows what the member's view holds,
+/// not what it has merely applied.
+/// Bug prevented: a follower listed a repair its view did not cover yet, and
+/// the lookup by the new value that followed found nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repair_a_member_lists_is_found_by_the_next_lookup() {
+    let PublishedUnderABound {
+        follower,
+        leader: _leader,
+        operation,
+        repair,
+        version,
+        held,
+        ..
+    } = PublishedUnderABound::build().await;
+    let found = |email: &str| {
+        let query = format!("MATCH (u:User) WHERE u.email = '{email}' RETURN u");
+        let db = follower.db.read();
+        db.execute_cypher_shared(&query, None, None, None, None)
+            .unwrap()
+            .rows
+            .len()
+    };
+    let listed = || follower.db.read().index_build_repairs(operation).unwrap();
+    assert_eq!(listed(), [], "applied, and past the view");
+    assert_eq!(found(&repair.new), 0);
+    assert_eq!(found(&repair.old), 2);
+
+    held.release().await;
+    covered(&follower, version).await;
+    assert_eq!(found(&repair.new), 1);
+    assert_eq!(found(&repair.old), 1);
+    assert_eq!(listed(), [repair]);
 }
 
 /// A build the leader held when it handed the lead over is finished by the
