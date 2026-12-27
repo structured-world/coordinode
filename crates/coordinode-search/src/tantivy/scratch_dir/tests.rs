@@ -1,6 +1,7 @@
 use super::*;
 use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, Tier};
 use coordinode_storage::engine::footprint::allocation_ahead;
+use tantivy::HasLen;
 
 use crate::tantivy::TextIndex;
 
@@ -81,8 +82,6 @@ fn slice_of(scratch: &ScratchDirectory, name: &str) -> OwnedBytes {
 /// charge: another file that does not fit beside them is refused, and fits
 /// once the last slice goes. Bug prevented: the removal gave the bytes back
 /// at once, and growth passed the limit by whatever searches still mapped.
-/// Unix only: Windows refuses to remove a mapped file.
-#[cfg(unix)]
 #[test]
 fn a_removed_file_stays_charged_while_a_slice_of_it_is_held() {
     let dir = tempfile::tempdir().unwrap();
@@ -111,12 +110,12 @@ fn a_removed_file_stays_charged_while_a_slice_of_it_is_held() {
     assert_eq!(std::fs::read(dir.path().join("next")).unwrap(), next);
 }
 
-/// A file made under the name of a removed one has a charge of its own: a
-/// slice of the removed file keeps that file's bytes charged, and letting it
-/// go gives back those alone.
-#[cfg(unix)]
+/// A file made under the name of a removed one whose slice is still held is
+/// read as itself, and each keeps its own charge: letting the slice of the
+/// removed file go gives back that file's bytes alone. Bug prevented: the
+/// name opened again returned the removed file, charged as the new one.
 #[test]
-fn a_slice_keeps_the_charge_of_its_own_file_when_the_name_is_reused() {
+fn a_name_made_anew_reads_and_charges_its_own_file() {
     let dir = tempfile::tempdir().unwrap();
     let footprints = limited(dir.path(), 1 << 20);
     let scratch = ScratchDirectory::open(dir.path(), footprints.clone()).unwrap();
@@ -128,23 +127,65 @@ fn a_slice_keeps_the_charge_of_its_own_file_when_the_name_is_reused() {
     write_file(&scratch, "segment", 2, 4);
     let new = allocated_at(&dir.path().join("segment")).unwrap();
     assert_eq!(charged(&footprints), old + new);
+    let renewed = slice_of(&scratch, "segment");
+    assert_eq!(renewed.as_slice(), vec![2u8; 2 * UNIT]);
+    let length = scratch.open_read(Path::new("segment")).unwrap().len();
+    assert_eq!(length, 4 * UNIT);
     assert_eq!(slice.as_slice(), vec![1u8; 2 * UNIT]);
+    assert_eq!(charged(&footprints), old + new);
 
     drop(slice);
     assert_eq!(charged(&footprints), new);
+    assert_eq!(renewed.as_slice(), vec![2u8; 2 * UNIT]);
+    scratch.delete(Path::new("segment")).unwrap();
+    assert_eq!(charged(&footprints), new);
+    drop(renewed);
+    assert_eq!(charged(&footprints), 0);
 }
 
-/// Windows refuses to remove a mapped file: its charge stays with its name,
-/// and the removal that succeeds once the mapping is gone gives it back.
+/// A file replaced by an atomic write while a slice of it is held is read as
+/// its replacement, once and again, and a file made anew under the name after
+/// that as itself; without a limit too, where nothing is charged.
+#[test]
+fn a_name_replaced_atomically_reads_as_its_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = ScratchDirectory::open(dir.path(), Footprints::default()).unwrap();
+    write_file(&scratch, "meta", 1, 4);
+    let mapped = slice_of(&scratch, "meta");
+    let mut held = Vec::new();
+    for byte in 2..4 {
+        let data = vec![byte; 3 * UNIT];
+        scratch.atomic_write(Path::new("meta"), &data).unwrap();
+        held.push(slice_of(&scratch, "meta"));
+        assert_eq!(held.last().unwrap().as_slice(), vec![byte; 2 * UNIT]);
+    }
+    scratch.delete(Path::new("meta")).unwrap();
+    write_file(&scratch, "meta", 4, 4);
+    assert_eq!(slice_of(&scratch, "meta").as_slice(), vec![4u8; 2 * UNIT]);
+    assert_eq!(mapped.as_slice(), vec![1u8; 2 * UNIT]);
+    assert_eq!(held[0].as_slice(), vec![2u8; 2 * UNIT]);
+}
+
+/// A removal Windows refuses, for a handle that shares no deletion, leaves
+/// the file and its charge with its name, whatever mapping of it goes
+/// meanwhile; the removal that succeeds later gives the bytes back.
 #[cfg(windows)]
 #[test]
 fn a_mapped_file_that_cannot_be_removed_stays_charged() {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_SHARE_READ | FILE_SHARE_WRITE, without FILE_SHARE_DELETE.
+    const NO_DELETE: u32 = 0x1 | 0x2;
     let dir = tempfile::tempdir().unwrap();
     let footprints = limited(dir.path(), 1 << 20);
     let scratch = ScratchDirectory::open(dir.path(), footprints.clone()).unwrap();
     write_file(&scratch, "segment", 1, 16);
     let written = charged(&footprints);
     let slice = slice_of(&scratch, "segment");
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(NO_DELETE)
+        .open(dir.path().join("segment"))
+        .unwrap();
 
     scratch.delete(Path::new("segment")).unwrap_err();
     assert!(dir.path().join("segment").exists());
@@ -152,6 +193,7 @@ fn a_mapped_file_that_cannot_be_removed_stays_charged() {
 
     drop(slice);
     assert_eq!(charged(&footprints), written);
+    drop(held);
     scratch.delete(Path::new("segment")).unwrap();
     assert_eq!(charged(&footprints), 0);
 }
