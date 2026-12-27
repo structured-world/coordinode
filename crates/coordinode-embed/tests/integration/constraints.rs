@@ -66,7 +66,8 @@ impl ProposalPipeline for RefuseDefinitionDeletes {
 
 /// A database whose index-definition deletes are refused while the returned
 /// flag is set.
-fn open_db_refusing_definition_deletes() -> (Database, Arc<AtomicBool>, tempfile::TempDir) {
+pub(super) fn open_db_refusing_definition_deletes() -> (Database, Arc<AtomicBool>, tempfile::TempDir)
+{
     use coordinode_core::txn::timestamp::TimestampOracle;
     use coordinode_storage::engine::config::{
         Durability, EndpointConfig, Media, StorageConfig, Tier,

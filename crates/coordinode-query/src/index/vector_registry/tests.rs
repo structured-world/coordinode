@@ -293,6 +293,40 @@ fn registering_a_generation_for_its_build_twice_keeps_the_first() {
     ));
 }
 
+/// The executor of a dropped index can come to register it after the index
+/// created in its place is registered. That one keeps its graph, its signal
+/// and its build, and the executor letting its own index go leaves it alone.
+/// Bug prevented: the earlier generation took the later one's place, went
+/// away with its executor, and left the stored index unregistered.
+#[test]
+fn a_generation_never_displaces_a_later_one() {
+    let reg = VectorIndexRegistry::new();
+    let (dropped, created) = (
+        hnsw(7, "doc_embedding", "Doc", "embedding"),
+        hnsw(8, "doc_embedding", "Doc", "embedding"),
+    );
+    let claim = reg.register_for_build(created.clone(), None);
+    assert!(claim.is_some());
+    let graph = reg.get("Doc", "embedding").expect("graph");
+    let health = reg.health_handle("Doc", "embedding").expect("health");
+
+    assert!(reg.register_for_build(dropped.clone(), None).is_none());
+    assert!(!reg.is_building(dropped.generation));
+    assert!(!reg.unregister_index(dropped.id));
+
+    let kept = reg.get_definition("Doc", "embedding").expect("registered");
+    assert_eq!((kept.id, kept.generation), (created.id, created.generation));
+    assert!(reg.is_building(created.generation));
+    assert!(Arc::ptr_eq(
+        &graph,
+        &reg.get("Doc", "embedding").expect("graph")
+    ));
+    assert!(Arc::ptr_eq(
+        &health,
+        &reg.health_handle("Doc", "embedding").expect("health")
+    ));
+}
+
 /// A reader finds a graph with its own signal, also while another index is
 /// being put in its place, however that one is registered. Paired with the
 /// next one's signal, the graph before it would be reported as fresh, and as

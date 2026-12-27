@@ -1753,6 +1753,163 @@ fn drop_vector_index_nonexistent_returns_error() {
     );
 }
 
+/// The state of the build of `generation` the catalog of `engine` records.
+fn build_state(
+    engine: &coordinode_storage::engine::core::StorageEngine,
+    generation: coordinode_query::index::GenerationId,
+) -> Option<coordinode_modality::BuildState> {
+    use coordinode_modality::{IndexStore as _, LocalIndexStore};
+    LocalIndexStore::new(engine)
+        .load_build(generation)
+        .expect("read the build")
+        .map(|(record, _)| record.state)
+}
+
+/// Assert that `l2_idx`, which `def` was, is gone from the catalog and from
+/// the process with its build record, and that its name and place are free.
+fn assert_dropped(db: &mut Database, def: &coordinode_query::index::IndexDefinition) {
+    // An executor still ending has nothing of it to leave behind.
+    db.index_build(def.generation, SOON).expect("the build");
+    assert!(super::helpers::index_named(db.engine(), "l2_idx").is_none());
+    assert_eq!(build_state(db.engine(), def.generation), None);
+    assert!(!db.vector_index_registry().has_index("Embed", "vec"));
+    db.execute_cypher(UNDECLARED).expect("create it again");
+    await_folded(db);
+    let created = super::helpers::index_named(db.engine(), "l2_idx").expect("published");
+    assert_ne!(created.id, def.id);
+}
+
+/// DROP VECTOR INDEX while the build still reads the stored vectors drops the
+/// index and stops the build, without waiting for the reading to end. Bug
+/// prevented: the build was stopped while its index stood in the catalog, so
+/// it took the stop for a failure and withdrew the index itself; the DROP met
+/// that commit, ran again and answered that there is no such index.
+#[test]
+fn a_drop_during_the_survey_drops_the_index() {
+    let (mut db, _dir) = open_db();
+    db.execute_cypher("CREATE (:Embed {name: 'stored', vec: [1.0, 0.0, 0.0]})")
+        .expect("stored before the index");
+    let (reads, _release) = hold_scan();
+    db.execute_cypher(UNDECLARED).expect("create l2 index");
+    reads.recv_timeout(SOON).expect("the build is to read");
+    let def = super::helpers::index_named(db.engine(), "l2_idx").expect("published");
+
+    // Whatever the stopped build commits lands before the statement's own
+    // commit asks to be admitted.
+    let (engine, generation) = (db.engine_shared(), def.generation);
+    *coordinode_query::executor::runner::AFTER_JUDGED.lock() =
+        Some(std::sync::Arc::new(move || {
+            let deadline = std::time::Instant::now() + SOON;
+            while build_state(&engine, generation).is_some_and(|state| !state.is_terminal()) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the build never ended"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }));
+    let dropped = db.execute_cypher("DROP VECTOR INDEX l2_idx");
+    *coordinode_query::executor::runner::AFTER_JUDGED.lock() = None;
+
+    let rows = dropped.expect("the index stands when the statement begins");
+    assert_eq!(rows[0].get("dropped"), Some(&Value::Bool(true)));
+    assert_dropped(&mut db, &def);
+}
+
+/// A build recording its end as DROP VECTOR INDEX runs does not lose the
+/// DROP its index. Bug prevented: the DROP was refused over the record, ran
+/// again and answered that there is no such index, which the catalog kept.
+#[test]
+fn a_build_record_moving_during_a_drop_does_not_lose_it_the_index() {
+    use coordinode_core::txn::timestamp::Timestamp;
+    use coordinode_modality::{IndexStore as _, LocalIndexStore};
+    use coordinode_storage::engine::transaction::Transaction;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (mut db, _dir) = open_db();
+    db.execute_cypher(UNDECLARED).expect("create l2 index");
+    await_folded(&db);
+    let def = super::helpers::index_named(db.engine(), "l2_idx").expect("published");
+    db.index_build(def.generation, SOON).expect("the build");
+
+    // The record written once more, past the statement's snapshot.
+    let (engine, generation) = (db.engine_shared(), def.generation);
+    let first = AtomicBool::new(true);
+    *coordinode_query::executor::runner::AFTER_JUDGED.lock() =
+        Some(std::sync::Arc::new(move || {
+            let store = LocalIndexStore::new(&engine);
+            let stored = store.load_build(generation).expect("read the build");
+            if let Some((record, version)) = stored.filter(|_| first.swap(false, Ordering::SeqCst))
+            {
+                let mut txn = Transaction::new(&engine, None, Timestamp::ZERO, None);
+                store
+                    .put_build_txn(&mut txn, &record, Some(version))
+                    .expect("move the record");
+            }
+        }));
+    let dropped = db.execute_cypher("DROP VECTOR INDEX l2_idx");
+    *coordinode_query::executor::runner::AFTER_JUDGED.lock() = None;
+
+    let rows = dropped.expect("the index stands when the statement begins");
+    assert_eq!(rows[0].get("dropped"), Some(&Value::Bool(true)));
+    assert_dropped(&mut db, &def);
+}
+
+/// A DROP the catalog refuses leaves the index and its build as they were:
+/// the build goes on to the end, the index answers, and it is there to be
+/// dropped again. Bug prevented: the build was stopped and the index gone
+/// from the process though the catalog kept it.
+#[test]
+fn a_refused_drop_leaves_the_vector_index_and_its_build() {
+    use std::sync::atomic::Ordering;
+
+    let (mut db, refuse, _dir) = super::constraints::open_db_refusing_definition_deletes();
+    db.execute_cypher("CREATE (:Embed {name: 'stored', vec: [1.0, 0.0, 0.0]})")
+        .expect("stored before the index");
+    let (reads, release) = hold_scan();
+    db.execute_cypher(UNDECLARED).expect("create l2 index");
+    reads.recv_timeout(SOON).expect("the build is to read");
+    let def = super::helpers::index_named(db.engine(), "l2_idx").expect("published");
+
+    refuse.store(true, Ordering::SeqCst);
+    let refused = db
+        .execute_cypher("DROP VECTOR INDEX l2_idx")
+        .expect_err("the catalog refuses it");
+    assert!(
+        refused.to_string().contains("definition delete refused"),
+        "{refused}"
+    );
+    assert!(
+        db.vector_index_registry().is_building(def.generation),
+        "its build was stopped"
+    );
+    drop(release);
+    await_folded(&db);
+    assert_eq!(names(&nearest(&mut db, 1)), ["stored"]);
+
+    refuse.store(false, Ordering::SeqCst);
+    db.execute_cypher("DROP VECTOR INDEX l2_idx")
+        .expect("dropped once the catalog takes it");
+    assert_dropped(&mut db, &def);
+}
+
+/// DROP VECTOR INDEX inside a transaction is a catalog commit of its own, as
+/// the CREATE is: rolling the transaction back leaves the catalog and the
+/// process agreeing that the index is gone. Bug prevented: the rollback kept
+/// the definition and the process had already let the index go.
+#[test]
+fn a_vector_index_dropped_in_a_transaction_is_gone_whatever_its_end() {
+    let (mut db, _dir) = open_db();
+    db.execute_cypher(UNDECLARED).expect("create l2 index");
+    await_folded(&db);
+    let def = super::helpers::index_named(db.engine(), "l2_idx").expect("published");
+    let tx = db.begin_transaction().expect("begin");
+    db.execute_in_transaction(tx, "DROP VECTOR INDEX l2_idx", None)
+        .expect("drop");
+    db.rollback_transaction(tx).expect("rollback");
+    assert_dropped(&mut db, &def);
+}
+
 // ── Persistence across reopen ─────────────────────────────────────────
 
 /// Vector index created via DDL survives a Database close+reopen.
