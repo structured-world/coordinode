@@ -174,6 +174,12 @@ fn cypher_ident_escapes_backticks() {
 
 // --- VectorTopK HNSW wiring integration tests ---
 
+/// A freshness watermark past every commit a test makes. The build that
+/// created the index and the index worker raise the watermark to what they
+/// have proven, at a time of their own; a watermark only rises, so one put
+/// here stays as the test put it.
+const PAST_ANY_COMMIT: u64 = 1 << 62;
+
 /// Helper: create a test database with a vector index on (label, property).
 /// Returns the service + tempdir (must outlive the service).
 fn test_service_with_index(
@@ -214,14 +220,14 @@ async fn vector_search_reports_ready_health_and_hlc_header() {
     use query::vector_index_health::ServingState;
     let (svc, _dir) = test_service_with_index("Vec", "embedding", 3);
 
-    // Advance the index's freshness watermark as the oplog-tailing
-    // maintenance worker would after applying writes up to HLC 4242.
+    // Advance the index's freshness watermark as the index worker would
+    // after applying writes up to that HLC.
     svc.database()
         .write()
         .vector_index_registry()
         .health_handle("Vec", "embedding")
         .expect("the index is registered")
-        .advance_indexed_hlc(4242);
+        .advance_indexed_hlc(PAST_ANY_COMMIT);
 
     let resp = svc
         .vector_search(Request::new(query::VectorSearchRequest {
@@ -243,7 +249,7 @@ async fn vector_search_reports_ready_health_and_hlc_header() {
             .expect("indexed-hlc header present")
             .to_str()
             .unwrap(),
-        "4242"
+        PAST_ANY_COMMIT.to_string()
     );
 
     let health = resp
@@ -251,7 +257,7 @@ async fn vector_search_reports_ready_health_and_hlc_header() {
         .index_health
         .expect("managed HNSW index → health present");
     assert_eq!(health.serving_state, ServingState::Ready as i32);
-    assert_eq!(health.indexed_hlc, 4242);
+    assert_eq!(health.indexed_hlc, PAST_ANY_COMMIT);
 }
 
 /// A build that has handed its index to the writers and is still folding
@@ -338,6 +344,7 @@ async fn a_rebuild_begun_during_the_search_is_reported() {
         .vector_index_registry()
         .health_handle("Vec", "embedding")
         .expect("the index is registered");
+    signal.advance_indexed_hlc(PAST_ANY_COMMIT);
     let folded = signal.indexed_hlc();
     let hook = |step: Box<dyn FnOnce() + Send>| Some(("embedding".to_string(), step));
 
@@ -536,19 +543,21 @@ async fn vector_search_reports_rebuilding_health() {
     use query::vector_index_health::ServingState;
     let (svc, _dir) = partial_recall_service().await;
 
-    let folded = {
+    {
         let db = svc.database().write();
         let reg = db.vector_index_registry();
         reg.health_handle("Vec", "embedding")
             .expect("the index is registered")
-            .advance_indexed_hlc(900);
-        let folded = match reg.health_snapshot("Vec", "embedding") {
-            Some(coordinode_vector::health::IndexHealthState::Ready { indexed_hlc }) => indexed_hlc,
-            other => panic!("the built index is ready, got {other:?}"),
-        };
+            .advance_indexed_hlc(PAST_ANY_COMMIT);
+        let built = reg.health_snapshot("Vec", "embedding");
+        assert_eq!(
+            built,
+            Some(coordinode_vector::health::IndexHealthState::Ready {
+                indexed_hlc: PAST_ANY_COMMIT
+            })
+        );
         reg.report_health_rebuild("Vec", "embedding", 0.42, 1_500);
-        folded
-    };
+    }
 
     let resp = svc
         .vector_search(Request::new(query::VectorSearchRequest {
@@ -568,7 +577,7 @@ async fn vector_search_reports_rebuilding_health() {
     assert!((health.rebuild_progress - 0.42).abs() < 1e-3);
     assert_eq!(health.eta_ms, 1_500);
     // The watermark folded so far survives the rebuild transition.
-    assert_eq!(health.indexed_hlc, folded);
+    assert_eq!(health.indexed_hlc, PAST_ANY_COMMIT);
 }
 
 /// A query that runs without a managed HNSW index (brute-force fallback)
@@ -717,11 +726,15 @@ async fn a_watermark_reached_during_the_search_is_not_claimed() {
         .vector_index_registry()
         .health_handle("Vec", "moving")
         .expect("the index is registered");
-    signal.advance_indexed_hlc(1_000);
+    signal.advance_indexed_hlc(PAST_ANY_COMMIT);
     let folded = Arc::clone(&signal);
-    let claimed = claimed_with(&svc, "moving", move || folded.advance_indexed_hlc(2_000)).await;
-    assert_eq!(claimed, 1_000);
-    assert_eq!(signal.indexed_hlc(), 2_000);
+    let claimed = claimed_with(&svc, "moving", move || {
+        assert_eq!(folded.indexed_hlc(), PAST_ANY_COMMIT);
+        folded.advance_indexed_hlc(PAST_ANY_COMMIT + 1);
+    })
+    .await;
+    assert_eq!(claimed, PAST_ANY_COMMIT);
+    assert_eq!(signal.indexed_hlc(), PAST_ANY_COMMIT + 1);
 }
 
 /// An index put in the place of the one a search was about to ask answers
