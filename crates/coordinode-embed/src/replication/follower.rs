@@ -5,6 +5,7 @@
 
 use std::sync::{Arc, Weak};
 
+use coordinode_modality::IndexBuildRecord;
 use coordinode_storage::engine::applied::{AppliedEvent, AppliedStop};
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::partition::Partition;
@@ -42,6 +43,13 @@ impl IndexDefinitionFollower {
         {
             tracing::warn!(%e, "B-tree index refresh failed");
         }
+        // Reached without the database's lock: a commit waiting for a build
+        // holds it, and a writer queued behind that commit would keep this
+        // thread from waking it.
+        let vectors = database
+            .upgrade()
+            .map(|db| db.read().vector_index_registry_weak())
+            .unwrap_or_default();
         let thread = std::thread::Builder::new()
             .name("index-def-follower".to_string())
             .spawn(move || {
@@ -53,16 +61,28 @@ impl IndexDefinitionFollower {
                 while let Some(first) = applied.next(None) {
                     let mut event = Some(first);
                     let mut definitions_changed = false;
+                    let mut builds_changed = false;
                     while let Some(current) = event {
-                        definitions_changed |= match current {
+                        match current {
                             AppliedEvent::Keys { keys, .. } => {
-                                keys.iter().any(|k| k.starts_with(b"schema:idx:"))
+                                definitions_changed |=
+                                    keys.iter().any(|k| k.starts_with(b"schema:idx:"));
+                                builds_changed |=
+                                    keys.iter().any(|k| k.starts_with(IndexBuildRecord::PREFIX));
                             }
                             // A command or a replaced partition: which keys
                             // changed is not known.
-                            AppliedEvent::Replaced => true,
-                        };
+                            AppliedEvent::Replaced => definitions_changed = true,
+                        }
                         event = applied.try_next();
+                    }
+                    // A first vector here may wait for the outcome of a build
+                    // another member ran, or for its index to go: the catalog
+                    // says either now.
+                    if (definitions_changed || builds_changed)
+                        && let Some(vectors) = vectors.upgrade()
+                    {
+                        vectors.held_changes().changed();
                     }
                     if !definitions_changed {
                         continue;

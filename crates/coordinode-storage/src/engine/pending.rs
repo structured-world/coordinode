@@ -43,6 +43,7 @@ use parking_lot::{Condvar, Mutex};
 use smallvec::SmallVec;
 
 use coordinode_core::budget::{BudgetStop, QueryBudget};
+use coordinode_core::txn::invariant::ClaimScope;
 use coordinode_core::txn::proposal::ProposalId;
 
 use crate::engine::claims::Reservation;
@@ -142,6 +143,102 @@ pub enum AdmissionWait {
     InTurn(Instant),
 }
 
+/// What a commit's complete effects are to the views and the commits beside
+/// it, recorded or decided under the lock it is admitted in.
+pub struct CommitEffects<'c> {
+    /// Whose views they can change.
+    pub owner: EffectOwner,
+    /// Whether its scope names every one of them.
+    pub footprint: Footprint,
+    /// What its writes were judged by; `None` for a commit nothing judged.
+    pub judged: Option<Judged<'c>>,
+    /// The records of the rules it settles: one held by another commit
+    /// refuses it as [`Refusal::RuleHeld`].
+    pub rules: RuleKeys,
+    /// Where those rules are in force: changed for the commits after it once
+    /// it is withdrawn.
+    pub changes: Vec<ClaimScope>,
+}
+
+/// The records a commit settling rules others are judged by depends on, held
+/// with its own keys once it is admitted.
+#[derive(Debug, Clone, Default)]
+pub struct RuleKeys {
+    /// The rules' own records, which it writes.
+    pub written: Vec<TreeKey>,
+    /// The records the rules rest on, which it only needs to stand.
+    pub rests_on: Vec<TreeKey>,
+}
+
+/// The rules a commit's writes were judged by.
+#[derive(Clone, Copy)]
+pub struct Judged<'c> {
+    /// Their version ([`PendingCommits::judging_rules`]), read before the
+    /// judging.
+    pub under: u64,
+    /// Whether the rules of a scope the commit writes under changed after
+    /// `under`: it asks the versions for its own scopes, and only once some
+    /// rules changed since.
+    pub changed: &'c dyn Fn(&RuleVersions) -> bool,
+}
+
+/// When the rules of each scope last changed, by the scope's hash in a table
+/// of a fixed size: it keeps no name and does not grow with the scopes there
+/// ever were, and a scope dropped and created again is still known to have
+/// changed. Two scopes sharing a slot share the later change, so a writer
+/// under one may be judged again for a change of the other; none is missed.
+#[derive(Debug)]
+pub struct RuleVersions {
+    /// Seeded per store: which names share a slot cannot be chosen.
+    hasher: std::collections::hash_map::RandomState,
+    /// The version of the last change of a scope in each slot; 0 before one.
+    changed: Box<[u64]>,
+}
+
+impl Default for RuleVersions {
+    fn default() -> Self {
+        Self {
+            hasher: std::collections::hash_map::RandomState::new(),
+            changed: vec![0; Self::SLOTS].into_boxed_slice(),
+        }
+    }
+}
+
+impl RuleVersions {
+    /// 8 KiB per store. A writer reads a few labels, so with every slot but
+    /// theirs changed since it began, it still meets no change of its own.
+    const SLOTS: usize = 1024;
+
+    fn slot(&self, scope: &ClaimScope) -> usize {
+        use std::hash::BuildHasher as _;
+        // Below SLOTS, so it fits.
+        (self.hasher.hash_one(scope) % Self::SLOTS as u64) as usize
+    }
+
+    fn change(&mut self, scope: &ClaimScope, version: u64) {
+        let slot = self.slot(scope);
+        self.changed[slot] = version;
+    }
+
+    /// Whether the rules of `scope` changed after `version`.
+    pub fn changed_since(&self, scope: &ClaimScope, version: u64) -> bool {
+        self.changed[self.slot(scope)] > version
+    }
+}
+
+impl From<(EffectOwner, Footprint)> for CommitEffects<'_> {
+    /// Effects nothing judged, changing no rule.
+    fn from((owner, footprint): (EffectOwner, Footprint)) -> Self {
+        Self {
+            owner,
+            footprint,
+            judged: None,
+            rules: RuleKeys::default(),
+            changes: Vec::new(),
+        }
+    }
+}
+
 /// What [`AFTER_WAKE`] runs.
 #[cfg(test)]
 type WakeHook = Box<dyn FnOnce(&mut Table)>;
@@ -184,6 +281,18 @@ struct Admitted {
     /// The conditions it reserved, once its write is sealed into a proposal:
     /// they protect what its keys do, for as long.
     claims: Option<Reservation>,
+    /// See [`CommitEffects::changes`].
+    changes: Vec<ClaimScope>,
+}
+
+/// A commit asking to be admitted, with what only its admission decides.
+struct Candidate<'c> {
+    /// Its scope and guards without the records of `rules`.
+    commit: Admitted,
+    /// See [`CommitEffects::rules`].
+    rules: RuleKeys,
+    /// See [`CommitEffects::judged`].
+    judged: Option<Judged<'c>>,
 }
 
 /// The registered commits holding one key, by identity.
@@ -285,6 +394,11 @@ struct Table {
     /// The exact times reads of a member wait for, by the number of the wait:
     /// one the log has to close past even when no write comes.
     awaited_times: HashMap<u64, u64>,
+    /// See [`PendingCommits::judging_rules`], which reads it without the
+    /// table. Raised only with the table held.
+    judging_rules: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// The version the rules of each scope last changed at.
+    rules_changed: RuleVersions,
 }
 
 /// A proposal registrations are sealed into.
@@ -323,11 +437,68 @@ impl Table {
     /// unlocked. `None` when it was released before.
     fn release(&mut self, id: u64) -> Option<Admitted> {
         self.unseal(id);
-        let admitted = self.admitted.remove(&id)?;
+        let mut admitted = self.admitted.remove(&id)?;
         self.unindex(id, &admitted);
         self.max_released = self.max_released.max(admitted.commit_ts);
         self.withdrawals += 1;
+        // Only here, not at its admission too: until now its records keep
+        // every other commit settling the same rule out.
+        for scope in std::mem::take(&mut admitted.changes) {
+            self.change_rules(&scope);
+        }
         Some(admitted)
+    }
+
+    /// Record that the rules of `scope` changed.
+    fn change_rules(&mut self, scope: &ClaimScope) {
+        let version = 1 + self
+            .judging_rules
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.rules_changed.change(scope, version);
+    }
+
+    /// Whether rules `judged` writes under changed since it was judged.
+    fn outdated(&self, judged: &Judged<'_>) -> bool {
+        judged.under
+            != self
+                .judging_rules
+                .load(std::sync::atomic::Ordering::Acquire)
+            && (judged.changed)(&self.rules_changed)
+    }
+
+    /// What holds one of the records of `rules` now, as its refusal: a commit
+    /// in flight, or one waiting for its turn, that writes it, or that is
+    /// conditioned on one `rules` writes. The one answer both the admission
+    /// of a commit settling them and its wait go by.
+    fn rule_holder(&self, rules: &RuleKeys) -> Option<Refusal> {
+        let held = |rule: &TreeKey, writes: bool| {
+            if let Some(holders) = self.by_key.get(rule)
+                && let Some(holder) = holders
+                    .writers
+                    .first()
+                    .or_else(|| holders.conditions.first().filter(|_| writes))
+            {
+                return Some(Refusal::Overlap {
+                    tree: rule.0,
+                    key: rule.1.clone(),
+                    holder_ts: self.holder_ts(*holder),
+                });
+            }
+            self.reserved
+                .values()
+                .any(|waiter| {
+                    waiter.scope.contains(rule) || (writes && waiter.guards.contains(rule))
+                })
+                .then(|| Refusal::Reserved {
+                    tree: rule.0,
+                    key: rule.1.clone(),
+                })
+        };
+        rules
+            .written
+            .iter()
+            .find_map(|rule| held(rule, true))
+            .or_else(|| rules.rests_on.iter().find_map(|rule| held(rule, false)))
     }
 
     /// Whether commit registration `id` stays past its caller: its proposal
@@ -504,6 +675,8 @@ pub struct PendingCommits {
     /// The view a read of a member applying a group's log stands on
     /// ([`Self::settled_view`]); 0 while there is none.
     settled: std::sync::atomic::AtomicU64,
+    /// See [`Self::judging_rules`]. The table's own, read without it.
+    judging_rules: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Why a wait for the commits a scan waits for ended before they finished
@@ -548,13 +721,23 @@ pub enum Refusal {
     /// The command reached its own deadline or was cancelled before it was
     /// admitted; nothing is held.
     Stopped(BudgetStop),
+    /// The rules its writes were judged by changed since
+    /// ([`PendingCommits::change_judging_rules`]). No timestamp was taken and
+    /// nothing is held: judged again, it is admitted.
+    RulesChanged,
+    /// Another commit holds the record of a rule this one settles. No
+    /// timestamp was taken and nothing is held: once that commit ended
+    /// ([`PendingCommits::await_rules`]) this one goes on by what it left.
+    RuleHeld,
 }
 
 impl PendingCommits {
     /// An empty table admitting at most `max_in_flight` commits at once.
     pub fn new(max_in_flight: usize) -> Self {
+        let table = Table::default();
+        let judging_rules = std::sync::Arc::clone(&table.judging_rules);
         Self {
-            inner: Mutex::new(Table::default()),
+            inner: Mutex::new(table),
             next_id: std::sync::atomic::AtomicU64::new(0),
             finished: Condvar::new(),
             max_in_flight,
@@ -563,6 +746,85 @@ impl PendingCommits {
             applied_node: std::sync::atomic::AtomicU64::new(0),
             earlier_leaders_below: std::sync::atomic::AtomicU64::new(0),
             settled: std::sync::atomic::AtomicU64::new(0),
+            judging_rules,
+        }
+    }
+
+    /// The version of the rules a writer judges the state it leaves by, what
+    /// the vector indexes take among them: one for all of them, so rules that
+    /// stand cost a comparison. Read before judging and named at the
+    /// admission ([`Judged::under`]), which refuses a commit writing where
+    /// they changed since.
+    pub fn judging_rules(&self) -> u64 {
+        self.judging_rules
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Put the rules already published for `scope` in force: every commit
+    /// writing under it admitted after this call was judged by them. The
+    /// commits admitted before it, which earlier rules judged, are those in
+    /// flight now or landed: what reads the store once they land
+    /// ([`Self::await_scan_complete_at`]) misses none of them.
+    pub fn change_judging_rules(&self, scope: &ClaimScope) {
+        self.inner.lock().change_rules(scope);
+    }
+
+    /// Whether the rules changed where `judged` writes since it was judged.
+    pub fn is_outdated(&self, judged: &Judged<'_>) -> bool {
+        // Rules that stand answer most askers without the lock.
+        judged.under != self.judging_rules() && self.inner.lock().outdated(judged)
+    }
+
+    /// Wait until no other commit holds one of the records of `rules`
+    /// ([`Refusal::RuleHeld`]), up to the instant `wait` names. Without one
+    /// it waits until the holder ends or the command does: who settles a rule
+    /// first is no conflict of the callers', who named no such record. Woken
+    /// by the commits that end; holds nothing meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Stopped`] when the command's own deadline or cancellation
+    /// (`stop`) came first, or a wait in turn ran out; otherwise what still
+    /// holds the record when the wait ran out.
+    pub fn await_rules(
+        &self,
+        rules: &RuleKeys,
+        wait: AdmissionWait,
+        stop: Option<&QueryBudget>,
+    ) -> Result<(), Refusal> {
+        let until = match wait {
+            AdmissionWait::Refuse => None,
+            AdmissionWait::Waiting(until) | AdmissionWait::InTurn(until) => Some(until),
+        };
+        let mut table = self.inner.lock();
+        loop {
+            if let Some(stopped) = Self::stopped(stop) {
+                return Err(stopped);
+            }
+            let Some(held) = table.rule_holder(rules) else {
+                return Ok(());
+            };
+            if until.is_some_and(|until| Instant::now() >= until) {
+                return Err(if matches!(wait, AdmissionWait::InTurn(_)) {
+                    Refusal::Stopped(BudgetStop::Deadline)
+                } else {
+                    held
+                });
+            }
+            let wait = self
+                .next_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::engine::wait::park(
+                &mut table,
+                |table, waker| {
+                    table.wakers.insert(wait, waker);
+                },
+                |table| {
+                    table.wakers.remove(&wait);
+                },
+                until,
+                stop,
+            );
         }
     }
 
@@ -1090,8 +1352,8 @@ impl PendingCommits {
     }
 
     /// Admit a commit writing `scope` and conditioned on `guards`, whose
-    /// complete effects `effects` describes (whose views they can change, and
-    /// whether `scope` names every one of them), treating commits already
+    /// complete effects `effects` describes ([`CommitEffects`], from their
+    /// owner and footprint alone for one nothing judged), treating commits already
     /// admitted on its keys as `wait` says: [`Self::admit_allocated`],
     /// [`Self::admit_allocated_waiting`] and [`Self::admit_allocated_in_turn`]
     /// for a commit whose effects are known. Both are recorded with the
@@ -1099,23 +1361,32 @@ impl PendingCommits {
     ///
     /// # Errors
     ///
-    /// As the admission `wait` names.
-    pub fn admit<'p>(
+    /// As the admission `wait` names; once nothing holds its keys,
+    /// [`Refusal::RulesChanged`] for a commit judged by rules no longer in
+    /// force and [`Refusal::RuleHeld`] for one settling a rule another commit
+    /// holds the record of.
+    pub fn admit<'p, 'c>(
         &'p self,
         allocate: impl FnOnce() -> u64,
         scope: Vec<TreeKey>,
         guards: Vec<TreeKey>,
-        (owner, footprint): (EffectOwner, Footprint),
+        effects: impl Into<CommitEffects<'c>>,
         wait: AdmissionWait,
         stop: Option<&QueryBudget>,
     ) -> Result<(u64, Admission<'p>), Refusal> {
-        let candidate = Admitted {
-            commit_ts: 0,
-            owner,
-            footprint,
-            scope,
-            guards,
-            claims: None,
+        let effects = effects.into();
+        let candidate = Candidate {
+            commit: Admitted {
+                commit_ts: 0,
+                owner: effects.owner,
+                footprint: effects.footprint,
+                scope,
+                guards,
+                claims: None,
+                changes: effects.changes,
+            },
+            rules: effects.rules,
+            judged: effects.judged,
         };
         match wait {
             AdmissionWait::Refuse => {
@@ -1123,8 +1394,8 @@ impl PendingCommits {
                 if let Some(stop) = stop {
                     stop.check().map_err(Refusal::Stopped)?;
                 }
-                Self::refuse_reserved(&table, &candidate)?;
-                if let Some(refusal) = Self::overlap(&table, &candidate) {
+                Self::refuse_reserved(&table, &candidate.commit)?;
+                if let Some(refusal) = Self::overlap(&table, &candidate.commit) {
                     return Err(refusal);
                 }
                 self.insert_admitted(&mut table, allocate, candidate)
@@ -1212,15 +1483,16 @@ impl PendingCommits {
     fn admit_waiting<'p>(
         &'p self,
         allocate: impl FnOnce() -> u64,
-        candidate: Admitted,
+        asking: Candidate<'_>,
         until: Instant,
         stop: Option<&QueryBudget>,
         in_turn: bool,
     ) -> Result<(u64, Admission<'p>), Refusal> {
         let deadline = until;
+        let candidate = &asking.commit;
         let mut table = self.inner.lock();
         if !in_turn {
-            Self::refuse_reserved(&table, &candidate)?;
+            Self::refuse_reserved(&table, candidate)?;
         }
         let mut reservation = None;
         // The wait ends once the commits on its keys landed (and, in turn,
@@ -1234,11 +1506,11 @@ impl PendingCommits {
             // Behind another waiter: no reservation of its own until that one
             // is gone, so it does not jump the queue. Holding one, no other
             // waiter collides with it: a waiter reserves only when none does.
-            if Self::behind_waiter(&table, &candidate, in_turn, reservation).is_none() {
-                if Self::overlap(&table, &candidate).is_none() {
+            if Self::behind_waiter(&table, candidate, in_turn, reservation).is_none() {
+                if Self::overlap(&table, candidate).is_none() {
                     break Ok(());
                 }
-                reservation.get_or_insert_with(|| self.reserve(&mut table, &candidate));
+                reservation.get_or_insert_with(|| self.reserve(&mut table, candidate));
             }
             let wait = self
                 .next_id
@@ -1263,7 +1535,7 @@ impl PendingCommits {
             }
             if timed_out
                 && Instant::now() >= deadline
-                && let Some(refusal) = Self::expired(&table, &candidate, in_turn, reservation)
+                && let Some(refusal) = Self::expired(&table, candidate, in_turn, reservation)
             {
                 break Err(refusal);
             }
@@ -1271,7 +1543,7 @@ impl PendingCommits {
         if let Some(id) = reservation {
             table.reserved.remove(&id);
         }
-        let admitted = outcome.and_then(|()| self.insert_admitted(&mut table, allocate, candidate));
+        let admitted = outcome.and_then(|()| self.insert_admitted(&mut table, allocate, asking));
         if reservation.is_some() {
             // A waiter in turn behind this reservation looks again, whether
             // it went with an admission or without one.
@@ -1341,6 +1613,7 @@ impl PendingCommits {
                 scope: candidate.scope.clone(),
                 guards: candidate.guards.clone(),
                 claims: None,
+                changes: Vec::new(),
             },
         );
         id
@@ -1351,7 +1624,11 @@ impl PendingCommits {
         &'p self,
         table: &mut Table,
         allocate: impl FnOnce() -> u64,
-        mut candidate: Admitted,
+        Candidate {
+            commit: mut candidate,
+            rules,
+            judged,
+        }: Candidate<'_>,
     ) -> Result<(u64, Admission<'p>), Refusal> {
         // Accounted before the timestamp is taken: a number allocated and then
         // refused is a hole in the clock nobody closes.
@@ -1360,6 +1637,17 @@ impl PendingCommits {
                 limit: self.max_in_flight,
             });
         }
+        // Under the lock the rules change in, so a commit is either admitted
+        // before a change, and in flight or landed for whoever made it, or
+        // judged by what it changed them to.
+        if judged.is_some_and(|judged| table.outdated(&judged)) {
+            return Err(Refusal::RulesChanged);
+        }
+        if table.rule_holder(&rules).is_some() {
+            return Err(Refusal::RuleHeld);
+        }
+        candidate.scope.extend(rules.written);
+        candidate.guards.extend(rules.rests_on);
         candidate.commit_ts = allocate();
         let commit_ts = candidate.commit_ts;
         let id = self
@@ -1905,6 +2193,7 @@ impl PendingCommits {
             scope: Vec::new(),
             guards: Vec::new(),
             claims: None,
+            changes: Vec::new(),
         };
         let commit_ts = candidate.commit_ts;
         let id = self

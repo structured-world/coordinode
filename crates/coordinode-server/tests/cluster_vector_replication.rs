@@ -559,6 +559,150 @@ async fn writes_replicated_during_a_follower_build_reach_its_index() {
     );
 }
 
+/// The dimension of an index that declares none, taken by the first vector a
+/// writer commits under an operation of its own, applies on a follower in the
+/// unit of that vector. A unit the log refuses, for a right revoked since the
+/// vector was written, takes nothing: a vector of another dimension is the
+/// first. With the last vector gone, the follower building the same index
+/// anew holds the empty graph to it, and the leader refuses another.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dimension_a_first_vector_takes_applies_on_a_follower() {
+    use coordinode_core::txn::command::{ActingContext, Principal};
+    use coordinode_embed::DatabaseError;
+    use coordinode_embed::db::{StatementOptions, TransactionOptions};
+    use coordinode_embed::operation::IssuerId;
+    use coordinode_modality::{IndexStore as _, LocalIndexStore};
+    use coordinode_vector::hnsw::VectorDomainError;
+
+    const SOON: Duration = Duration::from_secs(20);
+    /// Wait for what the applies or a worker of a member brings about.
+    async fn eventually(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + SOON;
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "never: {what}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    let p1 = alloc_port();
+    let p2 = alloc_port();
+    let mut n1 = open_node(1, p1, None).await;
+    let n2 = open_node(2, p2, Some((&n1, p1))).await;
+    n1._node.change_membership(vec![1, 2]).await.unwrap();
+
+    n1.db
+        .execute_cypher("CREATE VECTOR INDEX item_emb ON :Item(embedding) OPTIONS {metric: \"l2\"}")
+        .unwrap();
+    let def = {
+        let store = LocalIndexStore::new(&n1.engine);
+        let id = store.resolve_name("item_emb").unwrap().unwrap();
+        store.load_definition(id).unwrap().unwrap()
+    };
+    let taken = |node: &ClusterNode| {
+        LocalIndexStore::new(&node.engine)
+            .bound_dimension(def.id)
+            .unwrap()
+    };
+    // Bring the index up on the follower, as the server does on every
+    // applied entry.
+    eventually("the definition reaches the follower", || {
+        n2.db.refresh_vector_indexes().unwrap() > 0
+    })
+    .await;
+
+    let wes = ActingContext::Principal(Principal {
+        subject: Arc::from("wes"),
+        trust_scope: Arc::from("idp"),
+        namespace: Arc::from("default"),
+    });
+    let as_wes = StatementOptions {
+        actor: Some(wes.clone()),
+        ..StatementOptions::default()
+    };
+    let grant = "GRANT writer ON NAMESPACE default TO PRINCIPAL 'wes' IN 'idp'";
+    n1.db.execute_cypher(grant).unwrap();
+    let issuer = n1.db.enroll_issuer_as(&wes, IssuerId([0x42; 16])).unwrap();
+
+    let tx = n1
+        .db
+        .begin_transaction_with(&TransactionOptions {
+            actor: Some(wes),
+            ..TransactionOptions::trusted()
+        })
+        .unwrap();
+    n1.db
+        .execute_in_transaction_with(
+            tx,
+            "CREATE (:Item {ext_id: 0, embedding: [1.0, 0.0]})",
+            None,
+            &as_wes,
+        )
+        .unwrap();
+    n1.db
+        .execute_cypher("REVOKE ALL ON NAMESPACE default FROM PRINCIPAL 'wes' IN 'idp'")
+        .unwrap();
+    let refused = n1.db.commit_transaction_as(tx, &issuer.next().unwrap());
+    assert!(
+        matches!(refused, Err(DatabaseError::AccessRefused(_))),
+        "{refused:?}"
+    );
+    assert_eq!(taken(&n1), None, "a refused unit takes nothing");
+
+    n1.db.execute_cypher(grant).unwrap();
+    n1.db
+        .execute_cypher_shared_with(
+            "CREATE (:Item {ext_id: 1, embedding: [1.0, 0.0, 0.0]})",
+            None,
+            None,
+            &StatementOptions {
+                operation: Some(issuer.next().unwrap()),
+                ..as_wes
+            },
+        )
+        .unwrap();
+    assert_eq!(taken(&n1), Some(3));
+    // What the graph of the follower is held to, and how much is in it.
+    let graph = || {
+        let handle = n2.db.vector_index_registry().get("Item", "embedding")?;
+        let graph = handle.read().unwrap();
+        Some((graph.declared_dimension(), graph.len()))
+    };
+    eventually("the follower indexes the vector", || {
+        graph() == Some((Some(3), 1))
+    })
+    .await;
+    assert_eq!(taken(&n2), Some(3), "applied with the vector");
+    assert_eq!(
+        n2.db
+            .execute_cypher_shared("MATCH (n:Item) RETURN n.ext_id", None, None, None, None)
+            .unwrap()
+            .rows
+            .len(),
+        1,
+        "nothing of the refused unit applied"
+    );
+
+    n1.db.execute_cypher("MATCH (n:Item) DELETE n").unwrap();
+    eventually("the last vector leaves the follower's graph", || {
+        graph() == Some((Some(3), 0))
+    })
+    .await;
+    assert!(n2.db.vector_index_registry().unregister_index(def.id));
+    n2.db.refresh_vector_indexes().unwrap();
+    assert_eq!(graph(), Some((Some(3), 0)), "of the same index, built anew");
+    assert_eq!(taken(&n2), Some(3));
+    match n1
+        .db
+        .execute_cypher("CREATE (:Item {ext_id: 2, embedding: [1.0, 0.0]})")
+    {
+        Err(DatabaseError::VectorRefused { error, .. }) => assert_eq!(
+            error,
+            VectorDomainError::DimensionMismatch { left: 2, right: 3 }
+        ),
+        other => panic!("expected a refusal over the dimension, got {other:?}"),
+    }
+}
+
 /// AFTER COMMIT trigger in a real 2-node Raft cluster: the event the leader
 /// enqueues is replicated, the leader's dispatch executes the body through the
 /// Raft pipeline, and the body's effect (an AuditEntry node) replicates to the

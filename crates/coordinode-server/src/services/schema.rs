@@ -1555,8 +1555,9 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
                 .map_err(db_error_to_status)?
             {
                 Some(status) => Ok(build_to_proto(&status)),
-                // A vector build keeps no record: stopped here, nothing of
-                // it remains to inspect but the cancellation itself.
+                // The build of a vector index declared with its dimension
+                // keeps no record: stopped here, nothing of it remains to
+                // inspect but the cancellation itself.
                 None if cancelled => Ok(schema::IndexBuild {
                     operation: operation.as_raw(),
                     state: schema::IndexBuildState::Cancelled as i32,

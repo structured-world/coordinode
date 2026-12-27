@@ -525,7 +525,7 @@ fn a_scan_refused_for_released_history_starts_over_without_the_tap() {
             field_id: fx.field,
         }],
     }
-    .scan_from(&tap, at);
+    .scan_from(&tap, at, None);
 
     assert_eq!(outcome, Ok(BuildOutcome::Complete { scanned: 1 }));
     assert!(fx.indexed([0.0, 0.0, 1.0], 9), "the node after the clear");

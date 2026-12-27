@@ -11,6 +11,50 @@ fn forced() -> RestoreOptions<'static> {
     }
 }
 
+/// An index declared without a dimension takes, in the database a dump is
+/// loaded into, the one of the vectors loaded, though no commit there brought
+/// one under the index: with them gone and the database reopened it still
+/// refuses another.
+#[test]
+fn a_restored_index_takes_the_dimension_of_the_vectors_loaded() {
+    use coordinode_modality::{IndexStore as _, LocalIndexStore};
+    let source_dir = tempfile::tempdir().unwrap();
+    let mut source = Database::open(source_dir.path()).unwrap();
+    for statement in [
+        "CREATE VECTOR INDEX item_emb ON :Item(emb) OPTIONS {metric: \"l2\"}",
+        "CREATE (:Item {emb: [1.0, 0.0]})",
+    ] {
+        source.execute_cypher(statement).unwrap();
+    }
+    // A cypher dump carries no definitions.
+    for format in [BackupFormat::Binary, BackupFormat::Json] {
+        let input = dump(&source, format);
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(dir.path()).unwrap();
+        db.restore(format, &input, &RestoreOptions::default())
+            .unwrap();
+        let taken = {
+            let store = LocalIndexStore::new(db.engine());
+            let id = store.resolve_name("item_emb").unwrap().unwrap();
+            store.bound_dimension(id).unwrap()
+        };
+        assert_eq!(taken, Some(2), "{format:?}");
+        db.execute_cypher("MATCH (n:Item) DELETE n").unwrap();
+        drop(db);
+
+        let mut db = Database::open(dir.path()).unwrap();
+        match db.execute_cypher("CREATE (:Item {emb: [1.0, 0.0, 0.0]})") {
+            Err(crate::DatabaseError::VectorRefused { error, .. }) => assert_eq!(
+                error,
+                coordinode_vector::hnsw::VectorDomainError::DimensionMismatch { left: 3, right: 2 },
+                "{format:?}"
+            ),
+            other => panic!("{format:?}: expected a refusal, got {other:?}"),
+        }
+        assert_eq!(node_count(&mut db), 0, "{format:?}");
+    }
+}
+
 /// The encoded form of a dictionary with no bindings.
 fn empty_dictionary() -> Vec<u8> {
     coordinode_core::graph::intern::FieldInterner::new()

@@ -733,7 +733,9 @@ DROP CONSTRAINT user_handle   -- a unique index goes with its constraint
   Each build row has `operation`, `index`, `label`, `state` (`ACCEPTED`,
   `RUNNING`, `PUBLISHED`, `FAILED`, `CANCELLED`), `phase`
   (`AWAITING_SEAT`, `AWAITING_OLDER_TRANSACTIONS`, `INDEXING` while running
-  on this member), `indexed` and `failure`. Waiting cancels nothing.
+  on this member), `indexed` and `failure`. The build of a vector index
+  declared without `dimensions`, which finds out the dimension of the stored
+  vectors, is listed too. Waiting cancels nothing.
   A call out of its statement's own time fails with
   `DEADLINE_EXCEEDED`, the build going on. The
   embedded API has the same calls (`Database::index_build_status`,

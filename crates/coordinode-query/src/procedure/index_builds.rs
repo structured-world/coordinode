@@ -127,7 +127,7 @@ impl Procedure for IndexBuildProcedure {
             }
             Kind::Cancel => {
                 let operation = operation_arg(&self.signature.name, &args)?;
-                cancel(ctx, builds, &self.signature.name, operation)
+                cancel(builds, &self.signature.name, operation)
             }
             Kind::Repairs => {
                 let operation = operation_arg(&self.signature.name, &args)?;
@@ -157,25 +157,20 @@ impl Procedure for IndexBuildProcedure {
     }
 }
 
-/// Cancel build `operation`: a key-shaped build through its record, a
-/// vector build this member runs by stopping it.
+/// Cancel build `operation`: a recorded build through its record, the build
+/// of a vector index declared with its dimension by stopping it here.
 fn cancel(
-    ctx: &ExecutionContext<'_>,
     builds: &IndexBuildService,
     procedure: &str,
     operation: GenerationId,
 ) -> Result<Vec<Vec<Value>>, ExecutionError> {
-    let mut cancelled = builds
+    let cancelled = builds
         .cancel(operation)
         .map_err(ExecutionError::Unsupported)?;
-    if !cancelled {
-        cancelled = ctx
-            .vector_index_registry()
-            .is_some_and(|r| r.cancel_build(operation));
-    }
     let state = match builds.status(operation, Duration::ZERO)? {
         Some(status) => state_value(&status),
-        // A vector build keeps no record: stopped here, it has no state left.
+        // The build of a vector index declared with its dimension keeps no
+        // record: stopped here, it has no state left.
         None if cancelled => Value::String("CANCELLED".into()),
         None => return Err(unknown(procedure, operation)),
     };

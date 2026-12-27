@@ -1035,17 +1035,28 @@ impl HnswIndex {
     }
 
     /// Take only vectors of `dimension` from now on, as
-    /// [`Self::new_of_dimension`] does from the start.
+    /// [`Self::new_of_dimension`] does from the start. An index whose every
+    /// vector was removed lets their dimension go: it starts afresh, for
+    /// `None` too.
     ///
     /// # Errors
     ///
-    /// The vectors indexed so far have another dimension, which their storage
-    /// keeps for good; what was declared before stays.
+    /// The vectors in the index have another dimension, which their storage
+    /// keeps while there is one; what was declared before stays.
     pub fn declare_dimension(&mut self, dimension: Option<usize>) -> Result<(), VectorDomainError> {
-        if let (Some(left), Some(right)) = (self.dimension(), dimension)
-            && left != right
+        if let Some(left) = self.dimension()
+            && dimension != Some(left)
         {
-            return Err(VectorDomainError::DimensionMismatch { left, right });
+            if self.is_empty() {
+                // Its slots are cut for `left`: none of them can be reused.
+                let tier = self.vector_tier.take();
+                *self = Self::new_of_dimension(self.config.clone(), dimension);
+                self.vector_tier = tier;
+                return Ok(());
+            }
+            if let Some(right) = dimension {
+                return Err(VectorDomainError::DimensionMismatch { left, right });
+            }
         }
         self.declared_dimension = dimension;
         Ok(())

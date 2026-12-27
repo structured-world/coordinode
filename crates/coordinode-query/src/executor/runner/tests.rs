@@ -228,7 +228,7 @@ impl Following {
 
     fn finish(&self) -> bool {
         self.registry
-            .finish_change(("Doc", "embedding"), self.guard)
+            .finish_change(("Doc", "embedding"), self.guard, None)
     }
 }
 

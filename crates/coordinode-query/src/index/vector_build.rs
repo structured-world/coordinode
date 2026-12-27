@@ -51,6 +51,18 @@ fn before_take(token: &BuildToken) {
     }
 }
 
+/// The step a test runs in a build before it reads the first stored vector.
+#[cfg(any(test, feature = "test-hooks"))]
+pub static BEFORE_SCAN: parking_lot::Mutex<Option<BeforeTakeHook>> = parking_lot::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn before_scan(token: &BuildToken) {
+    let hook = BEFORE_SCAN.lock().take();
+    if let Some(hook) = hook {
+        hook(token);
+    }
+}
+
 /// The step a test runs in a build once it has scanned and before it hands
 /// its indexes over, while writes are still left to it.
 #[cfg(any(test, feature = "test-hooks"))]
@@ -117,6 +129,148 @@ pub enum BuildOutcome {
     Cancelled,
 }
 
+/// The dimension the vectors stored for an index have, as one read of them
+/// all finds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SurveyedDimension {
+    /// No vector is stored for the index.
+    None,
+    /// The one all of them have.
+    One(usize),
+    /// They have more than one: the first met, and the first that differs.
+    /// No index can hold them.
+    Mixed(usize, usize),
+}
+
+impl SurveyedDimension {
+    /// Take in a stored vector of `dimension`. An empty one is of none: the
+    /// graph refuses it, whatever the index takes.
+    pub(super) fn meet(&mut self, dimension: usize) {
+        *self = match *self {
+            Self::None if dimension > 0 => Self::One(dimension),
+            Self::One(first) if dimension > 0 && dimension != first => {
+                Self::Mixed(first, dimension)
+            }
+            unmoved => unmoved,
+        };
+    }
+}
+
+/// The survey of the vectors stored for one index, by the scan that fills its
+/// graph or by one of its own.
+pub(crate) struct Survey<'a> {
+    /// What the vectors read so far have. Kept over a scan started afresh:
+    /// commits were let through by the first one met.
+    found: core::cell::Cell<SurveyedDimension>,
+    /// Told the dimension of the first vector met.
+    met: &'a dyn Fn(usize),
+    /// Told the outcome once every stored vector was read, or two that differ
+    /// were, and how many were read; never of a scan stopped or failed. A
+    /// build filling the graph goes on while it returns `true`.
+    concluded: &'a dyn Fn(SurveyedDimension, u64) -> bool,
+}
+
+impl<'a> Survey<'a> {
+    pub(crate) fn new(
+        met: &'a dyn Fn(usize),
+        concluded: &'a dyn Fn(SurveyedDimension, u64) -> bool,
+    ) -> Self {
+        Self {
+            found: core::cell::Cell::new(SurveyedDimension::None),
+            met,
+            concluded,
+        }
+    }
+
+    /// Take in a stored vector of `dimension`. Returns whether the survey
+    /// goes on: two that differ decide it.
+    fn meet(&self, dimension: usize) -> bool {
+        let before = self.found.get();
+        let mut found = before;
+        found.meet(dimension);
+        if found != before {
+            self.found.set(found);
+            if let SurveyedDimension::One(first) = found {
+                (self.met)(first);
+            }
+        }
+        !matches!(found, SurveyedDimension::Mixed(..))
+    }
+
+    /// Read every vector the index has in `engine` for its dimension alone,
+    /// no graph touched, and conclude. Not concluded when `stopped` came
+    /// first.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, or a history released under every one of
+    /// [`RESCANS`] snapshots in a row.
+    pub(crate) fn read_stored(
+        &self,
+        engine: &StorageEngine,
+        shard_id: u16,
+        (carriers, field_id): (Option<&super::membership::LabelCarriers>, u32),
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<(), StoreError> {
+        for _ in 0..RESCANS {
+            // Above everything landed: what a caller waited to land is in it.
+            let snapshot = engine.snapshot_boundary();
+            let Some(_pin) = engine.pin_snapshot_at(snapshot) else {
+                continue;
+            };
+            let (mut read, mut vectors) = (0u64, 0u64);
+            let mut ended_early = stopped();
+            if ended_early {
+                return Ok(());
+            }
+            let scanned = LocalNodeStore.for_each_in_shard_at_snapshot(
+                engine,
+                Some(snapshot),
+                shard_id,
+                &mut |_, _, record| {
+                    read += 1;
+                    if read.is_multiple_of(PROGRESS_INTERVAL) && stopped() {
+                        ended_early = true;
+                        return Ok(std::ops::ControlFlow::Break(()));
+                    }
+                    if let Some(vector) = member_vector(carriers, field_id, record) {
+                        vectors += 1;
+                        if !self.meet(vector.len()) {
+                            return Ok(std::ops::ControlFlow::Break(()));
+                        }
+                    }
+                    Ok(std::ops::ControlFlow::Continue(()))
+                },
+            );
+            match scanned {
+                Ok(()) if ended_early => return Ok(()),
+                Ok(()) => {
+                    (self.concluded)(self.found.get(), vectors);
+                    return Ok(());
+                }
+                Err(StoreError::Storage(StorageError::SnapshotOutsideRetention { .. })) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(StoreError::Invariant(format!(
+            "the history under the survey's snapshot was released {RESCANS} times in a row"
+        )))
+    }
+}
+
+/// The vector `record` has in property `field_id`, when it is of a node
+/// carrying the label `carriers` are of, its type's implied ones included.
+pub(super) fn member_vector(
+    carriers: Option<&super::membership::LabelCarriers>,
+    field_id: u32,
+    record: &NodeRecord,
+) -> Option<Vec<f32>> {
+    if !carriers.is_some_and(|carriers| carriers.carried_by(&record.labels)) {
+        return None;
+    }
+    record.props.get(&field_id).and_then(try_extract_vector)
+}
+
 /// One index a build fills.
 pub struct BuildTarget<'a> {
     /// The graph being built.
@@ -136,18 +290,7 @@ pub struct BuildTarget<'a> {
 impl BuildTarget<'_> {
     /// The vector `record` contributes to this index, if it is a member.
     fn member(&self, record: &NodeRecord) -> Option<Vec<f32>> {
-        // The index covers every node carrying its label, its type's
-        // implied ones included.
-        if !self
-            .carriers
-            .is_some_and(|carriers| carriers.carried_by(&record.labels))
-        {
-            return None;
-        }
-        record
-            .props
-            .get(&self.field_id)
-            .and_then(try_extract_vector)
+        member_vector(self.carriers, self.field_id, record)
     }
 }
 
@@ -192,6 +335,19 @@ impl VectorBuild<'_> {
     ///
     /// A storage failure, or a build snapshot already outside retention.
     pub fn run(&self) -> Result<BuildOutcome, String> {
+        self.run_with(None)
+    }
+
+    /// [`Self::run`] of one index declared without a dimension, telling
+    /// `survey` the one its stored vectors have. A vector its graph refuses
+    /// for itself (zero under cosine) fails the graph here, and only once the
+    /// survey has concluded: that says nothing of the index.
+    pub(crate) fn run_surveying(&self, survey: &Survey<'_>) -> Result<BuildOutcome, String> {
+        debug_assert_eq!(self.targets.len(), 1, "a survey is of one index");
+        self.run_with(Some(survey))
+    }
+
+    fn run_with(&self, survey: Option<&Survey<'_>>) -> Result<BuildOutcome, String> {
         let (tap, at) = LocalNodeStore
             .tap_writes(self.engine)
             .map_err(|e| format!("open the write tap: {e}"))?;
@@ -200,7 +356,7 @@ impl VectorBuild<'_> {
             indexes = self.targets.len(),
             "vector build: tap open"
         );
-        let mut outcome = self.scan_from(&tap, at)?;
+        let mut outcome = self.scan_from(&tap, at, survey)?;
         tracing::debug!(?outcome, "vector build: scanned");
         loop {
             #[cfg(any(test, feature = "test-hooks"))]
@@ -230,7 +386,8 @@ impl VectorBuild<'_> {
                         .engine
                         .rebase_tap(&tap)
                         .map_err(|e| format!("rebase the write tap: {e}"))?;
-                    outcome = self.scan_from(&tap, at)?;
+                    // A survey concluded with the first scan.
+                    outcome = self.scan_from(&tap, at, None)?;
                 }
                 Tapped::Keys(keys) => {
                     if !keys.is_empty() {
@@ -318,9 +475,14 @@ impl VectorBuild<'_> {
     ///
     /// A scan failure of another kind, a failure to rebase the tap, or a
     /// history released under every one of [`RESCANS`] snapshots in a row.
-    fn scan_from(&self, tap: &WriteTap, mut at: u64) -> Result<BuildOutcome, String> {
+    fn scan_from(
+        &self,
+        tap: &WriteTap,
+        mut at: u64,
+        survey: Option<&Survey<'_>>,
+    ) -> Result<BuildOutcome, String> {
         for _ in 0..RESCANS {
-            match self.scan(at) {
+            match self.scan(at, survey) {
                 Ok(outcome) => return Ok(outcome),
                 Err(ScanFailure::Released(why)) => {
                     tracing::debug!(%why, "vector build: history released, scanning afresh");
@@ -358,7 +520,13 @@ impl VectorBuild<'_> {
     /// seen. The denominator is the partition's approximate item count, so
     /// the fraction is an under-estimate that snaps to 1.0 at the end: honest
     /// for a progress bar, never a row count.
-    fn scan(&self, snapshot: u64) -> Result<BuildOutcome, ScanFailure> {
+    fn scan(
+        &self,
+        snapshot: u64,
+        survey: Option<&Survey<'_>>,
+    ) -> Result<BuildOutcome, ScanFailure> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        before_scan(self.token);
         let _pin = self.engine.pin_snapshot_at(snapshot).ok_or_else(|| {
             ScanFailure::Released(format!(
                 "the build snapshot {snapshot} is already outside retention"
@@ -377,6 +545,8 @@ impl VectorBuild<'_> {
         let mut since_report = 0u64;
         let mut scanned = 0u64;
         let mut cancelled = false;
+        // The first vector the graph refused while the survey went on.
+        let mut refused = None;
         LocalNodeStore
             .for_each_in_shard_at_snapshot(
                 self.engine,
@@ -386,15 +556,27 @@ impl VectorBuild<'_> {
                     scanned += 1;
                     for target in self.targets {
                         if let Some(vec_data) = target.member(record) {
+                            written += 1;
+                            if let Some(survey) = survey {
+                                if !survey.meet(vec_data.len()) {
+                                    return Ok(std::ops::ControlFlow::Break(()));
+                                }
+                                if refused.is_some() {
+                                    continue;
+                                }
+                            }
                             // A stored vector the index cannot take fails the
                             // build with the reason rather than leave the node
                             // out of it.
-                            super::vector_registry::insert_one(
+                            let inserted = super::vector_registry::insert_one(
                                 target.hnsw,
                                 node_id.as_raw(),
                                 &vec_data,
-                            )?;
-                            written += 1;
+                            );
+                            match inserted {
+                                Err(e) if survey.is_some() => refused = Some(e),
+                                inserted => inserted?,
+                            }
                         }
                     }
                     since_report += 1;
@@ -426,8 +608,19 @@ impl VectorBuild<'_> {
                 StoreError::VectorAdmission(refused) => ScanFailure::Failed(refused.to_string()),
                 e => ScanFailure::Failed(format!("shard scan: {e}")),
             })?;
+        // Read to the end, the survey stands though the graph is no longer
+        // this build's.
+        if !cancelled
+            && let Some(survey) = survey
+            && !(survey.concluded)(survey.found.get(), written)
+        {
+            return Ok(BuildOutcome::Cancelled);
+        }
         if cancelled || self.token.is_cancelled() {
             return Ok(BuildOutcome::Cancelled);
+        }
+        if let Some(refused) = refused {
+            return Err(ScanFailure::Failed(refused.to_string()));
         }
         Ok(BuildOutcome::Complete { scanned: written })
     }

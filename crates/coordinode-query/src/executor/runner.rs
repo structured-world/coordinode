@@ -42,7 +42,7 @@ use coordinode_storage::engine::transaction::Transaction;
 use super::eval::{EvalError, eval_binary_op, eval_unary_op, is_truthy};
 use super::eval_neutral::{eval_neutral, eval_neutral_in};
 use super::row::Row;
-use crate::index::vector_registry::CommittedVectors;
+use crate::index::vector_registry::{CommittedVectors, GainedNode};
 use crate::index::{IndexDelta, IndexState, OnlineDuringBuild};
 use crate::plan::ViolationMode;
 use crate::plan::{Direction, LengthBound};
@@ -763,15 +763,28 @@ pub fn check_post_state(
     interner: &FieldInterner,
     vectors: Option<&crate::index::VectorIndexRegistry>,
 ) -> Result<(), ExecutionError> {
+    let keys = txn
+        .take_post_state_checks()
+        .map_err(ExecutionError::Budget)?;
+    judge_post_state(txn, engine, interner, vectors, keys)
+}
+
+/// [`check_post_state`] of the nodes `keys` name, taken from `txn` already.
+fn judge_post_state(
+    txn: &mut coordinode_storage::engine::transaction::Transaction<'_>,
+    engine: &StorageEngine,
+    interner: &FieldInterner,
+    vectors: Option<&crate::index::VectorIndexRegistry>,
+    mut keys: Vec<Vec<u8>>,
+) -> Result<(), ExecutionError> {
     use coordinode_core::graph::node::{decode_node_key, decode_temporal_node_key};
     use coordinode_modality::{LocalNodeStore, LocalSchemaStore};
-    let mut keys = txn.take_post_state_checks();
     if keys.is_empty() {
         return Ok(());
     }
     keys.sort_unstable();
     keys.dedup();
-    let mut vectors = vectors.map(CommittedVectors::new);
+    let mut vectors = vectors.map(CommittedVectors::settling);
     let store = LocalSchemaStore::new(engine);
     let mut catalog = LabelCatalog::default();
     let node_of = |key: &[u8]| {
@@ -792,9 +805,14 @@ pub fn check_post_state(
                 .iter()
                 .collect();
         if let Some(vectors) = &mut vectors {
-            check_vectors(vectors, &carried, &catalog.view, &record, interner, || {
-                node_of(&key)
-            })?;
+            check_vectors(
+                vectors,
+                (&carried, true),
+                &catalog.view,
+                &record,
+                interner,
+                || node_of(&key),
+            )?;
         }
         // The constraints declared on every label the node carries hold
         // together: its type's, those of the labels its type implies and
@@ -823,12 +841,78 @@ pub fn check_post_state(
                 &record.labels,
                 &carried,
             )?;
-            check_vectors(vectors, &gained, &catalog.view, &record, interner, || {
-                node_of(&key)
-            })?;
+            check_vectors(
+                vectors,
+                (&gained, false),
+                &catalog.view,
+                &record,
+                interner,
+                || node_of(&key),
+            )?;
         }
     }
+    if let Some(vectors) = &vectors {
+        crate::index::dimension::settle_first_vectors(txn, engine, vectors)?;
+    }
     Ok(())
+}
+
+/// The step a test runs in every commit once its nodes were judged and before
+/// it asks to be admitted, on the committing thread and with nothing of it
+/// reserved: several commits may be in it at once.
+#[cfg(any(test, feature = "test-hooks"))]
+pub static AFTER_JUDGED: parking_lot::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> =
+    parking_lot::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn after_judged() {
+    let step = AFTER_JUDGED.lock().clone();
+    if let Some(step) = step {
+        step();
+    }
+}
+
+/// Commit `txn`, whose nodes [`check_post_state`] judged. When the rules they
+/// were judged by changed where it writes before the commit was admitted, a
+/// vector index created meanwhile among them, the nodes it wrote there are
+/// judged again by the new ones: the caller has nothing to repeat.
+///
+/// The outcome of the commit is the inner result.
+///
+/// # Errors
+///
+/// What [`check_post_state`] refuses, met by the later judgement. Nothing was
+/// committed.
+pub fn commit_checked_post_state<'a>(
+    txn: &mut coordinode_storage::engine::transaction::Transaction<'a>,
+    ctx: &coordinode_storage::engine::transaction::CommitContext<'_>,
+    engine: &StorageEngine,
+    interner: &FieldInterner,
+    vectors: Option<&crate::index::VectorIndexRegistry>,
+) -> Result<
+    Result<
+        coordinode_storage::engine::transaction::CommitOutcome,
+        coordinode_storage::engine::transaction::CommitError,
+    >,
+    ExecutionError,
+> {
+    use coordinode_storage::engine::transaction::{CommitError, Transaction};
+    #[cfg(any(test, feature = "test-hooks"))]
+    after_judged();
+    // The commit carries the storage layer's errors only: the refusal of the
+    // later judgement is kept here, whole.
+    let mut refusal = None;
+    let outcome = txn.commit_judged(ctx, &mut |txn: &mut Transaction<'a>, keys: Vec<Vec<u8>>| {
+        judge_post_state(txn, engine, interner, vectors, keys).map_err(|refused| {
+            let reason = refused.to_string();
+            refusal = Some(refused);
+            CommitError::InvariantRefused { reason }
+        })
+    });
+    match refusal {
+        Some(refused) => Err(refused),
+        None => Ok(outcome),
+    }
 }
 
 /// Where a [`LabelCatalog`] reads the label catalog from.
@@ -1076,19 +1160,22 @@ pub struct StoredLabels {
 /// take the vector it holds: the vector the index's maintenance would extract,
 /// checked as the index would check it, so every committed vector of an
 /// indexed property is one its index takes. `carried` are the labels it
-/// carries, each named in `view`. `node` names the node, read only on a
-/// refusal.
+/// carries, each named in `view`; with `member` unset they are labels it would
+/// come to carry, whose indexes take nothing of it yet. `node` names the node,
+/// read on a refusal and for the first vector of an index without a dimension.
 fn check_vectors(
     vectors: &mut CommittedVectors<'_>,
-    carried: &[LabelId],
+    (carried, member): (&[LabelId], bool),
     view: &coordinode_core::schema::labels::LabelView,
     record: &NodeRecord,
     interner: &FieldInterner,
     node: impl Fn() -> Result<NodeId, ExecutionError>,
 ) -> Result<(), ExecutionError> {
-    for label in carried.iter().filter_map(|l| view.name(*l)) {
-        if vectors.registry().indexes_label(label) {
-            check_label_vectors(vectors, label, record, interner, &node)?;
+    for &id in carried {
+        if let Some(label) = view.name(id)
+            && vectors.registry().indexes_label(label)
+        {
+            check_label_vectors(vectors, (id, label, member), record, interner, &node)?;
         }
     }
     Ok(())
@@ -1097,7 +1184,7 @@ fn check_vectors(
 /// [`check_vectors`] for the vector indexes of one `label`.
 fn check_label_vectors(
     vectors: &mut CommittedVectors<'_>,
-    label: &str,
+    (id, label, member): (LabelId, &str, bool),
     record: &NodeRecord,
     interner: &FieldInterner,
     node: &dyn Fn() -> Result<NodeId, ExecutionError>,
@@ -1117,6 +1204,17 @@ fn check_label_vectors(
                 element_id: node()?.to_element_id(),
                 error,
             });
+        }
+        if member {
+            vectors.brings_member(label, &property, node)?;
+        } else {
+            vectors.would_bring(label, &property, || {
+                Ok::<_, ExecutionError>(GainedNode {
+                    node: node()?,
+                    label: id,
+                    stored: record.labels.clone(),
+                })
+            })?;
         }
     }
     Ok(())
@@ -4474,17 +4572,24 @@ impl<'a> ExecutionContext<'a> {
     /// anything is built for it. A name another index holds is refused as
     /// [`ExecutionError::CatalogObjectExists`]. `sync` says where the commit
     /// is made durable: a statement that waits for the build answers with
-    /// [`CatalogSync::AtAnswer`].
+    /// [`CatalogSync::AtAnswer`]. A vector index declared without a dimension
+    /// is published with its build admitted, for the caller to submit, where
+    /// this context runs builds.
     pub fn publish_index_in_catalog(
         &mut self,
         descriptor: crate::index::IndexDescriptor,
         sync: CatalogSync,
     ) -> Result<crate::index::IndexDefinition, ExecutionError> {
         use coordinode_modality::{IndexStore as _, LocalIndexStore};
-        let store = LocalIndexStore::new(self.engine);
+        let engine = self.engine;
+        let runs_builds = self.index_builds.is_some();
         let mut published = None;
         self.commit_catalog_change_at(sync, |txn| {
-            published = Some(store.publish_definition_txn(txn, descriptor)?);
+            published = Some(if runs_builds {
+                crate::index::publish_with_survey_txn(engine, txn, descriptor)?
+            } else {
+                LocalIndexStore::new(engine).publish_definition_txn(txn, descriptor)?
+            });
             Ok::<(), coordinode_modality::StoreError>(())
         })
         .map_err(|e| name_taken(self, e))?;
@@ -4503,15 +4608,18 @@ impl<'a> ExecutionContext<'a> {
         Ok(LocalIndexStore::new(self.engine).put_definition_txn(&mut self.txn, def)?)
     }
 
-    /// Delete an index definition and its name binding transactionally
-    /// (DROP INDEX DDL).
+    /// Delete an index definition, its name binding and the records of its
+    /// finished builds transactionally (DROP INDEX DDL). A build still running
+    /// removes its own.
     pub fn mvcc_delete_index_def(
         &mut self,
         def: &crate::index::IndexDefinition,
     ) -> Result<(), ExecutionError> {
         use coordinode_modality::{IndexStore as _, LocalIndexStore};
         self.sync_txn_state();
-        Ok(LocalIndexStore::new(self.engine).delete_definition_txn(&mut self.txn, def)?)
+        let store = LocalIndexStore::new(self.engine);
+        store.delete_definition_txn(&mut self.txn, def)?;
+        Ok(store.delete_finished_builds_txn(&mut self.txn, def.id)?)
     }
 
     /// Persist an encrypted-index definition transactionally (CREATE ENCRYPTED
@@ -4833,7 +4941,7 @@ impl<'a> ExecutionContext<'a> {
         if let Some(vectors) = &mut vectors {
             check_vectors(
                 vectors,
-                &carried,
+                (&carried, true),
                 &self.labels,
                 record,
                 self.interner,
@@ -4857,7 +4965,7 @@ impl<'a> ExecutionContext<'a> {
             if let Some(vectors) = &mut vectors {
                 check_vectors(
                     vectors,
-                    &gained,
+                    (&gained, false),
                     &self.labels,
                     record,
                     self.interner,
@@ -5724,7 +5832,14 @@ impl<'a> ExecutionContext<'a> {
             pipeline: self.proposal_pipeline,
             id_gen: self.proposal_id_gen,
         };
-        let outcome = match self.txn.commit(&ctx) {
+        let committed = commit_checked_post_state(
+            &mut self.txn,
+            &ctx,
+            self.engine,
+            self.interner,
+            self.vector_indexes.as_ref().map(|v| v.registry),
+        )?;
+        let outcome = match committed {
             Ok(outcome) => outcome,
             Err(e) => {
                 // The statement's time, not the concern's own timeout, ended
@@ -26715,7 +26830,9 @@ fn execute_drop_encrypted_index(
 /// 2. Builds a `VectorIndexConfig` from the OPTIONS.
 /// 3. Persists the `IndexDefinition` to the `Schema` partition.
 /// 4. Registers the empty HNSW graph in the registry, rebuilding.
-/// 5. Starts the background build that fills it, owned by the registry.
+/// 5. Starts the background build that fills it: owned by the registry, or,
+///    for an index declared without a dimension, the build admitted with the
+///    definition.
 #[allow(clippy::too_many_arguments)]
 fn execute_create_vector_index(
     name: &str,
@@ -26787,7 +26904,16 @@ fn execute_create_vector_index(
     // claim makes the index this statement's build's from here: a rebuild
     // taking it over before the build starts stops the build from starting.
     let tier = registry.tier_handle(label_id, property_id);
+    // Declared without a dimension, its commits are judged by what the
+    // catalog says it took, from the registration on.
+    let surveyed = ctx
+        .index_builds
+        .filter(|_| coordinode_modality::takes_first_dimension(&def));
+    if surveyed.is_some() {
+        registry.follow_dimension(&def);
+    }
     let claim = registry.register_for_build(def.clone(), tier);
+    crate::index::judge_by_registered(ctx.engine, label);
 
     let shard_id = ctx.shard_id;
 
@@ -26798,6 +26924,16 @@ fn execute_create_vector_index(
             "vector index '{name}' was not registered: its definition carries no vector config"
         ))
     })?;
+
+    // Its recorded build fills the graph in the pass that finds out what the
+    // stored vectors say of the dimension. Handed back, the claim is of a
+    // graph that build knows nothing of: it is filled below.
+    let claim = match surveyed {
+        Some(builds) => builds
+            .submit_vector(&def, claim)
+            .map_err(ExecutionError::Unsupported)?,
+        None => claim,
+    };
 
     if let Some(claim) = claim {
         // The build runs on its own thread, owned by the registry, and the

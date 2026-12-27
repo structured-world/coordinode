@@ -541,7 +541,11 @@ fn a_build_not_yet_started_does_not_undo_the_rebuild_that_took_it_over() {
     };
     std::thread::scope(|scope| {
         let create = scope.spawn(|| {
-            run(r#"CREATE VECTOR INDEX l2_idx ON :Embed(vec) OPTIONS {metric: "l2"}"#);
+            // With its dimension declared: nothing but the graph waits for
+            // this build, so the first vector lands while it is held.
+            run(
+                r#"CREATE VECTOR INDEX l2_idx ON :Embed(vec) OPTIONS {metric: "l2", dimensions: 3}"#,
+            );
         });
         start_reached
             .recv_timeout(std::time::Duration::from_secs(60))
@@ -2669,7 +2673,8 @@ fn a_member_build_never_writes_the_replicated_definition() {
         db.execute_cypher("CREATE (n:Item {embedding: [1.0, 0.0, 0.0]})")
             .expect("node");
         db.execute_cypher(
-            "CREATE VECTOR INDEX item_emb ON :Item(embedding) OPTIONS {metric: \"cosine\"}",
+            "CREATE VECTOR INDEX item_emb ON :Item(embedding) \
+             OPTIONS {metric: \"cosine\", dimensions: 3}",
         )
         .expect("create");
         let def = super::helpers::index_named(db.engine(), "item_emb").expect("created");
@@ -2707,6 +2712,50 @@ fn a_member_build_never_writes_the_replicated_definition() {
         version,
         "the rebuild on reopen left the definition as published"
     );
+}
+
+/// The definition of an index that declares no dimension carries none after
+/// it took one either: the build over the stored vectors records it apart,
+/// once, with its own outcome, and a reopen that builds the graph again
+/// writes neither. So the members' catalogs say the same, whichever built.
+#[test]
+fn an_index_takes_its_dimension_once_and_not_in_its_definition() {
+    use coordinode_storage::engine::partition::Partition;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let written = |db: &Database| {
+        let def = super::helpers::index_named(db.engine(), "l2_idx").expect("the index");
+        let dimension =
+            coordinode_core::index::encoding::encode_vector_dimension_key(def.id.as_raw());
+        let version = |partition, key: &[u8]| {
+            db.engine()
+                .record_version(partition, key)
+                .expect("its version")
+        };
+        (
+            version(Partition::Schema, &def.schema_key()),
+            version(Partition::Idx, &dimension),
+        )
+    };
+    let mut db = Database::open(tmp.path()).expect("open");
+    db.execute_cypher("CREATE (:Embed {name: 'stored', vec: [1.0, 0.0, 0.0]})")
+        .expect("stored before the index");
+    let (reads, release) = hold_scan();
+    db.execute_cypher(UNDECLARED).expect("create l2 index");
+    reads.recv_timeout(SOON).expect("the build is to read");
+    let (defined, free) = written(&db);
+    assert_eq!(dimension_taken(&db), None, "nothing was read yet");
+    drop(release);
+    await_folded(&db);
+    let (still, taken) = written(&db);
+    assert_eq!(still, defined, "the build wrote the definition");
+    assert_ne!(taken, free);
+    assert_eq!(dimension_taken(&db), Some(3));
+    drop(db);
+
+    let db = Database::open(tmp.path()).expect("reopen");
+    await_folded(&db);
+    assert_eq!(written(&db), (defined, taken), "the reopen wrote one");
 }
 
 // ── Numerical domain ──────────────────────────────────────────────────
@@ -3006,6 +3055,380 @@ fn the_first_committed_vector_fixes_the_dimension_before_the_graph_takes_it() {
         VectorDomainError::DimensionMismatch { left: 3, right: 2 }
     );
     assert_eq!(embed_count(&mut db), 2);
+}
+
+const SOON: std::time::Duration = std::time::Duration::from_secs(20);
+const UNDECLARED: &str = r#"CREATE VECTOR INDEX l2_idx ON :Embed(vec) OPTIONS {metric: "l2"}"#;
+
+/// Run `query` on the shared handle, as one of several concurrent sessions.
+fn run_shared(
+    db: &Database,
+    query: &str,
+) -> Result<Vec<std::collections::BTreeMap<String, Value>>, DatabaseError> {
+    db.execute_cypher_shared(query, None, None, None, None)
+        .map(|result| result.rows)
+}
+
+/// The dimension the catalog says the index on `:Embed(vec)` took.
+fn dimension_taken(db: &Database) -> Option<u32> {
+    let def = super::helpers::index_named(db.engine(), "l2_idx").expect("the index");
+    coordinode_modality::LocalIndexStore::new(db.engine())
+        .bound_dimension(def.id)
+        .expect("read the dimension")
+}
+
+/// Have the next build stop before it reads the stored nodes: the receiver
+/// is told once it has, and the build goes on when the sender goes, or when
+/// it is cancelled.
+fn hold_scan() -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (reached, reaches) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    *coordinode_query::index::vector_build::BEFORE_SCAN.lock() = Some(Box::new(move |token| {
+        reached.send(()).unwrap_or_default();
+        while !token.is_cancelled()
+            && matches!(
+                released.recv_timeout(std::time::Duration::from_millis(10)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            )
+        {}
+    }));
+    (reaches, release)
+}
+
+/// Told when a commit goes to wait for what an index takes.
+fn on_wait() -> std::sync::mpsc::Receiver<()> {
+    let (parked, parks) = std::sync::mpsc::channel();
+    *coordinode_query::index::selection::ON_HELD_WAIT.lock() =
+        Some(Box::new(move || parked.send(()).unwrap_or_default()));
+    parks
+}
+
+/// Two transactions that both judged their first vectors while the index had
+/// no dimension, and ask to be admitted only then: of different dimensions
+/// one lands and the other is refused by its dimension with nothing stored,
+/// of the same one both land. Neither caller has anything to repeat.
+/// Bug prevented: each found the index free, so both landed.
+#[test]
+fn of_two_first_vectors_judged_at_once_one_fixes_the_dimension() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for (other, lands) in [("[1.0, 0.0, 0.0]", false), ("[0.0, 1.0]", true)] {
+        let (mut db, _dir) = open_db();
+        db.execute_cypher(UNDECLARED).expect("create l2 index");
+        let transactions = ["[1.0, 0.0]", other].map(|vector| {
+            let tx = db.begin_transaction().expect("begin");
+            db.execute_in_transaction(tx, &format!("CREATE (:Embed {{vec: {vector}}})"), None)
+                .expect("write");
+            tx
+        });
+        // Neither goes on before both have judged.
+        let (both, met) = (std::sync::Barrier::new(2), AtomicUsize::new(0));
+        *coordinode_query::executor::runner::AFTER_JUDGED.lock() = Some(Arc::new(move || {
+            if met.fetch_add(1, Ordering::SeqCst) < 2 {
+                both.wait();
+            }
+        }));
+        // Nor does the graph take a vector before the end: what holds the
+        // later writes is the catalog alone.
+        let (_release, released) = std::sync::mpsc::channel::<()>();
+        *coordinode_embed::vector_worker::BEFORE_FOLD.lock() =
+            Some(Box::new(move || assert!(released.recv().is_err())));
+        let [near, far] = std::thread::scope(|scope| {
+            let db = &db;
+            transactions
+                .map(|tx| scope.spawn(move || db.commit_transaction(tx)))
+                .map(|commit| commit.join().expect("the commit"))
+        });
+        *coordinode_query::executor::runner::AFTER_JUDGED.lock() = None;
+
+        if lands {
+            near.expect("of one dimension");
+            far.expect("of one dimension");
+            assert_eq!(embed_count(&mut db), 2);
+            assert_eq!(dimension_taken(&db), Some(2));
+            continue;
+        }
+        let (taken, refused, mismatch) = match (near, far) {
+            (Ok(_), Err(refused)) => (2, refused, (3, 2)),
+            (Err(refused), Ok(_)) => (3, refused, (2, 3)),
+            both => panic!("one of the two lands: {both:?}"),
+        };
+        match refused {
+            DatabaseError::VectorRefused { error, .. } => assert_eq!(
+                error,
+                VectorDomainError::DimensionMismatch {
+                    left: mismatch.0,
+                    right: mismatch.1,
+                }
+            ),
+            other => panic!("expected a refusal over the dimension, got {other:?}"),
+        }
+        assert_eq!(embed_count(&mut db), 1, "nothing of the refused one landed");
+        assert_eq!(dimension_taken(&db), Some(taken));
+        let vector = if taken == 2 {
+            "[0.0, 1.0]"
+        } else {
+            "[0.0, 1.0, 0.0]"
+        };
+        db.execute_cypher(&format!("CREATE (:Embed {{vec: {vector}}})"))
+            .expect("of the dimension taken");
+        assert_eq!(embed_count(&mut db), 2);
+    }
+}
+
+/// A commit whose nodes were judged before an index on their label existed,
+/// and which is admitted after, is judged by it: over stored vectors of its
+/// dimension it lands without being repeated, of another it is refused by
+/// the index with nothing stored. The same holds for a transaction that wrote
+/// its node before the CREATE and commits after it. The CREATE waits for
+/// neither.
+#[test]
+fn a_transaction_across_a_create_is_judged_by_the_index_when_it_commits() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for judged_before in [false, true] {
+        for (vector, lands) in [("[0.0, 1.0]", true), ("[0.0, 1.0, 0.0]", false)] {
+            let what = format!("judged before {judged_before}, {vector}");
+            let (mut db, _dir) = open_db();
+            db.execute_cypher("CREATE (:Embed {name: 'stored', vec: [1.0, 0.0]})")
+                .expect("stored before the index");
+            let tx = db.begin_transaction().expect("begin");
+            db.execute_in_transaction(
+                tx,
+                &format!("CREATE (:Embed {{name: 'late', vec: {vector}}})"),
+                None,
+            )
+            .expect("write");
+            let committed = std::thread::scope(|scope| {
+                if !judged_before {
+                    run_shared(&db, UNDECLARED).expect("create the index");
+                    return db.commit_transaction(tx);
+                }
+                let (judged, judges) = std::sync::mpsc::channel();
+                let (go, going) = std::sync::mpsc::channel::<()>();
+                let (step, first) = (
+                    parking_lot::Mutex::new((judged, going)),
+                    AtomicBool::new(true),
+                );
+                *coordinode_query::executor::runner::AFTER_JUDGED.lock() =
+                    Some(Arc::new(move || {
+                        if first.swap(false, Ordering::SeqCst) {
+                            let step = step.lock();
+                            step.0.send(()).unwrap_or_default();
+                            step.1.recv_timeout(SOON).unwrap_or_default();
+                        }
+                    }));
+                let committing = scope.spawn(|| db.commit_transaction(tx));
+                judges.recv_timeout(SOON).expect("the commit judged");
+                run_shared(&db, UNDECLARED).expect("create the index");
+                go.send(()).expect("the commit is held");
+                committing.join().expect("the commit")
+            });
+            *coordinode_query::executor::runner::AFTER_JUDGED.lock() = None;
+            match committed {
+                Ok(_) => assert!(lands, "{what}: landed"),
+                Err(DatabaseError::VectorRefused { error, .. }) => {
+                    assert!(!lands, "{what}: {error}");
+                    assert_eq!(
+                        error,
+                        VectorDomainError::DimensionMismatch { left: 3, right: 2 }
+                    );
+                }
+                Err(other) => panic!("{what}: {other:?}"),
+            }
+            assert_eq!(embed_count(&mut db), if lands { 2 } else { 1 }, "{what}");
+            await_folded(&db);
+            assert_eq!(dimension_taken(&db), Some(2), "{what}");
+        }
+    }
+}
+
+/// A first vector committed while the stored nodes are still to be read waits
+/// for what they say and then ends by itself: no other write and no timer
+/// moves it. Over none it lands and fixes the dimension; over ones of another
+/// it is refused; and when the CREATE is cancelled there is no index left to
+/// hold it.
+#[test]
+fn a_first_vector_waits_for_what_the_stored_ones_say() {
+    enum End {
+        Read,
+        Cancelled,
+    }
+    for (stored, end, outcome) in [
+        (false, End::Read, Ok(Some(3))),
+        (true, End::Read, Err(())),
+        (true, End::Cancelled, Ok(None)),
+    ] {
+        let (mut db, _dir) = open_db();
+        // The label is bound before the index either way: bound under it, it
+        // would have the graph built anew and the held build given up.
+        let vector = if stored { ", vec: [1.0, 0.0]" } else { "" };
+        db.execute_cypher(&format!("CREATE (:Embed {{name: 'stored'{vector}}})"))
+            .expect("stored before the index");
+        let (reads, release) = hold_scan();
+        let (done, ends) = std::sync::mpsc::channel();
+        let written = std::thread::scope(|scope| {
+            let creating = scope.spawn(|| run_shared(&db, UNDECLARED));
+            reads.recv_timeout(SOON).expect("the build is to read");
+            let parks = on_wait();
+            let writing = scope.spawn(|| {
+                let written =
+                    run_shared(&db, "CREATE (:Embed {name: 'first', vec: [1.0, 0.0, 0.0]})");
+                done.send(()).unwrap_or_default();
+                written
+            });
+            parks.recv_timeout(SOON).expect("the write waits");
+            match end {
+                End::Read => drop(release),
+                End::Cancelled => {
+                    let def =
+                        super::helpers::index_named(db.engine(), "l2_idx").expect("published");
+                    // The build is held: it goes on only once cancelled.
+                    assert!(db.cancel_index_build(def.generation).expect("cancel"));
+                    drop(release);
+                }
+            }
+            ends.recv_timeout(SOON).expect("the write ends by itself");
+            // Its own answer is the other tests' subject.
+            drop(creating.join().expect("the CREATE"));
+            writing.join().expect("the write")
+        });
+        match outcome {
+            Ok(dimension) => {
+                written.expect("the first vector lands");
+                let def = super::helpers::index_named(db.engine(), "l2_idx");
+                assert_eq!(def.is_some(), dimension.is_some());
+                if dimension.is_some() {
+                    assert_eq!(dimension_taken(&db), dimension);
+                }
+            }
+            Err(()) => {
+                assert_eq!(
+                    refused(written),
+                    VectorDomainError::DimensionMismatch { left: 3, right: 2 }
+                );
+                assert_eq!(embed_count(&mut db), 1);
+                assert_eq!(dimension_taken(&db), Some(2));
+            }
+        }
+    }
+}
+
+/// The wait of a first vector is within the statement's own bounds: thrown
+/// or out of time, the write ends as any other does, with nothing stored and
+/// nothing taken, while the build it waited for goes on.
+#[test]
+fn a_first_vector_waits_no_longer_than_its_statement() {
+    use coordinode_core::budget::{BudgetStop, CancelFlag};
+    use coordinode_embed::db::StatementOptions;
+
+    for thrown in [true, false] {
+        let (mut db, _dir) = open_db();
+        db.execute_cypher("CREATE (:Embed {name: 'stored'})")
+            .expect("bind the label before the index");
+        let (reads, release) = hold_scan();
+        let cancel = CancelFlag::new();
+        let options = StatementOptions {
+            cancel: thrown.then(|| cancel.clone()),
+            statement_timeout: (!thrown).then(|| {
+                coordinode_core::txn::command::StatementTimeout::Limit(
+                    std::time::Duration::from_millis(300),
+                )
+            }),
+            ..StatementOptions::default()
+        };
+        let written = std::thread::scope(|scope| {
+            let creating = scope.spawn(|| run_shared(&db, UNDECLARED));
+            reads.recv_timeout(SOON).expect("the build is to read");
+            let parks = on_wait();
+            let writing = scope.spawn(|| {
+                db.execute_cypher_shared_with(
+                    "CREATE (:Embed {vec: [1.0, 0.0, 0.0]})",
+                    None,
+                    None,
+                    &options,
+                )
+            });
+            if thrown {
+                parks.recv_timeout(SOON).expect("the write waits");
+                cancel.cancel();
+            }
+            let written = writing.join().expect("the write");
+            drop(release);
+            creating.join().expect("the CREATE").expect("created");
+            written
+        });
+        let stop = match written {
+            Err(DatabaseError::Budget(stop)) => stop,
+            other => panic!("thrown {thrown}: {:?}", other.map(|result| result.rows)),
+        };
+        assert_eq!(matches!(stop, BudgetStop::Cancelled), thrown, "{stop:?}");
+        assert_eq!(embed_count(&mut db), 1, "nothing of it is stored");
+        assert_eq!(dimension_taken(&db), None);
+        db.execute_cypher("CREATE (:Embed {vec: [1.0, 0.0]})")
+            .expect("still free");
+        assert_eq!(dimension_taken(&db), Some(2));
+    }
+}
+
+/// The dimension found in the stored vectors is the index's for good, though
+/// no vector was ever committed under the index: the build over them alone
+/// fixes it. With the last of them gone and the database reopened the index
+/// still refuses another, and only DROP lets it go.
+#[test]
+fn the_dimension_of_stored_vectors_outlasts_them() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut db = Database::open(tmp.path()).expect("open");
+    db.execute_cypher("CREATE (:Embed {name: 'stored', vec: [1.0, 0.0]})")
+        .expect("stored before the index");
+    db.execute_cypher(UNDECLARED).expect("create l2 index");
+    await_folded(&db);
+    assert_eq!(dimension_taken(&db), Some(2), "by the build");
+    db.execute_cypher("MATCH (n:Embed) DELETE n")
+        .expect("the last vector goes");
+    drop(db);
+
+    let mut db = Database::open(tmp.path()).expect("reopen");
+    let other = "CREATE (:Embed {name: 'other', vec: [1.0, 0.0, 0.0]})";
+    assert_eq!(
+        refused(db.execute_cypher(other)),
+        VectorDomainError::DimensionMismatch { left: 3, right: 2 }
+    );
+    db.execute_cypher("DROP VECTOR INDEX l2_idx").expect("drop");
+    db.execute_cypher(UNDECLARED).expect("create it anew");
+    db.execute_cypher(other).expect("a new index is free");
+    assert_eq!(dimension_taken(&db), Some(3));
+}
+
+/// An index declared without a dimension over stored vectors of two is not
+/// created: the statement says which, its name stays free, and writes of
+/// either go on.
+#[test]
+fn a_create_over_vectors_of_two_dimensions_is_withdrawn() {
+    let (mut db, _dir) = open_db();
+    for vector in ["[1.0, 0.0]", "[1.0, 0.0, 0.0]"] {
+        db.execute_cypher(&format!("CREATE (:Embed {{vec: {vector}}})"))
+            .expect("stored before the index");
+    }
+    let config = || coordinode_query::index::VectorIndexConfig {
+        dimensions: 0,
+        ..Default::default()
+    };
+    let err = db
+        .create_vector_index("l2_idx", "Embed", "vec", config())
+        .expect_err("no index holds both")
+        .to_string();
+    assert!(err.contains("more than one dimension"), "{err}");
+    assert!(super::helpers::index_named(db.engine(), "l2_idx").is_none());
+    assert!(!db.vector_index_registry().has_index("Embed", "vec"));
+    db.execute_cypher("CREATE (:Embed {vec: [1.0, 0.0, 0.0, 0.0]})")
+        .expect("no index holds it");
+    db.execute_cypher("MATCH (n:Embed) DELETE n")
+        .expect("delete them");
+    db.create_vector_index("l2_idx", "Embed", "vec", config())
+        .expect("the name is free");
 }
 
 /// A query vector its metric cannot evaluate is a domain error of the

@@ -662,6 +662,13 @@ impl Worker {
                     _ => {}
                 }
             }
+            // The first vector of an index declared without a dimension landed
+            // with the record of the one it took, which this member may not
+            // have met yet. Known once taken, so no later batch reads it.
+            if !upserts.is_empty() || !gained.is_empty() {
+                coordinode_query::index::take_bound_dimension(&self.engine, &self.registry, def)
+                    .map_err(|e| format!("read the dimension index {def} took: {e}"))?;
+            }
             // A write is refused before it commits a vector an index of a
             // label the node carries cannot take, so a refusal here is a
             // store the indexes cannot hold: the rebuild that follows reports
@@ -742,6 +749,19 @@ impl Worker {
         drop(interner);
         if members.is_empty() {
             return Some(Refilled::Covered(covered));
+        }
+        // Whatever is stored now: an index whose last vector was deleted keeps
+        // the dimension it took.
+        for (def, ..) in &members {
+            if let Err(e) =
+                coordinode_query::index::take_bound_dimension(&self.engine, &self.registry, def)
+            {
+                tracing::error!(index = %def, error = %e, "vector index worker cannot read the dimension its index took");
+                return Some(Refilled::Untouched(FollowError::of_store(
+                    "read the dimension",
+                    &e,
+                )));
+            }
         }
         // A build owning an index (the one its CREATE registered, started or
         // not) fills it under the carriers it read when it began: its last
@@ -1131,7 +1151,8 @@ impl Worker {
         };
         let Some(field) = interner.lookup(property) else {
             // No node holds the property: nothing to keep apart.
-            self.registry.finish_change((&def.label, property), guard);
+            self.registry
+                .finish_change((&def.label, property), guard, None);
             return Ok(Prepared::Ended);
         };
         #[cfg(any(test, feature = "test-hooks"))]
@@ -1140,6 +1161,9 @@ impl Worker {
         }
         let read = Transaction::new(&self.engine, None, Timestamp::ZERO, None);
         let mut gained: Vec<(NodeId, Vec<f32>)> = Vec::new();
+        // What an index without a dimension takes if the change comes into
+        // force: the graph holds the others to the first.
+        let mut dimension = None;
         let insert = |gained: &mut Vec<(NodeId, Vec<f32>)>| {
             self.registry
                 .on_vectors_written(&def.label, property, std::mem::take(gained))
@@ -1177,6 +1201,7 @@ impl Worker {
                     ));
                 }
                 if scope == Scope::Gained {
+                    dimension.get_or_insert(vector.len());
                     gained.push((node_id, vector));
                     if gained.len() >= BATCH
                         && let Err(e) = insert(&mut gained)
@@ -1203,7 +1228,8 @@ impl Worker {
         // Writes applied while the pass ran are folded under both
         // interpretations by this worker after it, and searches read them
         // from the store until then.
-        self.registry.finish_change((&def.label, property), guard);
+        self.registry
+            .finish_change((&def.label, property), guard, dimension);
         Ok(Prepared::Ended)
     }
 }

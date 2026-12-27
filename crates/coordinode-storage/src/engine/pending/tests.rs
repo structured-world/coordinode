@@ -1992,3 +1992,239 @@ fn a_commit_in_turn_waits_behind_a_reservation_that_goes_unadmitted() {
         assert_eq!(second.join().expect("second waiter"), Ok(30));
     });
 }
+
+/// The rules of `label` in [`NS`].
+fn rules_of(label: &str) -> ClaimScope {
+    ClaimScope::LabelSchema {
+        namespace: NS,
+        label: label.to_string(),
+    }
+}
+
+/// The records of one rule: `rule`, which its commit writes, resting on
+/// `ground`, which it only reads.
+fn rule_keys(rule: &[u8], ground: &[u8]) -> RuleKeys {
+    RuleKeys {
+        written: key(Partition::Idx, rule),
+        rests_on: key(Partition::Schema, ground),
+    }
+}
+
+/// Admit at `ts` a commit that writes only the rule of `rules`, in force for
+/// `Doc`, and tell whether a timestamp was taken.
+fn admit_settling<'p>(
+    pending: &'p PendingCommits,
+    ts: u64,
+    rules: &RuleKeys,
+) -> (Result<Admission<'p>, Refusal>, bool) {
+    let taken = std::cell::Cell::new(false);
+    let admitted = pending.admit(
+        || {
+            taken.set(true);
+            ts
+        },
+        Vec::new(),
+        Vec::new(),
+        CommitEffects {
+            owner: EffectOwner::Shared,
+            footprint: Footprint::Unknown,
+            judged: None,
+            rules: rules.clone(),
+            changes: vec![rules_of("Doc")],
+        },
+        AdmissionWait::Refuse,
+        None,
+    );
+    (admitted.map(|(_, admission)| admission), taken.get())
+}
+
+/// A commit settling a rule is not admitted, and takes no timestamp, while
+/// another writes the rule's record, conditions on it, waits for its turn on
+/// it, or writes what the rule rests on. One that only conditions on that
+/// ground, as every reader of a definition does, keeps nobody out.
+#[test]
+fn a_rule_is_settled_by_one_commit_at_a_time() {
+    let rule = || key(Partition::Idx, b"rule");
+    let ground = || key(Partition::Schema, b"ground");
+    let rules = rule_keys(b"rule", b"ground");
+    for (what, scope, guards, held) in [
+        ("a writer of the record", rule(), Vec::new(), true),
+        ("a condition on the record", Vec::new(), rule(), true),
+        ("a writer of the ground", ground(), Vec::new(), true),
+        ("a condition on the ground", Vec::new(), ground(), false),
+    ] {
+        let pending = table();
+        let holder = admit_guarded(&pending, 10, scope, guards).expect("the holder");
+        let (admitted, taken) = admit_settling(&pending, 20, &rules);
+        if held {
+            assert_eq!(admitted.map(|_| ()), Err(Refusal::RuleHeld), "{what}");
+            assert!(!taken, "{what}: a refused commit took a timestamp");
+            drop(holder);
+            let (admitted, _) = admit_settling(&pending, 21, &rules);
+            admitted.unwrap_or_else(|e| panic!("{what}: it ended: {e:?}"));
+        } else {
+            admitted.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        }
+    }
+
+    // The record reserved by a commit waiting for its turn on another key.
+    let pending = table();
+    let holder = admit_at(&pending, 10, key(Partition::Node, b"k")).expect("the holder");
+    std::thread::scope(|s| {
+        let waiter = s.spawn(|| {
+            let mut scope = key(Partition::Node, b"k");
+            scope.extend(rule());
+            pending
+                .admit_allocated_waiting(
+                    || 20,
+                    scope,
+                    Vec::new(),
+                    Instant::now() + Duration::from_secs(10),
+                    None,
+                )
+                .map(|(ts, _)| ts)
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pending.waiting() == 0 {
+            assert!(Instant::now() < deadline, "the waiter never reserved");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (admitted, taken) = admit_settling(&pending, 30, &rules);
+        assert_eq!(admitted.map(|_| ()), Err(Refusal::RuleHeld));
+        assert!(!taken);
+        drop(holder);
+        assert_eq!(waiter.join().expect("waiter thread"), Ok(20));
+    });
+}
+
+/// The wait for the holder of a rule ends by what holds it, not by asking
+/// again: with the holder, with the command's cancellation, and at the
+/// instant the commit was given, which a holder that conditions on the record
+/// outlasts as a writer of it does. A commit given no instant, one that
+/// refuses its own overlaps included, waits for the holder.
+#[test]
+fn the_wait_for_the_holder_of_a_rule_ends_by_event_or_by_its_own_instant() {
+    use coordinode_core::budget::{BudgetStop, CancelFlag, QueryBudget};
+    let rules = rule_keys(b"rule", b"ground");
+    let rule = || key(Partition::Idx, b"rule");
+    for (scope, guards) in [(rule(), Vec::new()), (Vec::new(), rule())] {
+        let pending = table();
+        let _holder = admit_guarded(&pending, 10, scope, guards).expect("the holder");
+        // An instant already past, as an overlap wait of zero gives.
+        let past = Instant::now();
+        let refused = pending
+            .await_rules(&rules, AdmissionWait::Waiting(past), None)
+            .expect_err("the holder stands");
+        assert_eq!(holder_of(&refused), 10);
+        assert_eq!(
+            pending.await_rules(&rules, AdmissionWait::InTurn(past), None),
+            Err(Refusal::Stopped(BudgetStop::Deadline))
+        );
+    }
+
+    for cancelled in [false, true] {
+        let pending = table();
+        let holder = admit_at(&pending, 10, rule()).expect("the holder");
+        let cancel = CancelFlag::new();
+        let budget = QueryBudget::new(1 << 20).with_cancel(cancel.clone());
+        let (ended, parks) = std::thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                let ended = pending.await_rules(&rules, AdmissionWait::Refuse, Some(&budget));
+                (ended, crate::engine::wait::PARKS.with(std::cell::Cell::get))
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!waiter.is_finished(), "the holder stands");
+            if cancelled {
+                cancel.cancel();
+            } else {
+                drop(holder);
+            }
+            waiter.join().expect("waiter thread")
+        });
+        let expected = if cancelled {
+            Err(Refusal::Stopped(BudgetStop::Cancelled))
+        } else {
+            Ok(())
+        };
+        assert_eq!(ended, expected, "cancelled={cancelled}");
+        assert!(parks <= 2, "cancelled={cancelled}: parked {parks} times");
+    }
+}
+
+/// A label whose rules share no slot with those of `label`.
+fn unrelated_to(versions: &RuleVersions, label: &str) -> ClaimScope {
+    let own = versions.slot(&rules_of(label));
+    (0..)
+        .map(|n| rules_of(&format!("Other{n}")))
+        .find(|scope| versions.slot(scope) != own)
+        .expect("one of many")
+}
+
+/// A commit judged by rules that changed since where it writes is refused
+/// before it takes a timestamp, and admitted once judged by those in force.
+/// Rules changed elsewhere are none of its concern, and thousands of them
+/// leave the table the size it was.
+#[test]
+fn a_commit_is_admitted_only_under_the_rules_it_was_judged_by() {
+    let pending = table();
+    let own = rules_of("Doc");
+    let slots = pending.inner.lock().rules_changed.changed.len();
+    let elsewhere = unrelated_to(&pending.inner.lock().rules_changed, "Doc");
+    let changed = |versions: &RuleVersions, under| versions.changed_since(&own, under);
+    let admit = |under: u64| {
+        let taken = std::cell::Cell::new(false);
+        let changed = |versions: &RuleVersions| changed(versions, under);
+        let admitted = pending
+            .admit(
+                || {
+                    taken.set(true);
+                    10
+                },
+                key(Partition::Node, b"k"),
+                Vec::new(),
+                CommitEffects {
+                    owner: EffectOwner::Shared,
+                    footprint: Footprint::Unknown,
+                    judged: Some(Judged {
+                        under,
+                        changed: &changed,
+                    }),
+                    rules: RuleKeys::default(),
+                    changes: Vec::new(),
+                },
+                AdmissionWait::Refuse,
+                None,
+            )
+            .map(|(ts, _)| ts);
+        (admitted, taken.get())
+    };
+
+    let judged = pending.judging_rules();
+    for _ in 0..5000 {
+        pending.change_judging_rules(&elsewhere);
+    }
+    assert_eq!(admit(judged), (Ok(10), true), "changed elsewhere");
+    assert_eq!(pending.inner.lock().rules_changed.changed.len(), slots);
+
+    pending.change_judging_rules(&own);
+    assert_eq!(admit(judged), (Err(Refusal::RulesChanged), false));
+    assert_eq!(pending.in_flight(), 0, "nothing is held");
+    assert_eq!(admit(pending.judging_rules()), (Ok(10), true));
+}
+
+/// The rules a commit settles are in force for the others once it ends, as a
+/// change where they are in force and nowhere else, not at its admission: a
+/// commit judged meanwhile would find neither the record nor the change.
+#[test]
+fn a_settled_rule_changes_the_rules_when_its_commit_ends() {
+    let pending = table();
+    let before = pending.judging_rules();
+    let elsewhere = unrelated_to(&pending.inner.lock().rules_changed, "Doc");
+    let (admitted, _) = admit_settling(&pending, 10, &rule_keys(b"rule", b"ground"));
+    let admission = admitted.expect("nothing holds the rule");
+    assert_eq!(pending.judging_rules(), before, "in flight");
+    drop(admission);
+    let table = pending.inner.lock();
+    assert!(table.rules_changed.changed_since(&rules_of("Doc"), before));
+    assert!(!table.rules_changed.changed_since(&elsewhere, before));
+}

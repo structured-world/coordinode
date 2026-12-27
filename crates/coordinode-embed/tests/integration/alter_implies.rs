@@ -2325,6 +2325,275 @@ fn the_first_vectors_share_one_dimension_through_an_implication() {
     assert_served_by_the_graph(&mut db, &["task", "thing"]);
 }
 
+/// `Thing` and `Task`, both FLEXIBLE, with a vector index on `:Thing(emb)`
+/// that declares no dimension and has not taken one.
+fn things_of_any_dimension(dir: &std::path::Path) -> Database {
+    let mut db = Database::open(dir).expect("open");
+    db.set_index_build_config(coordinode_query::index::IndexBuildConfig {
+        statement_wait: std::time::Duration::from_secs(10),
+        ..db.index_build_config()
+    });
+    for ddl in [
+        "CREATE NODE TYPE Thing WITH (title: STRING)",
+        "ALTER LABEL Thing SET SCHEMA FLEXIBLE",
+        "CREATE NODE TYPE Task WITH (title: STRING)",
+        "ALTER LABEL Task SET SCHEMA FLEXIBLE",
+        r#"CREATE VECTOR INDEX thing_emb ON :Thing(emb) OPTIONS {metric: "l2"}"#,
+    ] {
+        db.execute_cypher(ddl)
+            .unwrap_or_else(|e| panic!("{ddl}: {e}"));
+    }
+    await_vector_settled(&db, "built");
+    db
+}
+
+/// The dimension the catalog says the vector index on `:Thing(emb)` took.
+fn dimension_taken(db: &Database) -> Option<u32> {
+    let def = super::helpers::index_named(db.engine(), "thing_emb").expect("the index");
+    coordinode_modality::LocalIndexStore::new(db.engine())
+        .bound_dimension(def.id)
+        .expect("read the dimension")
+}
+
+/// The operation `created`, which created the vector index on `:Thing(emb)`,
+/// is over as it ended, for inspection and for a cancellation, which changes
+/// nothing of the index.
+fn assert_creation_stands(
+    db: &Database,
+    created: coordinode_query::index::GenerationId,
+    when: &str,
+) {
+    use coordinode_modality::{BuildState, IndexState};
+    let state = || {
+        let status = db
+            .index_build(created, std::time::Duration::ZERO)
+            .expect("inspect")
+            .unwrap_or_else(|| panic!("{when}: the operation is unknown"));
+        status.record.expect("recorded").state
+    };
+    assert_eq!(state(), BuildState::Published, "{when}");
+    let cancelled = db.cancel_index_build(created).expect("cancel");
+    assert!(!cancelled, "{when}: an operation that ended was cancelled");
+    assert_eq!(state(), BuildState::Published, "{when}: after the cancel");
+    let def = super::helpers::index_named(db.engine(), "thing_emb").expect("the index");
+    assert_eq!(def.generation, created, "{when}: built again");
+    assert!(
+        !matches!(def.state, IndexState::Failed { .. }),
+        "{when}: {:?}",
+        def.state
+    );
+}
+
+/// An index that took no dimension takes that of the nodes a change brings it
+/// with the change, and the statement that created the index stays done: while
+/// the index is prepared for the change, once it is in force, and after a
+/// reopen, its operation reads as published and there is nothing of it to
+/// cancel. The dimension is kept when every vector is gone.
+/// Bug prevented: the change reopened the build of the CREATE, so its
+/// operation read as running again and a cancellation of it failed an index
+/// in service.
+#[test]
+fn a_change_gives_an_index_its_dimension_and_leaves_its_creation_done() {
+    const SOON: std::time::Duration = std::time::Duration::from_secs(10);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = things_of_any_dimension(dir.path());
+    let created = super::helpers::index_named(db.engine(), "thing_emb")
+        .expect("the index")
+        .generation;
+    db.execute_cypher("CREATE (:Task {title: 'task', emb: [1.0, 0.0, 0.0]})")
+        .expect("task");
+    await_folded(&db);
+    assert_creation_stands(&db, created, "before");
+    assert_eq!(dimension_taken(&db), None, "no vector of its own yet");
+
+    // Held as it begins to read the nodes the change brings.
+    let (begun, begins) = std::sync::mpsc::channel();
+    let (go, going) = std::sync::mpsc::channel::<()>();
+    *coordinode_embed::vector_worker::SCAN_FAILS.lock() = Some(Box::new(move || {
+        begun.send(()).unwrap_or_default();
+        going.recv_timeout(SOON).unwrap_or_default();
+        false
+    }));
+    let options = coordinode_embed::db::StatementOptions::default();
+    let altered = std::thread::scope(|scope| {
+        let altering = scope.spawn(|| {
+            db.execute_cypher_shared_with(
+                "ALTER NODE TYPE Task SET IMPLIES (Thing)",
+                None,
+                None,
+                &options,
+            )
+        });
+        begins
+            .recv_timeout(SOON)
+            .expect("the index reads the nodes");
+        assert_creation_stands(&db, created, "while the change is prepared");
+        assert_eq!(dimension_taken(&db), None, "the change is not in force");
+        go.send(()).expect("the preparation is held");
+        altering.join().expect("the ALTER thread")
+    });
+    altered.expect("the index takes the task");
+    assert_eq!(dimension_taken(&db), Some(3), "with the change");
+    assert_creation_stands(&db, created, "in force");
+
+    let narrow = "CREATE (:Thing {title: 'narrow', emb: [1.0, 0.0]})";
+    assert_vector_refused(db.execute_cypher(narrow), narrow);
+    db.execute_cypher("CREATE (:Thing {title: 'thing', emb: [0.0, 1.0, 0.0]})")
+        .expect("of the dimension taken");
+    db.execute_cypher("MATCH (n) WHERE n.emb IS NOT NULL DELETE n")
+        .expect("every vector goes");
+    await_folded(&db);
+    drop(db);
+
+    let mut db = Database::open(dir.path()).expect("reopen");
+    assert_creation_stands(&db, created, "reopened");
+    assert_vector_refused(db.execute_cypher(narrow), "reopened without a vector");
+    assert_eq!(dimension_taken(&db), Some(3), "kept");
+}
+
+/// A node of the label itself fixes the dimension of an index after the index
+/// was prepared for a change and before the change is decided. The write is
+/// an ordinary one and lands; the change, which would bring the index a
+/// vector stored before of another dimension, is refused naming the index,
+/// whether or not the graph has learned of the write by then, and the index
+/// goes on with the vector written. The nodes are read for the change once.
+/// Bug prevented: once the index had a dimension, the change was judged by it
+/// alone, so it came into force over a vector the index cannot hold.
+#[test]
+fn a_vector_written_after_the_preparation_refuses_a_change_of_another_dimension() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::mpsc::channel;
+    const SOON: std::time::Duration = std::time::Duration::from_secs(10);
+
+    for graph_follows in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut db = things_of_any_dimension(dir.path());
+        db.execute_cypher("CREATE (:Task {title: 'odd', emb: [1.0, 0.0, 0.0]})")
+            .expect("task");
+        await_folded(&db);
+
+        let scans = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&scans);
+        *coordinode_embed::vector_worker::SCAN_FAILS.lock() = Some(Box::new(move || {
+            counted.fetch_add(1, SeqCst);
+            false
+        }));
+        let (prepared, prepares) = channel();
+        let (decide, deciding) = channel::<()>();
+        *coordinode_query::index::lifecycle::AFTER_PREPARED.lock() = Some(Box::new(move || {
+            prepared.send(()).unwrap_or_default();
+            deciding.recv_timeout(SOON).unwrap_or_default();
+        }));
+        let (release, released) = channel::<()>();
+
+        let options = coordinode_embed::db::StatementOptions::default();
+        let run = |query: &str| db.execute_cypher_shared_with(query, None, None, &options);
+        let altered = std::thread::scope(|scope| {
+            let altering = scope.spawn(|| run("ALTER NODE TYPE Task SET IMPLIES (Thing)"));
+            prepares
+                .recv_timeout(SOON)
+                .expect("the index is prepared for the change");
+            if !graph_follows {
+                *coordinode_embed::vector_worker::BEFORE_FOLD.lock() = Some(Box::new(move || {
+                    released.recv_timeout(SOON).unwrap_or_default();
+                }));
+            }
+            run("CREATE (:Thing {title: 'thing', emb: [0.0, 1.0]})")
+                .expect("the first vector of the label itself");
+            assert_eq!(dimension_taken(&db), Some(2), "with the write");
+            if graph_follows {
+                let deadline = std::time::Instant::now() + SOON;
+                while !matches!(
+                    db.vector_index_registry().held("Thing", "emb"),
+                    Some(held) if matches!(held.candidate, Some((_, false)))
+                ) {
+                    assert!(std::time::Instant::now() < deadline, "never refused");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            decide.send(()).expect("the change is held");
+            altering.join().expect("the ALTER thread")
+        });
+        drop(release);
+        let err = altered
+            .expect_err("the index cannot hold the task")
+            .to_string();
+        assert!(
+            err.contains(":Thing(emb)") && err.contains("dimensions differ: 3 and 2"),
+            "graph follows {graph_follows}: {err}"
+        );
+        assert_eq!(scans.load(SeqCst), 1, "the nodes were read again");
+
+        await_folded(&db);
+        await_vector_settled(&db, "withdrawn");
+        assert_eq!(count(&mut db, "MATCH (n:Thing) RETURN n"), 1);
+        assert_served_by_the_graph(&mut db, &["thing"]);
+        let odd = "CREATE (:Thing {title: 'odd', emb: [1.0, 0.0, 0.0]})";
+        assert_vector_refused(db.execute_cypher(odd), odd);
+        assert_eq!(dimension_taken(&db), Some(2));
+    }
+}
+
+/// While a change is proved, the first task written settles the dimension the
+/// change would give an index that has none, and no more than that: a second
+/// task of another one is refused before it commits, and the index takes
+/// nothing until the change is in force, when it takes the task's. A change
+/// withdrawn gives it nothing, and it takes a vector of any dimension
+/// afterwards.
+#[test]
+fn a_dimension_written_for_a_change_counts_only_with_the_change() {
+    use std::sync::mpsc::channel;
+    const SOON: std::time::Duration = std::time::Duration::from_secs(10);
+
+    for withdrawn in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut db = things_of_any_dimension(dir.path());
+        let (proved, proves) = channel();
+        let (go, going) = channel::<()>();
+        *coordinode_query::index::lifecycle::AFTER_PROOF.lock() = Some(Box::new(move || {
+            proved.send(()).unwrap_or_default();
+            going.recv_timeout(SOON).unwrap_or_default();
+        }));
+        let options = coordinode_embed::db::StatementOptions::default();
+        let run = |query: &str| db.execute_cypher_shared_with(query, None, None, &options);
+        let altered = std::thread::scope(|scope| {
+            let altering = scope.spawn(|| run("ALTER NODE TYPE Task SET IMPLIES (Thing)"));
+            proves.recv_timeout(SOON).expect("the change is proved");
+            run("CREATE (:Task {title: 'task', emb: [1.0, 0.0, 0.0]})").expect("the first task");
+            let other = "CREATE (:Task {title: 'other', emb: [1.0, 0.0]})";
+            assert_two_and_three_differ(run(other), other);
+            assert_eq!(dimension_taken(&db), None, "the change is not in force");
+            if withdrawn {
+                use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
+                let task = LocalSchemaStore::new(db.engine())
+                    .load_label("Task")
+                    .expect("read")
+                    .expect("declared");
+                let certified = task.candidate().expect("published").operation;
+                assert!(db.cancel_index_build(certified).expect("cancel"));
+            }
+            go.send(()).expect("the certification is held");
+            altering.join().expect("the ALTER thread")
+        });
+        await_folded(&db);
+        if withdrawn {
+            altered.expect_err("the change was cancelled");
+            await_vector_settled(&db, "withdrawn");
+            assert_eq!(dimension_taken(&db), None, "nothing came of the change");
+            db.execute_cypher("CREATE (:Thing {title: 'thing', emb: [0.0, 1.0]})")
+                .expect("a vector of another dimension than the task's");
+            assert_served_by_the_graph(&mut db, &["thing"]);
+        } else {
+            altered.expect("the index takes the task");
+            await_vector_settled(&db, "gained");
+            assert_eq!(dimension_taken(&db), Some(3));
+            let narrow = "CREATE (:Thing {title: 'thing', emb: [0.0, 1.0]})";
+            assert_two_and_three_differ(db.execute_cypher(narrow), narrow);
+        }
+    }
+}
+
 /// A vector index refusing a change ends it at once, while a text index of
 /// the same label is still being prepared for it. Before, the change waited
 /// for the text index first and heard of the refusal only after it.

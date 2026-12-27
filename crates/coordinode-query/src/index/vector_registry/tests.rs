@@ -1079,6 +1079,226 @@ fn two_first_vectors_fix_one_dimension_for_all_partitions() {
     );
 }
 
+/// `(label, property)` = Doc.embedding of a Euclidean metric with no
+/// dimension declared, as the index `raw`.
+fn undeclared(raw: u64) -> IndexDefinition {
+    let mut def = hnsw(raw, "emb", "Doc", "embedding");
+    let config = def.vector_config.as_mut().expect("a vector index");
+    config.metric = VectorMetric::L2;
+    config.dimensions = 0;
+    def
+}
+
+/// Register the index `raw` of [`undeclared`] in one graph or in partitions,
+/// its dimension followed as the catalog has it.
+fn follow_undeclared(reg: &VectorIndexRegistry, raw: u64, partitioned: bool) {
+    reg.follow_dimension(&undeclared(raw));
+    if partitioned {
+        reg.register_sharded(undeclared(raw), Arc::new(TwoPartitionRouter));
+    } else {
+        reg.register(undeclared(raw));
+    }
+}
+
+fn write(reg: &VectorIndexRegistry, id: u64, vector: &[f32]) -> Result<(), VectorDomainError> {
+    reg.on_vector_written("Doc", NodeId::from_raw(id), "embedding", vector)
+        .map_err(|refused| refused.error)
+}
+
+/// The dimension the catalog binds an index to holds against a first batch
+/// admitted before it was known here and not inserted yet: no partition takes
+/// a vector of another, and the next of the one bound goes in. Kept apart,
+/// the two would each have been the dimension of some partition.
+#[test]
+fn a_bound_dimension_refuses_a_first_batch_admitted_before_it() {
+    let (reached, waits) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let reg = VectorIndexRegistry::new();
+    reg.follow_dimension(&undeclared(1));
+    reg.register_sharded(
+        undeclared(1),
+        Arc::new(HeldRouter {
+            steps: std::sync::Mutex::new(Some((reached, released))),
+        }),
+    );
+    let admitted = std::thread::scope(|threads| {
+        let admitted = threads.spawn(|| write(&reg, 1, &[-1.0, 0.0, 0.0]));
+        waits.recv().expect("the first vector is being assigned");
+        reg.take_dimension(crate::index::IndexId::from_raw(1), 2);
+        release.send(()).expect("the first vector waits");
+        admitted.join().expect("the first write")
+    });
+    assert_eq!(
+        admitted,
+        Err(VectorDomainError::DimensionMismatch { left: 3, right: 2 })
+    );
+    assert!(!reg.holds("Doc", "embedding", NodeId::from_raw(1)));
+    for (id, vector) in [(2, [-1.0, 0.0]), (3, [1.0, 0.0])] {
+        assert_eq!(write(&reg, id, &vector), Ok(()), "node {id}");
+        assert!(reg.holds("Doc", "embedding", NodeId::from_raw(id)));
+    }
+    let health = reg.health_snapshot("Doc", "embedding").expect("health");
+    assert!(health.is_ready(), "{health:?}");
+}
+
+/// What is told of an index that is gone does not reach the one that took its
+/// place under the same label and property: neither the dimension it took,
+/// nor that its survey failed, nor its removal. Of the new one each does, and
+/// a dimension once taken stays whatever is told later.
+#[test]
+fn nothing_told_of_a_replaced_index_reaches_the_new_one() {
+    let id = crate::index::IndexId::from_raw;
+    for partitioned in [false, true] {
+        let reg = VectorIndexRegistry::new();
+        follow_undeclared(&reg, 1, partitioned);
+        reg.take_dimension(id(1), 2);
+        assert_eq!(reg.dimension_of(id(1)), Some(CatalogDimension::Bound(2)));
+        reg.unregister("Doc", "embedding");
+        assert_eq!(reg.dimension_of(id(1)), None, "gone with the index");
+        follow_undeclared(&reg, 2, partitioned);
+
+        reg.take_dimension(id(1), 2);
+        reg.survey_met(id(1), 2);
+        reg.survey_unended(GenerationId::from_raw(1));
+        assert!(!reg.unregister_index(id(1)));
+        assert_eq!(reg.dimension_of(id(1)), None);
+        assert_eq!(reg.dimension_of(id(2)), Some(CatalogDimension::Open));
+        assert!(reg.has_index("Doc", "embedding"));
+
+        reg.survey_met(id(2), 3);
+        assert_eq!(reg.dimension_of(id(2)), Some(CatalogDimension::Surveyed(3)));
+        reg.survey_unended(GenerationId::from_raw(2));
+        assert_eq!(reg.dimension_of(id(2)), Some(CatalogDimension::Unended));
+        reg.follow_dimension(&undeclared(2));
+        assert_eq!(
+            reg.dimension_of(id(2)),
+            Some(CatalogDimension::Open),
+            "another survey begins"
+        );
+        assert_eq!(write(&reg, 1, &[1.0, 0.0, 0.0]), Ok(()));
+
+        reg.take_dimension(id(2), 3);
+        reg.take_dimension(id(2), 2);
+        reg.survey_met(id(2), 2);
+        reg.survey_unended(GenerationId::from_raw(2));
+        reg.follow_dimension(&undeclared(2));
+        assert_eq!(reg.dimension_of(id(2)), Some(CatalogDimension::Bound(3)));
+        assert_eq!(
+            write(&reg, 2, &[1.0, 0.0]),
+            Err(VectorDomainError::DimensionMismatch { left: 2, right: 3 })
+        );
+        assert!(reg.unregister_index(id(2)));
+        assert!(!reg.has_index("Doc", "embedding"));
+    }
+}
+
+/// An index that takes its dimension while it is prepared for a change drops
+/// the members the change alone brought when theirs is another, and refuses
+/// the change naming the first of them; it goes on, ready, with the vectors
+/// of its own dimension. Members of the same dimension stay, and so does the
+/// change. Until the index learns of the dimension it says what the change
+/// brings it, to that certification and no other.
+#[test]
+fn a_dimension_taken_while_a_change_is_prepared_refuses_the_change_it_does_not_fit() {
+    use coordinode_core::schema::label_id::LabelId;
+    use coordinode_search::tantivy::Scope;
+    let label = |raw| LabelId::new(raw).expect("label id");
+    let base = Some(crate::index::membership::LabelCarriers::stored_only(label(
+        1,
+    )));
+    let candidate = Some(crate::index::membership::LabelCarriers {
+        label: label(1),
+        implying: vec![label(2)],
+    });
+    let (operation, other) = (GenerationId::from_raw(7), GenerationId::from_raw(8));
+    let key = ("Doc", "embedding");
+    for (partitioned, taken) in [(false, 2), (true, 2), (false, 3), (true, 3)] {
+        let what = format!("partitioned {partitioned}, taking {taken}");
+        let reg = VectorIndexRegistry::new();
+        follow_undeclared(&reg, 1, partitioned);
+        reg.record_built(key.0, key.1, base.clone());
+        let (_, revision) = reg.held_at(key.0, key.1).expect("recorded");
+        let guard = reg
+            .begin_change(
+                key,
+                revision,
+                (base.clone(), candidate.clone()),
+                Some(operation),
+            )
+            .expect("begun at its revision");
+        for (id, vector) in [(5, [1.0, 0.0, 0.0]), (4, [-1.0, 0.0, 0.0])] {
+            assert!(reg.mark(key, guard, id, Some(Scope::Gained)));
+            assert_eq!(write(&reg, id, &vector), Ok(()), "{what}");
+        }
+        assert_eq!(reg.gained_dimension(key, operation), None, "not prepared");
+        assert!(reg.finish_change(key, guard, Some(3)));
+        assert_eq!(reg.gained_dimension(key, operation), Some(Some(3)));
+        assert_eq!(reg.gained_dimension(key, other), None, "another's");
+
+        reg.take_dimension(crate::index::IndexId::from_raw(1), taken);
+        let following = reg
+            .following(operation, &mut |_: &str| {
+                Ok::<_, core::convert::Infallible>(Some((base.clone(), candidate.clone())))
+            })
+            .expect("the carriers are at hand");
+        let kept = [4, 5].map(|id| reg.holds(key.0, key.1, NodeId::from_raw(id)));
+        if taken == 3 {
+            assert_eq!(following, Following::Prepared, "{what}");
+            assert_eq!(reg.gained_dimension(key, operation), Some(Some(3)));
+            assert_eq!(kept, [true, true], "{what}");
+        } else {
+            assert_eq!(
+                following,
+                Following::Refused(RefusedChange {
+                    label: key.0.into(),
+                    property: key.1.into(),
+                    refused: AdmissionError {
+                        id: 4,
+                        error: VectorDomainError::DimensionMismatch { left: 3, right: 2 },
+                    },
+                }),
+                "{what}"
+            );
+            assert_eq!(reg.gained_dimension(key, operation), None, "{what}");
+            assert!(!reg.finish_change(key, guard, Some(3)), "refused for good");
+            assert_eq!(kept, [false, false], "{what}");
+            assert_eq!(write(&reg, 6, &[0.0, 1.0]), Ok(()), "{what}");
+        }
+        let health = reg.health_snapshot(key.0, key.1).expect("health");
+        assert!(health.is_ready(), "{what}: {health:?}");
+    }
+}
+
+/// The vectors of a change that did not come into force leave no dimension
+/// behind them: once they are out, the index takes a first vector of any.
+#[test]
+fn a_withdrawn_change_leaves_no_dimension_behind() {
+    use coordinode_core::schema::label_id::LabelId;
+    use coordinode_search::tantivy::Scope;
+    let base = Some(crate::index::membership::LabelCarriers::stored_only(
+        LabelId::new(1).expect("label id"),
+    ));
+    let key = ("Doc", "embedding");
+    for partitioned in [false, true] {
+        let reg = VectorIndexRegistry::new();
+        follow_undeclared(&reg, 1, partitioned);
+        reg.record_built(key.0, key.1, base.clone());
+        let (_, revision) = reg.held_at(key.0, key.1).expect("recorded");
+        let guard = reg
+            .begin_change(key, revision, (base.clone(), None), None)
+            .expect("begun at its revision");
+        assert!(reg.mark(key, guard, 4, Some(Scope::Gained)));
+        assert_eq!(write(&reg, 4, &[1.0, 0.0, 0.0]), Ok(()));
+        assert!(reg.settle_change(key, guard, Scope::Gained, base.clone()));
+        assert!(!reg.holds(key.0, key.1, NodeId::from_raw(4)));
+        assert_eq!(
+            write(&reg, 5, &[1.0, 0.0]),
+            Ok(()),
+            "partitioned {partitioned}"
+        );
+    }
+}
+
 /// A write of an unevaluable vector inserts nothing, through the single and
 /// the partitioned index alike: a partitioned batch is checked whole before
 /// any partition is written.
@@ -1201,7 +1421,7 @@ fn a_refusal_belongs_to_the_certification_it_was_met_under() {
     assert_eq!(following(earlier), unprepared(), "not followed yet");
     let first = begin(earlier);
     assert_eq!(following(earlier), unprepared(), "being prepared");
-    assert!(reg.finish_change(key, first));
+    assert!(reg.finish_change(key, first, None));
     assert_eq!(following(earlier), Following::Prepared);
     assert_eq!(following(later), unprepared(), "prepared for another");
     assert!(reg.refuse_change(key, first, of_node(10)));
@@ -1224,7 +1444,7 @@ fn a_refusal_belongs_to_the_certification_it_was_met_under() {
     let second = begin(later);
     assert_eq!(following(earlier), unprepared(), "no longer followed");
     assert!(!reg.refuse_change(key, first, of_node(10)), "a late one");
-    assert!(!reg.finish_change(key, first), "a late one");
+    assert!(!reg.finish_change(key, first, None), "a late one");
     assert_eq!(following(later), unprepared(), "neither says anything");
 
     assert!(reg.refuse_change(key, second, of_node(12)));
@@ -1308,7 +1528,7 @@ fn a_reader_is_answered_with_its_own_interpretation_while_a_change_is_kept() {
         preparing.iter().all(|id| !(200..205).contains(id)),
         "the candidate skips the retired while prepared: {preparing:?}"
     );
-    assert!(reg.finish_change(("Doc", "embedding"), guard));
+    assert!(reg.finish_change(("Doc", "embedding"), guard, None));
     assert!(!reg.preparing_for(("Doc", "embedding"), Reader::Of(candidate.as_ref())));
     let as_candidate = answered(&reg, Reader::Of(candidate.as_ref()), 12).expect("answered");
     assert_eq!(&as_candidate[..10], &(100..110).collect::<Vec<_>>()[..]);

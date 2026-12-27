@@ -91,7 +91,7 @@ pub use encrypted_index::{
 pub use error::{StoreError, StoreResult};
 pub use index::{
     EntryPage, IndexStore, LabelMembership, LabelScope, LatestEntry, LocalCopy, LocalIndexStore,
-    StoredEntry, StoredEntryPage,
+    StoredEntry, StoredEntryPage, takes_first_dimension,
 };
 pub use index_def::{
     BuildFailure, BuildState, CheckState, CopyQualification, DuplicateRepair,

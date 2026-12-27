@@ -805,6 +805,224 @@ fn publication_round_trip_keeps_numbers_taken() {
     assert_ne!(again.generation, def.generation);
 }
 
+/// Publish a vector index on `Doc(property)`, declared with `dimensions`, zero
+/// for none.
+fn publish_vectors(
+    fx: &coordinode_test_fixtures::EngineFixture,
+    oracle: &TimestampOracle,
+    name: &str,
+    property: &str,
+    dimensions: u32,
+) -> IndexDefinition {
+    let mut t = Transaction::begin(&fx.engine, Some(oracle), oracle.next());
+    let config = crate::index_def::VectorIndexConfig {
+        dimensions,
+        ..Default::default()
+    };
+    let def = LocalIndexStore::new(&fx.engine)
+        .publish_definition_txn(&mut t, IndexDescriptor::hnsw(name, "Doc", property, config))
+        .unwrap();
+    commit(&mut t).unwrap();
+    def
+}
+
+/// The dimension a vector index took is kept beside its definition, which is
+/// not written for it: taken in the commit of the first vector or by the
+/// build that read the stored ones, once. Taking the same one again changes
+/// nothing, another is refused, and a commit that finds one taken meanwhile
+/// does not write over it. A transaction rolled back takes none.
+#[test]
+fn a_vector_index_takes_one_dimension_for_good() {
+    let fx = open_engine();
+    let oracle = TimestampOracle::resume_from(Timestamp::from_raw(1));
+    let store = LocalIndexStore::new(&fx.engine);
+    let first = publish_vectors(&fx, &oracle, "first", "a", 0);
+    let surveyed = publish_vectors(&fx, &oracle, "surveyed", "b", 0);
+    assert!(takes_first_dimension(&first));
+    assert!(!takes_first_dimension(&publish_vectors(
+        &fx, &oracle, "declared", "c", 3
+    )));
+    let begin = || Transaction::begin(&fx.engine, Some(&oracle), oracle.next());
+    let (_, version) = store.definition_versioned(first.id).unwrap().unwrap();
+
+    let mut gone = begin();
+    store
+        .settle_dimension_txn(&mut gone, &first, version, 4)
+        .unwrap();
+    drop(gone);
+    assert_eq!(store.bound_dimension(first.id).unwrap(), None);
+
+    // Both found the index free. The later is judged by nobody here, so it is
+    // refused rather than written over the earlier.
+    let (mut earlier, mut later) = (begin(), begin());
+    for (txn, dimension) in [(&mut earlier, 2), (&mut later, 3)] {
+        store
+            .settle_dimension_txn(txn, &first, version, dimension)
+            .unwrap();
+        // Something of its own to write, as the vector's row.
+        txn.put(Partition::Node, &[b'n', dimension as u8], b"v")
+            .unwrap();
+    }
+    commit(&mut earlier).unwrap();
+    assert_eq!(store.bound_dimension(first.id).unwrap(), Some(2));
+    assert!(matches!(commit(&mut later), Err(CommitError::Conflict(_))));
+    assert_eq!(store.bound_dimension(first.id).unwrap(), Some(2));
+    assert_eq!(fx.engine.get(Partition::Node, b"n\x03").unwrap(), None);
+
+    let mut build = begin();
+    store
+        .bind_dimension_txn(&mut build, surveyed.id, 3)
+        .unwrap();
+    commit(&mut build).unwrap();
+    assert_eq!(store.bound_dimension(surveyed.id).unwrap(), Some(3));
+    let mut again = begin();
+    store
+        .bind_dimension_txn(&mut again, surveyed.id, 3)
+        .expect("the one it took");
+    assert!(matches!(
+        store.bind_dimension_txn(&mut again, surveyed.id, 2),
+        Err(StoreError::Invariant(_))
+    ));
+
+    // A build that found none taken loses to one taken before it lands.
+    let raced = publish_vectors(&fx, &oracle, "raced", "d", 0);
+    let mut build = begin();
+    store.bind_dimension_txn(&mut build, raced.id, 3).unwrap();
+    let mut other = begin();
+    store.bind_dimension_txn(&mut other, raced.id, 2).unwrap();
+    commit(&mut other).unwrap();
+    assert!(matches!(commit(&mut build), Err(CommitError::Conflict(_))));
+    assert_eq!(store.bound_dimension(raced.id).unwrap(), Some(2));
+
+    assert_eq!(
+        store.definition_versioned(first.id).unwrap(),
+        Some((first, version)),
+        "the definition stands as published"
+    );
+}
+
+/// The dimension goes with its index, in the commit that drops it, and with
+/// no other: another index keeps its own, and one created under the name of
+/// the dropped one starts free.
+#[test]
+fn dropping_a_vector_index_drops_the_dimension_it_took() {
+    let fx = open_engine();
+    let oracle = TimestampOracle::resume_from(Timestamp::from_raw(1));
+    let store = LocalIndexStore::new(&fx.engine);
+    let dropped = publish_vectors(&fx, &oracle, "emb", "a", 0);
+    let kept = publish_vectors(&fx, &oracle, "kept", "b", 0);
+    for (def, dimension) in [(&dropped, 2), (&kept, 3)] {
+        let mut t = Transaction::begin(&fx.engine, Some(&oracle), oracle.next());
+        store.bind_dimension_txn(&mut t, def.id, dimension).unwrap();
+        commit(&mut t).unwrap();
+    }
+
+    let mut t = Transaction::begin(&fx.engine, Some(&oracle), oracle.next());
+    store.delete_definition_txn(&mut t, &dropped).unwrap();
+    assert_eq!(store.bound_dimension(dropped.id).unwrap(), Some(2));
+    commit(&mut t).unwrap();
+    assert_eq!(store.bound_dimension(dropped.id).unwrap(), None);
+    assert_eq!(store.bound_dimension(kept.id).unwrap(), Some(3));
+    let again = publish_vectors(&fx, &oracle, "emb", "a", 0);
+    assert_ne!(again.id, dropped.id);
+    assert_eq!(store.bound_dimension(again.id).unwrap(), None);
+}
+
+/// The first vector only a certified change brings an index is recorded for
+/// that change alone: the index takes nothing by it, another change does not
+/// see it, and it is written only while the change is still proposed by the
+/// lookup read. The end of the change removes it, and is refused when a first
+/// vector was written since it looked.
+#[test]
+fn a_proposed_dimension_is_of_one_change_and_ends_with_it() {
+    let fx = open_engine();
+    let oracle = TimestampOracle::resume_from(Timestamp::from_raw(1));
+    let store = LocalIndexStore::new(&fx.engine);
+    let def = publish_vectors(&fx, &oracle, "emb", "a", 0);
+    // Stands for the lookup: only its record and version matter here.
+    let lookup = publish_vectors(&fx, &oracle, "lookup", "b", 0);
+    let begin = || Transaction::begin(&fx.engine, Some(&oracle), oracle.next());
+    let version_of = |id| store.definition_versioned(id).unwrap().unwrap().1;
+    let (change, other) = (GenerationId::from_raw(70), GenerationId::from_raw(71));
+    let write = |lookup_version, row: &[u8], dimension| {
+        let mut txn = begin();
+        store
+            .settle_proposed_dimension_txn(
+                &mut txn,
+                (&def, version_of(def.id)),
+                (&lookup, lookup_version),
+                change,
+                dimension,
+            )
+            .unwrap();
+        txn.put(Partition::Node, row, b"v").unwrap();
+        commit(&mut txn)
+    };
+
+    // The change ends having seen no vector while the first one lands.
+    let mut blind = begin();
+    store
+        .end_proposed_dimension_txn(&mut blind, def.id, change, None)
+        .unwrap();
+    let read = version_of(lookup.id);
+    write(read, b"n1", 2).unwrap();
+    assert!(matches!(commit(&mut blind), Err(CommitError::Conflict(_))));
+    let (dimension, at) = store
+        .proposed_dimension(def.id, change)
+        .unwrap()
+        .expect("recorded");
+    assert_eq!(dimension, 2);
+    assert_eq!(store.proposed_dimension(def.id, other).unwrap(), None);
+    assert_eq!(store.bound_dimension(def.id).unwrap(), None);
+
+    // Ended with the lookup written again: a writer that read it before finds
+    // its ground gone, so nothing is recorded behind the end.
+    let mut end = begin();
+    store
+        .end_proposed_dimension_txn(&mut end, def.id, change, Some(at))
+        .unwrap();
+    store.put_definition_txn(&mut end, &lookup).unwrap();
+    commit(&mut end).unwrap();
+    assert_eq!(store.proposed_dimension(def.id, change).unwrap(), None);
+    assert!(matches!(
+        write(read, b"n2", 3),
+        Err(CommitError::Conflict(_))
+    ));
+    assert_eq!(store.proposed_dimension(def.id, change).unwrap(), None);
+    assert_eq!(fx.engine.get(Partition::Node, b"n2").unwrap(), None);
+
+    // A dropped index takes one still proposed with it.
+    write(version_of(lookup.id), b"n3", 3).unwrap();
+    let mut drop = begin();
+    store.delete_definition_txn(&mut drop, &def).unwrap();
+    commit(&mut drop).unwrap();
+    assert_eq!(store.proposed_dimension(def.id, change).unwrap(), None);
+}
+
+/// A record that is no dimension is an error, never an index taken for free
+/// or bound to nothing.
+#[test]
+fn a_damaged_dimension_record_is_refused() {
+    let fx = open_engine();
+    let oracle = TimestampOracle::resume_from(Timestamp::from_raw(1));
+    let store = LocalIndexStore::new(&fx.engine);
+    let def = publish_vectors(&fx, &oracle, "emb", "a", 0);
+    let key = encode_vector_dimension_key(def.id.as_raw());
+    for bytes in [&b""[..], &[0, 0, 0, 0], &[0, 0, 3], &[0, 0, 0, 3, 0]] {
+        fx.engine.put(Partition::Idx, &key, bytes).unwrap();
+        assert!(
+            matches!(
+                store.bound_dimension(def.id),
+                Err(StoreError::Decode {
+                    kind: "vector index dimension",
+                    ..
+                })
+            ),
+            "{bytes:?}"
+        );
+    }
+}
+
 /// A name another live index holds refuses the publication without taking
 /// a number; an unnamed index needs no binding and is found by identity.
 #[test]

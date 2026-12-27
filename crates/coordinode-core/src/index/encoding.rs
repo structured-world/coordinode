@@ -36,6 +36,10 @@ const TAG_LABEL_POSTINGS: u8 = 0x02;
 /// every part and generation of the index. Outside [`GENERATION_TAGS`], so
 /// clearing a generation never touches it.
 const TAG_UNIQUE_CLAIMS: u8 = 0x03;
+/// First byte of the dimension a vector index declared without one took:
+/// one key per index, shared by every generation of it. Outside
+/// [`GENERATION_TAGS`], so a rebuild never touches it.
+const TAG_VECTOR_DIMENSION: u8 = 0x04;
 /// Ends the tuple of an entry. No element starts with it, so it marks where
 /// the tuple ends and the owner begins.
 const TUPLE_END: u8 = b':';
@@ -258,6 +262,28 @@ pub fn unique_claims_prefix(index: u64) -> [u8; 9] {
     let mut out = [0u8; 9];
     out[0] = TAG_UNIQUE_CLAIMS;
     out[1..].copy_from_slice(&index.to_be_bytes());
+    out
+}
+
+/// Where the vector index `index`, declared without a dimension, records the
+/// one it took: written once, with the first vector it accepted or the
+/// publication over stored ones, and gone only with the index.
+pub fn encode_vector_dimension_key(index: u64) -> [u8; 9] {
+    let mut out = [0u8; 9];
+    out[0] = TAG_VECTOR_DIMENSION;
+    out[1..].copy_from_slice(&index.to_be_bytes());
+    out
+}
+
+/// Where the vector index `index` records the dimension of the first vector
+/// only the change certified by `operation` brings it: the index takes it if
+/// the change comes into force, and it is gone with the change otherwise.
+/// Behind the index's own record ([`encode_vector_dimension_key`]), so
+/// whatever clears that one's prefix clears both.
+pub fn encode_proposed_dimension_key(index: u64, operation: GenerationId) -> [u8; 17] {
+    let mut out = [0u8; 17];
+    out[..9].copy_from_slice(&encode_vector_dimension_key(index));
+    out[9..].copy_from_slice(&operation.as_raw().to_be_bytes());
     out
 }
 

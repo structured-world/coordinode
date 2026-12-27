@@ -3649,6 +3649,37 @@ fn a_filled_index_is_declared_only_at_its_own_dimension() {
     assert_eq!(index.len(), 4);
 }
 
+/// An index whose vectors were all removed keeps nothing of their dimension
+/// once told another, or none: it takes vectors of the new one and finds them.
+/// One vector left holds it to theirs.
+#[test]
+fn an_emptied_index_lets_the_dimension_of_its_vectors_go() {
+    let mut index = super::HnswIndex::new(make_config(VectorMetric::L2));
+    for id in 0..20u64 {
+        index.insert(id, vec![id as f32, 1.0]).unwrap();
+    }
+    for id in 1..20 {
+        assert!(index.remove(id));
+    }
+    assert_eq!(
+        index.declare_dimension(Some(3)),
+        Err(VectorDomainError::DimensionMismatch { left: 2, right: 3 })
+    );
+    assert!(index.remove(0));
+    assert_eq!(index.declare_dimension(Some(3)), Ok(()));
+    assert_eq!(index.insert(7, vec![1.0, 2.0, 3.0]), Ok(()));
+    assert_eq!((index.len(), index.dimension()), (1, Some(3)));
+    let found = index.search(&[1.0, 2.0, 3.0], 5).expect("a valid query");
+    assert_eq!(found.iter().map(|r| r.id).collect::<Vec<_>>(), [7]);
+
+    // Undeclared, the next first vector fixes it.
+    assert!(index.remove(7));
+    assert_eq!(index.declare_dimension(None), Ok(()));
+    assert_eq!(index.dimension(), None);
+    assert_eq!(index.insert(8, vec![1.0; 4]), Ok(()));
+    assert_eq!(index.dimension(), Some(4));
+}
+
 /// A vector the metric cannot evaluate is refused on every insert path, and a
 /// query it cannot evaluate is refused on every search path, with the reason:
 /// non-finite components for every metric, a zero vector under cosine. A zero

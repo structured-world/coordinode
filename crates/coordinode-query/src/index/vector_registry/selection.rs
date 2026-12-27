@@ -13,10 +13,10 @@ use coordinode_core::graph::node::NodeId;
 use coordinode_modality::GenerationId;
 use coordinode_search::tantivy::Scope;
 use coordinode_vector::health::HealthSignal;
-use coordinode_vector::hnsw::{AdmissionError, SearchResult};
+use coordinode_vector::hnsw::{AdmissionError, SearchResult, VectorDomainError};
 use rustc_hash::FxHashMap;
 
-use super::{VectorIndexKey, VectorIndexRegistry};
+use super::{Layout, VectorIndexKey, VectorIndexRegistry};
 use crate::index::membership::LabelCarriers;
 use crate::index::selection::{Answer, BothCarriers, Held, answer, prepared};
 
@@ -34,6 +34,9 @@ pub(super) struct Selection {
     /// The certification proving the candidate; `None` with no candidate, or
     /// for one no certification proves.
     certified: Option<CertifiedChange>,
+    /// The dimension of the first stored vector only the candidate brings,
+    /// once the index is prepared for it; `None` when there is none.
+    gained: Option<usize>,
 }
 
 /// The change of its label's carriers an index follows, as the certification
@@ -218,9 +221,80 @@ impl VectorIndexRegistry {
                     revision,
                     moved: FxHashMap::default(),
                     certified: None,
+                    gained: None,
                 },
             );
+        // What a change brought is out by now.
+        self.let_go_of_dimension(label, property);
         self.held_changes.changed();
+    }
+
+    /// Have the index of `(label, property)` keep no dimension of vectors a
+    /// change not come into force brought and took away again.
+    fn let_go_of_dimension(&self, label: &str, property: &str) {
+        if let Some(layout) = self.layout_of(&(label.to_string(), property.to_string())) {
+            layout.let_go_of_dimension();
+        }
+    }
+
+    /// Hold the graphs of the index of `key` to `dimension`, which it has for
+    /// good from now on. The members a change not in force brought it leave
+    /// when theirs is another: the change is refused by them, and the index
+    /// goes on for the facts in force.
+    pub(super) fn hold_layout_to(
+        &self,
+        key: &VectorIndexKey,
+        layout: &Layout,
+        dimension: usize,
+        health: &HealthSignal,
+    ) {
+        let mut selections = self.selections.write().unwrap_or_else(|e| e.into_inner());
+        let Some(selection) = selections.get_mut(key) else {
+            layout.hold_to(dimension, &[], health);
+            return;
+        };
+        let gained: Vec<u64> = selection
+            .moved
+            .iter()
+            .filter(|(_, scope)| **scope == Scope::Gained)
+            .map(|(id, _)| *id)
+            .collect();
+        let left = layout.hold_to(dimension, &gained, health);
+        // The least, so members of one group name the same.
+        let (Some(other), Some(&first)) = (left, gained.iter().min()) else {
+            return;
+        };
+        selection.moved.retain(|_, scope| *scope != Scope::Gained);
+        if let Some((_, prepared)) = &mut selection.held.candidate {
+            *prepared = false;
+        }
+        if let Some(certified) = &mut selection.certified {
+            certified.refused.get_or_insert(AdmissionError {
+                id: first,
+                error: VectorDomainError::DimensionMismatch {
+                    left: other,
+                    right: dimension,
+                },
+            });
+        }
+    }
+
+    /// The dimension of the first stored vector the change `operation` proves
+    /// alone brings the index of `(label, property)`: `Some(None)` when it
+    /// brings none, `None` while the index is not prepared for the change and
+    /// nothing says.
+    pub(crate) fn gained_dimension(
+        &self,
+        (label, property): (&str, &str),
+        operation: GenerationId,
+    ) -> Option<Option<usize>> {
+        self.selections
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(label.to_string(), property.to_string()))
+            .filter(|s| s.certified.is_some_and(|c| c.operation == operation))
+            .filter(|s| matches!(s.held.candidate, Some((_, true))))
+            .map(|s| s.gained)
     }
 
     /// Forget what the index of `(label, property)` was filled with: a new
@@ -258,6 +332,8 @@ impl VectorIndexRegistry {
                 self.remove_member(label, property, id);
             }
         }
+        self.let_go_of_dimension(label, property);
+        selection.gained = None;
         selection.held = Held {
             base: Some(base),
             candidate: Some((candidate, false)),
@@ -348,15 +424,26 @@ impl VectorIndexRegistry {
     }
 
     /// Record the index of `(label, property)` holding every member of the
-    /// candidate it keeps, while its record is at `revision`.
-    pub fn finish_change(&self, (label, property): (&str, &str), revision: u64) -> bool {
+    /// candidate it keeps, while its record is at `revision`. `gained` is the
+    /// dimension of the first stored vector only the candidate brings.
+    pub fn finish_change(
+        &self,
+        (label, property): (&str, &str),
+        revision: u64,
+        gained: Option<usize>,
+    ) -> bool {
         let mut selections = self.selections.write().unwrap_or_else(|e| e.into_inner());
         let Some(selection) = selections.get_mut(&(label.to_string(), property.to_string())) else {
             return false;
         };
         let finished = match &mut selection.held.candidate {
-            Some((_, prepared)) if selection.revision == revision => {
+            // One refused meanwhile, by a vector the pass had met, stays so.
+            Some((_, prepared))
+                if selection.revision == revision
+                    && selection.certified.is_none_or(|c| c.refused.is_none()) =>
+            {
                 *prepared = true;
+                selection.gained = gained;
                 true
             }
             _ => false,
@@ -394,11 +481,13 @@ impl VectorIndexRegistry {
                 self.remove_member(label, property, id);
             }
         }
+        self.let_go_of_dimension(label, property);
         *selection = Selection {
             held: Held::built(in_force),
             revision: next,
             moved: FxHashMap::default(),
             certified: None,
+            gained: None,
         };
         drop(selections);
         self.held_changes.changed();

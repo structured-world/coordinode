@@ -4,6 +4,7 @@
 
 pub mod build;
 pub mod definition;
+pub(crate) mod dimension;
 pub mod lifecycle;
 pub mod membership;
 pub mod ops;
@@ -31,6 +32,7 @@ pub use definition::{
     NamespaceIndexPolicy, OnlineDuringBuild, ProfileSource, TextFieldConfig, TextIndexConfig,
     VectorIndexConfig,
 };
+pub use dimension::{judge_by_registered, publish_with_survey_txn, take_bound_dimension};
 pub use lifecycle::{
     BuildEnvironment, BuildError, BuildIndex, BuildPhase, BuildStatus, CheckOutcome,
     CheckRequestError, CheckStatus, DEFAULT_CHECK_INTERVAL, DEFAULT_CHECK_MAX_REPAIRS,

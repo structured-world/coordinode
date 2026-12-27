@@ -24,6 +24,10 @@ use super::{
     next_token, terminal_outcome, text,
 };
 
+mod gained;
+
+use gained::GainedDimensions;
+
 /// The longest a certification waiting for search indexes sleeps without a
 /// change of what they hold: every change and the service's stop wake it
 /// sooner, so this only bounds a wake-up lost to a worker that failed.
@@ -37,12 +41,30 @@ struct Refusals {
     cause: Option<coordinode_modality::FailureCause>,
 }
 
+impl Refusals {
+    /// Every label of the change `labels`, which a search index refused.
+    fn by_index(labels: &[String], why: &str) -> Self {
+        Self {
+            cause: None,
+            labels: labels
+                .iter()
+                .map(|label| {
+                    (
+                        label.clone(),
+                        format!("the definition of :{label} is not put in force: {why}"),
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
 /// What this member's search indexes made of a change being certified.
 enum SearchIndexes {
     /// Each answers readers of the facts in force and of the candidates.
     Prepared,
-    /// One cannot take a node the change would bring it.
-    Refused(crate::index::vector_registry::RefusedChange),
+    /// One cannot take a node the change would bring it, and why.
+    Refused(String),
     /// The process is closing.
     Closing,
 }
@@ -61,6 +83,7 @@ impl IndexBuildService {
         self.spawn(generation, Slot::Running { local: false }, move |shared| {
             shared.certify(generation)
         })
+        .map(|_| ())
     }
 
     /// Cancel the certification `generation`: its candidates are withdrawn,
@@ -109,6 +132,10 @@ impl IndexBuildService {
                         Err(e) if is_being_applied(&e) => continue 'moves,
                         staged => staged.map_err(text)?,
                     }
+                }
+                match gained::stage_none_gained(env.engine(), &mut txn, generation) {
+                    Err(e) if is_being_applied(&e) => continue,
+                    staged => staged.map_err(text)?,
                 }
                 stage_selection_conclusion(
                     env.engine(),
@@ -280,20 +307,7 @@ impl Shared {
             // reading every node instead.
             Ok(_) => Ok(match self.await_search_prepared(generation)? {
                 SearchIndexes::Prepared => Some(Refusals::default()),
-                SearchIndexes::Refused(refused) => Some(Refusals {
-                    cause: None,
-                    labels: labels
-                        .iter()
-                        .map(|label| {
-                            (
-                                label.clone(),
-                                format!(
-                                    "the definition of :{label} is not put in force: {refused}"
-                                ),
-                            )
-                        })
-                        .collect(),
-                }),
+                SearchIndexes::Refused(why) => Some(Refusals::by_index(labels, &why)),
                 SearchIndexes::Closing => None,
             }),
             Err(crate::index::build::BackfillError::Stopped) => Ok(None),
@@ -324,9 +338,11 @@ impl Shared {
     /// A vector index that cannot take a node the change would bring it ends
     /// the wait: no other look of its worker prepares it. The vector indexes
     /// are therefore waited for before the text ones, which refuse nothing.
+    /// One declared without a dimension is waited for until it is known what
+    /// the change gives it ([`gained`]).
     fn await_search_prepared(&self, generation: GenerationId) -> Result<SearchIndexes, String> {
-        use crate::index::membership::{CatalogMembership, implied_carriers_at, label_lookup_at};
-        use crate::index::selection::{BothCarriers, HeldChanges};
+        use crate::index::membership::label_lookup_at;
+        use crate::index::selection::HeldChanges;
         use crate::index::vector_registry::Following;
         let env = self.env.as_ref();
         let engine = env.engine();
@@ -345,32 +361,27 @@ impl Shared {
             // the implications, no node.
             let (snapshot, pin) = LocalSchemaStore::new(engine).pin_catalog_view();
             let lookup = label_lookup_at(engine, snapshot).map_err(text)?;
-            let mut moved = |label: &str| -> Result<Option<BothCarriers>, StoreError> {
-                let mut in_force = CatalogMembership::at(engine, snapshot);
-                let Some(id) = in_force.label_id(label)? else {
-                    return Ok(None);
-                };
-                if lookup.as_ref().and_then(|l| l.proposed_operation(id)) != Some(generation) {
-                    return Ok(None);
-                }
-                Ok(Some((
-                    implied_carriers_at(engine, snapshot, label, &mut in_force)?,
-                    implied_carriers_at(
-                        engine,
-                        snapshot,
-                        label,
-                        &mut CatalogMembership::candidates_at(engine, snapshot),
-                    )?,
-                )))
+            let mut moved = |label: &str| {
+                gained::moved_carriers(engine, snapshot, lookup.as_ref(), generation, label)
             };
-            let vectors = match env.vector_registry() {
+            let mut vectors = match env.vector_registry() {
                 Some(r) => match r.following(generation, &mut moved).map_err(text)? {
-                    Following::Refused(refused) => return Ok(SearchIndexes::Refused(refused)),
+                    Following::Refused(refused) => {
+                        return Ok(SearchIndexes::Refused(refused.to_string()));
+                    }
                     Following::Unprepared(indexes) => indexes,
                     Following::Prepared => Vec::new(),
                 },
                 None => Vec::new(),
             };
+            if vectors.is_empty() {
+                let gained = gained::gained_dimensions(engine, env.vector_registry(), generation);
+                match gained.map_err(text)? {
+                    GainedDimensions::Known(_) => {}
+                    GainedDimensions::Unknown(indexes) => vectors = indexes,
+                    GainedDimensions::Refused(why) => return Ok(SearchIndexes::Refused(why)),
+                }
+            }
             let texts = match env.text_registry() {
                 Some(r) => r.unprepared(&mut moved).map_err(text)?,
                 None => Vec::new(),
@@ -379,6 +390,8 @@ impl Shared {
             // The view is not held through the wait below.
             drop(pin);
             let Some(at) = unprepared.iter().position(|u| !u.is_empty()) else {
+                #[cfg(any(test, feature = "test-hooks"))]
+                super::after_prepared();
                 return Ok(SearchIndexes::Prepared);
             };
             tracing::debug!(
@@ -512,39 +525,75 @@ impl Shared {
     /// certification the executor's. A set with a candidate changing what a
     /// type implies is coupled: one refusal withdraws them all, and the
     /// label lookup's parts of the change conclude in the same commit.
+    ///
+    /// The vector indexes the change gives a dimension take it in the same
+    /// commit. An index that came since they were waited for is waited for
+    /// too, before the change is put in force.
     fn conclude_certification(
         &self,
         generation: GenerationId,
         token: u64,
         labels: &[String],
-        refusals: Refusals,
+        mut refusals: Refusals,
     ) -> Result<Executed, String> {
-        let Refusals {
-            labels: mut refused,
-            cause,
-        } = refusals;
+        let coupled = is_coupled(self.env.engine(), labels, generation).map_err(text)?;
+        loop {
+            let concluded = self.try_conclude(generation, token, labels, coupled, &mut refusals)?;
+            if let Some(executed) = concluded {
+                return Ok(executed);
+            }
+            match self.await_search_prepared(generation)? {
+                SearchIndexes::Prepared => {}
+                SearchIndexes::Refused(why) => refusals = Refusals::by_index(labels, &why),
+                SearchIndexes::Closing => return Ok(Executed::Lost),
+            }
+        }
+    }
+
+    /// The attempts at the commit of [`Self::conclude_certification`]; `None`
+    /// when it is not known yet what the change gives some index.
+    fn try_conclude(
+        &self,
+        generation: GenerationId,
+        token: u64,
+        labels: &[String],
+        coupled: bool,
+        refusals: &mut Refusals,
+    ) -> Result<Option<Executed>, String> {
         let env = self.env.as_ref();
         let store = LocalIndexStore::new(env.engine());
         let page_bytes = self.config.read().maintenance_page_bytes;
-        let coupled = is_coupled(env.engine(), labels, generation).map_err(text)?;
-        if coupled && !refused.is_empty() {
-            withdraw_all(labels, &mut refused);
-        }
         for () in move_attempts() {
             let Some((mut record, version)) = store.load_certification(generation).map_err(text)?
             else {
-                return Ok(Executed::Outcome(IndexBuildOutcome::Cancelled));
+                return Ok(Some(Executed::Outcome(IndexBuildOutcome::Cancelled)));
             };
             if record.state != (BuildState::Running { executor: token }) {
-                return Ok(match terminal_outcome(&record.state) {
+                return Ok(Some(match terminal_outcome(&record.state) {
                     Some(outcome) => Executed::Outcome(outcome),
                     None => Executed::Lost,
-                });
+                }));
+            }
+            // Read after the record: an index whose stored vectors were
+            // surveyed since then moved it (`Shared::publish_surveyed`).
+            let mut taken = Vec::new();
+            if coupled && refusals.labels.is_empty() {
+                let gained =
+                    gained::gained_dimensions(env.engine(), env.vector_registry(), generation);
+                match gained.map_err(text)? {
+                    GainedDimensions::Known(indexes) => taken = indexes,
+                    GainedDimensions::Unknown(_) => return Ok(None),
+                    GainedDimensions::Refused(why) => *refusals = Refusals::by_index(labels, &why),
+                }
+            }
+            let refused = &mut refusals.labels;
+            if coupled && !refused.is_empty() {
+                withdraw_all(labels, refused);
             }
             let committed = {
                 let mut txn = begin_catalog_move(env);
                 let withdrawn =
-                    match stage_candidates(env.engine(), &mut txn, labels, generation, &refused) {
+                    match stage_candidates(env.engine(), &mut txn, labels, generation, refused) {
                         Err(e) if is_being_applied(&e) => continue,
                         staged => staged.map_err(text)?,
                     };
@@ -553,13 +602,21 @@ impl Shared {
                     // in force: none of them may be. Staged again, all
                     // withdrawn.
                     drop(txn);
-                    refused = withdrawn;
-                    withdraw_all(labels, &mut refused);
+                    *refused = withdrawn;
                     continue;
                 }
-                if coupled && withdrawn.is_empty() {
-                    stage_scope_changes(env.engine(), &mut txn, labels, generation)
-                        .map_err(text)?;
+                let gained = if withdrawn.is_empty() {
+                    if coupled {
+                        stage_scope_changes(env.engine(), &mut txn, labels, generation)
+                            .map_err(text)?;
+                    }
+                    gained::stage_gained(env.engine(), &mut txn, generation, &taken)
+                } else {
+                    gained::stage_none_gained(env.engine(), &mut txn, generation)
+                };
+                match gained {
+                    Err(e) if is_being_applied(&e) => continue,
+                    staged => staged.map_err(text)?,
                 }
                 stage_selection_conclusion(
                     env.engine(),
@@ -573,7 +630,10 @@ impl Shared {
                     page_bytes,
                 )
                 .map_err(text)?;
-                let (state, outcome) = ending(&withdrawn, cause);
+                if !withdrawn.is_empty() {
+                    taken.clear();
+                }
+                let (state, outcome) = ending(&withdrawn, refusals.cause);
                 record.state = state;
                 record.refused = withdrawn;
                 store
@@ -583,11 +643,16 @@ impl Shared {
             };
             match committed {
                 Ok(outcome) => {
+                    if let Some(registry) = env.vector_registry() {
+                        for (index, dimension) in taken.iter().filter_map(|t| t.taken()) {
+                            registry.take_dimension(index, dimension);
+                        }
+                    }
                     refresh_lookup(env, generation, page_bytes).map_err(text)?;
-                    return Ok(Executed::Outcome(outcome));
+                    return Ok(Some(Executed::Outcome(outcome)));
                 }
                 Err(e) if is_contention(&e) => continue,
-                Err(e) if cannot_move_here(&e) => return Ok(Executed::Lost),
+                Err(e) if cannot_move_here(&e) => return Ok(Some(Executed::Lost)),
                 Err(e) => return Err(e.to_string()),
             }
         }

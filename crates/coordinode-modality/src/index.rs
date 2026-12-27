@@ -36,8 +36,9 @@ use coordinode_core::index::derive::{
     EntryOwner, KeyTooLong, MAX_INDEX_KEY_LEN, effects_of, entry, tuples_within,
 };
 use coordinode_core::index::encoding::{
-    decode_entry, decode_entry_parts, encode_element, encode_tuple, encode_unique_claim_key,
-    entries_prefix, entry_value_prefix, generation_ranges,
+    decode_entry, decode_entry_parts, encode_element, encode_proposed_dimension_key, encode_tuple,
+    encode_unique_claim_key, encode_vector_dimension_key, entries_prefix, entry_value_prefix,
+    generation_ranges,
 };
 use coordinode_core::index::identity::IdentityAllocator;
 use coordinode_core::schema::label_id::LabelId;
@@ -1382,6 +1383,18 @@ fn decode_index_id(bytes: &[u8]) -> StoreResult<IndexId> {
     }
 }
 
+/// The dimension a vector index took, as [`LocalIndexStore::bound_dimension`]
+/// reads it. No vector has none, so a record of zero is refused as well.
+fn decode_dimension(bytes: &[u8]) -> StoreResult<u32> {
+    match <[u8; 4]>::try_from(bytes).map(u32::from_be_bytes) {
+        Ok(dimension) if dimension > 0 => Ok(dimension),
+        _ => Err(StoreError::Decode {
+            kind: "vector index dimension",
+            message: format!("{bytes:?} is no dimension"),
+        }),
+    }
+}
+
 /// What the first part of an exact read of an index found.
 pub enum ExactScanStep {
     /// The entries ran out within the part: the nodes holding the value.
@@ -1469,7 +1482,166 @@ fn take_exact_entries(
     Ok(false)
 }
 
+/// Whether `def` is a vector index declared without a dimension: it takes
+/// that of the first vector it accepts, kept beside its definition.
+pub fn takes_first_dimension(def: &IndexDescriptor) -> bool {
+    def.vector_config
+        .as_ref()
+        .is_some_and(|config| config.dimensions == 0)
+}
+
 impl LocalIndexStore<'_> {
+    /// The dimension the vector index `id`, declared without one
+    /// ([`takes_first_dimension`]), took, as the store has it now: `None`
+    /// while it took none. It belongs to the index, not to a generation: once
+    /// taken it stays through rebuilds and the removal of every vector.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, or a record that is no dimension.
+    pub fn bound_dimension(&self, id: IndexId) -> StoreResult<Option<u32>> {
+        self.engine
+            .get(Partition::Idx, &encode_vector_dimension_key(id.as_raw()))?
+            .map(|bytes| decode_dimension(&bytes))
+            .transpose()
+    }
+
+    /// Take `dimension` for the index `def`, read with its record at
+    /// `version`, with the first vector it accepts: in the unit of the
+    /// transaction's writes, and only while the index has taken none and its
+    /// definition stands as read ([`Transaction::settle_rule`]). A commit
+    /// that is refused, or withdrawn, takes nothing.
+    ///
+    /// # Errors
+    ///
+    /// The statement's budget refused the record.
+    pub fn settle_dimension_txn(
+        &self,
+        txn: &mut Transaction,
+        def: &IndexDefinition,
+        version: u64,
+        dimension: u32,
+    ) -> StoreResult<()> {
+        let rule = coordinode_storage::engine::transaction::SettledRule {
+            record: (
+                Partition::Idx,
+                encode_vector_dimension_key(def.id.as_raw()).to_vec(),
+            ),
+            value: dimension.to_be_bytes().to_vec(),
+            rests_on: vec![(Partition::Schema, def.schema_key(), version)],
+            scope: txn.label_schema_scope(&def.label),
+        };
+        txn.settle_rule(rule).map_err(StorageError::from)?;
+        Ok(())
+    }
+
+    /// The dimension of the first vector written that only the change
+    /// certified by `operation` brings the index `id`, with the version of
+    /// its record; `None` while none was.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::bound_dimension`].
+    pub fn proposed_dimension(
+        &self,
+        id: IndexId,
+        operation: GenerationId,
+    ) -> StoreResult<Option<(u32, u64)>> {
+        self.engine
+            .get_conditioned(
+                Partition::Idx,
+                &encode_proposed_dimension_key(id.as_raw(), operation),
+            )?
+            .map(|(bytes, version)| Ok((decode_dimension(&bytes)?, version)))
+            .transpose()
+    }
+
+    /// Record, as [`Self::settle_dimension_txn`] does, that the first vector
+    /// only the change certified by `operation` brings `def` has `dimension`:
+    /// only while the change is proposed, which `lookup`, the label lookup
+    /// with the version it was read at, says. The index takes nothing by it.
+    ///
+    /// # Errors
+    ///
+    /// The statement's budget refused the record.
+    pub fn settle_proposed_dimension_txn(
+        &self,
+        txn: &mut Transaction,
+        (def, version): (&IndexDefinition, u64),
+        (lookup, lookup_version): (&IndexDefinition, u64),
+        operation: GenerationId,
+        dimension: u32,
+    ) -> StoreResult<()> {
+        let rule = coordinode_storage::engine::transaction::SettledRule {
+            record: (
+                Partition::Idx,
+                encode_proposed_dimension_key(def.id.as_raw(), operation).to_vec(),
+            ),
+            value: dimension.to_be_bytes().to_vec(),
+            rests_on: vec![
+                (Partition::Schema, def.schema_key(), version),
+                (Partition::Schema, lookup.schema_key(), lookup_version),
+            ],
+            scope: txn.label_schema_scope(&def.label),
+        };
+        txn.settle_rule(rule).map_err(StorageError::from)?;
+        Ok(())
+    }
+
+    /// Remove what [`Self::proposed_dimension`] read, at `version` or absent,
+    /// in the catalog commit that ends the change: refused at the commit when
+    /// a first vector was written meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure.
+    pub fn end_proposed_dimension_txn(
+        &self,
+        txn: &mut Transaction,
+        id: IndexId,
+        operation: GenerationId,
+        version: Option<u64>,
+    ) -> StoreResult<()> {
+        let key = encode_proposed_dimension_key(id.as_raw(), operation);
+        match version {
+            Some(version) => {
+                txn.accept_condition_written_at(Partition::Idx, &key, version)?;
+                txn.delete(Partition::Idx, &key)?;
+            }
+            None => txn.expect_condition(Partition::Idx, &key, None)?,
+        }
+        Ok(())
+    }
+
+    /// Take `dimension` for the index `id` in the catalog commit of the
+    /// build that read every vector stored before it: refused at the commit
+    /// when a first vector took one meanwhile, and here when one stands that
+    /// is another.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure; [`StoreError::Invariant`] when the index took
+    /// another dimension already.
+    pub fn bind_dimension_txn(
+        &self,
+        txn: &mut Transaction,
+        id: IndexId,
+        dimension: u32,
+    ) -> StoreResult<()> {
+        match self.bound_dimension(id)? {
+            Some(bound) if bound == dimension => Ok(()),
+            Some(bound) => Err(StoreError::Invariant(format!(
+                "the vector index took dimension {bound}, its stored vectors have {dimension}"
+            ))),
+            None => {
+                let key = encode_vector_dimension_key(id.as_raw());
+                txn.expect_condition(Partition::Idx, &key, None)?;
+                txn.put(Partition::Idx, &key, &dimension.to_be_bytes())?;
+                Ok(())
+            }
+        }
+    }
+
     /// [`IndexStore::definition_versioned`] as a read at `snapshot` sees it:
     /// the definition of `id` visible there with the condition a write on
     /// it names, of one write. Work done at `snapshot` and bound to that
@@ -2336,6 +2508,14 @@ impl IndexStore for LocalIndexStore<'_> {
             use coordinode_core::index::encoding::{prefix_end, unique_claims_prefix};
             let prefix = unique_claims_prefix(def.id.as_raw());
             txn.remove_range(Partition::Idx, &prefix, &prefix_end(&prefix))?;
+        }
+        // So does the dimension it took. Removed as a range: a first vector
+        // binding it beside this commit rests on the definition deleted here,
+        // so whichever is admitted first, none outlives the index.
+        if takes_first_dimension(def) {
+            use coordinode_core::index::encoding::prefix_end;
+            let key = encode_vector_dimension_key(def.id.as_raw());
+            txn.remove_range(Partition::Idx, &key, &prefix_end(&key))?;
         }
         if let Some(name) = &def.name {
             let key = IndexDefinition::name_key_of(name);

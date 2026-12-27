@@ -218,6 +218,31 @@ fn generations_are_disjoint() {
     for (start, end) in generation_ranges(g) {
         assert!(!(start <= claim && claim < end));
     }
+    // Nor is the dimension a vector index took: a rebuild into another
+    // generation keeps it, whatever number the index shares with one. Its
+    // key is no claim on a value of any index either.
+    for raw in [0, 1, 5, u64::MAX] {
+        let dimension = encode_vector_dimension_key(raw);
+        for of in [0, 1, 5, u64::MAX] {
+            for (start, end) in generation_ranges(generation(of)) {
+                assert!(
+                    !(start.as_slice() <= dimension.as_slice()
+                        && dimension.as_slice() < end.as_slice()),
+                    "index {raw} in generation {of}"
+                );
+            }
+        }
+        assert!(!dimension.starts_with(&unique_claims_prefix(raw)));
+        // What a change being certified would bring is another record, of the
+        // index and that change alone, and goes with the index's own.
+        let proposed = encode_proposed_dimension_key(raw, generation(7));
+        assert!(proposed.starts_with(&dimension) && proposed.as_slice() != dimension.as_slice());
+        assert_ne!(proposed, encode_proposed_dimension_key(raw, generation(8)));
+    }
+    assert_ne!(
+        encode_vector_dimension_key(1),
+        encode_vector_dimension_key(2)
+    );
 }
 
 /// A label posting names its shard, label and node, decodes back to them in

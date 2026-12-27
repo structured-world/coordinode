@@ -19,6 +19,8 @@ pub(crate) struct TestEnv {
     pub(crate) oracle: Option<Arc<TimestampOracle>>,
     fields: parking_lot::Mutex<FieldInterner>,
     pub(crate) registry: IndexRegistry,
+    /// Its vector indexes, for a member that keeps any.
+    pub(crate) vectors: Option<crate::index::VectorIndexRegistry>,
     fault: parking_lot::Mutex<Option<Fault>>,
     hold: PageHold,
     after_catalog: parking_lot::Mutex<Option<AfterCatalog>>,
@@ -54,12 +56,23 @@ pub(crate) enum Fault {
     PanicOnPage,
     /// The member cannot commit catalog moves: it does not lead.
     NotLeader,
+    /// The catalog takes no move, for a reason another attempt would meet too.
+    CatalogRefuses,
 }
 
 impl TestEnv {
     /// A member over a new engine with an oracle, in a directory of its own.
-    #[allow(clippy::expect_used)]
     pub(crate) fn open() -> Arc<Self> {
+        Self::open_keeping(None)
+    }
+
+    /// [`Self::open`] for a member that keeps vector indexes.
+    pub(crate) fn open_with_vectors() -> Arc<Self> {
+        Self::open_keeping(Some(crate::index::VectorIndexRegistry::new()))
+    }
+
+    #[allow(clippy::expect_used)]
+    fn open_keeping(vectors: Option<crate::index::VectorIndexRegistry>) -> Arc<Self> {
         use coordinode_storage::engine::config::{
             Durability, EndpointConfig, Media, StorageConfig, Tier,
         };
@@ -85,6 +98,7 @@ impl TestEnv {
             oracle: Some(oracle),
             fields: parking_lot::Mutex::new(FieldInterner::new()),
             registry: IndexRegistry::new(),
+            vectors,
             fault: parking_lot::Mutex::new(None),
             hold: PageHold::default(),
             after_catalog: parking_lot::Mutex::new(None),
@@ -104,6 +118,7 @@ impl TestEnv {
             oracle,
             fields: parking_lot::Mutex::new(FieldInterner::new()),
             registry: IndexRegistry::new(),
+            vectors: None,
             fault: parking_lot::Mutex::new(None),
             hold: PageHold::default(),
             after_catalog: parking_lot::Mutex::new(None),
@@ -254,7 +269,7 @@ impl BuildEnvironment for TestEnv {
     }
 
     fn vector_registry(&self) -> Option<&crate::index::VectorIndexRegistry> {
-        None
+        self.vectors.as_ref()
     }
 
     // The injected fault is a panic: what the executor must survive.
@@ -281,6 +296,11 @@ impl BuildEnvironment for TestEnv {
     fn commit_catalog(&self, txn: &mut Transaction<'_>) -> Result<(), CommitError> {
         if matches!(*self.fault.lock(), Some(Fault::NotLeader)) {
             return Err(CommitError::NotLeader { leader_id: None });
+        }
+        if matches!(*self.fault.lock(), Some(Fault::CatalogRefuses)) {
+            return Err(CommitError::InvariantRefused {
+                reason: "the catalog takes nothing".into(),
+            });
         }
         commit(txn)?;
         self.catalog_commits

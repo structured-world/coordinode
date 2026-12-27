@@ -2366,11 +2366,437 @@ fn post_state_checks_survive_parking_and_are_taken_once() {
     txn.note_post_state_check(b"node:2");
     let mut txn = Transaction::resume(&engine, Some(&oracle), txn.into_state());
     txn.note_post_state_check(b"node:1");
-    let mut taken = txn.take_post_state_checks();
+    let mut taken = txn.take_post_state_checks().unwrap();
     taken.sort_unstable();
     taken.dedup();
     assert_eq!(taken, vec![b"node:1".to_vec(), b"node:2".to_vec()]);
-    assert!(txn.take_post_state_checks().is_empty());
+    assert!(txn.take_post_state_checks().unwrap().is_empty());
+}
+
+/// The record of the rule the tests below settle, and the one it rests on.
+const RULE: &[u8] = b"rule";
+const GROUND: &[u8] = b"ground";
+
+/// A transaction writing the node row `key` under the label `Doc`.
+fn under_doc<'a>(
+    engine: &'a StorageEngine,
+    oracle: &'a TimestampOracle,
+    key: &[u8],
+) -> Transaction<'a> {
+    let mut txn = mvcc_txn(engine, oracle);
+    txn.note_label_schema_read("Doc", 0);
+    txn.put(Partition::Node, key, b"v").expect("staged");
+    txn
+}
+
+/// The rule of `Doc` with `value`, resting on [`GROUND`] as it stands.
+fn rule_of_doc(engine: &StorageEngine, txn: &Transaction<'_>, value: &[u8]) -> SettledRule {
+    let ground = engine
+        .record_condition(Partition::Schema, GROUND)
+        .expect("read")
+        .expect("stored");
+    SettledRule {
+        record: (Partition::Idx, RULE.to_vec()),
+        value: value.to_vec(),
+        rests_on: vec![(Partition::Schema, GROUND.to_vec(), ground)],
+        scope: txn.label_schema_scope("Doc"),
+    }
+}
+
+/// The first of `scopes` whose rules changing leaves those of `Doc` standing:
+/// two scopes may share a slot, and a writer is then judged once more.
+fn elsewhere(
+    engine: &StorageEngine,
+    scopes: impl Iterator<Item = coordinode_core::txn::invariant::ClaimScope>,
+) -> coordinode_core::txn::invariant::ClaimScope {
+    let pending = engine.pending_commits();
+    let doc = coordinode_core::txn::invariant::ClaimScope::LabelSchema {
+        namespace: engine.namespace(),
+        label: "Doc".into(),
+    };
+    scopes
+        .into_iter()
+        .find(|scope| {
+            let under = pending.judging_rules();
+            pending.change_judging_rules(scope);
+            !pending.is_outdated(&crate::engine::pending::Judged {
+                under,
+                changed: &|versions| versions.changed_since(&doc, under),
+            })
+        })
+        .expect("one of many")
+}
+
+/// The nodes a transaction leaves are judged again when the rules of a label
+/// it writes under changed since it began, once and all of them, whether it
+/// read the label's schema or binds the label itself; rules changed for
+/// another label, or for the label of that name in another namespace, have
+/// it judged by nobody. What the judge refuses is the commit's answer, with
+/// nothing applied.
+#[test]
+fn a_commit_is_judged_again_only_by_rules_changed_where_it_writes() {
+    use coordinode_core::graph::node::{NodeId, encode_node_key};
+    use coordinode_core::schema::definition::encode_label_current_revision_key;
+    use coordinode_core::txn::invariant::ClaimScope;
+
+    let (engine, oracle, _d) = test_engine();
+    let wc = WriteConcern::default();
+    let ctx = CommitContext {
+        write_concern: &wc,
+        pipeline: None,
+        id_gen: None,
+    };
+    let pending = engine.pending_commits();
+    let namespace = engine.namespace();
+    let doc = ClaimScope::LabelSchema {
+        namespace,
+        label: "Doc".into(),
+    };
+    let other_label = elsewhere(
+        &engine,
+        (0..).map(|n| ClaimScope::LabelSchema {
+            namespace,
+            label: format!("Other{n}"),
+        }),
+    );
+    let other_namespace = elsewhere(
+        &engine,
+        (1..)
+            .map(crate::engine::scope::NamespaceId::from_raw)
+            .filter(|other| *other != namespace)
+            .map(|namespace| ClaimScope::LabelSchema {
+                namespace,
+                label: "Doc".into(),
+            }),
+    );
+    let row = |id| encode_node_key(1, NodeId::from_raw(id));
+
+    for (what, id, changed, judged) in [
+        ("another label", 1, &other_label, Vec::new()),
+        ("another namespace", 2, &other_namespace, Vec::new()),
+        ("its own label", 3, &doc, vec![vec![row(3)]]),
+    ] {
+        let mut txn = under_doc(&engine, &oracle, &row(id));
+        pending.change_judging_rules(changed);
+        let mut judgings = Vec::new();
+        txn.commit_judged(&ctx, &mut |_: &mut Transaction<'_>, keys| {
+            judgings.push(keys);
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(judgings, judged, "{what}");
+        assert!(
+            engine.get(Partition::Node, &row(id)).unwrap().is_some(),
+            "{what}"
+        );
+    }
+
+    // It binds the name itself and has read no schema of it.
+    let mut txn = mvcc_txn(&engine, &oracle);
+    let binding = encode_label_current_revision_key("Doc");
+    txn.put(Partition::Schema, &binding, b"new")
+        .expect("staged");
+    txn.put(Partition::Node, &row(4), b"v").expect("staged");
+    pending.change_judging_rules(&doc);
+    let refused = txn
+        .commit_judged(&ctx, &mut |_: &mut Transaction<'_>, _| {
+            Err(CommitError::InvariantRefused {
+                reason: "not under these rules".into(),
+            })
+        })
+        .expect_err("the judge refuses");
+    assert!(
+        matches!(&refused, CommitError::InvariantRefused { reason } if reason == "not under these rules"),
+        "{refused:?}"
+    );
+    assert_eq!(engine.get(Partition::Node, &row(4)).unwrap(), None);
+    assert_eq!(engine.get(Partition::Schema, &binding).unwrap(), None);
+}
+
+/// Rules changed while the judge looks at the nodes have them judged once
+/// more: nothing between a judging and the admission goes unseen.
+#[test]
+fn rules_changed_during_a_judging_have_it_repeated() {
+    let (engine, oracle, _d) = test_engine();
+    let wc = WriteConcern::default();
+    let ctx = CommitContext {
+        write_concern: &wc,
+        pipeline: None,
+        id_gen: None,
+    };
+    let mut txn = under_doc(&engine, &oracle, b"node:1");
+    let doc = txn.label_schema_scope("Doc");
+    engine.pending_commits().change_judging_rules(&doc);
+    let mut judgings = 0;
+    txn.commit_judged(&ctx, &mut |_: &mut Transaction<'_>, keys| {
+        assert_eq!(keys, [b"node:1".to_vec()]);
+        judgings += 1;
+        if judgings == 1 {
+            engine.pending_commits().change_judging_rules(&doc);
+        }
+        Ok(())
+    })
+    .expect("judged by the rules in force");
+    assert_eq!(judgings, 2);
+}
+
+/// Once rules changed, the check before the commit is given every node row
+/// the transaction leaves beside those recorded for it, each once: a version
+/// of a temporal node by its own key, and neither the other records kept
+/// with the versions nor a row it removes.
+#[test]
+fn changed_rules_add_every_row_left_to_those_recorded() {
+    use coordinode_core::graph::node::{NodeId, encode_node_key, encode_temporal_node_key};
+    let (engine, oracle, _d) = test_engine();
+    let node = encode_node_key(1, NodeId::from_raw(1));
+    let version = encode_temporal_node_key(1, NodeId::from_raw(2), 1000);
+    let recorded = encode_temporal_node_key(1, NodeId::from_raw(3), 1000);
+    let removed = encode_node_key(1, NodeId::from_raw(4));
+
+    let mut txn = under_doc(&engine, &oracle, &node);
+    txn.put(Partition::NodeHistory, &version, b"v")
+        .expect("staged");
+    txn.put(Partition::NodeHistory, b"timeline", b"v")
+        .expect("staged");
+    txn.delete(Partition::Node, &removed).expect("staged");
+    txn.note_post_state_check(&recorded);
+    txn.note_post_state_check(&node);
+    engine
+        .pending_commits()
+        .change_judging_rules(&txn.label_schema_scope("Doc"));
+    let mut expected = vec![node, version, recorded];
+    expected.sort_unstable();
+    assert_eq!(txn.take_post_state_checks().unwrap(), expected);
+    assert!(
+        txn.take_post_state_checks().unwrap().is_empty(),
+        "the rules stand since"
+    );
+}
+
+/// The keys a repeated judging looks at are paid for before they are copied:
+/// without room for them the judging is refused, the keys recorded stay for
+/// a later one, and what one judging held is given back to the next, however
+/// many there are.
+#[test]
+fn a_repeated_judging_is_paid_for_and_holds_what_one_does() {
+    use coordinode_core::budget::{BudgetStop, QueryBudget};
+    let (engine, oracle, _d) = test_engine();
+    let budget = Arc::new(QueryBudget::new(1 << 20));
+    let mut txn = mvcc_txn(&engine, &oracle);
+    txn.charge_writes_to(Some(Arc::clone(&budget)));
+    txn.note_label_schema_read("Doc", 0);
+    for id in 0..100 {
+        txn.put(Partition::Node, format!("node:{id:03}").as_bytes(), b"v")
+            .expect("staged");
+    }
+    txn.note_post_state_check(b"node:recorded");
+    let doc = txn.label_schema_scope("Doc");
+    let staged = budget.memory_used();
+
+    engine.pending_commits().change_judging_rules(&doc);
+    let mut rest = budget.empty_charge();
+    rest.grow(budget.memory_limit() - staged).expect("the rest");
+    assert!(matches!(
+        txn.take_post_state_checks(),
+        Err(BudgetStop::Memory { .. })
+    ));
+    drop(rest);
+    assert_eq!(budget.memory_used(), staged, "nothing kept by the refusal");
+
+    let keys = txn.take_post_state_checks().expect("there is room");
+    assert_eq!(keys.len(), 101);
+    assert!(keys.contains(&b"node:recorded".to_vec()));
+    let judged = budget.memory_used();
+    assert!(judged > staged, "the keys are paid for");
+    for _ in 0..10 {
+        engine.pending_commits().change_judging_rules(&doc);
+        assert_eq!(txn.take_post_state_checks().expect("room").len(), 100);
+        assert!(budget.memory_used() <= judged, "one judging's keys at most");
+    }
+    drop(txn);
+    assert_eq!(budget.memory_used(), staged, "given back with the attempt");
+}
+
+/// Of two transactions settling one rule the first to commit settles it: the
+/// other is judged again by what that one left and commits its own rows
+/// without a retry. The rule lands with the rows that settle it and is never
+/// written over. A transaction rolled back settles nothing.
+#[test]
+fn a_rule_is_settled_by_the_first_to_commit() {
+    let (engine, oracle, _d) = test_engine();
+    let wc = WriteConcern::default();
+    let ctx = CommitContext {
+        write_concern: &wc,
+        pipeline: None,
+        id_gen: None,
+    };
+    engine.put(Partition::Schema, GROUND, b"1").expect("ground");
+    let settling = |key: &[u8], value: &[u8]| {
+        let mut txn = under_doc(&engine, &oracle, key);
+        let rule = rule_of_doc(&engine, &txn, value);
+        txn.settle_rule(rule).expect("unmetered");
+        txn
+    };
+    let settled = || engine.get(Partition::Idx, RULE).unwrap();
+    let refuse_judging = |_: &mut Transaction<'_>, _: Vec<Vec<u8>>| -> Result<(), CommitError> {
+        panic!("its rules stand")
+    };
+
+    drop(settling(b"gone", b"0"));
+    assert_eq!(settled(), None);
+    let mut first = settling(b"node:1", b"1");
+    let mut second = settling(b"node:2", b"2");
+    first
+        .commit_judged(&ctx, &mut { refuse_judging })
+        .expect("nobody settled it");
+    assert_eq!(settled().as_deref(), Some(&b"1"[..]));
+
+    let mut judgings = 0;
+    second
+        .commit_judged(&ctx, &mut |_: &mut Transaction<'_>, _| {
+            judgings += 1;
+            assert_eq!(settled().as_deref(), Some(&b"1"[..]));
+            Ok(())
+        })
+        .expect("judged by the rule settled");
+    assert_eq!(judgings, 1);
+    assert_eq!(settled().as_deref(), Some(&b"1"[..]), "not written over");
+    assert!(engine.get(Partition::Node, b"node:2").unwrap().is_some());
+}
+
+/// A rule rests on a record as it was read: that one written again before
+/// the commit, the transaction is judged again, and one nobody judges is
+/// refused as a conflict with nothing applied.
+#[test]
+fn a_rule_whose_ground_moved_is_judged_again() {
+    let (engine, oracle, _d) = test_engine();
+    let wc = WriteConcern::default();
+    let ctx = CommitContext {
+        write_concern: &wc,
+        pipeline: None,
+        id_gen: None,
+    };
+    for judged in [false, true] {
+        engine.put(Partition::Schema, GROUND, b"1").expect("ground");
+        let mut txn = under_doc(&engine, &oracle, b"node:1");
+        let rule = rule_of_doc(&engine, &txn, b"1");
+        txn.settle_rule(rule).expect("unmetered");
+        engine.put(Partition::Schema, GROUND, b"2").expect("moved");
+        if !judged {
+            let refused = txn.commit(&ctx).expect_err("nobody judges it");
+            assert!(matches!(refused, CommitError::Conflict(_)), "{refused:?}");
+            assert_eq!(engine.get(Partition::Node, b"node:1").unwrap(), None);
+            assert_eq!(engine.get(Partition::Idx, RULE).unwrap(), None);
+            continue;
+        }
+        let mut judgings = 0;
+        txn.commit_judged(&ctx, &mut |txn: &mut Transaction<'_>, _| {
+            judgings += 1;
+            let rule = rule_of_doc(&engine, txn, b"2");
+            txn.settle_rule(rule).map_err(CommitError::Budget)
+        })
+        .expect("judged by the ground as it stands");
+        assert_eq!(judgings, 1);
+        assert_eq!(
+            engine.get(Partition::Idx, RULE).unwrap().as_deref(),
+            Some(&b"2"[..])
+        );
+    }
+}
+
+/// A commit settling a rule another commit holds the record of waits for that
+/// one to end, whatever it does about overlaps of its own keys, and lands
+/// without a retry when the holder leaves nothing. It is let go by its
+/// command's cancellation, and by the overlap wait it was given, a wait of
+/// nothing among them; nothing of it is applied then.
+#[test]
+fn a_commit_waits_for_the_holder_of_its_rule_within_its_own_bounds() {
+    use crate::engine::pending::{AdmissionWait, EffectOwner, Footprint};
+    use coordinode_core::budget::{BudgetStop, CancelFlag, QueryBudget};
+
+    let (engine, oracle, _d) = test_engine();
+    let wc = WriteConcern::default();
+    engine.put(Partition::Schema, GROUND, b"1").expect("ground");
+    // Holds the record as a writer of it, or as one conditioned on it does.
+    let hold = |writes: bool| {
+        let record = vec![(engine.tree_id(Partition::Idx), RULE.to_vec())];
+        let (scope, guards) = if writes {
+            (record, Vec::new())
+        } else {
+            (Vec::new(), record)
+        };
+        engine
+            .pending_commits()
+            .admit(
+                || oracle.next().as_raw(),
+                scope,
+                guards,
+                (EffectOwner::Shared, Footprint::Unknown),
+                AdmissionWait::Refuse,
+                None,
+            )
+            .expect("nothing holds it")
+            .1
+    };
+    let commit = |key: &[u8], wait: Option<std::time::Duration>, budget: Option<QueryBudget>| {
+        let ctx = CommitContext {
+            write_concern: &wc,
+            pipeline: None,
+            id_gen: None,
+        };
+        let mut txn = under_doc(&engine, &oracle, key);
+        txn.charge_writes_to(budget.map(Arc::new));
+        if let Some(wait) = wait {
+            txn.wait_for_overlapping_commits(wait);
+        }
+        let rule = rule_of_doc(&engine, &txn, b"1");
+        txn.settle_rule(rule).expect("there is room");
+        txn.commit_judged(&ctx, &mut |_: &mut Transaction<'_>, _| Ok(()))
+            .map(|_| ())
+    };
+    let nothing_of = |key: &[u8]| {
+        assert_eq!(engine.get(Partition::Node, key).unwrap(), None);
+        assert_eq!(engine.get(Partition::Idx, RULE).unwrap(), None);
+    };
+
+    for writes in [true, false] {
+        let _holder = hold(writes);
+        for wait in [0, 50] {
+            let wait = std::time::Duration::from_millis(wait);
+            let refused = commit(b"bounded", Some(wait), None).expect_err("the holder stands");
+            assert!(matches!(refused, CommitError::Conflict(_)), "{refused:?}");
+            nothing_of(b"bounded");
+        }
+    }
+
+    let holder = hold(true);
+    let cancel = CancelFlag::new();
+    std::thread::scope(|s| {
+        let budget = QueryBudget::new(1 << 20).with_cancel(cancel.clone());
+        let waiter = s.spawn(|| commit(b"cancelled", None, Some(budget)));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!waiter.is_finished(), "the holder stands");
+        cancel.cancel();
+        let refused = waiter.join().expect("waiter").expect_err("cancelled");
+        assert!(
+            matches!(refused, CommitError::Budget(BudgetStop::Cancelled)),
+            "{refused:?}"
+        );
+    });
+    nothing_of(b"cancelled");
+
+    std::thread::scope(|s| {
+        let waiter = s.spawn(|| commit(b"landed", None, None));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!waiter.is_finished(), "the holder stands");
+        drop(holder);
+        waiter.join().expect("waiter").expect("nothing was settled");
+    });
+    assert!(engine.get(Partition::Node, b"landed").unwrap().is_some());
+    assert_eq!(
+        engine.get(Partition::Idx, RULE).unwrap().as_deref(),
+        Some(&b"1"[..])
+    );
 }
 
 #[test]

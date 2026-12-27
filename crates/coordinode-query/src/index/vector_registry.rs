@@ -6,12 +6,13 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use coordinode_cluster::VectorShardRouter;
 use coordinode_core::budget::Meter;
 use coordinode_core::graph::node::NodeId;
 use coordinode_core::graph::types::VectorMetric;
+use coordinode_core::schema::label_id::LabelId;
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_vector::VectorLoader;
 use coordinode_vector::health::{HealthSignal, IndexHealthState};
@@ -23,7 +24,7 @@ use coordinode_vector::storage::lsm_backed::LsmVectorTier;
 use coordinode_vector::storage::{VectorTierHandle, VectorTierStorage};
 
 use super::coverage::{IndexCoverage, IndexDelta};
-use super::definition::{GenerationId, IndexDefinition, OnlineDuringBuild};
+use super::definition::{GenerationId, IndexDefinition, IndexId, OnlineDuringBuild};
 
 mod selection;
 
@@ -149,6 +150,68 @@ struct Admission {
     /// The dimension its first vector fixed, looked for only while none is
     /// declared.
     established: Option<usize>,
+    /// The index, when its dimension is for the catalog to say and is not
+    /// known here to be taken.
+    settles: Option<IndexId>,
+}
+
+impl Layout {
+    /// Hold every graph to `dimension`. The members `leaving` go when theirs
+    /// is another, which is returned; a graph with others of it is no graph
+    /// of this index: `health` tells its readers so. One step under the
+    /// graphs' locks: a vector of the other dimension on its way in is either
+    /// there to go or refused.
+    fn hold_to(&self, dimension: usize, leaving: &[u64], health: &HealthSignal) -> Option<usize> {
+        let held = match self {
+            Self::Partitioned(layout) => layout.hold_to(dimension, leaving),
+            Self::Whole(graph) => {
+                let mut graph = graph.write().unwrap_or_else(PoisonError::into_inner);
+                hold_graph_to(&mut graph, dimension, leaving)
+            }
+        };
+        held.unwrap_or_else(|error| {
+            health.mark_offline(error.to_string());
+            None
+        })
+    }
+
+    /// Let go of the dimension of vectors that all left again, unless the
+    /// index has it for good: those of a change that did not come into force
+    /// say nothing of the ones to come.
+    fn let_go_of_dimension(&self) {
+        match self {
+            Self::Partitioned(layout) => layout.let_go_of_dimension(),
+            Self::Whole(graph) => {
+                let mut graph = graph.write().unwrap_or_else(PoisonError::into_inner);
+                empty_afresh(&mut graph);
+            }
+        }
+    }
+}
+
+/// Hold `graph` to `dimension`, without the members `leaving` when theirs is
+/// another, which is returned.
+fn hold_graph_to(
+    graph: &mut HnswIndex,
+    dimension: usize,
+    leaving: &[u64],
+) -> Result<Option<usize>, VectorDomainError> {
+    let other = graph.dimension().filter(|other| *other != dimension);
+    if other.is_some() {
+        for id in leaving {
+            graph.remove(*id);
+        }
+    }
+    graph.declare_dimension(Some(dimension))?;
+    Ok(other)
+}
+
+/// Have `graph` start afresh if its dimension is that of vectors that all left
+/// again and was never declared. Whether it has none now.
+fn empty_afresh(graph: &mut HnswIndex) -> bool {
+    graph.declared_dimension().is_none()
+        && graph.is_empty()
+        && graph.declare_dimension(None).is_ok()
 }
 
 impl Serving {
@@ -296,12 +359,16 @@ struct ShardedLayout {
     router: Arc<dyn VectorShardRouter>,
     /// The metric every partition evaluates.
     metric: VectorMetric,
-    /// The dimension every partition was declared with.
-    declared: Option<usize>,
-    /// The dimension the first batch admitted fixed for every partition, for
-    /// good, while none is declared. Here, not left to the graphs: two first
-    /// vectors going to different partitions would fix one each.
-    established: OnceLock<usize>,
+    /// Whether the index was declared with [`Self::dimension`].
+    declared: bool,
+    /// The one dimension of every partition, zero while there is none: the
+    /// declared one, the one the catalog binds the index to
+    /// ([`VectorIndexRegistry::take_dimension`]) or, while there is neither,
+    /// that of the first batch admitted. Here, not left to the graphs: two
+    /// first vectors going to different partitions would fix one each. One
+    /// cell for all three, so whichever comes first, the others are held to
+    /// it. Changed only while no partition has a vector, every one locked.
+    dimension: AtomicUsize,
 }
 
 impl ShardedLayout {
@@ -309,25 +376,86 @@ impl ShardedLayout {
     /// goes to. The first batch to pass fixes the dimension, if none is
     /// declared.
     fn admit(&self, items: &[(u64, Vec<f32>)]) -> Result<(), AdmissionError> {
-        let dimension = self.declared.or_else(|| self.established.get().copied());
+        let dimension = self.dimension();
         let vectors = items.iter().map(|(id, v)| (*id, v.as_slice()));
         admit_all(self.metric, dimension, vectors)?;
         let (None, Some((id, first))) = (dimension, items.first()) else {
             return Ok(());
         };
-        // Another first batch may have fixed it since it was looked for.
-        let established = *self.established.get_or_init(|| first.len());
-        if established != first.len() {
-            return Err(AdmissionError {
-                id: *id,
-                error: VectorDomainError::DimensionMismatch {
-                    left: first.len(),
-                    right: established,
-                },
-            });
-        }
-        Ok(())
+        // Another first batch, or the catalog, may have fixed it since it was
+        // looked for.
+        self.fix(first.len())
+            .map_err(|error| AdmissionError { id: *id, error })
     }
+
+    /// The dimension fixed, if one is.
+    fn dimension(&self) -> Option<usize> {
+        Some(self.dimension.load(Ordering::Acquire)).filter(|d| *d > 0)
+    }
+
+    /// Fix the dimension at `dimension`, unless another was fixed before.
+    fn fix(&self, dimension: usize) -> Result<(), VectorDomainError> {
+        match self
+            .dimension
+            .compare_exchange(0, dimension, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Err(fixed) if fixed != dimension => Err(VectorDomainError::DimensionMismatch {
+                left: dimension,
+                right: fixed,
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Every partition, locked against its writers.
+    fn locked(&self) -> Vec<std::sync::RwLockWriteGuard<'_, HnswIndex>> {
+        self.shards
+            .iter()
+            .map(|shard| shard.write().unwrap_or_else(PoisonError::into_inner))
+            .collect()
+    }
+
+    /// [`Layout::hold_to`], whatever was fixed by vectors that all left again.
+    /// Declared in each graph as well: a batch admitted before and not
+    /// inserted yet is refused there.
+    fn hold_to(
+        &self,
+        dimension: usize,
+        leaving: &[u64],
+    ) -> Result<Option<usize>, VectorDomainError> {
+        let mut graphs = self.locked();
+        let mut other = self.dimension().filter(|other| *other != dimension);
+        for graph in &mut graphs {
+            other = hold_graph_to(graph, dimension, leaving)?.or(other);
+        }
+        self.dimension.store(dimension, Ordering::Release);
+        Ok(other)
+    }
+
+    /// [`Layout::let_go_of_dimension`].
+    fn let_go_of_dimension(&self) {
+        let mut graphs = self.locked();
+        if graphs.iter_mut().all(|graph| empty_afresh(graph)) {
+            self.dimension.store(0, Ordering::Release);
+        }
+    }
+}
+
+/// What the catalog knows of the dimension of an index declared without one,
+/// which takes that of its first vector (`LocalIndexStore::bound_dimension`).
+/// Kept by the identity of the index, whichever generation is registered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CatalogDimension {
+    /// None that this member knows of: the catalog is asked.
+    Open,
+    /// The vectors stored before the index was created are being surveyed,
+    /// and the first of them has this one.
+    Surveyed(usize),
+    /// Their survey failed here without an outcome in the catalog, and is not
+    /// taken up again yet.
+    Unended,
+    /// The index took this one, for good.
+    Bound(usize),
 }
 
 /// The dimension `config` declares, if it declares one.
@@ -365,10 +493,38 @@ fn admit_all<'v>(
 /// is changed.
 pub(crate) struct CommittedVectors<'r> {
     registry: &'r VectorIndexRegistry,
-    /// The dimension of the first vector brought to each index that had none
-    /// yet, which the others of the commit are held to as well. Empty while
+    /// The first vector brought to each index that had no dimension yet, whose
+    /// dimension the others of the commit are held to as well. Empty while
     /// every index has its own.
-    first: Vec<(VectorIndexKey, usize)>,
+    first: Vec<FirstVector>,
+    /// Whether the commit takes a dimension not taken yet from the catalog
+    /// ([`Self::to_settle`]), not from what the graphs here reached.
+    settling: bool,
+}
+
+/// The first vector one commit brings to an index without a dimension.
+pub(crate) struct FirstVector {
+    /// The label and property of the index.
+    pub(crate) index: VectorIndexKey,
+    /// The dimension of the vector.
+    pub(crate) dimension: usize,
+    /// The index, when the catalog is to say whether the vector fits it.
+    settles: Option<IndexId>,
+    /// The first node to come into the index with this commit.
+    member: Option<NodeId>,
+    /// The first node a change of what a type implies would bring into it
+    /// once in force. Until then it fixes nothing.
+    gained: Option<GainedNode>,
+}
+
+/// A node only a change not in force brings to an index.
+pub(crate) struct GainedNode {
+    /// The node.
+    pub(crate) node: NodeId,
+    /// The label it would come to carry, which the index covers.
+    pub(crate) label: LabelId,
+    /// The labels its record stores.
+    pub(crate) stored: Vec<LabelId>,
 }
 
 impl<'r> CommittedVectors<'r> {
@@ -376,6 +532,18 @@ impl<'r> CommittedVectors<'r> {
         Self {
             registry,
             first: Vec::new(),
+            settling: false,
+        }
+    }
+
+    /// [`Self::new`] for a commit that settles with the catalog the dimension
+    /// of each index that has none known here. What the graph of such an
+    /// index holds decides nothing: it follows the commits, and a build may
+    /// be filling it with vectors that will refuse the index itself.
+    pub(crate) fn settling(registry: &'r VectorIndexRegistry) -> Self {
+        Self {
+            settling: true,
+            ..Self::new(registry)
         }
     }
 
@@ -417,17 +585,91 @@ impl<'r> CommittedVectors<'r> {
         let first = self
             .first
             .iter()
-            .find(|((l, p), _)| l == label && p == property)
-            .map(|(_, dimension)| *dimension);
+            .find(|first| first.index.0 == label && first.index.1 == property)
+            .map(|first| first.dimension);
+        let settles = index.settles.filter(|_| self.settling);
+        let established = index.established.filter(|_| settles.is_none());
         // Both: another commit may have fixed the index's since the first.
-        for dimension in [index.established, first].into_iter().flatten() {
+        for dimension in [established, first].into_iter().flatten() {
             of_dimension(dimension)?;
         }
-        if index.established.is_none() && first.is_none() {
-            let index = (label.to_string(), property.to_string());
-            self.first.push((index, vector.len()));
+        if established.is_none() && first.is_none() {
+            self.first.push(FirstVector {
+                index: (label.to_string(), property.to_string()),
+                dimension: vector.len(),
+                settles,
+                member: None,
+                gained: None,
+            });
         }
         Ok(())
+    }
+
+    /// Note that the vector just checked for the index of `(label, property)`
+    /// comes into it with this commit, of the node `node` names: read only
+    /// for the first one of an index whose dimension the catalog settles.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `node` returns.
+    pub(crate) fn brings_member<E>(
+        &mut self,
+        label: &str,
+        property: &str,
+        node: impl FnOnce() -> Result<NodeId, E>,
+    ) -> Result<(), E> {
+        if let Some(first) = self.first_to_settle(label, property)
+            && first.member.is_none()
+        {
+            first.member = Some(node()?);
+        }
+        Ok(())
+    }
+
+    /// [`Self::brings_member`] for a node a change not in force would bring
+    /// into the index.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `node` returns.
+    pub(crate) fn would_bring<E>(
+        &mut self,
+        label: &str,
+        property: &str,
+        node: impl FnOnce() -> Result<GainedNode, E>,
+    ) -> Result<(), E> {
+        if let Some(first) = self.first_to_settle(label, property)
+            && first.gained.is_none()
+        {
+            first.gained = Some(node()?);
+        }
+        Ok(())
+    }
+
+    fn first_to_settle(&mut self, label: &str, property: &str) -> Option<&mut FirstVector> {
+        self.first.iter_mut().find(|first| {
+            first.settles.is_some() && first.index.0 == label && first.index.1 == property
+        })
+    }
+
+    /// The indexes whose dimension this commit may fix, each with its first
+    /// vector and the node that has it.
+    pub(crate) fn to_settle(&self) -> impl Iterator<Item = (IndexId, &FirstVector, NodeId)> {
+        self.first
+            .iter()
+            .filter_map(|first| Some((first.settles?, first, first.member?)))
+    }
+
+    /// The indexes this commit brings a vector to only if a change comes into
+    /// force: one a member comes into as well is settled by that one, whose
+    /// dimension every vector of the commit has.
+    pub(crate) fn to_settle_if_in_force(
+        &self,
+    ) -> impl Iterator<Item = (IndexId, &FirstVector, &GainedNode)> {
+        self.first
+            .iter()
+            .filter(|first| first.member.is_none())
+            .filter_map(|first| Some((first.settles?, first, first.gained.as_ref()?)))
     }
 }
 
@@ -494,9 +736,14 @@ pub struct VectorIndexRegistry {
     /// Numbers each change of a record in [`Self::selections`], so a pass
     /// begun under one record never finishes under another.
     revisions: std::sync::atomic::AtomicU64,
-    /// Moves whenever a record in [`Self::selections`] changes.
+    /// Moves whenever a record in [`Self::selections`] changes, or one in
+    /// [`Self::dimensions`] that a commit may be waiting for.
     /// Shared with the builds the registry starts, which outlive its borrow.
     held_changes: Arc<crate::index::selection::HeldChanges>,
+    /// What the catalog said of each index declared without a dimension that
+    /// is followed ([`Self::follow_dimension`]). By identity, so nothing said
+    /// of an index removed since reaches the one in its place.
+    dimensions: RwLock<HashMap<IndexId, CatalogDimension>>,
 }
 
 /// The build owning one generation's index.
@@ -668,6 +915,7 @@ impl VectorIndexRegistry {
             selections: RwLock::new(HashMap::new()),
             revisions: std::sync::atomic::AtomicU64::new(0),
             held_changes: Default::default(),
+            dimensions: Default::default(),
         }
     }
 
@@ -694,6 +942,7 @@ impl VectorIndexRegistry {
             selections: RwLock::new(HashMap::new()),
             revisions: std::sync::atomic::AtomicU64::new(0),
             held_changes: Default::default(),
+            dimensions: Default::default(),
         }
     }
 
@@ -899,6 +1148,9 @@ impl VectorIndexRegistry {
     ) {
         let key = (def.label.clone(), def.property().to_string());
         self.forget_selection(&key);
+        if let Some((_, CatalogDimension::Bound(dimension))) = self.dimension_followed(&def) {
+            layout.hold_to(dimension, &[], &health);
+        }
         // The signal before the graph: whoever goes straight for a graph a
         // build is about to fill finds it rebuilding.
         self.health
@@ -931,7 +1183,13 @@ impl VectorIndexRegistry {
                     .remove(&key);
             }
         }
-        definitions.insert(key, def);
+        let id = def.id;
+        if let Some(previous) = definitions.insert(key, def)
+            && previous.id != id
+            && self.forget_dimension(previous.id)
+        {
+            self.held_changes.changed();
+        }
     }
 
     /// [`Self::publish`] for a caller holding no lock.
@@ -1096,8 +1354,8 @@ impl VectorIndexRegistry {
             shards,
             router,
             metric,
-            declared,
-            established: OnceLock::new(),
+            declared: declared.is_some(),
+            dimension: AtomicUsize::new(declared.unwrap_or(0)),
         }));
         self.register_layout(def, layout, HealthSignal::new_ready());
     }
@@ -1248,20 +1506,71 @@ impl VectorIndexRegistry {
             .definitions
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        self.forget_selection(&key);
+        let waited_for = self.remove(&mut definitions, &key);
+        drop(definitions);
+        if waited_for {
+            self.held_changes.changed();
+        }
+    }
+
+    /// [`Self::unregister`] the index `id`, whatever it is registered under:
+    /// one created since under the same label and property stays. Returns
+    /// whether it was registered.
+    pub fn unregister_index(&self, id: IndexId) -> bool {
+        let mut definitions = self
+            .definitions
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let key = definitions
+            .iter()
+            .find(|(_, def)| def.id == id)
+            .map(|(key, _)| key.clone());
+        let waited_for = match &key {
+            Some(key) => self.remove(&mut definitions, key),
+            // Followed, and its registration never came.
+            None => self.forget_dimension(id),
+        };
+        drop(definitions);
+        if waited_for {
+            self.held_changes.changed();
+        }
+        key.is_some()
+    }
+
+    /// Take the index under `key` out of every table, `definitions` being
+    /// write-locked by the caller. Returns whether a commit may be waiting
+    /// for its dimension, to be woken once the lock is let go.
+    fn remove(
+        &self,
+        definitions: &mut HashMap<VectorIndexKey, IndexDefinition>,
+        key: &VectorIndexKey,
+    ) -> bool {
+        self.forget_selection(key);
         self.indexes
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&key);
+            .remove(key);
         self.sharded
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&key);
+            .remove(key);
         self.health
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&key);
-        definitions.remove(&key);
+            .remove(key);
+        definitions
+            .remove(key)
+            .is_some_and(|def| self.forget_dimension(def.id))
+    }
+
+    /// Follow the dimension of the index `id` no more. Returns whether it was
+    /// followed.
+    fn forget_dimension(&self, id: IndexId) -> bool {
+        self.dimensions
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id)
+            .is_some()
     }
 
     /// Get a handle to the HNSW index for a (label, property) pair.
@@ -1730,45 +2039,201 @@ impl VectorIndexRegistry {
     /// them, for a write to be judged by and to go to whatever replaces the
     /// index meanwhile. `None` without an index.
     fn layout(&self, label: &str, property: &str) -> Option<Layout> {
-        let key = (label.to_string(), property.to_string());
+        self.layout_of(&(label.to_string(), property.to_string()))
+    }
+
+    /// [`Self::layout`] of the index registered under `key`.
+    fn layout_of(&self, key: &VectorIndexKey) -> Option<Layout> {
         // Held over the other table too: an index changing its layout is put
         // in one before it leaves the other, and would be missed in both.
         let sharded = self.sharded.read().unwrap_or_else(PoisonError::into_inner);
-        if let Some(layout) = sharded.get(&key) {
+        if let Some(layout) = sharded.get(key) {
             return Some(Layout::Partitioned(Arc::clone(layout)));
         }
         self.indexes
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&key)
+            .get(key)
             .map(|graph| Layout::Whole(Arc::clone(graph)))
     }
 
     /// What the index of `(label, property)` holds a vector to, of one
     /// registration. `None` without an index.
     fn admits(&self, label: &str, property: &str) -> Option<Admission> {
-        let layout = self.layout(label, property)?;
+        let key = (label.to_string(), property.to_string());
+        // The graphs with the identity they were registered under: what the
+        // catalog says of that index, never of one that took its place.
+        let (layout, catalog) = {
+            let definitions = self
+                .definitions
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            let def = definitions.get(&key)?;
+            (self.layout_of(&key)?, self.dimension_followed(def))
+        };
         #[cfg(test)]
         while_admitting();
-        match layout {
-            Layout::Partitioned(layout) => Some(Admission {
-                metric: layout.metric,
-                declared: layout.declared,
-                established: layout.established.get().copied(),
-            }),
+        let (metric, declared, established) = match layout {
+            Layout::Partitioned(layout) => {
+                let dimension = layout.dimension();
+                (
+                    layout.metric,
+                    dimension.filter(|_| layout.declared),
+                    dimension.filter(|_| !layout.declared),
+                )
+            }
             Layout::Whole(graph) => {
                 let graph = graph.read().ok()?;
-                let declared = graph.declared_dimension();
-                Some(Admission {
-                    metric: graph.config().metric,
-                    declared,
-                    established: match declared {
-                        Some(_) => None,
-                        None => graph.dimension(),
-                    },
+                (
+                    graph.config().metric,
+                    graph.declared_dimension(),
+                    graph.dimension(),
+                )
+            }
+        };
+        Some(match catalog {
+            // The graphs follow the commits: the catalog decides, whatever
+            // they reached.
+            Some((_, CatalogDimension::Bound(bound))) => Admission {
+                metric,
+                declared: Some(bound),
+                established: None,
+                settles: None,
+            },
+            followed => Admission {
+                metric,
+                declared,
+                established: established.filter(|_| declared.is_none()),
+                settles: followed.map(|(id, _)| id),
+            },
+        })
+    }
+
+    /// What is known here of the dimension of `def`, when this registry
+    /// follows it ([`Self::follow_dimension`]).
+    fn dimension_followed(&self, def: &IndexDefinition) -> Option<(IndexId, CatalogDimension)> {
+        if !coordinode_modality::takes_first_dimension(def) {
+            return None;
+        }
+        self.dimension_of(def.id).map(|known| (def.id, known))
+    }
+
+    /// Follow what the catalog says of the dimension of `def`, declared
+    /// without one, from before its registration to its removal: a commit
+    /// with a vector of it is judged by the catalog, not by what the graphs
+    /// here reached. An index that declares its dimension has nothing to
+    /// follow. A dimension taken stays; what an earlier survey met, or that it
+    /// did not end, is forgotten: another one begins.
+    pub fn follow_dimension(&self, def: &IndexDefinition) {
+        if coordinode_modality::takes_first_dimension(def) {
+            self.dimensions
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(def.id)
+                .and_modify(|known| {
+                    if !matches!(known, CatalogDimension::Bound(_)) {
+                        *known = CatalogDimension::Open;
+                    }
                 })
+                .or_insert(CatalogDimension::Open);
+        }
+    }
+
+    /// What is known here of the dimension of the index `id`; `None` when it
+    /// is not followed.
+    pub(crate) fn dimension_of(&self, id: IndexId) -> Option<CatalogDimension> {
+        self.dimensions
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .copied()
+    }
+
+    /// Tell the commits waiting for the survey `generation` that its executor
+    /// here failed without an outcome. Nothing for a generation not
+    /// registered, or of an index whose dimension is taken.
+    pub(crate) fn survey_unended(&self, generation: GenerationId) {
+        let index = self
+            .definitions
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .find(|def| def.generation == generation)
+            .map(|def| def.id);
+        let Some(index) = index else {
+            return;
+        };
+        {
+            let mut dimensions = self
+                .dimensions
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            match dimensions.get_mut(&index) {
+                None | Some(CatalogDimension::Bound(_)) => return,
+                Some(known) => *known = CatalogDimension::Unended,
             }
         }
+        self.held_changes.changed();
+    }
+
+    /// Tell the commits waiting for it that the first vector stored before
+    /// the index `id` has `dimension`: one of the same need not wait for the
+    /// rest.
+    pub(crate) fn survey_met(&self, id: IndexId, dimension: usize) {
+        {
+            let mut dimensions = self
+                .dimensions
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            match dimensions.get_mut(&id) {
+                Some(known @ CatalogDimension::Open) => {
+                    *known = CatalogDimension::Surveyed(dimension);
+                }
+                _ => return,
+            }
+        }
+        self.held_changes.changed();
+    }
+
+    /// Hold the index `id` to the `dimension` its catalog record names, the
+    /// registered graphs and every later registration of it. For an index not
+    /// followed here nothing: neither one removed since nor one that took its
+    /// place under its label and property is touched.
+    pub fn take_dimension(&self, id: IndexId, dimension: usize) {
+        let registered = {
+            // Held from the record to the lookup: a registration either is
+            // found here or finds the record (`publish`).
+            let definitions = self
+                .definitions
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            {
+                let mut dimensions = self
+                    .dimensions
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
+                match dimensions.get_mut(&id) {
+                    None | Some(CatalogDimension::Bound(_)) => return,
+                    Some(known) => *known = CatalogDimension::Bound(dimension),
+                }
+            }
+            definitions
+                .iter()
+                .find(|(_, def)| def.id == id)
+                .and_then(|(key, _)| {
+                    let health = self
+                        .health
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get(key)
+                        .cloned();
+                    Some((key.clone(), self.layout_of(key)?, health?))
+                })
+        };
+        if let Some((key, layout, health)) = registered {
+            self.hold_layout_to(&key, &layout, dimension, &health);
+        }
+        self.held_changes.changed();
     }
 
     /// Insert a vector into all applicable HNSW indexes for a node.

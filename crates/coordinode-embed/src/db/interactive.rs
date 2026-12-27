@@ -1327,8 +1327,19 @@ impl Database {
         };
         let rows_stay = txn.has_landed_rows();
         let defines = txn.has_schema_changes();
-        let outcome = txn.commit(&commit_ctx).map_err(|e| {
-            let refused = self.commit_error(id, e);
+        let committed = coordinode_query::executor::runner::commit_checked_post_state(
+            &mut txn,
+            &commit_ctx,
+            &self.engine,
+            &fields,
+            Some(&self.vector_index_registry),
+        );
+        let refused = match committed {
+            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Err(e)) => Err(self.commit_error(id, e)),
+            Err(refused) => Err(refused.into()),
+        };
+        let outcome = refused.map_err(|refused: DatabaseError| {
             if rows_stay {
                 refused.with_landed_rows()
             } else {

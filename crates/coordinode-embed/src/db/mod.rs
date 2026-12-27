@@ -2146,37 +2146,57 @@ impl Database {
             shard_id,
             &hnsw_defs,
             PopulateMode::Blocking,
-        );
+        )?;
         Ok(registry)
     }
 
-    /// Discover vector index definitions that were replicated into the
-    /// Schema partition after this Database opened (a follower applying
-    /// a leader's CREATE VECTOR INDEX) and bring them live: register in
-    /// the in-memory registry and rebuild the local HNSW from stored
-    /// nodes. Returns the number of indexes brought up. Cluster
-    /// deployments call this alongside [`Self::refresh_btree_indexes`]
-    /// whenever the applied index advances.
+    /// Bring this member's vector indexes in line with the definitions the
+    /// Schema partition holds: register and rebuild from stored nodes each
+    /// one replicated after the database opened (a follower applying a
+    /// leader's CREATE VECTOR INDEX), and drop each one whose definition is
+    /// gone, stopping its build. Returns how many it registered or dropped.
+    /// Cluster deployments call this alongside
+    /// [`Self::refresh_btree_indexes`] whenever the applied index advances.
+    ///
+    /// # Errors
+    ///
+    /// The definitions, or the dimension an index took, could not be read.
     pub fn refresh_vector_indexes(&self) -> Result<usize, DatabaseError> {
         use coordinode_query::index::IndexType;
-        let defs = coordinode_query::index::ops::list_index_definitions(&self.engine)?;
-        let new_defs: Vec<_> = defs
+        // The registered ones first: an index is registered after its
+        // definition is stored, so one missing from the catalog read below
+        // was dropped, not created since.
+        let registered = self.vector_index_registry.all_definitions();
+        let stored: Vec<_> = coordinode_query::index::ops::list_index_definitions(&self.engine)?
             .into_iter()
             .filter(|d| d.index_type == IndexType::Hnsw && d.vector_config.is_some())
-            .filter(|d| !self.vector_index_registry.has_index(&d.label, d.property()))
             .collect();
-        if new_defs.is_empty() {
-            return Ok(0);
+
+        let mut changed = 0usize;
+        for def in &registered {
+            if !stored.iter().any(|d| d.id == def.id) {
+                self.vector_index_registry.cancel_build(def.generation);
+                if self.vector_index_registry.unregister_index(def.id) {
+                    changed += 1;
+                }
+            }
         }
-        Self::register_and_populate_hnsw(
-            &self.vector_index_registry,
-            &self.fields.current()?,
-            &self.engine,
-            self.shard_id,
-            &new_defs,
-            PopulateMode::Background,
-        );
-        Ok(new_defs.len())
+        let new_defs: Vec<_> = stored
+            .into_iter()
+            .filter(|d| !registered.iter().any(|r| r.id == d.id))
+            .collect();
+        if !new_defs.is_empty() {
+            Self::register_and_populate_hnsw(
+                &self.vector_index_registry,
+                &self.fields.current()?,
+                &self.engine,
+                self.shard_id,
+                &new_defs,
+                PopulateMode::Background,
+            )?;
+            changed += new_defs.len();
+        }
+        Ok(changed)
     }
 
     /// Bring this member's text indexes in line with the definitions the
@@ -2227,6 +2247,10 @@ impl Database {
     /// all of them. A replica bringing up an index another member defined
     /// builds each one in the background, owned by the registry so a drop
     /// cancels it; the caller runs on the async runtime and must not block.
+    ///
+    /// # Errors
+    ///
+    /// The dimension an index took could not be read; none is registered.
     fn register_and_populate_hnsw(
         registry: &coordinode_query::index::VectorIndexRegistry,
         fields: &FieldInterner,
@@ -2234,7 +2258,14 @@ impl Database {
         shard_id: u16,
         hnsw_defs: &[coordinode_query::index::IndexDefinition],
         mode: PopulateMode,
-    ) {
+    ) -> Result<(), coordinode_modality::StoreError> {
+        // The dimension each one took is known before its graph takes a
+        // vector, and with none stored any more.
+        for def in hnsw_defs {
+            registry.follow_dimension(def);
+            coordinode_query::index::take_bound_dimension(engine, registry, def)?;
+        }
+
         // Resolve (label, property) to the ids the definition was published
         // with, build per-index tier handles, then register each HNSW with
         // its tier bound. A rebuild only resolves: it registers nothing, so
@@ -2258,8 +2289,26 @@ impl Database {
             if let Some(claim) = registry.register_for_build(def.clone(), tier) {
                 resolved.push((def, property_id, claim));
             }
+            coordinode_query::index::judge_by_registered(engine, &def.label);
         }
+        Self::populate_hnsw(registry, engine, shard_id, resolved, mode);
+        Ok(())
+    }
 
+    /// Fill the registered graphs `resolved` names, each with the field id
+    /// of its property and the claim that owns it. How each build ends is
+    /// told by the index's health.
+    fn populate_hnsw(
+        registry: &coordinode_query::index::VectorIndexRegistry,
+        engine: &Arc<StorageEngine>,
+        shard_id: u16,
+        resolved: Vec<(
+            &coordinode_query::index::IndexDefinition,
+            u32,
+            coordinode_query::index::BuildClaim,
+        )>,
+        mode: PopulateMode,
+    ) {
         let mut members = Vec::with_capacity(resolved.len());
         for (def, field_id, claim) in resolved {
             let (Some(hnsw), Some(health)) = (
@@ -3446,8 +3495,11 @@ impl Database {
     /// A key-shaped build is cancelled through its record, in the commit
     /// that also withdraws the index it was creating with the constraint
     /// that owns it, or keeps an index it was rebuilding, failed. It cannot
-    /// undo a publication that committed first. A vector build stops and is
-    /// joined: the index keeps what the build inserted (an insert is an
+    /// undo a publication that committed first. So is the build of a vector
+    /// index declared without a dimension until it has found out what the
+    /// stored vectors say of it; filling this member's graph goes on after
+    /// that and is not cancelled with it. Any other vector build stops and
+    /// is joined: the index keeps what the build inserted (an insert is an
     /// upsert, so a later build re-covers those nodes once) and the build
     /// writes nothing afterwards.
     ///
@@ -3461,14 +3513,9 @@ impl Database {
         &self,
         operation: coordinode_query::index::GenerationId,
     ) -> Result<bool, DatabaseError> {
-        if self
-            .index_builds
+        self.index_builds
             .cancel(operation)
-            .map_err(DatabaseError::Other)?
-        {
-            return Ok(true);
-        }
-        Ok(self.vector_index_registry.cancel_build(operation))
+            .map_err(DatabaseError::Other)
     }
 
     /// Every index build the catalog records or an executor of this process
@@ -5778,6 +5825,19 @@ impl Database {
         })
     }
 
+    /// Commit what `stage` stages to the catalog, as entries another member
+    /// proposed would leave it: nothing of this process is told but by their
+    /// application.
+    #[cfg(all(test, feature = "replication"))]
+    pub(crate) fn commit_catalog_unseen(
+        &self,
+        stage: impl FnOnce(
+            &mut coordinode_storage::engine::transaction::Transaction<'_>,
+        ) -> Result<(), coordinode_modality::StoreError>,
+    ) -> Result<(), DatabaseError> {
+        self.commit_catalog(stage)
+    }
+
     /// Get a shared reference to the storage engine.
     ///
     /// Used by services (e.g. BlobService) that need to share the same
@@ -5863,12 +5923,19 @@ impl Database {
     ///
     /// After creation, queries using `vector_similarity(n.prop, $q)` will
     /// use the HNSW index instead of brute-force distance computation.
-    /// Call `populate_vector_index` to backfill existing vectors.
+    /// The nodes already stored are indexed before this returns.
+    ///
+    /// A `config` with `dimensions: 0` declares none: the index takes the
+    /// dimension of the vectors already stored, or of the first one written
+    /// after it, and keeps it.
     ///
     /// # Errors
     ///
-    /// The label or property name could not be registered, or the
-    /// definition could not be published; the index is not created then.
+    /// The label or property name could not be registered, the definition
+    /// could not be published, or no dimension was declared and the stored
+    /// vectors have several; the index is not created then. A graph this
+    /// member could not fill for another reason (a zero vector under cosine)
+    /// is no error: the index stands and its health says why it is offline.
     pub fn create_vector_index(
         &mut self,
         name: impl Into<String>,
@@ -5876,7 +5943,6 @@ impl Database {
         property: impl Into<String>,
         config: coordinode_query::index::VectorIndexConfig,
     ) -> Result<(), DatabaseError> {
-        use coordinode_modality::{IndexStore as _, LocalIndexStore};
         let descriptor =
             coordinode_query::index::IndexDescriptor::hnsw(name, label, property, config);
 
@@ -5888,10 +5954,13 @@ impl Database {
             .map_err(ExecutionError::from)?;
         // Published in a catalog commit of its own, which gives the index
         // its identities and binds its name.
-        let store = LocalIndexStore::new(&self.engine);
         let mut published = None;
         self.commit_catalog(|txn| {
-            published = Some(store.publish_definition_txn(txn, descriptor)?);
+            published = Some(coordinode_query::index::publish_with_survey_txn(
+                &self.engine,
+                txn,
+                descriptor,
+            )?);
             Ok::<(), coordinode_modality::StoreError>(())
         })?;
         let def = published.ok_or_else(|| {
@@ -5902,10 +5971,33 @@ impl Database {
         // graph for query acceleration; IndexRegistry mirrors the definition so
         // advisors and planners can see all indexes (scalar + vector) through
         // a single source of truth.
-        let tier = self.vector_index_registry.tier_handle(ids[0], ids[1]);
-        self.vector_index_registry
-            .register_with_tier(def.clone(), tier);
-        self.index_registry.register_in_memory(def);
+        self.index_registry.register_in_memory(def.clone());
+        let registry = self.vector_index_registry.as_ref();
+        registry.follow_dimension(&def);
+        let claim = registry.register_for_build(def.clone(), registry.tier_handle(ids[0], ids[1]));
+        coordinode_query::index::judge_by_registered(&self.engine, &def.label);
+        // Declared without a dimension, the index has a recorded build, which
+        // fills the graph as it finds out what the stored vectors say of it.
+        let surveyed = coordinode_modality::takes_first_dimension(&def);
+        let claim = if surveyed {
+            self.index_builds
+                .submit_vector(&def, claim)
+                .map_err(DatabaseError::Other)?
+        } else {
+            claim
+        };
+        if let Some(claim) = claim {
+            Self::populate_hnsw(
+                registry,
+                &self.engine,
+                self.shard_id,
+                vec![(&def, ids[1], claim)],
+                PopulateMode::Blocking,
+            );
+        }
+        if surveyed {
+            self.build_outcome(&def)?;
+        }
         Ok(())
     }
 
@@ -6132,6 +6224,14 @@ impl Database {
     /// Get a reference to the vector index registry.
     pub fn vector_index_registry(&self) -> &coordinode_query::index::VectorIndexRegistry {
         &self.vector_index_registry
+    }
+
+    /// [`Self::vector_index_registry`] for a background thread that must not
+    /// keep it alive.
+    pub(crate) fn vector_index_registry_weak(
+        &self,
+    ) -> std::sync::Weak<coordinode_query::index::VectorIndexRegistry> {
+        Arc::downgrade(&self.vector_index_registry)
     }
 
     /// Create a full-text search index on a label's text property.
@@ -6451,6 +6551,9 @@ impl Database {
                 self.vector_index_registry
                     .unregister(&def.label, def.property());
             }
+            // The dimension the loaded vectors give those that took none,
+            // before a graph is filled with them.
+            self.index_builds.survey_restored_vectors()?;
             Self::register_and_populate_hnsw(
                 &self.vector_index_registry,
                 &fields,
@@ -6458,7 +6561,8 @@ impl Database {
                 self.shard_id,
                 &hnsw,
                 PopulateMode::Blocking,
-            );
+            )
+            .map_err(|e| format!("read the dimensions of the vector indexes: {e}"))?;
         }
 
         let text: Vec<_> = defs

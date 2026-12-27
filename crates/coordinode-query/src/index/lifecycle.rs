@@ -27,6 +27,7 @@ use coordinode_core::txn::proposal::{ProposalIdGenerator, ProposalPipeline};
 use coordinode_core::txn::timestamp::{Timestamp, TimestampOracle};
 use coordinode_modality::{
     BuildFailure, BuildState, IndexBuildRecord, IndexStore as _, LocalIndexStore, StoreError,
+    takes_first_dimension,
 };
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::transaction::{CommitError, Transaction};
@@ -200,6 +201,17 @@ enum Executed {
     Lost,
 }
 
+impl Executed {
+    /// How `work` ended, a panic of it being the failure of the build.
+    fn caught(work: impl FnOnce() -> Self) -> Self {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|panic| {
+            Self::Outcome(IndexBuildOutcome::Failed(BuildError::Other(panic_message(
+                &*panic,
+            ))))
+        })
+    }
+}
+
 /// How the final move of an executor's build went.
 enum Concluded {
     /// The move landed on this definition as it stood, its parts kept: the
@@ -263,6 +275,7 @@ mod certify;
 mod folding;
 pub(crate) use folding::wake_on_cancel;
 mod integrity;
+mod vector;
 pub use integrity::{CheckOutcome, CheckRequestError, CheckStatus};
 
 /// A step a test runs once a certification has proved its candidates and
@@ -283,6 +296,20 @@ fn after_proof() {
     }
 }
 
+/// The step a test runs once the search indexes are prepared for a change and
+/// before it is decided whether it comes into force, taken by the next one
+/// they are prepared for: the window a write of the facts in force lands in.
+#[cfg(any(test, feature = "test-hooks"))]
+pub static AFTER_PREPARED: parking_lot::Mutex<Option<ProofHook>> = parking_lot::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn after_prepared() {
+    let hook = AFTER_PREPARED.lock().take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// Set by a test to stop the next certification once it has proved its
 /// candidates, before it places or concludes anything, as a close there
 /// stops it: its record stays without an outcome for the next open to take.
@@ -295,6 +322,17 @@ pub static STOP_AFTER_PROOF: core::sync::atomic::AtomicBool =
 #[cfg(any(test, feature = "test-hooks"))]
 fn stops_after_proof() -> bool {
     STOP_AFTER_PROOF.swap(false, core::sync::atomic::Ordering::AcqRel)
+}
+
+/// While a test sets it, no thread can be started for a build, as in a
+/// process at its limit of them.
+#[cfg(any(test, feature = "test-hooks"))]
+pub static REFUSE_EXECUTORS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn refuses_executor() -> bool {
+    REFUSE_EXECUTORS.load(core::sync::atomic::Ordering::Acquire)
 }
 
 /// The step a test runs once a certification executor has ended its run,
@@ -857,6 +895,7 @@ impl IndexBuildService {
         self.spawn(generation, Slot::Running { local: false }, move |shared| {
             shared.execute(generation)
         })
+        .map(|_| ())
     }
 
     /// Run `build`, a build this member runs for itself, as the build of
@@ -878,17 +917,19 @@ impl IndexBuildService {
                 Err(e) => IndexBuildOutcome::Failed(e),
             })
         })
+        .map(|_| ())
     }
 
     /// Run `work` for the build of `generation` on a thread of its own,
     /// unless an executor of this process already has the build, and keep
     /// its outcome for the waiters. It is held as `running` meanwhile.
+    /// Returns whether `work` was taken; one that was not is dropped.
     fn spawn(
         &self,
         generation: GenerationId,
         running: Slot,
         work: impl FnOnce(&Arc<Shared>) -> Executed + Send + 'static,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if self
             .shared
             .stopping
@@ -896,37 +937,15 @@ impl IndexBuildService {
         {
             return Err("the index build service is shutting down".into());
         }
-        {
-            let mut slots = self.shared.slots.lock();
-            if matches!(slots.get(&generation), Some(Slot::Running { .. })) {
-                return Ok(());
-            }
-            slots.insert(generation, running);
+        if !self.shared.occupy(generation, running) {
+            return Ok(false);
         }
         let shared = Arc::clone(&self.shared);
-        let spawned = std::thread::Builder::new()
-            .name(format!("index-build-{}", generation.as_raw()))
-            .spawn(move || {
-                let executed =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&shared)))
-                        .unwrap_or_else(|panic| {
-                            Executed::Outcome(IndexBuildOutcome::Failed(BuildError::Other(
-                                panic_message(&*panic),
-                            )))
-                        });
-                let slot = match executed {
-                    Executed::Outcome(outcome) => Slot::Done(outcome),
-                    Executed::Lost => Slot::Lost,
-                };
-                shared.phases.lock().remove(&generation);
-                shared.covered.lock().remove(&generation);
-                shared.slots.lock().insert(generation, slot);
-                shared.finished.notify_all();
-            });
-        match spawned {
+        let started = start_executor(generation, move || shared.run_executor(generation, work));
+        match started {
             Ok(executor) => {
                 self.shared.keep_executor(executor);
-                Ok(())
+                Ok(true)
             }
             Err(e) => {
                 self.shared.slots.lock().remove(&generation);
@@ -1133,8 +1152,13 @@ impl IndexBuildService {
         let store = LocalIndexStore::new(env.engine());
         for () in move_attempts() {
             let Some((mut record, version)) = store.load_build(generation).map_err(text)? else {
-                // A number no build has may be a certification's.
-                return self.cancel_certification(generation);
+                // A number no build has may be a certification's, or that of
+                // a vector index declared with its dimension, whose graph
+                // this member builds with nothing recorded.
+                return Ok(self.cancel_certification(generation)?
+                    || env
+                        .vector_registry()
+                        .is_some_and(|registry| registry.cancel_build(generation)));
             };
             if record.state.is_terminal() {
                 return Ok(false);
@@ -1187,13 +1211,16 @@ impl IndexBuildService {
     }
 
     /// Take up every build the catalog records without an outcome, as after
-    /// a restart: each is submitted to an executor of this process. Returns
-    /// their generations.
+    /// a restart: each is submitted to an executor of this process. A vector
+    /// index whose stored vectors nothing says the dimension of gets a build
+    /// recorded for it first. Returns their generations.
     ///
     /// # Errors
     ///
-    /// The records could not be read, or an executor could not be started.
+    /// The records could not be read or written, or an executor could not be
+    /// started.
     pub fn resume(&self) -> Result<Vec<GenerationId>, String> {
+        self.record_missing_surveys()?;
         let store = LocalIndexStore::new(self.shared.env.engine());
         let mut resumed = Vec::new();
         for record in store.list_builds().map_err(text)? {
@@ -1420,7 +1447,7 @@ impl IndexBuildService {
         }
         let local = matches!(
             self.shared.slots.lock().get(&generation),
-            Some(Slot::Running { local: true })
+            Some(Slot::Running { local: true, .. })
         );
         Ok(local.then(Vec::new))
     }
@@ -1445,10 +1472,60 @@ struct Taken {
     repair: Option<DuplicateRepair>,
 }
 
+/// Start the thread that runs `executor` for the build of `generation`.
+fn start_executor(
+    generation: GenerationId,
+    executor: impl FnOnce() + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if refuses_executor() {
+        return Err(std::io::Error::other("no thread for a build under test"));
+    }
+    std::thread::Builder::new()
+        .name(format!("index-build-{}", generation.as_raw()))
+        .spawn(executor)
+}
+
 impl Shared {
+    /// Hold the build of `generation` as `running`, unless an executor of
+    /// this process has it. Returns whether it was taken.
+    fn occupy(&self, generation: GenerationId, running: Slot) -> bool {
+        let mut slots = self.slots.lock();
+        if matches!(slots.get(&generation), Some(Slot::Running { .. })) {
+            return false;
+        }
+        slots.insert(generation, running);
+        true
+    }
+
+    /// Run `work` for the build of `generation`, held by the caller
+    /// ([`Self::occupy`]), and keep its outcome for the waiters.
+    fn run_executor(
+        self: &Arc<Self>,
+        generation: GenerationId,
+        work: impl FnOnce(&Arc<Self>) -> Executed,
+    ) {
+        let slot = match Executed::caught(|| work(self)) {
+            Executed::Outcome(outcome) => Slot::Done(outcome),
+            Executed::Lost => Slot::Lost,
+        };
+        self.phases.lock().remove(&generation);
+        self.covered.lock().remove(&generation);
+        self.slots.lock().insert(generation, slot);
+        self.finished.notify_all();
+    }
+
     /// Take the build of `generation`, fill its generation and publish the
     /// outcome.
     fn execute(self: &Arc<Self>, generation: GenerationId) -> Executed {
+        match self.vector_to_survey(generation) {
+            Ok(Some(def)) => return self.execute_vector(&def, None),
+            Ok(None) => {}
+            Err(e) => {
+                self.tell_unended_survey(generation);
+                return Executed::Outcome(IndexBuildOutcome::Failed(BuildError::Other(text(e))));
+            }
+        }
         let _seat = self.seat(generation);
         // A seat granted because the service is stopping starts nothing:
         // the build stays as recorded for the next process.
@@ -2078,6 +2155,27 @@ fn settle_registry(
     on_failure: BuildFailure,
     reason: &str,
 ) -> Result<(), StoreError> {
+    if takes_first_dimension(&def) {
+        // Its health is the vector registry's; the other one only lists it.
+        if on_failure == BuildFailure::Withdraw {
+            env.registry().unregister(def.id);
+        }
+        if let Some(registry) = env.vector_registry() {
+            match on_failure {
+                BuildFailure::Withdraw => {
+                    registry.cancel_build(def.generation);
+                    registry.unregister_index(def.id);
+                }
+                BuildFailure::Keep => {
+                    if let Some(health) = registry.health_handle(&def.label, def.property()) {
+                        health.mark_offline(reason.to_string());
+                    }
+                }
+            }
+            registry.held_changes().changed();
+        }
+        return Ok(());
+    }
     match on_failure {
         BuildFailure::Withdraw => env.registry().unregister(def.id),
         BuildFailure::Keep => {

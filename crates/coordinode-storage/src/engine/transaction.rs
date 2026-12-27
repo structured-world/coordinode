@@ -453,6 +453,10 @@ fn admission_refusal_to_commit(refusal: crate::engine::pending::Refusal) -> Comm
             );
             CommitError::Backpressure
         }
+        // Both are met by the commit itself, which judges again or waits.
+        Refusal::RulesChanged | Refusal::RuleHeld => CommitError::Conflict(
+            "write conflict: the rules this transaction's writes were judged by changed".into(),
+        ),
     }
 }
 
@@ -474,6 +478,28 @@ struct Accepted {
     condition: usize,
     rebase: Option<ConditionRebase>,
 }
+
+/// A rule other writers are judged by that this attempt's writes settle for
+/// the first time ([`Transaction::settle_rule`]).
+#[derive(Debug, Clone)]
+pub struct SettledRule {
+    /// Where its record goes: `(partition, key)`, absent until it is settled.
+    pub record: (Partition, Vec<u8>),
+    /// What the record holds.
+    pub value: Vec<u8>,
+    /// The records that make it a rule, each as read: `(partition, key,
+    /// version)` ([`StorageEngine::record_condition`]).
+    pub rests_on: Vec<(Partition, Vec<u8>, u64)>,
+    /// Where the rule is in force: a writer under it is judged again once
+    /// this attempt is decided.
+    pub scope: coordinode_core::txn::invariant::ClaimScope,
+}
+
+/// Judges the records a transaction leaves at the node keys given, once more
+/// each time the rules it was judged by changed before its admission
+/// ([`Transaction::commit_judged`]).
+pub type Judge<'j, 'a> =
+    dyn FnMut(&mut Transaction<'a>, Vec<Vec<u8>>) -> Result<(), CommitError> + 'j;
 
 /// Who stated a version condition, which decides what a record whose commit
 /// is not known answers it.
@@ -632,6 +658,17 @@ pub struct Transaction<'a> {
     /// Node keys whose state as this attempt leaves them its writer checks
     /// before the commit ([`Self::note_post_state_check`]).
     post_state_checks: Vec<Vec<u8>>,
+    /// The rules this attempt's writes were judged by so far
+    /// ([`crate::engine::pending::PendingCommits::judging_rules`]): those in
+    /// force when it began, before it asked what any of its writes has to be
+    /// judged by, or a later judging's.
+    judged_under: u64,
+    /// The rules its writes settle for the writers after it, by its last
+    /// judging ([`Self::settle_rule`]).
+    settled_rules: Vec<SettledRule>,
+    /// What that judging holds of the statement's budget: the rules it
+    /// settled and the keys it was given ([`Self::take_post_state_checks`]).
+    judging_charge: Option<coordinode_core::budget::QueryCharge>,
     /// Commits even while storage sheds writes under pressure
     /// ([`Self::exempt_from_write_pressure`]).
     pressure_exempt: bool,
@@ -801,6 +838,8 @@ pub struct TransactionState {
     /// Parked: a node one statement wrote is checked as the last one leaves
     /// it.
     post_state_checks: Vec<Vec<u8>>,
+    /// Parked: the attempt began under them, whatever changed them since.
+    judged_under: u64,
     /// Parked: a statement whose writes were cut short by its budget leaves
     /// the attempt unable to commit, whatever statement asks.
     budget_refusal: Option<coordinode_core::budget::BudgetStop>,
@@ -1102,6 +1141,9 @@ impl<'a> Transaction<'a> {
             range_removals: Vec::new(),
             stamped: BTreeMap::new(),
             post_state_checks: Vec::new(),
+            judged_under: engine.pending_commits().judging_rules(),
+            settled_rules: Vec::new(),
+            judging_charge: None,
             pressure_exempt: false,
             overlap_wait: None,
             overlap_in_turn: false,
@@ -1411,6 +1453,7 @@ impl<'a> Transaction<'a> {
             range_removals: self.range_removals,
             stamped: self.stamped,
             post_state_checks: self.post_state_checks,
+            judged_under: self.judged_under,
             budget_refusal: self.budget_refusal,
             effects: self.effects,
             actor: self.actor,
@@ -1455,6 +1498,7 @@ impl<'a> Transaction<'a> {
             range_removals: std::mem::take(&mut self.range_removals),
             stamped: std::mem::take(&mut self.stamped),
             post_state_checks: std::mem::take(&mut self.post_state_checks),
+            judged_under: self.judged_under,
             budget_refusal: self.budget_refusal.take(),
             effects: std::mem::take(&mut self.effects),
             actor: self.actor.clone(),
@@ -1507,6 +1551,9 @@ impl<'a> Transaction<'a> {
             range_removals: state.range_removals,
             stamped: state.stamped,
             post_state_checks: state.post_state_checks,
+            judged_under: state.judged_under,
+            settled_rules: Vec::new(),
+            judging_charge: None,
             pressure_exempt: false,
             overlap_wait: None,
             overlap_in_turn: false,
@@ -1842,11 +1889,155 @@ impl<'a> Transaction<'a> {
         self.post_state_checks.push(key.to_vec());
     }
 
-    /// The node keys recorded by [`Self::note_post_state_check`], taken by
-    /// the check that runs once, right before the commit; a key appears as
-    /// often as it was recorded.
-    pub fn take_post_state_checks(&mut self) -> Vec<Vec<u8>> {
-        std::mem::take(&mut self.post_state_checks)
+    /// The node keys the check before the commit has to look at, taken by it:
+    /// those recorded by [`Self::note_post_state_check`], as often as each was
+    /// recorded. Once the rules in force where it writes changed since the
+    /// last taking, every node row this attempt leaves joins them, since a
+    /// rule the writer did not know of recorded nothing, and what the check
+    /// before settled ([`Self::settle_rule`]) is dropped. The keys joined are
+    /// paid for as one set until the next taking or the transaction's end;
+    /// the caller drops them before either.
+    ///
+    /// # Errors
+    ///
+    /// The budget's refusal of those keys: nothing was taken.
+    pub fn take_post_state_checks(
+        &mut self,
+    ) -> Result<Vec<Vec<u8>>, coordinode_core::budget::BudgetStop> {
+        // Read before anything is judged: rules changing meanwhile are met at
+        // the admission.
+        let rules = self.engine.pending_commits().judging_rules();
+        if self.is_outdated() {
+            // Freed before their charge is, and that before the next one.
+            self.settled_rules = Vec::new();
+            self.judging_charge = None;
+            self.note_written_node_rows()?;
+        }
+        self.judged_under = rules;
+        Ok(std::mem::take(&mut self.post_state_checks))
+    }
+
+    /// Whether the rules in force where this attempt writes changed since it
+    /// was judged.
+    fn is_outdated(&self) -> bool {
+        self.engine
+            .pending_commits()
+            .is_outdated(&crate::engine::pending::Judged {
+                under: self.judged_under,
+                changed: &|versions| self.rules_changed_where_written(versions),
+            })
+    }
+
+    /// Whether `versions` has the rules of a label this attempt writes nodes
+    /// under changed since it was judged. Every writer of a node reads the
+    /// schema of each label the node carries, implied ones included, or binds
+    /// the label's name itself: those labels alone are asked for.
+    fn rules_changed_where_written(&self, versions: &crate::engine::pending::RuleVersions) -> bool {
+        use coordinode_core::schema::definition::LABEL_CURRENT_REVISION_KEY_PREFIX as BINDING;
+        self.schema_reads
+            .claims()
+            .iter()
+            .any(|read| versions.changed_since(&read.scope, self.judged_under))
+            || self
+                .write_buffer
+                .range((Partition::Schema, BINDING.to_vec())..)
+                .map_while(|((part, key), _)| {
+                    key.strip_prefix(BINDING)
+                        .filter(|_| *part == Partition::Schema)
+                })
+                // A name that is no text binds no label a node can carry.
+                .filter_map(|name| core::str::from_utf8(name).ok())
+                .any(|name| {
+                    versions.changed_since(&self.label_schema_scope(name), self.judged_under)
+                })
+    }
+
+    /// The key of every node row this attempt leaves: a node's record or a
+    /// version of a temporal one; the timeline's own records are none. A key
+    /// changed by several deltas comes once for each.
+    fn written_node_rows(&self) -> impl Iterator<Item = &Vec<u8>> {
+        [Partition::Node, Partition::NodeHistory]
+            .into_iter()
+            .flat_map(move |part| {
+                self.write_buffer
+                    .range((part, Vec::new())..)
+                    .take_while(move |((p, _), _)| *p == part)
+                    .filter(move |((_, key), value)| {
+                        value.is_some() && Partition::of_node_row(key) == part
+                    })
+                    .map(|((_, key), _)| key)
+            })
+            .chain(self.merge_node_deltas.iter().map(|(key, _)| key))
+    }
+
+    /// Add every node row this attempt leaves to the keys recorded for the
+    /// check before the commit, each key once, paid for before it is copied.
+    fn note_written_node_rows(&mut self) -> Result<(), coordinode_core::budget::BudgetStop> {
+        let (rows, bytes) = self
+            .written_node_rows()
+            .fold((0, 0), |(rows, bytes), key| (rows + 1, bytes + key.len()));
+        // The vector grown to fit them is a new one beside the keys it takes
+        // over.
+        let slots = (self.post_state_checks.len() + rows) * core::mem::size_of::<Vec<u8>>();
+        self.charge_judging(slots + bytes)?;
+        let mut keys = std::mem::take(&mut self.post_state_checks);
+        keys.reserve_exact(rows);
+        keys.extend(self.written_node_rows().cloned());
+        keys.sort_unstable();
+        keys.dedup();
+        self.post_state_checks = keys;
+        Ok(())
+    }
+
+    /// Reserve `bytes` the judging of this attempt is about to hold, given
+    /// back when it is judged again or ends.
+    fn charge_judging(&mut self, bytes: usize) -> Result<(), coordinode_core::budget::BudgetStop> {
+        // The size of memory about to exist fits in u64.
+        let bytes = bytes as u64;
+        match (&mut self.judging_charge, &self.write_budget) {
+            (Some(charge), _) => charge.grow(bytes),
+            (None, Some(budget)) => {
+                self.judging_charge = Some(budget.hold_for_query(bytes)?);
+                Ok(())
+            }
+            (None, None) => Ok(()),
+        }
+    }
+
+    /// Settle with this commit a rule other writers are judged by: its record
+    /// is written in the same unit as the writes that settle it, while it is
+    /// still absent and what it rests on still stands as read. Of several
+    /// commits settling one rule each waits for the one ahead and is judged
+    /// again by what that one left. A judging that starts over drops what the
+    /// one before it settled.
+    ///
+    /// # Errors
+    ///
+    /// The budget's refusal: the rule is not settled, and the attempt must
+    /// not commit.
+    pub fn settle_rule(
+        &mut self,
+        rule: SettledRule,
+    ) -> Result<(), coordinode_core::budget::BudgetStop> {
+        if self
+            .settled_rules
+            .iter()
+            .any(|settled| settled.record == rule.record)
+        {
+            return Ok(());
+        }
+        // Its keys are named twice more at the admission, and a vector that
+        // doubles takes twice its slots.
+        let keys = rule.record.1.len()
+            + rule
+                .rests_on
+                .iter()
+                .map(|(_, key, _)| key.len())
+                .sum::<usize>()
+            + (1 + rule.rests_on.len()) * core::mem::size_of::<crate::engine::pending::TreeKey>();
+        self.charge_judging(2 * core::mem::size_of::<SettledRule>() + rule.value.len() + 3 * keys)?;
+        self.settled_rules.push(rule);
+        Ok(())
     }
 
     /// Record the labels node `key` (a version's included) stored before
@@ -3464,8 +3655,36 @@ impl<'a> Transaction<'a> {
     /// [`Deployment::view_receipt`](crate::engine::core::Deployment::view_receipt));
     /// one without a clock returns `None`.
     pub fn commit(&mut self, ctx: &CommitContext<'_>) -> Result<CommitOutcome, CommitError> {
+        self.commit_as(ctx, None)
+    }
+
+    /// [`Self::commit`] for an attempt whose nodes `judge` holds to the rules
+    /// in force ([`crate::engine::pending::PendingCommits::judging_rules`]).
+    /// When they changed since the attempt was judged, it judges every node the
+    /// attempt leaves ([`Self::take_post_state_checks`]) again before the attempt
+    /// is admitted, outside every lock and with nothing reserved, so it may
+    /// wait; what it refuses is the commit's refusal, with nothing applied.
+    /// Rules that stand cost one comparison at the admission, rules changed
+    /// elsewhere a look at which.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::commit`]; what `judge` answers.
+    pub fn commit_judged(
+        &mut self,
+        ctx: &CommitContext<'_>,
+        judge: &mut Judge<'_, 'a>,
+    ) -> Result<CommitOutcome, CommitError> {
+        self.commit_as(ctx, Some(judge))
+    }
+
+    fn commit_as(
+        &mut self,
+        ctx: &CommitContext<'_>,
+        judge: Option<&mut Judge<'_, 'a>>,
+    ) -> Result<CommitOutcome, CommitError> {
         let mut handed_over = false;
-        let outcome = self.commit_writes(ctx, &mut handed_over);
+        let outcome = self.commit_writes(ctx, judge, &mut handed_over);
         // The table trees follow the outcome while the set of them is still
         // held: a capture sees the catalog and the trees agree.
         #[cfg(feature = "columnar")]
@@ -3484,6 +3703,7 @@ impl<'a> Transaction<'a> {
     fn commit_writes(
         &mut self,
         ctx: &CommitContext<'_>,
+        mut judge: Option<&mut Judge<'_, 'a>>,
         handed_over: &mut bool,
     ) -> Result<CommitOutcome, CommitError> {
         #[cfg(feature = "stage-timing")]
@@ -3521,11 +3741,7 @@ impl<'a> Transaction<'a> {
         // this function had to reconstruct that the two belonged together.
         // The schemas the attempt read become conditions only now that it is
         // known to write: a write was validated under them, a read was not.
-        if self.stages_writes() {
-            for read in std::mem::take(&mut self.schema_reads).claims() {
-                self.claims.insert(read.clone());
-            }
-        }
+        self.claim_schema_reads();
         self.fold_node_deltas_into_writes()?;
         // The pairs whose kept counts this commit changes, claimed with the
         // rest so no other count of them is decided beside it.
@@ -3571,7 +3787,7 @@ impl<'a> Transaction<'a> {
         // A statement's commit waits no longer than the statement may.
         let stop = self.write_budget.clone();
         let stop = stop.as_deref();
-        let mut reservation = self.reserve_conditions(overlap_until, stop)?;
+        let pending = self.engine.pending_commits();
 
         // The scope this commit is about to write, registered together with
         // the timestamp it will land at and held until its writes are there.
@@ -3583,9 +3799,6 @@ impl<'a> Transaction<'a> {
         // the earlier, which is the lost update first-committer-wins exists to
         // prevent. Registering first is what leaves no interval in which a
         // writer sees neither the effect nor the obligation.
-        let scope = self.written_scope();
-        let guards = self.guarded_records(&scope);
-        let pending = self.engine.pending_commits();
         let wait = match overlap_until {
             Some(until) if self.overlap_in_turn => {
                 crate::engine::pending::AdmissionWait::InTurn(until)
@@ -3593,16 +3806,74 @@ impl<'a> Transaction<'a> {
             Some(until) => crate::engine::pending::AdmissionWait::Waiting(until),
             None => crate::engine::pending::AdmissionWait::Refuse,
         };
-        let footprint = self.footprint(&scope, has_merge_ops, counts.is_empty());
-        let admitted = pending.admit(
-            || oracle.next().as_raw(),
-            scope.clone(),
-            guards,
-            (self.effect_owner(), footprint),
-            wait,
-            stop,
-        );
-        let (commit_ts_raw, admission) = admitted.map_err(admission_refusal_to_commit)?;
+        let (mut reservation, scope, commit_ts_raw, admission) = loop {
+            // Rules changed since it was judged: the nodes it leaves are
+            // judged by those in force, before anything is reserved, since
+            // the judging may wait for what only another commit settles.
+            if let Some(judge) = judge.as_deref_mut()
+                && self.is_outdated()
+            {
+                let keys = self.take_post_state_checks().map_err(CommitError::Budget)?;
+                judge(self, keys)?;
+                self.claim_schema_reads();
+            }
+            let reservation = self.reserve_conditions(overlap_until, stop)?;
+            let scope = self.written_scope();
+            let guards = self.guarded_records(&scope);
+            let rules = self.settled_rule_keys();
+            let changed = |versions: &_| self.rules_changed_where_written(versions);
+            let effects = crate::engine::pending::CommitEffects {
+                owner: self.effect_owner(),
+                footprint: if self.settled_rules.is_empty() {
+                    self.footprint(&scope, has_merge_ops, counts.is_empty())
+                } else {
+                    crate::engine::pending::Footprint::Unknown
+                },
+                judged: judge.is_some().then_some(crate::engine::pending::Judged {
+                    under: self.judged_under,
+                    changed: &changed,
+                }),
+                rules: rules.clone(),
+                changes: self
+                    .settled_rules
+                    .iter()
+                    .map(|rule| rule.scope.clone())
+                    .collect(),
+            };
+            match pending.admit(
+                || oracle.next().as_raw(),
+                scope.clone(),
+                guards,
+                effects,
+                wait,
+                stop,
+            ) {
+                // A rule settled otherwise since it was judged, or whose
+                // ground moved: withdrawn, this attempt changed the rules
+                // where it writes and is judged by them as they stand now.
+                Ok((_, admission)) if !self.settled_rules_stand()? => {
+                    drop(admission);
+                    if judge.is_none() {
+                        return Err(admission_refusal_to_commit(
+                            crate::engine::pending::Refusal::RulesChanged,
+                        ));
+                    }
+                }
+                Ok((commit_ts, admission)) => break (reservation, scope, commit_ts, admission),
+                Err(crate::engine::pending::Refusal::RulesChanged) => {}
+                // Another commit holds a record of a rule this one settles:
+                // once it ended, this one goes on by what it left. The
+                // conditions are let go meanwhile, so a catalog change that
+                // conflicts with them is not kept waiting too.
+                Err(crate::engine::pending::Refusal::RuleHeld) => {
+                    drop(reservation);
+                    pending
+                        .await_rules(&rules, wait, stop)
+                        .map_err(admission_refusal_to_commit)?;
+                }
+                Err(refusal) => return Err(admission_refusal_to_commit(refusal)),
+            }
+        };
         let commit_ts = Timestamp::from_raw(commit_ts_raw);
 
         // The count changes, taken against the pairs as they stand now that
@@ -3663,8 +3934,13 @@ impl<'a> Transaction<'a> {
         self.check_written_scope(scope)?;
 
         // Take the buffered point writes; the commit below applies and
-        // replicates them.
-        let wb = std::mem::take(&mut self.write_buffer);
+        // replicates them. The rules this attempt settles go with them only
+        // here, so an attempt refused above has staged none; `settle_rule`
+        // paid for them.
+        let mut wb = std::mem::take(&mut self.write_buffer);
+        for rule in std::mem::take(&mut self.settled_rules) {
+            wb.insert(rule.record, Some(rule.value));
+        }
 
         // A write concern the group cannot honour is refused before anything is
         // written; the member count is checked at the pipeline, which knows it.
@@ -3802,6 +4078,48 @@ impl<'a> Transaction<'a> {
             commit_ts: Some(commit_ts),
             applied_index,
         })
+    }
+
+    /// Make the schemas read so far conditions of the commit, if it writes.
+    /// The reads stay named: they are where this attempt writes nodes
+    /// ([`Self::rules_changed_where_written`]).
+    fn claim_schema_reads(&mut self) {
+        if self.stages_writes() {
+            for read in self.schema_reads.claims() {
+                self.claims.insert(read.clone());
+            }
+        }
+    }
+
+    /// The records of the rules this attempt settles.
+    fn settled_rule_keys(&self) -> crate::engine::pending::RuleKeys {
+        let mut keys = crate::engine::pending::RuleKeys::default();
+        for rule in &self.settled_rules {
+            let (part, key) = &rule.record;
+            keys.written.push((self.tree_of(*part), key.clone()));
+            for (part, key, _) in &rule.rests_on {
+                keys.rests_on.push((self.tree_of(*part), key.clone()));
+            }
+        }
+        keys
+    }
+
+    /// Whether every rule this attempt settles is still unsettled and rests
+    /// on what it was judged to. Asked under the admission holding their
+    /// records, so the answer stands until the writes land.
+    fn settled_rules_stand(&self) -> Result<bool, CommitError> {
+        for rule in &self.settled_rules {
+            let (part, key) = &rule.record;
+            if self.engine.record_condition(*part, key)?.is_some() {
+                return Ok(false);
+            }
+            for (on, on_key, version) in &rule.rests_on {
+                if self.engine.record_condition(*on, on_key)? != Some(*version) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Refuse an attempt that no state of the store would let commit.

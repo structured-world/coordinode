@@ -53,7 +53,7 @@ DROP VECTOR INDEX product_embedding
 | `m` | 16 | Bi-directional links per HNSW node |
 | `ef_construction` | 200 | Dynamic list size during build |
 | `metric` | `"cosine"` | Distance metric: `cosine`, `euclidean`, `dot` |
-| `dimensions` | — | Vector dimensionality: every vector the index takes has it. Without it, the first vector indexed fixes it, and a transaction bringing the first ones is refused when they differ |
+| `dimensions` | none | Vector dimensionality: every vector the index takes has it. Without it, the vectors already stored fix it, or, over none, the first commit that brings one (see [An index without declared dimensions](#an-index-without-declared-dimensions)) |
 | `quantization` | `"none"` | In-RAM codec: `none`, `sq8`, `rabitq`, `rabitq-2bit`, `rabitq-3bit`, `rabitq-4bit` |
 | `ef_search` | 200 | Dynamic candidate-list size during search. Raise for higher recall (especially with low-bit quantization or sparsely connected data) at a latency cost |
 | `rerank_candidates` | 100 | Approximate candidates re-scored exactly (binary64 over the stored values) before returning the top-k |
@@ -62,9 +62,11 @@ DROP VECTOR INDEX product_embedding
 #### Online-during-build policy
 
 `CREATE VECTOR INDEX` returns immediately after persisting the definition;
-the HNSW graph is populated by a background backfill thread. Writes are never
-paused while it runs, and every vector written during the backfill ends up in
-the index, including writes replicated from another member. Each member of a
+the HNSW graph is populated by a background backfill thread. Writes do not
+wait for the graph, and every vector written during the backfill ends up in
+the index, including writes replicated from another member. Only for an index
+declared without `dimensions` may a write wait, until the stored vectors have
+been read (see [below](#an-index-without-declared-dimensions)). Each member of a
 cluster builds its own copy of the graph in the background once the
 definition reaches it. Queries that arrive before the backfill finishes are
 governed by `online_during_build`:
@@ -121,6 +123,44 @@ vector parameter that is empty or has a NaN or infinite component is refused
 as the statement starts (`VECTOR_DOMAIN`). Search results are scored
 exactly, by the same evaluation as the
 [vector functions](./functions.md#vector-functions).
+
+#### An index without declared dimensions
+
+An index created without `dimensions` takes one dimension, once, and keeps it:
+
+- **Vectors already stored.** The build that `CREATE` starts reads them and
+  fixes their dimension. If they have more than one, the new index is
+  withdrawn: its build ends `FAILED` naming the dimensions, and its name is
+  free again.
+- **None stored.** The index stays free until the first commit that brings it a
+  vector. That commit fixes the dimension together with its data, before any
+  member's graph holds the vector. A transaction whose first vectors differ is
+  refused, and of concurrent commits with different dimensions one lands and
+  the others are refused with `VECTOR_REFUSED`. A commit that is rolled back or
+  refused fixes nothing.
+
+Until the stored vectors have been read, a commit bringing the index a vector
+may wait for the outcome, within its own deadline and cancellation; it does not
+wait for the graph. If that build fails without being able to record an
+outcome, the commit is refused with the operation's number instead of waiting;
+the build is taken up again at the next start or change of leader. The build is
+listed by `db.indexBuilds()` and can be
+[awaited or cancelled](./reference.md#create-index--drop-index-) until its outcome.
+Cancelling it withdraws the new index.
+
+The dimension belongs to the index, not to the vectors it holds: it stays after
+the last vector is deleted, and through a restart and a rebuild of the graph.
+Only `DROP VECTOR INDEX` lets it go; an index created afterwards is free. A
+change of `IMPLIES` that brings a free index its first vectors fixes the
+dimension when it comes into force, and is refused if they differ from each
+other or from the dimension taken meanwhile.
+
+Withdrawal is about the declaration, the same on every member. A graph one
+member could not fill for another reason, a stored zero vector under `cosine`
+or a read that failed, leaves the index in place and its health `Failed` with
+the reason, as described above. Declare `dimensions` when the model that makes
+the vectors is known: no write then waits, and vectors of another dimension
+stored before the index do not withdraw it.
 
 The CREATE response row includes a `state` field (`"building" | "ready" |
 "failed"`) so clients can poll for completion or surface the status in a
