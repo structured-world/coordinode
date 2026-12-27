@@ -6228,6 +6228,7 @@ impl Database {
 
     /// [`Self::vector_index_registry`] for a background thread that must not
     /// keep it alive.
+    #[cfg(feature = "replication")]
     pub(crate) fn vector_index_registry_weak(
         &self,
     ) -> std::sync::Weak<coordinode_query::index::VectorIndexRegistry> {
