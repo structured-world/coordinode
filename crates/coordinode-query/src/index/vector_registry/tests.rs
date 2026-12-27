@@ -1158,14 +1158,14 @@ fn nothing_told_of_a_replaced_index_reaches_the_new_one() {
         follow_undeclared(&reg, 2, partitioned);
 
         reg.take_dimension(id(1), 2);
-        reg.survey_met(id(1), 2);
+        reg.survey_met(GenerationId::from_raw(1), 2);
         reg.survey_unended(GenerationId::from_raw(1));
         assert!(!reg.unregister_index(id(1)));
         assert_eq!(reg.dimension_of(id(1)), None);
         assert_eq!(reg.dimension_of(id(2)), Some(CatalogDimension::Open));
         assert!(reg.has_index("Doc", "embedding"));
 
-        reg.survey_met(id(2), 3);
+        reg.survey_met(GenerationId::from_raw(2), 3);
         assert_eq!(reg.dimension_of(id(2)), Some(CatalogDimension::Surveyed(3)));
         reg.survey_unended(GenerationId::from_raw(2));
         assert_eq!(reg.dimension_of(id(2)), Some(CatalogDimension::Unended));
@@ -1179,7 +1179,7 @@ fn nothing_told_of_a_replaced_index_reaches_the_new_one() {
 
         reg.take_dimension(id(2), 3);
         reg.take_dimension(id(2), 2);
-        reg.survey_met(id(2), 2);
+        reg.survey_met(GenerationId::from_raw(2), 2);
         reg.survey_unended(GenerationId::from_raw(2));
         reg.survey_begins(&undeclared(2));
         assert_eq!(reg.dimension_of(id(2)), Some(CatalogDimension::Bound(3)));

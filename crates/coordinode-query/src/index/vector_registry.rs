@@ -2176,37 +2176,43 @@ impl VectorIndexRegistry {
     /// generation not followed or no longer the latest, or of an index whose
     /// dimension is taken.
     pub(crate) fn survey_unended(&self, generation: GenerationId) {
-        {
-            let mut dimensions = self
-                .dimensions
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            let surveyed = dimensions
-                .values_mut()
-                .find(|(followed, _)| *followed == generation);
-            match surveyed {
-                None | Some((_, CatalogDimension::Bound(_))) => return,
-                Some((_, known)) => *known = CatalogDimension::Unended,
-            }
-        }
-        self.held_changes.changed();
+        self.tell_of_survey(generation, |known| {
+            (!matches!(known, CatalogDimension::Bound(_))).then_some(CatalogDimension::Unended)
+        });
     }
 
-    /// Tell the commits waiting for it that the first vector stored before
-    /// the index `id` has `dimension`: one of the same need not wait for the
-    /// rest.
-    pub(crate) fn survey_met(&self, id: IndexId, dimension: usize) {
+    /// Tell the commits waiting for the survey `generation` that the first
+    /// vector it read has `dimension`: one of the same need not wait for the
+    /// rest. Nothing for a generation not followed or no longer the latest.
+    pub(crate) fn survey_met(&self, generation: GenerationId, dimension: usize) {
+        self.tell_of_survey(generation, |known| {
+            (known == CatalogDimension::Open).then_some(CatalogDimension::Surveyed(dimension))
+        });
+    }
+
+    /// Put what `told` makes of what is known of the index followed at
+    /// `generation` in its place, and wake the commits held by it; `None`
+    /// leaves both.
+    fn tell_of_survey(
+        &self,
+        generation: GenerationId,
+        told: impl FnOnce(CatalogDimension) -> Option<CatalogDimension>,
+    ) {
         {
             let mut dimensions = self
                 .dimensions
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
-            match dimensions.get_mut(&id) {
-                Some((_, known @ CatalogDimension::Open)) => {
-                    *known = CatalogDimension::Surveyed(dimension);
-                }
-                _ => return,
-            }
+            let Some((_, known)) = dimensions
+                .values_mut()
+                .find(|(followed, _)| *followed == generation)
+            else {
+                return;
+            };
+            let Some(now) = told(*known) else {
+                return;
+            };
+            *known = now;
         }
         self.held_changes.changed();
     }

@@ -82,6 +82,35 @@ impl IndexBuildService {
         }
     }
 
+    /// The index `record` builds when it is a vector index declared without a
+    /// dimension: its build runs by its definition ([`Self::resume_vector`]),
+    /// every other one by its generation ([`Self::submit`]).
+    pub(super) fn vector_to_survey(
+        &self,
+        record: &IndexBuildRecord,
+    ) -> Result<Option<IndexDefinition>, StoreError> {
+        #[cfg(test)]
+        if index_read_fails() {
+            return Err(StoreError::Invariant("the catalog is unavailable".into()));
+        }
+        Ok(LocalIndexStore::new(self.shared.env.engine())
+            .load_definition(record.index)?
+            .filter(|def| def.generation == record.generation && takes_first_dimension(def)))
+    }
+
+    /// [`Self::submit_vector`] for a build an earlier process or leader left
+    /// unfinished. One whose executor cannot be started stays as recorded, for
+    /// another attempt: nobody is there to be told that its index is
+    /// withdrawn.
+    pub(super) fn resume_vector(&self, def: IndexDefinition) -> Result<(), String> {
+        self.spawn(
+            def.generation,
+            Slot::Running { local: false },
+            move |shared| shared.execute_vector(&def, None),
+        )
+        .map(|_| ())
+    }
+
     /// Record a build for every vector index declared without a dimension
     /// that has none and took no dimension either, as in a store restored
     /// from records: until one is ended, the catalog does not say what the
@@ -287,25 +316,6 @@ struct Restored {
 }
 
 impl Shared {
-    /// The definition the build of `generation` fills when it is a vector
-    /// index declared without a dimension.
-    pub(super) fn vector_to_survey(
-        &self,
-        generation: GenerationId,
-    ) -> Result<Option<IndexDefinition>, StoreError> {
-        #[cfg(test)]
-        if index_read_fails() {
-            return Err(StoreError::Invariant("the catalog is unavailable".into()));
-        }
-        let store = LocalIndexStore::new(self.env.engine());
-        let Some((record, _)) = store.load_build(generation)? else {
-            return Ok(None);
-        };
-        Ok(store
-            .load_definition(record.index)?
-            .filter(|def| def.generation == generation && takes_first_dimension(def)))
-    }
-
     /// Take the build of `def`, survey the vectors stored for it, filling
     /// the graph here in the same pass when `claim`, or the registration this
     /// makes for a member that has none, owns it, and record the outcome.
@@ -486,7 +496,7 @@ impl Shared {
 
         let found = Cell::new(SurveyedDimension::None);
         let concluded: RefCell<Option<Result<Surveyed, String>>> = RefCell::new(None);
-        let met = |dimension| registry.survey_met(def.id, dimension);
+        let met = |dimension| registry.survey_met(def.generation, dimension);
         let conclude = |surveyed, vectors| {
             found.set(surveyed);
             if matches!(surveyed, SurveyedDimension::Mixed(..)) {

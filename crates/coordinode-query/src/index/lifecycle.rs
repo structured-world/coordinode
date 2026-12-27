@@ -884,7 +884,8 @@ impl IndexBuildService {
     }
 
     /// Run the build of `generation` on an executor of this process, unless
-    /// one already has it. A submitter that waits for the build from inside a
+    /// one already has it; that of a vector index declared without a dimension
+    /// runs by [`Self::submit_vector`] instead. A submitter that waits for the build from inside a
     /// transaction of its own releases it from the backfill's wait first
     /// ([`Transaction::release_from_schema_waits`](coordinode_storage::engine::transaction::Transaction::release_from_schema_waits)).
     ///
@@ -1217,15 +1218,19 @@ impl IndexBuildService {
     ///
     /// # Errors
     ///
-    /// The records could not be read or written, or an executor could not be
-    /// started.
+    /// The records or the index of one could not be read or written, or an
+    /// executor could not be started. The builds not submitted stay as
+    /// recorded, for another call.
     pub fn resume(&self) -> Result<Vec<GenerationId>, String> {
         self.record_missing_surveys()?;
         let store = LocalIndexStore::new(self.shared.env.engine());
         let mut resumed = Vec::new();
         for record in store.list_builds().map_err(text)? {
             if !record.state.is_terminal() {
-                self.submit(record.generation)?;
+                match self.vector_to_survey(&record).map_err(text)? {
+                    Some(def) => self.resume_vector(def)?,
+                    None => self.submit(record.generation)?,
+                }
                 resumed.push(record.generation);
             }
         }
@@ -1518,14 +1523,6 @@ impl Shared {
     /// Take the build of `generation`, fill its generation and publish the
     /// outcome.
     fn execute(self: &Arc<Self>, generation: GenerationId) -> Executed {
-        match self.vector_to_survey(generation) {
-            Ok(Some(def)) => return self.execute_vector(&def, None),
-            Ok(None) => {}
-            Err(e) => {
-                self.tell_unended_survey(generation);
-                return Executed::Outcome(IndexBuildOutcome::Failed(BuildError::Other(text(e))));
-            }
-        }
         let _seat = self.seat(generation);
         // A seat granted because the service is stopping starts nothing:
         // the build stays as recorded for the next process.
