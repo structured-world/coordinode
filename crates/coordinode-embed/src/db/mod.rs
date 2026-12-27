@@ -6919,6 +6919,8 @@ pub use coordinode_storage::blob::gc::{
 };
 pub use error::{DatabaseError, PeerFailure, ReadFenceFailure, StorageFailure};
 pub use fields::FieldDictionary;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use index_builds::REFUSE_CATALOG_MOVES;
 pub use interactive::{
     CommitOptions, RollbackOptions, TransactionEnd, TransactionOptions, draw_transaction_id,
 };

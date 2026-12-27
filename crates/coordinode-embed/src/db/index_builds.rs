@@ -16,6 +16,12 @@ use coordinode_storage::engine::transaction::{CommitContext, CommitError, Transa
 
 use super::fields::FieldDictionary;
 
+/// While a test sets it, no build can move its record or its index in the
+/// catalog, for a reason another attempt meets too; statements commit as ever.
+#[cfg(any(test, feature = "test-hooks"))]
+pub static REFUSE_CATALOG_MOVES: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// What a build of this database runs over.
 pub(super) struct DatabaseBuilds {
     pub(super) engine: Arc<StorageEngine>,
@@ -79,6 +85,12 @@ impl BuildEnvironment for DatabaseBuilds {
     }
 
     fn commit_catalog(&self, txn: &mut Transaction<'_>) -> Result<(), CommitError> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if REFUSE_CATALOG_MOVES.load(core::sync::atomic::Ordering::Acquire) {
+            return Err(CommitError::InvariantRefused {
+                reason: "the catalog takes no move of a build under test".into(),
+            });
+        }
         self.commit(txn)
     }
 

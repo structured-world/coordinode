@@ -256,6 +256,40 @@ fn a_survey_that_could_not_be_recorded_is_told_and_taken_up_again() {
     );
 }
 
+/// A build the catalog does not let this member take tells the commits
+/// waiting for it before the graph is filled, not after: they do not wait for
+/// the graph, which this member fills all the same.
+#[test]
+fn a_build_that_cannot_be_taken_is_told_before_its_graph_is_filled() {
+    let env = env();
+    env.put_vector("Doc", 1, &[1.0, 0.0]);
+    let def = env.create(VectorMetric::L2);
+    env.known().follow_dimension(&def);
+    let claim = env.known().register_for_build(def.clone(), None);
+    assert!(claim.is_some());
+    env.inject(Some(Fault::CatalogRefuses));
+    let (member, index) = (Arc::clone(&env), def.id);
+    let (told, tells) = std::sync::mpsc::channel();
+    *BEFORE_SCAN.lock() = Some(Box::new(move |_| {
+        told.send(member.known().dimension_of(index))
+            .expect("the test waits for it");
+    }));
+    let builds = env.service(1);
+
+    let left = builds.submit_vector(&def, claim).expect("submit");
+    assert!(left.is_none(), "the executor has the claim");
+    builds.wait_here(def.generation);
+
+    assert_eq!(
+        tells.try_recv().expect("the graph was filled"),
+        Some(CatalogDimension::Unended)
+    );
+    assert_eq!(env.state(&def), Some(BuildState::Accepted));
+    assert!(env.known().holds("Doc", "emb", NodeId::from_raw(1)));
+    let health = env.known().health_snapshot("Doc", "emb").expect("health");
+    assert!(health.is_ready(), "{health:?}");
+}
+
 /// A build left by an earlier process whose index cannot be read as it is
 /// taken up is refused to whoever takes the work up, who tries again: no
 /// executor ends without the outcome, which would leave the record with

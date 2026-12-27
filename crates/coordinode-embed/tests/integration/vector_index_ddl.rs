@@ -3316,6 +3316,88 @@ fn a_first_vector_waits_for_what_the_stored_ones_say() {
     }
 }
 
+/// The build has read every stored vector and the catalog takes neither its
+/// outcome nor its failure. The write waiting for it ends by itself, refused
+/// with the number of the operation, and so does one that comes later: neither
+/// stores a node or fixes a dimension, and the operation stays unended. Once
+/// the catalog takes moves again, resuming ends that same operation: the index
+/// has the dimension of the stored vector, takes writes of it and refuses
+/// others, and its graph answers searches.
+/// Bug prevented: the build gave its graph up with the outcome it could not
+/// record, and the resumed one found the index registered and left the graph
+/// alone, so the published index was never ready again until a reopen.
+#[test]
+fn a_build_that_cannot_record_its_outcome_refuses_first_vectors_until_resumed() {
+    use coordinode_embed::db::REFUSE_CATALOG_MOVES;
+    use coordinode_modality::{BuildState, IndexStore as _, LocalIndexStore};
+    use std::sync::atomic::Ordering;
+
+    let (mut db, _dir) = open_db();
+    db.execute_cypher("CREATE (:Embed {name: 'stored', vec: [1.0, 0.0, 0.0]})")
+        .expect("stored before the index");
+    let (reads, release) = hold_scan();
+    db.execute_cypher(UNDECLARED).expect("create l2 index");
+    reads.recv_timeout(SOON).expect("the build is to read");
+    let def = super::helpers::index_named(db.engine(), "l2_idx").expect("published");
+    let state = |db: &Database| {
+        LocalIndexStore::new(db.engine())
+            .load_build(def.generation)
+            .expect("read the build")
+            .expect("recorded")
+            .0
+            .state
+    };
+    let operation = format!("operation {},", def.generation.as_raw());
+    let fits = "CREATE (:Embed {name: 'fits', vec: [0.0, 1.0, 0.0]})";
+    let other = "CREATE (:Embed {name: 'other', vec: [1.0, 0.0]})";
+
+    REFUSE_CATALOG_MOVES.store(true, Ordering::Release);
+    let (done, ends) = std::sync::mpsc::channel();
+    let waited = std::thread::scope(|scope| {
+        let parks = on_wait();
+        let writing = scope.spawn(|| {
+            let written = run_shared(&db, other);
+            done.send(()).unwrap_or_default();
+            written
+        });
+        parks.recv_timeout(SOON).expect("the write waits");
+        drop(release);
+        ends.recv_timeout(SOON).expect("the write ends by itself");
+        writing.join().expect("the write")
+    });
+    for refused in [waited, run_shared(&db, fits)] {
+        let refused = refused.expect_err("no outcome says what the index takes");
+        assert!(refused.to_string().contains(&operation), "{refused}");
+    }
+    assert_eq!(embed_count(&mut db), 1, "nothing of either is stored");
+    assert_eq!(dimension_taken(&db), None);
+    assert!(
+        matches!(state(&db), BuildState::Running { .. }),
+        "{:?}",
+        state(&db)
+    );
+
+    REFUSE_CATALOG_MOVES.store(false, Ordering::Release);
+    let resumed = db.resume_interrupted_index_builds().expect("resume");
+    assert_eq!((resumed.published, resumed.untaken), (1, 0));
+    assert_eq!(state(&db), BuildState::Published);
+    let kept = super::helpers::index_named(db.engine(), "l2_idx").expect("the index stands");
+    assert_eq!((kept.id, kept.generation), (def.id, def.generation));
+    assert_eq!(dimension_taken(&db), Some(3));
+    assert_eq!(
+        refused(run_shared(&db, other)),
+        VectorDomainError::DimensionMismatch { left: 2, right: 3 }
+    );
+    run_shared(&db, fits).expect("of the dimension taken");
+    await_folded(&db);
+    let health = db
+        .vector_index_registry()
+        .health_snapshot("Embed", "vec")
+        .expect("the index");
+    assert!(health.is_ready(), "{health:?}");
+    assert_eq!(names(&nearest(&mut db, 2)), ["stored", "fits"]);
+}
+
 /// The wait of a first vector is within the statement's own bounds: thrown
 /// or out of time, the write ends as any other does, with nothing stored and
 /// nothing taken, while the build it waited for goes on.
