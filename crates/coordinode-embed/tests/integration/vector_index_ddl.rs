@@ -1781,9 +1781,10 @@ fn assert_dropped(db: &mut Database, def: &coordinode_query::index::IndexDefinit
 
 /// DROP VECTOR INDEX while the build still reads the stored vectors drops the
 /// index and stops the build, without waiting for the reading to end. Bug
-/// prevented: the build was stopped while its index stood in the catalog, so
-/// it took the stop for a failure and withdrew the index itself; the DROP met
-/// that commit, ran again and answered that there is no such index.
+/// prevented: only the filling of the graph was stopped. The index stood in
+/// the catalog still, so its survey read on and recorded the build published:
+/// past the DROP, which left the record of an index that is gone, or in the
+/// way of its commit.
 #[test]
 fn a_drop_during_the_survey_drops_the_index() {
     let (mut db, _dir) = open_db();
@@ -2065,6 +2066,38 @@ fn vector_index_persists_across_reopen() {
             "expected the index to rank the top k after reopen, got:\n{plan}"
         );
     }
+}
+
+/// A database closed with work unfinished holds no file of its directory once
+/// the close returns: the directory can be renamed at once and opened under
+/// its new path, where the index is built to the end. Windows refuses the
+/// rename while a background thread has a file in it open.
+#[test]
+fn a_directory_closed_over_an_unfinished_build_moves_at_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (here, there) = (dir.path().join("here"), dir.path().join("there"));
+    let mut db = Database::open(&here).expect("open");
+    db.execute_cypher("CREATE TEXT INDEX embed_name ON :Embed(name)")
+        .expect("create text index");
+    db.execute_cypher("CREATE (:Embed {name: 'stored', vec: [1.0, 0.0, 0.0]})")
+        .expect("stored before the index");
+    let (reads, _release) = hold_scan();
+    db.execute_cypher(UNDECLARED).expect("create l2 index");
+    reads.recv_timeout(SOON).expect("the build is to read");
+    let def = super::helpers::index_named(db.engine(), "l2_idx").expect("published");
+    assert!(db.vector_index_registry().is_building(def.generation));
+
+    drop(db);
+    std::fs::rename(&here, &there).expect("nothing holds the directory");
+
+    let mut db = Database::open(&there).expect("open under the new path");
+    await_folded(&db);
+    assert_eq!(names(&nearest(&mut db, 1)), ["stored"]);
+    let found = db
+        .execute_cypher("MATCH (n:Embed) WHERE text_match(n.name, 'stored') RETURN n.name")
+        .expect("text search");
+    assert_eq!(found.len(), 1);
+    assert!(!here.exists(), "something was left under the old path");
 }
 
 // ── Backfill + search ─────────────────────────────────────────────────
