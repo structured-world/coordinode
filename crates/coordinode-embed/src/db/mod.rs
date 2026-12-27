@@ -2174,11 +2174,8 @@ impl Database {
 
         let mut changed = 0usize;
         for def in &registered {
-            if !stored.iter().any(|d| d.id == def.id) {
-                self.vector_index_registry.cancel_build(def.generation);
-                if self.vector_index_registry.unregister_index(def.id) {
-                    changed += 1;
-                }
+            if !stored.iter().any(|d| d.id == def.id) && self.vector_index_registry.let_go(def.id) {
+                changed += 1;
             }
         }
         let new_defs: Vec<_> = stored
@@ -2217,8 +2214,7 @@ impl Database {
         let mut changed = 0usize;
         for def in &registered {
             if !stored.iter().any(|d| d.id == def.id) {
-                self.text_index_registry
-                    .unregister(&def.label, def.property());
+                self.text_index_registry.unregister_index(def.id);
                 changed += 1;
             }
         }

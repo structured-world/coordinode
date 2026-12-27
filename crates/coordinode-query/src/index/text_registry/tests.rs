@@ -843,6 +843,32 @@ fn unregister() {
     assert_eq!(reg.len(), 0);
 }
 
+/// An index is let go by its identity: one created since under the same
+/// label and property stays, and its own identity takes every property with
+/// it.
+#[test]
+fn unregistering_an_identity_leaves_the_index_created_in_its_place() {
+    let dir = TempDir::new().unwrap();
+    let reg = TextIndexRegistry::new(dir.path());
+    let article = |raw| {
+        let properties = vec!["title".into(), "body".into()];
+        text(raw, "article_text", "Article", properties, test_config())
+    };
+    let (dropped, created) = (article(1), article(2));
+    reg.register(dropped.clone()).unwrap();
+    reg.unregister_index(dropped.id);
+    assert_eq!(reg.len(), 0);
+
+    reg.register(created.clone()).unwrap();
+    reg.unregister_index(dropped.id);
+    assert!(reg.has_index("Article", "title") && reg.has_index("Article", "body"));
+    assert_eq!(reg.definitions(), std::slice::from_ref(&created));
+
+    reg.unregister_index(created.id);
+    assert_eq!(reg.len(), 0);
+    assert!(reg.definitions().is_empty());
+}
+
 #[test]
 fn no_index_search_returns_none() {
     let dir = TempDir::new().unwrap();

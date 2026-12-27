@@ -1333,6 +1333,7 @@ impl Database {
             &self.engine,
             &fields,
             Some(&self.vector_index_registry),
+            Some(&self.text_index_registry),
         );
         let refused = match committed {
             Ok(Ok(outcome)) => Ok(outcome),

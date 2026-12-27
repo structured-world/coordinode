@@ -500,6 +500,8 @@ pub(crate) struct CommittedVectors<'r> {
     /// Whether the commit takes a dimension not taken yet from the catalog
     /// ([`Self::to_settle`]), not from what the graphs here reached.
     settling: bool,
+    /// The indexes the commit itself drops: they hold its vectors to nothing.
+    dropped: Vec<VectorIndexKey>,
 }
 
 /// The first vector one commit brings to an index without a dimension.
@@ -533,16 +535,29 @@ impl<'r> CommittedVectors<'r> {
             registry,
             first: Vec::new(),
             settling: false,
+            dropped: Vec::new(),
         }
     }
 
     /// [`Self::new`] for a commit that settles with the catalog the dimension
     /// of each index that has none known here. What the graph of such an
     /// index holds decides nothing: it follows the commits, and a build may
-    /// be filling it with vectors that will refuse the index itself.
-    pub(crate) fn settling(registry: &'r VectorIndexRegistry) -> Self {
+    /// be filling it with vectors that will refuse the index itself. The
+    /// commit drops the indexes `dropped`, registered here until it lands.
+    pub(crate) fn settling(registry: &'r VectorIndexRegistry, dropped: &[IndexId]) -> Self {
+        let dropped = if dropped.is_empty() {
+            Vec::new()
+        } else {
+            registry
+                .all_definitions()
+                .into_iter()
+                .filter(|def| dropped.contains(&def.id))
+                .map(|def| (def.label.clone(), def.property().to_string()))
+                .collect()
+        };
         Self {
             settling: true,
+            dropped,
             ..Self::new(registry)
         }
     }
@@ -566,6 +581,13 @@ impl<'r> CommittedVectors<'r> {
         property: &str,
         vector: &[f32],
     ) -> Result<(), VectorDomainError> {
+        if self
+            .dropped
+            .iter()
+            .any(|index| index.0 == label && index.1 == property)
+        {
+            return Ok(());
+        }
         let Some(index) = self.registry.admits(label, property) else {
             return Ok(());
         };
@@ -1105,6 +1127,8 @@ impl VectorIndexRegistry {
     /// registered keeps its graph, its health signal and the build filling
     /// them, and the caller starts no build of its own: the statement that
     /// created the index and this member's catalog follower both register it.
+    /// So does a later generation: generations are numbered upwards, and the
+    /// caller read `def` before the index it names was replaced.
     pub fn register_for_build(
         &self,
         def: IndexDefinition,
@@ -1119,7 +1143,7 @@ impl VectorIndexRegistry {
             .unwrap_or_else(PoisonError::into_inner);
         if definitions
             .get(&key)
-            .is_some_and(|registered| registered.generation == def.generation)
+            .is_some_and(|registered| registered.generation >= def.generation)
         {
             return None;
         }
@@ -1537,6 +1561,25 @@ impl VectorIndexRegistry {
             self.held_changes.changed();
         }
         key.is_some()
+    }
+
+    /// Let go of the index `id`, whose definition the catalog no longer has:
+    /// stop the build filling it, wait for that build to leave it, and
+    /// [unregister](Self::unregister_index) it. Returns whether it was
+    /// registered. Only once the definition is gone: a build stopped while
+    /// its index stands takes that for a failure and withdraws the index.
+    pub fn let_go(&self, id: IndexId) -> bool {
+        let generation = self
+            .definitions
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .find(|def| def.id == id)
+            .map(|def| def.generation);
+        if let Some(generation) = generation {
+            self.cancel_build(generation);
+        }
+        self.unregister_index(id)
     }
 
     /// Take the index under `key` out of every table, `definitions` being

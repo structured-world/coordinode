@@ -1040,6 +1040,11 @@ DROP VECTOR INDEX product_emb
 
 Supported metrics: `cosine` (default), `euclidean`, `dot`.
 
+`DROP` stops a build still filling the index; it does not wait for the build
+to finish. Inside a transaction, `DROP VECTOR INDEX` and `DROP TEXT INDEX`
+take effect with its `COMMIT`: until then the index serves and its build goes
+on. After a `ROLLBACK`, or a commit that is refused, the index stays.
+
 #### CREATE TEXT INDEX / DROP TEXT INDEX ✅
 
 Full-text BM25 index using tantivy. Single-property or multi-property.

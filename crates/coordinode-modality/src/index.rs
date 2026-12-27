@@ -813,6 +813,18 @@ pub trait IndexStore {
     /// A storage failure.
     fn delete_finished_builds_txn(&self, txn: &mut Transaction, index: IndexId) -> StoreResult<()>;
 
+    /// Stage the removal of every build record of the index `index`,
+    /// whatever its state, with the repairs they record, in the commit that
+    /// drops it: for an index whose build records its outcome while it goes
+    /// on filling the index. The removal conflicts with no move of the
+    /// record, so a build moving it never has the drop refused; every
+    /// executor takes a record that is gone for a cancelled build.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure.
+    fn delete_builds_txn(&self, txn: &mut Transaction, index: IndexId) -> StoreResult<()>;
+
     /// Stage the removal of the build record of `generation`, only while it
     /// is at `version` when the transaction commits: an executor removing
     /// the record of a build whose index is gone.
@@ -1488,6 +1500,23 @@ pub fn takes_first_dimension(def: &IndexDescriptor) -> bool {
     def.vector_config
         .as_ref()
         .is_some_and(|config| config.dimensions == 0)
+}
+
+/// The indexes whose stored definitions `txn` removes when it commits. What a
+/// process keeps for them stays until then: a transaction rolled back or
+/// refused drops nothing.
+pub fn dropped_definitions(txn: &Transaction<'_>) -> Vec<IndexId> {
+    // An empty key takes no memory: a commit that changes no catalog record
+    // pays for one look into its writes.
+    txn.write_buffer()
+        .range((Partition::Schema, Vec::new())..)
+        .take_while(|((part, _), _)| *part == Partition::Schema)
+        .filter(|(_, value)| value.is_none())
+        .filter_map(|((_, key), _)| {
+            let id = key.strip_prefix(IndexDefinition::SCHEMA_PREFIX)?;
+            Some(IndexId::from_raw(u64::from_be_bytes(id.try_into().ok()?)))
+        })
+        .collect()
 }
 
 impl LocalIndexStore<'_> {
@@ -2758,6 +2787,18 @@ impl IndexStore for LocalIndexStore<'_> {
                     Partition::Schema,
                     &IndexBuildRecord::key_of(record.generation),
                 )?;
+                self.delete_repairs_txn(txn, record.generation)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn delete_builds_txn(&self, txn: &mut Transaction, index: IndexId) -> StoreResult<()> {
+        use coordinode_core::index::encoding::prefix_end;
+        for record in self.list_builds()? {
+            if record.index == index {
+                let key = IndexBuildRecord::key_of(record.generation);
+                txn.remove_range(Partition::Schema, &key, &prefix_end(&key))?;
                 self.delete_repairs_txn(txn, record.generation)?;
             }
         }

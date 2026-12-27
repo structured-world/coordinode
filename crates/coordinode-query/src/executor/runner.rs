@@ -784,7 +784,9 @@ fn judge_post_state(
     }
     keys.sort_unstable();
     keys.dedup();
-    let mut vectors = vectors.map(CommittedVectors::settling);
+    let mut vectors = vectors.map(|registry| {
+        CommittedVectors::settling(registry, &coordinode_modality::dropped_definitions(txn))
+    });
     let store = LocalSchemaStore::new(engine);
     let mut catalog = LabelCatalog::default();
     let node_of = |key: &[u8]| {
@@ -877,6 +879,10 @@ fn after_judged() {
 /// vector index created meanwhile among them, the nodes it wrote there are
 /// judged again by the new ones: the caller has nothing to repeat.
 ///
+/// Once it landed, `vectors` and `texts` let go of the indexes it dropped,
+/// each by its identity. A commit refused or of unknown outcome leaves them,
+/// and the builds filling them, as they were.
+///
 /// The outcome of the commit is the inner result.
 ///
 /// # Errors
@@ -889,6 +895,7 @@ pub fn commit_checked_post_state<'a>(
     engine: &StorageEngine,
     interner: &FieldInterner,
     vectors: Option<&crate::index::VectorIndexRegistry>,
+    texts: Option<&crate::index::TextIndexRegistry>,
 ) -> Result<
     Result<
         coordinode_storage::engine::transaction::CommitOutcome,
@@ -897,6 +904,8 @@ pub fn commit_checked_post_state<'a>(
     ExecutionError,
 > {
     use coordinode_storage::engine::transaction::{CommitError, Transaction};
+    // Asked before the commit drains the writes.
+    let dropped = coordinode_modality::dropped_definitions(txn);
     #[cfg(any(test, feature = "test-hooks"))]
     after_judged();
     // The commit carries the storage layer's errors only: the refusal of the
@@ -909,10 +918,20 @@ pub fn commit_checked_post_state<'a>(
             CommitError::InvariantRefused { reason }
         })
     });
-    match refusal {
-        Some(refused) => Err(refused),
-        None => Ok(outcome),
+    if let Some(refused) = refusal {
+        return Err(refused);
     }
+    if outcome.is_ok() {
+        for index in dropped {
+            if let Some(vectors) = vectors {
+                vectors.let_go(index);
+            }
+            if let Some(texts) = texts {
+                texts.unregister_index(index);
+            }
+        }
+    }
+    Ok(outcome)
 }
 
 /// Where a [`LabelCatalog`] reads the label catalog from.
@@ -2203,28 +2222,6 @@ impl<'a> ExecutionContext<'a> {
         self.txn.set_oracle(self.mvcc_oracle);
         self.txn.set_snapshot(self.mvcc_snapshot);
         self.txn.set_read_ts(self.mvcc_read_ts);
-    }
-
-    /// Re-pin this statement's read snapshot to the present.
-    ///
-    /// For the narrow case where the statement itself has just made an
-    /// asynchronous writer stop: writes that landed between the statement's
-    /// original snapshot and the moment the writer was joined are real history,
-    /// not a concurrent transaction, and conflict detection must see them as
-    /// such. Only sound once the writer is provably finished, and only before
-    /// the statement has read anything it intends to keep — the moved snapshot
-    /// would otherwise break repeatable-read within the statement.
-    fn refresh_read_snapshot(&mut self) {
-        let Some(oracle) = self.mvcc_oracle else {
-            return;
-        };
-        // Allocated and pinned in one step: pinned later, the watermark can
-        // have passed it by the first read.
-        let (now, pin) = self.engine.pin_new_snapshot(|| oracle.next().as_raw());
-        self.mvcc_read_ts = Timestamp::from_raw(now);
-        self.mvcc_snapshot = Some(now);
-        self.txn.adopt_snapshot(now, pin);
-        self.sync_txn_state();
     }
 
     /// MVCC-aware read: write buffer → snapshot O(1) → legacy fallback.
@@ -4608,20 +4605,6 @@ impl<'a> ExecutionContext<'a> {
         Ok(LocalIndexStore::new(self.engine).put_definition_txn(&mut self.txn, def)?)
     }
 
-    /// Delete an index definition, its name binding and the records of its
-    /// finished builds transactionally (DROP INDEX DDL). A build still running
-    /// removes its own.
-    pub fn mvcc_delete_index_def(
-        &mut self,
-        def: &crate::index::IndexDefinition,
-    ) -> Result<(), ExecutionError> {
-        use coordinode_modality::{IndexStore as _, LocalIndexStore};
-        self.sync_txn_state();
-        let store = LocalIndexStore::new(self.engine);
-        store.delete_definition_txn(&mut self.txn, def)?;
-        Ok(store.delete_finished_builds_txn(&mut self.txn, def.id)?)
-    }
-
     /// Persist an encrypted-index definition transactionally (CREATE ENCRYPTED
     /// INDEX DDL) through the Layer-4 store, which owns the `encrypted_index:`
     /// keyspace and encoding.
@@ -5838,6 +5821,7 @@ impl<'a> ExecutionContext<'a> {
             self.engine,
             self.interner,
             self.vector_indexes.as_ref().map(|v| v.registry),
+            self.text_index_registry,
         )?;
         let outcome = match committed {
             Ok(outcome) => outcome,
@@ -26751,34 +26735,47 @@ fn execute_create_text_index(
     Ok(vec![row])
 }
 
-/// Execute DROP TEXT INDEX: removes a text index.
+/// Stage the removal of the stored index `name`, if it is of the kind
+/// `of_kind` accepts, with the records of its builds, among the writes of the
+/// statement's transaction. The registries let the index go once that
+/// transaction commits ([`commit_checked_post_state`]); until then, and when
+/// it is rolled back or refused, the index and its build stay as they are.
+/// `None` when the catalog has no such index or the transaction dropped it
+/// already.
+fn stage_index_drop(
+    name: &str,
+    of_kind: impl FnOnce(&crate::index::IndexDefinition) -> bool,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Option<crate::index::IndexDefinition>, ExecutionError> {
+    use coordinode_modality::{IndexStore as _, LocalIndexStore, dropped_definitions};
+    let Some((def, version)) = stored_definition(name, ctx.engine)?
+        .filter(|(def, _)| of_kind(def) && !dropped_definitions(&ctx.txn).contains(&def.id))
+    else {
+        return Ok(None);
+    };
+    ctx.sync_txn_state();
+    let store = LocalIndexStore::new(ctx.engine);
+    store.expect_definition_txn(&mut ctx.txn, def.id, version)?;
+    store.delete_definition_txn(&mut ctx.txn, &def)?;
+    store.delete_builds_txn(&mut ctx.txn, def.id)?;
+    Ok(Some(def))
+}
+
+/// Execute `DROP TEXT INDEX idx` with the statement's transaction.
 fn execute_drop_text_index(
     name: &str,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
-    let Some(registry) = ctx.text_index_registry else {
+    if ctx.text_index_registry.is_none() {
         return Err(ExecutionError::Unsupported(
             "DROP TEXT INDEX requires text_index_registry in ExecutionContext".into(),
         ));
-    };
-
-    // Find the definition by name to get (label, property).
-    let def = registry
-        .definitions()
-        .into_iter()
-        .find(|d| d.name.as_deref() == Some(name));
-
-    let Some(def) = def else {
+    }
+    if stage_index_drop(name, |def| def.text_config.is_some(), ctx)?.is_none() {
         return Err(ExecutionError::Unsupported(format!(
             "text index '{name}' not found"
         )));
-    };
-
-    // Remove from registry.
-    registry.unregister(&def.label, def.property());
-
-    // Remove the definition transactionally through the index store.
-    ctx.mvcc_delete_index_def(&def)?;
+    }
 
     let mut row = Row::new();
     row.insert("index".to_string(), Value::String(name.to_string()));
@@ -27021,28 +27018,17 @@ fn execute_create_vector_index(
     Ok(vec![row])
 }
 
-/// Execute `DROP VECTOR INDEX idx`: removes an HNSW vector index by name.
-///
-/// 1. Looks up the definition in the vector registry by label+property matching index name.
-/// 2. Removes definition from schema partition.
-/// 3. Unregisters from the in-memory vector registry.
+/// Execute `DROP VECTOR INDEX idx` with the statement's transaction.
 fn execute_drop_vector_index(
     name: &str,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
-    let Some(registry) = ctx.vector_index_registry() else {
+    if ctx.vector_index_registry().is_none() {
         return Err(ExecutionError::Unsupported(
             "DROP VECTOR INDEX requires vector indexes in ExecutionContext".into(),
         ));
-    };
-
-    // Find the definition by name to get (label, property).
-    let def = registry
-        .all_definitions()
-        .into_iter()
-        .find(|d| d.name.as_deref() == Some(name));
-
-    let Some(def) = def else {
+    }
+    let Some(def) = stage_index_drop(name, |def| def.vector_config.is_some(), ctx)? else {
         return Err(ExecutionError::Unsupported(format!(
             "vector index '{name}' not found"
         )));
@@ -27050,27 +27036,6 @@ fn execute_drop_vector_index(
 
     let label = def.label.clone();
     let property = def.property().to_string();
-
-    // Stop the backfill before touching the definition. A build still running
-    // owns the index's persisted state; dropping out from under it would race
-    // its writes. Cancelling joins the thread, so once this returns the
-    // definition has exactly one writer left: this statement.
-    if registry.cancel_build(def.generation) {
-        // The cancelled build may have written state after this statement drew
-        // its read snapshot, which conflict detection would (correctly) read as
-        // a write from the future. The build is now joined and can write no
-        // more, so re-pinning the snapshot to now puts every write it ever made
-        // in the past — the delete below is then judged against a snapshot that
-        // actually contains them.
-        ctx.refresh_read_snapshot();
-    }
-
-    // Tombstone the definition transactionally through the index store.
-    ctx.mvcc_delete_index_def(&def)?;
-
-    // Remove from in-memory registry.
-    registry.unregister(&label, &property);
-
     let mut row = Row::new();
     row.insert("index".to_string(), Value::String(name.to_string()));
     row.insert("label".to_string(), Value::String(label));

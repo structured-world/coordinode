@@ -23,7 +23,7 @@ use coordinode_storage::engine::transaction::Transaction;
 use coordinode_storage::error::StorageError;
 
 use super::coverage::IndexCoverage;
-use super::definition::{IndexDefinition, TextIndexConfig};
+use super::definition::{IndexDefinition, IndexId, TextIndexConfig};
 use super::selection::{FollowError, Held};
 use crate::executor::temporal_read::{TimelineFields, state_span};
 
@@ -1097,6 +1097,32 @@ impl TextIndexRegistry {
         if let Ok(mut defs) = self.definitions.write() {
             defs.remove(&canonical_key);
         }
+        self.held_changes.changed();
+    }
+
+    /// [`Self::unregister`] the index `id`, whatever it is registered under:
+    /// one created since in its place stays.
+    pub fn unregister_index(&self, id: IndexId) {
+        // Held to the end, as in `register`: no other index takes the place
+        // between the look and the removal.
+        let Ok(mut defs) = self.definitions.write() else {
+            return;
+        };
+        let Some(key) = defs
+            .iter()
+            .find(|(_, def)| def.id == id)
+            .map(|(key, _)| key.clone())
+        else {
+            return;
+        };
+        if let Some(def) = defs.remove(&key)
+            && let Ok(mut indexes) = self.indexes.write()
+        {
+            for prop in &def.properties {
+                indexes.remove(&(def.label.clone(), prop.clone()));
+            }
+        }
+        drop(defs);
         self.held_changes.changed();
     }
 

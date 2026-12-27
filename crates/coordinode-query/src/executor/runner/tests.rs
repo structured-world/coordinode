@@ -679,6 +679,23 @@ fn setup_test_graph() -> (tempfile::TempDir, StorageEngine, FieldInterner) {
     (dir, engine, interner)
 }
 
+impl ExecutionContext<'_> {
+    /// Move the context's snapshot to the present, as a statement of its own
+    /// starts with one.
+    fn refresh_read_snapshot(&mut self) {
+        let Some(oracle) = self.mvcc_oracle else {
+            return;
+        };
+        // Allocated and pinned in one step: pinned later, the watermark can
+        // have passed it by the first read.
+        let (now, pin) = self.engine.pin_new_snapshot(|| oracle.next().as_raw());
+        self.mvcc_read_ts = Timestamp::from_raw(now);
+        self.mvcc_snapshot = Some(now);
+        self.txn.adopt_snapshot(now, pin);
+        self.sync_txn_state();
+    }
+}
+
 fn make_ctx<'a>(
     engine: &'a StorageEngine,
     interner: &'a mut FieldInterner,

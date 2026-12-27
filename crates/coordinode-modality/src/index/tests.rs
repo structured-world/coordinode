@@ -4,7 +4,7 @@ use coordinode_core::txn::timestamp::{Timestamp, TimestampOracle};
 use coordinode_core::txn::write_concern::WriteConcern;
 use coordinode_storage::engine::transaction::{CommitContext, CommitError};
 
-use crate::index_def::{IndexMaintenance, Interpretation, PartState};
+use crate::index_def::{BuildFailure, BuildState, IndexMaintenance, Interpretation, PartState};
 
 /// A membership both interpretations agree on.
 fn settled(labels: &[LabelId]) -> LabelMembership<'_> {
@@ -1854,6 +1854,76 @@ fn a_new_generation_is_never_one_already_used() {
         .expect("publish");
     commit(&mut t).unwrap();
     assert!(other.generation != rebuilt && other.generation != def.generation);
+}
+
+/// Dropping an index with its build records takes each of them, whatever its
+/// state, also one its build moved after the drop's transaction began, and
+/// leaves another index's record alone.
+#[test]
+fn dropped_builds_go_whatever_their_state_and_while_they_move() {
+    let fx = open_engine();
+    let engine = &fx.engine;
+    let oracle = TimestampOracle::resume_from(Timestamp::from_raw(1));
+    let store = LocalIndexStore::new(engine);
+    let mut t = Transaction::begin(engine, Some(&oracle), oracle.next());
+    let mut admit = |name: &str| {
+        let def = store
+            .publish_definition_txn(&mut t, IndexDescriptor::btree(name, "User", "name"))
+            .expect("publish");
+        let record = IndexBuildRecord::accepted(def.id, def.generation, BuildFailure::Keep);
+        store.put_build_txn(&mut t, &record, None).expect("admit");
+        def
+    };
+    let (dropped, kept) = (admit("i"), admit("j"));
+    commit(&mut t).unwrap();
+
+    for state in [BuildState::Running { executor: 1 }, BuildState::Published] {
+        let mut drops = Transaction::begin(engine, Some(&oracle), oracle.next());
+        store.delete_builds_txn(&mut drops, dropped.id).unwrap();
+        let staged = store.load_build(dropped.generation).unwrap();
+
+        let mut moves = Transaction::begin(engine, Some(&oracle), oracle.next());
+        let (mut record, version) = staged.clone().expect("the record stands");
+        record.state = state.clone();
+        store
+            .put_build_txn(&mut moves, &record, Some(version))
+            .unwrap();
+        commit(&mut moves).unwrap();
+        // It moved after its removal was staged and before that is admitted.
+        assert_ne!(store.load_build(dropped.generation).unwrap(), staged);
+
+        commit(&mut drops).unwrap_or_else(|e| panic!("{state:?}: {e}"));
+        assert_eq!(store.load_build(dropped.generation).unwrap(), None);
+        assert!(store.load_build(kept.generation).unwrap().is_some());
+
+        let mut again = Transaction::begin(engine, Some(&oracle), oracle.next());
+        let record = IndexBuildRecord::accepted(dropped.id, dropped.generation, BuildFailure::Keep);
+        store.put_build_txn(&mut again, &record, None).unwrap();
+        commit(&mut again).unwrap();
+    }
+}
+
+/// A transaction names the definitions it drops, and those alone: neither
+/// one it writes nor any other catalog record it removes.
+#[test]
+fn a_transaction_names_the_definitions_it_drops() {
+    let fx = open_engine();
+    let engine = &fx.engine;
+    let oracle = TimestampOracle::resume_from(Timestamp::from_raw(1));
+    let store = LocalIndexStore::new(engine);
+    let mut t = Transaction::begin(engine, Some(&oracle), oracle.next());
+    let [dropped, kept] = ["i", "j"].map(|name| {
+        store
+            .publish_definition_txn(&mut t, IndexDescriptor::btree(name, "User", "name"))
+            .expect("publish")
+    });
+    assert!(dropped_definitions(&t).is_empty(), "it only writes them");
+    commit(&mut t).unwrap();
+
+    let mut t = Transaction::begin(engine, Some(&oracle), oracle.next());
+    store.put_definition_txn(&mut t, &kept).expect("put");
+    store.delete_definition_txn(&mut t, &dropped).expect("drop");
+    assert_eq!(dropped_definitions(&t), [dropped.id]);
 }
 
 /// An index build record this build cannot read refuses the listing, naming
