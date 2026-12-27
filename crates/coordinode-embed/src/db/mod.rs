@@ -3503,7 +3503,8 @@ impl Database {
     /// The duplicates the index build `operation` repaired (`ON DUPLICATE
     /// RENAME`), in node order: each node, property, and the value replaced
     /// by which. Every one is a committed change of the node, kept whatever
-    /// the build's outcome.
+    /// the build's outcome, and one this member's reads see: a replica lists
+    /// a repair once its view holds it.
     ///
     /// # Errors
     ///
@@ -3512,9 +3513,9 @@ impl Database {
         &self,
         operation: coordinode_query::index::GenerationId,
     ) -> Result<Vec<coordinode_query::index::DuplicateRepairRecord>, DatabaseError> {
-        use coordinode_modality::IndexStore as _;
+        let (view, _pin) = self.engine.pin_latest_view();
         Ok(coordinode_modality::LocalIndexStore::new(&self.engine)
-            .list_repairs(operation)
+            .list_repairs_at(view, operation)
             .map_err(coordinode_query::executor::runner::ExecutionError::from)?)
     }
 

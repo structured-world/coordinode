@@ -130,13 +130,28 @@ impl Procedure for IndexBuildProcedure {
                 cancel(ctx, builds, &self.signature.name, operation)
             }
             Kind::Repairs => {
-                use coordinode_modality::{IndexStore as _, LocalIndexStore};
                 let operation = operation_arg(&self.signature.name, &args)?;
-                if builds.status(operation, Duration::ZERO)?.is_none() {
-                    return Err(unknown(&self.signature.name, operation));
+                // The statement's own view, as its nodes are read: a repair
+                // listed here is part of what the statement reads of the
+                // node, and an operation past the view is not there yet.
+                let view = ctx
+                    .mvcc_snapshot
+                    .or(ctx.txn.adj_snapshot())
+                    .unwrap_or_else(|| ctx.engine.view_snapshot());
+                let store = coordinode_modality::LocalIndexStore::new(ctx.engine);
+                if !store.has_build_at(view, operation)? {
+                    // A build this member runs for itself keeps no record in
+                    // any view, and repairs nothing.
+                    let unrecorded = builds
+                        .status(operation, Duration::ZERO)?
+                        .is_some_and(|status| status.record.is_none());
+                    if !unrecorded {
+                        return Err(unknown(&self.signature.name, operation));
+                    }
+                    return Ok(Vec::new());
                 }
-                Ok(LocalIndexStore::new(ctx.engine)
-                    .list_repairs(operation)?
+                Ok(store
+                    .list_repairs_at(view, operation)?
                     .into_iter()
                     .map(|r| {
                         vec![

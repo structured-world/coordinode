@@ -1728,6 +1728,59 @@ impl LocalIndexStore<'_> {
             IndexDefinition::SCHEMA_PREFIX,
         )?)
     }
+
+    /// Whether the view at `view` holds a build record of `generation`. The
+    /// caller holds the view.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure; the view is no longer retained.
+    pub fn has_build_at(
+        &self,
+        view: coordinode_storage::engine::StorageSnapshot,
+        generation: GenerationId,
+    ) -> StoreResult<bool> {
+        Ok(self
+            .engine
+            .snapshot_get(
+                &view,
+                Partition::Schema,
+                &IndexBuildRecord::key_of(generation),
+            )?
+            .is_some())
+    }
+
+    /// [`IndexStore::list_repairs`] as the view at `view` holds the catalog:
+    /// each repair committed with the change of the node it records, so the
+    /// view holds both or neither. The caller holds the view.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure or an undecodable record; the view is no longer
+    /// retained.
+    pub fn list_repairs_at(
+        &self,
+        view: coordinode_storage::engine::StorageSnapshot,
+        generation: GenerationId,
+    ) -> StoreResult<Vec<DuplicateRepairRecord>> {
+        decode_repairs(self.engine.snapshot_prefix_iter(
+            &view,
+            Partition::Schema,
+            &DuplicateRepairRecord::prefix_of(generation),
+        )?)
+    }
+}
+
+/// The repair records `records` yields.
+fn decode_repairs(
+    records: coordinode_storage::engine::StorageIter,
+) -> StoreResult<Vec<DuplicateRepairRecord>> {
+    records
+        .map(|guard| {
+            let (key, value) = guard.into_inner()?;
+            decode_catalog("index build repair", &key, &value)
+        })
+        .collect()
 }
 
 impl IndexStore for LocalIndexStore<'_> {
@@ -2512,15 +2565,10 @@ impl IndexStore for LocalIndexStore<'_> {
     }
 
     fn list_repairs(&self, generation: GenerationId) -> StoreResult<Vec<DuplicateRepairRecord>> {
-        let mut out = Vec::new();
-        for guard in self.engine.prefix_scan(
+        decode_repairs(self.engine.prefix_scan(
             Partition::Schema,
             &DuplicateRepairRecord::prefix_of(generation),
-        )? {
-            let (key, value) = guard.into_inner()?;
-            out.push(decode_catalog("index build repair", &key, &value)?);
-        }
-        Ok(out)
+        )?)
     }
 
     fn delete_finished_builds_txn(&self, txn: &mut Transaction, index: IndexId) -> StoreResult<()> {
