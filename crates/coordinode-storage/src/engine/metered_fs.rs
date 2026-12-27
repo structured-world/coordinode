@@ -143,9 +143,11 @@ impl Fs for MeteredFs {
 
     fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
         let removed = self.inner.remove_dir_all(path);
-        // Whatever was removed before a failure is gone; what is left is
-        // charged again when it is next opened for writing.
-        self.footprints.removed_tree(path);
+        match &removed {
+            Ok(()) => self.footprints.removed_tree(path),
+            // What the removal left on disk stays charged.
+            Err(_) => self.footprints.removed_partly(path),
+        }
         removed
     }
 

@@ -1910,11 +1910,14 @@ impl Database {
             match std::fs::remove_dir_all(&text_indexes) {
                 Ok(()) => engine.footprints().removed_tree(&text_indexes),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => tracing::warn!(
-                    path = %text_indexes.display(),
-                    error = %e,
-                    "text index files of an earlier run could not be removed"
-                ),
+                Err(e) => {
+                    engine.footprints().removed_partly(&text_indexes);
+                    tracing::warn!(
+                        path = %text_indexes.display(),
+                        error = %e,
+                        "text index files of an earlier run could not be removed"
+                    );
+                }
             }
         }
         let text_index_base = text_indexes.join(engine.namespace().as_raw().to_string());

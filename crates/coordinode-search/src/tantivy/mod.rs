@@ -497,11 +497,15 @@ impl TextIndex {
     ) -> Result<Self, TextSearchError> {
         let layout = Layout::new(language, true);
         if dir.exists() {
-            let cleared = std::fs::remove_dir_all(dir);
+            if let Err(e) = std::fs::remove_dir_all(dir) {
+                // What the removal left on disk stays charged.
+                footprints.removed_partly(dir);
+                return Err(TextSearchError::IndexCorrupted(format!(
+                    "clear {}: {e}",
+                    dir.display()
+                )));
+            }
             footprints.removed_tree(dir);
-            cleared.map_err(|e| {
-                TextSearchError::IndexCorrupted(format!("clear {}: {e}", dir.display()))
-            })?;
         }
         std::fs::create_dir_all(dir)
             .map_err(|e| TextSearchError::IndexCorrupted(format!("cannot create dir: {e}")))?;

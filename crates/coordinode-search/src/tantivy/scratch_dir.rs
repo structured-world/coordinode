@@ -17,7 +17,9 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use coordinode_storage::engine::footprint::{FileCharge, Footprints, allocated_at};
+use coordinode_storage::engine::footprint::{
+    FileCharge, Footprints, allocated_at, allocated_bytes,
+};
 use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
 use tantivy::directory::{
     AntiCallToken, Directory, DirectoryLock, FileHandle, Lock, MmapDirectory, TerminatingWrite,
@@ -159,12 +161,23 @@ impl Directory for ScratchDirectory {
         let mut staged = target.clone().into_os_string();
         staged.push(".staged");
         let staged = PathBuf::from(staged);
-        // The write replaces whatever a failed earlier one left there.
-        self.footprints.removed(&staged);
-        if let Some(charge) = self.footprints.file(&staged) {
-            charge.grow_to(data.len() as u64)?;
+        // What a failed earlier write left there takes its room until this one
+        // replaces it: its charge stays through a refusal and is grown only
+        // by what this write needs past it.
+        let charge = self.footprints.file(&staged);
+        if let Some(charge) = &charge {
+            charge.grow_appending(data.len() as u64)?;
         }
-        std::fs::write(&staged, data)?;
+        let written = std::fs::write(&staged, data);
+        if let Some(charge) = &charge {
+            match std::fs::metadata(&staged) {
+                Ok(meta) => charge.settle(allocated_bytes(&meta)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => self.footprints.removed(&staged),
+                // Its size cannot be read: the charge made ahead stands.
+                Err(_) => {}
+            }
+        }
+        written?;
         std::fs::rename(&staged, &target)?;
         self.footprints.renamed(&staged, &target)
     }
@@ -181,3 +194,7 @@ impl Directory for ScratchDirectory {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests;

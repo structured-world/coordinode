@@ -102,6 +102,31 @@ fn removal_truncation_and_rename_keep_the_account_exact() {
     assert_eq!(charged(&fs), 0);
 }
 
+/// A directory removal that fails leaves what is still on disk charged, and
+/// one that succeeds gives it back. Bug prevented: the failure gave back
+/// every file under the path, and growth took the room they still held. A
+/// file in the directory's place refuses the removal on every platform.
+#[test]
+fn a_failed_directory_removal_keeps_what_is_left_charged() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = metered(dir.path(), 64 * UNIT);
+    let path = dir.path().join("tree");
+    let mut file = create(&fs, &path);
+    file.write_all(&vec![1u8; 5 * UNIT as usize]).unwrap();
+    drop(file);
+    let held = crate::engine::footprint::allocated_at(&path).unwrap();
+    assert!(held >= 5 * UNIT);
+
+    fs.remove_dir_all(&path).unwrap_err();
+    assert!(path.exists());
+    assert_eq!(charged(&fs), held);
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    fs.remove_dir_all(&path).unwrap();
+    assert_eq!(charged(&fs), 0);
+}
+
 /// A hard link through the wrapper costs nothing more; the bytes come back
 /// with the last name.
 #[cfg(unix)]

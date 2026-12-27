@@ -64,9 +64,12 @@ pub fn prune_checkpoints(engine: &StorageEngine, root: &Path, keep: usize) -> St
     let remove_count = all.len() - keep;
     let mut removed = 0;
     for (_, path) in all.into_iter().take(remove_count) {
-        let pruned = std::fs::remove_dir_all(&path);
+        if let Err(e) = std::fs::remove_dir_all(&path) {
+            // What the removal left on disk stays charged.
+            engine.footprints().removed_partly(&path);
+            return Err(StorageError::Io(format!("prune checkpoint {path:?}: {e}")));
+        }
         engine.footprints().removed_tree(&path);
-        pruned.map_err(|e| StorageError::Io(format!("prune checkpoint {path:?}: {e}")))?;
         removed += 1;
     }
     Ok(removed)
