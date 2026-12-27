@@ -93,7 +93,8 @@ impl Docs for TestEnv {
 
 /// Run the build of `def` to the end of its executor.
 fn build(builds: &IndexBuildService, def: &IndexDefinition) -> Option<IndexBuildOutcome> {
-    builds.submit(def.generation).expect("submit");
+    let left = builds.submit_vector(def, None).expect("submit");
+    assert!(left.is_none(), "no claim was handed over");
     builds.wait_here(def.generation)
 }
 
@@ -252,6 +253,88 @@ fn a_survey_that_could_not_be_recorded_is_told_and_taken_up_again() {
     assert_eq!(
         env.known().dimension_of(def.id),
         Some(CatalogDimension::Bound(2))
+    );
+}
+
+/// A build left by an earlier process whose index cannot be read as it is
+/// taken up is refused to whoever takes the work up, who tries again: no
+/// executor ends without the outcome, which would leave the record with
+/// nobody to end it. The index is registered here only after the refusal, and
+/// the next attempt ends the build for the commits waiting for it.
+#[test]
+fn a_build_whose_index_cannot_be_read_is_left_to_the_next_attempt() {
+    let env = env();
+    env.put_vector("Doc", 1, &[1.0, 0.0]);
+    let def = env.create(VectorMetric::L2);
+    let builds = env.service(1);
+
+    INDEX_READS_FAILING.store(1, Ordering::SeqCst);
+    let refused = builds.resume();
+
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|e| e.contains("the catalog is unavailable")),
+        "{refused:?}"
+    );
+    assert!(
+        builds.wait_here(def.generation).is_none(),
+        "an executor took a build of an index nobody read"
+    );
+    assert_eq!(env.state(&def), Some(BuildState::Accepted));
+    env.known().follow_dimension(&def);
+    let claim = env.known().register_for_build(def.clone(), None);
+    assert!(claim.is_some());
+    drop(claim);
+    assert_eq!(
+        env.known().dimension_of(def.id),
+        Some(CatalogDimension::Open)
+    );
+    let seen = env.known().held_changes().seen();
+
+    assert_eq!(builds.resume().expect("resume again"), [def.generation]);
+    builds.wait_here(def.generation);
+
+    assert_eq!(env.state(&def), Some(BuildState::Published));
+    assert_eq!(env.bound(&def), Some(2));
+    assert_eq!(
+        env.known().dimension_of(def.id),
+        Some(CatalogDimension::Bound(2))
+    );
+    assert_ne!(env.known().held_changes().seen(), seen, "nobody was woken");
+}
+
+/// What a survey still reading for an earlier generation of an index meets
+/// says nothing of the later one: a commit is not let through by it.
+#[test]
+fn a_vector_met_for_an_earlier_generation_says_nothing_of_the_later_one() {
+    let env = env();
+    env.put_vector("Doc", 1, &[1.0, 0.0]);
+    let def = env.create(VectorMetric::L2);
+    let member = Arc::clone(&env);
+    let mut later = def.clone();
+    *BEFORE_SCAN.lock() = Some(Box::new(move |_| {
+        let store = LocalIndexStore::new(&member.engine);
+        let mut txn = member.begin();
+        later.generation = store
+            .allocate_generation_txn(&mut txn)
+            .expect("a later generation");
+        store.put_definition_txn(&mut txn, &later).expect("move on");
+        commit(&mut txn).expect("commit the later generation");
+        member.known().follow_dimension(&later);
+    }));
+
+    build(&env.service(1), &def);
+
+    assert!(BEFORE_SCAN.lock().is_none(), "the reading was met");
+    assert_ne!(
+        env.stored(&def).expect("the index stands").generation,
+        def.generation
+    );
+    assert_eq!(env.bound(&def), None);
+    assert_eq!(
+        env.known().dimension_of(def.id),
+        Some(CatalogDimension::Open)
     );
 }
 

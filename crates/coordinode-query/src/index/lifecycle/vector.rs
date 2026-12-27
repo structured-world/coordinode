@@ -252,6 +252,20 @@ impl IndexBuildService {
     }
 }
 
+/// How many of the next reads of the index an unfinished build is of fail, as
+/// a catalog that cannot be read for a moment.
+#[cfg(test)]
+static INDEX_READS_FAILING: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+fn index_read_fails() -> bool {
+    use core::sync::atomic::Ordering::SeqCst;
+    INDEX_READS_FAILING
+        .try_update(SeqCst, SeqCst, |left| left.checked_sub(1))
+        .is_ok()
+}
+
 /// How one reading of the vectors stored for an index ended.
 enum Surveyed {
     /// The build has an outcome.
@@ -279,6 +293,10 @@ impl Shared {
         &self,
         generation: GenerationId,
     ) -> Result<Option<IndexDefinition>, StoreError> {
+        #[cfg(test)]
+        if index_read_fails() {
+            return Err(StoreError::Invariant("the catalog is unavailable".into()));
+        }
         let store = LocalIndexStore::new(self.env.engine());
         let Some((record, _)) = store.load_build(generation)? else {
             return Ok(None);
