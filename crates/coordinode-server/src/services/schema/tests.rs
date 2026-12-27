@@ -838,9 +838,12 @@ async fn repairs_of_an_unknown_build_are_told_from_none() {
 /// and its repairs of the view, so the call failed with NOT_FOUND while the
 /// view still held both, and a drop between the two reads could be answered
 /// with an empty list, a state the build was never in.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_build_is_listed_with_its_repair_until_the_view_holds_the_drop() {
-    let (svc, _dir) = test_service();
+    // On a member of a group: only its log lets a timestamp not logged yet
+    // hold the view back while a later commit applies.
+    let (executor, _node, _dir) = crate::services::statement::tests::raft().await;
+    let svc = SchemaServiceImpl::new(Arc::clone(executor.database()));
     svc.database()
         .write()
         .execute_cypher("CREATE (:Customer {email: 'same@x'}), (:Customer {email: 'same@x'})")
@@ -888,6 +891,18 @@ async fn a_dropped_build_is_listed_with_its_repair_until_the_view_holds_the_drop
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    // What a statement run now reads of the same build.
+    let called = svc
+        .database()
+        .read()
+        .execute_cypher_shared(
+            &format!("CALL db.indexBuildRepairs({operation}) YIELD newValue RETURN newValue"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .map(|listed| listed.rows.len());
     let under_the_view = repairs_of(&svc, operation).await;
 
     drop(held);
@@ -897,6 +912,7 @@ async fn a_dropped_build_is_listed_with_its_repair_until_the_view_holds_the_drop
         .expect("dropped");
     let gone = repairs_of(&svc, operation).await;
 
+    assert_eq!(called.expect("the statement's view holds the build"), 1);
     assert_eq!(
         under_the_view.expect("the view still holds the build"),
         before
