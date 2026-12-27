@@ -2943,6 +2943,71 @@ fn the_first_vectors_of_a_transaction_share_one_dimension() {
     }
 }
 
+/// The first vector committed to an index that declares no dimension fixes
+/// it, with that commit and not once the graph takes the vector: with the
+/// graph kept behind, of two transactions bringing first vectors of different
+/// dimensions one commits and the other is refused over the dimension, with
+/// nothing of it stored. A transaction rolled back fixes nothing, a vector of
+/// the dimension fixed is taken by an ordinary statement, and a reopened
+/// database holds later writes to the same dimension.
+/// Bug prevented: the dimension was known only to the graph, so both commits
+/// were accepted, and the index failed over the vector it could not take.
+#[test]
+fn the_first_committed_vector_fixes_the_dimension_before_the_graph_takes_it() {
+    use coordinode_embed::vector_worker::BEFORE_FOLD;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut db = Database::open(tmp.path()).expect("open");
+    db.execute_cypher(r#"CREATE VECTOR INDEX l2_idx ON :Embed(vec) OPTIONS {metric: "l2"}"#)
+        .expect("create l2 index");
+    await_folded(&db);
+    // No commit reaches the graph until `release` goes: nothing is ever
+    // sent, so the wait ends with the sender.
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    *BEFORE_FOLD.lock() = Some(Box::new(move || assert!(released.recv().is_err())));
+
+    let writing = |db: &Database, statement: &str| {
+        let tx = db.begin_transaction().expect("begin");
+        db.execute_in_transaction(tx, statement, None)
+            .unwrap_or_else(|e| panic!("{statement}: the commit judges: {e}"));
+        tx
+    };
+    let abandoned = writing(
+        &db,
+        "CREATE (:Embed {name: 'gone', vec: [1.0, 0.0, 0.0, 0.0]})",
+    );
+    db.rollback_transaction(abandoned).expect("roll back");
+    let near = writing(&db, "CREATE (:Embed {name: 'near', vec: [1.0, 0.0]})");
+    let other = writing(&db, "CREATE (:Embed {name: 'other', vec: [1.0, 0.0, 0.0]})");
+    db.commit_transaction(near).expect("the first vector");
+    match db.commit_transaction(other) {
+        Err(DatabaseError::VectorRefused { error, .. }) => assert_eq!(
+            error,
+            VectorDomainError::DimensionMismatch { left: 3, right: 2 }
+        ),
+        other => panic!("expected a refusal over the dimension, got {other:?}"),
+    }
+    assert_eq!(embed_count(&mut db), 1, "nothing of the refused one landed");
+    db.execute_cypher("CREATE (:Embed {name: 'far', vec: [0.0, 1.0]})")
+        .expect("of the dimension fixed");
+
+    drop(release);
+    await_folded(&db);
+    let health = db
+        .vector_index_registry()
+        .health_snapshot("Embed", "vec")
+        .expect("the index");
+    assert!(health.is_ready(), "{health:?}");
+    drop(db);
+
+    let mut db = Database::open(tmp.path()).expect("reopen");
+    assert_eq!(
+        refused(db.execute_cypher("CREATE (:Embed {name: 'late', vec: [1.0, 0.0, 0.0]})")),
+        VectorDomainError::DimensionMismatch { left: 3, right: 2 }
+    );
+    assert_eq!(embed_count(&mut db), 2);
+}
+
 /// A query vector its metric cannot evaluate is a domain error of the
 /// statement, by the index's path and by the exhaustive one alike, never an
 /// empty or NaN-scored answer.

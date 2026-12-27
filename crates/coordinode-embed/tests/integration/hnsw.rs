@@ -2872,6 +2872,74 @@ fn a_filter_keeping_non_null_keys_lets_the_index_answer_a_descending_ordering() 
     assert!(run(&mut db, &filtered(3), Value::Null).is_empty());
 }
 
+/// An index created through the Rust API over nodes already stored answers
+/// for them: the nearest one, written and folded before the index and never
+/// touched again, is found with the index alone answering, as the scan finds
+/// it, before and after a reopen.
+/// Bug prevented: the index was registered ready with its graph empty, and
+/// only later writes reached it.
+#[test]
+fn an_index_created_through_the_api_holds_the_nodes_stored_before_it() {
+    use coordinode_core::graph::types::{Value, VectorMetric};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    db.execute_cypher("CREATE (:T {i: 1, e: [1.0, 0.0]})")
+        .expect("the near one");
+    await_folded(db.vector_index_registry());
+    db.create_vector_index(
+        "t_e",
+        "T",
+        "e",
+        coordinode_query::index::VectorIndexConfig {
+            dimensions: 2,
+            metric: VectorMetric::Cosine,
+            ..Default::default()
+        },
+    )
+    .expect("index");
+    db.execute_cypher("CREATE (:T {i: 2, e: [0.0, 1.0]})")
+        .expect("the far one");
+
+    let nearest = |db: &mut Database, key: &str| {
+        let query = format!(
+            "MATCH (n:T) WHERE vector_similarity(n.e, $q) IS NOT NULL \
+             RETURN n.i AS i ORDER BY {key} DESC LIMIT 1"
+        );
+        let q = Value::Array(vec![Value::Float(1.0), Value::Float(0.0)]);
+        let rows = db
+            .execute_cypher_with_params(&query, [("q".to_string(), q)].into_iter().collect())
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
+        let plan = db
+            .explain_cypher(&query.replace("$q", "[1.0, 0.0]"))
+            .expect("explain");
+        (top_k_column(&rows, "i"), plan)
+    };
+    for reopened in [false, true] {
+        if reopened {
+            drop(db);
+            db = Database::open(dir.path()).expect("reopen");
+        }
+        await_folded(db.vector_index_registry());
+        let health = db
+            .vector_index_registry()
+            .health_snapshot("T", "e")
+            .expect("the index");
+        assert!(health.is_ready(), "reopened {reopened}: {health:?}");
+
+        let (scanned, plan) = nearest(&mut db, "vector_similarity(n.e, $q) + 0.0");
+        assert!(!plan.contains("HnswScan("), "the reference scans: {plan}");
+        assert_eq!(scanned, [1]);
+        let (found, plan) = nearest(&mut db, "vector_similarity(n.e, $q)");
+        assert!(
+            plan.contains("HnswScan(") && plan.contains("vectors only"),
+            "the index answers alone: {plan}"
+        );
+        assert_eq!(found, scanned, "reopened {reopened}");
+        let graph = db.vector_index_registry().get("T", "e").expect("the graph");
+        assert_eq!(graph.read().expect("graph").len(), 2);
+    }
+}
+
 /// A query vector the metric cannot evaluate against the stored vectors is
 /// a domain error in every top-k form, with and without an index, and never
 /// a NULL key: the rows without a vector beside it do not turn the refusal
