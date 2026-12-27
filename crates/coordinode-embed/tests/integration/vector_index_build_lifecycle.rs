@@ -126,14 +126,9 @@ fn create_items(db: &mut Database, range: std::ops::Range<usize>) {
     .expect("create items");
 }
 
-/// The node id of every item written as a row from `from` on, by row, in one
-/// scan.
-fn node_ids_from(db: &mut Database, from: usize) -> Vec<(usize, u64)> {
-    let mut ids: Vec<(usize, u64)> = db
-        .execute_cypher(&format!(
-            "MATCH (n:Item) WHERE n.ext_id >= {from} RETURN n.ext_id AS row, id(n) AS id"
-        ))
-        .expect("look up items")
+/// The rows and node ids `result` holds, by row.
+fn rows_and_ids(result: &[coordinode_query::executor::row::Row]) -> Vec<(usize, u64)> {
+    let mut ids: Vec<(usize, u64)> = result
         .iter()
         .map(|r| {
             let field = |name: &str| r.get(name).and_then(|v| v.as_int()).expect(name);
@@ -145,6 +140,104 @@ fn node_ids_from(db: &mut Database, from: usize) -> Vec<(usize, u64)> {
         .collect();
     ids.sort_unstable();
     ids
+}
+
+/// The node id of every item written as a row from `from` on, by row, in one
+/// scan of the label, and the timestamp that scan read at. The statement runs
+/// as [`Database::execute_cypher`] runs it, under the handle's own defaults.
+fn node_ids_from(db: &mut Database, from: usize) -> (Vec<(usize, u64)>, u64) {
+    let read = db
+        .execute_cypher_full(
+            &format!("MATCH (n:Item) WHERE n.ext_id >= {from} RETURN n.ext_id AS row, id(n) AS id"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("look up items");
+    let read_ts = read.write_stats.read_ts.expect("the view read");
+    (rows_and_ids(&read.rows), read_ts)
+}
+
+/// Why the label scan that returned `found` at `read_ts` lacks some of the
+/// rows of `written`: whether each was committed above the view, or stood in
+/// it and was missed. Read after the fact, for the failure's message only.
+fn describe_missing_rows(
+    db: &Database,
+    written: std::ops::Range<usize>,
+    found: &[(usize, u64)],
+    read_ts: u64,
+) -> String {
+    use coordinode_core::graph::node::NodeId;
+    use coordinode_core::txn::read_concern::{ReadConcern, ReadConcernLevel};
+
+    let in_flight = db.engine().pending_commits().in_flight();
+    let from = written.start;
+    let missing_of = |rows: &[(usize, u64)]| -> Vec<usize> {
+        written
+            .clone()
+            .filter(|row| rows.binary_search_by_key(row, |&(r, _)| r).is_err())
+            .collect()
+    };
+    let scan = |pattern: &str, at: Option<u64>| -> Result<Vec<(usize, u64)>, String> {
+        let concern = at.map(|ts| ReadConcern {
+            level: ReadConcernLevel::Snapshot,
+            at_timestamp: Some(ts),
+            ..ReadConcern::default()
+        });
+        db.execute_cypher_shared(
+            &format!(
+                "MATCH {pattern} WHERE n.ext_id >= {from} RETURN n.ext_id AS row, id(n) AS id"
+            ),
+            None,
+            None,
+            concern.as_ref(),
+            None,
+        )
+        .map(|read| rows_and_ids(&read.rows))
+        .map_err(|e| e.to_string())
+    };
+    // Without a label every record of the shard is read, no posting is.
+    let records_at_view = scan("(n)", Some(read_ts)).map(|rows| missing_of(&rows));
+    let label_at_view = scan("(n:Item)", Some(read_ts)).map(|rows| missing_of(&rows));
+    let label_now = scan("(n:Item)", None).map(|rows| missing_of(&rows));
+    let records_now = scan("(n)", None);
+
+    let missing = missing_of(found);
+    let repeated: Vec<usize> = found
+        .windows(2)
+        .filter(|pair| pair[0].0 == pair[1].0)
+        .map(|pair| pair[0].0)
+        .collect();
+    // The commit of each missing row, from the record as it stands now.
+    let commits: Vec<(usize, String)> = missing
+        .iter()
+        .map(|&row| {
+            let commit = match &records_now {
+                Err(e) => format!("records unread: {e}"),
+                Ok(rows) => match rows.binary_search_by_key(&row, |&(r, _)| r) {
+                    Err(_) => "no record".to_owned(),
+                    Ok(at) => match db.node_version(NodeId::from_raw(rows[at].1)) {
+                        Ok(Some(ts)) if ts > read_ts => {
+                            format!("committed at {ts}, above the view")
+                        }
+                        Ok(Some(ts)) => format!("committed at {ts}, within the view"),
+                        Ok(None) => "no version".to_owned(),
+                        Err(e) => format!("version unread: {e}"),
+                    },
+                },
+            };
+            (row, commit)
+        })
+        .collect();
+    format!(
+        "the label scan read at {read_ts}; commits in flight right after it: {in_flight}\n\
+         missing rows and their commits: {commits:?}\n\
+         repeated rows: {repeated:?}\n\
+         missing at the same view, reading every record: {records_at_view:?}\n\
+         missing at the same view, reading the label again: {label_at_view:?}\n\
+         missing at a new view, reading the label: {label_now:?}"
+    )
 }
 
 /// Statements that keep committing for the whole length of a build, each in
@@ -211,8 +304,14 @@ fn writes_across_a_build_are_in_the_index(n: usize) {
         late += 20;
     }
 
-    let ids = node_ids_from(&mut db, n);
-    assert_eq!(ids.len(), late - n, "every row written is in the store");
+    let (ids, read_ts) = node_ids_from(&mut db, n);
+    assert!(
+        ids.iter().map(|&(row, _)| row).eq(n..late),
+        "{} rows read of {} written across the build:\n{}",
+        ids.len(),
+        late - n,
+        describe_missing_rows(&db, n..late, &ids, read_ts)
+    );
     let registry = db.vector_index_registry();
     // The embedded database keeps its nodes on shard 1.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
