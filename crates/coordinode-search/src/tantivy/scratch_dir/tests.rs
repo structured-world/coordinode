@@ -62,6 +62,100 @@ fn a_staged_file_left_by_a_failed_write_stays_charged_until_replaced() {
     assert!(replaced < left + 24 * UNIT as u64, "{replaced}");
 }
 
+/// A file of `units` filled with `byte`, written as an index writes one.
+fn write_file(scratch: &ScratchDirectory, name: &str, byte: u8, units: usize) {
+    let mut writer = scratch.open_write(Path::new(name)).unwrap();
+    writer.write_all(&vec![byte; units * UNIT]).unwrap();
+    writer.terminate().unwrap();
+}
+
+/// A slice from the middle of the file `name`, the handles it was read
+/// through dropped.
+fn slice_of(scratch: &ScratchDirectory, name: &str) -> OwnedBytes {
+    let file = scratch.open_read(Path::new(name)).unwrap();
+    let bytes = file.read_bytes().unwrap();
+    bytes.slice(UNIT..3 * UNIT)
+}
+
+/// A file removed while a slice of it is held keeps its blocks, and its
+/// charge: another file that does not fit beside them is refused, and fits
+/// once the last slice goes. Bug prevented: the removal gave the bytes back
+/// at once, and growth passed the limit by whatever searches still mapped.
+/// Unix only: Windows refuses to remove a mapped file.
+#[cfg(unix)]
+#[test]
+fn a_removed_file_stays_charged_while_a_slice_of_it_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    // Room for the 24 units written last with as much ahead of them, not for
+    // the 16 removed before them as well.
+    let footprints = limited(dir.path(), 60 * UNIT as u64);
+    let scratch = ScratchDirectory::open(dir.path(), footprints.clone()).unwrap();
+    write_file(&scratch, "segment", 1, 16);
+    let written = charged(&footprints);
+    assert!(written >= 16 * UNIT as u64, "{written}");
+    let slice = slice_of(&scratch, "segment");
+    let last = slice.clone();
+
+    scratch.delete(Path::new("segment")).unwrap();
+    assert!(!dir.path().join("segment").exists());
+    drop(slice);
+    assert_eq!(last.as_slice(), vec![1u8; 2 * UNIT]);
+    let next = vec![2u8; 24 * UNIT];
+    let refused = scratch.atomic_write(Path::new("next"), &next).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::StorageFull);
+    assert_eq!(charged(&footprints), written);
+
+    drop(last);
+    assert_eq!(charged(&footprints), 0);
+    scratch.atomic_write(Path::new("next"), &next).unwrap();
+    assert_eq!(std::fs::read(dir.path().join("next")).unwrap(), next);
+}
+
+/// A file made under the name of a removed one has a charge of its own: a
+/// slice of the removed file keeps that file's bytes charged, and letting it
+/// go gives back those alone.
+#[cfg(unix)]
+#[test]
+fn a_slice_keeps_the_charge_of_its_own_file_when_the_name_is_reused() {
+    let dir = tempfile::tempdir().unwrap();
+    let footprints = limited(dir.path(), 1 << 20);
+    let scratch = ScratchDirectory::open(dir.path(), footprints.clone()).unwrap();
+    write_file(&scratch, "segment", 1, 16);
+    let old = charged(&footprints);
+    let slice = slice_of(&scratch, "segment");
+    scratch.delete(Path::new("segment")).unwrap();
+
+    write_file(&scratch, "segment", 2, 4);
+    let new = allocated_at(&dir.path().join("segment")).unwrap();
+    assert_eq!(charged(&footprints), old + new);
+    assert_eq!(slice.as_slice(), vec![1u8; 2 * UNIT]);
+
+    drop(slice);
+    assert_eq!(charged(&footprints), new);
+}
+
+/// Windows refuses to remove a mapped file: its charge stays with its name,
+/// and the removal that succeeds once the mapping is gone gives it back.
+#[cfg(windows)]
+#[test]
+fn a_mapped_file_that_cannot_be_removed_stays_charged() {
+    let dir = tempfile::tempdir().unwrap();
+    let footprints = limited(dir.path(), 1 << 20);
+    let scratch = ScratchDirectory::open(dir.path(), footprints.clone()).unwrap();
+    write_file(&scratch, "segment", 1, 16);
+    let written = charged(&footprints);
+    let slice = slice_of(&scratch, "segment");
+
+    scratch.delete(Path::new("segment")).unwrap_err();
+    assert!(dir.path().join("segment").exists());
+    assert_eq!(charged(&footprints), written);
+
+    drop(slice);
+    assert_eq!(charged(&footprints), written);
+    scratch.delete(Path::new("segment")).unwrap();
+    assert_eq!(charged(&footprints), 0);
+}
+
 /// An index made anew over a directory that cannot be cleared fails with
 /// what is left still charged; once it can be, the index is made and only its
 /// own files are charged. Bug prevented: the failure gave back every file

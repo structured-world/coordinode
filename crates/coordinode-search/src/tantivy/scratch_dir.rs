@@ -11,6 +11,8 @@
 //! Its files are charged to the owned footprint of the endpoint holding them
 //! before they grow: an index build that does not fit stops with
 //! [`io::ErrorKind::StorageFull`] instead of passing the endpoint's limit.
+//! A file removed while a search still reads it keeps its blocks until the
+//! last mapping of it goes, and stays charged until then.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
@@ -20,10 +22,12 @@ use std::sync::Arc;
 use coordinode_storage::engine::footprint::{
     FileCharge, Footprints, allocated_at, allocated_bytes,
 };
+use owning_ref::BoxRef;
+use parking_lot::Mutex;
 use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
 use tantivy::directory::{
-    AntiCallToken, Directory, DirectoryLock, FileHandle, Lock, MmapDirectory, TerminatingWrite,
-    WatchCallback, WatchHandle, WritePtr,
+    AntiCallToken, Directory, DirectoryLock, FileHandle, Lock, MmapDirectory, OwnedBytes,
+    TerminatingWrite, WatchCallback, WatchHandle, WritePtr,
 };
 
 /// A memory-mapped directory whose writes are never synced. Only for an
@@ -33,6 +37,28 @@ pub struct ScratchDirectory {
     inner: MmapDirectory,
     root: PathBuf,
     footprints: Footprints,
+    /// Held while a name comes to mean another file, on disk and in the
+    /// account, and while a file is mapped and its charge looked up: a
+    /// mapping is joined to the charge of the file it maps, not of one that
+    /// took the name in between.
+    names: Arc<Mutex<()>>,
+}
+
+/// A mapped file with its charge. The fields drop in this order: the bytes
+/// are given back after this mapping is gone.
+struct Mapped {
+    bytes: OwnedBytes,
+    _charge: Arc<FileCharge>,
+}
+
+/// `bytes`, a mapping of the file charged as `charge`, keeping the charge as
+/// long as any slice of them.
+fn charged_mapping(bytes: OwnedBytes, charge: Arc<FileCharge>) -> OwnedBytes {
+    let mapped = Box::new(Mapped {
+        bytes,
+        _charge: charge,
+    });
+    OwnedBytes::new(BoxRef::new(mapped).map(|mapped| mapped.bytes.as_slice()))
 }
 
 impl ScratchDirectory {
@@ -50,6 +76,7 @@ impl ScratchDirectory {
             inner: MmapDirectory::open(root)?,
             root: root.to_path_buf(),
             footprints,
+            names: Arc::default(),
         })
     }
 }
@@ -112,10 +139,20 @@ impl Drop for UnsyncedWriter {
 
 impl Directory for ScratchDirectory {
     fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
-        self.inner.get_file_handle(path)
+        let _named = self.names.lock();
+        let handle = self.inner.get_file_handle(path)?;
+        let Some(charge) = self.footprints.file(&self.root.join(path)) else {
+            // No limit to hold the file to.
+            return Ok(handle);
+        };
+        let bytes = handle
+            .read_bytes(0..handle.len())
+            .map_err(|e| OpenReadError::wrap_io_error(e, path.to_path_buf()))?;
+        Ok(Arc::new(charged_mapping(bytes, charge)))
     }
 
     fn delete(&self, path: &Path) -> Result<(), DeleteError> {
+        let _named = self.names.lock();
         self.inner.delete(path)?;
         self.footprints.removed(&self.root.join(path));
         Ok(())
@@ -127,6 +164,7 @@ impl Directory for ScratchDirectory {
 
     fn open_write(&self, path: &Path) -> Result<WritePtr, OpenWriteError> {
         let full = self.root.join(path);
+        let _named = self.names.lock();
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -178,6 +216,7 @@ impl Directory for ScratchDirectory {
             }
         }
         written?;
+        let _named = self.names.lock();
         std::fs::rename(&staged, &target)?;
         self.footprints.renamed(&staged, &target)
     }
