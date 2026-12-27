@@ -16,7 +16,7 @@ use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::tap::{Tapped, WriteTap};
 use coordinode_storage::error::StorageError;
 use coordinode_vector::health::HealthSignal;
-use coordinode_vector::hnsw::HnswIndex;
+use coordinode_vector::hnsw::{AdmissionError, HnswIndex};
 
 use crate::index::BuildToken;
 
@@ -112,6 +112,53 @@ enum ScanFailure {
     Released(String),
     /// Anything else; the build fails with it.
     Failed(String),
+}
+
+/// What a scan brought to the indexes so far.
+#[derive(Default)]
+struct Taken {
+    /// Vectors met, over all the indexes.
+    vectors: u64,
+    /// The first vector the graph refused while the survey went on.
+    refused: Option<AdmissionError>,
+}
+
+/// How far a scan is.
+struct ScanProgress {
+    started: std::time::Instant,
+    /// The nodes there are to read, by an estimate that is never zero.
+    total: f64,
+    scanned: u64,
+}
+
+impl ScanProgress {
+    /// A scan of about `total` nodes, starting now.
+    fn of(total: usize) -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            total: total.max(1) as f64,
+            scanned: 0,
+        }
+    }
+
+    /// Count one node read. Returns whether a report is due.
+    fn passed_one(&mut self) -> bool {
+        self.scanned += 1;
+        self.scanned.is_multiple_of(PROGRESS_INTERVAL)
+    }
+
+    /// The part of the nodes read, never the whole before the end, and the
+    /// milliseconds the rest takes at that pace.
+    fn fraction_and_eta(&self) -> (f32, u64) {
+        let fraction = ((self.scanned as f64) / self.total).min(0.99) as f32;
+        let elapsed_ms = self.started.elapsed().as_millis() as u64;
+        let eta_ms = if fraction > 0.0 {
+            ((elapsed_ms as f64) * ((1.0 - fraction as f64) / fraction as f64)) as u64
+        } else {
+            0
+        };
+        (fraction, eta_ms)
+    }
 }
 
 /// How a build ended: it finished, or it was asked to stop.
@@ -527,20 +574,13 @@ impl VectorBuild<'_> {
                 "the build snapshot {snapshot} is already outside retention"
             ))
         })?;
-        let started = std::time::Instant::now();
         // Upper bound over every version and tombstone the levels hold, for
         // the whole partition rather than these labels: deliberately
         // generous, since a progress bar that overshoots and stalls at 100%
         // reads as a hang.
-        let estimated_total = LocalNodeStore
-            .approximate_count(self.engine)
-            .unwrap_or(0)
-            .max(1) as f64;
-        let mut written = 0u64;
-        let mut since_report = 0u64;
-        let mut scanned = 0u64;
-        // The first vector the graph refused while the survey went on.
-        let mut refused = None;
+        let estimated_total = LocalNodeStore.approximate_count(self.engine).unwrap_or(0);
+        let mut progress = ScanProgress::of(estimated_total);
+        let mut taken = Taken::default();
         let cancelled = LocalNodeStore
             .for_each_in_shard_at_snapshot(
                 self.engine,
@@ -548,52 +588,14 @@ impl VectorBuild<'_> {
                 self.shard_id,
                 &|| self.token.is_cancelled(),
                 &mut |node_id, _key, record| {
-                    scanned += 1;
-                    for target in self.targets {
-                        if let Some(vec_data) = target.member(record) {
-                            written += 1;
-                            if let Some(survey) = survey {
-                                if !survey.meet(vec_data.len()) {
-                                    return Ok(std::ops::ControlFlow::Break(()));
-                                }
-                                if refused.is_some() {
-                                    continue;
-                                }
-                            }
-                            // A stored vector the index cannot take fails the
-                            // build with the reason rather than leave the node
-                            // out of it.
-                            let inserted = super::vector_registry::insert_one(
-                                target.hnsw,
-                                node_id.as_raw(),
-                                &vec_data,
-                            );
-                            match inserted {
-                                Err(e) if survey.is_some() => refused = Some(e),
-                                inserted => inserted?,
-                            }
-                        }
+                    if self
+                        .take_node(node_id, record, survey, &mut taken)?
+                        .is_break()
+                    {
+                        return Ok(std::ops::ControlFlow::Break(()));
                     }
-                    since_report += 1;
-                    if since_report >= PROGRESS_INTERVAL {
-                        since_report = 0;
-                        // Cancelled, the index is another's to report on. The
-                        // walk itself ends then: ended here, it would pass
-                        // for one read to the end.
-                        if self.token.is_cancelled() {
-                            return Ok(std::ops::ControlFlow::Continue(()));
-                        }
-                        let fraction = ((scanned as f64) / estimated_total).min(0.99) as f32;
-                        let elapsed_ms = started.elapsed().as_millis() as u64;
-                        let eta_ms = if fraction > 0.0 {
-                            ((elapsed_ms as f64) * ((1.0 - fraction as f64) / fraction as f64))
-                                as u64
-                        } else {
-                            0
-                        };
-                        for target in self.targets {
-                            target.health.report_rebuild_progress(fraction, eta_ms);
-                        }
+                    if progress.passed_one() {
+                        self.report(&progress);
                     }
                     Ok(std::ops::ControlFlow::Continue(()))
                 },
@@ -610,17 +612,71 @@ impl VectorBuild<'_> {
         // this build's.
         if !cancelled
             && let Some(survey) = survey
-            && !(survey.concluded)(survey.found.get(), written)
+            && !(survey.concluded)(survey.found.get(), taken.vectors)
         {
             return Ok(BuildOutcome::Cancelled);
         }
         if cancelled || self.token.is_cancelled() {
             return Ok(BuildOutcome::Cancelled);
         }
-        if let Some(refused) = refused {
+        if let Some(refused) = taken.refused {
             return Err(ScanFailure::Failed(refused.to_string()));
         }
-        Ok(BuildOutcome::Complete { scanned: written })
+        Ok(BuildOutcome::Complete {
+            scanned: taken.vectors,
+        })
+    }
+
+    /// Bring the scanned node `node_id` into every index it is a member of,
+    /// and its vectors to `survey`. Breaks once two of them decided it: they
+    /// differ in dimension.
+    ///
+    /// # Errors
+    ///
+    /// A stored vector the index cannot take, unless a survey is still to
+    /// read the others: it fails the build with the reason rather than leave
+    /// the node out of the index.
+    fn take_node(
+        &self,
+        node_id: NodeId,
+        record: &NodeRecord,
+        survey: Option<&Survey<'_>>,
+        taken: &mut Taken,
+    ) -> Result<std::ops::ControlFlow<()>, AdmissionError> {
+        for target in self.targets {
+            let Some(vector) = target.member(record) else {
+                continue;
+            };
+            taken.vectors += 1;
+            if survey.is_some_and(|survey| !survey.meet(vector.len())) {
+                return Ok(std::ops::ControlFlow::Break(()));
+            }
+            // Of what the graph refused only the first counts, and the graph
+            // takes no more: the survey alone reads on.
+            if taken.refused.is_some() {
+                continue;
+            }
+            let inserted =
+                super::vector_registry::insert_one(target.hnsw, node_id.as_raw(), &vector);
+            match inserted {
+                Err(refused) if survey.is_some() => taken.refused = Some(refused),
+                inserted => inserted?,
+            }
+        }
+        Ok(std::ops::ControlFlow::Continue(()))
+    }
+
+    /// Publish how far the scan is, unless the build was cancelled: the
+    /// indexes are another's to report on then. The walk ends on the token by
+    /// itself, never here, where it would pass for one read to the end.
+    fn report(&self, progress: &ScanProgress) {
+        if self.token.is_cancelled() {
+            return;
+        }
+        let (fraction, eta_ms) = progress.fraction_and_eta();
+        for target in self.targets {
+            target.health.report_rebuild_progress(fraction, eta_ms);
+        }
     }
 
     /// Fold the nodes behind `keys`, Node-partition keys the write tap
