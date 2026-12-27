@@ -26,7 +26,7 @@ use super::{
 
 mod gained;
 
-use gained::GainedDimensions;
+use gained::{GainedDimension, GainedDimensions};
 
 /// The longest a certification waiting for search indexes sleeps without a
 /// change of what they hold: every change and the service's stop wake it
@@ -568,71 +568,46 @@ impl Shared {
             else {
                 return Ok(Some(Executed::Outcome(IndexBuildOutcome::Cancelled)));
             };
-            if record.state != (BuildState::Running { executor: token }) {
-                return Ok(Some(match terminal_outcome(&record.state) {
-                    Some(outcome) => Executed::Outcome(outcome),
-                    None => Executed::Lost,
-                }));
+            if let Some(ended) = no_longer_held(&record.state, token) {
+                return Ok(Some(ended));
             }
             // Read after the record: an index whose stored vectors were
             // surveyed since then moved it (`Shared::publish_surveyed`).
-            let mut taken = Vec::new();
-            if coupled && refusals.labels.is_empty() {
-                let gained =
-                    gained::gained_dimensions(env.engine(), env.vector_registry(), generation);
-                match gained.map_err(text)? {
-                    GainedDimensions::Known(indexes) => taken = indexes,
-                    GainedDimensions::Unknown(_) => return Ok(None),
-                    GainedDimensions::Refused(why) => *refusals = Refusals::by_index(labels, &why),
-                }
-            }
-            let refused = &mut refusals.labels;
-            if coupled && !refused.is_empty() {
-                withdraw_all(labels, refused);
-            }
+            let taken = if coupled {
+                self.decide_coupled(generation, labels, refusals)?
+            } else {
+                Some(Vec::new())
+            };
+            let Some(mut taken) = taken else {
+                return Ok(None);
+            };
             let committed = {
                 let mut txn = begin_catalog_move(env);
-                let withdrawn =
-                    match stage_candidates(env.engine(), &mut txn, labels, generation, refused) {
-                        Err(e) if is_being_applied(&e) => continue,
-                        staged => staged.map_err(text)?,
-                    };
-                if coupled && withdrawn.len() > refused.len() {
-                    // A coupled candidate vanished after others were staged
-                    // in force: none of them may be. Staged again, all
-                    // withdrawn.
-                    drop(txn);
-                    *refused = withdrawn;
+                let staged = stage_set(
+                    env.engine(),
+                    &mut txn,
+                    labels,
+                    generation,
+                    coupled.then_some(taken.as_slice()),
+                    &mut refusals.labels,
+                )?;
+                let Some(withdrawn) = staged else {
                     continue;
-                }
-                let gained = if withdrawn.is_empty() {
-                    if coupled {
-                        stage_scope_changes(env.engine(), &mut txn, labels, generation)
-                            .map_err(text)?;
-                    }
-                    gained::stage_gained(env.engine(), &mut txn, generation, &taken)
-                } else {
-                    gained::stage_none_gained(env.engine(), &mut txn, generation)
                 };
-                match gained {
-                    Err(e) if is_being_applied(&e) => continue,
-                    staged => staged.map_err(text)?,
-                }
+                let concluded = if withdrawn.is_empty() {
+                    PartState::InForce
+                } else {
+                    taken.clear();
+                    PartState::Withdrawn
+                };
                 stage_selection_conclusion(
                     env.engine(),
                     &mut txn,
                     generation,
-                    if withdrawn.is_empty() {
-                        PartState::InForce
-                    } else {
-                        PartState::Withdrawn
-                    },
+                    concluded,
                     page_bytes,
                 )
                 .map_err(text)?;
-                if !withdrawn.is_empty() {
-                    taken.clear();
-                }
                 let (state, outcome) = ending(&withdrawn, refusals.cause);
                 record.state = state;
                 record.refused = withdrawn;
@@ -643,11 +618,7 @@ impl Shared {
             };
             match committed {
                 Ok(outcome) => {
-                    if let Some(registry) = env.vector_registry() {
-                        for (index, dimension) in taken.iter().filter_map(|t| t.taken()) {
-                            registry.take_dimension(index, dimension);
-                        }
-                    }
+                    self.take_gained(&taken);
                     refresh_lookup(env, generation, page_bytes).map_err(text)?;
                     return Ok(Some(Executed::Outcome(outcome)));
                 }
@@ -660,6 +631,93 @@ impl Shared {
             "the certification {} kept moving while it was being concluded",
             generation.as_raw()
         ))
+    }
+
+    /// What the coupled change `generation` of `labels` gives each index, as
+    /// it stands now; none when the change is refused, by `refusals` already
+    /// or by an index that cannot hold what it brings, every label then named
+    /// in them. `None` when it is not known yet: nothing is to be put in
+    /// force or withdrawn.
+    fn decide_coupled(
+        &self,
+        generation: GenerationId,
+        labels: &[String],
+        refusals: &mut Refusals,
+    ) -> Result<Option<Vec<GainedDimension>>, String> {
+        if refusals.labels.is_empty() {
+            let env = self.env.as_ref();
+            let gained = gained::gained_dimensions(env.engine(), env.vector_registry(), generation);
+            match gained.map_err(text)? {
+                GainedDimensions::Known(indexes) => return Ok(Some(indexes)),
+                GainedDimensions::Unknown(_) => return Ok(None),
+                GainedDimensions::Refused(why) => *refusals = Refusals::by_index(labels, &why),
+            }
+        }
+        withdraw_all(labels, &mut refusals.labels);
+        Ok(Some(Vec::new()))
+    }
+
+    /// Have this member's indexes take the dimensions the committed change
+    /// gave them.
+    fn take_gained(&self, gained: &[GainedDimension]) {
+        let Some(registry) = self.env.vector_registry() else {
+            return;
+        };
+        for (index, dimension) in gained.iter().filter_map(GainedDimension::taken) {
+            registry.take_dimension(index, dimension);
+        }
+    }
+}
+
+/// How a certification whose record is at `state` ended for the executor
+/// holding `token`; `None` while it is that executor's.
+fn no_longer_held(state: &BuildState, token: u64) -> Option<Executed> {
+    if *state == (BuildState::Running { executor: token }) {
+        return None;
+    }
+    Some(match terminal_outcome(state) {
+        Some(outcome) => Executed::Outcome(outcome),
+        None => Executed::Lost,
+    })
+}
+
+/// Stage the outcome of the set `labels` of the certification `generation`:
+/// the candidates [put in force or withdrawn](stage_candidates), and what that
+/// gives the indexes. `coupled` is what a coupled set gives them, and `None`
+/// for one whose candidates stand each for itself. Returns the labels not put
+/// in force.
+///
+/// `None` when it is to be staged again in a fresh transaction: against a
+/// commit still being applied, or because a coupled candidate vanished after
+/// others were staged in force, of which none may be then. `refused` names
+/// them all for the next time.
+fn stage_set(
+    engine: &coordinode_storage::engine::core::StorageEngine,
+    txn: &mut coordinode_storage::engine::transaction::Transaction<'_>,
+    labels: &[String],
+    generation: GenerationId,
+    coupled: Option<&[GainedDimension]>,
+    refused: &mut Vec<(String, String)>,
+) -> Result<Option<Vec<(String, String)>>, String> {
+    let withdrawn = match stage_candidates(engine, txn, labels, generation, refused) {
+        Err(e) if is_being_applied(&e) => return Ok(None),
+        staged => staged.map_err(text)?,
+    };
+    if coupled.is_some() && withdrawn.len() > refused.len() {
+        *refused = withdrawn;
+        return Ok(None);
+    }
+    let gained = if withdrawn.is_empty() {
+        if coupled.is_some() {
+            stage_scope_changes(engine, txn, labels, generation).map_err(text)?;
+        }
+        gained::stage_gained(engine, txn, generation, coupled.unwrap_or_default())
+    } else {
+        gained::stage_none_gained(engine, txn, generation)
+    };
+    match gained {
+        Err(e) if is_being_applied(&e) => Ok(None),
+        staged => staged.map(|()| Some(withdrawn)).map_err(text),
     }
 }
 
