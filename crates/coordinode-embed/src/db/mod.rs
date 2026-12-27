@@ -3508,15 +3508,26 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// The records could not be read.
+    /// The records could not be read, or this member has no view to read yet
+    /// and the database's statement timeout ended the wait for one.
     pub fn index_build_repairs(
         &self,
         operation: coordinode_query::index::GenerationId,
     ) -> Result<Vec<coordinode_query::index::DuplicateRepairRecord>, DatabaseError> {
-        let (view, _pin) = self.engine.pin_latest_view();
+        let view = self.pin_statement_view()?;
         Ok(coordinode_modality::LocalIndexStore::new(&self.engine)
-            .list_repairs_at(view, operation)
+            .list_repairs_at(view.seqno, operation)
             .map_err(coordinode_query::executor::runner::ExecutionError::from)?)
+    }
+
+    /// The view a statement of this database run now without settings of its
+    /// own would read, pinned.
+    fn pin_statement_view(&self) -> Result<PinnedView, DatabaseError> {
+        self.pin_whole_view(
+            self.read_concern.is_durable(),
+            &CausalBound::default(),
+            Some(&self.default_budget()),
+        )
     }
 
     /// [`Self::index_build_repairs`], telling an operation this member's
@@ -3525,13 +3536,13 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// The records could not be read.
+    /// As [`Self::index_build_repairs`].
     pub fn find_index_build_repairs(
         &self,
         operation: coordinode_query::index::GenerationId,
     ) -> Result<Option<Vec<coordinode_query::index::DuplicateRepairRecord>>, DatabaseError> {
-        let (view, _pin) = self.engine.pin_latest_view();
-        Ok(self.index_builds.repairs_at(view, operation)?)
+        let view = self.pin_statement_view()?;
+        Ok(self.index_builds.repairs_at(view.seqno, operation)?)
     }
 
     /// How index builds run: how many fill indexes at once and how long a
