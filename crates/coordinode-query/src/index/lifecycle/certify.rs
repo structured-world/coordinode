@@ -20,7 +20,7 @@ use coordinode_modality::{
 
 use super::{
     BuildError, BuildPhase, Executed, GenerationId, IndexBuildOutcome, IndexBuildService, Shared,
-    begin_catalog_move, cannot_move_here, is_being_applied, is_contention, move_attempts,
+    Slot, begin_catalog_move, cannot_move_here, is_being_applied, is_contention, move_attempts,
     next_token, terminal_outcome, text,
 };
 
@@ -58,7 +58,9 @@ impl IndexBuildService {
     ///
     /// The executor thread could not be started.
     pub fn submit_certification(&self, generation: GenerationId) -> Result<(), String> {
-        self.spawn(generation, move |shared| shared.certify(generation))
+        self.spawn(generation, Slot::Running { local: false }, move |shared| {
+            shared.certify(generation)
+        })
     }
 
     /// Cancel the certification `generation`: its candidates are withdrawn,

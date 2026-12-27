@@ -1577,16 +1577,11 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
             .admitted(&request, coordinode_embed::CallPurpose::Read)?;
         let operation = operation_from_proto(request.into_inner().operation)?;
         let repairs = super::blocking(|| {
-            let db = database.read();
-            if db
-                .index_build(operation, Duration::ZERO)
+            database
+                .read()
+                .find_index_build_repairs(operation)
                 .map_err(db_error_to_status)?
-                .is_none()
-            {
-                return Err(unknown_build(operation));
-            }
-            db.index_build_repairs(operation)
-                .map_err(db_error_to_status)
+                .ok_or_else(|| unknown_build(operation))
         })?;
         Ok(Response::new(schema::ListIndexBuildRepairsResponse {
             repairs: repairs

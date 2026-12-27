@@ -138,20 +138,9 @@ impl Procedure for IndexBuildProcedure {
                     .mvcc_snapshot
                     .or(ctx.txn.adj_snapshot())
                     .unwrap_or_else(|| ctx.engine.view_snapshot());
-                let store = coordinode_modality::LocalIndexStore::new(ctx.engine);
-                if !store.has_build_at(view, operation)? {
-                    // A build this member runs for itself keeps no record in
-                    // any view, and repairs nothing.
-                    let unrecorded = builds
-                        .status(operation, Duration::ZERO)?
-                        .is_some_and(|status| status.record.is_none());
-                    if !unrecorded {
-                        return Err(unknown(&self.signature.name, operation));
-                    }
-                    return Ok(Vec::new());
-                }
-                Ok(store
-                    .list_repairs_at(view, operation)?
+                Ok(builds
+                    .repairs_at(view, operation)?
+                    .ok_or_else(|| unknown(&self.signature.name, operation))?
                     .into_iter()
                     .map(|r| {
                         vec![

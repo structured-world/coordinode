@@ -3519,6 +3519,21 @@ impl Database {
             .map_err(coordinode_query::executor::runner::ExecutionError::from)?)
     }
 
+    /// [`Self::index_build_repairs`], telling an operation this member's
+    /// reads know from one they do not: `None` when no index build has
+    /// `operation` in the view the repairs are read at.
+    ///
+    /// # Errors
+    ///
+    /// The records could not be read.
+    pub fn find_index_build_repairs(
+        &self,
+        operation: coordinode_query::index::GenerationId,
+    ) -> Result<Option<Vec<coordinode_query::index::DuplicateRepairRecord>>, DatabaseError> {
+        let (view, _pin) = self.engine.pin_latest_view();
+        Ok(self.index_builds.repairs_at(view, operation)?)
+    }
+
     /// How index builds run: how many fill indexes at once and how long a
     /// backfill waits for the transactions opened before its index.
     pub fn index_build_config(&self) -> coordinode_query::index::IndexBuildConfig {

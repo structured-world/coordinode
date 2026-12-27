@@ -181,7 +181,10 @@ pub enum IndexBuildOutcome {
 /// Where an executor of this process stands with one build.
 enum Slot {
     /// An executor thread has it.
-    Running,
+    Running {
+        /// A build this member runs for itself, which no record tells of.
+        local: bool,
+    },
     /// The executor reached this outcome.
     Done(IndexBuildOutcome),
     /// The executor lost the build to another one (after a leader change),
@@ -851,7 +854,9 @@ impl IndexBuildService {
     ///
     /// The executor thread could not be started.
     pub fn submit(&self, generation: GenerationId) -> Result<(), String> {
-        self.spawn(generation, move |shared| shared.execute(generation))
+        self.spawn(generation, Slot::Running { local: false }, move |shared| {
+            shared.execute(generation)
+        })
     }
 
     /// Run `build`, a build this member runs for itself, as the build of
@@ -863,7 +868,7 @@ impl IndexBuildService {
     ///
     /// The executor thread could not be started.
     pub fn run_local(&self, generation: GenerationId, build: LocalBuild) -> Result<(), String> {
-        self.spawn(generation, move |shared| {
+        self.spawn(generation, Slot::Running { local: true }, move |shared| {
             let _seat = shared.seat(generation);
             shared.set_phase(generation, BuildPhase::Indexing { indexed: None });
             Executed::Outcome(match build(shared.env.as_ref()) {
@@ -877,10 +882,11 @@ impl IndexBuildService {
 
     /// Run `work` for the build of `generation` on a thread of its own,
     /// unless an executor of this process already has the build, and keep
-    /// its outcome for the waiters.
+    /// its outcome for the waiters. It is held as `running` meanwhile.
     fn spawn(
         &self,
         generation: GenerationId,
+        running: Slot,
         work: impl FnOnce(&Arc<Shared>) -> Executed + Send + 'static,
     ) -> Result<(), String> {
         if self
@@ -892,10 +898,10 @@ impl IndexBuildService {
         }
         {
             let mut slots = self.shared.slots.lock();
-            if matches!(slots.get(&generation), Some(Slot::Running)) {
+            if matches!(slots.get(&generation), Some(Slot::Running { .. })) {
                 return Ok(());
             }
-            slots.insert(generation, Slot::Running);
+            slots.insert(generation, running);
         }
         let shared = Arc::clone(&self.shared);
         let spawned = std::thread::Builder::new()
@@ -1021,17 +1027,17 @@ impl IndexBuildService {
         let mut slots = self.shared.slots.lock();
         loop {
             #[cfg(any(test, feature = "test-hooks"))]
-            if matches!(slots.get(&generation), Some(Slot::Running)) {
+            if matches!(slots.get(&generation), Some(Slot::Running { .. })) {
                 on_operation_wait();
             }
             match slots.get(&generation) {
                 Some(Slot::Done(outcome)) => return Ok(Some(outcome.clone())),
-                Some(Slot::Running) if given_up(cancelled.as_ref()) => {
+                Some(Slot::Running { .. }) if given_up(cancelled.as_ref()) => {
                     return Err(StoreError::Budget(
                         coordinode_core::budget::BudgetStop::Cancelled,
                     ));
                 }
-                Some(Slot::Running) => match deadline {
+                Some(Slot::Running { .. }) => match deadline {
                     Some(at) => {
                         if coordinode_core::blocking::may_block(|| {
                             self.shared.finished.wait_until(&mut slots, at)
@@ -1065,7 +1071,7 @@ impl IndexBuildService {
         loop {
             match slots.get(&generation) {
                 Some(Slot::Done(outcome)) => return Some(outcome.clone()),
-                Some(Slot::Running) => self.shared.finished.wait(&mut slots),
+                Some(Slot::Running { .. }) => self.shared.finished.wait(&mut slots),
                 Some(Slot::Lost) | None => return None,
             }
         }
@@ -1391,6 +1397,32 @@ impl IndexBuildService {
             phase,
             index,
         }))
+    }
+
+    /// The duplicates the build of `generation` repaired, in node order, as
+    /// the view at `view` holds them; `None` when that view knows no such
+    /// build. Both are read on the one view, whatever [`Self::status`] shows
+    /// by now: an operation past the view is not known there, and one dropped
+    /// past it still is. A build this member runs for itself is in no view:
+    /// known while it runs, with nothing repaired. The caller holds the view.
+    ///
+    /// # Errors
+    ///
+    /// The records could not be read; the view is no longer retained.
+    pub fn repairs_at(
+        &self,
+        view: coordinode_storage::engine::StorageSnapshot,
+        generation: GenerationId,
+    ) -> Result<Option<Vec<coordinode_modality::DuplicateRepairRecord>>, StoreError> {
+        let store = LocalIndexStore::new(self.shared.env.engine());
+        if store.has_build_at(view, generation)? {
+            return store.list_repairs_at(view, generation).map(Some);
+        }
+        let local = matches!(
+            self.shared.slots.lock().get(&generation),
+            Some(Slot::Running { local: true })
+        );
+        Ok(local.then(Vec::new))
     }
 }
 
