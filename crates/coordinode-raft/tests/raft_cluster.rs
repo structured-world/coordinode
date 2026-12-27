@@ -1154,8 +1154,7 @@ async fn a_member_with_a_stopped_journal_keeps_answering_and_catches_up() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_without_room_for_a_snapshot_waits_and_catches_up() {
     const LIMIT: u64 = 64 << 20;
-    // Less than the client reserve, so the member takes no entry, and less
-    // than the snapshot's rows.
+    // Less than the snapshot's rows.
     const LEFT: u64 = 512 << 10;
     const ROWS: u64 = 64;
     let row = |n: u64| -> Vec<u8> {
@@ -1210,7 +1209,39 @@ async fn a_member_without_room_for_a_snapshot_waits_and_catches_up() {
         write("node:1:before".to_owned(), b"v".to_vec()).await;
         assert!(await_replicated(&n2.engine, b"node:1:before", b"v").await);
 
-        // Member 2 is left without room: the group goes on without it.
+        // The group goes on without member 2, which gets none of the rows as
+        // entries: short of room alone, it still takes the committed ones.
+        coordinode_raft::cluster::nemesis::isolate(2, &[1, 3]);
+        let mut first_row = None;
+        for n in 0..ROWS {
+            let written = write(format!("node:1:row:{n}"), row(n)).await;
+            first_row = first_row.or(written.applied_index);
+        }
+        let first_row = first_row.expect("a replicated write has an index");
+        // No member keeps the log, so only a snapshot brings member 2 on,
+        // whoever leads.
+        let last = n1.node.applied_index();
+        await_condition(Duration::from_secs(30), "member 3 applies the rows", || {
+            n3.node.applied_index() >= last
+        })
+        .await;
+        for holder in [&n1, &n3] {
+            holder.node.checkpoint().await.expect("snapshot");
+            let raft = holder.node.raft();
+            raft.trigger().purge_log(last).await.expect("trigger purge");
+            await_condition(Duration::from_secs(30), "the log is purged", || {
+                let purged = raft.metrics().borrow_watched().purged;
+                purged.is_some_and(|id| id.index >= last)
+            })
+            .await;
+        }
+        let reached = n2.node.raft().metrics().borrow_watched().last_log_index;
+        assert!(
+            reached.is_none_or(|index| index < first_row),
+            "member 2 has entries through {reached:?}, the rows begin at {first_row}"
+        );
+
+        // It is back with less room than the snapshot needs.
         let scratch = n2._dir.path().join("scratch");
         let taken = n2.engine.footprints().file(&scratch).expect("a limit");
         let mut ask = LIMIT;
@@ -1221,20 +1252,7 @@ async fn a_member_without_room_for_a_snapshot_waits_and_catches_up() {
         }
         taken.truncate_to(taken.bytes() - LEFT);
         eprintln!("member 2 left without room: {}", stands(&n2));
-        for n in 0..ROWS {
-            write(format!("node:1:row:{n}"), row(n)).await;
-        }
-        eprintln!("member 2 after the rows: {}", stands(&n2));
-
-        // The leader lets its log go, so only a snapshot brings member 2 on.
-        let last = n1.node.applied_index();
-        n1.node.checkpoint().await.expect("snapshot");
-        n1.node
-            .raft()
-            .trigger()
-            .purge_log(last)
-            .await
-            .expect("trigger purge");
+        coordinode_raft::cluster::nemesis::heal();
         // Member 2 has the whole snapshot and found no room for it: only it
         // is under a shortage in this process.
         let waits = &coordinode_raft::snapshot::ROOM_WAITS;
@@ -1259,7 +1277,15 @@ async fn a_member_without_room_for_a_snapshot_waits_and_catches_up() {
         assert!(running.is_ok(), "member 2 stopped: {running:?}");
         let held = |key: &[u8]| n2.engine.get(Partition::Node, key).expect("get");
         assert_eq!(held(b"node:1:before").as_deref(), Some(b"v".as_slice()));
-        assert_eq!(held(b"node:1:row:0"), None, "nothing installed in part");
+        for n in 0..ROWS {
+            let key = format!("node:1:row:{n}");
+            assert!(
+                held(key.as_bytes()).is_none(),
+                "{key} is there, the snapshot is installed in part: {}",
+                stands(&n2)
+            );
+        }
+        assert!(n2.node.applied_index() < first_row, "{}", stands(&n2));
 
         n2.engine.footprints().removed(&scratch);
         drop(taken);
@@ -1272,13 +1298,9 @@ async fn a_member_without_room_for_a_snapshot_waits_and_catches_up() {
         .await;
         for n in 0..ROWS {
             let key = format!("node:1:row:{n}");
-            assert_eq!(
-                n2.engine
-                    .get(Partition::Node, key.as_bytes())
-                    .expect("get")
-                    .as_deref(),
-                Some(row(n).as_slice()),
-                "{key}"
+            assert!(
+                held(key.as_bytes()).as_deref() == Some(row(n).as_slice()),
+                "{key} is not the leader's"
             );
         }
         let footprint = n2.engine.footprints().get("default").expect("a limit");
