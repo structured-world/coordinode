@@ -283,6 +283,8 @@ async fn a_repair_on_the_leader_reaches_a_follower() {
 /// leader still owed its log an earlier timestamp: every entry since closes
 /// nothing past that one.
 struct PublishedUnderABound {
+    held: HeldBound,
+    owed_at: u64,
     follower: Member,
     /// Held so the group keeps its leader.
     leader: Member,
@@ -290,9 +292,26 @@ struct PublishedUnderABound {
     repair: coordinode_query::index::DuplicateRepairRecord,
     /// The commit that renamed the node, as the follower holds it.
     version: u64,
-    /// The timestamp owed; dropped, the bounds pass it.
+}
+
+/// The timestamp a leader owes its log, and the statement answered only once
+/// the leader's view covers what it published, which that timestamp prevents.
+/// Dropped, it lets the statement go on, whatever ended the test.
+struct HeldBound {
     owed: coordinode_storage::engine::pending::Unlogged,
-    owed_at: u64,
+    created: std::thread::JoinHandle<Result<(), crate::DatabaseError>>,
+}
+
+impl HeldBound {
+    /// Let the bounds pass the timestamp, then take the statement's answer.
+    async fn release(self) {
+        let Self { owed, created } = self;
+        drop(owed);
+        tokio::task::spawn_blocking(move || created.join().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }
 
 impl PublishedUnderABound {
@@ -332,12 +351,9 @@ impl PublishedUnderABound {
         let engine = leader.db.read().engine_shared();
         let oracle = Arc::clone(leader.db.read().oracle());
         let (owed_at, owed) = engine.pending_commits().obligate(|| oracle.next().as_raw());
+        let held = HeldBound { owed, created };
         leader.db.read().rollback_transaction(older).unwrap();
         await_build(&follower, "user_email", is_published).await;
-        tokio::task::spawn_blocking(move || created.join().unwrap())
-            .await
-            .unwrap()
-            .unwrap();
 
         let (repair, version) = {
             let db = follower.db.read();
@@ -349,13 +365,13 @@ impl PublishedUnderABound {
             (repair, version)
         };
         Self {
+            held,
+            owed_at,
             follower,
             leader,
             operation: waiting.generation,
             repair,
             version,
-            owed,
-            owed_at,
         }
     }
 }
@@ -496,10 +512,10 @@ async fn a_published_repair_is_read_once_the_followers_view_covers_it() {
         leader: _leader,
         repair,
         version,
-        owed,
+        held,
         ..
     } = published;
-    drop(owed);
+    held.release().await;
     covered(&follower, version).await;
     let (after, snapshot) = read_repair(&follower, &repair, version);
     assert!(
@@ -533,7 +549,7 @@ async fn a_statement_reads_repairs_and_their_nodes_on_one_snapshot() {
         operation,
         repair,
         version,
-        owed,
+        held,
         ..
     } = PublishedUnderABound::build().await;
     let listed = || -> Vec<(Value, Value)> {
@@ -553,7 +569,7 @@ async fn a_statement_reads_repairs_and_their_nodes_on_one_snapshot() {
     };
     assert_eq!(listed(), [], "the view ends before the repair");
 
-    drop(owed);
+    held.release().await;
     covered(&follower, version).await;
     let new = Value::String(repair.new);
     assert_eq!(listed(), [(new.clone(), new)]);
