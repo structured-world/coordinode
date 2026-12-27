@@ -110,6 +110,32 @@ fn a_removed_file_stays_charged_while_a_slice_of_it_is_held() {
     assert_eq!(std::fs::read(dir.path().join("next")).unwrap(), next);
 }
 
+/// A name whose file was removed while a slice of it is held opens nothing,
+/// and charges nothing more, until a file is made under it; without a limit
+/// too, where nothing is charged. Bug prevented: the name went on opening the
+/// removed file for as long as any search held a piece of it.
+#[test]
+fn a_removed_name_opens_nothing_while_a_slice_of_its_file_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    for footprints in [limited(dir.path(), 1 << 20), Footprints::default()] {
+        let scratch = ScratchDirectory::open(dir.path(), footprints.clone()).unwrap();
+        write_file(&scratch, "segment", 1, 16);
+        let written = charged(&footprints);
+        let slice = slice_of(&scratch, "segment");
+        scratch.delete(Path::new("segment")).unwrap();
+
+        let opened = scratch.open_read(Path::new("segment"));
+        assert!(
+            matches!(opened, Err(OpenReadError::FileDoesNotExist(_))),
+            "{opened:?}"
+        );
+        assert_eq!(charged(&footprints), written);
+        assert_eq!(slice.as_slice(), vec![1u8; 2 * UNIT]);
+        drop(slice);
+        assert_eq!(charged(&footprints), 0);
+    }
+}
+
 /// A file made under the name of a removed one whose slice is still held is
 /// read as itself, and each keeps its own charge: letting the slice of the
 /// removed file go gives back that file's bytes alone. Bug prevented: the
@@ -143,27 +169,20 @@ fn a_name_made_anew_reads_and_charges_its_own_file() {
     assert_eq!(charged(&footprints), 0);
 }
 
-/// A file replaced by an atomic write while a slice of it is held is read as
-/// its replacement, once and again, and a file made anew under the name after
-/// that as itself; without a limit too, where nothing is charged.
+/// A file written atomically reads as its last content, and only that content
+/// is charged.
 #[test]
-fn a_name_replaced_atomically_reads_as_its_replacement() {
+fn an_atomically_replaced_file_reads_and_charges_its_last_content() {
     let dir = tempfile::tempdir().unwrap();
-    let scratch = ScratchDirectory::open(dir.path(), Footprints::default()).unwrap();
-    write_file(&scratch, "meta", 1, 4);
-    let mapped = slice_of(&scratch, "meta");
-    let mut held = Vec::new();
-    for byte in 2..4 {
-        let data = vec![byte; 3 * UNIT];
+    let footprints = limited(dir.path(), 1 << 20);
+    let scratch = ScratchDirectory::open(dir.path(), footprints.clone()).unwrap();
+    for (byte, units) in [(1u8, 16), (2, 4), (3, 8)] {
+        let data = vec![byte; units * UNIT];
         scratch.atomic_write(Path::new("meta"), &data).unwrap();
-        held.push(slice_of(&scratch, "meta"));
-        assert_eq!(held.last().unwrap().as_slice(), vec![byte; 2 * UNIT]);
+        assert_eq!(scratch.atomic_read(Path::new("meta")).unwrap(), data);
+        let held = allocated_at(&dir.path().join("meta")).unwrap();
+        assert_eq!(charged(&footprints), held);
     }
-    scratch.delete(Path::new("meta")).unwrap();
-    write_file(&scratch, "meta", 4, 4);
-    assert_eq!(slice_of(&scratch, "meta").as_slice(), vec![4u8; 2 * UNIT]);
-    assert_eq!(mapped.as_slice(), vec![1u8; 2 * UNIT]);
-    assert_eq!(held[0].as_slice(), vec![2u8; 2 * UNIT]);
 }
 
 /// A removal Windows refuses, for a handle that shares no deletion, leaves
