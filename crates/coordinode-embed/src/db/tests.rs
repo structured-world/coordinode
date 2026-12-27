@@ -4170,7 +4170,9 @@ fn a_read_at_a_named_time_waits_for_exactly_that_time() {
 /// not gone yet, and waits. A read at a time the clock has not reached is refused, not slept up to.
 #[test]
 fn a_read_at_a_time_no_wait_brings_is_refused_at_once() {
-    use coordinode_core::budget::BudgetStop;
+    use std::sync::atomic::Ordering;
+
+    use coordinode_core::budget::{BudgetStop, CancelFlag};
     use coordinode_core::txn::read_concern::ReadConcern;
 
     let (db, _dir, _) = indexed_post();
@@ -4182,11 +4184,15 @@ fn a_read_at_a_time_no_wait_brings_is_refused_at_once() {
     db.engine()
         .set_gc_watermark(db.oracle.current().as_raw() + 1);
     let ahead = db.oracle.current().as_raw() + 3_600_000_000;
+    // How the read ended, whether it fell asleep in a wait, and how many turns
+    // its waits took, entering one being the first. It has no deadline, whose
+    // expiry before any wait would pass for one; a read asleep is cancelled.
     let read = |pattern: &str, at: u64, by_clause: bool| {
-        // A read that waits ends with the deadline, whose outcome is another.
+        let turns = || super::CAUSAL_WAIT_TURNS.load(Ordering::SeqCst);
+        let cancel = CancelFlag::new();
         let options = StatementOptions {
             read_concern: (!by_clause).then(|| ReadConcern::snapshot_at(at)),
-            deadline: Some(Instant::now() + Duration::from_millis(200)),
+            cancel: Some(cancel.clone()),
             ..StatementOptions::default()
         };
         let clause = if by_clause {
@@ -4195,26 +4201,39 @@ fn a_read_at_a_time_no_wait_brings_is_refused_at_once() {
             String::new()
         };
         let query = format!("MATCH {pattern} RETURN p.title AS t{clause}");
-        db.execute_cypher_shared_with(&query, None, None, &options)
-            .map(drop)
+        let before = turns();
+        let asleep = super::CAUSAL_WAIT_SLEEPS.load(Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            let reading = scope.spawn(|| {
+                db.execute_cypher_shared_with(&query, None, None, &options)
+                    .map(drop)
+            });
+            let slept = sleeps_in_a_wait(&reading, asleep);
+            cancel.cancel();
+            let ended = reading.join().expect("the read thread");
+            (ended, slept, turns() - before)
+        })
     };
     // An edge is read from the row versions alone.
     let (nodes, edges) = ("(p:Post)", "(p:Post)-[:CITES]->(:Post)");
     for by_clause in [false, true] {
         let refused = read(edges, gone, by_clause);
         assert!(
-            matches!(refused, Err(DatabaseError::OutsideRetention { requested, .. }) if requested == gone),
+            matches!(refused, (Err(DatabaseError::OutsideRetention { requested, .. }), false, 0) if requested == gone),
             "by clause {by_clause}: {refused:?}"
         );
         let refused = read(nodes, ahead, by_clause);
         assert!(
-            matches!(refused, Err(DatabaseError::ReadNotReady { requested, .. }) if requested == ahead),
+            matches!(refused, (Err(DatabaseError::ReadNotReady { requested, .. }), false, 0) if requested == ahead),
             "by clause {by_clause}: {refused:?}"
         );
     }
     let waited = read(nodes, gone, true);
     assert!(
-        matches!(waited, Err(DatabaseError::Budget(BudgetStop::Deadline))),
+        matches!(
+            waited,
+            (Err(DatabaseError::Budget(BudgetStop::Cancelled)), true, 1..)
+        ),
         "{waited:?}"
     );
 }
