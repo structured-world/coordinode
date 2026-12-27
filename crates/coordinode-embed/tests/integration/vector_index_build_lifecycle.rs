@@ -11,6 +11,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use coordinode_embed::Database;
+use coordinode_query::index::vector_build::BEFORE_HAND_OVER;
+
+/// How long the scan of a few hundred vectors is given. Only stops a build
+/// that never gets through it from hanging the run.
+const SCANNED: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Back-to-back CREATE / DROP of the same index must never collide with its
 /// own build. The loop is what makes it a test: the failure is a race, and a
@@ -166,6 +171,7 @@ fn writes_across_a_build_are_in_the_index(n: usize) {
     for start in (0..n).step_by(500) {
         create_items(&mut db, start..start + 500);
     }
+    let (scanned, finish) = super::helpers::hold_at(&BEFORE_HAND_OVER);
     db.execute_cypher(
         "CREATE VECTOR INDEX item_emb ON :Item(embedding) \
          OPTIONS {m: 16, ef_construction: 100, metric: \"euclidean\", dimensions: 8, \
@@ -174,25 +180,32 @@ fn writes_across_a_build_are_in_the_index(n: usize) {
     .expect("create vector index");
 
     let mut late = n;
-    // The first writes land while the build is held, so some are written
-    // during it however fast the machine builds; the rest go on until the
-    // build is done.
-    {
-        let registry = db.vector_index_registry();
-        let graph = registry.get("Item", "embedding").expect("the index");
-        let health = registry
-            .health_handle("Item", "embedding")
-            .expect("the build's health");
-        let _hold = graph.read().expect("the graph");
+    // Writes land while the build scans, then with the scan done and the
+    // build stopped before its handover, so some come between the two
+    // however fast the machine builds; the rest go on until the build is
+    // done. A build that ends without stopping there leaves nothing to wait
+    // for.
+    while scanned.try_recv().is_err() {
         assert!(
-            health.snapshot().is_rebuilding(),
-            "the build finished before the writes started"
+            !db.index_builds().is_empty(),
+            "the build ended before its handover"
         );
-        for _ in 0..2 {
-            create_items(&mut db, late..late + 20);
-            late += 20;
-        }
+        create_items(&mut db, late..late + 20);
+        late += 20;
     }
+    let health = db
+        .vector_index_registry()
+        .health_handle("Item", "embedding")
+        .expect("the build's health");
+    assert!(
+        health.snapshot().is_rebuilding(),
+        "the build is not held before its handover"
+    );
+    for _ in 0..2 {
+        create_items(&mut db, late..late + 20);
+        late += 20;
+    }
+    drop(finish);
     while !db.index_builds().is_empty() {
         create_items(&mut db, late..late + 20);
         late += 20;
@@ -239,23 +252,20 @@ fn writes_across_a_build_are_in_the_index(n: usize) {
 
 /// The bound on waiting for a building index belongs to the caller: the
 /// session's bound applies to a query that names none, and a query's own hint
-/// wins over it. The build is held, not raced: a read of the index's graph
-/// keeps the build's fold out, so it cannot turn ready while the test holds
-/// it. Held, a read under the session's zero bound is refused at once, and
-/// one with its own bound is refused only after waiting that bound out; let
-/// go, the read with its own bound is served.
+/// wins over it. The build is held, not raced: it stops before its handover,
+/// so it cannot turn ready while the test holds it. Held, a read under the
+/// session's zero bound is refused at once, and one with its own bound is
+/// refused only after waiting that bound out; let go, the read with its own
+/// bound is served.
 #[test]
 fn a_query_hint_bounds_the_wait_over_the_session() {
     const HINTED: std::time::Duration = std::time::Duration::from_millis(300);
     let dir = tempfile::tempdir().expect("tempdir");
     let mut db = Database::open(dir.path()).expect("open db");
-    // Enough vectors that the scan is still running when the test takes its
-    // hold right after CREATE returns.
-    for start in (0..4_000).step_by(2_000) {
-        create_items(&mut db, start..start + 2_000);
-    }
+    create_items(&mut db, 0..500);
     db.execute_cypher("SET vector_build_wait = '0ms'")
         .expect("session bound");
+    let (scanned, finish) = super::helpers::hold_at(&BEFORE_HAND_OVER);
     db.execute_cypher(
         "CREATE VECTOR INDEX item_emb ON :Item(embedding) \
          OPTIONS {m: 16, ef_construction: 100, metric: \"euclidean\", dimensions: 8}",
@@ -266,16 +276,15 @@ fn a_query_hint_bounds_the_wait_over_the_session() {
          ORDER BY d ASC LIMIT 1 RETURN n.ext_id AS ext_id",
         spread_vector(7)
     );
-    let registry = db.vector_index_registry();
-    let graph = registry.get("Item", "embedding").expect("the index");
-    let health = registry
+    let health = db
+        .vector_index_registry()
         .health_handle("Item", "embedding")
         .expect("the build's health");
 
-    let hold = graph.read().expect("the graph");
+    scanned.recv_timeout(SCANNED).expect("the build scanned");
     assert!(
         health.snapshot().is_rebuilding(),
-        "the build finished before the hold, so the reads below prove nothing"
+        "the build is not held before its handover"
     );
     let refused = db.execute_cypher(&search);
     assert!(
@@ -293,7 +302,7 @@ fn a_query_hint_bounds_the_wait_over_the_session() {
         "the query's own bound was waited out, not the session's zero ({:?})",
         asked.elapsed()
     );
-    drop(hold);
+    drop(finish);
 
     let served = db
         .execute_cypher(&format!("{search} /*+ vector_build_wait('10m') */"))
@@ -325,30 +334,32 @@ fn writes_during_a_build_are_drained_into_the_index() {
     )
     .expect("seed vectors");
 
+    let (scanned, finish) = super::helpers::hold_at(&BEFORE_HAND_OVER);
     db.execute_cypher(
         "CREATE VECTOR INDEX doc_emb ON :Doc(embedding) OPTIONS {metric: \"cosine\", online_during_build: \"block\"}",
     )
     .expect("create vector index");
 
-    // The build cannot insert while its graph is held, so it is still in
-    // flight when the late vectors land, however fast the machine is: only
-    // the tap can place them.
+    // The scan is over and its tap open when the late vectors land, however
+    // fast the machine is: only the tap can place them. The build waits at a
+    // step of its own, not for a lock on its graph: the write reads that graph
+    // to be admitted, and would wait behind a build waiting to change it.
     let registry = db.vector_index_registry();
     let graph = registry.get("Doc", "embedding").expect("the index");
     let health = registry
         .health_handle("Doc", "embedding")
         .expect("the build's health");
-    let hold = graph.read().expect("the graph");
+    scanned.recv_timeout(SCANNED).expect("the build scanned");
     assert!(
         health.snapshot().is_rebuilding(),
-        "the build finished before the hold, so the late writes prove nothing"
+        "the build is not held before its handover"
     );
     db.execute_cypher(
         "UNWIND range(1, 200) AS i \
          CREATE (:Doc {tag: 'late', embedding: [0.0, toFloat(i), 0.0]})",
     )
     .expect("write during build");
-    drop(hold);
+    drop(finish);
 
     // The build's own end; the bound only stops a hung build from hanging
     // the run.

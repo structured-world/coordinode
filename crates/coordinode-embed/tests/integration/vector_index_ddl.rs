@@ -3394,25 +3394,7 @@ fn dimension_taken(db: &Database) -> Option<u32> {
 /// is told once it has, and the build goes on when the sender goes, or when
 /// it is cancelled.
 fn hold_scan() -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
-    hold_at(&coordinode_query::index::vector_build::BEFORE_SCAN)
-}
-
-/// [`hold_scan`] at another step of the build.
-fn hold_at(
-    step: &parking_lot::Mutex<Option<coordinode_query::index::vector_build::BeforeTakeHook>>,
-) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
-    let (reached, reaches) = std::sync::mpsc::channel();
-    let (release, released) = std::sync::mpsc::channel::<()>();
-    *step.lock() = Some(Box::new(move |token| {
-        reached.send(()).unwrap_or_default();
-        while !token.is_cancelled()
-            && matches!(
-                released.recv_timeout(std::time::Duration::from_millis(10)),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            )
-        {}
-    }));
-    (reaches, release)
+    super::helpers::hold_at(&coordinode_query::index::vector_build::BEFORE_SCAN)
 }
 
 /// Told when a commit goes to wait for what an index takes.
@@ -3674,7 +3656,8 @@ fn a_build_that_cannot_record_its_outcome_refuses_first_vectors_until_resumed() 
     let other = "CREATE (:Embed {name: 'other', vec: [1.0, 0.0]})";
 
     REFUSE_CATALOG_MOVES.store(true, Ordering::Release);
-    let (built, finish) = hold_at(&coordinode_query::index::vector_build::BEFORE_HAND_OVER);
+    let (built, finish) =
+        super::helpers::hold_at(&coordinode_query::index::vector_build::BEFORE_HAND_OVER);
     let (done, ends) = std::sync::mpsc::channel();
     let (waited, finish) = std::thread::scope(|scope| {
         // The scope's own: a failure in it lets the build go before the write

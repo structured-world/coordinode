@@ -221,6 +221,27 @@ pub fn admit_index(
     def
 }
 
+/// Have the next vector build to reach `step` stop there: the receiver is
+/// told once it has, and the build goes on when the sender goes, or when it
+/// is cancelled. It holds no lock of the index, so statements go on running
+/// beside it.
+pub fn hold_at(
+    step: &parking_lot::Mutex<Option<coordinode_query::index::vector_build::BeforeTakeHook>>,
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (reached, reaches) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    *step.lock() = Some(Box::new(move |token| {
+        reached.send(()).unwrap_or_default();
+        while !token.is_cancelled()
+            && matches!(
+                released.recv_timeout(std::time::Duration::from_millis(10)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            )
+        {}
+    }));
+    (reaches, release)
+}
+
 /// The budget a hand-built test context runs under: the default memory
 /// limit, no deadline.
 fn test_budget() -> std::sync::Arc<coordinode_core::budget::QueryBudget> {
