@@ -7,6 +7,8 @@
 use coordinode_core::graph::types::VectorMetric;
 use coordinode_vector::hnsw::{HnswConfig, QuantizationCodec, SearchResult};
 
+use super::vector_index_ddl::await_folded;
+
 /// The index under test, its fallible calls unwrapped: these tests insert and
 /// query vectors their metric can evaluate.
 struct HnswIndex(coordinode_vector::hnsw::HnswIndex);
@@ -79,21 +81,6 @@ fn search(
             &mut coordinode_core::budget::Unmetered,
         )
         .expect("an evaluable query")
-}
-
-/// Wait until the vector worker has folded every applied commit into the
-/// graph. Tests that read the graph itself need this; a search does not wait,
-/// it answers the unfolded commits from the store.
-fn await_folded(registry: &coordinode_query::index::VectorIndexRegistry) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    // The embedded database keeps its nodes on shard 1.
-    while !registry.delta(1).is_empty() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the vector worker did not fold the applied commits within 60 s"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
 }
 
 // ── Index lifecycle ─────────────────────────────────────────────────
@@ -1252,7 +1239,7 @@ fn vector_threshold_query_is_unaffected_by_index_presence() {
     // The vector worker inserts the committed vectors; the graph itself is
     // read below, so wait for it.
     let registry = db.vector_index_registry();
-    await_folded(registry);
+    await_folded(&db);
 
     // Verify HNSW index has 3 vectors.
     let hnsw_results =
@@ -1405,7 +1392,7 @@ fn create_node_auto_inserts_into_hnsw() {
     // HNSW index should now contain 2 vectors automatically, once the
     // worker has folded the commits.
     let reg = db.vector_index_registry();
-    await_folded(reg);
+    await_folded(&db);
     let results = search(reg, "Movie", "embedding", &[0.9, 0.1, 0.0, 0.0], 10).expect("search");
     assert_eq!(
         results.len(),
@@ -1446,9 +1433,10 @@ fn set_vector_property_updates_hnsw() {
     db.execute_cypher("CREATE (a:Item {name: 'A', v: [0.0, 0.0, 0.0]})")
         .expect("create A");
 
-    // Verify it's in the index once the worker has folded the commit.
+    // Verify it's in the index once the graph is filled for the label this
+    // first node gave an identity.
     let reg = db.vector_index_registry();
-    await_folded(reg);
+    await_folded(&db);
     let results = search(reg, "Item", "v", &[0.0, 0.0, 0.0], 5).expect("search");
     assert_eq!(results.len(), 1, "HNSW should have 1 vector after CREATE");
     let original_id = results[0].id;
@@ -1457,19 +1445,16 @@ fn set_vector_property_updates_hnsw() {
     db.execute_cypher("MATCH (a:Item {name: 'A'}) SET a.v = [10.0, 10.0, 10.0]")
         .expect("set new vector");
 
-    // HNSW now has the updated vector. HnswIndex::insert deduplicates by ID,
-    // so the index should still contain 1 entry (or 2 if no dedup on update).
-    // The important thing is that searching near [10, 10, 10] finds the node.
+    // The node is in the graph once, by its new vector: found by the old one
+    // it would have the same id and another distance.
     let reg = db.vector_index_registry();
-    await_folded(reg);
+    await_folded(&db);
     let results = search(reg, "Item", "v", &[10.0, 10.0, 10.0], 5).expect("search near new vector");
-    assert!(
-        !results.is_empty(),
-        "HNSW should find the node after SET update"
-    );
+    let found: Vec<(u64, f64)> = results.iter().map(|hit| (hit.id, hit.score)).collect();
     assert_eq!(
-        results[0].id, original_id,
-        "nearest to [10,10,10] should be the updated node"
+        found,
+        [(original_id, 0.0)],
+        "the updated node is at no distance from its new vector"
     );
 }
 
@@ -1539,7 +1524,7 @@ fn hnsw_search_after_auto_inserts() {
 
     // HNSW should have all 10 vectors once the worker folded the commits.
     let reg = db.vector_index_registry();
-    await_folded(reg);
+    await_folded(&db);
     let results = search(reg, "Point", "coords", &[5.0, (5.0_f32 * 0.5).sin()], 3).expect("search");
     assert_eq!(
         results.len(),
@@ -1771,7 +1756,7 @@ fn hnsw_persists_across_restart() {
 
         // Verify index works before close, once the worker caught up.
         let reg = db.vector_index_registry();
-        await_folded(reg);
+        await_folded(&db);
         let results =
             search(reg, "Movie", "embedding", &[1.0, 0.0, 0.0, 0.0], 3).expect("search pre-close");
         assert_eq!(results.len(), 3, "should find 3 vectors before close");
@@ -1918,7 +1903,7 @@ fn new_vectors_indexed_after_reopen() {
             .expect("create B");
 
         let reg = db.vector_index_registry();
-        await_folded(reg);
+        await_folded(&db);
         let results = search(reg, "Item", "v", &[0.0, 1.0, 0.0], 5).expect("search after insert");
         assert_eq!(
             results.len(),
@@ -2036,7 +2021,7 @@ fn offloaded_hnsw_search_e2e_through_cypher() {
 
     // Verify the HNSW index has vectors once the worker caught up.
     let reg = db.vector_index_registry();
-    await_folded(reg);
+    await_folded(&db);
     let handle = reg.get("Item", "embedding").expect("index should exist");
     let hnsw = handle.read().expect("read lock");
     assert_eq!(hnsw.len(), 10, "HNSW should have 10 vectors");
@@ -2115,7 +2100,7 @@ fn forced_offload_search_through_registry() {
     // has folded every insert.
     {
         let reg = db.vector_index_registry();
-        await_folded(reg);
+        await_folded(&db);
         let handle = reg.get("Widget", "vec").expect("index exists");
         let mut hnsw = handle.write().expect("write lock");
 
@@ -2243,7 +2228,7 @@ fn forced_offload_cypher_e2e() {
     // which the vector worker fills after the commits apply.
     {
         let reg = db.vector_index_registry();
-        await_folded(reg);
+        await_folded(&db);
         let handle = reg.get("Part", "emb").expect("index");
         let mut hnsw = handle.write().expect("lock");
         let params = coordinode_vector::quantize::Sq8Params::calibrate_from_index(&mut hnsw)
@@ -2885,7 +2870,7 @@ fn an_index_created_through_the_api_holds_the_nodes_stored_before_it() {
     let mut db = Database::open(dir.path()).expect("open");
     db.execute_cypher("CREATE (:T {i: 1, e: [1.0, 0.0]})")
         .expect("the near one");
-    await_folded(db.vector_index_registry());
+    await_folded(&db);
     db.create_vector_index(
         "t_e",
         "T",
@@ -2919,7 +2904,7 @@ fn an_index_created_through_the_api_holds_the_nodes_stored_before_it() {
             drop(db);
             db = Database::open(dir.path()).expect("reopen");
         }
-        await_folded(db.vector_index_registry());
+        await_folded(&db);
         let health = db
             .vector_index_registry()
             .health_snapshot("T", "e")

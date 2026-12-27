@@ -63,7 +63,7 @@ fn unfilled(db: &Database) -> Vec<String> {
 /// Wait until every vector graph is whole and has every applied commit, for
 /// a test whose subject is the graph itself: a search does not need it, it
 /// answers what the graph lacks from the store exactly.
-fn await_folded(db: &Database) {
+pub(super) fn await_folded(db: &Database) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     loop {
         // The commits last: one a build was left to put in is taken before
@@ -470,6 +470,85 @@ fn a_taken_commit_is_not_in_the_graph_before_its_build_ends() {
         "the whole graph holds the node"
     );
     assert_eq!(names(&nearest(&mut db, 2)), ["near", "far"]);
+}
+
+/// The first node of a label gives it the identity its index was built
+/// without. Until the worker has read that from the catalog it takes the
+/// node's commits and puts nothing in the graph: no commit is owed, and the
+/// graph is empty. A search finds the node meanwhile, by the vector it has
+/// now, and the graph holds it once the catalog was read, with nothing
+/// written for it. Bug prevented: a test read the graph once no commit was
+/// owed and found it empty.
+#[test]
+fn a_first_node_is_found_before_the_graph_is_filled_for_its_label() {
+    use coordinode_embed::vector_worker::LOOK_FAILS;
+    use coordinode_query::executor::runner::take_index_answer;
+    use coordinode_query::index::selection::Held;
+
+    let (mut db, _dir) = open_db();
+    db.execute_cypher(
+        r#"CREATE VECTOR INDEX l2_idx ON :Embed(vec) OPTIONS {metric: "l2", dimensions: 3}"#,
+    )
+    .expect("create l2 index");
+    await_folded(&db);
+    // From here on the worker cannot read the catalog.
+    *LOOK_FAILS.lock() = Some(Box::new(|| true));
+    let await_taken = |db: &Database| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !commits_taken(db) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the worker never took the write"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // Every distance to [1, 0, 0] here is exact in f32 and f64.
+    for (write, distance) in [
+        ("CREATE (:Embed {name: 'near', vec: [1.0, 0.0, 0.0]})", 0.0),
+        (
+            "MATCH (n:Embed {name: 'near'}) SET n.vec = [1.0, 0.0, 2.0]",
+            2.0,
+        ),
+    ] {
+        db.execute_cypher(write).expect(write);
+        await_taken(&db);
+        let near = embed_id(&mut db, "near");
+        let registry = db.vector_index_registry();
+        assert_eq!(
+            registry.held("Embed", "vec"),
+            Some(Held::built(None)),
+            "{write}: the graph is filled for a label without an identity"
+        );
+        assert!(
+            !registry.holds("Embed", "vec", near),
+            "{write}: the graph holds the node"
+        );
+        assert_eq!(nearest(&mut db, 1), [("near".to_owned(), distance)]);
+        assert_eq!(take_index_answer(), None, "{write}: the graph answered");
+    }
+
+    // The catalog reads again: a search the graph cannot answer has the
+    // worker look, no write does.
+    *LOOK_FAILS.lock() = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !unfilled(&db).is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the graph is never filled: {:?}",
+            unfilled(&db)
+        );
+        assert_eq!(nearest(&mut db, 1), [("near".to_owned(), 2.0)]);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let near = embed_id(&mut db, "near");
+    assert_eq!(nearest(&mut db, 1), [("near".to_owned(), 2.0)]);
+    assert_eq!(
+        take_index_answer(),
+        Some(vec![near]),
+        "the graph answers for the node"
+    );
 }
 
 /// A take hook that holds a CREATE's backfill build before it takes its tap,
