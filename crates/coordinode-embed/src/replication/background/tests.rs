@@ -9,6 +9,7 @@ use coordinode_storage::engine::core::Deployment;
 use coordinode_test_fixtures::alloc_port;
 
 use super::*;
+use crate::db::StatementOptions;
 
 /// The CA the members of these tests are issued their identities by.
 static PKI: std::sync::LazyLock<coordinode_test_fixtures::TestPki> =
@@ -276,6 +277,286 @@ async fn a_repair_on_the_leader_reaches_a_follower() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// A unique build that repaired one duplicate and was published while the
+/// leader still owed its log an earlier timestamp: every entry since closes
+/// nothing past that one.
+struct PublishedUnderABound {
+    follower: Member,
+    /// Held so the group keeps its leader.
+    leader: Member,
+    operation: coordinode_query::index::GenerationId,
+    repair: coordinode_query::index::DuplicateRepairRecord,
+    /// The commit that renamed the node, as the follower holds it.
+    version: u64,
+    /// The timestamp owed; dropped, the bounds pass it.
+    owed: coordinode_storage::engine::pending::Unlogged,
+    owed_at: u64,
+}
+
+impl PublishedUnderABound {
+    async fn build() -> Self {
+        let (p1, p2) = (alloc_port(), alloc_port());
+        let leader = open_member(1, p1, None).await;
+        let follower = open_member(2, p2, Some(&leader)).await;
+        leader.node.change_membership(vec![1, 2]).await.unwrap();
+        leader
+            .db
+            .write()
+            .execute_cypher("CREATE (:User {email: 'same@x'}), (:User {email: 'same@x'})")
+            .unwrap();
+
+        // The build waits here, before it reads a node, until the timestamp
+        // is owed.
+        let older = leader.db.read().begin_transaction().unwrap();
+        let db = Arc::clone(&leader.db);
+        let created = std::thread::spawn(move || {
+            db.read()
+                .execute_cypher_shared(
+                    "CREATE UNIQUE INDEX user_email ON :User(email) ON DUPLICATE RENAME email",
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .map(drop)
+        });
+        let waiting = await_build(&leader, "user_email", |s| {
+            s.phase == Some(BuildPhase::AwaitingOlderTransactions)
+        })
+        .await;
+        let written = leader.db.read().causal_receipt();
+        covered(&follower, written).await;
+
+        let engine = leader.db.read().engine_shared();
+        let oracle = Arc::clone(leader.db.read().oracle());
+        let (owed_at, owed) = engine.pending_commits().obligate(|| oracle.next().as_raw());
+        leader.db.read().rollback_transaction(older).unwrap();
+        await_build(&follower, "user_email", is_published).await;
+        tokio::task::spawn_blocking(move || created.join().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (repair, version) = {
+            let db = follower.db.read();
+            let mut repairs = db.index_build_repairs(waiting.generation).unwrap();
+            assert_eq!(repairs.len(), 1, "one duplicate: {repairs:?}");
+            let repair = repairs.remove(0);
+            let node = coordinode_core::graph::node::NodeId::from_raw(repair.node);
+            let version = db.node_version(node).unwrap().unwrap();
+            (repair, version)
+        };
+        Self {
+            follower,
+            leader,
+            operation: waiting.generation,
+            repair,
+            version,
+            owed,
+            owed_at,
+        }
+    }
+}
+
+/// Wait until every view `member` takes holds the commits at or below `ts`.
+async fn covered(member: &Member, ts: u64) {
+    let whole = {
+        let db = member.db.read();
+        let engine = db.engine();
+        engine
+            .pending_commits()
+            .whole_above(ts, engine.view_scope())
+    };
+    tokio::time::timeout(Duration::from_secs(30), whole)
+        .await
+        .expect("the member's view reaches the commit");
+}
+
+/// What a member's ordinary lookup of a repaired value found, and what the
+/// snapshot that lookup read holds by other ways.
+#[derive(Debug, PartialEq, Eq)]
+struct RepairRead {
+    /// How many nodes the lookup by the new value found.
+    new_found: usize,
+    /// How many a lookup by the old value finds on that snapshot.
+    old_found: usize,
+    /// The nodes with the new value, told from every node's own.
+    new_scanned: usize,
+    /// The repaired node's value, read by its id.
+    by_id: Option<String>,
+    /// Whether the node is there in the version the repair wrote.
+    repaired_version: bool,
+}
+
+/// Look `repair`'s new value up on `member` as any client would, naming no
+/// bound and in no transaction, then read the same snapshot by the old value,
+/// by a scan and by the node's id. The snapshot is returned too.
+fn read_repair(
+    member: &Member,
+    repair: &coordinode_query::index::DuplicateRepairRecord,
+    version: u64,
+) -> (RepairRead, u64) {
+    use coordinode_core::graph::types::Value;
+    use coordinode_core::txn::read_concern::{ReadConcern, ReadConcernLevel};
+
+    let db = member.db.read();
+    let wanted = |value: Value| {
+        Some(std::collections::HashMap::from([(
+            "wanted".to_owned(),
+            value,
+        )]))
+    };
+    let (found, hold) = db
+        .execute_cypher_shared_held(
+            "MATCH (u:User) WHERE u.email = $wanted RETURN u",
+            wanted(Value::String(repair.new.clone())),
+            None,
+            &StatementOptions::default(),
+        )
+        .unwrap();
+    // Exclusive: a named timestamp includes the commit at it.
+    let snapshot = hold.snapshot().unwrap();
+    let there = StatementOptions {
+        read_concern: Some(ReadConcern {
+            level: ReadConcernLevel::Snapshot,
+            at_timestamp: Some(snapshot - 1),
+            ..ReadConcern::default()
+        }),
+        ..StatementOptions::default()
+    };
+    let emails = |filter: &str, value: Value| -> Vec<Option<String>> {
+        let query = format!("MATCH (u:User) {filter} RETURN u.email AS email");
+        let (read, _) = db
+            .execute_cypher_shared_held(&query, wanted(value), None, &there)
+            .unwrap();
+        read.rows
+            .iter()
+            .map(|row| match row.get("email") {
+                Some(Value::String(email)) => Some(email.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let old = Value::String(repair.old.clone());
+    let id = Value::Int(i64::try_from(repair.node).unwrap());
+    let node = coordinode_core::graph::node::NodeId::from_raw(repair.node);
+    let read = RepairRead {
+        new_found: found.rows.len(),
+        old_found: emails("WHERE u.email = $wanted", old).len(),
+        new_scanned: emails("", Value::Null)
+            .iter()
+            .filter(|email| email.as_deref() == Some(repair.new.as_str()))
+            .count(),
+        by_id: emails("WHERE id(u) = $wanted", id)
+            .into_iter()
+            .next()
+            .flatten(),
+        repaired_version: db.node_version_held(&hold, node).unwrap() == Some(version),
+    };
+    (read, snapshot)
+}
+
+/// A follower shows a build published, with its repair recorded, while its
+/// view still ends before the repair: the leader owes its log an earlier
+/// timestamp, so no entry closes past it. An ordinary lookup there answers
+/// whole at the earlier view; once the view covers the repair, the same
+/// lookup finds the renamed node, and one node keeps the old value.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_published_repair_is_read_once_the_followers_view_covers_it() {
+    let published = PublishedUnderABound::build().await;
+    let PublishedUnderABound {
+        follower,
+        repair,
+        version,
+        owed_at,
+        ..
+    } = &published;
+    assert!(version > owed_at, "the repair is past what is owed");
+
+    let (before, snapshot) = read_repair(follower, repair, *version);
+    assert!(
+        snapshot <= *version,
+        "the view ends at {snapshot}, before the repair at {version}"
+    );
+    assert_eq!(
+        before,
+        RepairRead {
+            new_found: 0,
+            old_found: 2,
+            new_scanned: 0,
+            by_id: Some(repair.old.clone()),
+            repaired_version: false,
+        }
+    );
+
+    let PublishedUnderABound {
+        follower,
+        leader: _leader,
+        repair,
+        version,
+        owed,
+        ..
+    } = published;
+    drop(owed);
+    covered(&follower, version).await;
+    let (after, snapshot) = read_repair(&follower, &repair, version);
+    assert!(
+        snapshot > version,
+        "the view ends at {snapshot}, past the repair at {version}"
+    );
+    assert_eq!(
+        after,
+        RepairRead {
+            new_found: 1,
+            old_found: 1,
+            new_scanned: 1,
+            by_id: Some(repair.new.clone()),
+            repaired_version: true,
+        }
+    );
+}
+
+/// One statement listing a build's repairs and reading the nodes they name
+/// reads both on one snapshot: a repair it lists is in the node it reads.
+/// Bug prevented: the records came from the latest state and the nodes from
+/// the statement's view, so a follower paired a repair with the value it had
+/// replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_reads_repairs_and_their_nodes_on_one_snapshot() {
+    use coordinode_core::graph::types::Value;
+
+    let PublishedUnderABound {
+        follower,
+        leader: _leader,
+        operation,
+        repair,
+        version,
+        owed,
+        ..
+    } = PublishedUnderABound::build().await;
+    let listed = || -> Vec<(Value, Value)> {
+        let query = format!(
+            "CALL db.indexBuildRepairs({}) YIELD node, newValue \
+             MATCH (u:User) WHERE id(u) = node \
+             RETURN newValue, u.email AS email",
+            operation.as_raw()
+        );
+        let db = follower.db.read();
+        db.execute_cypher_shared(&query, None, None, None, None)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| (row["newValue"].clone(), row["email"].clone()))
+            .collect()
+    };
+    assert_eq!(listed(), [], "the view ends before the repair");
+
+    drop(owed);
+    covered(&follower, version).await;
+    let new = Value::String(repair.new);
+    assert_eq!(listed(), [(new.clone(), new)]);
 }
 
 /// A build the leader held when it handed the lead over is finished by the
