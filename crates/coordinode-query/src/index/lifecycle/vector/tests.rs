@@ -549,6 +549,56 @@ fn an_index_without_a_record_of_its_survey_is_surveyed_when_work_resumes() {
     }
 }
 
+/// Store at node `id` a body no node record decodes from.
+// A record no store would write is written past the stores.
+#[allow(clippy::disallowed_types)]
+fn damage(env: &TestEnv, id: u64) {
+    env.engine
+        .put(
+            coordinode_storage::engine::partition::Partition::Node,
+            &coordinode_core::graph::node::encode_node_key(1, NodeId::from_raw(id)),
+            &[0xff, 0x00],
+        )
+        .expect("damage");
+}
+
+/// A survey that cannot read one of the stored nodes proves no dimension: the
+/// build fails with the node named, and nothing is fixed by those it did read.
+#[test]
+fn a_node_that_does_not_decode_leaves_the_dimension_unproved() {
+    let env = env();
+    env.put_vector("Doc", 1, &[1.0, 0.0]);
+    damage(&env, 2);
+    let def = env.create(VectorMetric::L2);
+    let builds = env.service(1);
+
+    let outcome = build(&builds, &def);
+
+    let Some(IndexBuildOutcome::Failed(error)) = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(error.to_string().contains("node 2"), "{error}");
+    assert_eq!(env.bound(&def), None);
+}
+
+/// So does the pass over the vectors a restore loaded: it ends with the error
+/// and settles no index by a part of them.
+#[test]
+fn a_loaded_node_that_does_not_decode_settles_no_index() {
+    let env = env();
+    let def = env.create(VectorMetric::L2);
+    let builds = env.service(1);
+    build(&builds, &def);
+    env.put_vector("Doc", 1, &[1.0, 0.0]);
+    damage(&env, 2);
+
+    let refused = builds.survey_restored_vectors().expect_err("not all read");
+
+    assert!(refused.contains("node 2"), "{refused}");
+    assert_eq!(env.bound(&def), None);
+    assert_eq!(env.stored(&def).expect("kept").state, def.state);
+}
+
 /// Vectors a restore loads for an index already published over none fix its
 /// dimension, and over ones that differ the index is kept, failed, until a
 /// load that fits. The operation that created the index keeps its outcome

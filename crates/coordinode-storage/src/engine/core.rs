@@ -8329,6 +8329,18 @@ impl StorageEngine {
         Ok(())
     }
 
+    /// Leave a value at `key` that no read gets past, as a damaged block
+    /// does: shorter than the revision stamp every stored record ends with.
+    /// For tests of what a walk reads before it stops.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure.
+    #[cfg(any(test, feature = "test-faults"))]
+    pub fn make_unreadable(&self, part: Partition, key: &[u8]) -> StorageResult<()> {
+        self.put_stored(part, key, &[0])
+    }
+
     /// Leave the live record at `key` here with its payload and no known
     /// commit, as a store brought from a release that kept none holds a
     /// record its evidence does not prove; nothing else changes. Whether a

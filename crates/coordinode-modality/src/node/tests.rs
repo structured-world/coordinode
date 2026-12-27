@@ -2045,11 +2045,12 @@ fn for_each_in_shard_at_snapshot_visits_in_key_order_and_breaks_early() {
     assert_eq!(count, 1, "break stops after the first visit");
 }
 
+/// A record that does not decode ends the walk with an error naming its node:
+/// passed over, a walk that missed a node would be taken for a complete one.
 #[test]
-fn for_each_in_shard_at_snapshot_skips_corrupt_rows() {
+fn for_each_in_shard_at_snapshot_refuses_a_record_that_does_not_decode() {
     let db = open();
     db.write(|s, t| s.put(t, 0, NodeId::from_raw(1), &rec("User")).expect("put"));
-    // Plant a corrupt body in the same shard — must be skipped, not abort.
     db.engine
         .put(
             Partition::Node,
@@ -2057,14 +2058,48 @@ fn for_each_in_shard_at_snapshot_skips_corrupt_rows() {
             &[0xff, 0x00],
         )
         .expect("inject");
-    let mut seen = Vec::new();
-    LocalNodeStore
-        .for_each_in_shard_at_snapshot(&db.engine, None, 0, &mut |id, _, _| {
-            seen.push(id.as_raw());
-            Ok(core::ops::ControlFlow::Continue(()))
-        })
-        .expect("walk tolerates corrupt row");
-    assert_eq!(seen, vec![1], "corrupt row skipped, valid row visited");
+    for snapshot in [None, Some(db.engine.snapshot())] {
+        let mut seen = Vec::new();
+        let refused = LocalNodeStore
+            .for_each_in_shard_at_snapshot(&db.engine, snapshot, 0, &mut |id, _, _| {
+                seen.push(id.as_raw());
+                Ok(core::ops::ControlFlow::Continue(()))
+            })
+            .expect_err("the walk is not complete");
+        assert!(
+            matches!(&refused, StoreError::Decode { message, .. } if message.contains("node 2")),
+            "{refused}"
+        );
+        assert_eq!(seen, [1], "the nodes before it were visited");
+    }
+}
+
+/// A walk of a snapshot reads each row as it comes to it: stopped at the
+/// first, it never meets one further on that cannot be read, where a walk of
+/// all of them ends with its error.
+#[test]
+fn for_each_in_shard_at_snapshot_reads_nothing_past_a_break() {
+    use core::ops::ControlFlow;
+    let db = open();
+    db.write(|s, t| s.put(t, 0, NodeId::from_raw(1), &rec("User")).expect("put"));
+    db.engine
+        .make_unreadable(Partition::Node, &encode_node_key(0, NodeId::from_raw(2)))
+        .expect("damage");
+    let walk = |flow: ControlFlow<()>| {
+        let mut visited = 0;
+        let ended = LocalNodeStore.for_each_in_shard_at_snapshot(
+            &db.engine,
+            Some(db.engine.snapshot()),
+            0,
+            &mut |_, _, _| {
+                visited += 1;
+                Ok(flow)
+            },
+        );
+        (visited, ended.is_ok())
+    };
+    assert_eq!(walk(ControlFlow::Break(())), (1, true));
+    assert_eq!(walk(ControlFlow::Continue(())), (1, false));
 }
 
 /// The state a copy read serves, or `None` for a miss; a stale copy is

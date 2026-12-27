@@ -1059,6 +1059,54 @@ fn a_cancelled_build_claims_no_freshness() {
     assert_eq!(health.claim_left(), None);
 }
 
+/// The storage key of node `id` of shard 0.
+fn node_key(id: u64) -> Vec<u8> {
+    coordinode_core::graph::node::encode_node_key(0, NodeId::from_raw(id))
+}
+
+/// A build reads the shard as it goes: cancelled as its scan begins, it ends
+/// so without meeting the row further on that cannot be read. Read ahead of
+/// its use, the whole shard would be held in memory as well.
+// Damaging a stored row is a storage operation no store exposes.
+#[allow(clippy::disallowed_types)]
+#[test]
+fn a_cancelled_build_reads_nothing_further() {
+    let fx = fixture();
+    fx.apply_doc_at(1, [1.0, 0.0, 0.0], fx.oracle.next().as_raw());
+    fx.engine
+        .make_unreadable(
+            coordinode_storage::engine::partition::Partition::Node,
+            &node_key(2),
+        )
+        .expect("damage");
+    *super::BEFORE_SCAN.lock() = Some(Box::new(|token| token.cancel()));
+
+    assert_eq!(fx.build_while(|_| {}), Ok(BuildOutcome::Cancelled));
+}
+
+/// A stored node whose record does not decode fails the build with the node
+/// named: left out, the index would turn ready without it and answer as if it
+/// held every node.
+// A record no store would write is written past the stores.
+#[allow(clippy::disallowed_types)]
+#[test]
+fn a_node_that_does_not_decode_fails_the_build() {
+    let fx = fixture();
+    fx.apply_doc_at(1, [1.0, 0.0, 0.0], fx.oracle.next().as_raw());
+    fx.engine
+        .put(
+            coordinode_storage::engine::partition::Partition::Node,
+            &node_key(2),
+            &[0xff, 0x00],
+        )
+        .expect("damage");
+
+    let reason = fx.build_while(|_| {}).expect_err("the build must fail");
+
+    assert!(reason.contains("node 2"), "{reason}");
+    assert!(!fx.health().snapshot().is_ready());
+}
+
 /// A stored vector the index cannot take fails the build with the reason,
 /// instead of leaving the node out of a build that then reports complete: a
 /// zero vector under the cosine metric this fixture's index uses.
