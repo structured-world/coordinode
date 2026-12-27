@@ -1388,20 +1388,47 @@ fn a_refused_drop_leaves_the_text_index_in_place() {
     assert!(!db.text_index_registry().has_index("Article", "body"));
 }
 
-/// DROP TEXT INDEX inside a transaction is a catalog commit of its own, as
-/// every index DDL: rolling the transaction back leaves the catalog and the
-/// process agreeing that the index is gone. Bug prevented: the rollback kept
-/// the definition and the process had already let the index go.
+/// DROP TEXT INDEX inside a transaction takes effect with its COMMIT: a
+/// rollback, and a commit the catalog refuses, leave the index stored and
+/// answering. Bug prevented: the process let the index go with the
+/// statement, and a rollback left the catalog with an index nothing served.
 #[test]
-fn a_text_index_dropped_in_a_transaction_is_gone_whatever_its_end() {
-    let (mut db, _dir) = open_db();
+fn a_text_index_dropped_in_a_transaction_goes_with_its_commit() {
+    use std::sync::atomic::Ordering;
+
+    let (mut db, refuse, _dir) = super::constraints::open_db_refusing_definition_deletes();
     db.execute_cypher("CREATE TEXT INDEX article_body ON :Article(body)")
         .expect("create index");
-    let tx = db.begin_transaction().expect("begin");
-    db.execute_in_transaction(tx, "DROP TEXT INDEX article_body", None)
-        .expect("drop");
-    db.rollback_transaction(tx).expect("rollback");
+    db.execute_cypher("CREATE (a:Article {body: 'Rust graph database'})")
+        .expect("create node");
+    let drop_in = |db: &Database| {
+        let tx = db.begin_transaction().expect("begin");
+        db.execute_in_transaction(tx, "DROP TEXT INDEX article_body", None)
+            .expect("drop");
+        tx
+    };
+    let assert_stands = |db: &mut Database| {
+        assert!(super::helpers::index_named(db.engine(), "article_body").is_some());
+        let found = db
+            .execute_cypher("MATCH (a:Article) WHERE text_match(a.body, 'rust') RETURN a.body")
+            .expect("the index still answers");
+        assert_eq!(found.len(), 1);
+    };
 
+    let tx = drop_in(&db);
+    assert_stands(&mut db);
+    db.rollback_transaction(tx).expect("rollback");
+    assert_stands(&mut db);
+
+    let tx = drop_in(&db);
+    refuse.store(true, Ordering::SeqCst);
+    db.commit_transaction(tx)
+        .expect_err("the catalog refuses it");
+    refuse.store(false, Ordering::SeqCst);
+    assert_stands(&mut db);
+
+    let tx = drop_in(&db);
+    db.commit_transaction(tx).expect("commit");
     assert!(super::helpers::index_named(db.engine(), "article_body").is_none());
     assert!(!db.text_index_registry().has_index("Article", "body"));
     db.execute_cypher("CREATE TEXT INDEX article_body ON :Article(body)")

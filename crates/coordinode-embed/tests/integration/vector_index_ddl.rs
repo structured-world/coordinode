@@ -1794,13 +1794,21 @@ fn a_drop_during_the_survey_drops_the_index() {
     reads.recv_timeout(SOON).expect("the build is to read");
     let def = super::helpers::index_named(db.engine(), "l2_idx").expect("published");
 
-    // Whatever the stopped build commits lands before the statement's own
-    // commit asks to be admitted.
+    // Whatever a build stopped before the statement commits has to commit
+    // itself lands first.
+    let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stops = std::sync::Arc::clone(&stopped);
+    *coordinode_query::index::vector_registry::BEFORE_CANCEL_WAIT.lock() =
+        Some(Box::new(move || {
+            stops.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
     let (engine, generation) = (db.engine_shared(), def.generation);
     *coordinode_query::executor::runner::AFTER_JUDGED.lock() =
         Some(std::sync::Arc::new(move || {
             let deadline = std::time::Instant::now() + SOON;
-            while build_state(&engine, generation).is_some_and(|state| !state.is_terminal()) {
+            while stopped.load(std::sync::atomic::Ordering::SeqCst)
+                && build_state(&engine, generation).is_some_and(|state| !state.is_terminal())
+            {
                 assert!(
                     std::time::Instant::now() < deadline,
                     "the build never ended"
@@ -1832,23 +1840,35 @@ fn a_build_record_moving_during_a_drop_does_not_lose_it_the_index() {
     let def = super::helpers::index_named(db.engine(), "l2_idx").expect("published");
     db.index_build(def.generation, SOON).expect("the build");
 
-    // The record written once more, past the statement's snapshot.
+    // The record written once more, after the statement staged its removal and
+    // before its commit is admitted.
     let (engine, generation) = (db.engine_shared(), def.generation);
-    let first = AtomicBool::new(true);
+    let moved = std::sync::Arc::new(AtomicBool::new(false));
+    let moves = std::sync::Arc::clone(&moved);
     *coordinode_query::executor::runner::AFTER_JUDGED.lock() =
         Some(std::sync::Arc::new(move || {
-            let store = LocalIndexStore::new(&engine);
-            let stored = store.load_build(generation).expect("read the build");
-            if let Some((record, version)) = stored.filter(|_| first.swap(false, Ordering::SeqCst))
-            {
-                let mut txn = Transaction::new(&engine, None, Timestamp::ZERO, None);
-                store
-                    .put_build_txn(&mut txn, &record, Some(version))
-                    .expect("move the record");
+            if moves.load(Ordering::SeqCst) {
+                return;
             }
+            let store = LocalIndexStore::new(&engine);
+            let version = || {
+                let stored = store.load_build(generation).expect("read the build");
+                stored.expect("the record stands until the commit")
+            };
+            let (record, before) = version();
+            let mut txn = Transaction::new(&engine, None, Timestamp::ZERO, None);
+            store
+                .put_build_txn(&mut txn, &record, Some(before))
+                .expect("move the record");
+            assert!(version().1 > before, "the record did not move");
+            moves.store(true, Ordering::SeqCst);
         }));
     let dropped = db.execute_cypher("DROP VECTOR INDEX l2_idx");
     *coordinode_query::executor::runner::AFTER_JUDGED.lock() = None;
+    assert!(
+        moved.load(Ordering::SeqCst),
+        "the record never moved within the statement"
+    );
 
     let rows = dropped.expect("the index stands when the statement begins");
     assert_eq!(rows[0].get("dropped"), Some(&Value::Bool(true)));
@@ -1893,21 +1913,124 @@ fn a_refused_drop_leaves_the_vector_index_and_its_build() {
     assert_dropped(&mut db, &def);
 }
 
-/// DROP VECTOR INDEX inside a transaction is a catalog commit of its own, as
-/// the CREATE is: rolling the transaction back leaves the catalog and the
-/// process agreeing that the index is gone. Bug prevented: the rollback kept
-/// the definition and the process had already let the index go.
+/// DROP VECTOR INDEX inside a transaction takes effect with its COMMIT: until
+/// then, after a rollback and after a commit the catalog refuses, the index
+/// stands and its build goes on. Bug prevented: the statement stopped the
+/// build and let the index go, and a rollback left the catalog with an index
+/// nothing served.
 #[test]
-fn a_vector_index_dropped_in_a_transaction_is_gone_whatever_its_end() {
+fn a_vector_index_dropped_in_a_transaction_goes_with_its_commit() {
+    use std::sync::atomic::Ordering;
+
+    let (mut db, refuse, _dir) = super::constraints::open_db_refusing_definition_deletes();
+    db.execute_cypher("CREATE (:Embed {name: 'stored', vec: [1.0, 0.0, 0.0]})")
+        .expect("stored before the index");
+    let (reads, release) = hold_scan();
+    db.execute_cypher(UNDECLARED).expect("create l2 index");
+    reads.recv_timeout(SOON).expect("the build is to read");
+    let def = super::helpers::index_named(db.engine(), "l2_idx").expect("published");
+    let drop_in = |db: &Database| {
+        let tx = db.begin_transaction().expect("begin");
+        db.execute_in_transaction(tx, "DROP VECTOR INDEX l2_idx", None)
+            .expect("drop");
+        tx
+    };
+    let assert_building = |db: &Database| {
+        assert!(super::helpers::index_named(db.engine(), "l2_idx").is_some());
+        assert!(
+            db.vector_index_registry().is_building(def.generation),
+            "its build was stopped"
+        );
+    };
+
+    let tx = drop_in(&db);
+    assert_building(&db);
+    db.rollback_transaction(tx).expect("rollback");
+    assert_building(&db);
+
+    let tx = drop_in(&db);
+    refuse.store(true, Ordering::SeqCst);
+    db.commit_transaction(tx)
+        .expect_err("the catalog refuses it");
+    refuse.store(false, Ordering::SeqCst);
+    assert_building(&db);
+
+    drop(release);
+    await_folded(&db);
+    assert_eq!(names(&nearest(&mut db, 1)), ["stored"]);
+    let tx = drop_in(&db);
+    db.commit_transaction(tx).expect("commit");
+    assert_dropped(&mut db, &def);
+}
+
+/// The COMMIT of a DROP stops a build still reading the stored vectors, and
+/// the transaction finds the index it dropped gone.
+#[test]
+fn the_commit_of_a_drop_stops_the_build() {
+    let (mut db, _dir) = open_db();
+    db.execute_cypher("CREATE (:Embed {name: 'stored', vec: [1.0, 0.0, 0.0]})")
+        .expect("stored before the index");
+    let (reads, _release) = hold_scan();
+    db.execute_cypher(UNDECLARED).expect("create l2 index");
+    reads.recv_timeout(SOON).expect("the build is to read");
+    let def = super::helpers::index_named(db.engine(), "l2_idx").expect("published");
+
+    let twice = db.begin_transaction().expect("begin");
+    db.execute_in_transaction(twice, "DROP VECTOR INDEX l2_idx", None)
+        .expect("drop");
+    let again = db
+        .execute_in_transaction(twice, "DROP VECTOR INDEX l2_idx", None)
+        .expect_err("dropped by this transaction already");
+    assert!(again.to_string().contains("'l2_idx' not found"), "{again}");
+    assert!(db.vector_index_registry().is_building(def.generation));
+
+    let tx = db.begin_transaction().expect("begin");
+    db.execute_in_transaction(tx, "DROP VECTOR INDEX l2_idx", None)
+        .expect("drop");
+    db.commit_transaction(tx).expect("commit");
+    assert!(!db.vector_index_registry().is_building(def.generation));
+    assert_dropped(&mut db, &def);
+}
+
+/// The vectors a transaction writes are held to nothing by an index it drops,
+/// written before the DROP or after it, and fix no dimension for it. A
+/// rollback leaves the index holding the next ones to its own.
+#[test]
+fn a_transaction_dropping_an_index_writes_vectors_free_of_it() {
     let (mut db, _dir) = open_db();
     db.execute_cypher(UNDECLARED).expect("create l2 index");
     await_folded(&db);
     let def = super::helpers::index_named(db.engine(), "l2_idx").expect("published");
-    let tx = db.begin_transaction().expect("begin");
-    db.execute_in_transaction(tx, "DROP VECTOR INDEX l2_idx", None)
-        .expect("drop");
-    db.rollback_transaction(tx).expect("rollback");
-    assert_dropped(&mut db, &def);
+    let write = |db: &Database, end: fn(&Database, coordinode_embed::TransactionId)| {
+        let tx = db.begin_transaction().expect("begin");
+        for statement in [
+            "CREATE (:Embed {name: 'before', vec: [1.0, 0.0]})",
+            "DROP VECTOR INDEX l2_idx",
+            "CREATE (:Embed {name: 'after', vec: [1.0, 0.0, 0.0]})",
+        ] {
+            db.execute_in_transaction(tx, statement, None)
+                .unwrap_or_else(|e| panic!("{statement}: {e}"));
+        }
+        end(db, tx);
+    };
+
+    write(&db, |db, tx| {
+        db.rollback_transaction(tx).expect("rollback");
+    });
+    assert_eq!(dimension_taken(&db), None);
+    write(&db, |db, tx| {
+        db.commit_transaction(tx).expect("commit");
+    });
+    assert_eq!(embed_count(&mut db), 2);
+    db.index_build(def.generation, SOON).expect("the build");
+    assert!(super::helpers::index_named(db.engine(), "l2_idx").is_none());
+    assert!(!db.vector_index_registry().has_index("Embed", "vec"));
+    let key = coordinode_core::index::encoding::encode_vector_dimension_key(def.id.as_raw());
+    let kept = db
+        .engine()
+        .get(coordinode_storage::engine::partition::Partition::Idx, &key)
+        .expect("read");
+    assert!(kept.is_none(), "the dropped index took a dimension");
 }
 
 // ── Persistence across reopen ─────────────────────────────────────────
