@@ -115,15 +115,43 @@ fn spread_vector(i: usize) -> String {
         .join(", ")
 }
 
-fn create_items(db: &mut Database, range: std::ops::Range<usize>) {
+/// The rows one statement wrote and the commit it was acknowledged with.
+struct Batch {
+    rows: std::ops::Range<usize>,
+    commit_ts: u64,
+}
+
+/// Write the rows of `range` in one statement, which runs as
+/// [`Database::execute_cypher`] runs it, and hold it to its own count.
+fn create_items(db: &mut Database, range: std::ops::Range<usize>) -> Batch {
     let rows = range
+        .clone()
         .map(|i| format!("{{ext_id: {i}, embedding: [{}]}}", spread_vector(i)))
         .collect::<Vec<_>>()
         .join(", ");
-    db.execute_cypher(&format!(
-        "UNWIND [{rows}] AS row CREATE (:Item {{ext_id: row.ext_id, embedding: row.embedding}})"
-    ))
-    .expect("create items");
+    let written = db
+        .execute_cypher_full(
+            &format!(
+                "UNWIND [{rows}] AS row \
+                 CREATE (:Item {{ext_id: row.ext_id, embedding: row.embedding}})"
+            ),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("create items")
+        .write_stats;
+    assert_eq!(
+        written.nodes_created,
+        range.len() as u64,
+        "nodes created for the rows {range:?}, committed at {:?}",
+        written.commit_ts
+    );
+    Batch {
+        rows: range,
+        commit_ts: written.commit_ts.expect("the commit of a write"),
+    }
 }
 
 /// The rows and node ids `result` holds, by row.
@@ -160,79 +188,78 @@ fn node_ids_from(db: &mut Database, from: usize) -> (Vec<(usize, u64)>, u64) {
 }
 
 /// Why the label scan that returned `found` at `read_ts` lacks some of the
-/// rows of `written`: whether each was committed above the view, or stood in
-/// it and was missed. Read after the fact, for the failure's message only.
+/// rows of `written`: whether each batch it lacks was acknowledged with a
+/// commit above the view, or with one in it and was missed. That much rests on
+/// the scan and the acknowledgements alone; the reads repeated after it are
+/// for the failure's message, and one that is refused says nothing of what is
+/// stored.
 fn describe_missing_rows(
     db: &Database,
-    written: std::ops::Range<usize>,
+    written: &[Batch],
     found: &[(usize, u64)],
     read_ts: u64,
 ) -> String {
-    use coordinode_core::graph::node::NodeId;
-    use coordinode_core::txn::read_concern::{ReadConcern, ReadConcernLevel};
+    use coordinode_core::txn::read_concern::{ReadConcern, ReadConcernLevel, Readiness};
+    use coordinode_embed::DatabaseError;
 
-    let in_flight = db.engine().pending_commits().in_flight();
-    let from = written.start;
+    let from = written.first().map_or(0, |batch| batch.rows.start);
     let missing_of = |rows: &[(usize, u64)]| -> Vec<usize> {
         written
-            .clone()
+            .iter()
+            .flat_map(|batch| batch.rows.clone())
             .filter(|row| rows.binary_search_by_key(row, |&(r, _)| r).is_err())
             .collect()
     };
-    let scan = |pattern: &str, at: Option<u64>| -> Result<Vec<(usize, u64)>, String> {
-        let concern = at.map(|ts| ReadConcern {
-            level: ReadConcernLevel::Snapshot,
-            at_timestamp: Some(ts),
+    let missing = missing_of(found);
+    let batches: Vec<String> = written
+        .iter()
+        .filter_map(|Batch { rows, commit_ts }| {
+            let lacking = missing.iter().filter(|row| rows.contains(row)).count();
+            let side = if *commit_ts > read_ts {
+                "above the view"
+            } else {
+                "within the view"
+            };
+            (lacking > 0).then(|| {
+                format!(
+                    "{lacking} of the {} rows {rows:?}, committed at {commit_ts}, {side}",
+                    rows.len()
+                )
+            })
+        })
+        .collect();
+    let repeated: Vec<usize> = found
+        .windows(2)
+        .filter(|pair| pair[0].0 == pair[1].0)
+        .map(|pair| pair[0].0)
+        .collect();
+
+    // None of these waits for a view that is not there.
+    let missing_in = |pattern: &str, at: Option<u64>| -> Result<Vec<usize>, DatabaseError> {
+        let concern = ReadConcern {
+            level: at.map_or(ReadConcernLevel::Local, |_| ReadConcernLevel::Snapshot),
+            at_timestamp: at,
+            readiness: Readiness::Immediate,
             ..ReadConcern::default()
-        });
+        };
         db.execute_cypher_shared(
             &format!(
                 "MATCH {pattern} WHERE n.ext_id >= {from} RETURN n.ext_id AS row, id(n) AS id"
             ),
             None,
             None,
-            concern.as_ref(),
+            Some(&concern),
             None,
         )
-        .map(|read| rows_and_ids(&read.rows))
-        .map_err(|e| e.to_string())
+        .map(|read| missing_of(&rows_and_ids(&read.rows)))
     };
     // Without a label every record of the shard is read, no posting is.
-    let records_at_view = scan("(n)", Some(read_ts)).map(|rows| missing_of(&rows));
-    let label_at_view = scan("(n:Item)", Some(read_ts)).map(|rows| missing_of(&rows));
-    let label_now = scan("(n:Item)", None).map(|rows| missing_of(&rows));
-    let records_now = scan("(n)", None);
-
-    let missing = missing_of(found);
-    let repeated: Vec<usize> = found
-        .windows(2)
-        .filter(|pair| pair[0].0 == pair[1].0)
-        .map(|pair| pair[0].0)
-        .collect();
-    // The commit of each missing row, from the record as it stands now.
-    let commits: Vec<(usize, String)> = missing
-        .iter()
-        .map(|&row| {
-            let commit = match &records_now {
-                Err(e) => format!("records unread: {e}"),
-                Ok(rows) => match rows.binary_search_by_key(&row, |&(r, _)| r) {
-                    Err(_) => "no record".to_owned(),
-                    Ok(at) => match db.node_version(NodeId::from_raw(rows[at].1)) {
-                        Ok(Some(ts)) if ts > read_ts => {
-                            format!("committed at {ts}, above the view")
-                        }
-                        Ok(Some(ts)) => format!("committed at {ts}, within the view"),
-                        Ok(None) => "no version".to_owned(),
-                        Err(e) => format!("version unread: {e}"),
-                    },
-                },
-            };
-            (row, commit)
-        })
-        .collect();
+    let records_at_view = missing_in("(n)", Some(read_ts));
+    let label_at_view = missing_in("(n:Item)", Some(read_ts));
+    let label_now = missing_in("(n:Item)", None);
     format!(
-        "the label scan read at {read_ts}; commits in flight right after it: {in_flight}\n\
-         missing rows and their commits: {commits:?}\n\
+        "the label scan read at {read_ts} and lacks: {batches:#?}\n\
+         missing rows: {missing:?}\n\
          repeated rows: {repeated:?}\n\
          missing at the same view, reading every record: {records_at_view:?}\n\
          missing at the same view, reading the label again: {label_at_view:?}\n\
@@ -273,6 +300,7 @@ fn writes_across_a_build_are_in_the_index(n: usize) {
     .expect("create vector index");
 
     let mut late = n;
+    let mut written = Vec::new();
     // Writes land while the build scans, then with the scan done and the
     // build stopped before its handover, so some come between the two
     // however fast the machine builds; the rest go on until the build is
@@ -283,7 +311,7 @@ fn writes_across_a_build_are_in_the_index(n: usize) {
             !db.index_builds().is_empty(),
             "the build ended before its handover"
         );
-        create_items(&mut db, late..late + 20);
+        written.push(create_items(&mut db, late..late + 20));
         late += 20;
     }
     let health = db
@@ -295,12 +323,12 @@ fn writes_across_a_build_are_in_the_index(n: usize) {
         "the build is not held before its handover"
     );
     for _ in 0..2 {
-        create_items(&mut db, late..late + 20);
+        written.push(create_items(&mut db, late..late + 20));
         late += 20;
     }
     drop(finish);
     while !db.index_builds().is_empty() {
-        create_items(&mut db, late..late + 20);
+        written.push(create_items(&mut db, late..late + 20));
         late += 20;
     }
 
@@ -310,7 +338,7 @@ fn writes_across_a_build_are_in_the_index(n: usize) {
         "{} rows read of {} written across the build:\n{}",
         ids.len(),
         late - n,
-        describe_missing_rows(&db, n..late, &ids, read_ts)
+        describe_missing_rows(&db, &written, &ids, read_ts)
     );
     let registry = db.vector_index_registry();
     // The embedded database keeps its nodes on shard 1.
