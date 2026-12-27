@@ -2170,32 +2170,32 @@ impl VectorIndexRegistry {
             .map(|(_, known)| *known)
     }
 
-    /// Tell the commits waiting for the survey `generation` that its executor
+    /// Tell the commits waiting for the survey of `def` that its executor
     /// here failed without an outcome, whether the index has a graph
     /// registered yet or not: one registered later meets it. Nothing for a
     /// generation not followed or no longer the latest, or of an index whose
     /// dimension is taken.
-    pub(crate) fn survey_unended(&self, generation: GenerationId) {
-        self.tell_of_survey(generation, |known| {
+    pub(crate) fn survey_unended(&self, def: &IndexDefinition) {
+        self.tell_of_survey(def, |known| {
             (!matches!(known, CatalogDimension::Bound(_))).then_some(CatalogDimension::Unended)
         });
     }
 
-    /// Tell the commits waiting for the survey `generation` that the first
+    /// Tell the commits waiting for the survey of `def` that the first
     /// vector it read has `dimension`: one of the same need not wait for the
     /// rest. Nothing for a generation not followed or no longer the latest.
-    pub(crate) fn survey_met(&self, generation: GenerationId, dimension: usize) {
-        self.tell_of_survey(generation, |known| {
+    pub(crate) fn survey_met(&self, def: &IndexDefinition, dimension: usize) {
+        self.tell_of_survey(def, |known| {
             (known == CatalogDimension::Open).then_some(CatalogDimension::Surveyed(dimension))
         });
     }
 
-    /// Put what `told` makes of what is known of the index followed at
-    /// `generation` in its place, and wake the commits held by it; `None`
-    /// leaves both.
+    /// Put what `told` makes of what is known of the index `def` in its
+    /// place, while it is followed at the generation of `def`, and wake the
+    /// commits held by it; `None` leaves both.
     fn tell_of_survey(
         &self,
-        generation: GenerationId,
+        def: &IndexDefinition,
         told: impl FnOnce(CatalogDimension) -> Option<CatalogDimension>,
     ) {
         {
@@ -2203,12 +2203,12 @@ impl VectorIndexRegistry {
                 .dimensions
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
-            let Some((_, known)) = dimensions
-                .values_mut()
-                .find(|(followed, _)| *followed == generation)
-            else {
+            let Some((followed, known)) = dimensions.get_mut(&def.id) else {
                 return;
             };
+            if *followed != def.generation {
+                return;
+            }
             let Some(now) = told(*known) else {
                 return;
             };

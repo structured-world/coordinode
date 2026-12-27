@@ -27,9 +27,9 @@ use coordinode_storage::engine::transaction::Transaction;
 use coordinode_vector::hnsw::VectorDomainError;
 
 use super::{
-    BuildEnvironment, BuildError, Concluded, Executed, GenerationId, IndexBuildOutcome,
-    IndexBuildService, IndexDefinition, IndexState, Shared, Slot, Taken, begin_catalog_move,
-    cannot_move_here, is_being_applied, is_contention, move_attempts, panic_message, text,
+    BuildEnvironment, BuildError, Concluded, Executed, IndexBuildOutcome, IndexBuildService,
+    IndexDefinition, IndexState, Shared, Slot, Taken, begin_catalog_move, cannot_move_here,
+    is_being_applied, is_contention, move_attempts, panic_message, text,
 };
 use crate::index::dimension::kept_dimension;
 use crate::index::membership::{
@@ -74,7 +74,7 @@ impl IndexBuildService {
                 Err(match self.cancel(def.generation) {
                     Ok(_) => refused,
                     Err(e) => {
-                        self.shared.tell_unended_survey(def.generation);
+                        self.shared.tell_unended_survey(def);
                         format!("{refused}; its build was not cancelled: {e}")
                     }
                 })
@@ -341,7 +341,7 @@ impl Shared {
             })
         });
         if matches!(executed, Executed::Outcome(IndexBuildOutcome::Failed(_))) {
-            self.tell_unended_survey(def.generation);
+            self.tell_unended_survey(def);
         }
         if let Some(registry) = self.env.vector_registry() {
             // Dropped while it was taken: what this executor registered after
@@ -357,16 +357,16 @@ impl Shared {
         executed
     }
 
-    /// Refuse the commits waiting for the survey `generation` when its
-    /// executor failed without ending its record, for a catalog it could not
-    /// read or write: nothing here ends it before it is taken up again.
-    pub(super) fn tell_unended_survey(&self, generation: GenerationId) {
+    /// Refuse the commits waiting for the survey of `def` when its executor
+    /// failed without ending its record, for a catalog it could not read or
+    /// write: nothing here ends it before it is taken up again.
+    pub(super) fn tell_unended_survey(&self, def: &IndexDefinition) {
         // A record that cannot be read tells the waiters no outcome either.
         let ended = LocalIndexStore::new(self.env.engine())
-            .load_build(generation)
+            .load_build(def.generation)
             .is_ok_and(|read| read.is_none_or(|(record, _)| record.state.is_terminal()));
         if !ended && let Some(registry) = self.env.vector_registry() {
-            registry.survey_unended(generation);
+            registry.survey_unended(def);
         }
     }
 
@@ -389,6 +389,11 @@ impl Shared {
                         IndexBuildOutcome::Failed(_) | IndexBuildOutcome::Cancelled
                     )))
                 );
+                if other.is_err() {
+                    // Before the graph is filled, which a commit does not
+                    // wait for.
+                    self.tell_unended_survey(def);
+                }
                 if let Some(claim) = claim.filter(|_| !gone) {
                     self.fill_graph(registry, def, claim, None);
                 }
@@ -496,7 +501,7 @@ impl Shared {
 
         let found = Cell::new(SurveyedDimension::None);
         let concluded: RefCell<Option<Result<Surveyed, String>>> = RefCell::new(None);
-        let met = |dimension| registry.survey_met(def.generation, dimension);
+        let met = |dimension| registry.survey_met(def, dimension);
         let conclude = |surveyed, vectors| {
             found.set(surveyed);
             if matches!(surveyed, SurveyedDimension::Mixed(..)) {
@@ -506,15 +511,19 @@ impl Shared {
                 self.publish_surveyed(registry, taken, carriers.as_ref(), (surveyed, vectors));
             // The graph is this member's to fill while the index stands,
             // whoever ended its build; filled for carriers that moved since,
-            // it follows them as any other does.
+            // it follows them as any other does. An outcome the catalog did
+            // not take leaves the index standing too, and whoever takes the
+            // build up again may be another member, or find it registered
+            // here: neither fills this graph.
             let stands = matches!(
                 ended,
-                Ok(Surveyed::CarriersMoved
-                    | Surveyed::Concluded(
-                        Concluded::Landed(_)
-                            | Concluded::Lost
-                            | Concluded::Ended(IndexBuildOutcome::Published { .. })
-                    ))
+                Err(_)
+                    | Ok(Surveyed::CarriersMoved
+                        | Surveyed::Concluded(
+                            Concluded::Landed(_)
+                                | Concluded::Lost
+                                | Concluded::Ended(IndexBuildOutcome::Published { .. })
+                        ))
             );
             *concluded.borrow_mut() = Some(ended);
             stands

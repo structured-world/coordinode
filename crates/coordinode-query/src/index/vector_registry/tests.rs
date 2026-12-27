@@ -1158,16 +1158,16 @@ fn nothing_told_of_a_replaced_index_reaches_the_new_one() {
         follow_undeclared(&reg, 2, partitioned);
 
         reg.take_dimension(id(1), 2);
-        reg.survey_met(GenerationId::from_raw(1), 2);
-        reg.survey_unended(GenerationId::from_raw(1));
+        reg.survey_met(&undeclared(1), 2);
+        reg.survey_unended(&undeclared(1));
         assert!(!reg.unregister_index(id(1)));
         assert_eq!(reg.dimension_of(id(1)), None);
         assert_eq!(reg.dimension_of(id(2)), Some(CatalogDimension::Open));
         assert!(reg.has_index("Doc", "embedding"));
 
-        reg.survey_met(GenerationId::from_raw(2), 3);
+        reg.survey_met(&undeclared(2), 3);
         assert_eq!(reg.dimension_of(id(2)), Some(CatalogDimension::Surveyed(3)));
-        reg.survey_unended(GenerationId::from_raw(2));
+        reg.survey_unended(&undeclared(2));
         assert_eq!(reg.dimension_of(id(2)), Some(CatalogDimension::Unended));
         reg.survey_begins(&undeclared(2));
         assert_eq!(
@@ -1179,8 +1179,8 @@ fn nothing_told_of_a_replaced_index_reaches_the_new_one() {
 
         reg.take_dimension(id(2), 3);
         reg.take_dimension(id(2), 2);
-        reg.survey_met(GenerationId::from_raw(2), 2);
-        reg.survey_unended(GenerationId::from_raw(2));
+        reg.survey_met(&undeclared(2), 2);
+        reg.survey_unended(&undeclared(2));
         reg.survey_begins(&undeclared(2));
         assert_eq!(reg.dimension_of(id(2)), Some(CatalogDimension::Bound(3)));
         assert_eq!(
@@ -1203,12 +1203,12 @@ fn a_failed_survey_is_known_by_its_generation_before_the_index_is_registered() {
     later.generation = GenerationId::from_raw(earlier.generation.as_raw() + 1);
     let reg = VectorIndexRegistry::new();
 
-    reg.survey_unended(earlier.generation);
+    reg.survey_unended(&earlier);
     assert_eq!(reg.dimension_of(id), None, "not followed");
 
     reg.follow_dimension(&earlier);
     let seen = reg.held_changes().seen();
-    reg.survey_unended(earlier.generation);
+    reg.survey_unended(&earlier);
     assert_eq!(reg.dimension_of(id), Some(CatalogDimension::Unended));
     assert_ne!(reg.held_changes().seen(), seen, "nobody was woken");
     follow_undeclared(&reg, 1, false);
@@ -1218,9 +1218,9 @@ fn a_failed_survey_is_known_by_its_generation_before_the_index_is_registered() {
 
     reg.follow_dimension(&later);
     assert_eq!(reg.dimension_of(id), Some(CatalogDimension::Open));
-    reg.survey_unended(earlier.generation);
+    reg.survey_unended(&earlier);
     assert_eq!(reg.dimension_of(id), Some(CatalogDimension::Open));
-    reg.survey_unended(later.generation);
+    reg.survey_unended(&later);
     reg.follow_dimension(&earlier);
     reg.survey_begins(&earlier);
     assert_eq!(reg.dimension_of(id), Some(CatalogDimension::Unended));
