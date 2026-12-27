@@ -3081,9 +3081,16 @@ fn dimension_taken(db: &Database) -> Option<u32> {
 /// is told once it has, and the build goes on when the sender goes, or when
 /// it is cancelled.
 fn hold_scan() -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    hold_at(&coordinode_query::index::vector_build::BEFORE_SCAN)
+}
+
+/// [`hold_scan`] at another step of the build.
+fn hold_at(
+    step: &parking_lot::Mutex<Option<coordinode_query::index::vector_build::BeforeTakeHook>>,
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
     let (reached, reaches) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel::<()>();
-    *coordinode_query::index::vector_build::BEFORE_SCAN.lock() = Some(Box::new(move |token| {
+    *step.lock() = Some(Box::new(move |token| {
         reached.send(()).unwrap_or_default();
         while !token.is_cancelled()
             && matches!(
@@ -3317,15 +3324,17 @@ fn a_first_vector_waits_for_what_the_stored_ones_say() {
 }
 
 /// The build has read every stored vector and the catalog takes neither its
-/// outcome nor its failure. The write waiting for it ends by itself, refused
-/// with the number of the operation, and so does one that comes later: neither
-/// stores a node or fixes a dimension, and the operation stays unended. Once
-/// the catalog takes moves again, resuming ends that same operation: the index
-/// has the dimension of the stored vector, takes writes of it and refuses
-/// others, and its graph answers searches.
-/// Bug prevented: the build gave its graph up with the outcome it could not
+/// outcome nor its failure. While its graph is still being built, the write
+/// waiting for it is refused with the number of the operation, and so is one
+/// that comes later, of the dimension the build met: neither stores a node or
+/// fixes a dimension, and the operation stays unended. Once the catalog takes
+/// moves again, resuming ends that same operation: the index has the dimension
+/// of the stored vector, takes writes of it and refuses others, and its graph
+/// answers searches.
+/// Bugs prevented: the build gave its graph up with the outcome it could not
 /// record, and the resumed one found the index registered and left the graph
-/// alone, so the published index was never ready again until a reopen.
+/// alone, so the published index was never ready again until a reopen; and the
+/// writes were told only once the graph was finished.
 #[test]
 fn a_build_that_cannot_record_its_outcome_refuses_first_vectors_until_resumed() {
     use coordinode_embed::db::REFUSE_CATALOG_MOVES;
@@ -3352,8 +3361,12 @@ fn a_build_that_cannot_record_its_outcome_refuses_first_vectors_until_resumed() 
     let other = "CREATE (:Embed {name: 'other', vec: [1.0, 0.0]})";
 
     REFUSE_CATALOG_MOVES.store(true, Ordering::Release);
+    let (built, finish) = hold_at(&coordinode_query::index::vector_build::BEFORE_HAND_OVER);
     let (done, ends) = std::sync::mpsc::channel();
-    let waited = std::thread::scope(|scope| {
+    let (waited, finish) = std::thread::scope(|scope| {
+        // The scope's own: a failure in it lets the build go before the write
+        // is joined.
+        let finish = finish;
         let parks = on_wait();
         let writing = scope.spawn(|| {
             let written = run_shared(&db, other);
@@ -3362,8 +3375,10 @@ fn a_build_that_cannot_record_its_outcome_refuses_first_vectors_until_resumed() 
         });
         parks.recv_timeout(SOON).expect("the write waits");
         drop(release);
-        ends.recv_timeout(SOON).expect("the write ends by itself");
-        writing.join().expect("the write")
+        built.recv_timeout(SOON).expect("the build read them all");
+        ends.recv_timeout(SOON)
+            .expect("the write does not wait for the graph");
+        (writing.join().expect("the write"), finish)
     });
     for refused in [waited, run_shared(&db, fits)] {
         let refused = refused.expect_err("no outcome says what the index takes");
@@ -3377,6 +3392,16 @@ fn a_build_that_cannot_record_its_outcome_refuses_first_vectors_until_resumed() 
         state(&db)
     );
 
+    // The build ends as it was: refused, and nobody has it.
+    drop(finish);
+    db.index_build(def.generation, SOON)
+        .expect("wait for the build")
+        .expect("recorded");
+    assert!(
+        matches!(state(&db), BuildState::Running { .. }),
+        "{:?}",
+        state(&db)
+    );
     REFUSE_CATALOG_MOVES.store(false, Ordering::Release);
     let resumed = db.resume_interrupted_index_builds().expect("resume");
     assert_eq!((resumed.published, resumed.untaken), (1, 0));

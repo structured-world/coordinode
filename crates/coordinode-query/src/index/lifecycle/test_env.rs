@@ -58,6 +58,8 @@ pub(crate) enum Fault {
     NotLeader,
     /// The catalog takes no move, for a reason another attempt would meet too.
     CatalogRefuses,
+    /// The catalog takes no move the next time, and any after.
+    CatalogRefusesOnce,
 }
 
 impl TestEnv {
@@ -297,7 +299,16 @@ impl BuildEnvironment for TestEnv {
         if matches!(*self.fault.lock(), Some(Fault::NotLeader)) {
             return Err(CommitError::NotLeader { leader_id: None });
         }
-        if matches!(*self.fault.lock(), Some(Fault::CatalogRefuses)) {
+        let refused = {
+            let mut fault = self.fault.lock();
+            if matches!(*fault, Some(Fault::CatalogRefusesOnce)) {
+                *fault = None;
+                true
+            } else {
+                matches!(*fault, Some(Fault::CatalogRefuses))
+            }
+        };
+        if refused {
             return Err(CommitError::InvariantRefused {
                 reason: "the catalog takes nothing".into(),
             });

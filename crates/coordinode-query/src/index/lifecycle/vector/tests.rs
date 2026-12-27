@@ -10,7 +10,7 @@ use super::*;
 use crate::index::dimension::publish_with_survey_txn;
 use crate::index::lifecycle::REFUSE_EXECUTORS;
 use crate::index::lifecycle::test_env::{Fault, TestEnv, commit};
-use crate::index::vector_build::BEFORE_SCAN;
+use crate::index::vector_build::{BEFORE_HAND_OVER, BEFORE_SCAN};
 use crate::index::vector_registry::CatalogDimension;
 use crate::index::{IndexDescriptor, VectorIndexConfig};
 
@@ -288,6 +288,53 @@ fn a_build_that_cannot_be_taken_is_told_before_its_graph_is_filled() {
     assert!(env.known().holds("Doc", "emb", NodeId::from_raw(1)));
     let health = env.known().health_snapshot("Doc", "emb").expect("health");
     assert!(health.is_ready(), "{health:?}");
+}
+
+/// An outcome the catalog refuses fails the build, and the failure the catalog
+/// does take is recorded with the index withdrawn at once, while the executor
+/// still owns the graph: nothing fills a graph for an index that is gone, and
+/// the withdrawal of it here does not wait for the executor's own claim.
+#[test]
+fn a_refused_outcome_withdraws_the_index_before_its_graph_goes_on() {
+    let env = env();
+    env.put_vector("Doc", 1, &[1.0, 0.0]);
+    let def = env.create(VectorMetric::L2);
+    env.known().follow_dimension(&def);
+    let claim = env.known().register_for_build(def.clone(), None);
+    assert!(claim.is_some());
+    // Taken by then: the next move is the outcome.
+    let member = Arc::clone(&env);
+    *BEFORE_SCAN.lock() = Some(Box::new(move |_| {
+        member.inject(Some(Fault::CatalogRefusesOnce));
+    }));
+    let (member, built) = (Arc::clone(&env), def.clone());
+    let (told, tells) = std::sync::mpsc::channel();
+    *BEFORE_HAND_OVER.lock() = Some(Box::new(move |_| {
+        told.send((member.state(&built), member.stored(&built)))
+            .expect("the test waits for it");
+    }));
+    let builds = env.service(1);
+
+    let left = builds.submit_vector(&def, claim).expect("submit");
+    assert!(left.is_none(), "the executor has the claim");
+    let outcome = builds.wait_here(def.generation);
+
+    let (state, stored) = tells.try_recv().expect("the scan was through");
+    assert!(
+        matches!(state, Some(BuildState::Failed { .. })),
+        "{state:?}"
+    );
+    assert_eq!(stored, None);
+    let Some(IndexBuildOutcome::Failed(error)) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(
+        error.to_string().contains("the catalog takes nothing"),
+        "{error}"
+    );
+    assert_eq!(env.bound(&def), None);
+    assert!(!env.known().has_index("Doc", "emb"));
+    assert_eq!(env.known().dimension_of(def.id), None);
 }
 
 /// A build left by an earlier process whose index cannot be read as it is
