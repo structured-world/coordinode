@@ -2024,8 +2024,8 @@ fn for_each_in_shard_at_snapshot_visits_in_key_order_and_breaks_early() {
 
     // Full walk: key order (1, 2, 3), shard-isolated, key matches id.
     let mut seen = Vec::new();
-    LocalNodeStore
-        .for_each_in_shard_at_snapshot(&db.engine, None, 1, &mut |id, key, record| {
+    let ended = LocalNodeStore
+        .for_each_in_shard_at_snapshot(&db.engine, None, 1, &|| false, &mut |id, key, record| {
             assert_eq!(key, encode_node_key(1, id));
             assert_eq!(record.primary_label(), Some(mark("User")));
             seen.push(id.as_raw());
@@ -2033,16 +2033,58 @@ fn for_each_in_shard_at_snapshot_visits_in_key_order_and_breaks_early() {
         })
         .expect("walk");
     assert_eq!(seen, vec![1, 2, 3]);
+    assert!(ended.is_continue());
 
     // Early break stops after the first node.
     let mut count = 0usize;
-    LocalNodeStore
-        .for_each_in_shard_at_snapshot(&db.engine, None, 1, &mut |_, _, _| {
+    let ended = LocalNodeStore
+        .for_each_in_shard_at_snapshot(&db.engine, None, 1, &|| false, &mut |_, _, _| {
             count += 1;
             Ok(core::ops::ControlFlow::Break(()))
         })
         .expect("walk");
     assert_eq!(count, 1, "break stops after the first visit");
+    assert!(ended.is_continue(), "the visitor's own stop is no other's");
+}
+
+/// The walk asks whether to stop along the rows it passes over too: with
+/// nothing but the versions of a temporal node ahead, a stop asked for on the
+/// way ends it before the row it could not read.
+#[test]
+fn for_each_in_shard_at_snapshot_stops_among_rows_it_passes_over() {
+    let db = open();
+    for valid_from in 0..1_500 {
+        db.engine
+            .put(
+                Partition::Node,
+                &encode_temporal_node_key(0, NodeId::from_raw(1), valid_from),
+                b"version",
+            )
+            .expect("version");
+    }
+    db.engine
+        .make_unreadable(Partition::Node, &encode_node_key(0, NodeId::from_raw(2)))
+        .expect("damage");
+    let asked = core::cell::Cell::new(0);
+    let stopped = || {
+        asked.set(asked.get() + 1);
+        asked.get() == 2
+    };
+    let mut visited = 0;
+    let ended = LocalNodeStore
+        .for_each_in_shard_at_snapshot(
+            &db.engine,
+            Some(db.engine.snapshot()),
+            0,
+            &stopped,
+            &mut |_, _, _| {
+                visited += 1;
+                Ok(core::ops::ControlFlow::Continue(()))
+            },
+        )
+        .expect("the unreadable row is not reached");
+    assert!(ended.is_break());
+    assert_eq!((asked.get(), visited), (2, 0));
 }
 
 /// A record that does not decode ends the walk with an error naming its node:
@@ -2061,7 +2103,7 @@ fn for_each_in_shard_at_snapshot_refuses_a_record_that_does_not_decode() {
     for snapshot in [None, Some(db.engine.snapshot())] {
         let mut seen = Vec::new();
         let refused = LocalNodeStore
-            .for_each_in_shard_at_snapshot(&db.engine, snapshot, 0, &mut |id, _, _| {
+            .for_each_in_shard_at_snapshot(&db.engine, snapshot, 0, &|| false, &mut |id, _, _| {
                 seen.push(id.as_raw());
                 Ok(core::ops::ControlFlow::Continue(()))
             })
@@ -2091,6 +2133,7 @@ fn for_each_in_shard_at_snapshot_reads_nothing_past_a_break() {
             &db.engine,
             Some(db.engine.snapshot()),
             0,
+            &|| false,
             &mut |_, _, _| {
                 visited += 1;
                 Ok(flow)

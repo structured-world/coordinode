@@ -447,8 +447,20 @@ pub trait NodeStore {
     /// per-pass deletion budget). The raw node key is passed through so the
     /// caller can build keyed mutations without re-encoding. Mirrors
     /// [`Self::for_each_in_shard`] but engine-bound (background path) rather
-    /// than transaction-bound. Rows whose body fails to decode are skipped
-    /// (not surfaced as an error) so one corrupt record never aborts the walk.
+    /// than transaction-bound. One row is read at a time, so what the walk
+    /// holds does not grow with the shard.
+    ///
+    /// `stopped` is asked before the first row and every 1000 rows after it,
+    /// those the visitor is not shown included. Returns
+    /// [`ControlFlow::Break`] when it ended the walk, and `Continue` when the
+    /// rows or the visitor did.
+    ///
+    /// # Errors
+    ///
+    /// A read failure, a record that does not decode (its node named), or
+    /// what `visit` returns. A caller that did not get an error and did not
+    /// stop was shown every node; one that would rather go on past a damaged
+    /// record walks the raw rows ([`Self::for_each_row_in_shard`]).
     ///
     /// [`ControlFlow::Break`]: core::ops::ControlFlow::Break
     fn for_each_in_shard_at_snapshot(
@@ -456,8 +468,9 @@ pub trait NodeStore {
         engine: &StorageEngine,
         snapshot: Option<lsm_tree::SeqNo>,
         shard_id: u16,
+        stopped: &dyn Fn() -> bool,
         visit: &mut ShardVisitor<'_>,
-    ) -> StoreResult<()>;
+    ) -> StoreResult<core::ops::ControlFlow<()>>;
 
     /// Rough number of node records held, for progress and sizing.
     ///
@@ -1817,53 +1830,41 @@ impl NodeStore for LocalNodeStore {
         engine: &StorageEngine,
         snapshot: Option<lsm_tree::SeqNo>,
         shard_id: u16,
+        stopped: &dyn Fn() -> bool,
         visit: &mut ShardVisitor<'_>,
-    ) -> StoreResult<()> {
-        let mut prefix = Vec::with_capacity(8);
-        prefix.extend_from_slice(b"node:");
-        prefix.extend_from_slice(&shard_id.to_be_bytes());
-        prefix.push(b':');
+    ) -> StoreResult<core::ops::ControlFlow<()>> {
+        use core::ops::ControlFlow;
+        /// Rows read between two asks of `stopped`.
+        const ROWS_BETWEEN_ASKS: usize = 1000;
 
-        // Decode + dispatch one scanned (key, value) pair; returns whether to
-        // continue. Non-temporal node keys are exactly 16 bytes
-        // (node:<shard:2><id:8>); temporal versions add a suffix — skip those.
-        let mut handle = |key: &[u8], value: &[u8]| -> StoreResult<core::ops::ControlFlow<()>> {
-            // A copy of a temporal node's state is no node record.
-            if key.len() != 16 || is_node_copy(value) {
-                return Ok(core::ops::ControlFlow::Continue(()));
-            }
-            let id_bytes: [u8; 8] = match key[8..16].try_into() {
-                Ok(b) => b,
-                Err(_) => return Ok(core::ops::ControlFlow::Continue(())),
-            };
-            let node_id = NodeId::from_raw(u64::from_be_bytes(id_bytes));
-            // Skip rows whose body fails to decode rather than aborting the
-            // whole walk — a single corrupt record must not take down a
-            // background shard scan (TTL reaper, maintenance).
-            let Ok(record) = Self::decode_record(value) else {
-                return Ok(core::ops::ControlFlow::Continue(()));
-            };
-            visit(node_id, key, &record)
+        let prefix = self.shard_scan_prefix(shard_id);
+        let rows = match snapshot {
+            Some(snap) => engine.snapshot_prefix_iter(&snap, Partition::Node, &prefix)?,
+            None => engine.prefix_scan(Partition::Node, &prefix)?,
         };
-
-        match snapshot {
-            Some(snap) => {
-                for (key, value) in engine.snapshot_prefix_scan(&snap, Partition::Node, &prefix)? {
-                    if handle(&key, &value)?.is_break() {
-                        break;
-                    }
-                }
+        for (read, row) in rows.enumerate() {
+            if read.is_multiple_of(ROWS_BETWEEN_ASKS) && stopped() {
+                return Ok(ControlFlow::Break(()));
             }
-            None => {
-                for guard in engine.prefix_scan(Partition::Node, &prefix)? {
-                    let (key, value) = guard.into_inner()?;
-                    if handle(&key, &value)?.is_break() {
-                        break;
-                    }
-                }
+            // The key of one version of a temporal node decodes to no node
+            // key, and its value is not read.
+            let (key, value) = row.into_inner_if(|key| decode_node_key(key).is_some())?;
+            let (Some((_, node_id)), Some(value)) = (decode_node_key(&key), value) else {
+                continue;
+            };
+            // A copy of a temporal node's state is no node record.
+            if is_node_copy(&value) {
+                continue;
+            }
+            let record = NodeRecord::from_msgpack(&value).map_err(|e| StoreError::Decode {
+                kind: "node record",
+                message: format!("node {}: {e}", node_id.as_raw()),
+            })?;
+            if visit(node_id, &key, &record)?.is_break() {
+                break;
             }
         }
-        Ok(())
+        Ok(ControlFlow::Continue(()))
     }
 
     fn approximate_count(&self, engine: &StorageEngine) -> StoreResult<usize> {

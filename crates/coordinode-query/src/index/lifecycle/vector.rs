@@ -190,19 +190,26 @@ impl IndexBuildService {
             }
         }
         if restored.iter().any(|index| index.field.is_some()) {
-            LocalNodeStore
-                .for_each_in_shard_at_snapshot(engine, None, env.shard_id(), &mut |_, _, record| {
-                    for index in &mut restored {
-                        let vector = index.field.and_then(|field| {
-                            member_vector(index.carriers.as_ref(), field, record)
-                        });
-                        if let Some(vector) = vector {
-                            index.vectors += 1;
-                            index.found.meet(vector.len());
+            // The restore waits for this pass: nothing stops it early.
+            let _complete = LocalNodeStore
+                .for_each_in_shard_at_snapshot(
+                    engine,
+                    None,
+                    env.shard_id(),
+                    &|| false,
+                    &mut |_, _, record| {
+                        for index in &mut restored {
+                            let vector = index.field.and_then(|field| {
+                                member_vector(index.carriers.as_ref(), field, record)
+                            });
+                            if let Some(vector) = vector {
+                                index.vectors += 1;
+                                index.found.meet(vector.len());
+                            }
                         }
-                    }
-                    Ok(std::ops::ControlFlow::Continue(()))
-                })
+                        Ok(std::ops::ControlFlow::Continue(()))
+                    },
+                )
                 .map_err(text)?;
         }
         for index in &restored {

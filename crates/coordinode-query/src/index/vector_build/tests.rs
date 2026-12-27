@@ -1084,6 +1084,48 @@ fn a_cancelled_build_reads_nothing_further() {
     assert_eq!(fx.build_while(|_| {}), Ok(BuildOutcome::Cancelled));
 }
 
+/// A build cancelled part of the way through its scan concludes nothing of
+/// the vectors: those not read could be of another dimension.
+#[test]
+fn a_cancelled_build_concludes_no_survey() {
+    let fx = fixture();
+    let doc = fx.label("Doc");
+    let nodes = coordinode_storage::engine::scope::store_unit(
+        (1..=2_500u64).map(|id| put(0, id, &record(doc, fx.field, [id as f32, 1.0, 0.0]))),
+    );
+    fx.engine
+        .apply_proposal_at(&nodes, fx.oracle.next().as_raw())
+        .expect("apply");
+    let hnsw = fx.registry.get("Doc", "embedding").expect("hnsw");
+    let health = fx.health();
+    let carriers = fx.carriers("Doc");
+    let token = fx.registry.new_build_token();
+    let told = std::cell::Cell::new(false);
+    let met = |_| token.cancel();
+    let concluded = |_, _| {
+        told.set(true);
+        true
+    };
+
+    let outcome = VectorBuild {
+        engine: &fx.engine,
+        token: &token,
+        shard_id: 0,
+        targets: &[BuildTarget {
+            hnsw: &hnsw,
+            health: &health,
+            label: "Doc",
+            carriers: Some(&carriers),
+            field_id: fx.field,
+        }],
+    }
+    .run_surveying(&super::Survey::new(&met, &concluded));
+
+    assert_eq!(outcome, Ok(BuildOutcome::Cancelled));
+    assert!(!told.get(), "a survey was concluded by a part of the nodes");
+    assert!(fx.graph_len() < 2_500);
+}
+
 /// A stored node whose record does not decode fails the build with the node
 /// named: left out, the index would turn ready without it and answer as if it
 /// held every node.

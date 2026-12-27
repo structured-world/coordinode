@@ -24,7 +24,7 @@ use crate::index::BuildToken;
 /// keeps a partial-recall search of a rebuilding index waiting.
 const TAP_FOLD_CHUNK: usize = 1024;
 
-/// Nodes scanned between two progress reports and cancellation checks.
+/// Nodes scanned between two progress reports.
 const PROGRESS_INTERVAL: u64 = 1000;
 
 /// Fresh snapshots a build takes in a row while the history under each one
@@ -218,21 +218,16 @@ impl<'a> Survey<'a> {
             let Some(_pin) = engine.pin_snapshot_at(snapshot) else {
                 continue;
             };
-            let (mut read, mut vectors) = (0u64, 0u64);
-            let mut ended_early = stopped();
-            if ended_early {
+            let mut vectors = 0u64;
+            if stopped() {
                 return Ok(());
             }
             let scanned = LocalNodeStore.for_each_in_shard_at_snapshot(
                 engine,
                 Some(snapshot),
                 shard_id,
+                stopped,
                 &mut |_, _, record| {
-                    read += 1;
-                    if read.is_multiple_of(PROGRESS_INTERVAL) && stopped() {
-                        ended_early = true;
-                        return Ok(std::ops::ControlFlow::Break(()));
-                    }
                     if let Some(vector) = member_vector(carriers, field_id, record) {
                         vectors += 1;
                         if !self.meet(vector.len()) {
@@ -243,8 +238,8 @@ impl<'a> Survey<'a> {
                 },
             );
             match scanned {
-                Ok(()) if ended_early => return Ok(()),
-                Ok(()) => {
+                Ok(std::ops::ControlFlow::Break(())) => return Ok(()),
+                Ok(std::ops::ControlFlow::Continue(())) => {
                     (self.concluded)(self.found.get(), vectors);
                     return Ok(());
                 }
@@ -544,14 +539,14 @@ impl VectorBuild<'_> {
         let mut written = 0u64;
         let mut since_report = 0u64;
         let mut scanned = 0u64;
-        let mut cancelled = false;
         // The first vector the graph refused while the survey went on.
         let mut refused = None;
-        LocalNodeStore
+        let cancelled = LocalNodeStore
             .for_each_in_shard_at_snapshot(
                 self.engine,
                 Some(snapshot),
                 self.shard_id,
+                &|| self.token.is_cancelled(),
                 &mut |node_id, _key, record| {
                     scanned += 1;
                     for target in self.targets {
@@ -582,9 +577,11 @@ impl VectorBuild<'_> {
                     since_report += 1;
                     if since_report >= PROGRESS_INTERVAL {
                         since_report = 0;
+                        // Cancelled, the index is another's to report on. The
+                        // walk itself ends then: ended here, it would pass
+                        // for one read to the end.
                         if self.token.is_cancelled() {
-                            cancelled = true;
-                            return Ok(std::ops::ControlFlow::Break(()));
+                            return Ok(std::ops::ControlFlow::Continue(()));
                         }
                         let fraction = ((scanned as f64) / estimated_total).min(0.99) as f32;
                         let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -607,7 +604,8 @@ impl VectorBuild<'_> {
                 }
                 StoreError::VectorAdmission(refused) => ScanFailure::Failed(refused.to_string()),
                 e => ScanFailure::Failed(format!("shard scan: {e}")),
-            })?;
+            })?
+            .is_break();
         // Read to the end, the survey stands though the graph is no longer
         // this build's.
         if !cancelled
