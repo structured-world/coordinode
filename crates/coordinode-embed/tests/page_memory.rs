@@ -862,30 +862,45 @@ fn compound_combinations_are_refused_before_they_are_built() {
 }
 
 /// Under a compound uniqueness, a change placing a node whose two lists make
-/// three hundred sixty thousand combinations is refused by a small page
-/// budget before the combinations are built: the uniqueness checks that run
-/// ahead of the staging count them against the same budget. Building them
-/// first would allocate tens of megabytes before the refusal.
+/// millions of combinations is refused by a page budget with room for the
+/// node and none for them, before they are built: the uniqueness checks that
+/// run ahead of the staging count them against the same budget. Building them
+/// first would allocate hundreds of megabytes before the refusal.
 ///
 /// A change allocates far more than the combinations in its own machinery
 /// (catalog, certification, engine threads, each halved page tried again),
 /// all of it the same whatever the lists hold. So the measure is a
-/// difference: lists of six hundred elements against lists of three
-/// hundred (a quarter as many combinations), both refused at the count.
-/// Built, the extra combinations alone would take over twenty megabytes.
+/// difference: lists of eighteen hundred elements against lists of nine
+/// hundred (a quarter as many combinations). What each is refused is a place
+/// for every combination: a change refused for its node alone would show
+/// nothing of them.
+///
+/// The refused change has its parts folded back on a thread of their own,
+/// beside its answer: how many of the fold's commits land in the count is a
+/// matter of how fast the host runs that thread, and each may open the first
+/// segment of a tree's memtable, a megabyte and a half, whatever the lists
+/// hold. The fold is stopped after its first.
 #[test]
 fn a_unique_change_refuses_compound_combinations_before_building_them() {
-    let refused_as_budget = |outcome: &Result<_, coordinode_embed::DatabaseError>| {
+    use coordinode_core::budget::BudgetStop;
+    use coordinode_embed::DatabaseError;
+    *coordinode_query::index::lifecycle::AFTER_FOLD_STEP.lock() = Some(Box::new(|_| true));
+    let refused_for_combinations = |n: usize, page_bytes| {
+        let (outcome, allocated) = compound_change(n, page_bytes);
+        let places = (n * n * size_of::<Vec<u8>>()) as u64;
         assert!(
-            matches!(outcome, Err(coordinode_embed::DatabaseError::Budget(_))),
-            "not the page's memory refusal: {:?}",
-            outcome.as_ref().err()
+            matches!(
+                outcome,
+                Err(DatabaseError::Budget(BudgetStop::Memory { requested, .. }))
+                    if (places..places + 1024).contains(&requested)
+            ),
+            "not refused {places} bytes for the combinations: {:?}",
+            outcome.err()
         );
+        allocated
     };
-    let (quarter, quarter_allocated) = compound_change(300, 256 * 1024);
-    refused_as_budget(&quarter);
-    let (refused, allocated) = compound_change(600, 256 * 1024);
-    refused_as_budget(&refused);
+    let quarter_allocated = refused_for_combinations(900, 17 << 20);
+    let allocated = refused_for_combinations(1_800, 34 << 20);
     let grown = allocated.saturating_sub(quarter_allocated);
     assert!(
         grown < ENGINE_NOISE,
