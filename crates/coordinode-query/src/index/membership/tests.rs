@@ -70,6 +70,63 @@ fn carriers_by_reverse_implications_are_those_of_the_whole_catalog() {
     );
 }
 
+/// The facts in force and the candidates of one view agree on a label no
+/// change is published for, though its name is bound between the two reads:
+/// for the view it has no identity, whether nothing had ever bound it or its
+/// label had been dropped, and the next view has the new one. A statement of
+/// the older view still finds the label it has just bound.
+/// Bug prevented: the second read took the binding made after the view, and
+/// an index worker prepared for a change nobody had published.
+#[test]
+fn a_label_bound_after_a_view_is_unknown_to_both_its_interpretations() {
+    use coordinode_core::txn::timestamp::TimestampOracle;
+    use coordinode_core::txn::write_concern::WriteConcern;
+    use coordinode_storage::engine::transaction::{CommitContext, Transaction};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = test_engine(dir.path());
+    let schemas = LocalSchemaStore::new(&engine);
+    let oracle = TimestampOracle::new();
+    let dropped = schemas.bind_label("Dropped").expect("bind");
+    let mut txn = Transaction::begin(&engine, Some(&oracle), oracle.next());
+    schemas
+        .drop_label_txn(&mut txn, "Dropped")
+        .expect("stage the drop");
+    txn.commit(&CommitContext {
+        write_concern: &WriteConcern::memory(),
+        pipeline: None,
+        id_gen: None,
+    })
+    .expect("drop");
+
+    for label in ["New", "Dropped"] {
+        let (view, _pin) = schemas.pin_catalog_view();
+        let in_force = |view| {
+            let mut cache = CatalogMembership::at(&engine, view);
+            implied_carriers_at(&engine, view, label, &mut cache).expect("carriers")
+        };
+        let candidate = |view| {
+            let mut cache = CatalogMembership::candidates_at(&engine, view);
+            implied_carriers_at(&engine, view, label, &mut cache).expect("carriers")
+        };
+        assert_eq!(in_force(view), None, "{label} before it is bound");
+        let bound = schemas.bind_label(label).expect("bind");
+        assert_ne!(bound, dropped, "{label}");
+        assert_eq!(candidate(view), None, "{label} once it is bound");
+        assert_eq!(in_force(view), None, "{label} once it is bound");
+        assert_eq!(
+            schemas.label_id_at(view, label).expect("id"),
+            Some(bound),
+            "{label} for a statement of the view"
+        );
+
+        let (after, _pin) = schemas.pin_catalog_view();
+        let carriers = Some(LabelCarriers::stored_only(bound));
+        assert_eq!(in_force(after), carriers, "{label} in the next view");
+        assert_eq!(candidate(after), carriers, "{label} in the next view");
+    }
+}
+
 /// A view of the catalog is one committed state for its whole pass. The
 /// implication of Thing moves from Task to Chore after the view is taken;
 /// the carriers it gives are those of the state it was taken at, never a

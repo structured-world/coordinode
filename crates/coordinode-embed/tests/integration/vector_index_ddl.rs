@@ -491,8 +491,18 @@ fn a_first_node_is_found_before_the_graph_is_filled_for_its_label() {
     )
     .expect("create l2 index");
     await_folded(&db);
-    // From here on the worker cannot read the catalog.
-    *LOOK_FAILS.lock() = Some(Box::new(|| true));
+    // From here on the worker cannot read the catalog. A look it began before
+    // may still be reading: it is over once the worker asks for the next one.
+    let (asked, next_look) = std::sync::mpsc::sync_channel::<()>(1);
+    *LOOK_FAILS.lock() = Some(Box::new(move || {
+        // Only the first is waited for, which the channel has room for.
+        asked.try_send(()).ok();
+        true
+    }));
+    db.vector_index_registry().held_changes().look();
+    next_look
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the worker looks again");
     let await_taken = |db: &Database| {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !commits_taken(db) {
