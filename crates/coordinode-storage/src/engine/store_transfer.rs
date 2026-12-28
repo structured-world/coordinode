@@ -1042,6 +1042,11 @@ impl ReceivedNamespace<'_> {
     }
 }
 
+/// The buffer the files of a received store are written and read through.
+/// `io::copy` empties a buffer with less than 8 KiB left before it copies
+/// into it, so one of the default 8 KiB would hold nothing back.
+const RECEIVE_BUFFER: usize = 128 << 10;
+
 /// One tree read from the stream, its files already in place.
 struct ReceivedTree {
     name: TreeName,
@@ -1247,7 +1252,7 @@ fn copy_entries(
     to: impl Write,
     io: impl Fn(io::Error) -> StorageError + Copy,
 ) -> StorageResult<u64> {
-    let mut file = io::BufWriter::new(to);
+    let mut file = io::BufWriter::with_capacity(RECEIVE_BUFFER, to);
     file.write_all(&count.to_le_bytes()).map_err(io)?;
     // Bounded by what the disk took: no overflow.
     let mut bytes = 0u64;
@@ -1288,7 +1293,7 @@ impl StoredEntries {
     fn open(path: &Path) -> StorageResult<Self> {
         let file = std::fs::File::open(path)
             .map_err(|e| StorageError::Io(format!("open {path:?}: {e}")))?;
-        let mut file = io::BufReader::new(file);
+        let mut file = io::BufReader::with_capacity(RECEIVE_BUFFER, file);
         Ok(Self {
             left: read_u64(&mut file)?,
             file,
@@ -1416,7 +1421,11 @@ fn write_new(path: &Path, reader: &mut impl Read, len: Option<u64>) -> StorageRe
 
 /// Copy `len` bytes of `reader` to `to`, or all there are when `len` is
 /// `None`. Returns how many there were.
-fn copy_file(reader: &mut impl Read, mut to: impl Write, len: Option<u64>) -> io::Result<u64> {
+fn copy_file(reader: &mut impl Read, to: impl Write, len: Option<u64>) -> io::Result<u64> {
+    // No more than a small file fills.
+    let room = len.and_then(|len| usize::try_from(len).ok());
+    let room = room.map_or(RECEIVE_BUFFER, |len| len.min(RECEIVE_BUFFER));
+    let mut to = io::BufWriter::with_capacity(room, to);
     let copied = match len {
         Some(len) => io::copy(&mut reader.take(len), &mut to)?,
         None => io::copy(reader, &mut to)?,
