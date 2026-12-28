@@ -8,14 +8,19 @@
 # Proto files are in the `proto/` git submodule. Run `git submodule update --init`
 # before building if proto/ is empty.
 
-# ─── Stage 1: Builder ────────────────────────────────────────────────
-# The same Debian release as the runtime stage, so the binary links against
-# the glibc it runs with.
-FROM rust:1-trixie AS builder
+# A binary built already goes in as it is, and nothing is compiled: a
+# directory holding it as `coordinode` takes the place of the `server` stage.
+# It has to be built against the glibc of the runtime stage's Debian release.
+#   docker build --build-context server=<directory> -t coordinode .
 
-# The current stable image, as rust-toolchain.toml names stable: the file is
-# authoritative for the build, and a base image on the same channel needs no
-# second toolchain pulled at build time.
+# ─── Toolchain ───────────────────────────────────────────────────────
+# The official Rust image with cargo-chef, on the same Debian release as the
+# runtime stage, so the binary links against the glibc it runs with.
+#
+# The build uses the image's own toolchain. rust-toolchain.toml is not copied:
+# it names the channel, the image has its toolchain under the version number,
+# and rustup would download the same toolchain a second time.
+FROM lukemathwalker/cargo-chef:latest-rust-1-trixie AS rust
 
 # mold: the project's cargo config links with it on Linux.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -26,32 +31,52 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /build
 
-COPY rust-toolchain.toml /build/
-# The cargo config selects the mold linker for Linux targets.
-COPY .cargo/config.toml /build/.cargo/config.toml
-
-# Copy proto submodule + workspace
-COPY proto/ /build/proto/
-COPY Cargo.toml Cargo.lock /build/
-COPY crates/ /build/crates/
-# Integration test crate is a workspace member: Cargo needs its Cargo.toml
-# for workspace resolution even when building only the server binary.
-# The test code itself is not compiled during Docker build.
-COPY tests/ /build/tests/
-
-# Build the coordinode binary (release profile with LTO).
-# REST/JSON proxy (port 7081) is embedded via the rest-proxy feature (default).
 # SYMBOLS=1 keeps the symbol table and line tables, same optimisation, so a
 # profiler attached to the running server names functions:
 #   docker build --build-arg SYMBOLS=1 -t coordinode:symbols .
+# Set for every cargo call below: dependencies compiled under other settings
+# than the server would be compiled again with it.
 ARG SYMBOLS=0
 RUN if [ "$SYMBOLS" = 1 ]; then \
-         export CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=line-tables-only; \
-       fi \
-    && cargo build --locked --release --bin coordinode \
-    && cp target/release/coordinode /coordinode-bin
+        printf '[profile.release]\nstrip = "none"\ndebug = "line-tables-only"\n' \
+            >> "$CARGO_HOME/config.toml"; \
+    fi
 
-# ─── Stage 2: Runtime ────────────────────────────────────────────────
+# ─── Recipe ──────────────────────────────────────────────────────────
+# The manifests and the lock file without the workspace's own code or version.
+# Any edit runs this stage; the recipe differs only when a dependency does.
+FROM rust AS recipe
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+# A workspace member: cargo needs its manifest to resolve the workspace.
+COPY tests/ tests/
+RUN cargo chef prepare --recipe-path /recipe.json
+
+# ─── Build ───────────────────────────────────────────────────────────
+FROM rust AS builder
+
+# The cargo config selects the mold linker for Linux targets.
+COPY .cargo/config.toml .cargo/config.toml
+
+# The dependencies, in a layer of their own that an edit of the code keeps.
+COPY --from=recipe /recipe.json /recipe.json
+RUN cargo chef cook --locked --release --bin coordinode --recipe-path /recipe.json
+
+COPY proto/ proto/
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+COPY tests/ tests/
+
+# The release profile links with fat LTO. The REST/JSON proxy (port 7081) is
+# embedded via the rest-proxy feature (default).
+RUN cargo build --locked --release --bin coordinode \
+    && cp target/release/coordinode /coordinode
+
+# ─── Server binary ───────────────────────────────────────────────────
+FROM scratch AS server
+COPY --from=builder /coordinode /coordinode
+
+# ─── Runtime ─────────────────────────────────────────────────────────
 FROM debian:trixie-slim
 
 LABEL org.opencontainers.image.title="CoordiNode"
@@ -85,7 +110,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
          --shell /bin/bash coordinode \
     && install -d -o coordinode -g coordinode -m 0750 /data
 
-COPY --from=builder /coordinode-bin /usr/local/bin/coordinode
+COPY --from=server --chmod=0755 /coordinode /usr/local/bin/coordinode
 
 USER coordinode
 WORKDIR /data

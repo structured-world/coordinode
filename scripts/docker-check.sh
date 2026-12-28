@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Build the release image natively for a Docker daemon's own platform and
-# smoke-test it:
+# Build the image from source natively for a Docker daemon's own platform, or
+# take one built already, and smoke-test it:
+#   - it is an image of that platform;
 #   - the binary reports its version;
 #   - the image as shipped refuses to start until a run names its client
 #     access;
@@ -11,22 +12,42 @@
 #     fails because nothing listens on the default one.
 # Everything the check creates (containers, image, the buildx builder with its
 # cache, the temporary config) is removed afterwards, whatever the outcome, so
-# a shared machine keeps nothing.
+# a shared machine keeps nothing. An image it was given stays.
 #
 # Usage:
 #   scripts/docker-check.sh                    # the local Docker daemon
 #   scripts/docker-check.sh ssh://user@host    # a remote daemon over SSH;
 #                                              # the build context is sent from here
+#   scripts/docker-check.sh --image REF --version V [ssh://user@host]
+#                                              # the image REF as it is, which
+#                                              # has to hold the server V
 #
 # Run it once per architecture on a machine of that architecture: an emulated
 # build is slow enough to hide nothing and to prove nothing about native code.
 
 set -euo pipefail
 
+GIVEN=""
+VERSION=""
+while [[ "${1:-}" == --* ]]; do
+    case "$1" in
+        --image) GIVEN="${2:?--image takes an image reference}" ;;
+        --version) VERSION="${2:?--version takes a version}" ;;
+        *)
+            echo "unknown option $1" >&2
+            exit 1
+            ;;
+    esac
+    shift 2
+done
+if [[ -n "$GIVEN" && -z "$VERSION" ]]; then
+    echo "--image needs --version: the server the image has to hold" >&2
+    exit 1
+fi
 ENDPOINT="${1:-}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUN_ID="coordinode-check-$$"
-IMAGE="coordinode:${RUN_ID}"
+IMAGE="${GIVEN:-coordinode:${RUN_ID}}"
 
 # Every docker call, buildx included, talks to the one daemon: a builder
 # created against a separate endpoint would still `--load` into the local one.
@@ -41,8 +62,10 @@ cleanup() {
     for id in ${CONTAINERS[@]+"${CONTAINERS[@]}"}; do
         docker rm -f "$id" >/dev/null 2>&1 || true
     done
-    docker image rm -f "$IMAGE" >/dev/null 2>&1 || true
-    docker buildx rm --force "$RUN_ID" >/dev/null 2>&1 || true
+    if [[ -z "$GIVEN" ]]; then
+        docker image rm -f "$IMAGE" >/dev/null 2>&1 || true
+        docker buildx rm --force "$RUN_ID" >/dev/null 2>&1 || true
+    fi
     if [[ -n "$CONFIG" ]]; then
         rm -f "$CONFIG"
     fi
@@ -74,21 +97,33 @@ wait_check() {
     fail "$id" "coordinode healthcheck $* did not pass within 60 s"
 }
 
-if [[ -z "$(ls -A "$ROOT/proto" 2>/dev/null)" ]]; then
-    echo "proto/ is empty: run 'git submodule update --init' first" >&2
+PLATFORM="linux/$(docker version --format '{{.Server.Arch}}')"
+if [[ -z "$GIVEN" ]]; then
+    if [[ -z "$(ls -A "$ROOT/proto" 2>/dev/null)" ]]; then
+        echo "proto/ is empty: run 'git submodule update --init' first" >&2
+        exit 1
+    fi
+    echo "==> building $IMAGE for $PLATFORM on ${ENDPOINT:-the local daemon}"
+    # A builder of its own, so its cache is this run's alone and goes with it.
+    docker buildx create --name "$RUN_ID" --driver docker-container >/dev/null
+    docker buildx build --builder "$RUN_ID" --platform "$PLATFORM" \
+        --progress plain --tag "$IMAGE" --load "$ROOT"
+fi
+
+echo "==> platform"
+IMAGE_PLATFORM="$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$IMAGE")"
+if [[ "$IMAGE_PLATFORM" != "$PLATFORM" ]]; then
+    echo "$IMAGE is for $IMAGE_PLATFORM, the daemon runs $PLATFORM" >&2
     exit 1
 fi
 
-PLATFORM="linux/$(docker version --format '{{.Server.Arch}}')"
-echo "==> building $IMAGE for $PLATFORM on ${ENDPOINT:-the local daemon}"
-
-# A builder of its own, so its cache is this run's alone and goes with it.
-docker buildx create --name "$RUN_ID" --driver docker-container >/dev/null
-docker buildx build --builder "$RUN_ID" --platform "$PLATFORM" \
-    --progress plain --tag "$IMAGE" --load "$ROOT"
-
 echo "==> version"
-docker run --rm "$IMAGE" version
+REPORTED="$(docker run --rm "$IMAGE" version)"
+echo "$REPORTED"
+if [[ -n "$VERSION" && "${REPORTED%%$'\n'*}" != "coordinode v$VERSION" ]]; then
+    echo "the image holds another server than $VERSION" >&2
+    exit 1
+fi
 
 echo "==> the image chooses no client access"
 # Started as shipped, the server refuses to run until the operator names the
