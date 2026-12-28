@@ -73,26 +73,23 @@ jobs:
     permissions: &stop-after-failure
       contents: read
       actions: read
+    # Rust, protoc and mold ready in one image, for the jobs that only
+    # compile. Jobs that run tests stay on the runner itself: in a container
+    # they would run as root and without io_uring, and test less.
+    container: &rust-ci
+      image: ghcr.io/structured-world/rust-ci:stable
+    defaults: &bash
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
       - uses: ./.github/actions/stop-after-failure
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - name: Install protobuf compiler (skip if present)
-        # `protoc` is preinstalled on the self-hosted runner (Fedora,
-        # uses dnf — apt-get would not exist there and `sudo apt-get`
-        # would prompt for a password the workflow can't supply).
-        # GH-hosted ubuntu-latest still needs the install.
-        run: |
-          if command -v protoc >/dev/null 2>&1; then
-            echo "protoc already installed: $(protoc --version)"
-          else
-            sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev
-          fi
       - uses: Swatinem/rust-cache@v2
+        with: &image-tools
+          # The image's own tools stay out of the cache.
+          cache-bin: "false"
       - name: Keep REST transcoding independent of JWT authentication
         run: |
           tree=$(cargo tree -p coordinode-server -e normal --target all --prefix none)
@@ -109,20 +106,16 @@ jobs:
     # surface in rustdoc, which no other job runs.
     runs-on: ubuntu-latest
     permissions: *stop-after-failure
+    # See the `clippy` job.
+    container: *rust-ci
+    defaults: *bash
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
       - uses: ./.github/actions/stop-after-failure
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install protobuf compiler (skip if present)
-        run: |
-          if command -v protoc >/dev/null 2>&1; then
-            echo "protoc already installed: $(protoc --version)"
-          else
-            sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev
-          fi
       - uses: Swatinem/rust-cache@v2
+        with: *image-tools
       - name: Build API docs (zero warnings)
         env:
           RUSTDOCFLAGS: "-D warnings"
@@ -144,21 +137,11 @@ jobs:
       # links with mold on Linux; the linker flags are repeated here.
       RUSTFLAGS: "-D warnings -C linker-features=-lld -C link-arg=-fuse-ld=mold"
     steps:
-      # Checked before the two minutes of making room, for a part that starts
-      # after its run has failed, and again after them, for a failure that
-      # came meanwhile.
       - uses: actions/checkout@v4
         with:
           submodules: recursive
       - uses: ./.github/actions/stop-after-failure
-      - name: Make room for the workspace build
-        # The image's preinstalled SDKs leave too little disk for the debug
-        # build of the whole workspace; none of them is used here.
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          sudo docker image prune --all --force > /dev/null
-          df -h /
-      - uses: ./.github/actions/stop-after-failure
+      - uses: ./.github/actions/make-room
       - uses: dtolnay/rust-toolchain@stable
         with:
           # The coverage run reads its profiles with llvm-profdata and llvm-cov.
@@ -171,8 +154,6 @@ jobs:
           sudo apt-get install -y -q protobuf-compiler libprotobuf-dev mold
           echo "protoc: $(protoc --version)"
           mold --version
-      # The job's build tree is not cached: the run builds with coverage
-      # instrumentation, which a cached tree built without it would not carry.
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
       - name: Install cargo-llvm-cov
@@ -189,6 +170,9 @@ jobs:
           while IFS='=' read -r name _; do
             printf '%s=%s\n' "$name" "${!name}" >> "$GITHUB_ENV"
           done <<< "$env_lines"
+      # After the instrumentation, whose flags are part of the cache's key:
+      # the external crates it holds were built with them.
+      - uses: Swatinem/rust-cache@v2
       - name: Run unit + integration tests (nextest)
         # A hosted runner's few cores, slowed further by the coverage
         # instrumentation, can starve Raft heartbeats and trigger spurious
@@ -273,17 +257,11 @@ jobs:
       RUSTFLAGS: "-D warnings -C linker-features=-lld -C link-arg=-fuse-ld=mold"
       COORDINODE_TEST_RAFT_GENEROUS_TIMEOUTS: "1"
     steps:
-      # See the `test` job: checked before and after making room.
       - uses: actions/checkout@v4
         with:
           submodules: recursive
       - uses: ./.github/actions/stop-after-failure
-      - name: Make room for the workspace build
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          sudo docker image prune --all --force > /dev/null
-          df -h /
-      - uses: ./.github/actions/stop-after-failure
+      - uses: ./.github/actions/make-room
       - uses: dtolnay/rust-toolchain@stable
       - name: Install protobuf compiler and mold
         run: |
@@ -362,6 +340,9 @@ jobs:
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
+        with:
+          # The cache main's `test-windows` job keeps: the same build.
+          shared-key: test-windows
       - name: Every case the common gate leaves out (nextest)
         run: >-
           cargo nextest run --fail-fast --locked --all-features --workspace
@@ -397,7 +378,8 @@ jobs:
           fi
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          # The cache main's `test-macos` job keeps: the same build.
+          shared-key: test-macos-${{ matrix.target }}
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
       - name: Every case the common gate leaves out (nextest)
@@ -513,6 +495,9 @@ jobs:
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Shared with the release PR's remaining Windows tests.
+          shared-key: test-windows
       - name: Run unit + integration tests (nextest)
         # As in the `test` job: a hosted runner's few cores can starve Raft
         # heartbeats, so the election-timing-sensitive cluster tests get
@@ -573,7 +558,8 @@ jobs:
           fi
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          # Shared with the release PR's remaining macOS tests.
+          shared-key: test-macos-${{ matrix.target }}
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
       - name: Run the library tests (nextest)
@@ -676,25 +662,16 @@ jobs:
     env:
       # See the `test` job: linked with mold.
       RUSTFLAGS: "-D warnings -C linker-features=-lld -C link-arg=-fuse-ld=mold"
+    # See the `clippy` job.
+    container: *rust-ci
+    defaults: *bash
     steps:
-      # See the `test` job: checked before and after making room.
       - uses: actions/checkout@v4
         with:
           submodules: recursive
       - uses: ./.github/actions/stop-after-failure
-      - name: Make room for the workspace build
-        # See the `test` job.
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          sudo docker image prune --all --force > /dev/null
-          df -h /
-      - uses: ./.github/actions/stop-after-failure
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install protobuf compiler and mold
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q protobuf-compiler libprotobuf-dev mold
       - uses: Swatinem/rust-cache@v2
+        with: *image-tools
       # The benchmarks are a standalone workspace built `--locked` against the
       # workspace crates by path: a change to those crates' versions or
       # dependencies has to bring the benchmark lockfile along with it.

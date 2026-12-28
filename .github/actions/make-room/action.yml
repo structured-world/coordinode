@@ -1,0 +1,24 @@
+name: Make room for the workspace build
+description: >-
+  Remove the hosted runner's preinstalled SDKs when they leave too little disk
+  for the debug build of the whole workspace with its tests.
+# Removing them takes one to three minutes, so it happens only on a runner
+# whose disk needs it. None of them is used by this repository's jobs.
+inputs:
+  free-gb:
+    description: The free space the job needs, in GB
+    default: "60"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        NEEDED: ${{ inputs.free-gb }}
+      run: |
+        free=$(df --output=avail -BG "$GITHUB_WORKSPACE" | tail -n 1 | tr -dc '0-9')
+        echo "$free GB free, $NEEDED GB needed"
+        if [ "$free" -lt "$NEEDED" ]; then
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune --all --force > /dev/null
+          df -h "$GITHUB_WORKSPACE"
+        fi
