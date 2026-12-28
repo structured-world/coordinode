@@ -122,7 +122,7 @@ fn a_member_stopped_while_it_writes_an_intent_again_keeps_its_records() {
     for step in [
         FaultOp::Open,
         FaultOp::Write,
-        FaultOp::SyncAll,
+        FaultOp::SyncData,
         FaultOp::Rename,
     ] {
         let dir = TempDir::new().expect("dir");
@@ -272,7 +272,7 @@ fn intents_never_made_take_no_room() {
 
     // The file is made and cannot be removed: its room stays taken.
     let fs = FaultFs::new(StdFs);
-    for op in [FaultOp::SyncAll, FaultOp::RemoveFile] {
+    for op in [FaultOp::SyncData, FaultOp::RemoveFile] {
         fs.injector().arm(FaultRule::new(
             op,
             Fault::Error(lsm_tree::io::ErrorKind::Other),
