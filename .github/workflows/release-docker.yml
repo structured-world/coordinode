@@ -1,13 +1,23 @@
 name: Release Docker
 
-# The Docker image of a release. `Release` calls it beside the packages, on
-# the same tag, as a branch of its own: neither waits for nor blocks the
-# other, and a failed branch is run again alone (rerun its failed jobs, or
-# run this workflow by hand on the tag: `--ref v<version>`). The image's
-# multi-stage build compiles the server from the tagged source.
+# The Docker image of a release. `Release` calls it on the same tag once the
+# DEB packages for the image's own Debian release are built, and nothing in
+# the packages' delivery waits for it. A failed branch is run again alone
+# (rerun its failed jobs, or run this workflow by hand on the tag:
+# `--ref v<version>`).
+#
+# Nothing is compiled here: the image holds the server of that package, the
+# one built from the tag for the same Debian release and architecture. Called
+# from `Release` it takes the package of that run; run by hand, the one
+# attached to the tag's release.
 
 on:
   workflow_call:
+    inputs:
+      packages-of-this-run:
+        description: The calling run built the DEB packages the image takes its server from
+        type: boolean
+        required: true
   workflow_dispatch:
 
 env:
@@ -35,8 +45,8 @@ jobs:
             exit 1
           fi
 
-  # Build per-platform images on native runners, then merge into a multi-arch manifest.
-  # This avoids QEMU emulation (~90 min for arm64) — each platform builds natively (~15 min).
+  # Each platform's image is built and started on a runner of that platform,
+  # then both are merged into a multi-arch manifest.
   docker-build:
     name: Build Docker image (${{ matrix.platform }})
     needs: tag
@@ -49,22 +59,41 @@ jobs:
       matrix:
         include:
           - platform: linux/amd64
+            arch: amd64
             runs-on: ubuntu-latest
           - platform: linux/arm64
+            arch: arm64
             runs-on: ubuntu-24.04-arm
     steps:
-      - name: Make room for the image build
-        # The image's multi-stage build compiles the whole workspace; the
-        # runner's preinstalled SDKs, none of them used here, leave too little
-        # disk for it.
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          sudo docker image prune --all --force > /dev/null
-          df -h /
+      # Without the proto submodule, so a build that compiled the server
+      # after all would fail rather than publish another binary.
       - uses: actions/checkout@v6
         with:
-          submodules: recursive
           ref: refs/tags/${{ env.TAG_NAME }}
+
+      - name: Take the package this run built
+        if: inputs.packages-of-this-run
+        uses: actions/download-artifact@v4
+        with:
+          name: deb-trixie-${{ matrix.arch }}
+          path: /tmp/package
+
+      - name: Take the package of the tag's release
+        if: "!inputs.packages-of-this-run"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release download "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --dir /tmp/package
+          --pattern "coordinode_${TAG_NAME#v}_trixie_${{ matrix.arch }}.deb"
+
+      - name: Unpack its server
+        run: |
+          package="/tmp/package/coordinode_${TAG_NAME#v}_trixie_${{ matrix.arch }}.deb"
+          test "$(dpkg-deb --field "$package" Version)" = "${TAG_NAME#v}"
+          test "$(dpkg-deb --field "$package" Architecture)" = "${{ matrix.arch }}"
+          dpkg-deb --extract "$package" /tmp/unpacked
+          install -D -m 0755 /tmp/unpacked/usr/bin/coordinode /tmp/server/coordinode
+          sha256sum "$package" /tmp/server/coordinode
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -81,11 +110,23 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          build-contexts: server=/tmp/server
           platforms: ${{ matrix.platform }}
-          # Keep the platform images untagged until all builds succeed.
+          # Untagged, so nobody is served it, until every platform's image
+          # has passed the check below.
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}
-          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }},mode=max
+
+      # The pushed image itself, by its digest: only one that passed hands its
+      # digest on to the manifest.
+      - name: The image holds the package's server and works
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          image="$REGISTRY/$IMAGE_NAME@${DIGEST:?}"
+          docker pull --quiet "$image"
+          docker run --rm --entrypoint cat "$image" /usr/local/bin/coordinode \
+            | cmp - /tmp/server/coordinode
+          bash scripts/docker-check.sh --image "$image" --version "${TAG_NAME#v}"
 
       - name: Export digest
         run: |
@@ -96,7 +137,7 @@ jobs:
       - name: Upload digest
         uses: actions/upload-artifact@v4
         with:
-          name: digest-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}
+          name: digest-${{ matrix.arch }}
           path: /tmp/digests/*
           if-no-files-found: error
           retention-days: 1

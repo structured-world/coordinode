@@ -2,13 +2,18 @@ name: Release
 
 # The delivery of a published release, started by Release PLZ on the
 # release's tag once the registry libraries and the GitHub release are
-# published. Two independent branches:
+# published. Two branches:
 #
 # - the packages: static binaries, RPM and DEB attached to the GitHub
 #   release, then the packages repository (repo.sw.foundation), which takes
 #   this run's artifacts, recognises it by the name `Release`, and counts as
 #   published only once its indexes serve the release to clients;
-# - the Docker image (`Release Docker`).
+# - the Docker image (`Release Docker`), which holds the server of the DEB
+#   for its own Debian release and waits for those two packages alone.
+#
+# No job caches its build tree: a cache saved on a tag is read by no other
+# tag, takes a minute to save and pushes the ones of main out of the
+# repository's cache space.
 #
 # Once both are out, the site is rebuilt from this release's tag, and the
 # release benchmarks start as a run of their own, whose outcome changes
@@ -125,10 +130,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y musl-tools protobuf-compiler libprotobuf-dev
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-
       - name: Build static binary
         run: |
           cargo build --locked --release --target ${{ matrix.target }} --bin coordinode
@@ -200,10 +201,6 @@ jobs:
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: fc${{ matrix.fedora }}-${{ matrix.arch }}
-
       - name: Build the binary
         run: cargo build --locked --release --bin coordinode
 
@@ -255,8 +252,7 @@ jobs:
     container:
       image: ${{ matrix.image }}
     # Each release gets a binary compiled in its own image, against the glibc
-    # it ships; the static musl binary stays for the image and the release
-    # downloads. The package name carries the codename
+    # it ships. The package name carries the codename
     # (coordinode_<version>_<codename>_<arch>.deb), which the package
     # repository reads to publish it into that dist alone.
     strategy:
@@ -264,21 +260,15 @@ jobs:
       matrix:
         include:
           # The current release and the one before it, for Debian and for
-          # Ubuntu (whose interim releases have left support by then).
+          # Ubuntu (whose interim releases have left support by then). The
+          # current Debian has the job after this one. The official Rust
+          # images are Debian with the toolchain in; there is none for Ubuntu.
           - codename: bookworm
-            image: debian:bookworm
+            image: rust:1-bookworm
             arch: amd64
             runs-on: ubuntu-latest
           - codename: bookworm
-            image: debian:bookworm
-            arch: arm64
-            runs-on: ubuntu-24.04-arm
-          - codename: trixie
-            image: debian:trixie
-            arch: amd64
-            runs-on: ubuntu-latest
-          - codename: trixie
-            image: debian:trixie
+            image: rust:1-bookworm
             arch: arm64
             runs-on: ubuntu-24.04-arm
           - codename: noble
@@ -297,7 +287,7 @@ jobs:
             image: ubuntu:resolute
             arch: arm64
             runs-on: ubuntu-24.04-arm
-    steps:
+    steps: &build-deb
       - name: Install build and packaging tools
         env:
           DEBIAN_FRONTEND: noninteractive
@@ -317,10 +307,21 @@ jobs:
           submodules: recursive
           ref: refs/tags/${{ env.TAG_NAME }}
 
+      # The image has its toolchain under the version number, while
+      # rust-toolchain.toml names the channel: left to the file, rustup would
+      # download the same toolchain again.
+      - name: Use the Rust the image comes with
+        if: startsWith(matrix.image, 'rust:')
+        run: |
+          toolchain=$(rustup default)
+          echo "RUSTUP_TOOLCHAIN=${toolchain%% *}" >> "$GITHUB_ENV"
+
       - name: Install rustup
+        if: "!startsWith(matrix.image, 'rust:')"
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install the toolchain rust-toolchain.toml names
+        if: "!startsWith(matrix.image, 'rust:')"
         run: rustup toolchain install
 
       # The protos use proto3 `optional` and newer protoc features than a
@@ -329,10 +330,6 @@ jobs:
         uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.codename }}-${{ matrix.arch }}
 
       - name: Build the binary
         run: cargo build --locked --release --bin coordinode
@@ -385,11 +382,35 @@ jobs:
           path: /tmp/artifacts/*.deb
           if-no-files-found: error
 
+  # The Debian release the Docker image is built on, apart from the others so
+  # that the image waits for these two packages and not for the slowest one.
+  build-deb-trixie:
+    name: Build DEB (${{ matrix.codename }}/${{ matrix.arch }})
+    needs: tag
+    runs-on: ${{ matrix.runs-on }}
+    outputs:
+      count: ${{ strategy.job-total }}
+    container:
+      image: ${{ matrix.image }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - codename: trixie
+            image: rust:1-trixie
+            arch: amd64
+            runs-on: ubuntu-latest
+          - codename: trixie
+            image: rust:1-trixie
+            arch: arm64
+            runs-on: ubuntu-24.04-arm
+    steps: *build-deb
+
   # Stage every build before exposing downloads. Only this job may attach
   # assets to the existing release, and it cannot create a missing release.
   attach-assets:
     name: Attach release downloads
-    needs: [build-musl, build-rpm, build-deb]
+    needs: [build-musl, build-rpm, build-deb, build-deb-trixie]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -405,13 +426,15 @@ jobs:
           MUSL_COUNT: ${{ needs.build-musl.outputs.count }}
           RPM_COUNT: ${{ needs.build-rpm.outputs.count }}
           DEB_COUNT: ${{ needs.build-deb.outputs.count }}
+          TRIXIE_COUNT: ${{ needs.build-deb-trixie.outputs.count }}
         run: |
           shopt -s nullglob
+          deb_count=$((DEB_COUNT + TRIXIE_COUNT))
           version="${TAG_NAME#v}"
           musl=(downloads/coordinode-"$TAG_NAME"-coordinode-linux-*)
           rpm=(downloads/coordinode-"$version"-*.rpm)
           deb=(downloads/coordinode_"${version}"_*.deb)
-          if [[ ${#musl[@]} != "$MUSL_COUNT" || ${#rpm[@]} != "$RPM_COUNT" || ${#deb[@]} != "$DEB_COUNT" ]]; then
+          if [[ ${#musl[@]} != "$MUSL_COUNT" || ${#rpm[@]} != "$RPM_COUNT" || ${#deb[@]} != "$deb_count" ]]; then
             echo "Incomplete release for $TAG_NAME: ${#musl[@]} binaries, ${#rpm[@]} RPM, ${#deb[@]} DEB" >&2
             exit 1
           fi
@@ -489,12 +512,14 @@ jobs:
 
   docker:
     name: Docker image
-    needs: tag
+    needs: build-deb-trixie
     if: github.repository_owner == 'structured-world'
     permissions:
       contents: read
       packages: write
     uses: ./.github/workflows/release-docker.yml
+    with:
+      packages-of-this-run: true
 
   # Once the packages and the image are out, the release is completely
   # published: the benchmarks start as a run of their own on the tag, so their
