@@ -349,8 +349,10 @@ jobs:
         uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
         with:
-          # The cache main's `test-windows` job keeps: the same build.
+          # The cache main's `test-windows` job keeps: the same build. A copy
+          # saved here would repeat it for this pull request alone.
           shared-key: test-windows
+          save-if: "false"
       - name: Every case the common gate leaves out (nextest)
         run: >-
           cargo nextest run --fail-fast --locked --all-features --workspace
@@ -386,8 +388,9 @@ jobs:
           fi
       - uses: Swatinem/rust-cache@v2
         with:
-          # The cache main's `test-macos` job keeps: the same build.
+          # The cache main's `test-macos` job keeps; see the Windows job above.
           shared-key: test-macos-${{ matrix.target }}
+          save-if: "false"
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
       - name: Every case the common gate leaves out (nextest)
@@ -504,8 +507,11 @@ jobs:
         uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
         with:
-          # Shared with the release PR's remaining Windows tests.
+          # Shared with the release PR's remaining Windows tests. Saved on main
+          # alone: every pull request reads main's cache, nothing else reads a
+          # pull request's.
           shared-key: test-windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run unit + integration tests (nextest)
         # As in the `test` job: a hosted runner's few cores can starve Raft
         # heartbeats, so the election-timing-sensitive cluster tests get
@@ -566,8 +572,10 @@ jobs:
           fi
       - uses: Swatinem/rust-cache@v2
         with:
-          # Shared with the release PR's remaining macOS tests.
+          # Shared with the release PR's remaining macOS tests; saved on main
+          # alone, as in the `test-windows` job.
           shared-key: test-macos-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
       - name: Run the library tests (nextest)
