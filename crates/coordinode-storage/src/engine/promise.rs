@@ -28,7 +28,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use lsm_tree::fs::{Fs, FsOpenOptions};
+use lsm_tree::fs::{Fs, FsFile, FsOpenOptions};
 
 use crate::engine::footprint::{Admit, Footprints};
 use crate::error::{StorageError, StorageResult};
@@ -307,12 +307,7 @@ pub fn write_copy(
     let path = &slot_path(dir, target);
     charge_record(footprints, path, bytes.len() as u64)?;
     writer.failed = Some(target);
-    let mut file = fs
-        .open(
-            path,
-            &FsOpenOptions::new().write(true).create(true).truncate(true),
-        )
-        .map_err(|e| io_at("create", path, e.into()))?;
+    let mut file = create_charged(fs, path, footprints)?;
     file.write_all(&bytes)
         .map_err(|e| io_at("write", path, e))?;
     file.sync_all().map_err(|e| io_at("sync", path, e.into()))?;
@@ -347,6 +342,26 @@ pub(crate) fn charge_record(footprints: &Footprints, path: &Path, len: u64) -> S
         None
     };
     charge.charge_to(len)
+}
+
+/// Open the file at `path`, charged by [`charge_record`], empty and for
+/// writing. A file that could not be made, and is known not to be there,
+/// gives its bytes back: nothing on disk takes them.
+fn create_charged(
+    fs: &dyn Fs,
+    path: &Path,
+    footprints: &Footprints,
+) -> StorageResult<Box<dyn FsFile>> {
+    fs.open(
+        path,
+        &FsOpenOptions::new().write(true).create(true).truncate(true),
+    )
+    .map_err(|e| {
+        if matches!(fs.exists(path), Ok(false)) {
+            footprints.removed(path);
+        }
+        io_at("create", path, e.into())
+    })
 }
 
 /// Remove the slots beyond the durable record's and one to write next: every
@@ -404,12 +419,7 @@ pub(crate) fn replace_file(
     let path = dir.join(name);
     let staged = dir.join(format!("{name}.tmp"));
     charge_record(footprints, &staged, bytes.len() as u64)?;
-    let mut file = fs
-        .open(
-            &staged,
-            &FsOpenOptions::new().write(true).create(true).truncate(true),
-        )
-        .map_err(|e| io_at("create", &staged, e.into()))?;
+    let mut file = create_charged(fs, &staged, footprints)?;
     file.write_all(bytes)
         .map_err(|e| io_at("write", &staged, e))?;
     file.sync_all()

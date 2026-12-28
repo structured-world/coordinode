@@ -379,14 +379,16 @@ pub(super) fn write_intents(
         // Of no use, and named by no intent: one that stays is written over
         // by the next intent of its tree.
         for (aside, _) in &staged {
+            // Charged before it is made: one that was never made gives its
+            // bytes back as one removed does. One that may still be there
+            // keeps them.
             match fs.remove_file(aside) {
-                Ok(()) => footprints.removed(aside),
-                Err(e) if e.kind() == lsm_tree::io::ErrorKind::NotFound => {}
-                Err(e) => tracing::warn!(
+                Err(e) if e.kind() != lsm_tree::io::ErrorKind::NotFound => tracing::warn!(
                     path = %aside.display(),
                     error = %e,
                     "a rebuild intent never published stays aside"
                 ),
+                _ => footprints.removed(aside),
             }
         }
         return written;
