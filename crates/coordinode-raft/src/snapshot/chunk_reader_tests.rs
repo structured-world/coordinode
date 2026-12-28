@@ -1,4 +1,6 @@
-use super::*;
+use std::io::{self, Read as _};
+
+use super::ChunkReader;
 
 /// A reader of `chunks`, their sender gone, said to be `len` bytes.
 fn reader(chunks: &[&[u8]], len: u64) -> ChunkReader {

@@ -2,12 +2,14 @@
 
 use core::sync::atomic::Ordering;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use coordinode_core::txn::proposal::{
     Mutation, PartitionId, ProposalIdGenerator, ProposalPipeline, RaftProposal,
 };
 use coordinode_core::txn::timestamp::Timestamp;
+use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::footprint::OVER_LIMIT_ALLOWANCE;
 use coordinode_storage::engine::partition::Partition;
 use coordinode_test_fixtures::{TestPki, alloc_port, member_engine};
@@ -15,7 +17,7 @@ use coordinode_wire::peer::PeerTimeouts;
 use openraft::async_runtime::watch::WatchReceiver as _;
 
 use super::transfer_log::{FAILED, OPEN, RECEIVED};
-use super::*;
+use super::{Enrollment, PeerConnections, RaftNode};
 use crate::limited_store::{give_room_back, limited_config, log_steps, take_all_room};
 use crate::snapshot::{ROOM_WAITS, snapshot_dir};
 use crate::storage::RECEIVE_GATE;
