@@ -63,6 +63,7 @@ pub mod tap;
 pub(crate) mod test_labels;
 pub mod transaction;
 pub mod tree_set;
+pub(crate) mod unsynced_fs;
 pub mod vector_keys;
 pub(crate) mod wait;
 

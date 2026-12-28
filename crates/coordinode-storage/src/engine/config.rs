@@ -935,6 +935,12 @@ pub struct StorageConfig {
     /// on open. Set through the builder of the same name.
     pub relocated: bool,
 
+    /// The store is a copy removed with its owner and cleared after a
+    /// crash: nothing written to it is synced. Set through
+    /// [`Self::disposable_on`], which gives its trees a filesystem that
+    /// syncs nothing.
+    pub(crate) disposable: bool,
+
     /// Free space, in bytes, below which every new write is refused before
     /// it reaches the disk, on any filesystem under a durable endpoint. A
     /// write that hit a full disk would fail in an fsync of the consensus
@@ -1200,6 +1206,7 @@ impl StorageConfig {
             volatile_flush_bytes: 1024 * 1024,
             local_journal_compact_entries: 4096,
             relocated: false,
+            disposable: false,
             min_free_bytes: crate::engine::space::DEFAULT_MIN_FREE_BYTES,
             resume_free_bytes: crate::engine::space::DEFAULT_RESUME_FREE_BYTES,
             free_space_check_ms: crate::engine::space::DEFAULT_FREE_SPACE_CHECK_MS,
@@ -1244,6 +1251,14 @@ impl StorageConfig {
     /// in-memory testing). Default backend is the OS filesystem.
     pub fn with_fs(mut self, fs: Arc<dyn lsm_tree::fs::Fs>) -> Self {
         self.fs = Some(fs);
+        self
+    }
+
+    /// Builder: a store kept only while its owner lives (the `disposable`
+    /// field), its trees on `fs` with every sync left out.
+    pub(crate) fn disposable_on(mut self, fs: Arc<dyn lsm_tree::fs::Fs>) -> Self {
+        self.fs = Some(Arc::new(crate::engine::unsynced_fs::UnsyncedFs::new(fs)));
+        self.disposable = true;
         self
     }
 

@@ -225,15 +225,14 @@ fn prepare_held(
             },
             Some(&primary),
         ) => {
-            write_marker(
-                primary,
-                runs,
-                MarkerLayout::TimelineAndImplications,
-                &crate::engine::footprint::Footprints::default(),
-            )?;
-            FormatOpen::Current {
-                layout: MarkerLayout::TimelineAndImplications,
+            let layout = MarkerLayout::TimelineAndImplications;
+            if config.disposable {
+                write_disposable_marker(primary, layout)?;
+            } else {
+                let none = crate::engine::footprint::Footprints::default();
+                write_marker(primary, runs, layout, &none)?;
             }
+            FormatOpen::Current { layout }
         }
         (decision, Some(&primary)) => carry_out(primary, runs, decision)?,
     };
@@ -738,14 +737,27 @@ pub fn write_marker(
     layout: MarkerLayout,
     footprints: &crate::engine::footprint::Footprints,
 ) -> StorageResult<()> {
-    let text = match layout {
+    let text = marker_saying(format, layout);
+    write_atomically(dir, MARKER_FILE, &text, footprints)
+}
+
+/// Record this process's format and `layout` in a directory nobody keeps
+/// ([`StorageConfig::disposable_on`]): nothing is synced and nothing charged.
+pub(crate) fn write_disposable_marker(dir: &Path, layout: MarkerLayout) -> StorageResult<()> {
+    let format = coordinode_core::version::engine_format_version();
+    let path = dir.join(MARKER_FILE);
+    std::fs::write(&path, marker_saying(format, layout)).map_err(|e| io_at("write", &path, e))
+}
+
+/// The text of a marker of `format` and `layout`.
+fn marker_saying(format: u32, layout: MarkerLayout) -> String {
+    match layout {
         MarkerLayout::TimelineAndImplications => {
             format!("{format}\n{IMPLICATIONS_LINE}\n{TIMELINE_LINE}\n")
         }
         MarkerLayout::Timeline => format!("{format}\n{REVISIONS_LINE}\n{TIMELINE_LINE}\n"),
         MarkerLayout::Unverified => format!("{format}\n{REVISIONS_LINE}\n"),
-    };
-    write_atomically(dir, MARKER_FILE, &text, footprints)
+    }
 }
 
 /// Name of the file each claimed endpoint directory holds while a restore

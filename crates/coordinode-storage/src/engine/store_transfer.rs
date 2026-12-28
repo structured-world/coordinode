@@ -1084,7 +1084,9 @@ fn receive_store_on(
     crate::engine::core::claim_checkpoint_dir(dir)?;
     let mut received = ReceivedStore {
         dir: dir.to_path_buf(),
-        config: Box::new(Deployment::read_base_config(dir).with_fs(fs)),
+        // Removed with its receiver and cleared at the next open after a
+        // crash: the install that reads it makes its rows durable.
+        config: Box::new(Deployment::read_base_config(dir).disposable_on(fs)),
         inventory: None,
         positions: Vec::new(),
         sizes: Vec::new(),
@@ -1134,12 +1136,7 @@ fn receive_store_on(
     // writes beside the member's store unheld by its footprint. What a peer
     // sent is not judged here: the open of the received store reads its
     // layout before anything installs it.
-    crate::format::write_marker(
-        dir,
-        coordinode_core::version::engine_format_version(),
-        crate::format::MarkerLayout::Unverified,
-        &crate::engine::footprint::Footprints::default(),
-    )?;
+    crate::format::write_disposable_marker(dir, crate::format::MarkerLayout::Unverified)?;
     Ok(received)
 }
 
