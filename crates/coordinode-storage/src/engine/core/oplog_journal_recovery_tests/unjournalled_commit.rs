@@ -2,15 +2,19 @@
 //! are the only place its rows can be read back from, so the answer to a
 //! caller that asked for a durable write waits for them.
 
+use std::sync::Arc;
+
 use coordinode_core::graph::node::NodeId;
 use coordinode_core::txn::invariant::{Adjacency, Claim, ClaimPredicate, ClaimScope, ClaimSet};
 use coordinode_core::txn::proposal::ProposalIdGenerator;
-use coordinode_core::txn::timestamp::Timestamp;
+use coordinode_core::txn::timestamp::{Timestamp, TimestampOracle};
 use coordinode_core::txn::write_concern::WriteConcern;
 use lsm_tree::fs::{Fault, FaultOp, FaultRule};
 
-use super::*;
-use crate::engine::config::FlushPolicy;
+use super::PowerRig;
+use crate::engine::config::{FlushPolicy, StorageConfig};
+use crate::engine::core::StorageEngine;
+use crate::engine::partition::Partition;
 use crate::engine::transaction::{CommitContext, CommitError, Transaction};
 
 const KEY: &[u8] = b"node:00:0001";
