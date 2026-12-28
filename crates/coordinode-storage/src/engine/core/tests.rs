@@ -2965,17 +2965,22 @@ fn a_checkpoint_holds_a_commit_across_trees_whole_or_not_at_all() {
     assert!(engine.raft_fence().is_none(), "and no Raft log");
 
     let (pinned, node_pinned) = mpsc::channel();
-    let (written, commit_done) = mpsc::channel::<()>();
+    let (written, both_written) = mpsc::channel::<()>();
+    // Told once both writes are in their trees, not once the commit is
+    // answered: its sync waits for the pins to be done.
+    engine.pause_applies_after_write(Arc::new(move || {
+        written.send(()).expect("tell the checkpoint");
+    }));
     *engine.on_tree_pinned.lock() = Some(Box::new(move |part| {
         // A test that stopped listening has nothing more to say.
         if part != Partition::Node || pinned.send(()).is_err() {
             return;
         }
-        // Waits for the commit, or goes on without it once it is plainly not
-        // coming: a hang here would be the test's, not the store's; the
+        // Waits for the writes, or goes on without them once they are plainly
+        // not coming: a hang here would be the test's, not the store's; the
         // writer's own expectations then fail.
-        let landed = commit_done.recv_timeout(Duration::from_secs(10));
-        assert!(landed.is_ok(), "the commit never came: {landed:?}");
+        let landed = both_written.recv_timeout(Duration::from_secs(10));
+        assert!(landed.is_ok(), "the writes never came: {landed:?}");
     }));
 
     let writer = {
@@ -3002,7 +3007,6 @@ fn a_checkpoint_holds_a_commit_across_trees_whole_or_not_at_all() {
                 id_gen: None,
             })
             .expect("commit across two trees");
-            written.send(()).expect("tell the checkpoint");
         })
     };
 
@@ -3010,22 +3014,23 @@ fn a_checkpoint_holds_a_commit_across_trees_whole_or_not_at_all() {
     engine.create_checkpoint(&target).expect("checkpoint");
     writer.join().expect("writer");
     *engine.on_tree_pinned.lock() = None;
-    assert!(
-        engine
-            .get(Partition::Adj, b"adj:R:out:both")
-            .expect("read")
-            .is_some(),
-        "the commit landed in the live store"
-    );
+    let both = |store: &StorageEngine| {
+        (
+            store.get(Partition::Node, b"node:1:both").expect("read"),
+            store.get(Partition::Adj, b"adj:R:out:both").expect("read"),
+        )
+    };
+    let (node, adj) = both(&engine);
+    assert_eq!(node.as_deref(), Some(&b"node half"[..]), "the live store");
+    assert_eq!(adj.as_deref(), Some(&b"adj half"[..]), "the live store");
     drop(engine);
 
+    // The commit started after the checkpoint drew its cut.
     let copy = StorageEngine::open_checkpoint(&target).expect("the checkpoint opens");
-    let node = copy.get(Partition::Node, b"node:1:both").expect("read");
-    let adj = copy.get(Partition::Adj, b"adj:R:out:both").expect("read");
     assert_eq!(
-        node.is_some(),
-        adj.is_some(),
-        "the checkpoint holds part of a commit: node {node:?}, adj {adj:?}"
+        both(&copy),
+        (None, None),
+        "the checkpoint holds a later commit"
     );
 }
 

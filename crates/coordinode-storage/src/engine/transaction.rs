@@ -317,7 +317,6 @@ pub enum CommitError {
     },
 }
 
-#[cfg(feature = "columnar")]
 impl CommitError {
     /// Whether this answer to writes already given to the log or the engine
     /// says that none of them applied or will. Anything it leaves open,
@@ -3902,6 +3901,8 @@ impl<'a> Transaction<'a> {
         let mut mutations = self.seal_stamped_unit(wb, commit_ts);
 
         let mut applied_index: Option<u64> = None;
+        // Whether no log holds the writes once they are applied.
+        let mut unlogged = false;
         let attempt;
         if let (Some(pipeline), Some(id_gen)) = (ctx.pipeline, ctx.id_gen) {
             let id = id_gen.next();
@@ -3956,6 +3957,7 @@ impl<'a> Transaction<'a> {
                 ctx.write_concern.journal,
                 handed_over,
             )?;
+            unlogged = !self.engine.has_journal();
         }
 
         // Released where the writes become local state, not where the caller
@@ -3972,16 +3974,24 @@ impl<'a> Transaction<'a> {
         drop(admission);
         drop(reservation);
 
-        self.sync_unjournalled(ctx)?;
-
         // The binding decided where the unit applied: another attempt of the
         // operation may have taken effect since the caller's check, and then
-        // this one applied nothing.
-        if let Some((op, intent)) = self.operation {
-            self.check_operation(op, intent, attempt)?;
+        // this one applied nothing, a change of the schema included.
+        let took_effect = match self.operation {
+            Some((op, intent)) => self.check_operation(op, intent, attempt),
+            None => Ok(()),
+        };
+        // Readers see the change from the apply on: announced before the sync
+        // below, which may take long or fail, neither of which takes it back.
+        if !matches!(&took_effect, Err(refused) if refused.applied_nothing()) {
+            self.publish_schema_change();
         }
-
-        self.publish_schema_change();
+        // Before the answer of a settled operation too: the record of it that
+        // was read may be another attempt's, in the tables and not synced yet.
+        if unlogged {
+            self.sync_unlogged(ctx.write_concern)?;
+        }
+        took_effect?;
         #[cfg(feature = "stage-timing")]
         crate::stage_timing::record("txn.commit", stage_at);
         Ok(CommitOutcome {
@@ -4160,19 +4170,13 @@ impl<'a> Transaction<'a> {
         Ok(())
     }
 
-    /// j:journal on a member with neither a Raft log nor a journal (a store
-    /// opened without one, written directly): force the fsync after commit.
-    /// With `FlushPolicy::SyncPerBatch` this is already done by the write;
-    /// with Periodic/Manual policies the explicit persist is what makes the
-    /// journal promise true. A journal already synced the commit. A caller
-    /// that waits for nobody (w:0) is not held for it.
-    fn sync_unjournalled(&self, ctx: &CommitContext<'_>) -> Result<(), CommitError> {
-        if ctx.write_concern.journal == Journal::Journal
-            && !ctx.write_concern.w.is_fire_and_forget()
-            && ctx.pipeline.is_none()
-            && !self.engine.has_journal()
-            && self.engine.flush_policy() != crate::engine::config::FlushPolicy::SyncPerBatch
-        {
+    /// Make writes that were applied to the tables, and are in no log, durable
+    /// when `concern` promises it. The apply itself syncs nothing, whatever
+    /// the engine's flush policy, so persisting the tables is what makes the
+    /// promise of `j: journal` true. A caller that waits for nobody (`w: 0`)
+    /// is not held for it.
+    fn sync_unlogged(&self, concern: &WriteConcern) -> Result<(), CommitError> {
+        if concern.journal == Journal::Journal && !concern.w.is_fire_and_forget() {
             self.engine
                 .persist()
                 .map_err(|e| CommitError::Serialization(format!("journal fsync failed: {e}")))?;

@@ -3196,7 +3196,9 @@ fn commit_waits_at_the_slowdown_rate_under_slowdown_pressure() {
     let engine = StorageEngine::open_with_oracle(&config, oracle.clone()).unwrap();
     // Let the compaction monitor's startup pass land before forcing a tier.
     std::thread::sleep(std::time::Duration::from_millis(100));
-    let wc = WriteConcern::default();
+    // Asks for no sync: the table one writes wakes the monitor, whose pass
+    // puts the measured tier in place of the forced one.
+    let wc = WriteConcern::memory();
     let ctx = CommitContext {
         write_concern: &wc,
         pipeline: None,
