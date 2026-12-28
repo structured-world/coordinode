@@ -7,7 +7,7 @@ use crate::limited_store::{
 use coordinode_core::txn::proposal::PartitionId;
 use coordinode_core::txn::timestamp::Timestamp;
 use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
-use coordinode_storage::engine::footprint::FileCharge;
+use coordinode_storage::engine::footprint::{Admit, FileCharge};
 
 /// A unit of the store's namespace: its marker, then the operations listed.
 macro_rules! unit {
@@ -1553,6 +1553,10 @@ async fn until_it_waits<T: core::fmt::Debug>(
     }
 }
 
+/// Between two readings of the disk's free space, for a test that must see
+/// room come back without one.
+const NO_READING_MS: u64 = 3_600_000;
+
 fn room_waits() -> u64 {
     crate::snapshot::ROOM_WAITS.load(core::sync::atomic::Ordering::SeqCst)
 }
@@ -1627,13 +1631,16 @@ async fn a_snapshot_without_room_is_installed_once_room_comes_back() {
 /// The one command openraft gives to install a snapshot stands without room
 /// and completes once there is some. Bug prevented: it returned the refusal,
 /// which ends openraft's state machine for good. Room coming back has the
-/// command begin again within a bound; how long the install then takes is the
-/// disk's, and the log says it step by step.
+/// command begin again within a bound, though the disk is not read meanwhile;
+/// how long the install then takes is the disk's, and the log says it step by
+/// step. Bug prevented: the refusal of a record the install writes was taken
+/// for a full disk, and the wait slept through the room to the next reading.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_install_command_without_room_completes_once_there_is_some() {
     log_steps();
     let mut member = full_member().await;
     let engine = Arc::clone(&member.engine);
+    engine.space().set_check_interval_ms(NO_READING_MS);
     let snapshot = received(&engine, &member.bytes);
     let scratch = member.dir.path().join("scratch");
     let (begun, mut begins) = tokio::sync::watch::channel(0u32);
@@ -1662,8 +1669,45 @@ async fn an_install_command_without_room_completes_once_there_is_some() {
         installed.expect("the snapshot installs");
     }
     assert_eq!(holds(&engine), (false, true), "exactly the snapshot");
+    assert!(charged(&engine) <= crate::limited_store::LIMIT);
     let applied = *member.sm.applied().lock().expect("applied");
     assert_eq!(applied, member.meta.last_log_id);
+}
+
+/// Work refused only because writes let in before it hold the room waits for
+/// them: not while they stand, though no file takes their bytes yet, and not
+/// past the moment they give them back, though no file gave any. Bugs
+/// prevented: a retry in a loop while the writes stand, and a wait nothing
+/// ends once they are gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_for_room_admitted_writes_hold_ends_when_they_give_it_back() {
+    let member = full_member().await;
+    let engine = Arc::clone(&member.engine);
+    engine.space().set_check_interval_ms(NO_READING_MS);
+    let footprint = Arc::clone(engine.footprints().get("default").expect("a limit"));
+    let room = footprint.growth_room();
+    let held = footprint
+        .admit(room / 4 * 3, Admit::Recovery)
+        .expect("there is room");
+    let lack = {
+        let probe = engine.footprints().probe_lack();
+        footprint
+            .admit(room / 2, Admit::Recovery)
+            .expect_err("the held writes leave a quarter");
+        probe.found()
+    };
+
+    let wait = crate::snapshot::InstallWait::new(&engine, member.sm.engine_work_handle(), None);
+    let mut over = core::pin::pin!(wait.until_over(&lack));
+    until_it_waits(room_waits(), over.as_mut()).await;
+    let early = tokio::time::timeout(Duration::from_millis(100), over.as_mut()).await;
+    assert!(early.is_err(), "the writes still hold the room: {early:?}");
+
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(20), over)
+        .await
+        .expect("the writes giving the room back end the wait")
+        .expect("the store is there");
 }
 
 /// Room found before the install and taken by other work before the install

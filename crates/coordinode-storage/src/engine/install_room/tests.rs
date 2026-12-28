@@ -1,6 +1,7 @@
 use super::*;
 use crate::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
 use crate::engine::core::StorageEngine;
+use crate::engine::footprint::Admit;
 
 const LIMIT: u64 = 64 << 20;
 const MIB: u64 = 1 << 20;
@@ -53,6 +54,59 @@ fn a_lack_is_over_once_exactly_that_room_is_there() {
     assert!(lack(room).is_over(engine.space()));
     assert!(!lack(room + 1).is_over(engine.space()));
     assert!(Lack::Disk.is_over(engine.space()));
+}
+
+/// Work refused beside admitted writes lacks room on that endpoint until they
+/// give back what it asked for, whatever files alone would leave it; and what
+/// the work itself held when it was refused is no room that came back. Bug
+/// prevented: the same work tried again at once, refused each time.
+#[test]
+fn a_lack_beside_admitted_writes_lasts_until_they_give_enough_back() {
+    let (_dir, engine) = engine(LIMIT);
+    engine.space().refresh();
+    let footprint = engine.footprints().get("default").unwrap();
+    let quarter = footprint.growth_room() / 4;
+    let others = footprint.admit(2 * quarter, Admit::Recovery).unwrap();
+
+    let probe = engine.footprints().probe_lack();
+    let own = footprint.admit(quarter, Admit::Recovery).unwrap();
+    footprint
+        .admit(2 * quarter, Admit::Recovery)
+        .expect_err("a quarter is left");
+    drop(own);
+    let lack = probe.found();
+    assert!(
+        matches!(&lack, Lack::Endpoint { footprint: full, .. } if Arc::ptr_eq(full, footprint)),
+        "{lack:?}"
+    );
+    assert!(
+        !lack.is_over(engine.space()),
+        "it needs three quarters, two are free"
+    );
+    drop(others);
+    assert!(lack.is_over(engine.space()));
+}
+
+/// A refused client write needs room below the ceiling client writes are held
+/// to, not the reserve above it.
+#[test]
+fn a_lack_of_client_room_is_not_over_while_only_the_reserve_is_free() {
+    let (_dir, engine) = engine(LIMIT);
+    engine.space().refresh();
+    let footprint = engine.footprints().get("default").unwrap();
+    let taken = footprint.client_ceiling() - footprint.committed();
+    let others = footprint.admit(taken, Admit::Recovery).unwrap();
+
+    let probe = engine.footprints().probe_lack();
+    footprint
+        .admit(1, Admit::Client)
+        .expect_err("the rest is the reserve");
+    let lack = probe.found();
+    assert!(matches!(lack, Lack::Endpoint { .. }), "{lack:?}");
+    assert!(footprint.growth_room() > 1);
+    assert!(!lack.is_over(engine.space()));
+    drop(others);
+    assert!(lack.is_over(engine.space()));
 }
 
 /// While an install is under way every new view stands below it: it holds
