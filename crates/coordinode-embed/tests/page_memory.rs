@@ -17,6 +17,7 @@ use coordinode_core::graph::node::NodeRecord;
 use coordinode_core::graph::types::Value;
 use coordinode_core::schema::label_id::LabelId;
 use coordinode_core::txn::timestamp::{Timestamp, TimestampOracle};
+use coordinode_core::txn::write_concern::WriteConcern;
 use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::partition::Partition;
@@ -567,15 +568,31 @@ fn sized_record(bytes: usize) -> NodeRecord {
 
 /// Store node `id` of shard 0 as `record`, committed in its own transaction.
 fn store_node(engine: &StorageEngine, oracle: &TimestampOracle, id: u64, record: &NodeRecord) {
+    store_node_under(engine, oracle, id, record, &WriteConcern::majority());
+}
+
+fn store_node_under(
+    engine: &StorageEngine,
+    oracle: &TimestampOracle,
+    id: u64,
+    record: &NodeRecord,
+    write_concern: &WriteConcern,
+) {
     use coordinode_core::graph::node::NodeId;
     use coordinode_modality::{LocalNodeStore, NodeStore as _};
     let mut txn = Transaction::begin(engine, Some(oracle), oracle.next());
     LocalNodeStore
         .put(&mut txn, 0, NodeId::from_raw(id), record)
         .unwrap();
-    let write_concern = coordinode_core::txn::write_concern::WriteConcern::majority();
+    commit_under(txn, write_concern);
+}
+
+/// Commits `txn`. The engine keeps no journal, so a commit answered durable
+/// has moved what the memtables held to tables on disk, and one answered from
+/// memory leaves it where it was written.
+fn commit_under(mut txn: Transaction<'_>, write_concern: &WriteConcern) {
     txn.commit(&coordinode_storage::engine::transaction::CommitContext {
-        write_concern: &write_concern,
+        write_concern,
         pipeline: None,
         id_gen: None,
     })
@@ -768,7 +785,10 @@ fn a_record_past_the_budget_is_refused_before_it_is_decoded() {
     use coordinode_core::graph::node::NodeId;
     use coordinode_modality::{LocalNodeStore, NodeStore as _};
     let (engine, oracle, _dir) = engine();
-    store_node(&engine, &oracle, 1, &sized_record(4 << 20));
+    // Left in the memtable: a table on disk is read by blocks, which allocate
+    // the record's size below the read this is about.
+    let record = sized_record(4 << 20);
+    store_node_under(&engine, &oracle, 1, &record, &WriteConcern::memory());
     let txn = Transaction::begin(
         &engine,
         Some(&oracle),
@@ -964,18 +984,17 @@ fn a_derived_unit_past_its_budget_is_refused_before_expanding() {
 /// combinations, tuples alone, would take more than this beside the noise.
 const ENGINE_NOISE: usize = 16 << 20;
 
-/// Publishing an implication change reads whole only the definitions on the
-/// labels it moves, and the lookup: three hundred large definitions on
-/// another label are passed over by their kind and label, their properties
-/// never decoded. Decoding the catalog whole first would allocate every
-/// one of them.
-#[test]
-fn publishing_a_change_passes_over_unrelated_definitions() {
+/// Stores three hundred definitions on the label `Other`, each naming forty
+/// long properties, in one commit.
+fn store_unrelated_definitions(
+    engine: &StorageEngine,
+    oracle: &TimestampOracle,
+    write_concern: &WriteConcern,
+) {
     use coordinode_modality::index_def::{GenerationId, IndexDescriptor, IndexId};
     use coordinode_modality::{IndexStore as _, LocalIndexStore};
-    let (engine, oracle, _dir) = engine();
-    let store = LocalIndexStore::new(&engine);
-    let mut txn = Transaction::begin(&engine, Some(&oracle), oracle.next());
+    let store = LocalIndexStore::new(engine);
+    let mut txn = Transaction::begin(engine, Some(oracle), oracle.next());
     for n in 0..300u64 {
         let def = IndexDescriptor::compound(
             format!("other_{n}"),
@@ -987,27 +1006,74 @@ fn publishing_a_change_passes_over_unrelated_definitions() {
         .bind(IndexId::from_raw(n + 1), GenerationId::from_raw(n + 1));
         store.put_definition_txn(&mut txn, &def).unwrap();
     }
-    txn.commit(&coordinode_storage::engine::transaction::CommitContext {
-        write_concern: &coordinode_core::txn::write_concern::WriteConcern::majority(),
-        pipeline: None,
-        id_gen: None,
-    })
-    .unwrap();
+    commit_under(txn, write_concern);
+}
 
+/// What publishing a change on the label `Task` allocates.
+fn allocated_by_a_change_of_task(engine: &StorageEngine, oracle: &TimestampOracle) -> usize {
     let label = LabelId::new(5).unwrap();
-    let mut txn = Transaction::begin(&engine, Some(&oracle), oracle.next());
+    let mut txn = Transaction::begin(engine, Some(oracle), oracle.next());
     let (proposed, allocated) = allocated_by(|| {
         coordinode_query::index::reconcile::propose_parts_txn(
-            &engine,
+            engine,
             &mut txn,
-            GenerationId::from_raw(10_000),
+            coordinode_modality::index_def::GenerationId::from_raw(10_000),
             &[(label, "Task".to_string())],
         )
     });
     proposed.expect("proposed");
+    allocated
+}
+
+/// Publishing an implication change reads whole only the definitions on the
+/// labels it moves, and the lookup: three hundred large definitions on
+/// another label are passed over by their kind and label, their properties
+/// never decoded. Decoding the catalog whole first would allocate every
+/// one of them.
+#[test]
+fn publishing_a_change_passes_over_unrelated_definitions() {
+    let (engine, oracle, _dir) = engine();
+    store_unrelated_definitions(&engine, &oracle, &WriteConcern::memory());
+    let allocated = allocated_by_a_change_of_task(&engine, &oracle);
     assert!(
         allocated < BESIDE_THE_ROWS * 2,
         "{allocated} bytes allocated passing over the catalog"
+    );
+}
+
+/// Passing over definitions on disk allocates what a bare scan of their
+/// blocks does and little beside it: none is decoded. The scan is measured on
+/// a second store of the same content, so that each reads what neither has
+/// read before.
+#[test]
+fn passing_over_definitions_on_disk_allocates_little_beside_their_scan() {
+    use coordinode_modality::index_def::IndexDefinition;
+    use lsm_tree::AbstractTree as _;
+    let stores = [engine(), engine()];
+    for (engine, oracle, _dir) in &stores {
+        store_unrelated_definitions(engine, oracle, &WriteConcern::majority());
+        let catalog = engine.tree(Partition::Schema).unwrap();
+        assert!(catalog.table_count() > 0, "the catalog is on disk");
+        assert_eq!(catalog.sealed_memtable_count(), 0);
+        assert_eq!(catalog.active_memtable().size(), 0, "and only there");
+    }
+    let [(scanned, ..), (published, oracle, _)] = &stores;
+    let (definitions, scan) = allocated_by(|| {
+        let mut definitions = 0;
+        for guard in scanned
+            .prefix_scan(Partition::Schema, IndexDefinition::SCHEMA_PREFIX)
+            .unwrap()
+        {
+            drop(guard.into_inner().unwrap());
+            definitions += 1;
+        }
+        definitions
+    });
+    assert_eq!(definitions, 300);
+    let allocated = allocated_by_a_change_of_task(published, oracle);
+    assert!(
+        allocated < scan + BESIDE_THE_ROWS * 2,
+        "{allocated} bytes allocated passing over the catalog, {scan} by a scan of it"
     );
 }
 
