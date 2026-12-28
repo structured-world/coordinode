@@ -21,7 +21,7 @@ use std::io;
 use std::sync::{Arc, Weak};
 
 use coordinode_storage::engine::core::StorageEngine;
-use coordinode_storage::engine::footprint::{Lack, RoomChange, RoomWatch};
+use coordinode_storage::engine::footprint::{Lack, RoomInterest, RoomWatch};
 use coordinode_storage::engine::install_room::InstallRoom;
 use coordinode_storage::engine::scope::Scope;
 use coordinode_storage::engine::store_transfer::ReceivedStore;
@@ -125,7 +125,10 @@ impl InstallWait {
         // Before the first look: room given back after it wakes the wait.
         // Admitted writes are no part of the estimate, and each look measures
         // the store's trees: none for a write that ends.
-        let (changed, _watch) = self.watch(|change| change != RoomChange::Admission)?;
+        let (changed, _watch) = self.watch(RoomInterest {
+            endpoints: true,
+            admissions: false,
+        })?;
         let mut waiting = false;
         loop {
             let (engine, work) = (Weak::clone(&self.engine), self.work.start());
@@ -165,17 +168,15 @@ impl InstallWait {
     /// The node shuts down ([`io::ErrorKind::Interrupted`]).
     pub(crate) async fn until_over(&self, lack: &Lack) -> io::Result<()> {
         let disk = matches!(lack, Lack::Disk);
-        let admissions = matches!(
-            lack,
-            Lack::Endpoint {
-                beside: Some(_),
-                ..
-            }
-        );
-        let (changed, _watch) = self.watch(move |change| match change {
-            RoomChange::DiskRead => true,
-            RoomChange::Endpoint => !disk,
-            RoomChange::Admission => admissions,
+        let (changed, _watch) = self.watch(RoomInterest {
+            endpoints: !disk,
+            admissions: matches!(
+                lack,
+                Lack::Endpoint {
+                    beside: Some(_),
+                    ..
+                }
+            ),
         })?;
         if disk {
             self.waits("the disk was full")?;
@@ -208,22 +209,15 @@ impl InstallWait {
         }
     }
 
-    /// Have each change of room `counts` names wake the wait while the watch
+    /// Have each change of room `interest` names wake the wait while the watch
     /// is held.
-    fn watch(
-        &self,
-        counts: impl Fn(RoomChange) -> bool + Send + Sync + 'static,
-    ) -> io::Result<(Arc<tokio::sync::Notify>, RoomWatch)> {
+    fn watch(&self, interest: RoomInterest) -> io::Result<(Arc<tokio::sync::Notify>, RoomWatch)> {
         let _work = self.work.start();
         let engine = self.engine.upgrade().ok_or_else(shutting_down)?;
         let changed = Arc::new(tokio::sync::Notify::new());
-        let watch = engine.footprints().watch_room({
+        let watch = engine.footprints().watch_room(interest, {
             let changed = Arc::clone(&changed);
-            move |change| {
-                if counts(change) {
-                    changed.notify_one();
-                }
-            }
+            move || changed.notify_one()
         });
         Ok((changed, watch))
     }

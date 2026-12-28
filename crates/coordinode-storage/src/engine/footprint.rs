@@ -372,6 +372,9 @@ pub struct Footprint {
     /// Test hook: see [`Footprint::on_next_waiting`].
     #[cfg(test)]
     on_waiting: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test hook: see [`Footprint::on_next_counting`].
+    #[cfg(test)]
+    on_counting: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl std::fmt::Debug for Footprint {
@@ -419,6 +422,8 @@ impl Footprint {
             on_admitting: parking_lot::Mutex::new(None),
             #[cfg(test)]
             on_waiting: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            on_counting: parking_lot::Mutex::new(None),
         });
         footprint.charge_existing()?;
         footprint.pend_if_over();
@@ -546,8 +551,14 @@ impl Footprint {
     }
 
     /// Everything the endpoint holds or has let in: charged and admitted.
+    /// A write that lands is charged before it gives back what it was admitted
+    /// for, so the admitted bytes are read first: one landing between the two
+    /// reads counts twice, never not at all.
     pub fn committed(&self) -> u64 {
-        self.charged() + self.admitted()
+        let admitted = self.admitted();
+        #[cfg(test)]
+        Self::run_hook(&self.on_counting);
+        self.charged() + admitted
     }
 
     /// Change the limit and the reserve without a restart. A limit below what
@@ -590,10 +601,12 @@ impl Footprint {
     /// admitted writes hold not counted: the room of growth outside a
     /// [`MaintenanceScope`]. `u64::MAX` without a limit.
     pub fn growth_room(&self) -> u64 {
+        // Read before the limit, as in `admission_room`.
+        let charged = self.charged();
         match self.enforced_limit() {
             0 => u64::MAX,
             // A footprint past its limit has no room: none, not an error.
-            limit => limit.saturating_sub(self.charged()),
+            limit => limit.saturating_sub(charged),
         }
     }
 
@@ -602,8 +615,14 @@ impl Footprint {
     pub(crate) fn admission_room(&self, class: Admit) -> u64 {
         match self.limit() {
             0 => u64::MAX,
-            // A footprint past the ceiling has no room: none, not an error.
-            _ => self.ceiling(class).saturating_sub(self.committed()),
+            _ => {
+                // Read before the ceiling, which follows the bytes given back
+                // while the limit is pending: never a ceiling from before them
+                // against what is left after.
+                let committed = self.committed();
+                // A footprint past the ceiling has no room: none, not an error.
+                self.ceiling(class).saturating_sub(committed)
+            }
         }
     }
 
@@ -833,6 +852,13 @@ impl Footprint {
     #[cfg(test)]
     pub(crate) fn on_next_waiting(&self, hook: impl FnOnce() + Send + 'static) {
         *self.on_waiting.lock() = Some(Box::new(hook));
+    }
+
+    /// Run `hook` once, in the next look at what is committed, between its
+    /// two reads.
+    #[cfg(test)]
+    pub(crate) fn on_next_counting(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.on_counting.lock() = Some(Box::new(hook));
     }
 
     /// The hook is taken out first: it may charge and admit itself.
@@ -1518,14 +1544,15 @@ struct Squeeze {
     /// back on an endpoint or a limit changes, not before.
     stalled: AtomicBool,
     /// Flushes running now, whose failure must see a change of room that
-    /// happened while they ran ([`FlushAttempt`]), and the [`RoomWatch`]es.
+    /// happened while they ran ([`FlushAttempt`]), and the [`RoomWatch`]es
+    /// for what files give back.
     attempts: AtomicU32,
     /// Told of every change of room while they are held: see
     /// [`Footprints::watch_room`].
-    watches: parking_lot::Mutex<Vec<Weak<ToldOfRoom>>>,
-    /// How many watches are held: the one load an admission that ends costs
-    /// while there is none.
-    watching: AtomicU32,
+    watches: parking_lot::Mutex<Vec<(RoomInterest, Weak<ToldOfRoom>)>>,
+    /// How many of the watches held are for admissions: the one load an
+    /// admission that ends costs while there is none.
+    watching_admissions: AtomicU32,
     /// Counts the changes of room seen while a flush ran or one was stalled.
     epoch: AtomicU64,
     /// Run when a flush failed, before it is registered as stalled.
@@ -1625,9 +1652,29 @@ impl Drop for LackProbe<'_> {
     }
 }
 
-/// What a [`RoomWatch`] is told of.
+/// What a [`RoomWatch`] is told of, besides every new reading of the disk's
+/// free space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RoomChange {
+pub struct RoomInterest {
+    /// Files give bytes back and limits change.
+    pub endpoints: bool,
+    /// Admitted writes end: for work held to what they leave.
+    pub admissions: bool,
+}
+
+impl RoomInterest {
+    fn covers(self, change: RoomChange) -> bool {
+        match change {
+            RoomChange::Endpoint => self.endpoints,
+            RoomChange::Admission => self.admissions,
+            RoomChange::DiskRead => true,
+        }
+    }
+}
+
+/// How the room changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoomChange {
     /// A file gave bytes back or a limit changed.
     Endpoint,
     /// An admitted write gave back what it held. No file did, so growth has
@@ -1655,18 +1702,23 @@ impl Squeeze {
         self.tell_watches(RoomChange::Endpoint);
     }
 
-    /// An admitted write gave back what it held. One load while nobody
-    /// watches the room.
+    /// An admitted write gave back what it held. One load while nobody waits
+    /// for that.
     fn admission_ended(&self) {
-        if self.watching.load(Ordering::SeqCst) != 0 {
+        if self.watching_admissions.load(Ordering::SeqCst) != 0 {
             self.tell_watches(RoomChange::Admission);
         }
     }
 
-    /// Tell every [`RoomWatch`] held now to look at the room again.
+    /// Tell every [`RoomWatch`] held now for `change` to look at the room
+    /// again.
     fn tell_watches(&self, change: RoomChange) {
-        for changed in self.watches.lock().iter().filter_map(Weak::upgrade) {
-            changed(change);
+        for (interest, changed) in self.watches.lock().iter() {
+            if interest.covers(change)
+                && let Some(changed) = changed.upgrade()
+            {
+                changed();
+            }
         }
     }
 
@@ -1682,15 +1734,17 @@ impl Squeeze {
     }
 }
 
-/// Word of every change of room while it is held ([`Footprints::watch_room`]).
+/// Word of the changes of room it is for while it is held
+/// ([`Footprints::watch_room`]).
 #[must_use = "a watch is told of nothing once it drops"]
 pub struct RoomWatch {
     squeeze: Arc<Squeeze>,
+    interest: RoomInterest,
     changed: Arc<ToldOfRoom>,
 }
 
-/// What a [`RoomWatch`] runs on every change of room.
-type ToldOfRoom = dyn Fn(RoomChange) + Send + Sync;
+/// What a [`RoomWatch`] runs on every change of room it is for.
+type ToldOfRoom = dyn Fn() + Send + Sync;
 
 impl Drop for RoomWatch {
     fn drop(&mut self) {
@@ -1698,9 +1752,15 @@ impl Drop for RoomWatch {
         self.squeeze
             .watches
             .lock()
-            .retain(|watch| !watch.ptr_eq(&own));
-        self.squeeze.watching.fetch_sub(1, Ordering::SeqCst);
-        self.squeeze.attempts.fetch_sub(1, Ordering::SeqCst);
+            .retain(|(_, watch)| !watch.ptr_eq(&own));
+        if self.interest.admissions {
+            self.squeeze
+                .watching_admissions
+                .fetch_sub(1, Ordering::SeqCst);
+        }
+        if self.interest.endpoints {
+            self.squeeze.attempts.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -1801,23 +1861,37 @@ impl Footprints {
         }
     }
 
-    /// Call `changed` whenever a file or an admitted write gives bytes back, a
-    /// limit changes or the disk's free space was read, until the returned
-    /// watch drops: for work that waits for more room than a flush does. It
-    /// only passes the word on: it runs on the thread that gave the room back,
-    /// and says nothing of how much there is. While no watch is held it costs
-    /// a write that ends one load.
-    pub fn watch_room(&self, changed: impl Fn(RoomChange) + Send + Sync + 'static) -> RoomWatch {
+    /// Call `changed` on every change of room `interest` names, and whenever
+    /// the disk's free space was read, until the returned watch drops: for
+    /// work that waits for more room than a flush does. It only passes the
+    /// word on: it runs on the thread that gave the room back, and says
+    /// nothing of how much there is. While no watch held is for admissions,
+    /// it costs a write that ends one load.
+    pub fn watch_room(
+        &self,
+        interest: RoomInterest,
+        changed: impl Fn() + Send + Sync + 'static,
+    ) -> RoomWatch {
         let changed: Arc<ToldOfRoom> = Arc::new(changed);
-        self.squeeze.watches.lock().push(Arc::downgrade(&changed));
+        self.squeeze
+            .watches
+            .lock()
+            .push((interest, Arc::downgrade(&changed)));
         // Listed before it is counted: a change that sees the count finds it.
-        self.squeeze.attempts.fetch_add(1, Ordering::SeqCst);
-        self.squeeze.watching.fetch_add(1, Ordering::SeqCst);
+        if interest.endpoints {
+            self.squeeze.attempts.fetch_add(1, Ordering::SeqCst);
+        }
+        if interest.admissions {
+            self.squeeze
+                .watching_admissions
+                .fetch_add(1, Ordering::SeqCst);
+        }
         // Whoever looks at the room from here on sees what a change that
         // missed the count gave back.
         core::sync::atomic::fence(Ordering::SeqCst);
         RoomWatch {
             squeeze: Arc::clone(&self.squeeze),
+            interest,
             changed,
         }
     }

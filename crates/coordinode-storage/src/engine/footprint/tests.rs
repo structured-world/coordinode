@@ -320,8 +320,10 @@ fn a_refusal_the_work_got_past_is_not_what_it_lacked() {
 
 /// Whoever watches the room is told when a file gives bytes back and when a
 /// limit changes, by every watch held, and of nothing once its watch drops.
-/// Growth tells nobody, and an admission given back is told apart: no file
-/// gave anything.
+/// Growth tells nobody. An admission that ends is told to the watches for
+/// admissions alone, and while none is held it costs the write no look at the
+/// list of watches. Bug prevented: every commit taking the lock of a wait that
+/// has no use for it.
 #[test]
 fn a_room_watch_is_told_of_every_change_until_it_drops() {
     use std::sync::atomic::AtomicUsize;
@@ -329,49 +331,76 @@ fn a_room_watch_is_told_of_every_change_until_it_drops() {
     let dir = tempfile::tempdir().unwrap();
     let footprints = Footprints::open(&[endpoint(dir.path(), client_limit(100))]).unwrap();
     let footprint = Arc::clone(footprints.get("ep").unwrap());
-    let admissions = Arc::new(AtomicUsize::new(0));
-    let watch = || {
+    let watch = |endpoints, admissions| {
         let told = Arc::new(AtomicUsize::new(0));
         let tell = Arc::clone(&told);
-        let ended = Arc::clone(&admissions);
-        let watch = footprints.watch_room(move |change| {
-            let count = match change {
-                RoomChange::Endpoint => &tell,
-                RoomChange::Admission => &ended,
-                RoomChange::DiskRead => unreachable!("nobody reads the disk"),
-            };
-            count.fetch_add(1, Ordering::SeqCst);
+        let interest = RoomInterest {
+            endpoints,
+            admissions,
+        };
+        let watch = footprints.watch_room(interest, move || {
+            tell.fetch_add(1, Ordering::SeqCst);
         });
         (watch, told)
     };
-    let (first, first_told) = watch();
-    let (second, second_told) = watch();
-    let told = || {
-        (
-            first_told.load(Ordering::SeqCst),
-            second_told.load(Ordering::SeqCst),
-        )
-    };
+    let write_ends = || drop(footprints.admit(UNIT, Admit::Client).unwrap());
+    let (files, files_told) = watch(true, false);
+    let (disk, disk_told) = watch(false, false);
 
     let file = footprint.file(&dir.path().join("a"));
     file.grow_to(2 * UNIT).unwrap();
-    drop(footprints.admit(UNIT, Admit::Client).unwrap());
-    assert_eq!(told(), (0, 0), "no file gave room back");
-    assert_eq!(admissions.load(Ordering::SeqCst), 2, "each watch heard it");
+    {
+        // It would wait here for good if it looked at the list.
+        let _list = footprints.squeeze.watches.lock();
+        write_ends();
+    }
+    let (every, every_told) = watch(true, true);
+    let told = || [&files_told, &disk_told, &every_told].map(|count| count.load(Ordering::SeqCst));
+    assert_eq!(told(), [0, 0, 0], "no file gave room back");
+    write_ends();
+    assert_eq!(told(), [0, 0, 1], "an admission ended");
     file.truncate_to(UNIT);
-    assert_eq!(told(), (1, 1), "a file gave bytes back");
+    assert_eq!(told(), [1, 0, 2], "a file gave bytes back");
     footprint.set_limit(client_limit(200), 0);
-    assert_eq!(told(), (2, 2), "the limit was raised");
+    assert_eq!(told(), [2, 0, 3], "the limit was raised");
+    footprints.free_space_read();
+    assert_eq!(told(), [3, 1, 4], "the disk was read");
 
-    drop(first);
+    drop(files);
     file.truncate_to(0);
-    assert_eq!(told(), (2, 3), "only the watch still held");
-    drop(second);
+    assert_eq!(told(), [3, 1, 5], "only the watch still held");
+    drop(every);
     file.grow_to(UNIT).unwrap();
     file.truncate_to(0);
-    drop(footprints.admit(UNIT, Admit::Client).unwrap());
-    assert_eq!(told(), (2, 3), "no watch is held");
-    assert_eq!(admissions.load(Ordering::SeqCst), 2, "no watch is held");
+    write_ends();
+    assert_eq!(told(), [3, 1, 5], "no watch for either is held");
+    drop(disk);
+    footprints.free_space_read();
+    assert_eq!(told(), [3, 1, 5], "no watch is held");
+}
+
+/// A write that lands while the room is read is counted twice rather than not
+/// at all. Bug prevented: room that never was, and an install tried again for
+/// it at once.
+#[test]
+fn a_write_landing_while_the_room_is_read_leaves_no_room_that_is_not_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let footprints = Footprints::open(&[endpoint(dir.path(), client_limit(100))]).unwrap();
+    let footprint = Arc::clone(footprints.get("ep").unwrap());
+    let file = footprint.file(&dir.path().join("landed"));
+    let room = footprint.admission_room(Admit::Client);
+    let write = footprint.admit(UNIT, Admit::Client).unwrap();
+
+    footprint.on_next_counting(move || {
+        file.grow_to(UNIT).unwrap();
+        drop(write);
+    });
+    assert_eq!(
+        footprint.admission_room(Admit::Client),
+        room - 2 * UNIT,
+        "counted as admitted and as charged"
+    );
+    assert_eq!(footprint.admission_room(Admit::Client), room - UNIT);
 }
 
 /// Whoever listens for a squeeze is told of every write a limit refused, by
