@@ -37,6 +37,11 @@ pub mod nemesis;
 pub(crate) mod network;
 mod readiness;
 pub mod timing;
+#[cfg(test)]
+pub(crate) mod transfer_log;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod transfer_tests;
 pub mod version;
 
 pub use timing::{ElectionPreference, ElectionTiming, TimingError};

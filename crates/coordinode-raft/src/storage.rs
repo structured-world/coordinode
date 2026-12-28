@@ -2606,7 +2606,7 @@ impl BuildGate {
     }
 
     /// A build reaches the gate, and waits while builds are held.
-    fn pass(&self) {
+    pub(crate) fn pass(&self) {
         let mut state = self.state.lock().expect("gate");
         state.1 += 1;
         drop(self.moved.wait_while(state, |(held, _)| *held));
@@ -2617,6 +2617,14 @@ impl BuildGate {
 /// so a test can act in between.
 #[cfg(test)]
 pub(crate) static PUT_OFF_GATE: BuildGate = BuildGate {
+    state: std::sync::Mutex::new((false, 0)),
+    moved: std::sync::Condvar::new(),
+};
+
+/// Holds the receive of a leader's snapshot before each tree it rebuilds, as
+/// a slow disk would.
+#[cfg(test)]
+pub(crate) static RECEIVE_GATE: BuildGate = BuildGate {
     state: std::sync::Mutex::new((false, 0)),
     moved: std::sync::Condvar::new(),
 };

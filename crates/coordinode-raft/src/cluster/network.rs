@@ -757,6 +757,8 @@ impl GrpcNetwork {
             .await
             .map_err(|status| {
                 learn(&gate, status.metadata());
+                #[cfg(test)]
+                super::transfer_log::FAILED.lock().push(status.to_string());
                 openraft::error::StreamingError::Unreachable(Unreachable::new(
                     &std::io::Error::new(
                         std::io::ErrorKind::ConnectionAborted,

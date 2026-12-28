@@ -872,6 +872,8 @@ impl RaftService for RaftGrpcHandler {
             }
         };
         Admission::same_member(caller, header.vote.leader_id().node_id)?;
+        #[cfg(test)]
+        let _call = super::transfer_log::Call::begin();
 
         let expected_data_size = header.data_size;
 
@@ -890,6 +892,8 @@ impl RaftService for RaftGrpcHandler {
         let receiving = tokio::task::spawn_blocking(move || {
             let mut reader = crate::snapshot::ChunkReader::new(chunk_rx);
             coordinode_storage::engine::store_transfer::receive_store(&mut reader, &target, || {
+                #[cfg(test)]
+                crate::storage::RECEIVE_GATE.pass();
                 false
             })
         });
