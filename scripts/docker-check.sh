@@ -59,8 +59,9 @@ CONTAINERS=()
 CONFIG=""
 cleanup() {
     # The `+` form keeps an empty array from tripping `set -u` on bash 3.
+    # Each with the anonymous volume the image's VOLUME gave it.
     for id in ${CONTAINERS[@]+"${CONTAINERS[@]}"}; do
-        docker rm -f "$id" >/dev/null 2>&1 || true
+        docker rm -f --volumes "$id" >/dev/null 2>&1 || true
     done
     if [[ -z "$GIVEN" ]]; then
         docker image rm -f "$IMAGE" >/dev/null 2>&1 || true
