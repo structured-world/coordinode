@@ -113,6 +113,57 @@ fn stored_entries_read_back_as_sent() {
     assert_eq!(plain(&read), plain(&sent));
 }
 
+/// Takes what is written to it, counting the writes.
+#[derive(Default)]
+struct Writes {
+    count: usize,
+    bytes: Vec<u8>,
+}
+
+impl Write for Writes {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.count += 1;
+        self.bytes.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What a transfer brings is written many entries at a time, whatever their
+/// size. Bug prevented: each field of an entry was a write of its own, over a
+/// hundred thousand of them for 100 MiB of rows in a memtable.
+#[test]
+fn a_received_store_is_written_in_large_pieces() {
+    const LEAST: usize = 64 << 10;
+    // A length of its own, so that no field ends where a buffer does.
+    let value = vec![7u8; 4099];
+    let sent = || {
+        (0..300u64).map(|seqno| PinnedEntry {
+            key: format!("node:1:{seqno:05}").into_bytes().into(),
+            value: value.as_slice().into(),
+            seqno,
+            value_type: lsm_tree::ValueType::Value,
+        })
+    };
+    let len = entries_len(sent()).expect("size");
+    let bytes = encode_entries(sent(), len).expect("encode");
+    let most = bytes.len() / LEAST + 1;
+
+    let mut entries = Writes::default();
+    // The count is read before the entries are.
+    copy_entries(300, &mut &bytes[8..], &mut entries, read_error).expect("entries");
+    assert_eq!(entries.bytes, bytes);
+    assert!(entries.count <= most, "{} writes", entries.count);
+
+    let mut file = Writes::default();
+    let copied = copy_file(&mut bytes.as_slice(), &mut file, Some(len)).expect("file");
+    assert_eq!(copied, len);
+    assert_eq!(file.bytes, bytes);
+    assert!(file.count <= most, "{} writes", file.count);
+}
+
 /// A tree without memtable entries makes no file, and a stream that ends
 /// within an entry, or names a value type that is none, is refused.
 #[test]

@@ -1235,7 +1235,19 @@ fn store_entries(reader: &mut impl Read, path: &Path) -> StorageResult<Option<u6
         return Ok(None);
     }
     let io = |e: io::Error| StorageError::Io(format!("write {path:?}: {e}"));
-    let mut file = io::BufWriter::new(std::fs::File::create_new(path).map_err(io)?);
+    let file = std::fs::File::create_new(path).map_err(io)?;
+    copy_entries(count, reader, file, io).map(Some)
+}
+
+/// Copy `count` entries and that number itself to `to`, `io` telling what of
+/// it failed. Returns the bytes of their keys and values.
+fn copy_entries(
+    count: u64,
+    reader: &mut impl Read,
+    to: impl Write,
+    io: impl Fn(io::Error) -> StorageError + Copy,
+) -> StorageResult<u64> {
+    let mut file = io::BufWriter::new(to);
     file.write_all(&count.to_le_bytes()).map_err(io)?;
     // Bounded by what the disk took: no overflow.
     let mut bytes = 0u64;
@@ -1256,7 +1268,7 @@ fn store_entries(reader: &mut impl Read, path: &Path) -> StorageResult<Option<u6
         file.write_all(&[value_type]).map_err(io)?;
     }
     file.flush().map_err(io)?;
-    Ok(Some(bytes))
+    Ok(bytes)
 }
 
 fn entry_type(tag: u8) -> StorageResult<lsm_tree::ValueType> {
@@ -1394,15 +1406,23 @@ fn read_whole(file: &PinnedFile, path: &Path) -> StorageResult<Vec<u8>> {
 /// it when `len` is `None`. Not synced, as nothing of a received store is.
 fn write_new(path: &Path, reader: &mut impl Read, len: Option<u64>) -> StorageResult<()> {
     let io = |e: io::Error| StorageError::Io(format!("write {path:?}: {e}"));
-    let mut file = std::fs::File::create_new(path).map_err(io)?;
-    let copied = match len {
-        Some(len) => io::copy(&mut reader.take(len), &mut file).map_err(io)?,
-        None => io::copy(reader, &mut file).map_err(io)?,
-    };
+    let file = std::fs::File::create_new(path).map_err(io)?;
+    let copied = copy_file(reader, file, len).map_err(io)?;
     if len.is_some_and(|len| copied != len) {
         return Err(malformed(format!("{path:?} is truncated")));
     }
-    file.flush().map_err(io)
+    Ok(())
+}
+
+/// Copy `len` bytes of `reader` to `to`, or all there are when `len` is
+/// `None`. Returns how many there were.
+fn copy_file(reader: &mut impl Read, mut to: impl Write, len: Option<u64>) -> io::Result<u64> {
+    let copied = match len {
+        Some(len) => io::copy(&mut reader.take(len), &mut to)?,
+        None => io::copy(reader, &mut to)?,
+    };
+    to.flush()?;
+    Ok(copied)
 }
 
 /// Remove `dir` and everything under it; a failure only leaves it behind.
