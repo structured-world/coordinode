@@ -25,6 +25,7 @@ use crate::error::{StorageError, StorageResult};
 use coordinode_core::txn::write_concern::Journal;
 
 mod records_transfer;
+mod unjournalled_commit;
 
 /// A persistent (oplog-eligible) single-endpoint config rooted at `dir`.
 fn durable_cfg(dir: &TempDir) -> StorageConfig {
