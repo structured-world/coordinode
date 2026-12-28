@@ -535,6 +535,30 @@ async fn cdc_filter_edge_type_through_raft() {
     assert!(!has_likes, "LIKES edges should be filtered out");
 }
 
+/// Commit `mutation` through `node` as a member's own write is: its timestamp
+/// is drawn and registered in one step and stays registered until the answer,
+/// so the leader closes no bound past it meanwhile.
+fn commit_one(
+    node: &RaftNode,
+    engine: &StorageEngine,
+    clock: &coordinode_core::txn::timestamp::TimestampOracle,
+    ids: &ProposalIdGenerator,
+    mutation: Mutation,
+) {
+    let (ts, held) = engine.pending_commits().obligate(|| clock.next().as_raw());
+    let id = ids.next();
+    held.seal(id);
+    let written = node.pipeline().propose_and_wait(&RaftProposal {
+        id,
+        mutations: unit![mutation],
+        commit_ts: Timestamp::from_raw(ts),
+        start_ts: Timestamp::from_raw(ts),
+        bypass_rate_limiter: false,
+    });
+    drop(held);
+    written.expect("propose");
+}
+
 /// A fixed cut of a member applying its group's log: the view below the
 /// cut's bound, then the log from `L` read unit by unit, the units the view
 /// holds left out, give the member's state with every commit counted once,
@@ -565,22 +589,14 @@ async fn a_fixed_cut_of_a_group_member_joins_its_log_once() {
         .await
         .expect("bootstrap");
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let pipeline = node.pipeline();
-    let id_gen = ProposalIdGenerator::new();
+    let ids = ProposalIdGenerator::new();
     let propose = |delta: i64| {
-        let ts = clock.next();
-        let proposal = RaftProposal {
-            id: id_gen.next(),
-            mutations: unit![Mutation::Merge {
-                partition: PartitionId::Counter,
-                key: KEY.to_vec(),
-                operand: coordinode_storage::engine::merge::encode_counter_delta(delta),
-            }],
-            commit_ts: ts,
-            start_ts: ts,
-            bypass_rate_limiter: false,
+        let merge = Mutation::Merge {
+            partition: PartitionId::Counter,
+            key: KEY.to_vec(),
+            operand: coordinode_storage::engine::merge::encode_counter_delta(delta),
         };
-        pipeline.propose_and_wait(&proposal).expect("propose");
+        commit_one(&node, &engine, &clock, &ids, merge);
     };
     let counter = |value: Option<bytes::Bytes>| {
         value.map_or(0, |v| {
@@ -661,23 +677,15 @@ async fn a_cut_of_a_partition_installed_ahead_or_replaced_is_refused() {
         .await
         .expect("bootstrap");
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let pipeline = node.pipeline();
-    let id_gen = ProposalIdGenerator::new();
+    let ids = ProposalIdGenerator::new();
     // A write outside the scope: it moves the log and its closed bound on.
     let write = |n: u32| {
-        let ts = clock.next();
-        let proposal = RaftProposal {
-            id: id_gen.next(),
-            mutations: unit![Mutation::Put {
-                partition: PartitionId::Node,
-                key: format!("node:{n}").into_bytes(),
-                value: b"n".to_vec(),
-            }],
-            commit_ts: ts,
-            start_ts: ts,
-            bypass_rate_limiter: false,
+        let put = Mutation::Put {
+            partition: PartitionId::Node,
+            key: format!("node:{n}").into_bytes(),
+            value: b"n".to_vec(),
         };
-        pipeline.propose_and_wait(&proposal).expect("propose");
+        commit_one(&node, &engine, &clock, &ids, put);
     };
     let scope = || CutScope::rows(Partition::Counter, b"counter:".to_vec()).expect("scope");
     let cut_of = |engine: &Arc<StorageEngine>| {
@@ -873,7 +881,7 @@ async fn install_versions_ahead(
     let mut writes = 0;
     while engine.closure_frontier() < engine.oldest_readable_seqno() {
         assert!(writes < lead / 2, "the bound never passed the install");
-        count_one(node, clock, ids);
+        count_one(node, engine, clock, ids);
         writes += 1;
     }
     assert!(
@@ -886,23 +894,16 @@ async fn install_versions_ahead(
 /// Commit one write outside every node tree: it moves the log on.
 fn count_one(
     node: &RaftNode,
+    engine: &StorageEngine,
     clock: &coordinode_core::txn::timestamp::TimestampOracle,
     ids: &ProposalIdGenerator,
 ) {
-    let ts = clock.next();
-    node.pipeline()
-        .propose_and_wait(&RaftProposal {
-            id: ids.next(),
-            mutations: unit![Mutation::Merge {
-                partition: PartitionId::Counter,
-                key: b"counter:degree:9".to_vec(),
-                operand: coordinode_storage::engine::merge::encode_counter_delta(1),
-            }],
-            commit_ts: ts,
-            start_ts: ts,
-            bypass_rate_limiter: false,
-        })
-        .expect("propose");
+    let merge = Mutation::Merge {
+        partition: PartitionId::Counter,
+        key: b"counter:degree:9".to_vec(),
+        operand: coordinode_storage::engine::merge::encode_counter_delta(1),
+    };
+    commit_one(node, engine, clock, ids, merge);
 }
 
 /// A cut of node rows reads the versions of temporal nodes too, so the tree
@@ -934,7 +935,7 @@ async fn a_cut_of_nodes_waits_for_the_applies_to_pass_the_versions_installed_ahe
         .await
         .expect("bootstrap");
     let ids = ProposalIdGenerator::new();
-    count_one(&node, &clock, &ids);
+    count_one(&node, &engine, &clock, &ids);
     let cut_of = || {
         let engine = Arc::clone(&engine);
         tokio::task::spawn_blocking(move || {
@@ -954,7 +955,7 @@ async fn a_cut_of_nodes_waits_for_the_applies_to_pass_the_versions_installed_ahe
     );
 
     while engine.group_applied_through() + 1 < next {
-        count_one(&node, &clock, &ids);
+        count_one(&node, &engine, &clock, &ids);
     }
     cut_of()
         .await
@@ -988,7 +989,7 @@ async fn an_offline_cut_of_nodes_is_refused_while_their_versions_stand_ahead() {
             .await
             .expect("bootstrap");
         let ids = ProposalIdGenerator::new();
-        count_one(&node, &clock, &ids);
+        count_one(&node, &engine, &clock, &ids);
         install_versions_ahead(&node, &engine, &clock, &ids, 64).await;
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while engine.effects_past_closure() {
@@ -1047,23 +1048,14 @@ async fn an_offline_cut_of_a_tree_behind_the_closure_is_refused() {
             .await
             .expect("bootstrap");
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let pipeline = node.pipeline();
         let ids = ProposalIdGenerator::new();
         for delta in [1, 10, 100] {
-            let ts = clock.next();
-            pipeline
-                .propose_and_wait(&RaftProposal {
-                    id: ids.next(),
-                    mutations: unit![Mutation::Merge {
-                        partition: PartitionId::Counter,
-                        key: b"counter:degree:9".to_vec(),
-                        operand: coordinode_storage::engine::merge::encode_counter_delta(delta),
-                    }],
-                    commit_ts: ts,
-                    start_ts: ts,
-                    bypass_rate_limiter: false,
-                })
-                .expect("propose");
+            let merge = Mutation::Merge {
+                partition: PartitionId::Counter,
+                key: b"counter:degree:9".to_vec(),
+                operand: coordinode_storage::engine::merge::encode_counter_delta(delta),
+            };
+            commit_one(&node, &engine, &clock, &ids, merge);
         }
         // The store as it was is the store with its commits closed: the
         // leader closes an idle write shortly after it lands. Stopped before
