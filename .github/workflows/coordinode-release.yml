@@ -203,6 +203,15 @@ jobs:
       pull-requests: write
       # Cancels the runs of the release PR's revision this run replaces.
       actions: write
+    # The API comparison builds the Japanese and Korean dictionaries for the
+    # baseline and for the current source, in a fresh directory each and in
+    # both calls of release-plz. They share one directory, whose entries
+    # lindera checks on every use, and are built from the source archives,
+    # checked against the digests lindera carries: GitHub refused the
+    # published archives to this job (HTTP 403).
+    env:
+      LINDERA_BUILD_DICTIONARY_CACHE_DIR: ${{ github.workspace }}/target/lindera
+      LINDERA_BUILD_DICTIONARY_FROM_SOURCE: "1"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -327,6 +336,13 @@ jobs:
         run: |
           node scripts/release/baseline.ts --checkout "$GITHUB_WORKSPACE" \
             --out "$RUNNER_TEMP/registry-baseline" --github-output "$GITHUB_OUTPUT"
+      # The newest dictionaries kept for this lockfile (see the job's `env`).
+      - uses: actions/cache/restore@v6
+        id: dictionaries
+        if: steps.current.outputs.prepare == 'true'
+        with:
+          path: target/lindera
+          key: lindera-source-${{ hashFiles('Cargo.lock') }}-
       - uses: actions/create-github-app-token@v3
         id: app
         if: steps.current.outputs.prepare == 'true'
@@ -358,6 +374,18 @@ jobs:
             --prepare-from "$preview"
           rm -rf "$preview"
           git status --short
+      # Named by what the dictionaries were built from: the baseline resolves
+      # its requirements afresh and can take a later lindera under the same
+      # lockfile. Kept after a failed comparison too, which had built them.
+      - uses: actions/cache/save@v6
+        if: >-
+          !cancelled() && steps.current.outputs.prepare == 'true'
+          && hashFiles('target/lindera/**/build_inputs.json') != ''
+          && steps.dictionaries.outputs.cache-matched-key != format('{0}{1}',
+          steps.dictionaries.outputs.cache-primary-key, hashFiles('target/lindera/**/build_inputs.json'))
+        with:
+          path: target/lindera
+          key: ${{ steps.dictionaries.outputs.cache-primary-key }}${{ hashFiles('target/lindera/**/build_inputs.json') }}
       # A merged release PR whose publication did not complete leaves its
       # version's changelog entries behind, and release-plz writes nothing
       # into a changelog that already names the version. Entries of versions
