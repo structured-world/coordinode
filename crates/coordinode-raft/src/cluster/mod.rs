@@ -2841,17 +2841,12 @@ impl RaftNode {
     /// began, or an error when it is not built within the snapshot drain
     /// window, the wait for another compaction of the log included.
     pub async fn checkpoint(&self) -> Result<(), RaftNodeError> {
-        use openraft::async_runtime::watch::WatchReceiver;
-
-        let want = self
-            .raft
-            .metrics()
-            .borrow_watched()
-            .last_applied
-            .map(|id| id.index);
+        // What the state machine has applied, not what the metrics tell: they
+        // follow once a whole batch is, its writers answered one by one.
+        let through = self.applied_through();
         // Nothing applied means nothing to snapshot.
-        if let Some(want) = want {
-            let covered = self.compaction.cover(&self.raft, want);
+        if through > 0 {
+            let covered = self.compaction.cover(&self.raft, through - 1);
             match tokio::time::timeout(SNAPSHOT_WORK_DRAIN, covered).await {
                 Ok(Ok(Compacted::Through(_))) => {}
                 Ok(Ok(Compacted::NoRoom)) => {
