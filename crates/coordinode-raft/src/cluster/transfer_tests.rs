@@ -114,10 +114,18 @@ impl Rig {
             bypass_rate_limiter: false,
         });
         written.expect("write");
-        // Only a snapshot brings a member the row now.
-        leader.checkpoint().await.expect("checkpoint");
+        // Taken before the checkpoint, and once the metrics it goes by tell
+        // of it: what the leader writes of its own while the checkpoint is
+        // made is not in it, and the log is purged no further than it.
         let last = leader.applied_index();
         let raft = leader.raft();
+        let told = || {
+            let applied = raft.metrics().borrow_watched().last_applied;
+            applied.is_some_and(|id| id.index >= last)
+        };
+        until("the row is applied", told, || raft_stands(&leader)).await;
+        // Only a snapshot brings a member the row now.
+        leader.checkpoint().await.expect("checkpoint");
         raft.trigger().purge_log(last).await.expect("purge");
         let purged = || {
             let purged = raft.metrics().borrow_watched().purged;
