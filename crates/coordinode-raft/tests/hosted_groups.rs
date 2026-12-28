@@ -455,11 +455,24 @@ async fn one_group_server() -> (Replica, u16, tokio::task::JoinHandle<()>) {
 /// A client of the server on `port` proving the identity of its only
 /// member, so admission lets its calls through to what each test checks.
 fn client(port: u16) -> RaftServiceClient<tonic::transport::Channel> {
+    client_of(1, port)
+}
+
+/// Node 1's client of node `server` on `port`.
+fn client_of(server: u64, port: u16) -> RaftServiceClient<tonic::transport::Channel> {
     let channel = PKI
         .connections(1)
-        .channel(&PKI.target(1, format!("127.0.0.1:{port}")))
+        .channel(&PKI.target(server, format!("127.0.0.1:{port}")))
         .expect("channel");
     RaftServiceClient::new(channel)
+}
+
+/// The answer to an append its receiver took, as it is on the wire. Any other
+/// answer does not decode, and the error names it.
+#[derive(Debug, PartialEq, serde::Deserialize)]
+enum Taken {
+    /// The last log id of the request, none for a heartbeat without one.
+    Accepted(Option<openraft::type_config::alias::LogIdOf<TypeConfig>>),
 }
 
 /// Name the deployment of `node` in a call, as its members do.
@@ -593,14 +606,47 @@ async fn a_stream_message_of_another_group_ends_the_stream() {
 /// INVALID_ARGUMENT before it reaches the consensus: it is refused, never
 /// skipped while the stream goes on as if the leader had not sent it. The
 /// heartbeat before it is still answered.
+///
+/// The stream goes to a follower under the vote its leader leads by: a
+/// heartbeat the consensus refuses ends the stream itself, and whatever
+/// follows it need not be read.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_undecodable_stream_message_ends_the_stream() {
     let result = tokio::time::timeout(TEST_TIMEOUT, async {
-        let (r, port, server) = one_group_server().await;
+        let (leader, leader_port, leader_server) = one_group_server().await;
+        let port = alloc_port();
+        let connections = PKI.connections(2);
+        let deployment = leader.node.deployment().expect("a deployment");
+        let (follower, handler) = replica(
+            2,
+            GroupId::FORMING,
+            port,
+            Role::Joins(enroll(deployment, 1, leader_port)),
+            &connections,
+        )
+        .await;
+        let follower_server = serve(handler, port, &connections);
+        leader
+            .node
+            .add_node(2, format!("http://127.0.0.1:{port}"), PKI.identity(2))
+            .await
+            .expect("add the follower");
+        leader
+            .node
+            .pipeline()
+            .propose_and_wait(&put(b"node:1:0", b"v"))
+            .expect("write");
+        assert!(
+            await_value(&follower.engine, b"node:1:0", b"v").await,
+            "the follower takes its leader's entries"
+        );
 
-        let record = r.node.version().local_handshake();
+        let record = leader.node.version().local_handshake();
         let heartbeat = openraft::raft::AppendEntriesRequest::<TypeConfig> {
-            vote: openraft::type_config::alias::VoteOf::<TypeConfig>::new(1, 1),
+            vote: openraft::type_config::alias::VoteOf::<TypeConfig>::new_committed(
+                leader.node.current_term(),
+                leader.node.node_id(),
+            ),
             prev_log_id: None,
             entries: Vec::new(),
             leader_commit: None,
@@ -617,35 +663,42 @@ async fn an_undecodable_stream_message_ends_the_stream() {
             },
         ]));
         write_handshake(request.metadata_mut(), &record);
-        stamp(&mut request, &r.node);
+        stamp(&mut request, &leader.node);
 
-        let mut replies = client(port)
+        let mut replies = client_of(2, port)
             .stream_append(request)
             .await
             .expect("the stream opens")
             .into_inner();
-        let mut answered = 0;
-        let mut last = None;
-        while let Some(reply) = replies.next().await {
-            if reply.is_ok() {
-                answered += 1;
-            }
-            let failed = reply.is_err();
-            last = Some(reply);
-            if failed {
-                break;
-            }
-        }
-        assert_eq!(answered, 1, "the heartbeat before it is answered");
+        let answer = replies
+            .next()
+            .await
+            .expect("the heartbeat is answered")
+            .expect("the heartbeat is not refused");
+        assert_eq!(answer.group, group);
+        assert_eq!(
+            rmp_serde::from_slice::<Taken>(&answer.data).expect("the follower takes the heartbeat"),
+            Taken::Accepted(None)
+        );
+        let refusal = replies
+            .next()
+            .await
+            .expect("the undecodable request is answered")
+            .expect_err("an undecodable request is refused");
+        assert_eq!(refusal.code(), tonic::Code::InvalidArgument, "{refusal:?}");
         assert!(
-            matches!(&last, Some(Err(status))
-                if status.code() == tonic::Code::InvalidArgument
-                    && status.message().contains("decode")),
-            "an undecodable request must end the stream, got {last:?}"
+            refusal.message().starts_with("decode an append request: "),
+            "{refusal:?}"
+        );
+        assert!(
+            replies.next().await.is_none(),
+            "the refusal ends the stream"
         );
 
-        r.node.shutdown().await.expect("shutdown");
-        server.abort();
+        leader.node.shutdown().await.expect("shutdown");
+        follower.node.shutdown().await.expect("shutdown");
+        leader_server.abort();
+        follower_server.abort();
     })
     .await;
     assert!(
