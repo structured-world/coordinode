@@ -546,14 +546,19 @@ fn an_intent_holds_a_record_written_after_the_group_began() {
     );
 }
 
-/// Damage the data of every table `partition` holds in the closed store at
-/// `dir`, returning each file with the bytes it had.
+/// Damage the data of every table the tree `id` holds in the closed store at
+/// `dir`, returning each file with the bytes it had. A tree keeps empty files
+/// under the names of tables to come: a file without a byte is none yet, and
+/// any other has to read as a table.
 fn damage_tables(dir: &TempDir, id: TreeId) -> Vec<(PathBuf, Vec<u8>)> {
     let tables = dir.path().join(id.dir()).join("tables");
     let mut whole = Vec::new();
     for entry in std::fs::read_dir(&tables).expect("read the tables") {
         let path = entry.expect("entry").path();
         let bytes = std::fs::read(&path).expect("read a table");
+        if bytes.is_empty() {
+            continue;
+        }
         let archive = lsm_tree::sfa::Reader::from_reader(&mut std::io::Cursor::new(&bytes))
             .expect("read the table layout");
         let data = archive.toc().section(b"data").expect("data section");

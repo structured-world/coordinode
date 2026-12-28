@@ -9,6 +9,19 @@ use coordinode_storage::engine::footprint::FileCharge;
 
 pub(crate) const LIMIT: u64 = 64 << 20;
 
+/// Have the members' own log printed, each line with its time: what a test
+/// that fails was at, whether the wait for room had ended and how long each
+/// step of the install took.
+pub(crate) fn log_steps() {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        tracing_subscriber::fmt()
+            .with_env_filter("coordinode_raft=debug,coordinode_storage=debug,openraft=off")
+            .with_test_writer()
+            .init();
+    });
+}
+
 /// The configuration of a store at `path` under [`LIMIT`].
 pub(crate) fn limited_config(path: &Path) -> StorageConfig {
     StorageConfig::with_endpoints(vec![

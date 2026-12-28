@@ -1,7 +1,9 @@
 use std::io::Read;
 
 use super::*;
-use crate::limited_store::{give_room_back, limited_config, limited_engine, take_all_room};
+use crate::limited_store::{
+    give_room_back, limited_config, limited_engine, log_steps, take_all_room,
+};
 use coordinode_core::txn::proposal::PartitionId;
 use coordinode_core::txn::timestamp::Timestamp;
 use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
@@ -1624,24 +1626,40 @@ async fn a_snapshot_without_room_is_installed_once_room_comes_back() {
 
 /// The one command openraft gives to install a snapshot stands without room
 /// and completes once there is some. Bug prevented: it returned the refusal,
-/// which ends openraft's state machine for good.
+/// which ends openraft's state machine for good. Room coming back has the
+/// command begin again within a bound; how long the install then takes is the
+/// disk's, and the log says it step by step.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_install_command_without_room_completes_once_there_is_some() {
+    log_steps();
     let mut member = full_member().await;
     let engine = Arc::clone(&member.engine);
     let snapshot = received(&engine, &member.bytes);
     let scratch = member.dir.path().join("scratch");
+    let (begun, mut begins) = tokio::sync::watch::channel(0u32);
+    member.sm.before_install = Some(Arc::new(move || begun.send_modify(|n| *n += 1)));
     let taken = take_all_room(&engine, &scratch);
+    let before = room_waits();
     {
         let mut install = core::pin::pin!(member.sm.install_snapshot(&member.meta, snapshot));
-        let early = tokio::time::timeout(Duration::from_secs(2), install.as_mut()).await;
-        assert!(early.is_err(), "it ended with no room: {early:?}");
+        until_it_waits(before, install.as_mut()).await;
 
+        let tried = *begins.borrow_and_update();
         give_room_back(&engine, &scratch, taken);
-        tokio::time::timeout(Duration::from_secs(20), install)
-            .await
-            .expect("room coming back ends the wait")
-            .expect("the snapshot installs");
+        let again = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::select! {
+                begins = begins.wait_for(|n| *n > tried) => {
+                    begins.expect("the member stands");
+                    None
+                }
+                installed = install.as_mut() => Some(installed),
+            }
+        });
+        let installed = match again.await.expect("room coming back ends the wait") {
+            Some(installed) => installed,
+            None => install.await,
+        };
+        installed.expect("the snapshot installs");
     }
     assert_eq!(holds(&engine), (false, true), "exactly the snapshot");
     let applied = *member.sm.applied().lock().expect("applied");

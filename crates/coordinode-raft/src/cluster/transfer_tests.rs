@@ -16,7 +16,7 @@ use openraft::async_runtime::watch::WatchReceiver as _;
 
 use super::transfer_log::{FAILED, OPEN, RECEIVED};
 use super::*;
-use crate::limited_store::{give_room_back, limited_config, take_all_room};
+use crate::limited_store::{give_room_back, limited_config, log_steps, take_all_room};
 use crate::snapshot::{ROOM_WAITS, snapshot_dir};
 use crate::storage::RECEIVE_GATE;
 
@@ -91,19 +91,9 @@ async fn lead(path: &Path, pki: &TestPki, port: u16) -> RaftNode {
     .expect("lead")
 }
 
-/// Have the members' own log printed, each line with its time: what a test
-/// that fails was at, whether the wait for room had ended and how long each
-/// step of the install took.
-static LOGGED: std::sync::Once = std::sync::Once::new();
-
 impl Rig {
     async fn new() -> Self {
-        LOGGED.call_once(|| {
-            tracing_subscriber::fmt()
-                .with_env_filter("coordinode_raft=debug,coordinode_storage=debug,openraft=off")
-                .with_test_writer()
-                .init();
-        });
+        log_steps();
         let dirs = [
             tempfile::tempdir().expect("tempdir"),
             tempfile::tempdir().expect("tempdir"),
