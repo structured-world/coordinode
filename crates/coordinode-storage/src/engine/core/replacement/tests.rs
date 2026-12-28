@@ -222,17 +222,25 @@ fn intents_never_made_take_no_room() {
     .with_hard_limit_bytes(8 << 20)])
     .expect("footprints");
     let footprint = footprints.for_path(dir.path()).expect("a hard limit");
-    let id = TreeId::system(Partition::Deployment);
-    let other = TreeId::system(Partition::Blob);
-    let intents = |value: &[u8]| {
+    let ns = crate::engine::scope::STORE_NAMESPACE;
+    let id = TreeId::namespace(ns, Partition::Schema);
+    let nodes = TreeId::namespace(ns, Partition::Node);
+    // The schema's intent alone holds records; the nodes' stands beside it,
+    // written before it when `after_nodes`.
+    let ordered = |value: &[u8], after_nodes: bool| {
         let kept: Rows = vec![(b"meta:mine".to_vec(), value.to_vec())];
-        let kept = encode_intent(Partition::Deployment, &kept).expect("encode");
+        let kept = encode_intent(Partition::Schema, &kept).expect("encode");
         assert!(!kept.is_empty());
-        [
-            (RebuildTarget::Tree(id), kept.clone()),
-            (RebuildTarget::Tree(other), kept),
-        ]
+        let mut group = [
+            (RebuildTarget::Tree(id), kept),
+            (RebuildTarget::Tree(nodes), Vec::new()),
+        ];
+        if after_nodes {
+            group.reverse();
+        }
+        group
     };
+    let intents = |value: &[u8]| ordered(value, false);
     let held = |value: &[u8]| {
         let kept = super::super::read_kept_rows(dir.path(), id)
             .expect("intent")
@@ -253,8 +261,9 @@ fn intents_never_made_take_no_room() {
             .on_path(STAGED_INTENT_PREFIX)
             .skip(made),
         );
-        let e = write_intents(&fs, dir.path(), &intents(b"new"), &footprints)
-            .expect_err("a file is refused");
+        // The file refused is the schema's: the one with records to charge.
+        let group = ordered(b"new", made == 1);
+        let e = write_intents(&fs, dir.path(), &group, &footprints).expect_err("a file is refused");
         assert!(e.is_out_of_room(), "{made} made: {e}");
         assert_eq!(footprint.charged(), charged, "{made} made");
         assert_eq!(footprint.growth_room(), room, "{made} made");

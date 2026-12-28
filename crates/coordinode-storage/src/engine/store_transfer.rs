@@ -1003,16 +1003,23 @@ impl ReceivedNamespace<'_> {
         RowsCopy::of_store(&self.engine)
     }
 
-    /// The records of the namespace's schema, as a reader of the store sees
-    /// them: without what the engine stores beside a value, which
-    /// [`Self::rows`] keeps.
+    /// The records that bind field names to ids, by id and by name, as a
+    /// reader of the store sees them: without what the engine stores beside a
+    /// value, which [`Self::rows`] keeps. The rest of the schema is not read.
     ///
     /// # Errors
     ///
     /// The schema cannot be read.
-    pub fn schema(&self) -> StorageResult<Vec<(Vec<u8>, bytes::Bytes)>> {
-        self.engine
-            .snapshot_prefix_scan(&self.engine.snapshot(), Partition::Schema, &[])
+    pub fn field_dictionary(&self) -> StorageResult<Vec<(Vec<u8>, bytes::Bytes)>> {
+        use coordinode_core::graph::intern::{FIELD_ID_KEY_PREFIX, FIELD_NAME_KEY_PREFIX};
+        let at = self.engine.snapshot();
+        let scan = |prefix| {
+            self.engine
+                .snapshot_prefix_scan(&at, Partition::Schema, prefix)
+        };
+        let mut records = scan(FIELD_ID_KEY_PREFIX)?;
+        records.extend(scan(FIELD_NAME_KEY_PREFIX)?);
+        Ok(records)
     }
 
     /// Whether the namespace holds versions of nodes since replaced.

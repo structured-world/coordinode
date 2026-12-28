@@ -1075,6 +1075,57 @@ fn a_snapshot_with_a_contradictory_dictionary_is_refused() {
     );
 }
 
+/// The same for a store received whole, whichever side of the dictionary is
+/// at fault: it is refused before the install begins, so the receiver's rows
+/// stay and its views are not held. A record on one side alone counts too, so
+/// both sides are read.
+#[test]
+fn a_received_store_with_a_contradictory_dictionary_is_refused() {
+    use coordinode_core::graph::intern::{field_id_key, field_name_key};
+    let name = || (field_name_key("a"), 1u32.to_be_bytes().to_vec());
+    let cases = [
+        (
+            "disagreeing",
+            vec![name(), (field_id_key(1), b"b".to_vec())],
+        ),
+        ("a name alone", vec![name()]),
+        ("an id alone", vec![(field_id_key(1), b"a".to_vec())]),
+    ];
+    for (case, records) in cases {
+        let dir = tempdir().unwrap();
+        let source = open_engine(dir.path());
+        for (key, value) in &records {
+            source.put(Partition::Schema, key, value).unwrap();
+        }
+        source.put(Partition::Node, b"node:0:1", b"x").unwrap();
+        let mut sent = Vec::new();
+        io::Read::read_to_end(&mut source.pin_store().unwrap(), &mut sent).unwrap();
+
+        let dir2 = tempdir().unwrap();
+        let engine = open_engine(dir2.path());
+        engine.put(Partition::Node, b"node:0:2", b"mine").unwrap();
+        let target = receive_target(&snapshot_dir(&engine));
+        let received = coordinode_storage::engine::store_transfer::receive_store(
+            &mut sent.as_slice(),
+            &target,
+            || false,
+        )
+        .unwrap();
+        let refused = install_received(&engine, &received, 1, b"").unwrap_err();
+        assert!(
+            refused.to_string().contains("snapshot field dictionary"),
+            "{case}: {refused}"
+        );
+        assert!(!engine.deployment().install_unfinished(), "{case}");
+        let at = |key: &[u8]| {
+            let value = engine.snapshot_get(&engine.snapshot(), Partition::Node, key);
+            value.unwrap().map(|v| v.to_vec())
+        };
+        assert_eq!(at(b"node:0:1"), None, "{case}");
+        assert_eq!(at(b"node:0:2").as_deref(), Some(&b"mine"[..]), "{case}");
+    }
+}
+
 /// The receiver keeps its own consensus records among the deployment's
 /// records (`raft:`), takes the replicated records and the labels from the
 /// snapshot, and drops what the snapshot does not hold.

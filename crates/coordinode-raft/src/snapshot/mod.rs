@@ -630,7 +630,7 @@ fn read_entries(reader: &mut impl IoRead) -> io::Result<PartitionEntries> {
 /// any of it is installed: every id record has the name record that points
 /// back at it and the reverse, so the data installed with it can be read.
 fn verify_field_dictionary<'a>(
-    schema: impl IntoIterator<Item = &'a (Vec<u8>, Vec<u8>)>,
+    schema: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
 ) -> io::Result<()> {
     use coordinode_core::graph::intern::{
         FIELD_ID_KEY_PREFIX, FIELD_NAME_KEY_PREFIX, FieldInterner, decode_field_id,
@@ -643,8 +643,9 @@ fn verify_field_dictionary<'a>(
         if key.starts_with(FIELD_ID_KEY_PREFIX) {
             let id = decode_field_id_key(key)
                 .ok_or_else(|| invalid("an id record key names no id".into()))?;
-            let name = String::from_utf8(value.clone())
-                .map_err(|_| invalid(format!("the name of id {id} is not UTF-8")))?;
+            let name = core::str::from_utf8(value)
+                .map_err(|_| invalid(format!("the name of id {id} is not UTF-8")))?
+                .to_owned();
             by_id.push((name, id));
         } else if let Some(name) = key.strip_prefix(FIELD_NAME_KEY_PREFIX) {
             let id = decode_field_id(value)
@@ -748,7 +749,8 @@ fn apply_full(engine: &StorageEngine, parsed: ParsedSnapshot, install: Install) 
             .partitions
             .iter()
             .filter(|(partition, _)| *partition == Partition::Schema)
-            .flat_map(|(_, entries)| entries),
+            .flat_map(|(_, entries)| entries)
+            .map(|(key, value)| (key.as_slice(), value.as_slice())),
     )?;
     // The install replaces dictionary records in two steps; a dictionary read
     // between them would see the old and the new mixed.
@@ -1295,7 +1297,12 @@ pub fn check_image<'b>(
         let _verifying = budget
             .reserve(records * DICTIONARY_BINDING_OVERHEAD + 3 * checking.names)
             .map_err(memory_refused)?;
-        verify_field_dictionary(&checking.dictionary)?;
+        verify_field_dictionary(
+            checking
+                .dictionary
+                .iter()
+                .map(|(key, value)| (key.as_slice(), value.as_slice())),
+        )?;
     }
     if walked.domain.is_none() && checking.history {
         return Err(io::Error::other(
@@ -1685,13 +1692,14 @@ pub(crate) fn replace_with_received(
         let namespace = source
             .namespace(*id)
             .map_err(|e| storage("open a namespace of the snapshot", e))?;
-        let schema: Vec<(Vec<u8>, Vec<u8>)> = namespace
-            .schema()
-            .map_err(|e| storage(&format!("read the schema of namespace {name}"), e))?
-            .into_iter()
-            .map(|(key, value)| (key, value.to_vec()))
-            .collect();
-        verify_field_dictionary(&schema)?;
+        let dictionary = namespace
+            .field_dictionary()
+            .map_err(|e| storage(&format!("read the field names of namespace {name}"), e))?;
+        verify_field_dictionary(
+            dictionary
+                .iter()
+                .map(|(key, value)| (key.as_slice(), value.as_ref())),
+        )?;
         sources.push(namespace);
     }
     // The received store is the source's whole copy, its own binding
