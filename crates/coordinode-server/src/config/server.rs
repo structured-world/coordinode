@@ -672,6 +672,7 @@ pub struct ServerConfig {
     /// milliseconds (`None` = 5000).
     pub peer_connect_timeout_ms: Option<NonZeroU64>,
     /// How long one call to a peer may take, in milliseconds (`None` = 30000).
+    /// A snapshot sent to a peer is bounded only until the peer accepts it.
     pub peer_call_timeout_ms: Option<NonZeroU64>,
     /// How long a connection accepted on the gRPC port has to complete its
     /// TLS handshake, in milliseconds (`None` = 10000).

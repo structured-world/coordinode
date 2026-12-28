@@ -64,11 +64,16 @@ use coordinode_storage::format::implications::DeclaredImplications;
 
 use crate::storage::{SnapshotMeta, Vote};
 
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod chunk_reader_tests;
 mod data;
+mod receiving;
 mod room;
 
 pub(crate) use data::ChunkReader;
 pub use data::SnapshotData;
+pub(crate) use receiving::{GivenUp, Receiving, Staged, Transfer};
 #[cfg(any(test, feature = "test-faults"))]
 pub use room::ROOM_WAITS;
 pub(crate) use room::{InstallWait, install_error};

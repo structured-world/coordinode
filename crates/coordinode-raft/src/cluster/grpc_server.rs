@@ -34,7 +34,10 @@ use super::version::{
 };
 use crate::proto::replication::raft_service_server::RaftService;
 use crate::proto::replication::{RaftEmpty, RaftPayload};
-use crate::snapshot::InstallWait;
+use crate::snapshot::{
+    ChunkReader, GivenUp, InstallWait, Receiving, SnapshotChunkMessage, SnapshotTransferHeader,
+    Staged, Transfer,
+};
 use crate::storage::{CoordinodeStateMachine, TypeConfig};
 
 type RaftInstance = openraft::Raft<TypeConfig, CoordinodeStateMachine>;
@@ -53,6 +56,8 @@ pub(crate) struct SnapshotIntake {
     pub(crate) room: InstallWait,
     /// Whose turn it is to move the snapshot openraft holds.
     pub(crate) publication: Publication,
+    /// Which transfer is received.
+    pub(crate) receiving: Receiving,
 }
 
 /// This server's replica of one consensus group.
@@ -597,6 +602,166 @@ fn de<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T, Status> {
         .map_err(|e| Status::invalid_argument(format!("msgpack deserialize: {e}")))
 }
 
+/// The member sending a snapshot, admitted, and the connection it sends over.
+struct Sender {
+    member: u64,
+    connection: Option<PeerConnectInfo>,
+}
+
+/// One message of a snapshot transfer.
+fn chunk_message(data: &[u8]) -> Result<SnapshotChunkMessage, Status> {
+    rmp_serde::from_slice(data)
+        .map_err(|e| Status::invalid_argument(format!("snapshot message deserialize: {e}")))
+}
+
+impl GroupReplica {
+    /// Receive the snapshot `header` announces from `chunks` and install it;
+    /// this member's answer to its leader.
+    ///
+    /// Until openraft has the snapshot, everything ends when this is dropped,
+    /// when a later transfer takes its place and when the node shuts down:
+    /// the receive stops at its next tree and what it wrote is removed. Then
+    /// it cannot be taken back and goes on without its caller.
+    async fn take_snapshot(
+        &self,
+        sender: Sender,
+        header: SnapshotTransferHeader,
+        transfer: Transfer,
+        chunks: Streaming<RaftPayload>,
+    ) -> Result<RaftPayload, Status> {
+        #[cfg(test)]
+        let _call = super::transfer_log::Call::begin();
+        let group = self.group();
+        let snapshots = &self.snapshots;
+        tracing::info!(
+            %group,
+            data_size = header.data_size,
+            last_log_index = header.meta.last_log_id.map(|id| id.index),
+            "receiving chunked snapshot from leader"
+        );
+
+        let to_install = async {
+            let staged = self.receive(&header, &transfer, chunks).await?;
+            // Taken by openraft, the snapshot is this member's state whether
+            // or not it is installed yet. Until there is room for it the
+            // member keeps serving the state it has.
+            let staged =
+                snapshots
+                    .room
+                    .until_it_fits(staged)
+                    .await
+                    .map_err(|e| match e.kind() {
+                        std::io::ErrorKind::Interrupted => Status::unavailable(e.to_string()),
+                        _ => Status::internal(format!("room for the snapshot: {e}")),
+                    })?;
+            Ok::<_, Status>((snapshots.publication.turn().await, staged))
+        };
+        let (turn, staged) = tokio::select! {
+            ready = to_install => ready?,
+            () = transfer.superseded() => {
+                return Err(Status::aborted("a later transfer took this one's place"));
+            }
+            () = snapshots.room.closed() => {
+                return Err(Status::unavailable("this node is shutting down"));
+            }
+        };
+
+        // The transfer took a while: the caller is admitted once more
+        // before what it sent replaces this member's state.
+        let now = self
+            .admission
+            .readmit(sender.connection.as_ref(), Operation::Snapshot)?;
+        Admission::same_member(sender.member, now)?;
+
+        tracing::info!(
+            %group,
+            data_size = header.data_size,
+            "snapshot chunks received, installing"
+        );
+
+        // openraft passes the received store to the state machine's
+        // install_snapshot.
+        let Staged { store, slot } = staged;
+        let snapshot = openraft::storage::Snapshot {
+            meta: header.meta,
+            snapshot: crate::snapshot::SnapshotData::Received(store),
+        };
+
+        // install_full_snapshot returns SnapshotResponse with the
+        // follower's current vote, NOT the leader's vote from the transfer.
+        // This is important: the leader uses the response vote to detect
+        // if the follower has seen a higher term (split-brain prevention).
+        let response = turn
+            .install(&self.raft, header.vote, snapshot, slot)
+            .await
+            .map_err(|e| Status::internal(format!("install_snapshot: {e}")))?;
+        tracing::info!(%group, "chunked snapshot installation complete");
+        Ok(self.payload(ser(&response)?))
+    }
+
+    /// Rebuild the store `chunks` carry, off the runtime, beside this
+    /// member's own.
+    async fn receive(
+        &self,
+        header: &SnapshotTransferHeader,
+        transfer: &Transfer,
+        mut chunks: Streaming<RaftPayload>,
+    ) -> Result<Staged, Status> {
+        let (group, size) = (self.group(), header.data_size);
+        let slot = transfer.slot().await;
+        let target = crate::snapshot::receive_target(&self.snapshots.dir);
+        let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+        let (_waiting, given_up) = GivenUp::watch();
+        let work = self.snapshots.room.work();
+        let receiving = tokio::task::spawn_blocking(move || {
+            let _work = work;
+            let mut reader = ChunkReader::new(chunk_rx, size);
+            // The slot is held here: a receive given up gives it to the next
+            // one once its files are gone.
+            coordinode_storage::engine::store_transfer::receive_store(&mut reader, &target, || {
+                #[cfg(test)]
+                crate::storage::RECEIVE_GATE.pass();
+                given_up.is_set()
+            })
+            .map(|store| Staged { store, slot })
+        });
+
+        let mut received = 0u64;
+        while let Some(chunk) = chunks.next().await {
+            let payload =
+                chunk.map_err(|e| Status::internal(format!("snapshot chunk receive: {e}")))?;
+            if GroupId(payload.group) != group {
+                return Err(Status::invalid_argument(format!(
+                    "a chunk of another group in a snapshot of {group}"
+                )));
+            }
+            let SnapshotChunkMessage::DataChunk(data) = chunk_message(&payload.data)? else {
+                return Err(Status::invalid_argument(
+                    "unexpected Header message after first message",
+                ));
+            };
+            received += data.len() as u64;
+            if received > size {
+                return Err(Status::data_loss(format!(
+                    "snapshot data past its size of {size}"
+                )));
+            }
+            // A receiver that stopped refused the stream: its error is the
+            // answer.
+            if chunk_tx.send(data).await.is_err() {
+                break;
+            }
+        }
+
+        // The end of the stream: the receiver refuses one that is short.
+        drop(chunk_tx);
+        receiving
+            .await
+            .map_err(|e| Status::internal(format!("snapshot receive task: {e}")))?
+            .map_err(|e| Status::data_loss(format!("receive the snapshot: {e}")))
+    }
+}
+
 /// A unary request's replica, admitted for `op`, with its payload and the
 /// member its caller is.
 fn admitted(
@@ -833,20 +998,22 @@ impl RaftService for RaftGrpcHandler {
         ) as Self::StreamAppendStream))
     }
 
+    type SnapshotStream = Pin<Box<dyn Stream<Item = Result<RaftPayload, Status>> + Send>>;
+
     async fn snapshot(
         &self,
         request: Request<Streaming<RaftPayload>>,
-    ) -> Result<Response<RaftPayload>, Status> {
+    ) -> Result<Response<Self::SnapshotStream>, Status> {
         let (metadata, extensions, mut stream) = request.into_parts();
 
         // ── Chunked snapshot protocol ──────────────────────────────
         // Message 1: SnapshotChunkMessage::Header (metadata)
-        // Messages 2..N: SnapshotChunkMessage::DataChunk (CNSN bytes)
+        // Messages 2..N: SnapshotChunkMessage::DataChunk (the store's bytes)
         //
         // The first message names the group and routes the transfer; its
-        // payload is read only once the replica admitted the call. Data
-        // chunks go into a staged file in the snapshot directory, which the
-        // install reads and then publishes in place.
+        // payload is read only once the replica admitted the call. The
+        // answer opens then: the leader's deadline bounds that much, and the
+        // rest takes what this member's disk takes.
 
         let first = stream
             .next()
@@ -856,149 +1023,29 @@ impl RaftService for RaftGrpcHandler {
         let replica = self.groups.replica(GroupId(first.group))?;
         let caller = replica.admit(&metadata, &extensions, Operation::Snapshot)?;
         replica.admit_snapshot()?;
-        let group = replica.group();
 
-        let first_msg: crate::snapshot::SnapshotChunkMessage = rmp_serde::from_slice(&first.data)
-            .map_err(|e| {
-            Status::invalid_argument(format!("snapshot header deserialize: {e}"))
-        })?;
-
-        let header = match first_msg {
-            crate::snapshot::SnapshotChunkMessage::Header(h) => h,
-            _ => {
-                return Err(Status::invalid_argument(
-                    "first snapshot message must be Header",
-                ));
-            }
+        let SnapshotChunkMessage::Header(header) = chunk_message(&first.data)? else {
+            return Err(Status::invalid_argument(
+                "first snapshot message must be Header",
+            ));
         };
         Admission::same_member(caller, header.vote.leader_id().node_id)?;
-        #[cfg(test)]
-        let _call = super::transfer_log::Call::begin();
-
-        let expected_data_size = header.data_size;
-
-        tracing::info!(
-            %group,
-            data_size = expected_data_size,
-            last_log_index = header.meta.last_log_id.map(|id| id.index),
-            "receiving chunked snapshot from leader"
-        );
-
-        // The trees are rebuilt from the stream as it arrives, off the
-        // runtime, beside this member's store; what was received is removed
-        // if the transfer or the install fails.
-        let target = crate::snapshot::receive_target(&replica.snapshots.dir);
-        let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
-        let receiving = tokio::task::spawn_blocking(move || {
-            let mut reader = crate::snapshot::ChunkReader::new(chunk_rx);
-            coordinode_storage::engine::store_transfer::receive_store(&mut reader, &target, || {
-                #[cfg(test)]
-                crate::storage::RECEIVE_GATE.pass();
-                false
-            })
-        });
-        let mut received_bytes = 0u64;
-        let mut chunk_count = 0usize;
-
-        while let Some(result) = stream.next().await {
-            let payload =
-                result.map_err(|e| Status::internal(format!("snapshot chunk receive: {e}")))?;
-            if GroupId(payload.group) != group {
-                return Err(Status::invalid_argument(format!(
-                    "a chunk of another group in a snapshot of {group}"
-                )));
-            }
-
-            let chunk_msg: crate::snapshot::SnapshotChunkMessage =
-                rmp_serde::from_slice(&payload.data).map_err(|e| {
-                    Status::invalid_argument(format!("snapshot chunk deserialize: {e}"))
-                })?;
-
-            match chunk_msg {
-                crate::snapshot::SnapshotChunkMessage::DataChunk(data) => {
-                    received_bytes += data.len() as u64;
-                    chunk_count += 1;
-                    if received_bytes > expected_data_size {
-                        return Err(Status::data_loss(format!(
-                            "snapshot data past its size of {expected_data_size}"
-                        )));
-                    }
-                    // A receiver that stopped refused the stream: its error
-                    // is the answer.
-                    if chunk_tx.send(data).await.is_err() {
-                        break;
-                    }
-                }
-                crate::snapshot::SnapshotChunkMessage::Header(_) => {
-                    return Err(Status::invalid_argument(
-                        "unexpected Header message after first message",
-                    ));
-                }
-            }
-        }
-
-        // The end of the stream: the receiver verifies what it read.
-        drop(chunk_tx);
-        let received = receiving
-            .await
-            .map_err(|e| Status::internal(format!("snapshot receive task: {e}")))?
-            .map_err(|e| Status::data_loss(format!("receive the snapshot: {e}")))?;
-        if received_bytes != expected_data_size {
-            return Err(Status::data_loss(format!(
-                "snapshot data size mismatch: expected {expected_data_size}, got {received_bytes}"
-            )));
-        }
-
-        // Taken by openraft, the snapshot is this member's state whether or
-        // not it is installed yet. Until there is room for it the member
-        // keeps serving the state it has; a leader that gives the transfer
-        // up drops this call, and the received copy with it.
-        let received = replica
+        let transfer = replica
             .snapshots
-            .room
-            .until_it_fits(received)
-            .await
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::Interrupted => Status::unavailable(e.to_string()),
-                _ => Status::internal(format!("room for the snapshot: {e}")),
+            .receiving
+            .admit(header.vote)
+            .ok_or_else(|| {
+                Status::failed_precondition("a newer leader's snapshot was sent to this member")
             })?;
-
-        let turn = replica.snapshots.publication.turn().await;
-
-        // The transfer took a while: the caller is admitted once more
-        // before what it sent replaces this member's state.
-        let now = replica
-            .admission
-            .readmit(extensions.get::<PeerConnectInfo>(), Operation::Snapshot)?;
-        Admission::same_member(caller, now)?;
-
-        tracing::info!(
-            %group,
-            received_bytes,
-            chunk_count,
-            "snapshot chunks received, installing"
-        );
-
-        // openraft passes the received store to the state machine's
-        // install_snapshot.
-        let snapshot = openraft::storage::Snapshot {
-            meta: header.meta.clone(),
-            snapshot: crate::snapshot::SnapshotData::Received(received),
+        let sender = Sender {
+            member: caller,
+            connection: extensions.get::<PeerConnectInfo>().cloned(),
         };
 
-        // install_full_snapshot returns SnapshotResponse with the
-        // follower's current vote — NOT the leader's vote from the transfer.
-        // This is important: the leader uses the response vote to detect
-        // if the follower has seen a higher term (split-brain prevention).
-        let response = turn
-            .install(&replica.raft, header.vote, snapshot)
-            .await
-            .map_err(|e| Status::internal(format!("install_snapshot: {e}")))?;
-
-        let resp_bytes = ser(&response)?;
-
-        tracing::info!(%group, chunk_count, "chunked snapshot installation complete");
-        Ok(replica.answer(replica.payload(resp_bytes)))
+        // Dropped with the call, whatever it has come to.
+        let taken = Arc::clone(&replica);
+        let answer = async move { taken.take_snapshot(sender, header, transfer, stream).await };
+        Ok(replica.answer(Box::pin(futures_util::stream::once(answer)) as Self::SnapshotStream))
     }
 
     async fn transfer_leader(

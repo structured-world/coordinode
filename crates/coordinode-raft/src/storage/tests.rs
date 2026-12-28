@@ -1592,8 +1592,15 @@ async fn a_snapshot_without_room_is_installed_once_room_comes_back() {
     let scratch = member.dir.path().join("scratch");
     let taken = take_all_room(&engine, &scratch);
     let wait = crate::snapshot::InstallWait::new(&engine, member.sm.engine_work_handle(), None);
-    let snapshot = {
-        let mut fits = core::pin::pin!(wait.until_it_fits(snapshot));
+    let leader = Vote::new_committed(1, 1);
+    let receiving = crate::snapshot::Receiving::default();
+    let transfer = receiving.admit(leader).expect("the only transfer");
+    let staged = crate::snapshot::Staged {
+        store: snapshot,
+        slot: transfer.slot().await,
+    };
+    let staged = {
+        let mut fits = core::pin::pin!(wait.until_it_fits(staged));
         until_it_waits(0, fits.as_mut()).await;
         assert_eq!(holds(&engine), (true, false), "the old state stands whole");
         assert!(!engine.deployment().install_unfinished());
@@ -1606,7 +1613,7 @@ async fn a_snapshot_without_room_is_installed_once_room_comes_back() {
     };
     member
         .sm
-        .install_snapshot(&member.meta, SnapshotData::Received(snapshot))
+        .install_snapshot(&member.meta, SnapshotData::Received(staged.store))
         .await
         .expect("the snapshot installs");
     assert_eq!(holds(&engine), (false, true), "exactly the snapshot");

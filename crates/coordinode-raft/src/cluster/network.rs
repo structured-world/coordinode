@@ -617,7 +617,7 @@ impl NetSnapshot<C> for GrpcNetwork {
         vote: openraft::type_config::alias::VoteOf<C>,
         snapshot: openraft::type_config::alias::SnapshotOf<C, Self::SnapshotData>,
         cancel: impl Future<Output = openraft::error::ReplicationClosed> + OptionalSend + 'static,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> Result<openraft::raft::SnapshotResponse<C>, openraft::error::StreamingError<C>> {
         if super::nemesis::is_blocked(self.local_node_id, self.target_node_id) {
             return Err(openraft::error::StreamingError::Unreachable(
@@ -636,7 +636,7 @@ impl NetSnapshot<C> for GrpcNetwork {
         // when replication is cancelled (leader steps down, follower removed)
         // and when the node shuts down. The snapshot goes with it.
         tokio::select! {
-            sent = self.send_snapshot(vote, snapshot, &target_addr) => sent,
+            sent = self.send_snapshot(vote, snapshot, &target_addr, option.soft_ttl()) => sent,
             closed = cancel => {
                 tracing::warn!(
                     target = %target_addr,
@@ -652,27 +652,46 @@ impl NetSnapshot<C> for GrpcNetwork {
 }
 
 impl GrpcNetwork {
-    /// Send `snapshot` and wait for the peer to install it. Dropping the
-    /// future lets the pinned store go, wherever the call stands.
+    /// Send `snapshot` and wait for the peer to install it. The peer must
+    /// admit the transfer within `opening`; how long it then takes is its
+    /// disk's to say, and only a lost connection, a cancellation or a
+    /// shutdown ends the wait. Dropping the future lets the pinned store go,
+    /// wherever the call stands.
     async fn send_snapshot(
         &mut self,
         vote: openraft::type_config::alias::VoteOf<C>,
         snapshot: openraft::type_config::alias::SnapshotOf<C, crate::snapshot::SnapshotData>,
         target_addr: &str,
+        opening: Duration,
     ) -> Result<openraft::raft::SnapshotResponse<C>, openraft::error::StreamingError<C>> {
         let gate = Arc::clone(&self.gate);
         let deployment = self.deployment.clone();
         let group = self.group;
-        let client = self.get_client().await.map_err(|e| {
-            let io_err = std::io::Error::new(std::io::ErrorKind::ConnectionAborted, e.to_string());
-            openraft::error::StreamingError::Unreachable(Unreachable::new(&io_err))
-        })?;
+        let open_by = tokio::time::Instant::now() + opening;
+        let io_unreachable = |e: std::io::Error| {
+            #[cfg(test)]
+            super::transfer_log::FAILED.lock().push(e.to_string());
+            openraft::error::StreamingError::Unreachable(Unreachable::new(&e))
+        };
+        let not_opened = |_| {
+            io_unreachable(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("the peer did not admit the snapshot within {opening:?}"),
+            ))
+        };
+        let client = tokio::time::timeout_at(open_by, self.get_client())
+            .await
+            .map_err(not_opened)?
+            .map_err(|e| {
+                io_unreachable(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    e.to_string(),
+                ))
+            })?;
 
         // A header message, then the pinned store in chunks read off the
         // runtime as the stream is consumed: the snapshot is never in memory
         // whole, and never copied on this side.
-        let io_unreachable =
-            |e: std::io::Error| openraft::error::StreamingError::Unreachable(Unreachable::new(&e));
         let crate::snapshot::SnapshotData::Pinned {
             mut transfer,
             _work: work,
@@ -712,12 +731,11 @@ impl GrpcNetwork {
         };
 
         let header_msg = crate::snapshot::SnapshotChunkMessage::Header(header);
-        let header_bytes = rmp_serde::to_vec(&header_msg).map_err(|e| {
-            openraft::error::StreamingError::Unreachable(Unreachable::new(&std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("serialize snapshot header: {e}"),
-            )))
-        })?;
+        let invalid = |what: String| {
+            io_unreachable(std::io::Error::new(std::io::ErrorKind::InvalidData, what))
+        };
+        let header_bytes = rmp_serde::to_vec(&header_msg)
+            .map_err(|e| invalid(format!("serialize snapshot header: {e}")))?;
 
         tracing::info!(
             data_bytes = data_size,
@@ -752,32 +770,41 @@ impl GrpcNetwork {
         })
         .chain(chunks);
 
-        let response = client
-            .snapshot(stamped(&gate, &deployment, request_stream))
+        let failed = |status: tonic::Status| {
+            learn(&gate, status.metadata());
+            io_unreachable(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                format!("snapshot gRPC error: {status}"),
+            ))
+        };
+        let call = client.snapshot(stamped(&gate, &deployment, request_stream));
+        let response = tokio::time::timeout_at(open_by, call)
             .await
-            .map_err(|status| {
-                learn(&gate, status.metadata());
-                #[cfg(test)]
-                super::transfer_log::FAILED.lock().push(status.to_string());
-                openraft::error::StreamingError::Unreachable(Unreachable::new(
-                    &std::io::Error::new(
-                        std::io::ErrorKind::ConnectionAborted,
-                        format!("snapshot gRPC error: {status}"),
-                    ),
-                ))
-            })?;
+            .map_err(not_opened)?
+            .map_err(failed)?;
 
         learn(&gate, response.metadata());
-        let resp_data = response.into_inner().data;
-        let snap_response: openraft::raft::SnapshotResponse<C> = rmp_serde::from_slice(&resp_data)
-            .map_err(|e| {
-                openraft::error::StreamingError::Unreachable(Unreachable::new(
-                    &std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("deserialize snapshot response: {e}"),
-                    ),
+        let answer = response
+            .into_inner()
+            .message()
+            .await
+            .map_err(failed)?
+            .ok_or_else(|| {
+                io_unreachable(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "the peer ended the transfer without an answer",
                 ))
             })?;
+        // The answer moves the peer's position in this group and in no other.
+        if answer.group != group {
+            return Err(invalid(format!(
+                "a snapshot of group {group} was answered for group {}",
+                answer.group
+            )));
+        }
+        let snap_response: openraft::raft::SnapshotResponse<C> =
+            rmp_serde::from_slice(&answer.data)
+                .map_err(|e| invalid(format!("deserialize snapshot response: {e}")))?;
 
         tracing::info!("snapshot transfer to {} complete", target_addr);
         Ok(snap_response)

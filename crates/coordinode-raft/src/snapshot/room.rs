@@ -27,8 +27,9 @@ use coordinode_storage::engine::scope::Scope;
 use coordinode_storage::engine::store_transfer::ReceivedStore;
 use coordinode_storage::error::StorageError;
 
+use super::receiving::Staged;
 use crate::cluster::network::{Closing, shutting_down};
-use crate::storage::EngineWork;
+use crate::storage::{EngineWork, EngineWorkGuard};
 
 /// `e`, met while doing `what`, with a lack of room kept apart from every
 /// other failure: it alone passes with time.
@@ -120,10 +121,7 @@ impl InstallWait {
     ///
     /// The node shuts down ([`io::ErrorKind::Interrupted`]), or the store or
     /// the received copy cannot be read.
-    pub(crate) async fn until_it_fits(
-        &self,
-        mut received: ReceivedStore,
-    ) -> io::Result<ReceivedStore> {
+    pub(crate) async fn until_it_fits(&self, mut received: Staged) -> io::Result<Staged> {
         // Before the first look: room given back after it wakes the wait.
         let (changed, _watch) = self.watch(|_| true)?;
         let mut waiting = false;
@@ -133,7 +131,7 @@ impl InstallWait {
                 // Locals drop in reverse: the engine before the guard.
                 let _work = work;
                 let engine = engine.upgrade().ok_or_else(shutting_down)?;
-                let short = shortage(&engine, &mut received)?;
+                let short = shortage(&engine, &mut received.store)?;
                 Ok::<_, io::Error>((received, short))
             });
             let short;
@@ -235,7 +233,13 @@ impl InstallWait {
         }
     }
 
-    async fn closed(&self) {
+    /// Work a shutdown waits for: it writes beside the member's store.
+    pub(crate) fn work(&self) -> EngineWorkGuard {
+        self.work.start()
+    }
+
+    /// Until the node shuts down.
+    pub(crate) async fn closed(&self) {
         match &self.closing {
             Some(closing) => closing.clone().closed().await,
             None => std::future::pending().await,

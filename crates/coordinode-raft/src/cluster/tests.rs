@@ -78,6 +78,33 @@ fn openraft_takes_no_snapshot_of_its_own() {
     );
 }
 
+/// A snapshot transfer is given the time of a dial and a call to open,
+/// whatever the operator set them to, not openraft's own 200 ms.
+#[test]
+fn a_transfer_opens_within_a_dial_and_a_call() {
+    use std::time::Duration;
+    let opening = |connect, call| {
+        let timeouts = coordinode_wire::peer::PeerTimeouts {
+            connect,
+            call,
+            ..Default::default()
+        };
+        openraft::network::RPCOption::new(Duration::from_millis(snapshot_timeout_ms(timeouts)))
+            .soft_ttl()
+    };
+    let (dial, call) = (Duration::from_secs(5), Duration::from_secs(30));
+    let given = opening(dial, call);
+    assert!(
+        given >= dial + call && given < dial + call + Duration::from_millis(2),
+        "{given:?}"
+    );
+    // Short ones are not rounded away, and the longest are not cut short.
+    assert!(
+        opening(Duration::from_millis(1), Duration::from_millis(1)) >= Duration::from_millis(2)
+    );
+    assert!(opening(dial, Duration::MAX) > Duration::from_secs(u64::from(u32::MAX)));
+}
+
 /// The member's timing reaches openraft: a personal-fleet profile and a
 /// member that stands last both change the election window the engine runs.
 #[test]

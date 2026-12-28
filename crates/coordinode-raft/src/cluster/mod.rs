@@ -100,6 +100,18 @@ pub struct SnapshotTriggerConfig {
     pub min_interval: std::time::Duration,
 }
 
+/// What openraft is told a snapshot may take, in ms, so that the three
+/// quarters of it the network is given ([`RPCOption::soft_ttl`]) are a dial
+/// and a call: the bound of a transfer's opening. Nothing bounds the rest.
+///
+/// [`RPCOption::soft_ttl`]: openraft::network::RPCOption::soft_ttl
+fn snapshot_timeout_ms(timeouts: coordinode_wire::peer::PeerTimeouts) -> u64 {
+    // Far within a u128: a Duration holds at most 2^64 seconds.
+    let opening = timeouts.connect.as_millis() + timeouts.call.as_millis();
+    // Bounds past the range of openraft's milliseconds bound nothing.
+    u64::try_from(opening + opening.div_ceil(3)).unwrap_or(u64::MAX)
+}
+
 impl Default for SnapshotTriggerConfig {
     fn default() -> Self {
         Self {
@@ -1172,6 +1184,7 @@ impl RaftNode {
         };
         check_store_owner(&engine, member, &founding)?;
         let mut config = snap_config.raft_config(timing, preference);
+        config.install_snapshot_timeout = snapshot_timeout_ms(connections.timeouts());
         // Committed entries the disk lost are sent again by a leader when the
         // group has another voter to hold them; alone, nothing could.
         let lost = if has_other_voters(&engine, node_id)
@@ -1387,6 +1400,7 @@ impl RaftNode {
                     Some(network::Closing::new(closing_rx)),
                 ),
                 publication: compaction.publication(),
+                receiving: crate::snapshot::Receiving::default(),
             },
             Arc::clone(&version),
             Arc::clone(&admission),

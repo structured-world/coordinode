@@ -78,6 +78,35 @@ async fn a_session_socket_sends_at_once_and_probes_an_idle_peer() {
     }
 }
 
+/// A dialed connection with data under way to a vanished peer is given up
+/// when an idle one would be, unless the system does so sooner. Bug
+/// prevented: keepalive is silent then, and the connection stood for the
+/// system's quarter of an hour.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
+async fn unacknowledged_data_is_bounded_as_an_idle_connection_is() {
+    let (_listener, addr) = bind().await;
+    let dialed = TcpStream::connect(&addr).await.expect("connect");
+    let sock = socket2::SockRef::from(&dialed);
+    let keepalive = Keepalive {
+        idle: Duration::from_secs(30),
+        interval: Duration::from_secs(2),
+    };
+    session_options(&dialed, keepalive).expect("options");
+    assert_eq!(sock.tcp_user_timeout().expect("bound"), None);
+    bound_unacknowledged(&dialed).expect("bound");
+    let probes = sock.tcp_keepalive_retries().expect("probes");
+    assert_eq!(
+        sock.tcp_user_timeout().expect("bound"),
+        Some(keepalive.idle + keepalive.interval * probes)
+    );
+
+    let sooner = Some(Duration::from_secs(7));
+    sock.set_tcp_user_timeout(sooner).expect("a sooner bound");
+    bound_unacknowledged(&dialed).expect("bound");
+    assert_eq!(sock.tcp_user_timeout().expect("bound"), sooner);
+}
+
 /// Dial `addr` as `from`, expecting `expected`, and exchange one byte with
 /// whatever `server` accepted. Returns the dialer's error, if any.
 async fn exchange(

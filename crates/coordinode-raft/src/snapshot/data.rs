@@ -39,37 +39,53 @@ impl std::fmt::Debug for SnapshotData {
 
 /// The bytes of a snapshot arriving as chunks on an async stream, read by a
 /// blocking receiver: each read waits for the next chunk. The stream ends
-/// when the sending side drops its end.
+/// after the bytes it was said to have; a sending side that goes before them
+/// is an error, not an end.
 pub(crate) struct ChunkReader {
     chunks: tokio::sync::mpsc::Receiver<Vec<u8>>,
     current: Vec<u8>,
     at: usize,
+    /// The bytes of the stream not read yet.
+    left: u64,
 }
 
 impl ChunkReader {
-    pub(crate) fn new(chunks: tokio::sync::mpsc::Receiver<Vec<u8>>) -> Self {
+    /// The stream of `len` bytes arriving as `chunks`.
+    pub(crate) fn new(chunks: tokio::sync::mpsc::Receiver<Vec<u8>>, len: u64) -> Self {
         Self {
             chunks,
             current: Vec::new(),
             at: 0,
+            left: len,
         }
     }
 }
 
 impl Read for ChunkReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.left == 0 {
+            return Ok(0);
+        }
         while self.at == self.current.len() {
             match self.chunks.blocking_recv() {
                 Some(chunk) => {
                     self.current = chunk;
                     self.at = 0;
                 }
-                None => return Ok(0),
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!("the snapshot ended {} bytes short", self.left),
+                    ));
+                }
             }
         }
-        let n = buf.len().min(self.current.len() - self.at);
+        let held = (self.current.len() - self.at) as u64;
+        // At most the bytes held, a usize.
+        let n = buf.len().min(held.min(self.left) as usize);
         buf[..n].copy_from_slice(&self.current[self.at..self.at + n]);
         self.at += n;
+        self.left -= n as u64;
         Ok(n)
     }
 }

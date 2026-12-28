@@ -9,6 +9,8 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::member::MemberIdentity;
+use crate::proto::replication::RaftEmpty;
+use crate::proto::replication::raft_service_server::{RaftService, RaftServiceServer};
 use crate::storage::{EngineWork, GroupPairs, SnapshotMeta, StoredMembership, Vote};
 
 const PEER: u64 = 2;
@@ -53,45 +55,8 @@ struct Rig {
 
 impl Rig {
     async fn new(before: Before) -> Self {
-        let pki = TestPki::new();
         let peer = SilentPeer::listen().await;
-        let (closing, closed) = tokio::sync::watch::channel(false);
-        let (applied, pairs) = tokio::sync::watch::channel(GroupPairs::from(Vec::new()));
-        let (_, deployment) = tokio::sync::watch::channel(None);
-        let connections = PeerConnections::new(pki.context(1)).with_timeouts(PeerTimeouts {
-            connect: DIAL,
-            ..PeerTimeouts::default()
-        });
-        let gate = VersionGate::new(
-            1,
-            crate::cluster::GroupId::FORMING,
-            OURS,
-            pairs,
-            Arc::default(),
-        );
-        if before == Before::VersionExchange {
-            // Last seen at another version, so asked again before a call.
-            gate.observe(&Handshake {
-                node_id: PEER,
-                group_id: crate::cluster::GroupId::FORMING,
-                pair: VersionPair {
-                    engine: 2,
-                    host_epoch: 0,
-                },
-                group_pair: None,
-                leader: None,
-            });
-        }
-        let mut factory = GrpcNetworkFactory {
-            local_node_id: 1,
-            closing: Closing::new(closed),
-            gate: Arc::new(gate),
-            deployment: DeploymentView::new(deployment, None),
-            connections: Arc::new(connections),
-            book: Arc::default(),
-        };
-        let node = MemberNode::new(peer.addr(), Some(MemberIdentity::from(&pki.identity(PEER))));
-        let network = factory.new_client(PEER, &node).await;
+        let (network, closing, applied) = network_to(&TestPki::new(), peer.addr(), before).await;
         Self {
             peer,
             network,
@@ -99,6 +64,56 @@ impl Rig {
             _applied: applied,
         }
     }
+}
+
+/// Member 1's network to member 2 at `addr`, what closes it, and what has to
+/// live as long.
+async fn network_to(
+    pki: &TestPki,
+    addr: String,
+    before: Before,
+) -> (
+    GrpcNetwork,
+    tokio::sync::watch::Sender<bool>,
+    tokio::sync::watch::Sender<GroupPairs>,
+) {
+    let (closing, closed) = tokio::sync::watch::channel(false);
+    let (applied, pairs) = tokio::sync::watch::channel(GroupPairs::from(Vec::new()));
+    let (_, deployment) = tokio::sync::watch::channel(None);
+    let connections = PeerConnections::new(pki.context(1)).with_timeouts(PeerTimeouts {
+        connect: DIAL,
+        ..PeerTimeouts::default()
+    });
+    let gate = VersionGate::new(
+        1,
+        crate::cluster::GroupId::FORMING,
+        OURS,
+        pairs,
+        Arc::default(),
+    );
+    if before == Before::VersionExchange {
+        // Last seen at another version, so asked again before a call.
+        gate.observe(&Handshake {
+            node_id: PEER,
+            group_id: crate::cluster::GroupId::FORMING,
+            pair: VersionPair {
+                engine: 2,
+                host_epoch: 0,
+            },
+            group_pair: None,
+            leader: None,
+        });
+    }
+    let mut factory = GrpcNetworkFactory {
+        local_node_id: 1,
+        closing: Closing::new(closed),
+        gate: Arc::new(gate),
+        deployment: DeploymentView::new(deployment, None),
+        connections: Arc::new(connections),
+        book: Arc::default(),
+    };
+    let node = MemberNode::new(addr, Some(MemberIdentity::from(&pki.identity(PEER))));
+    (factory.new_client(PEER, &node).await, closing, applied)
 }
 
 /// Run `call` until the peer holds its dial, bring it to its `end`, and tell
@@ -220,7 +235,8 @@ async fn snapshot_lets_go(before: Before, end: End) {
         Vote::new_committed(1, 1),
         snapshot,
         cancelled,
-        RPCOption::new(Duration::from_secs(1)),
+        // Long past the dial: the end under test comes first.
+        RPCOption::new(DIAL * 4),
     );
     let (answer, held) = ended(&rig.peer, &work, call, end, || match end {
         End::Shutdown => {
@@ -296,6 +312,160 @@ async fn a_cancelled_snapshot_asking_for_a_version_frees_its_pinned_store() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_snapshot_still_dialing_frees_its_pinned_store() {
     snapshot_lets_go(Before::Nothing, End::Dropped).await;
+}
+
+/// A peer that admits every snapshot and answers it with `0`, if anything.
+struct Answering(Option<RaftPayload>);
+
+type Answers = futures_util::stream::Iter<std::vec::IntoIter<Result<RaftPayload, tonic::Status>>>;
+
+fn not_asked<T>() -> Result<tonic::Response<T>, tonic::Status> {
+    Err(tonic::Status::unimplemented("only snapshots are answered"))
+}
+
+#[tonic::async_trait]
+impl RaftService for Answering {
+    async fn vote(
+        &self,
+        _: tonic::Request<RaftPayload>,
+    ) -> Result<tonic::Response<RaftPayload>, tonic::Status> {
+        not_asked()
+    }
+
+    async fn pre_vote(
+        &self,
+        _: tonic::Request<RaftPayload>,
+    ) -> Result<tonic::Response<RaftPayload>, tonic::Status> {
+        not_asked()
+    }
+
+    async fn append_entries(
+        &self,
+        _: tonic::Request<RaftPayload>,
+    ) -> Result<tonic::Response<RaftPayload>, tonic::Status> {
+        not_asked()
+    }
+
+    type StreamAppendStream = Answers;
+
+    async fn stream_append(
+        &self,
+        _: tonic::Request<tonic::Streaming<RaftPayload>>,
+    ) -> Result<tonic::Response<Answers>, tonic::Status> {
+        not_asked()
+    }
+
+    type SnapshotStream = Answers;
+
+    async fn snapshot(
+        &self,
+        _: tonic::Request<tonic::Streaming<RaftPayload>>,
+    ) -> Result<tonic::Response<Answers>, tonic::Status> {
+        let answers: Vec<_> = self.0.iter().cloned().map(Ok).collect();
+        Ok(tonic::Response::new(futures_util::stream::iter(answers)))
+    }
+
+    async fn transfer_leader(
+        &self,
+        _: tonic::Request<RaftPayload>,
+    ) -> Result<tonic::Response<RaftEmpty>, tonic::Status> {
+        not_asked()
+    }
+
+    async fn members(
+        &self,
+        _: tonic::Request<RaftPayload>,
+    ) -> Result<tonic::Response<RaftPayload>, tonic::Status> {
+        not_asked()
+    }
+}
+
+/// What a snapshot of the forming group comes to when its peer answers it
+/// with `answer`.
+async fn snapshot_answered(
+    answer: Option<RaftPayload>,
+) -> Result<openraft::raft::SnapshotResponse<C>, StreamingError<C>> {
+    let pki = TestPki::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr").to_string();
+    let bounds = PeerTimeouts::default();
+    let incoming = coordinode_wire::peer::incoming(
+        listener,
+        Some(&pki.context(PEER)),
+        coordinode_wire::peer::Accept {
+            clients: None,
+            handshake_timeout: bounds.handshake,
+            keepalive: bounds.keepalive,
+        },
+    )
+    .expect("listener TLS");
+    let server = tonic::transport::Server::builder()
+        .add_service(RaftServiceServer::new(Answering(answer)))
+        .serve_with_incoming(incoming);
+    let (mut network, _closing, _applied) = network_to(&pki, addr, Before::Nothing).await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = StorageEngine::open(&StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path(),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]))
+    .expect("open");
+    let snapshot = crate::storage::Snapshot {
+        meta: SnapshotMeta {
+            last_log_id: None,
+            last_membership: StoredMembership::default(),
+        },
+        snapshot: crate::snapshot::SnapshotData::Pinned {
+            transfer: engine.pin_store().expect("pin"),
+            _work: EngineWork::default().start(),
+        },
+    };
+    let sent = network.full_snapshot(
+        Vote::new_committed(1, 1),
+        snapshot,
+        std::future::pending(),
+        RPCOption::new(DIAL * 4),
+    );
+    tokio::select! {
+        served = server => unreachable!("the peer stopped serving: {served:?}"),
+        sent = sent => sent,
+    }
+}
+
+/// The forming group's answer to a snapshot, said to be of `group`.
+fn answer_of(group: u64) -> Option<RaftPayload> {
+    let vote = Vote::new_committed(1, 1);
+    let response = openraft::raft::SnapshotResponse::<C>::new(vote);
+    Some(RaftPayload {
+        data: rmp_serde::to_vec(&response).expect("encode"),
+        group,
+    })
+}
+
+/// An answer for another group is not taken for this group's: it would move
+/// the peer to a position it never reached here. Nor is an answer that ends
+/// without a message. The same answer for this group is taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_counts_only_when_its_own_group_answers() {
+    let own = crate::cluster::GroupId::FORMING.raw();
+    let taken = snapshot_answered(answer_of(own)).await.expect("taken");
+    assert_eq!(taken.vote, Vote::new_committed(1, 1));
+
+    for (answer, why) in [
+        (answer_of(own + 1), "answered for group"),
+        (None, "ended the transfer without an answer"),
+    ] {
+        let refused = snapshot_answered(answer).await;
+        assert!(
+            matches!(&refused, Err(StreamingError::Unreachable(e)) if e.to_string().contains(why)),
+            "{refused:?}"
+        );
+    }
 }
 
 /// A transport that read part of the requests and stopped, as under flow

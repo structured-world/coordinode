@@ -258,7 +258,8 @@ impl Default for Keepalive {
 pub struct PeerTimeouts {
     /// A dial: the TCP connection and the TLS handshake (5 s by default).
     pub connect: Duration,
-    /// One call to a peer (30 s by default).
+    /// One call to a peer (30 s by default). Of a call answered with a
+    /// stream it bounds the wait for the stream to open.
     pub call: Duration,
     /// The TLS handshake of an accepted connection (10 s by default).
     pub handshake: Duration,
@@ -439,6 +440,8 @@ async fn connect_tls(
 ) -> io::Result<Guarded<tokio_rustls::client::TlsStream<TcpStream>>> {
     let tcp = TcpStream::connect(authority).await?;
     session_options(&tcp, keepalive)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    bound_unacknowledged(&tcp)?;
     // The name selects the peer's inter-node profile on a port it shares
     // with clients; the identity check does not read it.
     let name = ServerName::try_from(PEER_SERVER_NAME)
@@ -921,6 +924,28 @@ pub fn session_options(tcp: &TcpStream, keepalive: Keepalive) -> io::Result<()> 
         .with_time(keepalive.idle)
         .with_interval(keepalive.interval);
     sock.set_tcp_keepalive(&probing)
+}
+
+/// Give a connection dialed to a peer up once what was sent on it stays
+/// unacknowledged for as long as keepalive takes to give an idle one up.
+/// Keepalive does not probe while data is under way, and the system's own
+/// limit on retransmission is some fifteen minutes; a call that waits on a
+/// peer without a deadline, as a snapshot does, would hold its pinned store
+/// that long after the peer vanished. A system bound that is sooner is kept.
+///
+/// Not for a client's connection: this bound also counts the time a peer that
+/// is there leaves its receive window shut, which a client reading a long
+/// result slowly may do.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn bound_unacknowledged(tcp: &TcpStream) -> io::Result<()> {
+    let sock = socket2::SockRef::from(tcp);
+    // The kernel caps all three; the sum is far within a Duration.
+    let silent = sock.tcp_keepalive_time()?
+        + sock.tcp_keepalive_interval()? * sock.tcp_keepalive_retries()?;
+    if sock.tcp_user_timeout()?.is_none_or(|bound| bound > silent) {
+        sock.set_tcp_user_timeout(Some(silent))?;
+    }
+    Ok(())
 }
 
 /// The connections arriving on `listener`, for `Server::serve_with_incoming`:

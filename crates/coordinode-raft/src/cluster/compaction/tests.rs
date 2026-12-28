@@ -182,7 +182,7 @@ async fn overtaken() -> Overtaken {
     let first = write(&leader, &ids, 1);
     let (vote, snapshot) = snapshot_for(&leader, &store).await;
     let turn = member.compaction.publication().turn().await;
-    turn.install(member.raft(), vote, snapshot)
+    turn.install(member.raft(), vote, snapshot, ())
         .await
         .expect("install the first");
     assert_eq!(cover(&member, first).await, Compacted::Through(first));
@@ -197,7 +197,7 @@ async fn overtaken() -> Overtaken {
 
     // Polled once, which hands it over, and dropped.
     let turn = member.compaction.publication().turn().await;
-    let mut installing = Box::pin(turn.install(member.raft(), vote, snapshot));
+    let mut installing = Box::pin(turn.install(member.raft(), vote, snapshot, ()));
     assert!(futures_util::poll!(installing.as_mut()).is_pending());
     drop(installing);
     drop(member.compaction.publication().turn().await);

@@ -39,15 +39,17 @@ impl Publication {
 impl PublicationTurn {
     /// Hand openraft the snapshot the leader sent. The turn lasts until
     /// openraft is done with it, though the caller stops waiting: it cannot
-    /// be taken back.
+    /// be taken back. `held` is let go then too.
     pub(super) async fn install(
         self,
         raft: &RaftInstance,
         vote: crate::storage::Vote,
         snapshot: crate::storage::Snapshot,
+        held: impl Send + 'static,
     ) -> Result<SnapshotResponse, String> {
         let raft = raft.clone();
         tokio::spawn(async move {
+            let _held = held;
             let _turn = self;
             raft.install_full_snapshot(vote, snapshot).await
         })
