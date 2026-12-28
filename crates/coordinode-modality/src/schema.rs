@@ -405,13 +405,32 @@ impl<'a> LocalSchemaStore<'a> {
 
     /// The identity `name` is bound to as `snapshot` reads it; when it has no
     /// live binding there, the one the store holds now (see
-    /// [`SchemaStore::label_id_txn`]); `None` when it has neither.
+    /// [`SchemaStore::label_id_txn`]); `None` when it has neither. For the
+    /// statements of a view, which may have bound the name after it.
     pub fn label_id_at(
         &self,
         snapshot: coordinode_storage::engine::StorageSnapshot,
         name: &str,
     ) -> StoreResult<Option<LabelId>> {
-        let at = self
+        match self.label_id_bound_at(snapshot, name)? {
+            Some(id) => Ok(Some(id)),
+            None => self.label_id(name),
+        }
+    }
+
+    /// The identity `name` is bound to as `snapshot` reads it, and `None` when
+    /// it has no live binding there, whatever it is bound to now: every read
+    /// of one snapshot gives the same.
+    ///
+    /// # Errors
+    ///
+    /// A storage or decode failure; the snapshot is no longer retained.
+    pub fn label_id_bound_at(
+        &self,
+        snapshot: coordinode_storage::engine::StorageSnapshot,
+        name: &str,
+    ) -> StoreResult<Option<LabelId>> {
+        let binding = self
             .engine
             .snapshot_get(
                 &snapshot,
@@ -419,12 +438,8 @@ impl<'a> LocalSchemaStore<'a> {
                 &encode_label_current_revision_key(name),
             )?
             .map(|bytes| decode_binding(name, &bytes))
-            .transpose()?
-            .and_then(|b| b.live_id());
-        match at {
-            Some(id) => Ok(Some(id)),
-            None => self.label_id(name),
-        }
+            .transpose()?;
+        Ok(binding.and_then(|b| b.live_id()))
     }
 
     /// Label `id` as `snapshot` reads the catalog: the name it was allocated

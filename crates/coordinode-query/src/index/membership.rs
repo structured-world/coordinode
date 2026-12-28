@@ -107,6 +107,10 @@ pub fn label_carriers_of(
 /// every identity the catalog ever allocated. `cache` judges each under its
 /// interpretation and reads the same snapshot.
 ///
+/// A label `snapshot` holds no binding of has no carriers, though it is bound
+/// by now: the interpretations of one snapshot, read one after the other,
+/// differ only by a change published in it.
+///
 /// # Errors
 ///
 /// As [`label_carriers`].
@@ -116,11 +120,12 @@ pub fn implied_carriers_at(
     label: &str,
     cache: &mut CatalogMembership<'_>,
 ) -> Result<Option<LabelCarriers>, StoreError> {
-    let Some(label) = cache.label_id(label)? else {
+    let store = LocalSchemaStore::new(engine);
+    let Some(label) = store.label_id_bound_at(snapshot, label)? else {
         return Ok(None);
     };
     let mut implying = Vec::new();
-    for id in LocalSchemaStore::new(engine).implying_types_at(snapshot, &[label])? {
+    for id in store.implying_types_at(snapshot, &[label])? {
         // One reached only through a candidate the view does not put in
         // force, or through one that drops the implication, does not count.
         if id != label && cache.of_stored(&[id])?.contains(label) {
