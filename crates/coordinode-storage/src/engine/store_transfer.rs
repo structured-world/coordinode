@@ -9,10 +9,9 @@
 //! store, and the files stay unchanged until the transfer drops.
 //!
 //! [`receive_store`] reads such a stream into a directory, rebuilds each tree
-//! there from its files and its memtable contents, and leaves a directory that
-//! opens with [`StorageEngine::open_checkpoint`](crate::engine::core::StorageEngine::open_checkpoint).
-//! Installing it into a live
-//! store is the receiver's business; the engine's own install reads it as rows.
+//! there from its files and its memtable contents, and leaves a store that
+//! is read with [`ReceivedStore::read`]. Installing it into a live store is the
+//! receiver's business; the engine's own install reads it as rows.
 //!
 //! The stream, all integers little-endian:
 //!
@@ -43,7 +42,8 @@ use std::path::{Path, PathBuf};
 use lsm_tree::{AbstractTree, PinnedEntry, PinnedFile, PinnedRangeTombstone, PinnedVersion};
 use xxhash_rust::xxh3::Xxh3;
 
-use crate::engine::core::{Deployment, RaftApplyState, RaftPosition};
+use crate::engine::config::StorageConfig;
+use crate::engine::core::{ColumnarTable, Deployment, RaftApplyState, RaftPosition, StorageEngine};
 use crate::engine::coverage::{Domain, TreeCoverage};
 use crate::engine::partition::Partition;
 use crate::engine::scope::{NAMESPACES_DIR, NamespaceId, Scope, TreeId};
@@ -771,21 +771,9 @@ impl Deployment {
             lsm_tree::SequenceNumberCounter::default(),
         );
         let config = match &tree.name {
-            TreeName::Partition(tree) => {
-                use crate::engine::config::{
-                    Durability, EndpointConfig, Media, StorageConfig, Tier,
-                };
-                StorageConfig::with_endpoints(vec![EndpointConfig::new(
-                    "default",
-                    root,
-                    Media::Hdd,
-                    Durability::Durable,
-                    Tier::Warm,
-                )])
-                .relocated()
+            TreeName::Partition(tree) => StorageConfig::single_directory(root)
                 .with_fs(std::sync::Arc::clone(self.tree_fs()))
-                .to_tree_config(*tree, seqno)
-            }
+                .to_tree_config(*tree, seqno),
             TreeName::Table(..) => {
                 lsm_tree::Config::new_with_generators(&dir, seqno.clone(), seqno)
                     .with_shared_fs(std::sync::Arc::clone(self.tree_fs()))
@@ -847,12 +835,14 @@ impl Deployment {
     }
 }
 
-/// A store received with [`receive_store`]: a directory that opens with
-/// [`StorageEngine::open_checkpoint`](crate::engine::core::StorageEngine::open_checkpoint),
-/// removed when this drops.
+/// A store received with [`receive_store`]: a directory read through
+/// [`Self::read`], removed when this drops.
 #[derive(Debug)]
 pub struct ReceivedStore {
     dir: PathBuf,
+    /// How its trees are built and opened. Boxed: the store is moved about
+    /// by value, the configuration read twice.
+    config: Box<StorageConfig>,
     inventory: Option<Vec<u8>>,
     positions: Vec<(TreeId, RaftPosition)>,
     /// The bytes installing each partition's tree is taken to write at most:
@@ -891,7 +881,7 @@ impl ReceivedStore {
         if self.measured {
             return Ok(());
         }
-        let source = Deployment::open_checkpoint(&self.dir)?;
+        let source = Deployment::open_read_base(&self.config)?;
         for (tree, size) in &mut self.sizes {
             let engine = match tree.scope {
                 Scope::System => source.member_engine(),
@@ -903,10 +893,24 @@ impl ReceivedStore {
         Ok(())
     }
 
-    /// The directory holding the received trees.
-    #[must_use]
-    pub fn dir(&self) -> &Path {
-        &self.dir
+    /// Open the received trees to read what an install takes from them.
+    ///
+    /// The store itself is never handed out: its files are not synced, so a
+    /// checkpoint taken of it, or a file linked out of it, would be kept
+    /// without ever having been made durable.
+    ///
+    /// Blocks; call it off the async runtime.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Deployment::open`].
+    pub fn read(&self) -> StorageResult<ReceivedRows<'_>> {
+        let deployment = Deployment::open_read_base(&self.config)?;
+        Ok(ReceivedRows {
+            records: deployment.member_engine(),
+            deployment,
+            store: core::marker::PhantomData,
+        })
     }
 
     /// The sender's inventory of the index copies the store carries; `None`
@@ -929,6 +933,110 @@ impl Drop for ReceivedStore {
     }
 }
 
+/// What an install reads of a [`ReceivedStore`], which it keeps from being
+/// removed meanwhile.
+pub struct ReceivedRows<'a> {
+    /// Reads the deployment's records, which no namespace holds.
+    records: StorageEngine,
+    deployment: std::sync::Arc<Deployment>,
+    store: core::marker::PhantomData<&'a ReceivedStore>,
+}
+
+impl ReceivedRows<'_> {
+    /// The live namespaces of the received catalog.
+    ///
+    /// # Errors
+    ///
+    /// The catalog cannot be read.
+    pub fn live_namespaces(&self) -> StorageResult<Vec<(NamespaceId, String)>> {
+        self.deployment.live_namespaces()
+    }
+
+    /// The deployment the received history belongs to, if it names one.
+    ///
+    /// # Errors
+    ///
+    /// The record cannot be read.
+    pub fn history_domain(&self) -> StorageResult<Option<coordinode_core::group::DeploymentId>> {
+        crate::engine::metadata::bound_deployment(&self.deployment)
+    }
+
+    /// The replicated rows of one of the deployment's own partitions.
+    ///
+    /// # Errors
+    ///
+    /// The rows cannot be read.
+    pub fn records(&self, partition: Partition) -> StorageResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.records.replicated_rows(partition)
+    }
+
+    /// The rows of `namespace`.
+    ///
+    /// # Errors
+    ///
+    /// The namespace is not one of the received store.
+    pub fn namespace(&self, namespace: NamespaceId) -> StorageResult<ReceivedNamespace<'_>> {
+        Ok(ReceivedNamespace {
+            engine: self.deployment.engine(namespace)?,
+            rows: core::marker::PhantomData,
+        })
+    }
+}
+
+/// One namespace of a [`ReceivedRows`].
+pub struct ReceivedNamespace<'a> {
+    engine: StorageEngine,
+    rows: core::marker::PhantomData<&'a ()>,
+}
+
+impl ReceivedNamespace<'_> {
+    /// Which namespace this is.
+    #[must_use]
+    pub fn id(&self) -> NamespaceId {
+        self.engine.namespace()
+    }
+
+    /// The replicated rows of `partition`, values as they are stored.
+    ///
+    /// # Errors
+    ///
+    /// The rows cannot be read.
+    pub fn rows(&self, partition: Partition) -> StorageResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.engine.replicated_rows(partition)
+    }
+
+    /// The records of the namespace's schema, as a reader of the store sees
+    /// them: without what the engine stores beside a value, which
+    /// [`Self::rows`] keeps.
+    ///
+    /// # Errors
+    ///
+    /// The schema cannot be read.
+    pub fn schema(&self) -> StorageResult<Vec<(Vec<u8>, bytes::Bytes)>> {
+        self.engine
+            .snapshot_prefix_scan(&self.engine.snapshot(), Partition::Schema, &[])
+    }
+
+    /// Whether the namespace holds versions of nodes since replaced.
+    ///
+    /// # Errors
+    ///
+    /// The history cannot be read.
+    pub fn holds_history(&self) -> StorageResult<bool> {
+        let mut history = self.engine.prefix_scan(Partition::NodeHistory, &[])?;
+        Ok(history.next().is_some())
+    }
+
+    /// The `STORAGE COLUMNAR` tables with their rows.
+    ///
+    /// # Errors
+    ///
+    /// A table cannot be read.
+    pub fn columnar_tables(&self) -> StorageResult<Vec<ColumnarTable>> {
+        self.engine.columnar_tables_at(self.engine.snapshot())
+    }
+}
+
 /// One tree read from the stream, its files already in place.
 struct ReceivedTree {
     name: TreeName,
@@ -943,18 +1051,40 @@ struct ReceivedTree {
 /// Read a [`StoreTransfer`] stream from `reader` into `dir`, which must not
 /// exist, and rebuild every tree it carries there. The stream's checksum is
 /// verified before any tree is rebuilt, and the reader must end right after
-/// it. A failure removes `dir`.
+/// it. A failure removes `dir`. Nothing in `dir` is synced: it is a source to
+/// read while the receiver lives, never a store to keep.
+///
+/// `given_up` is asked before each tree is rebuilt: nobody waits for the
+/// store any more once it says so. While the stream is read it is the reader
+/// that ends the receive, by an error.
 ///
 /// Blocks; call it off the async runtime.
 ///
 /// # Errors
 ///
 /// `dir` exists or cannot be written, the stream is malformed, truncated or
-/// fails its checksum, or a tree cannot be rebuilt from it.
-pub fn receive_store(reader: &mut impl Read, dir: &Path) -> StorageResult<ReceivedStore> {
+/// fails its checksum, a tree cannot be rebuilt from it, or the receive was
+/// given up.
+pub fn receive_store(
+    reader: &mut impl Read,
+    dir: &Path,
+    given_up: impl Fn() -> bool,
+) -> StorageResult<ReceivedStore> {
+    let fs = crate::engine::core::default_filesystem();
+    receive_store_on(fs, reader, dir, given_up)
+}
+
+/// [`receive_store`], the trees built and opened on `fs`.
+fn receive_store_on(
+    fs: std::sync::Arc<dyn lsm_tree::fs::Fs>,
+    reader: &mut impl Read,
+    dir: &Path,
+    given_up: impl Fn() -> bool,
+) -> StorageResult<ReceivedStore> {
     crate::engine::core::claim_checkpoint_dir(dir)?;
     let mut received = ReceivedStore {
         dir: dir.to_path_buf(),
+        config: Box::new(Deployment::read_base_config(dir).with_fs(fs)),
         inventory: None,
         positions: Vec::new(),
         sizes: Vec::new(),
@@ -985,6 +1115,11 @@ pub fn receive_store(reader: &mut impl Read, dir: &Path) -> StorageResult<Receiv
     }
 
     for tree in trees {
+        if given_up() {
+            return Err(StorageError::Io(
+                "the receive of a store was given up".into(),
+            ));
+        }
         if let (TreeName::Partition(id), Some(position)) = (&tree.name, &tree.position) {
             received.positions.push((*id, position.clone()));
         }
@@ -993,7 +1128,7 @@ pub fn receive_store(reader: &mut impl Read, dir: &Path) -> StorageResult<Receiv
             // Bounded by the bytes on this disk: no overflow.
             TreeName::Table(..) => received.tables += tree.bytes,
         }
-        restore_tree(dir, tree)?;
+        restore_tree(&received.config, tree)?;
     }
     // A received store is measured by the engine that opens it; the transfer
     // writes beside the member's store unheld by its footprint. What a peer
@@ -1106,31 +1241,28 @@ fn read_entries(reader: &mut impl Read) -> StorageResult<(Vec<PinnedEntry>, u64)
     Ok((entries, bytes))
 }
 
-/// Rebuild `tree` in its folder under `root`, configured as the engine opens
-/// that tree.
-fn restore_tree(root: &Path, tree: ReceivedTree) -> StorageResult<()> {
+/// Rebuild `tree` in its folder of the store `store` configures, as the
+/// engine opens that tree.
+fn restore_tree(store: &StorageConfig, tree: ReceivedTree) -> StorageResult<()> {
     let seqno =
         lsm_tree::SharedSequenceNumberGenerator::from(lsm_tree::SequenceNumberCounter::default());
     let config = match &tree.name {
-        TreeName::Partition(id) => {
-            use crate::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
-            StorageConfig::with_endpoints(vec![EndpointConfig::new(
-                "default",
-                root,
-                Media::Hdd,
-                Durability::Durable,
-                Tier::Warm,
-            )])
-            .relocated()
-            .to_tree_config(*id, seqno)
-        }
+        TreeName::Partition(id) => store.to_tree_config(*id, seqno),
         // A columnar table's memtable contents land as row tables beside its
         // columnar ones; its projected scan reads both.
         TreeName::Table(..) => {
-            lsm_tree::Config::new_with_generators(tree.name.dir(root), seqno.clone(), seqno)
+            let dir = tree.name.dir(store.data_dir());
+            let config = lsm_tree::Config::new_with_generators(dir, seqno.clone(), seqno);
+            match &store.fs {
+                Some(fs) => config.with_shared_fs(std::sync::Arc::clone(fs)),
+                None => config,
+            }
         }
     };
+    // Each tree is closed again at once: it needs no empty table files made
+    // ahead of tables it never writes.
     config
+        .table_file_pool(0)
         .restore_pinned(&tree.layout, tree.entries, tree.tombstones)
         .map_err(|e| StorageError::Io(format!("rebuild {}: {e}", tree.name.encode())))?;
     Ok(())
@@ -1171,8 +1303,7 @@ fn read_whole(file: &PinnedFile, path: &Path) -> StorageResult<Vec<u8>> {
 }
 
 /// Write a new file at `path` from `reader`: exactly `len` bytes, or all of
-/// it when `len` is `None`. Not synced: the rebuild syncs every file before
-/// its tree's manifest names it.
+/// it when `len` is `None`. Not synced, as nothing of a received store is.
 fn write_new(path: &Path, reader: &mut impl Read, len: Option<u64>) -> StorageResult<()> {
     let io = |e: io::Error| StorageError::Io(format!("write {path:?}: {e}"));
     let mut file = std::fs::File::create_new(path).map_err(io)?;

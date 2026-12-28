@@ -1650,9 +1650,10 @@ pub(crate) fn replace_with_received(
     finish: impl FnOnce(&Deployment),
 ) -> io::Result<()> {
     let storage = |what: &str, e: coordinode_storage::error::StorageError| install_error(what, &e);
-    let source_deployment = Deployment::open_checkpoint(received.dir())
+    let source = received
+        .read()
         .map_err(|e| storage("open the received snapshot", e))?;
-    let namespaces = source_deployment
+    let namespaces = source
         .live_namespaces()
         .map_err(|e| storage("read the snapshot's catalog", e))?;
     // The namespace this member serves: the one its engine is bound to, or,
@@ -1674,29 +1675,28 @@ pub(crate) fn replace_with_received(
     };
     let mut sources = Vec::with_capacity(namespaces.len());
     for (id, name) in &namespaces {
-        let source = source_deployment
-            .engine(*id)
+        let namespace = source
+            .namespace(*id)
             .map_err(|e| storage("open a namespace of the snapshot", e))?;
-        let schema: Vec<(Vec<u8>, Vec<u8>)> = source
-            .snapshot_prefix_scan(&source.snapshot(), Partition::Schema, &[])
+        let schema: Vec<(Vec<u8>, Vec<u8>)> = namespace
+            .schema()
             .map_err(|e| storage(&format!("read the schema of namespace {name}"), e))?
             .into_iter()
             .map(|(key, value)| (key, value.to_vec()))
             .collect();
         verify_field_dictionary(&schema)?;
-        sources.push(source);
+        sources.push(namespace);
     }
     // The received store is the source's whole copy, its own binding
     // included: its history's domain is that binding.
-    let source_domain = coordinode_storage::engine::metadata::bound_deployment(&source_deployment)
+    let source_domain = source
+        .history_domain()
         .map_err(|e| storage("read the snapshot's history domain", e))?;
     let mut carries_history = false;
-    for source in &sources {
-        carries_history |= source
-            .prefix_scan(Partition::NodeHistory, &[])
-            .map_err(|e| storage("read the snapshot's history", e))?
-            .next()
-            .is_some();
+    for namespace in &sources {
+        carries_history |= namespace
+            .holds_history()
+            .map_err(|e| storage("read the snapshot's history", e))?;
     }
     let adopt = check_history_domain(engine, source_domain, carries_history)?;
     let deployment = engine.deployment();
@@ -1729,12 +1729,11 @@ pub(crate) fn replace_with_received(
         let records: Vec<Partition> = snapshot_partitions()
             .filter(|part| part.is_deployment())
             .collect();
-        let source_records = source_deployment.member_engine();
         engine
             .install_raft_image(
                 &records,
                 |partition| {
-                    let rows = source_records.replicated_rows(partition)?;
+                    let rows = source.records(partition)?;
                     total_written += rows.len();
                     Ok(rows)
                 },
@@ -1754,12 +1753,12 @@ pub(crate) fn replace_with_received(
             .collect();
         for source in &sources {
             let target = deployment
-                .engine(source.namespace())
+                .engine(source.id())
                 .map_err(|e| storage("open a namespace of the install", e))?;
             // The sender's inventory names the copies of the index of the
             // namespace this member serves; another namespace's copies stay
             // unknown here, so each is checked before it serves.
-            let inventory = if Some(source.namespace()) == serves {
+            let inventory = if Some(source.id()) == serves {
                 received.index_inventory()
             } else {
                 None
@@ -1768,7 +1767,7 @@ pub(crate) fn replace_with_received(
                 .install_raft_image(
                     &partitions,
                     |partition| {
-                        let rows = source.replicated_rows(partition)?;
+                        let rows = source.rows(partition)?;
                         total_written += rows.len();
                         Ok(rows)
                     },
@@ -1779,7 +1778,7 @@ pub(crate) fn replace_with_received(
                 )
                 .map_err(|e| storage("install the snapshot's partitions", e))?;
             let source_tables = source
-                .columnar_tables_at(source.snapshot())
+                .columnar_tables()
                 .map_err(|e| storage("read the snapshot's columnar tables", e))?;
             tables += install_tables(&target, Some(source_tables))?;
         }

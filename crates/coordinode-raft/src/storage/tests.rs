@@ -83,9 +83,18 @@ fn sent(snapshot: Snapshot) -> (SnapshotMeta, Vec<u8>) {
 fn received(engine: &StorageEngine, bytes: &[u8]) -> SnapshotData {
     let dir = crate::snapshot::receive_target(&crate::snapshot::snapshot_dir(engine));
     SnapshotData::Received(
-        coordinode_storage::engine::store_transfer::receive_store(&mut &bytes[..], &dir)
+        coordinode_storage::engine::store_transfer::receive_store(&mut &bytes[..], &dir, || false)
             .expect("receive the snapshot"),
     )
+}
+
+/// The directories of the stores `engine`'s member holds received.
+fn received_dirs(engine: &StorageEngine) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(crate::snapshot::snapshot_dir(engine))
+        .expect("the snapshot directory")
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| path.extension().is_some_and(|kind| kind == "recv"))
+        .collect()
 }
 
 // -- AppendNotifier --
@@ -3051,14 +3060,10 @@ async fn an_installed_store_answers_for_the_types_implying_a_label() {
         let mut fsm = CoordinodeStateMachine::new(Arc::clone(&follower)).expect("open follower");
         let snapshot = received(&follower, &bytes);
         if !recorded {
-            let store = match &snapshot {
-                SnapshotData::Received(store) => Some(store),
-                _ => None,
-            }
-            .expect("received above");
+            let store = received_dirs(&follower).pop().expect("received above");
             // As the release that wrote no such record marked its store.
             coordinode_storage::format::write_marker(
-                store.dir(),
+                &store,
                 coordinode_core::version::engine_format_version(),
                 coordinode_storage::format::MarkerLayout::Timeline,
                 follower.footprints(),

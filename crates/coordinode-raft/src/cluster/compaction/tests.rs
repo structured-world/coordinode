@@ -118,9 +118,12 @@ async fn snapshot_for(leader: &RaftNode, engine: &StorageEngine) -> (Vote, Snaps
     let mut bytes = Vec::new();
     transfer.read_to_end(&mut bytes).expect("stream the store");
     let target = crate::snapshot::receive_target(&crate::snapshot::snapshot_dir(engine));
-    let store =
-        coordinode_storage::engine::store_transfer::receive_store(&mut bytes.as_slice(), &target)
-            .expect("receive the store");
+    let store = coordinode_storage::engine::store_transfer::receive_store(
+        &mut bytes.as_slice(),
+        &target,
+        || false,
+    )
+    .expect("receive the store");
     let received = Snapshot {
         meta: snapshot.meta,
         snapshot: SnapshotData::Received(store),

@@ -889,7 +889,9 @@ impl RaftService for RaftGrpcHandler {
         let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
         let receiving = tokio::task::spawn_blocking(move || {
             let mut reader = crate::snapshot::ChunkReader::new(chunk_rx);
-            coordinode_storage::engine::store_transfer::receive_store(&mut reader, &target)
+            coordinode_storage::engine::store_transfer::receive_store(&mut reader, &target, || {
+                false
+            })
         });
         let mut received_bytes = 0u64;
         let mut chunk_count = 0usize;

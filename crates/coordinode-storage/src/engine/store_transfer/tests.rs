@@ -70,6 +70,84 @@ fn populated(engine: &StorageEngine) {
         .expect("merge");
 }
 
+/// The trees a transfer of `source` carries.
+fn trees_sent(sent: &[u8]) -> u32 {
+    let at = MAGIC.len() + 1;
+    u32::from_le_bytes(sent[at..at + 4].try_into().expect("four bytes"))
+}
+
+/// A received store is a source to read, removed with its receiver and
+/// cleared at the next open after a crash: building it, reading it and
+/// closing it wait for no sync, however many of its trees are empty. Each
+/// tree synced on its own made a receive cost dozens of waits for the disk
+/// before the install, which is what a member's durability rests on, began.
+/// What the trees ask of their file system is counted; the few files written
+/// past it (the marker, the files of the stream) are not.
+#[test]
+fn a_received_store_waits_for_no_sync() {
+    use lsm_tree::fs::{CountingFs, StdFs};
+
+    for filled in [false, true] {
+        let source_dir = tempfile::tempdir().expect("tempdir");
+        let source = open(source_dir.path());
+        if filled {
+            populated(&source);
+        }
+        let expected = rows(&source);
+        let sent = stream(&mut source.pin_store().expect("pin"));
+
+        let disk = std::sync::Arc::new(CountingFs::new(std::sync::Arc::new(StdFs)));
+        let target = tempfile::tempdir().expect("tempdir");
+        let dir = target.path().join("received");
+        let fs = std::sync::Arc::clone(&disk) as std::sync::Arc<dyn lsm_tree::fs::Fs>;
+        let received = receive_store_on(fs, &mut sent.as_slice(), &dir, || false).expect("receive");
+        let built = disk.stats().snapshot();
+        assert!(built.files().bytes > 0, "the trees are written through it");
+
+        let copy = received.read().expect("open the received store");
+        assert_eq!(rows(&copy.records), expected);
+        drop(copy);
+        let read = disk.stats().snapshot();
+        assert_eq!(
+            (built.syncs(), read.syncs()),
+            (0, 0),
+            "syncs to build, then with a read and a close, of {} trees (filled: {filled})",
+            trees_sent(&sent)
+        );
+    }
+}
+
+/// A checkpoint is a base kept past a crash: it is synced, whatever a
+/// received copy goes without.
+#[test]
+fn a_checkpoint_is_synced() {
+    use lsm_tree::fs::{CountingFs, StdFs};
+
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let disk = std::sync::Arc::new(CountingFs::new(std::sync::Arc::new(StdFs)));
+    let fs = std::sync::Arc::clone(&disk) as std::sync::Arc<dyn lsm_tree::fs::Fs>;
+    let source =
+        StorageEngine::open(&StorageConfig::single_directory(source_dir.path()).with_fs(fs))
+            .expect("open");
+    populated(&source);
+    let before = disk.stats().snapshot();
+    let target = tempfile::tempdir().expect("tempdir");
+    source
+        .create_checkpoint(&target.path().join("base"))
+        .expect("checkpoint");
+    let written = disk
+        .stats()
+        .snapshot()
+        .since(&before)
+        .expect("one set of counters");
+    let trees = Partition::all().len() as u64;
+    assert!(
+        written.directory.syncs >= trees,
+        "a sync of each tree's folder at least, got {}",
+        written.directory.syncs
+    );
+}
+
 /// The received store reads as the source did at the pin, partition by
 /// partition, whether a row came from a pinned file or a pinned memtable, and
 /// the stream is exactly as long as it said.
@@ -86,10 +164,31 @@ fn a_received_store_reads_as_the_source_at_the_pin() {
 
     let target = tempfile::tempdir().expect("tempdir");
     let dir = target.path().join("received");
-    let received = receive_store(&mut bytes.as_slice(), &dir).expect("receive");
+    let received = receive_store(&mut bytes.as_slice(), &dir, || false).expect("receive");
     assert!(received.positions().is_empty());
-    let copy = StorageEngine::open_checkpoint(received.dir()).expect("open the received store");
-    assert_eq!(rows(&copy), expected);
+    let copy = received.read().expect("open the received store");
+    assert_eq!(rows(&copy.records), expected);
+    // What an install reads says the same.
+    let own = source.namespace();
+    let live = copy.live_namespaces().expect("namespaces");
+    assert_eq!(live.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [own]);
+    let namespace = copy.namespace(own).expect("the namespace");
+    assert_eq!(namespace.id(), own);
+    assert!(!namespace.holds_history().expect("history"));
+    for (partition, rows) in &expected {
+        let read = if partition.is_deployment() {
+            copy.records(*partition)
+        } else {
+            namespace.rows(*partition)
+        };
+        assert_eq!(&read.expect("rows"), rows, "{partition:?}");
+    }
+    let absent = NamespaceId::from_raw(own.as_raw() + 1);
+    assert!(
+        copy.namespace(absent).is_err(),
+        "a namespace nobody received"
+    );
+    drop(namespace);
     drop(copy);
     drop(received);
     assert!(!dir.exists(), "the received store goes when dropped");
@@ -119,7 +218,7 @@ fn a_received_store_measures_the_rows_an_install_writes() {
     let sent = stream(&mut source.pin_store().expect("pin"));
     let target = tempfile::tempdir().expect("tempdir");
     let dir = target.path().join("received");
-    let mut received = receive_store(&mut sent.as_slice(), &dir).expect("receive");
+    let mut received = receive_store(&mut sent.as_slice(), &dir, || false).expect("receive");
     let before = received.sizes().to_vec();
     received.measure_rows().expect("measure");
     let node = source.tree_id(Partition::Node);
@@ -185,13 +284,13 @@ fn a_columnar_table_travels_with_rows_still_in_its_memtable() {
     let bytes = stream(&mut transfer);
 
     let target = tempfile::tempdir().expect("tempdir");
-    let received =
-        receive_store(&mut bytes.as_slice(), &target.path().join("received")).expect("receive");
-    let copy = StorageEngine::open_checkpoint(received.dir()).expect("open the received store");
-    assert_eq!(
-        copy.columnar_scan("Trade", u64::MAX).expect("scan"),
-        expected
-    );
+    let dir = target.path().join("received");
+    let received = receive_store(&mut bytes.as_slice(), &dir, || false).expect("receive");
+    let copy = received.read().expect("open the received store");
+    let namespace = copy.namespace(source.namespace()).expect("the namespace");
+    let tables = namespace.columnar_tables().expect("tables");
+    let rows: Vec<_> = tables.into_iter().map(|(_, rows)| rows).collect();
+    assert_eq!(rows, [expected]);
 }
 
 /// A pin keeps what it pinned: writes and compactions after it change the
@@ -219,9 +318,37 @@ fn a_transfer_holds_the_store_as_it_was_pinned() {
 
     let bytes = stream(&mut transfer);
     let target = tempfile::tempdir().expect("tempdir");
-    let received = receive_store(&mut bytes.as_slice(), &target.path().join("r")).expect("receive");
-    let copy = StorageEngine::open_checkpoint(received.dir()).expect("open");
-    assert_eq!(rows(&copy), expected);
+    let dir = target.path().join("r");
+    let received = receive_store(&mut bytes.as_slice(), &dir, || false).expect("receive");
+    let copy = received.read().expect("open");
+    assert_eq!(rows(&copy.records), expected);
+}
+
+/// A receive nobody waits for any more stops at the next tree and removes
+/// what it wrote, though its stream arrived whole. Bug prevented: it went on
+/// rebuilding every tree beside the attempt that had taken its place.
+#[test]
+fn a_receive_given_up_stops_at_the_next_tree() {
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let source = open(source_dir.path());
+    populated(&source);
+    let bytes = stream(&mut source.pin_store().expect("pin"));
+    let target = tempfile::tempdir().expect("tempdir");
+    let dir = target.path().join("received");
+
+    let asked = core::cell::Cell::new(0u32);
+    let err = receive_store(&mut bytes.as_slice(), &dir, || {
+        asked.set(asked.get() + 1);
+        asked.get() == 3
+    })
+    .expect_err("given up");
+    assert!(
+        matches!(&err, StorageError::Io(m) if m.contains("given up")),
+        "{err}"
+    );
+    assert_eq!(asked.get(), 3, "no tree is begun after");
+    assert!(trees_sent(&bytes) > 3, "trees were left to rebuild");
+    assert!(!dir.exists(), "what was written is removed");
 }
 
 /// A stream damaged in transit installs nothing: a flipped byte fails the
@@ -245,7 +372,7 @@ fn a_damaged_stream_is_refused_and_leaves_nothing() {
 
     for (name, damaged) in [("flipped", flipped), ("cut", cut), ("trailing", trailing)] {
         let dir = target.path().join(name);
-        let err = receive_store(&mut damaged.as_slice(), &dir).expect_err(name);
+        let err = receive_store(&mut damaged.as_slice(), &dir, || false).expect_err(name);
         assert!(
             matches!(err, StorageError::Serialization(_)),
             "{name}: {err}"
@@ -298,7 +425,8 @@ fn a_stream_naming_bare_partitions_is_refused_before_anything_lands() {
     stream.extend_from_slice(b"node");
     let root = tempfile::tempdir().expect("tempdir");
     let dir = root.path().join("received");
-    let err = receive_store(&mut stream.as_slice(), &dir).expect_err("a bare partition name");
+    let err =
+        receive_store(&mut stream.as_slice(), &dir, || false).expect_err("a bare partition name");
     assert!(
         matches!(&err, StorageError::Serialization(m) if m.contains("tree name")),
         "{err}"

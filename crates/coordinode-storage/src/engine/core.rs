@@ -3937,15 +3937,25 @@ impl Deployment {
     ///
     /// The errors of [`Self::open`].
     pub fn open_checkpoint(checkpoint_dir: &Path) -> StorageResult<Arc<Self>> {
-        let mut config = StorageConfig::single_directory(checkpoint_dir);
-        // A repair base is read, never maintained: no compaction rewrites
-        // it, and it serves every snapshot it physically holds. Its seqnos
-        // are the clock that wrote them, so it opens on a clock, as every
-        // open of a directory must.
+        Self::open_read_base(&Self::read_base_config(checkpoint_dir))
+    }
+
+    /// The configuration of a store in `dir` that is read, never maintained:
+    /// no compaction rewrites it, and it serves every snapshot it physically
+    /// holds.
+    pub(crate) fn read_base_config(dir: &Path) -> StorageConfig {
+        let mut config = StorageConfig::single_directory(dir);
         config.compaction_workers = 0;
         config.retention_window_secs = u64::MAX;
+        config
+    }
+
+    /// Open a store by its [`Self::read_base_config`]. Its seqnos are the
+    /// clock that wrote them, so it opens on a clock, as every open of a
+    /// directory must.
+    pub(crate) fn open_read_base(config: &StorageConfig) -> StorageResult<Arc<Self>> {
         let oracle = Arc::new(coordinode_core::txn::timestamp::TimestampOracle::new());
-        Self::open_with_oracle(&config, oracle)
+        Self::open_with_oracle(config, oracle)
     }
 }
 
@@ -12253,7 +12263,7 @@ fn republish(turn: &mut namespace_gates::Turn<'_>, set: Arc<SetTrees>) {
 /// io_uring ring for all of them in a Linux build with the `io-uring`
 /// feature, where the running kernel offers it (it does not before 5.6, or
 /// where it is restricted), the plain one otherwise.
-fn default_filesystem() -> Arc<dyn lsm_tree::fs::Fs> {
+pub(crate) fn default_filesystem() -> Arc<dyn lsm_tree::fs::Fs> {
     #[cfg(all(target_os = "linux", feature = "io-uring"))]
     match lsm_tree::fs::IoUringFs::new() {
         Ok(fs) => return Arc::new(fs),
