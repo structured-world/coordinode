@@ -8,10 +8,17 @@ inputs:
   free-gb:
     description: The free space the job needs, in GB
     default: "60"
+outputs:
+  removed:
+    description: >-
+      "true" when they were removed, long enough for the run to have failed
+      meanwhile
+    value: ${{ steps.room.outputs.removed }}
 runs:
   using: composite
   steps:
-    - shell: bash
+    - id: room
+      shell: bash
       env:
         NEEDED: ${{ inputs.free-gb }}
       run: |
@@ -21,4 +28,5 @@ runs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           sudo docker image prune --all --force > /dev/null
           df -h "$GITHUB_WORKSPACE"
+          echo "removed=true" >> "$GITHUB_OUTPUT"
         fi

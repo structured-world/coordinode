@@ -142,6 +142,10 @@ jobs:
           submodules: recursive
       - uses: ./.github/actions/stop-after-failure
       - uses: ./.github/actions/make-room
+        id: room
+      # Again after the minutes making room takes: the run may have failed.
+      - uses: ./.github/actions/stop-after-failure
+        if: steps.room.outputs.removed == 'true'
       - uses: dtolnay/rust-toolchain@stable
         with:
           # The coverage run reads its profiles with llvm-profdata and llvm-cov.
@@ -262,6 +266,10 @@ jobs:
           submodules: recursive
       - uses: ./.github/actions/stop-after-failure
       - uses: ./.github/actions/make-room
+        id: room
+      # See the `test` job.
+      - uses: ./.github/actions/stop-after-failure
+        if: steps.room.outputs.removed == 'true'
       - uses: dtolnay/rust-toolchain@stable
       - name: Install protobuf compiler and mold
         run: |
