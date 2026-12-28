@@ -749,9 +749,9 @@ fn stand_by_carriers(
         return Ok(true);
     };
     store.build_on_definition_txn(txn, lookup.id, version)?;
-    let proposed = membership
-        .label_id(label)?
-        .and_then(|label| lookup.proposed_operation(label));
+    let proposed = now
+        .as_ref()
+        .and_then(|carriers| lookup.proposed_operation(carriers.label));
     if let Some(operation) = proposed
         && let Some((record, version)) = store.load_certification(operation)?
         && !record.state.is_terminal()

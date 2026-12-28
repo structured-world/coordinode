@@ -120,19 +120,33 @@ pub fn implied_carriers_at(
     label: &str,
     cache: &mut CatalogMembership<'_>,
 ) -> Result<Option<LabelCarriers>, StoreError> {
-    let store = LocalSchemaStore::new(engine);
-    let Some(label) = store.label_id_bound_at(snapshot, label)? else {
+    let Some(label) = LocalSchemaStore::new(engine).label_id_bound_at(snapshot, label)? else {
         return Ok(None);
     };
+    implied_carriers_of(engine, snapshot, label, cache).map(Some)
+}
+
+/// [`implied_carriers_at`] of the label with identity `label`, for a caller
+/// that has resolved its name in `snapshot` already.
+///
+/// # Errors
+///
+/// As [`label_carriers`].
+pub(crate) fn implied_carriers_of(
+    engine: &StorageEngine,
+    snapshot: StorageSnapshot,
+    label: LabelId,
+    cache: &mut CatalogMembership<'_>,
+) -> Result<LabelCarriers, StoreError> {
     let mut implying = Vec::new();
-    for id in store.implying_types_at(snapshot, &[label])? {
+    for id in LocalSchemaStore::new(engine).implying_types_at(snapshot, &[label])? {
         // One reached only through a candidate the view does not put in
         // force, or through one that drops the implication, does not count.
         if id != label && cache.of_stored(&[id])?.contains(label) {
             implying.push(id);
         }
     }
-    Ok(Some(LabelCarriers { label, implying }))
+    Ok(LabelCarriers { label, implying })
 }
 
 /// The label lookup's definition as `snapshot` has it. It keeps parts for

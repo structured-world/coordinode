@@ -20,7 +20,7 @@ use coordinode_vector::hnsw::VectorDomainError;
 use super::GenerationId;
 use crate::index::VectorIndexRegistry;
 use crate::index::dimension::kept_dimension;
-use crate::index::membership::{CatalogMembership, implied_carriers_at, label_lookup_at};
+use crate::index::membership::{CatalogMembership, implied_carriers_of, label_lookup_at};
 use crate::index::selection::BothCarriers;
 use crate::index::vector_registry::CatalogDimension;
 
@@ -64,21 +64,17 @@ pub(super) fn moved_carriers(
     generation: GenerationId,
     label: &str,
 ) -> Result<Option<BothCarriers>, StoreError> {
-    let mut in_force = CatalogMembership::at(engine, snapshot);
-    let Some(id) = in_force.label_id(label)? else {
+    let Some(id) = LocalSchemaStore::new(engine).label_id_bound_at(snapshot, label)? else {
         return Ok(None);
     };
     if lookup.and_then(|l| l.proposed_operation(id)) != Some(generation) {
         return Ok(None);
     }
+    let mut in_force = CatalogMembership::at(engine, snapshot);
+    let mut candidates = CatalogMembership::candidates_at(engine, snapshot);
     Ok(Some((
-        implied_carriers_at(engine, snapshot, label, &mut in_force)?,
-        implied_carriers_at(
-            engine,
-            snapshot,
-            label,
-            &mut CatalogMembership::candidates_at(engine, snapshot),
-        )?,
+        Some(implied_carriers_of(engine, snapshot, id, &mut in_force)?),
+        Some(implied_carriers_of(engine, snapshot, id, &mut candidates)?),
     )))
 }
 
