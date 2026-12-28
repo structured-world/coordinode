@@ -91,8 +91,19 @@ async fn lead(path: &Path, pki: &TestPki, port: u16) -> RaftNode {
     .expect("lead")
 }
 
+/// Have the members' own log printed, each line with its time: what a test
+/// that fails was at, whether the wait for room had ended and how long each
+/// step of the install took.
+static LOGGED: std::sync::Once = std::sync::Once::new();
+
 impl Rig {
     async fn new() -> Self {
+        LOGGED.call_once(|| {
+            tracing_subscriber::fmt()
+                .with_env_filter("coordinode_raft=debug,coordinode_storage=debug,openraft=off")
+                .with_test_writer()
+                .init();
+        });
         let dirs = [
             tempfile::tempdir().expect("tempdir"),
             tempfile::tempdir().expect("tempdir"),

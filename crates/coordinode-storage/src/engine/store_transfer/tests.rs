@@ -70,6 +70,110 @@ fn populated(engine: &StorageEngine) {
         .expect("merge");
 }
 
+/// The memtable entries of a tree wait for the stream's checksum in a file,
+/// and read back as they were sent.
+#[test]
+fn stored_entries_read_back_as_sent() {
+    let sent: Vec<PinnedEntry> = [
+        (&b"a"[..], &b"one"[..], 3, lsm_tree::ValueType::Value),
+        (b"b", b"", 7, lsm_tree::ValueType::Tombstone),
+    ]
+    .into_iter()
+    .map(|(key, value, seqno, value_type)| PinnedEntry {
+        key: key.into(),
+        value: value.into(),
+        seqno,
+        value_type,
+    })
+    .collect();
+    let len = entries_len(sent.iter().cloned()).expect("size");
+    let bytes = encode_entries(sent.iter().cloned(), len).expect("encode");
+    assert_eq!(bytes.len() as u64, len);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("entries");
+    let stored = store_entries(&mut bytes.as_slice(), &path).expect("store");
+    assert_eq!(stored, Some(5), "the bytes of the keys and values");
+    let mut entries = StoredEntries::open(&path).expect("open");
+    let read: Vec<PinnedEntry> = entries.by_ref().collect();
+    assert!(entries.failed.is_none());
+    let plain = |entries: &[PinnedEntry]| -> Vec<_> {
+        entries
+            .iter()
+            .map(|e| {
+                (
+                    e.key.to_vec(),
+                    e.value.to_vec(),
+                    e.seqno,
+                    u8::from(e.value_type),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(plain(&read), plain(&sent));
+}
+
+/// A tree without memtable entries makes no file, and a stream that ends
+/// within an entry, or names a value type that is none, is refused.
+#[test]
+fn entries_that_do_not_read_whole_are_not_stored() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let none = dir.path().join("none");
+    assert_eq!(
+        store_entries(&mut &[0u8; 8][..], &none).expect("none"),
+        None
+    );
+    assert!(!none.exists());
+
+    let entry = PinnedEntry {
+        key: b"key"[..].into(),
+        value: b"value"[..].into(),
+        seqno: 1,
+        value_type: lsm_tree::ValueType::Value,
+    };
+    let len = entries_len(std::iter::once(entry.clone())).expect("size");
+    let whole = encode_entries(std::iter::once(entry), len).expect("encode");
+    // Every length short of the whole, past the count.
+    for cut in 8..whole.len() {
+        let path = dir.path().join(format!("cut-{cut}"));
+        let err = store_entries(&mut &whole[..cut], &path).expect_err("cut");
+        assert!(
+            matches!(err, StorageError::Serialization(_)),
+            "{cut}: {err}"
+        );
+    }
+    let mut foreign = whole;
+    if let Some(value_type) = foreign.last_mut() {
+        *value_type = 0xFF;
+    }
+    let err = store_entries(&mut foreign.as_slice(), &dir.path().join("foreign"))
+        .expect_err("no such value type");
+    assert!(matches!(err, StorageError::Serialization(_)), "{err}");
+}
+
+/// Entries whose file gives back fewer than it holds rebuild no tree: the
+/// iterator that hands them to the engine can only end, so why it ended is
+/// asked for after.
+#[test]
+fn a_tree_missing_stored_entries_is_not_rebuilt() {
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let source = open(source_dir.path());
+    populated(&source);
+    let sent = stream(&mut source.pin_store().expect("pin"));
+    let target = tempfile::tempdir().expect("tempdir");
+    let trees = read_trees(&mut sent.as_slice(), target.path()).expect("read the trees");
+    let tree = trees
+        .into_iter()
+        .find(|tree| tree.name == TreeName::Partition(source.tree_id(Partition::Node)))
+        .expect("the node tree");
+    let entries = tree.entries.clone().expect("its memtable held rows");
+    let whole = std::fs::read(&entries).expect("read");
+    std::fs::write(&entries, &whole[..whole.len() - 4]).expect("cut");
+    let config = Deployment::read_base_config(target.path());
+    let err = restore_tree(&config, tree).expect_err("the last entry is cut");
+    assert!(matches!(err, StorageError::Serialization(_)), "{err}");
+}
+
 /// The trees a transfer of `source` carries.
 fn trees_sent(sent: &[u8]) -> u32 {
     let at = MAGIC.len() + 1;
@@ -177,11 +281,12 @@ fn a_received_store_reads_as_the_source_at_the_pin() {
     assert!(!namespace.holds_history().expect("history"));
     for (partition, rows) in &expected {
         let read = if partition.is_deployment() {
-            copy.records(*partition)
+            &copy.records
         } else {
-            namespace.rows(*partition)
+            &namespace.engine
         };
-        assert_eq!(&read.expect("rows"), rows, "{partition:?}");
+        let read = read.replicated_rows(*partition).expect("rows");
+        assert_eq!(&read, rows, "{partition:?}");
     }
     let absent = NamespaceId::from_raw(own.as_raw() + 1);
     assert!(
@@ -370,7 +475,15 @@ fn a_damaged_stream_is_refused_and_leaves_nothing() {
     let mut trailing = bytes.clone();
     trailing.push(0);
 
-    for (name, damaged) in [("flipped", flipped), ("cut", cut), ("trailing", trailing)] {
+    let mut halved = bytes.clone();
+    halved.truncate(bytes.len() / 2);
+
+    for (name, damaged) in [
+        ("flipped", flipped),
+        ("cut", cut),
+        ("halved", halved),
+        ("trailing", trailing),
+    ] {
         let dir = target.path().join(name);
         let err = receive_store(&mut damaged.as_slice(), &dir, || false).expect_err(name);
         assert!(

@@ -1655,9 +1655,11 @@ pub(crate) fn replace_with_received(
     finish: impl FnOnce(&Deployment),
 ) -> io::Result<()> {
     let storage = |what: &str, e: coordinode_storage::error::StorageError| install_error(what, &e);
+    let started = std::time::Instant::now();
     let source = received
         .read()
         .map_err(|e| storage("open the received snapshot", e))?;
+    let opened = started.elapsed();
     let namespaces = source
         .live_namespaces()
         .map_err(|e| storage("read the snapshot's catalog", e))?;
@@ -1718,7 +1720,7 @@ pub(crate) fn replace_with_received(
                 )
                 .map_err(|e| storage("bind the snapshot's history domain", e))?;
         }
-        let mut total_written = 0usize;
+        let mut total_written = 0u64;
         let mut tables = 0usize;
         let ahead_of = |target: &StorageEngine, partitions: &[Partition]| -> Vec<_> {
             received
@@ -1734,14 +1736,11 @@ pub(crate) fn replace_with_received(
         let records: Vec<Partition> = snapshot_partitions()
             .filter(|part| part.is_deployment())
             .collect();
-        engine
+        // Rows of trees on this disk: no sum of them overflows.
+        total_written += engine
             .install_raft_image(
                 &records,
-                |partition| {
-                    let rows = source.records(partition)?;
-                    total_written += rows.len();
-                    Ok(rows)
-                },
+                source.records(),
                 next,
                 payload,
                 &ahead_of(engine, &records),
@@ -1768,14 +1767,10 @@ pub(crate) fn replace_with_received(
             } else {
                 None
             };
-            target
+            total_written += target
                 .install_raft_image(
                     &partitions,
-                    |partition| {
-                        let rows = source.rows(partition)?;
-                        total_written += rows.len();
-                        Ok(rows)
-                    },
+                    source.rows(),
                     next,
                     payload,
                     &ahead_of(&target, &partitions),
@@ -1804,6 +1799,8 @@ pub(crate) fn replace_with_received(
             tables,
             namespaces = sources.len(),
             next,
+            open_ms = opened.as_secs_f64() * 1e3,
+            install_ms = (started.elapsed() - opened).as_secs_f64() * 1e3,
             "snapshot installed"
         );
         Ok(())

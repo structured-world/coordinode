@@ -924,7 +924,7 @@ fn an_installed_copy_keeps_each_records_revision() {
     engine
         .install_raft_image(
             &[Partition::Node],
-            |part| source.replicated_rows(part),
+            crate::engine::core::RowsCopy::of_store(&source),
             1,
             b"payload",
             &[],

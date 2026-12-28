@@ -16,6 +16,7 @@ use std::sync::Arc;
 use coordinode_core::txn::proposal::Mutation;
 use lsm_tree::AbstractTree;
 
+use super::replacement::RowsCopy;
 use super::{Deployment, PartitionRepair, Rows, StorageEngine, claim_checkpoint_dir};
 use crate::engine::MAX_DERIVED_EFFECTS;
 use crate::engine::coverage::{self, Domain, Mark, TreeCoverage};
@@ -751,7 +752,10 @@ impl StorageEngine {
     /// A read failure.
     pub fn replicated_rows(&self, partition: Partition) -> StorageResult<Rows> {
         let mut rows = Rows::new();
-        self.visit_replicated_rows(partition, |key, value| rows.push((key, value.to_vec())))?;
+        self.visit_replicated_rows(partition, None, |key, value| {
+            rows.push((key.to_vec(), value.to_vec()));
+            Ok(())
+        })?;
         Ok(rows)
     }
 
@@ -764,30 +768,65 @@ impl StorageEngine {
     pub(crate) fn replicated_bytes(&self, partition: Partition) -> StorageResult<u64> {
         // Bounded by the bytes of one tree on disk: no overflow.
         let mut bytes = 0u64;
-        self.visit_replicated_rows(partition, |key, value| {
+        self.visit_replicated_rows(partition, None, |key, value| {
             bytes += (key.len() + value.len()) as u64;
+            Ok(())
         })?;
         Ok(bytes)
     }
 
     /// Hand `visit` each of the rows [`Self::replicated_rows`] names, all
-    /// read at one cut.
-    fn visit_replicated_rows(
+    /// read at one cut, one at a time: in key order, or, when `order` is
+    /// another member's index catalog, the rows of the index tree in the
+    /// order that member stores them.
+    pub(super) fn visit_replicated_rows(
         &self,
         partition: Partition,
-        mut visit: impl FnMut(Vec<u8>, lsm_tree::UserValue),
+        order: Option<&crate::engine::installation::Bindings>,
+        mut visit: impl FnMut(lsm_tree::UserKey, lsm_tree::UserValue) -> StorageResult<()>,
     ) -> StorageResult<()> {
         let snapshot = self.snapshot();
-        for guard in self.snapshot_prefix_iter(&snapshot, partition, &[])? {
+        if partition == Partition::Deployment {
+            self.visit_closure_rows_at(snapshot, &mut visit)?;
+        }
+        let rows = match (order, self.installations_of(partition)) {
+            (Some(theirs), Some(installations)) => {
+                self.check_snapshot_retained(partition, snapshot)?;
+                let bindings = installations.current();
+                bindings.check_prefix_history(&[], snapshot)?;
+                crate::engine::installation::scan_in_order_of(
+                    partition,
+                    self.tree(partition)?,
+                    &bindings,
+                    theirs,
+                    snapshot,
+                )
+            }
+            _ => self.snapshot_prefix_iter(&snapshot, partition, &[])?,
+        };
+        for guard in rows {
             let (key, value) = guard.into_stored()?;
             if !is_node_local(partition, &key) {
-                visit(key, value);
+                visit(key, value)?;
             }
         }
-        if partition == Partition::Deployment {
-            self.visit_closure_rows_at(snapshot, visit)?;
-        }
         Ok(())
+    }
+
+    /// The index generations `partition` holds rows of: none outside the
+    /// index tree.
+    pub(super) fn generations_with_rows(
+        &self,
+        partition: Partition,
+    ) -> StorageResult<std::collections::BTreeSet<u64>> {
+        match self.installations_of(partition) {
+            Some(installations) => crate::engine::installation::generations_with_entries(
+                self.tree(partition)?,
+                &installations.current(),
+                self.snapshot(),
+            ),
+            None => Ok(std::collections::BTreeSet::new()),
+        }
     }
 
     /// The replicated rows of `partition`, of this engine's namespace or the
@@ -837,126 +876,57 @@ impl StorageEngine {
         partition: Partition,
         rows: &Rows,
     ) -> StorageResult<PartitionRepair<'_>> {
-        if partition == Partition::Raft {
-            return Err(StorageError::InvalidConfig(
-                "the Raft partition holds this node's vote and log metadata; \
-                 it is never rebuilt from another copy"
-                    .into(),
-            ));
-        }
-        // The repair is taken before anything changes: a second repair of the
-        // partition is refused with the index transfer status and the tree
-        // as they were.
-        let id = self.tree_id(partition);
-        let repair = self.enter_repair(id)?;
-        // Read before anything is cleared, under the repair: no other repair
-        // moves them meanwhile, and a failure leaves the tree as it was. Only
-        // their prefixes are read: a partition repaired because a table of it
-        // is corrupt would otherwise fail on that table before the repair
-        // could drop it. As they are now, not at a view: they belong to this
-        // node and to no commit, and a tree an unfinished install replaced
-        // answers no view from before it ([`Deployment::begin_install`]).
-        let snapshot = self.coordinator.current_seqno();
-        // As stored, revisions included: written back as they were.
-        let mut keep: Rows = Vec::new();
-        for prefix in node_local_prefixes(partition) {
-            keep.extend(self.snapshot_prefix_scan_stored(&snapshot, partition, prefix)?);
-        }
-        // Durable with the intent, before the clear: a crash after it leaves
-        // them in the intent, not only in a memtable.
-        self.record_kept(id, &keep)?;
-        // The copies the index tree receives are qualified only by the
-        // inventory the transfer brings, taken once they are in place.
-        if partition == Partition::Idx {
-            self.begin_index_transfer()?;
-        }
-        // The copy, this member's own rows and its installations replace the
-        // tree's content in one step: a reader finds the content before or
-        // the content after, never a tree cleared and half filled, and a
-        // failure or a crash before the step leaves the tree as it was.
-        let tree = self.tree(partition)?;
-        let installations = self.installations_of(partition);
-        let mut content: Vec<(std::borrow::Cow<'_, [u8]>, &[u8])> =
-            Vec::with_capacity(rows.len() + keep.len());
-        {
-            // The rows are addressed as the application addresses them; in
-            // the index tree each generation's rows go to this member's
-            // installation, bound here when it has none.
-            let mut addressing = crate::engine::installation::Addressing::new(
-                installations,
-                tree,
-                self.next_seqno(),
-            );
-            for (key, value) in rows.iter().chain(&keep) {
-                let stored = match installations {
-                    Some(_) => std::borrow::Cow::Owned(addressing.point(key)?.to_vec()),
-                    None => std::borrow::Cow::Borrowed(key.as_slice()),
-                };
-                content.push((stored, value.as_slice()));
-            }
-        }
-        // Read after every binding the rows needed: the tree carries them.
-        let catalog = installations.map_or_else(Vec::new, |i| i.stored());
-        content.extend(
-            catalog
-                .iter()
-                .map(|(key, value)| (std::borrow::Cow::Borrowed(key.as_slice()), value.as_slice())),
-        );
-        // In key order, as an ingestion takes them. Of two rows at one key
-        // the later of the list stands: a member's own over the copy's.
-        content.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut ingestion = tree
-            .replacing_ingestion()?
-            .expected_entries(content.len() as u64);
-        let mut rows_in = content.iter().peekable();
-        while let Some((key, value)) = rows_in.next() {
-            if rows_in.peek().is_some_and(|(next, _)| next == key) {
-                continue;
-            }
-            ingestion.write(key.as_ref(), *value)?;
-        }
-        // From the replacement on the tree serves no view the log settled,
-        // until [`Deployment::serve_replaced_trees`] says from where it does.
-        self.trees_owed_at
-            .store(0, std::sync::atomic::Ordering::Release);
-        self.pending_commits().note_settled(0);
-        ingestion.finish()?;
-        coverage::write_replaced(tree, self.next_seqno());
-        self.partition_tree_replaced(partition, tree)?;
-        Ok(repair)
+        let mut group = self.begin_replacements(&[partition])?;
+        let Some(mut taken) = group.pop() else {
+            return Err(StorageError::InvalidConfig(format!(
+                "no repair of {} was taken",
+                partition.name()
+            )));
+        };
+        self.replace_tree(partition, RowsCopy::of_rows(rows), &mut taken)?;
+        Ok(taken.repair)
     }
 
-    /// Replace each partition of `partitions` with its rows from a Raft
+    /// Replace each partition of `partitions` with its rows in `copy`, a Raft
     /// snapshot standing at `next` (`payload` is the log id of entry
     /// `next - 1`), and bind every tree to that position, or to its own in
-    /// `ahead` for a partition the snapshot holds further along. The rows of
-    /// one partition at a time are read from `rows_of`, so memory holds one
-    /// partition, not the snapshot. Every replaced partition is under a
-    /// rebuild intent from before its clear until every tree's record is on
-    /// disk, so a crash in between leaves an intent, never a tree that claims
-    /// entries it lost. Call with the applies paused.
+    /// `ahead` for a partition the snapshot holds further along. The rows
+    /// stream from the copy into the new tables, so memory holds a row, not a
+    /// partition. Every partition is under a rebuild intent from before the
+    /// first is replaced until every tree's record is on disk, so a crash in
+    /// between leaves an intent, never a tree that claims entries it lost. A
+    /// failure leaves owed the partitions it came to; those after them stand
+    /// as they were. Returns how many rows the copy gave. Call with the
+    /// applies paused.
     ///
     /// # Errors
     ///
-    /// The errors of `rows_of`, [`Self::begin_partition_rebuild`] and
-    /// [`Deployment::reset_raft_coverage`], a flush failure, or an intent removal
-    /// failure.
+    /// The copy cannot be read, a repair of one of the partitions runs, or a
+    /// write fails.
     pub fn install_raft_image(
         &self,
         partitions: &[Partition],
-        mut rows_of: impl FnMut(Partition) -> StorageResult<Rows>,
+        copy: RowsCopy<'_>,
         next: u64,
         payload: &[u8],
         ahead: &[(TreeId, RaftPosition)],
         index_inventory: Option<&[u8]>,
-    ) -> StorageResult<()> {
+    ) -> StorageResult<u64> {
         let started = std::time::Instant::now();
         // Every partition's repair is held until its tree is installed and
         // durable; a failure drops them, leaving the partitions owed.
-        let mut repairs = Vec::with_capacity(partitions.len());
-        for &partition in partitions {
-            let rows = rows_of(partition)?;
-            repairs.push(self.begin_partition_rebuild(partition, &rows)?);
+        let mut group = self.begin_replacements(partitions)?;
+        let begun = started.elapsed();
+        let mut rows = 0;
+        for (at, &partition) in partitions.iter().enumerate() {
+            match self.replace_tree(partition, copy, &mut group[at]) {
+                // Rows of trees on this disk: no overflow.
+                Ok(written) => rows += written,
+                Err(e) => {
+                    self.withdraw_replacements(group.split_off(at + 1));
+                    return Err(e);
+                }
+            }
         }
         let rebuilt = started.elapsed();
         // Only the trees replaced here are bound to the snapshot, each to its
@@ -981,22 +951,19 @@ impl StorageEngine {
             .collect();
         self.bind_raft_coverage(&bound)?;
         let bound_in = started.elapsed() - rebuilt;
-        // The index's inventory is taken, and the Schema tree's ledger
-        // installed, while its repair still holds it.
-        for repair in repairs {
-            let partition = repair.partition();
-            self.finish_rebuild_with(repair, || {
-                self.establish_replaced(partition, index_inventory)
-            })?;
-        }
+        // The binding flushed every tree after its last write: nothing of
+        // them is left to flush here.
+        self.finish_replacements(group, index_inventory)?;
         tracing::debug!(
             partitions = partitions.len(),
-            rebuild_ms = rebuilt.as_secs_f64() * 1e3,
+            rows,
+            begin_ms = begun.as_secs_f64() * 1e3,
+            rebuild_ms = (rebuilt - begun).as_secs_f64() * 1e3,
             bind_ms = bound_in.as_secs_f64() * 1e3,
             finish_ms = (started.elapsed() - rebuilt - bound_in).as_secs_f64() * 1e3,
             "installed a Raft image"
         );
-        Ok(())
+        Ok(rows)
     }
 
     /// Record that the partition `repair` rebuilt holds every entry below
@@ -1208,9 +1175,11 @@ impl Deployment {
             coverage::write_fold(&tree, Domain::Raft, 0, next, payload, at);
             trees.push((id, tree));
         }
-        for (_, tree) in &trees {
-            self.flush_memtables_in_order(tree)?;
-        }
+        // Each tree's own writes reach the disk in their order; no tree's
+        // record waits for another's, so the trees wait for it together.
+        super::barriers_side_by_side(&trees, super::TREE_BARRIER_THREADS, |(_, tree)| {
+            self.flush_memtables_in_order(tree)
+        })?;
         self.sync_endpoint_devices()?;
         tracing::debug!(trees = trees.len(), "bound trees to a Raft position");
         // What these trees held is replaced: followers of the applies read

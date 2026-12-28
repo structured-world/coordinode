@@ -4464,7 +4464,7 @@ impl StorageEngine {
         for prefix in prefixes {
             for guard in self.prefix_scan(partition, prefix)? {
                 let (key, value) = guard.into_stored()?;
-                rows.push((key, value.to_vec()));
+                rows.push((key.to_vec(), value.to_vec()));
             }
         }
         Ok(rows)
@@ -4574,26 +4574,25 @@ impl Deployment {
     /// Only the Schema trees have such records outside the consensus
     /// partition, which no copy rebuilds.
     fn record_kept(&self, id: TreeId, kept: &Rows) -> StorageResult<()> {
-        let partition = id.part;
-        if partition == Partition::Deployment {
-            // From the clear on, the ledger in memory is not the tree's: a
-            // stored record read for it from here on answers nothing.
-            let mut state = self.closure.lock();
-            state.installation += 1;
-            self.ledger_owed
-                .store(true, std::sync::atomic::Ordering::Release);
+        if id.part == Partition::Deployment {
+            self.disown_closure_ledger();
         }
-        let kept = if matches!(partition, Partition::Deployment | Partition::Schema) {
-            encode_kept_rows(kept)?
-        } else {
-            Vec::new()
-        };
         write_rebuild_intent_with(
             &self.data_dir,
             RebuildTarget::Tree(id),
-            &kept,
+            replacement::encode_intent(id.part, kept)?,
             &self.footprints,
         )
+    }
+
+    /// The deployment tree is about to lose its content: from here on the
+    /// ledger in memory is not the tree's, and a stored record read for it
+    /// answers nothing.
+    fn disown_closure_ledger(&self) {
+        let mut state = self.closure.lock();
+        state.installation += 1;
+        self.ledger_owed
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Take the repair of tree `id` and mark it under repair until
@@ -4714,8 +4713,21 @@ impl StorageEngine {
     ) -> StorageResult<()> {
         self.check_repair(&repair)?;
         let id = repair.tree;
-        let partition = id.part;
         self.flush_memtables(&self.tree_of(id)?)?;
+        self.establish_rebuilt(id.part, last)?;
+        remove_rebuild_intent(&self.data_dir, RebuildTarget::Tree(id), &self.footprints)?;
+        self.end_rebuild(id);
+        drop(repair);
+        Ok(())
+    }
+
+    /// What a rebuilt tree of `partition`, on disk already, establishes while
+    /// its repair still holds it, `last` among it.
+    fn establish_rebuilt(
+        &self,
+        partition: Partition,
+        last: impl FnOnce() -> StorageResult<()>,
+    ) -> StorageResult<()> {
         if partition == Partition::Schema {
             // The dictionary was rebuilt: views read before it reread it.
             self.note_field_dictionary_change();
@@ -4726,14 +4738,16 @@ impl StorageEngine {
             // one answered from here on.
             self.install_stored_closure_ledger()?;
         }
-        remove_rebuild_intent(&self.data_dir, RebuildTarget::Tree(id), &self.footprints)?;
-        if partition == Partition::Deployment {
+        Ok(())
+    }
+
+    /// The rebuild of tree `id` is over, its intent gone.
+    fn end_rebuild(&self, id: TreeId) {
+        if id.part == Partition::Deployment {
             self.ledger_owed
                 .store(false, std::sync::atomic::Ordering::Release);
         }
         self.leave_repair(id);
-        drop(repair);
-        Ok(())
     }
 
     /// What a partition replaced from a copy establishes before its repair
@@ -9767,7 +9781,7 @@ impl Deployment {
         for tree in &trees {
             self.persist_memtables_in_order(tree, false)?;
         }
-        barriers_side_by_side(&trees, STOP_BARRIER_THREADS, |tree| {
+        barriers_side_by_side(&trees, TREE_BARRIER_THREADS, |tree| {
             // On the thread that runs the barrier: its manifest write is
             // growth the journal stands in for, as the tables' was.
             let _leaving = self.leaving_room_to_open();
@@ -11288,21 +11302,22 @@ impl Deployment {
     /// Hand `visit` the ledger's records as the deployment tree holds them at
     /// `seqno`: what a copy of the partition carries beside its rows, from
     /// the same cut. Only these of the reserved records: coverage and
-    /// installation records keep their own rules.
+    /// installation records keep their own rules. In key order: the
+    /// breakpoints sort before the head, and both before every user key.
     pub(crate) fn visit_closure_rows_at(
         &self,
         seqno: lsm_tree::SeqNo,
-        mut visit: impl FnMut(Vec<u8>, lsm_tree::UserValue),
+        mut visit: impl FnMut(lsm_tree::UserKey, lsm_tree::UserValue) -> StorageResult<()>,
     ) -> StorageResult<()> {
         use crate::engine::closure_ledger::{BREAKPOINT_PREFIX, HEAD_KEY};
         use lsm_tree::{AbstractTree, Guard as _};
         let tree = self.system_tree(Partition::Deployment)?;
-        if let Some(head) = tree.get(HEAD_KEY, seqno)? {
-            visit(HEAD_KEY.to_vec(), head);
-        }
         for guard in tree.prefix(BREAKPOINT_PREFIX, seqno, None) {
             let (key, value) = guard.into_inner()?;
-            visit(key.to_vec(), value);
+            visit(key, value)?;
+        }
+        if let Some(head) = tree.get(HEAD_KEY, seqno)? {
+            visit(HEAD_KEY.into(), head)?;
         }
         Ok(())
     }
@@ -11669,7 +11684,7 @@ impl StorageEngine {
         let mut results = Vec::new();
         for guard in self.snapshot_prefix_iter(snapshot, part, prefix)? {
             let (key, value) = guard.into_stored()?;
-            results.push((key, value.to_vec()));
+            results.push((key.to_vec(), value.to_vec()));
         }
         Ok(results)
     }
@@ -13952,6 +13967,10 @@ fn open_record<'a>(magic: &[u8; 8], bytes: &'a [u8]) -> Result<&'a [u8], &'stati
 /// tree's.
 const TABLE_INTENT_PREFIX: &str = "table.";
 
+/// What precedes the name of a rebuild intent while it is written, until it
+/// is whole on disk and takes the name. No tree or table intent starts so.
+const STAGED_INTENT_PREFIX: &str = "staged.";
+
 /// A tree a rebuild intent names.
 #[derive(Debug, Clone, Copy)]
 enum RebuildTarget<'a> {
@@ -13978,32 +13997,8 @@ impl RebuildTarget<'_> {
 
 /// Record, durably, that `target` of the store at `data_dir` holds an
 /// unknown part of its data and of its coverage record, and must be rebuilt.
+/// An intent that stands already stays with the records it holds.
 fn write_rebuild_intent(data_dir: &Path, target: RebuildTarget<'_>) -> StorageResult<()> {
-    put_rebuild_intent(data_dir, target, &[])
-}
-
-/// [`write_rebuild_intent`] holding `kept`: what the rebuild keeps of the
-/// tree it clears, durable before the clear, so a rebuild cut short after
-/// it still has them. The file is charged to `footprints` before it is
-/// written.
-fn write_rebuild_intent_with(
-    data_dir: &Path,
-    target: RebuildTarget<'_>,
-    kept: &[u8],
-    footprints: &crate::engine::footprint::Footprints,
-) -> StorageResult<()> {
-    let path = data_dir.join(REBUILD_INTENT_DIR).join(target.file_name());
-    crate::engine::promise::charge_record(footprints, &path, kept.len() as u64)?;
-    put_rebuild_intent(data_dir, target, kept)
-}
-
-/// Write the intent file of `target` holding `kept`, durably.
-fn put_rebuild_intent(
-    data_dir: &Path,
-    target: RebuildTarget<'_>,
-    kept: &[u8],
-) -> StorageResult<()> {
-    use std::io::Write as _;
     let dir = data_dir.join(REBUILD_INTENT_DIR);
     let name = target.file_name();
     let io = |what: &str, e: std::io::Error| match e.kind() {
@@ -14013,11 +14008,33 @@ fn put_rebuild_intent(
     };
     // no-std: StoragePort trait, caller-injected
     std::fs::create_dir_all(&dir).map_err(|e| io("create dir", e))?;
-    let mut file = std::fs::File::create(dir.join(&name)).map_err(|e| io("create", e))?;
-    file.write_all(kept).map_err(|e| io("write", e))?;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(&name))
+        .map_err(|e| io("create", e))?;
     file.sync_all().map_err(|e| io("sync", e))?;
     sync_dir(&dir)?;
     sync_dir(data_dir)
+}
+
+/// [`write_rebuild_intent`] holding `kept`: what the rebuild keeps of the
+/// tree it clears, durable before the clear, so a rebuild cut short after
+/// it still has them. The file is charged to `footprints` before it is
+/// written.
+fn write_rebuild_intent_with(
+    data_dir: &Path,
+    target: RebuildTarget<'_>,
+    kept: Vec<u8>,
+    footprints: &crate::engine::footprint::Footprints,
+) -> StorageResult<()> {
+    replacement::write_intents(
+        &lsm_tree::fs::StdFs,
+        data_dir,
+        &[(target, kept)],
+        footprints,
+    )
 }
 
 /// The node's own records of tree `id` its pending rebuild keeps
@@ -14060,14 +14077,7 @@ fn remove_rebuild_intent(
     target: RebuildTarget<'_>,
     footprints: &crate::engine::footprint::Footprints,
 ) -> StorageResult<()> {
-    let dir = data_dir.join(REBUILD_INTENT_DIR);
-    let name = target.file_name();
-    let path = dir.join(&name);
-    // no-std: StoragePort trait, caller-injected
-    std::fs::remove_file(&path)
-        .map_err(|e| StorageError::Io(format!("rebuild intent for {name}: remove: {e}")))?;
-    footprints.removed(&path);
-    sync_dir(&dir)
+    replacement::remove_intents(&lsm_tree::fs::StdFs, data_dir, &[target], footprints)
 }
 
 /// The trees whose rebuild started and did not finish.
@@ -14092,6 +14102,10 @@ fn read_rebuild_intents(data_dir: &Path) -> StorageResult<RebuildIntents> {
         let name = entry.file_name();
         let unknown = || StorageError::Io(format!("unknown rebuild intent {name:?} in {dir:?}"));
         let name = name.to_str().ok_or_else(unknown)?;
+        // Never published: whatever its tree was owed before stands.
+        if name.starts_with(STAGED_INTENT_PREFIX) {
+            continue;
+        }
         if let Some(rest) = name.strip_prefix(TABLE_INTENT_PREFIX) {
             let (namespace, table) = rest
                 .split_once('.')
@@ -14112,11 +14126,11 @@ fn sync_dir(dir: &Path) -> StorageResult<()> {
         .map_err(|e| StorageError::Io(format!("sync {dir:?}: {e}")))
 }
 
-/// Most tree barriers a member's stop runs at once, the caller's included:
-/// a group's own trees fit, and a deployment of many namespaces starts no
-/// more threads than this for its stop. The threads only wait on syncs, so
-/// the bound is on threads, not on cores.
-const STOP_BARRIER_THREADS: usize = 16;
+/// Most tree barriers a member's stop or a snapshot's install runs at once,
+/// the caller's included: a namespace's own trees fit, and a deployment of
+/// many namespaces starts no more threads than this. The threads all but
+/// only wait on syncs, so the bound is on threads, not on cores.
+const TREE_BARRIER_THREADS: usize = 16;
 
 /// Run `barrier` on every item, at most `workers` at once: the caller runs
 /// them too, and the threads it could start take the rest beside it. A
@@ -14199,12 +14213,14 @@ pub(crate) mod namespace_open;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod namespace_tests;
 mod raft_coverage;
+mod replacement;
 #[cfg(any(test, feature = "test-faults"))]
 pub use deployment_bootstrap::CUT_AFTER_CLEAR as DEPLOYMENT_REBUILD_CUT_AFTER_CLEAR;
 pub use raft_coverage::{
     PartitionCopy, RaftApplied, RaftApplyFence, RaftApplyState, RaftCoverage, RaftHeld,
     RaftPosition, is_node_local,
 };
+pub use replacement::RowsCopy;
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic)]

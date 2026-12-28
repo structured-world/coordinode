@@ -548,12 +548,10 @@ fn a_snapshot_installed_during_preparation_drops_the_replacement() {
         .install_raft_image(
             &[Partition::Idx],
             // A copied row as stored: its payload and its write's revision.
-            |_| {
-                Ok(vec![(
-                    entry(b"s"),
-                    crate::engine::revision::stamp(b"s1", 5),
-                )])
-            },
+            crate::engine::core::RowsCopy::of_rows(&vec![(
+                entry(b"s"),
+                crate::engine::revision::stamp(b"s1", 5),
+            )]),
             10,
             b"payload",
             &[],

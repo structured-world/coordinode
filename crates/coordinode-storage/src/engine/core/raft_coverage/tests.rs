@@ -359,11 +359,11 @@ fn base_of(engine: &StorageEngine, partition: Partition) -> Option<u64> {
 }
 
 /// One row of a snapshot as a copy carries it: its payload and revision.
-fn snapshot_rows() -> StorageResult<Rows> {
-    Ok(vec![(
+fn snapshot_rows() -> Rows {
+    vec![(
         b"node:00:0001".to_vec(),
         crate::engine::revision::stamp(b"n", 5),
-    )])
+    )]
 }
 
 /// A snapshot installs one namespace after another. A tree of the first,
@@ -384,7 +384,7 @@ fn an_install_keeps_the_position_an_earlier_namespace_holds_ahead() {
         )];
         a.install_raft_image(
             &[Partition::Node],
-            |_| snapshot_rows(),
+            RowsCopy::of_rows(&snapshot_rows()),
             10,
             b"id-of-9",
             &ahead,
@@ -393,7 +393,7 @@ fn an_install_keeps_the_position_an_earlier_namespace_holds_ahead() {
         .expect("install a");
         b.install_raft_image(
             &[Partition::Node],
-            |_| snapshot_rows(),
+            RowsCopy::of_rows(&snapshot_rows()),
             10,
             b"id-of-9",
             &[],
@@ -424,7 +424,7 @@ fn an_install_claims_no_tree_it_did_not_replace() {
         let (_deployment, a, _b) = two_namespaces(&dir);
         a.install_raft_image(
             &[Partition::Node],
-            |_| snapshot_rows(),
+            RowsCopy::of_rows(&snapshot_rows()),
             10,
             b"id-of-9",
             &[],
@@ -627,7 +627,7 @@ fn member_with_a_replaced_tree(dir: &TempDir, next: u64) -> (StorageEngine, u64)
     engine
         .install_raft_image(
             &[Partition::Node],
-            |_| snapshot_rows(),
+            RowsCopy::of_rows(&snapshot_rows()),
             next,
             b"position",
             &[],

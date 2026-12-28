@@ -161,7 +161,7 @@ impl Bootstrap<'_> {
             write_rebuild_intent_with(
                 data_dir,
                 RebuildTarget::Tree(RECORDS_TREE),
-                &encode_kept_rows(&kept)?,
+                encode_kept_rows(&kept)?,
                 self.footprints,
             )?;
         }

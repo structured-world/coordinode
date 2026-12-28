@@ -284,7 +284,7 @@ fn install(receiver: &StorageEngine, sender: &StorageEngine, inventory: Option<&
     receiver
         .install_raft_image(
             &[Node, Schema, Idx],
-            |p| sender.replicated_rows(p),
+            coordinode_storage::engine::core::RowsCopy::of_store(sender),
             10,
             b"payload",
             &[],

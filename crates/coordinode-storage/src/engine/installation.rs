@@ -143,24 +143,82 @@ pub(crate) fn scan(
     hi: Bound<&[u8]>,
     seqno: SeqNo,
 ) -> StorageIter {
+    scan_pieces(part, tree, bindings.pieces(lo, hi), seqno)
+}
+
+/// Scan `pieces` of `part`'s tree at `seqno`, one after another.
+fn scan_pieces(part: Partition, tree: &AnyTree, pieces: Vec<Piece>, seqno: SeqNo) -> StorageIter {
     let tree = tree.clone();
-    Box::new(
-        bindings
-            .pieces(lo, hi)
-            .into_iter()
-            .flat_map(move |piece| -> StorageIter {
-                match piece {
-                    Piece::Raw { lo, hi } => Box::new(
-                        tree.range((lo, hi), seqno, None)
-                            .map(move |guard| StorageGuard::raw(part, guard)),
-                    ),
-                    Piece::Domain { generation, lo, hi } => Box::new(
-                        tree.range((lo, hi), seqno, None)
-                            .map(move |guard| StorageGuard::of_generation(part, guard, generation)),
-                    ),
-                }
-            }),
-    )
+    Box::new(pieces.into_iter().flat_map(move |piece| -> StorageIter {
+        match piece {
+            Piece::Raw { lo, hi } => Box::new(
+                tree.range((lo, hi), seqno, None)
+                    .map(move |guard| StorageGuard::raw(part, guard)),
+            ),
+            Piece::Domain { generation, lo, hi } => Box::new(
+                tree.range((lo, hi), seqno, None)
+                    .map(move |guard| StorageGuard::of_generation(part, guard, generation)),
+            ),
+        }
+    }))
+}
+
+/// Scan the whole user keyspace of `part`'s tree at `seqno` in the order
+/// another member stores it: `theirs` are that member's bindings, which name
+/// an installation of every generation with an entry here. Each installation
+/// orders its generation's entries alike, so only the generations of a tag
+/// change places.
+pub(crate) fn scan_in_order_of(
+    part: Partition,
+    tree: &AnyTree,
+    bindings: &Bindings,
+    theirs: &Bindings,
+    seqno: SeqNo,
+) -> StorageIter {
+    let mut pieces = bindings.pieces(
+        Bound::Included(crate::engine::coverage::USER_KEYSPACE_START),
+        Bound::Unbounded,
+    );
+    pieces.sort_by_key(|piece| {
+        // A piece lies within one tag, or outside them all.
+        let (Piece::Raw { lo, .. } | Piece::Domain { lo, .. }) = piece;
+        let tag = match lo {
+            Bound::Included(key) | Bound::Excluded(key) => key.first().copied(),
+            Bound::Unbounded => None,
+        };
+        let installation = match piece {
+            Piece::Raw { .. } => None,
+            Piece::Domain { generation, .. } => theirs.installation(*generation),
+        };
+        (tag, installation)
+    });
+    scan_pieces(part, tree, pieces, seqno)
+}
+
+/// The generations with an entry in `tree` at `seqno`, ascending.
+///
+/// # Errors
+///
+/// A read failure.
+pub(crate) fn generations_with_entries(
+    tree: &AnyTree,
+    bindings: &Bindings,
+    seqno: SeqNo,
+) -> StorageResult<std::collections::BTreeSet<u64>> {
+    let mut found = std::collections::BTreeSet::new();
+    for piece in bindings.pieces(Bound::Unbounded, Bound::Unbounded) {
+        let Piece::Domain { generation, lo, hi } = piece else {
+            continue;
+        };
+        if found.contains(&generation) {
+            continue;
+        }
+        if let Some(guard) = tree.range((lo, hi), seqno, None).next() {
+            guard.key()?;
+            found.insert(generation);
+        }
+    }
+    Ok(found)
 }
 
 /// Scan the keys of `part`'s tree starting with the logical `prefix` at

@@ -54,7 +54,7 @@ fn a_panicking_barrier_is_a_failure() {
 /// one, a failure among them included.
 #[test]
 fn a_stop_over_more_trees_than_its_bound_keeps_to_it() {
-    let workers = super::STOP_BARRIER_THREADS;
+    let workers = super::TREE_BARRIER_THREADS;
     let items: Vec<usize> = (0..workers * 4 + 3).collect();
     let (running, most, ran) = (
         AtomicUsize::new(0),

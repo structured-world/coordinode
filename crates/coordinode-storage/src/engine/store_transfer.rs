@@ -43,7 +43,9 @@ use lsm_tree::{AbstractTree, PinnedEntry, PinnedFile, PinnedRangeTombstone, Pinn
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::engine::config::StorageConfig;
-use crate::engine::core::{ColumnarTable, Deployment, RaftApplyState, RaftPosition, StorageEngine};
+use crate::engine::core::{
+    ColumnarTable, Deployment, RaftApplyState, RaftPosition, RowsCopy, StorageEngine,
+};
 use crate::engine::coverage::{Domain, TreeCoverage};
 use crate::engine::partition::Partition;
 use crate::engine::scope::{NAMESPACES_DIR, NamespaceId, Scope, TreeId};
@@ -363,7 +365,7 @@ impl StoreTransfer {
                     .get(*tree)
                     .ok_or_else(|| io::Error::other("a transfer part names no pinned tree"))?
                     .pin;
-                let bytes = encode_entries(pin.memtable_entries())?;
+                let bytes = encode_entries(pin.memtable_entries(), *len)?;
                 if bytes.len() as u64 != *len {
                     return Err(io::Error::other(
                         "a pinned memtable changed between its sizing and its encoding",
@@ -961,13 +963,11 @@ impl ReceivedRows<'_> {
         crate::engine::metadata::bound_deployment(&self.deployment)
     }
 
-    /// The replicated rows of one of the deployment's own partitions.
-    ///
-    /// # Errors
-    ///
-    /// The rows cannot be read.
-    pub fn records(&self, partition: Partition) -> StorageResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        self.records.replicated_rows(partition)
+    /// The replicated rows of the deployment's own partitions, for an install
+    /// to read as it writes them.
+    #[must_use]
+    pub fn records(&self) -> RowsCopy<'_> {
+        RowsCopy::of_store(&self.records)
     }
 
     /// The rows of `namespace`.
@@ -996,13 +996,11 @@ impl ReceivedNamespace<'_> {
         self.engine.namespace()
     }
 
-    /// The replicated rows of `partition`, values as they are stored.
-    ///
-    /// # Errors
-    ///
-    /// The rows cannot be read.
-    pub fn rows(&self, partition: Partition) -> StorageResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        self.engine.replicated_rows(partition)
+    /// The replicated rows of the namespace's partitions, for an install to
+    /// read as it writes them, values as they are stored.
+    #[must_use]
+    pub fn rows(&self) -> RowsCopy<'_> {
+        RowsCopy::of_store(&self.engine)
     }
 
     /// The records of the namespace's schema, as a reader of the store sees
@@ -1042,7 +1040,9 @@ struct ReceivedTree {
     name: TreeName,
     position: Option<RaftPosition>,
     layout: Vec<u8>,
-    entries: Vec<PinnedEntry>,
+    /// Where its memtable entries wait for the stream's checksum; `None`
+    /// when it has none.
+    entries: Option<PathBuf>,
     tombstones: Vec<PinnedRangeTombstone>,
     /// The bytes of its files and entries.
     bytes: u64,
@@ -1193,8 +1193,11 @@ fn read_trees(reader: &mut impl Read, dir: &Path) -> StorageResult<Vec<ReceivedT
             write_new(&path, reader, Some(len))?;
             bytes += len;
         }
-        let (entries, entry_bytes) = read_entries(reader)?;
-        bytes += entry_bytes;
+        // Beside the trees' folders, whose names hold no dot.
+        let entries = dir.join(format!("memtable.{}", trees.len()));
+        let entry_bytes = store_entries(reader, &entries)?;
+        bytes += entry_bytes.unwrap_or(0);
+        let entries = entry_bytes.map(|_| entries);
         let mut tombstones = Vec::new();
         for _ in 0..read_u32(reader)? {
             tombstones.push(PinnedRangeTombstone {
@@ -1215,27 +1218,89 @@ fn read_trees(reader: &mut impl Read, dir: &Path) -> StorageResult<Vec<ReceivedT
     Ok(trees)
 }
 
-/// The entries of one tree, with the bytes of their keys and values.
-fn read_entries(reader: &mut impl Read) -> StorageResult<(Vec<PinnedEntry>, u64)> {
+/// Copy the entries of one tree, as the stream encodes them, into a new file
+/// at `path`: the memtables of a whole store are not held in memory until its
+/// checksum is read. Returns the bytes of their keys and values, or `None`,
+/// with no file made, when the tree has no entry.
+fn store_entries(reader: &mut impl Read, path: &Path) -> StorageResult<Option<u64>> {
     let count = read_u64(reader)?;
-    let mut entries = Vec::new();
-    // Bounded by what the memory took: no overflow.
+    if count == 0 {
+        return Ok(None);
+    }
+    let io = |e: io::Error| StorageError::Io(format!("write {path:?}: {e}"));
+    let mut file = io::BufWriter::new(std::fs::File::create_new(path).map_err(io)?);
+    file.write_all(&count.to_le_bytes()).map_err(io)?;
+    // Bounded by what the disk took: no overflow.
     let mut bytes = 0u64;
     for _ in 0..count {
-        let key = read_bytes(reader)?;
-        let value = read_bytes(reader)?;
-        bytes += (key.len() + value.len()) as u64;
-        let seqno = read_u64(reader)?;
-        let value_type = lsm_tree::ValueType::try_from(read_u8(reader)?)
-            .map_err(|_| malformed("an entry's value type".into()))?;
-        entries.push(PinnedEntry {
-            key: key.into(),
-            value: value.into(),
-            seqno,
-            value_type,
-        });
+        for _field in ["key", "value"] {
+            let len = read_u32(reader)?;
+            file.write_all(&len.to_le_bytes()).map_err(io)?;
+            let copied = io::copy(&mut reader.take(u64::from(len)), &mut file).map_err(io)?;
+            if copied != u64::from(len) {
+                return Err(malformed("truncated".into()));
+            }
+            bytes += copied;
+        }
+        file.write_all(&read_u64(reader)?.to_le_bytes())
+            .map_err(io)?;
+        let value_type = read_u8(reader)?;
+        entry_type(value_type)?;
+        file.write_all(&[value_type]).map_err(io)?;
     }
-    Ok((entries, bytes))
+    file.flush().map_err(io)?;
+    Ok(Some(bytes))
+}
+
+fn entry_type(tag: u8) -> StorageResult<lsm_tree::ValueType> {
+    lsm_tree::ValueType::try_from(tag).map_err(|_| malformed("an entry's value type".into()))
+}
+
+/// The entries [`store_entries`] stored, one in memory at a time. It ends at
+/// the first that cannot be read, and says why in `failed`: whoever reads
+/// them asks there before trusting what it read.
+struct StoredEntries {
+    file: io::BufReader<std::fs::File>,
+    left: u64,
+    failed: Option<StorageError>,
+}
+
+impl StoredEntries {
+    fn open(path: &Path) -> StorageResult<Self> {
+        let file = std::fs::File::open(path)
+            .map_err(|e| StorageError::Io(format!("open {path:?}: {e}")))?;
+        let mut file = io::BufReader::new(file);
+        Ok(Self {
+            left: read_u64(&mut file)?,
+            file,
+            failed: None,
+        })
+    }
+
+    fn read(&mut self) -> StorageResult<PinnedEntry> {
+        Ok(PinnedEntry {
+            key: read_bytes(&mut self.file)?.into(),
+            value: read_bytes(&mut self.file)?.into(),
+            seqno: read_u64(&mut self.file)?,
+            value_type: entry_type(read_u8(&mut self.file)?)?,
+        })
+    }
+}
+
+impl Iterator for StoredEntries {
+    type Item = PinnedEntry;
+
+    fn next(&mut self) -> Option<PinnedEntry> {
+        self.left = self.left.checked_sub(1)?;
+        match self.read() {
+            Ok(entry) => Some(entry),
+            Err(e) => {
+                self.left = 0;
+                self.failed = Some(e);
+                None
+            }
+        }
+    }
 }
 
 /// Rebuild `tree` in its folder of the store `store` configures, as the
@@ -1256,12 +1321,25 @@ fn restore_tree(store: &StorageConfig, tree: ReceivedTree) -> StorageResult<()> 
             }
         }
     };
+    let mut entries = tree
+        .entries
+        .as_deref()
+        .map(StoredEntries::open)
+        .transpose()?;
     // Each tree is closed again at once: it needs no empty table files made
     // ahead of tables it never writes.
     config
         .table_file_pool(0)
-        .restore_pinned(&tree.layout, tree.entries, tree.tombstones)
+        .restore_pinned(&tree.layout, entries.iter_mut().flatten(), tree.tombstones)
         .map_err(|e| StorageError::Io(format!("rebuild {}: {e}", tree.name.encode())))?;
+    // A tree given only part of its entries is no copy.
+    if let Some(e) = entries.and_then(|entries| entries.failed) {
+        return Err(e);
+    }
+    if let Some(path) = &tree.entries {
+        std::fs::remove_file(path)
+            .map_err(|e| StorageError::Io(format!("remove {path:?}: {e}")))?;
+    }
     Ok(())
 }
 
@@ -1276,16 +1354,22 @@ fn entries_len(entries: impl Iterator<Item = PinnedEntry>) -> StorageResult<u64>
     Ok(len)
 }
 
-fn encode_entries(entries: impl Iterator<Item = PinnedEntry>) -> io::Result<Vec<u8>> {
-    let entries: Vec<PinnedEntry> = entries.collect();
-    let mut out = Vec::new();
-    out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
-    for entry in &entries {
+/// `entries` as the stream carries them, `len` bytes in all: one tree's
+/// memtables at a time, which their flush threshold bounds.
+fn encode_entries(entries: impl Iterator<Item = PinnedEntry>, len: u64) -> io::Result<Vec<u8>> {
+    let len = usize::try_from(len).map_err(io::Error::other)?;
+    let mut out = Vec::with_capacity(len);
+    // The count goes first and is known last.
+    out.extend_from_slice(&[0; 8]);
+    let mut count = 0u64;
+    for entry in entries {
         put_bytes(&mut out, &entry.key).map_err(io::Error::other)?;
         put_bytes(&mut out, &entry.value).map_err(io::Error::other)?;
         out.extend_from_slice(&entry.seqno.to_le_bytes());
         out.push(u8::from(entry.value_type));
+        count += 1;
     }
+    out[..8].copy_from_slice(&count.to_le_bytes());
     Ok(out)
 }
 

@@ -174,6 +174,9 @@ impl InstallWait {
                 let _work = self.work.start();
                 let engine = self.engine.upgrade().ok_or_else(shutting_down)?;
                 if lack.is_over(engine.space()) {
+                    if waiting {
+                        tracing::info!("the store has the room the install lacked");
+                    }
                     return Ok(());
                 }
             }

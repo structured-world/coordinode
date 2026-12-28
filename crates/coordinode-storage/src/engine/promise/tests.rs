@@ -935,6 +935,45 @@ fn a_copy_write_takes_the_room_client_writes_leave() {
     assert_eq!(read_copy(&STD, dir.path()).expect("read"), held(b"next"));
 }
 
+/// A record whose file cannot be made gives back the room taken for it, at
+/// once and not at the next open: the endpoint is short of room exactly when
+/// making files fails. A file that stands keeps its charge. The same write
+/// then succeeds. The room stayed taken by a file that was never there.
+#[test]
+fn a_record_whose_file_is_not_made_takes_no_room() {
+    let (dir, footprints) = capped_endpoint();
+    let footprint = footprints.for_path(dir.path()).expect("capped");
+    let refused = || {
+        let fs = FaultFs::new(STD);
+        fs.injector().arm(FaultRule::new(
+            FaultOp::Open,
+            Fault::Error(lsm_tree::io::ErrorKind::StorageFull),
+        ));
+        fs
+    };
+    let before = footprint.charged();
+
+    replace_file(&refused(), dir.path(), "record", b"new", &footprints)
+        .expect_err("the file is not made");
+    assert_eq!(footprint.charged(), before, "no file, no charge");
+    replace_file(&STD, dir.path(), "record", b"new", &footprints).expect("written again");
+    let held = footprint.charged();
+    assert!(held > before);
+
+    // Left by a write that stopped before its rename: it takes its room.
+    let staged = dir.path().join("record.tmp");
+    std::fs::write(&staged, b"left").expect("left aside");
+    charge_record(&footprints, &staged, 4).expect("charged");
+    let with_left = footprint.charged();
+    replace_file(&refused(), dir.path(), "record", b"new", &footprints)
+        .expect_err("the file is not opened");
+    assert_eq!(
+        footprint.charged(),
+        with_left,
+        "a file that stands is charged"
+    );
+}
+
 /// Room already promised (to admitted writes, and to the memtables'
 /// flushes) is not the copy's: a write that would take it is refused before
 /// anything is written, as every recovery record is, and the previous record

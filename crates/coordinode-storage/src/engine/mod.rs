@@ -153,20 +153,19 @@ impl StorageGuard {
         Ok((translation.logical_key(key), Self::payload(stamped, value)?))
     }
 
-    /// The key, copied into an owned buffer, and the value as stored: its
-    /// revision stamp included. What a copy of the row to another tree takes,
-    /// so the copy keeps the revision.
+    /// The key and the value as stored: its revision stamp included. What a
+    /// copy of the row to another tree takes, so the copy keeps the revision.
     ///
     /// # Errors
     ///
     /// A read failure.
-    pub(crate) fn into_stored(self) -> lsm_tree::Result<(Vec<u8>, lsm_tree::UserValue)> {
+    pub(crate) fn into_stored(self) -> lsm_tree::Result<(lsm_tree::UserKey, lsm_tree::UserValue)> {
         use lsm_tree::Guard as _;
         let translation = Translation {
             generation: self.generation,
         };
         let (key, value) = self.inner.into_inner()?;
-        Ok((translation.logical_vec(&key), value))
+        Ok((translation.logical_key(key), value))
     }
 
     /// The key and value, with the key copied into an owned buffer: what a
