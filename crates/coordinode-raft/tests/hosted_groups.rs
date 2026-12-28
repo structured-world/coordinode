@@ -14,7 +14,7 @@ macro_rules! unit {
 }
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use coordinode_core::txn::proposal::{
     Mutation, PartitionId, ProposalIdGenerator, ProposalPipeline, RaftProposal,
@@ -34,6 +34,7 @@ use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::partition::Partition;
 use coordinode_test_fixtures::{TestPki, alloc_port, member_engine};
 use futures_util::StreamExt;
+use lsm_tree::fs::{CountingFs, StdFs};
 use tonic_types::StatusExt;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -50,19 +51,63 @@ struct Replica {
 /// namespace arrives with its group's catalog.
 fn engine(joins: bool) -> (Arc<StorageEngine>, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
+    let disk = Arc::new(CountingFs::new(Arc::new(StdFs)));
+    STAGES.disks.lock().push(Arc::clone(&disk));
     let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
         "default",
         dir.path(),
         Media::Hdd,
         Durability::Durable,
         Tier::Warm,
-    )]);
+    )])
+    .with_fs(disk);
     let engine = if joins {
         member_engine(&config)
     } else {
         Arc::new(StorageEngine::open(&config).expect("open"))
     };
+    stage("open a store");
     (engine, dir)
+}
+
+/// What the stages of the running test cost, each test being a process of its
+/// own.
+struct Stages {
+    /// When the test began, and when its last stage ended.
+    began: Instant,
+    last: parking_lot::Mutex<Instant>,
+    /// The file system of each store, in the order they were opened: it
+    /// counts the syncs of the trees, not those of the files written past it
+    /// (the log, the format marker).
+    disks: parking_lot::Mutex<Vec<Arc<CountingFs>>>,
+}
+
+static STAGES: std::sync::LazyLock<Stages> = std::sync::LazyLock::new(|| {
+    // What the members do within a stage tells its own time.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("coordinode_raft=debug,coordinode_storage=debug,openraft=off")
+        .with_test_writer()
+        .try_init();
+    let now = Instant::now();
+    Stages {
+        began: now,
+        last: parking_lot::Mutex::new(now),
+        disks: parking_lot::Mutex::default(),
+    }
+});
+
+/// Tell that the test is through with `done`: how long it took, and the syncs
+/// of each store's trees until now. Told as it ends, so a test cut short
+/// tells how far it got.
+fn stage(done: &str) {
+    let now = Instant::now();
+    let took = now - std::mem::replace(&mut *STAGES.last.lock(), now);
+    let disks = STAGES.disks.lock();
+    let syncs: Vec<u64> = disks.iter().map(|d| d.stats().snapshot().syncs()).collect();
+    eprintln!(
+        "stage: {done}: {took:?}, {:?} in all; syncs of the trees by store: {syncs:?}",
+        now - STAGES.began
+    );
 }
 
 /// The CA the servers of a test prove their identities under; server `n`
@@ -127,6 +172,7 @@ async fn replica(
         .await
         .expect("open a joining member"),
     };
+    stage("open its member of the group");
     (
         Replica {
             node,
@@ -449,7 +495,37 @@ async fn one_group_server() -> (Replica, u16, tokio::task::JoinHandle<()>) {
     let (r, handler) = replica(1, GroupId::FORMING, port, Role::Forms(None), &connections).await;
     let server = serve(handler, port, &connections);
     await_leadership(&r.node).await;
+    stage("lead the group");
     (r, port, server)
+}
+
+/// Wait until `follower` has applied its leader's entry `target`, by
+/// `deadline` at the latest. One that has not tells where it stopped: at the
+/// leader, on the way, or in the install.
+async fn applied_through(leader: &Replica, follower: &mut Replica, target: u64, deadline: Instant) {
+    let left = deadline.saturating_duration_since(Instant::now());
+    let Err(applied) = follower.node.wait_for_applied(target, left).await else {
+        return;
+    };
+    let received: Vec<_> =
+        match std::fs::read_dir(coordinode_raft::snapshot::snapshot_dir(&follower.engine)) {
+            Ok(entries) => entries.map(|e| e.map(|e| e.file_name())).collect(),
+            Err(e) => vec![Err(e)],
+        };
+    use openraft::async_runtime::watch::WatchReceiver as _;
+    let metrics = |of: &Replica| of.node.raft().metrics().borrow_watched().to_string();
+    panic!(
+        "the follower applied {applied} of {target} in {left:?}\n\
+         at the leader: {:?}\n\
+         stores received and not installed: {received:?}\n\
+         the follower's catalog arrived: {}\n\
+         the leader: {}\n\
+         the follower: {}",
+        leader.node.replication_status(),
+        follower.engine.is_bound(),
+        metrics(leader),
+        metrics(follower),
+    );
 }
 
 /// A client of the server on `port` proving the identity of its only
@@ -591,8 +667,10 @@ async fn a_stream_message_of_another_group_ends_the_stream() {
             matches!(&last, Some(Err(status)) if status.code() == tonic::Code::InvalidArgument),
             "a message of another group must end the stream, got {last:?}"
         );
+        stage("the stream");
 
         r.node.shutdown().await.expect("shutdown");
+        stage("shut the node down");
         server.abort();
     })
     .await;
@@ -612,12 +690,14 @@ async fn a_stream_message_of_another_group_ends_the_stream() {
 /// follows it need not be read.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_undecodable_stream_message_ends_the_stream() {
+    // Before the test's own end, so a follower that is behind says why.
+    let deadline = Instant::now() + TEST_TIMEOUT - Duration::from_secs(5);
     let result = tokio::time::timeout(TEST_TIMEOUT, async {
         let (leader, leader_port, leader_server) = one_group_server().await;
         let port = alloc_port();
         let connections = PKI.connections(2);
         let deployment = leader.node.deployment().expect("a deployment");
-        let (follower, handler) = replica(
+        let (mut follower, handler) = replica(
             2,
             GroupId::FORMING,
             port,
@@ -631,15 +711,22 @@ async fn an_undecodable_stream_message_ends_the_stream() {
             .add_node(2, format!("http://127.0.0.1:{port}"), PKI.identity(2))
             .await
             .expect("add the follower");
-        leader
+        stage("add the follower");
+        // Committed by the leader alone, the only voter: the follower takes
+        // it on its own time.
+        let target = leader
             .node
             .pipeline()
             .propose_and_wait(&put(b"node:1:0", b"v"))
-            .expect("write");
-        assert!(
-            await_value(&follower.engine, b"node:1:0", b"v").await,
-            "the follower takes its leader's entries"
-        );
+            .expect("write")
+            .applied_index
+            .expect("a replicated write has an index");
+        stage("write");
+        applied_through(&leader, &mut follower, target, deadline).await;
+        stage("the follower takes its leader's entries");
+        let held = follower.engine.get(Partition::Node, b"node:1:0");
+        let held = held.expect("read what the follower applied");
+        assert_eq!(held.as_deref(), Some(b"v".as_slice()));
 
         let record = leader.node.version().local_handshake();
         let heartbeat = openraft::raft::AppendEntriesRequest::<TypeConfig> {
@@ -694,9 +781,12 @@ async fn an_undecodable_stream_message_ends_the_stream() {
             replies.next().await.is_none(),
             "the refusal ends the stream"
         );
+        stage("the stream");
 
         leader.node.shutdown().await.expect("shutdown");
+        stage("shut the leader down");
         follower.node.shutdown().await.expect("shutdown");
+        stage("shut the follower down");
         leader_server.abort();
         follower_server.abort();
     })
