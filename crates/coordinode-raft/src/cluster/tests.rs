@@ -222,6 +222,122 @@ async fn a_checkpoint_returns_once_the_snapshot_covers_the_applied_log() {
     node.shutdown().await.expect("shutdown");
 }
 
+/// Entries applied together are each applied as soon as it is done, while the
+/// metrics move once all of them are: a checkpoint called between them covers
+/// the ones done already, whose writers were answered.
+/// Bug prevented: the checkpoint took what to cover from the metrics and
+/// returned at once, on a snapshot older than a write already acknowledged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_covers_an_entry_applied_before_the_rest_of_its_batch() {
+    use core::time::Duration;
+    use openraft::async_runtime::watch::WatchReceiver;
+
+    const WAIT: Duration = Duration::from_secs(20);
+    let (_dir, engine) = test_engine();
+    let node = RaftNode::single_node(engine).await.expect("bootstrap");
+    let pipeline = Arc::new(node.pipeline());
+    let write = |n: u64| {
+        let proposal = RaftProposal {
+            id: ProposalIdGenerator::with_base(n << 32).next(),
+            mutations: unit![Mutation::Put {
+                partition: PartitionId::Node,
+                key: format!("node:1:{n}").into_bytes(),
+                value: b"v".to_vec(),
+            }],
+            commit_ts: Timestamp::from_raw(100 * n),
+            start_ts: Timestamp::from_raw(100 * n - 1),
+            bypass_rate_limiter: false,
+        };
+        let pipeline = Arc::clone(&pipeline);
+        tokio::task::spawn_blocking(move || pipeline.propose_and_wait(&proposal))
+    };
+    let committed = |index: u64| {
+        let raft = Arc::clone(&node.raft);
+        async move {
+            loop {
+                let reached = raft
+                    .with_raft_state(move |state| {
+                        state.local_committed().is_some_and(|id| id.index >= index)
+                    })
+                    .await
+                    .expect("the member runs");
+                if reached {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+    let snapshot = || {
+        let metrics = node.raft().metrics().borrow_watched().clone();
+        metrics.snapshot.map(|id| id.index)
+    };
+
+    write(1).await.expect("joined").expect("the first write");
+    node.checkpoint().await.expect("the first checkpoint");
+    let covered = node.applied_index();
+    assert_eq!(snapshot(), Some(covered), "nothing is left to cover");
+
+    // While the state machine is busy, what commits waits, and is then
+    // applied as one batch.
+    let (busy, is_busy) = tokio::sync::oneshot::channel();
+    let (go_on, wait) = tokio::sync::oneshot::channel::<()>();
+    let raft = Arc::clone(&node.raft);
+    let holding = tokio::spawn(async move {
+        raft.with_state_machine(move |_| {
+            Box::pin(async move {
+                busy.send(()).expect("the test waits");
+                wait.await.expect("let go");
+            })
+        })
+        .await
+    });
+    is_busy.await.expect("the state machine is held");
+    let (first, last) = (covered + 1, covered + 2);
+    let acknowledged = write(2);
+    tokio::time::timeout(WAIT, committed(first))
+        .await
+        .expect("the first of the batch commits");
+    let unfinished = write(3);
+    tokio::time::timeout(WAIT, committed(last))
+        .await
+        .expect("the last of the batch commits");
+    let (reached, release) = node.pause_apply_at(last);
+    go_on.send(()).expect("held until now");
+    holding.await.expect("joined").expect("the member runs");
+    reached.await.expect("the apply stops at the last");
+    acknowledged
+        .await
+        .expect("joined")
+        .expect("the first is answered");
+    assert_eq!(node.applied_index(), first);
+    let told = node.raft().metrics().borrow_watched().last_applied;
+    assert_eq!(
+        told.map(|id| id.index),
+        Some(covered),
+        "the metrics are behind it: one batch"
+    );
+
+    // Polled once, so it has begun, before the rest of the batch goes on.
+    let mut checkpoint = Box::pin(node.checkpoint());
+    assert!(futures_util::poll!(checkpoint.as_mut()).is_pending());
+    release.send(()).expect("the apply waits");
+    tokio::time::timeout(WAIT, checkpoint)
+        .await
+        .expect("in time")
+        .expect("checkpoint");
+    let through = snapshot();
+    assert!(
+        through >= Some(first),
+        "returned on a snapshot through {through:?}, with {first} applied when it was called"
+    );
+    unfinished
+        .await
+        .expect("joined")
+        .expect("the last is answered");
+    node.shutdown().await.expect("shutdown");
+}
+
 /// A checkpoint the store has no room for tells its caller so, well before
 /// the time a checkpoint may take is up. The member goes on, and the same
 /// call succeeds once there is room.
