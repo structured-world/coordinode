@@ -107,9 +107,9 @@ jobs:
       - name: Reconcile any earlier partial publication
         if: steps.eligible.outputs.publish == 'true'
         run: node scripts/release/registry.ts preflight --checkout "$GITHUB_WORKSPACE"
-      - name: Install the verified release-plz build
+      - name: Install release-plz
         if: steps.eligible.outputs.publish == 'true'
-        run: bash scripts/release/install_release_plz.sh
+        uses: structured-world/ci-images/release-plz@main
       - uses: actions/create-github-app-token@v3
         if: steps.eligible.outputs.publish == 'true'
         id: app
@@ -316,9 +316,9 @@ jobs:
         if: steps.current.outputs.prepare == 'true'
         with:
           node-version: current
-      - name: Install the verified release-plz build
+      - name: Install release-plz
         if: steps.current.outputs.prepare == 'true'
-        run: bash scripts/release/install_release_plz.sh
+        uses: structured-world/ci-images/release-plz@main
       - name: Calculate release-PR baselines from registry state
         if: steps.current.outputs.prepare == 'true'
         run: |
