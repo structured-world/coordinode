@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use lsm_tree::AbstractTree as _;
 
 use crate::engine::core::Deployment;
-use crate::engine::footprint::{Footprint, Lack};
+use crate::engine::footprint::{Admit, Footprint, Lack};
 use crate::engine::partition::Partition;
 use crate::engine::scope::TreeId;
 use crate::engine::space::SpaceGuard;
@@ -63,9 +63,23 @@ impl Lack {
     pub fn is_over(&self, space: &SpaceGuard) -> bool {
         !space.is_paused_by_free_space()
             && match self {
-                Self::Endpoint { footprint, need } => footprint.growth_room() >= *need,
+                Self::Endpoint {
+                    footprint,
+                    need,
+                    beside,
+                } => Self::room(footprint, *beside) >= *need,
                 Self::Disk => true,
             }
+    }
+
+    /// The room on `footprint` work refused `beside` admitted writes, or by
+    /// the files alone, has now.
+    #[must_use]
+    pub fn room(footprint: &Footprint, beside: Option<Admit>) -> u64 {
+        beside.map_or_else(
+            || footprint.growth_room(),
+            |class| footprint.admission_room(class),
+        )
     }
 }
 

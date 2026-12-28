@@ -123,7 +123,9 @@ impl InstallWait {
     /// the received copy cannot be read.
     pub(crate) async fn until_it_fits(&self, mut received: Staged) -> io::Result<Staged> {
         // Before the first look: room given back after it wakes the wait.
-        let (changed, _watch) = self.watch(|_| true)?;
+        // Admitted writes are no part of the estimate, and each look measures
+        // the store's trees: none for a write that ends.
+        let (changed, _watch) = self.watch(|change| change != RoomChange::Admission)?;
         let mut waiting = false;
         loop {
             let (engine, work) = (Weak::clone(&self.engine), self.work.start());
@@ -153,7 +155,8 @@ impl InstallWait {
     }
 
     /// Wait until what an attempt to install lacked is there: exactly that
-    /// much on the endpoint that refused it, whoever gives it back; or, when
+    /// much on the endpoint that refused it, whoever gives it back, files or
+    /// the admitted writes it was refused beside; or, when
     /// the disk itself was full, a reading of its free space made after the
     /// attempt. Holds what [`Self::until_it_fits`] holds: nothing.
     ///
@@ -162,8 +165,18 @@ impl InstallWait {
     /// The node shuts down ([`io::ErrorKind::Interrupted`]).
     pub(crate) async fn until_over(&self, lack: &Lack) -> io::Result<()> {
         let disk = matches!(lack, Lack::Disk);
-        let (changed, _watch) =
-            self.watch(move |change| !disk || change == RoomChange::DiskRead)?;
+        let admissions = matches!(
+            lack,
+            Lack::Endpoint {
+                beside: Some(_),
+                ..
+            }
+        );
+        let (changed, _watch) = self.watch(move |change| match change {
+            RoomChange::DiskRead => true,
+            RoomChange::Endpoint => !disk,
+            RoomChange::Admission => admissions,
+        })?;
         if disk {
             self.waits("the disk was full")?;
             self.next(&changed).await?;
@@ -183,9 +196,11 @@ impl InstallWait {
             if !waiting {
                 waiting = true;
                 self.waits(&match lack {
-                    Lack::Endpoint { footprint, need } => {
-                        short_of(footprint.id(), *need, footprint.growth_room())
-                    }
+                    Lack::Endpoint {
+                        footprint,
+                        need,
+                        beside,
+                    } => short_of(footprint.id(), *need, Lack::room(footprint, *beside)),
                     Lack::Disk => "the disk is full".to_owned(),
                 })?;
             }

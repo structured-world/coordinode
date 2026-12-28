@@ -2264,7 +2264,9 @@ impl Deployment {
         self.reclaim_footprint();
         // What the reclamation freed admits the write at once; what it could
         // not leaves the refusal standing, with the footprint as it is now.
-        admit()
+        let admitted = admit()?;
+        self.footprints.refusal_overcome();
+        Ok(admitted)
     }
 
     /// The cached write-pressure verdict (two relaxed atomic loads): the

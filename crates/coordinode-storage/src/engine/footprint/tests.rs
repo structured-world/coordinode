@@ -272,6 +272,7 @@ fn work_that_ran_out_needs_what_it_held_and_asked_for() {
     let Lack::Endpoint {
         footprint: full,
         need,
+        beside: None,
     } = probe.found()
     else {
         panic!("a limit refused it");
@@ -298,9 +299,29 @@ fn work_no_limit_refused_lacks_the_disk() {
     assert!(matches!(footprints.probe_lack().found(), Lack::Disk));
 }
 
+/// A refusal the work made room for and got past does not name the endpoint
+/// as what stops it later. Bug prevented: a full disk taken for a limit with
+/// room, and the same work tried again at once.
+#[test]
+fn a_refusal_the_work_got_past_is_not_what_it_lacked() {
+    let dir = tempfile::tempdir().unwrap();
+    let footprints = Footprints::open(&[endpoint(dir.path(), client_limit(100))]).unwrap();
+    let footprint = Arc::clone(footprints.get("ep").unwrap());
+    let old = footprint.file(&dir.path().join("old"));
+    old.grow_to(footprint.growth_room()).unwrap();
+
+    let probe = footprints.probe_lack();
+    footprint.admit(UNIT, Admit::Recovery).unwrap_err();
+    old.truncate_to(0);
+    let _held = footprint.admit(UNIT, Admit::Recovery).unwrap();
+    footprints.refusal_overcome();
+    assert!(matches!(probe.found(), Lack::Disk));
+}
+
 /// Whoever watches the room is told when a file gives bytes back and when a
-/// limit changes, by every watch held, and of nothing once its watch drops;
-/// growth and an admission given back tell nobody.
+/// limit changes, by every watch held, and of nothing once its watch drops.
+/// Growth tells nobody, and an admission given back is told apart: no file
+/// gave anything.
 #[test]
 fn a_room_watch_is_told_of_every_change_until_it_drops() {
     use std::sync::atomic::AtomicUsize;
@@ -308,12 +329,18 @@ fn a_room_watch_is_told_of_every_change_until_it_drops() {
     let dir = tempfile::tempdir().unwrap();
     let footprints = Footprints::open(&[endpoint(dir.path(), client_limit(100))]).unwrap();
     let footprint = Arc::clone(footprints.get("ep").unwrap());
+    let admissions = Arc::new(AtomicUsize::new(0));
     let watch = || {
         let told = Arc::new(AtomicUsize::new(0));
         let tell = Arc::clone(&told);
+        let ended = Arc::clone(&admissions);
         let watch = footprints.watch_room(move |change| {
-            assert_eq!(change, RoomChange::Endpoint);
-            tell.fetch_add(1, Ordering::SeqCst);
+            let count = match change {
+                RoomChange::Endpoint => &tell,
+                RoomChange::Admission => &ended,
+                RoomChange::DiskRead => unreachable!("nobody reads the disk"),
+            };
+            count.fetch_add(1, Ordering::SeqCst);
         });
         (watch, told)
     };
@@ -329,7 +356,8 @@ fn a_room_watch_is_told_of_every_change_until_it_drops() {
     let file = footprint.file(&dir.path().join("a"));
     file.grow_to(2 * UNIT).unwrap();
     drop(footprints.admit(UNIT, Admit::Client).unwrap());
-    assert_eq!(told(), (0, 0), "nothing gave room back");
+    assert_eq!(told(), (0, 0), "no file gave room back");
+    assert_eq!(admissions.load(Ordering::SeqCst), 2, "each watch heard it");
     file.truncate_to(UNIT);
     assert_eq!(told(), (1, 1), "a file gave bytes back");
     footprint.set_limit(client_limit(200), 0);
@@ -341,7 +369,9 @@ fn a_room_watch_is_told_of_every_change_until_it_drops() {
     drop(second);
     file.grow_to(UNIT).unwrap();
     file.truncate_to(0);
+    drop(footprints.admit(UNIT, Admit::Client).unwrap());
     assert_eq!(told(), (2, 3), "no watch is held");
+    assert_eq!(admissions.load(Ordering::SeqCst), 2, "no watch is held");
 }
 
 /// Whoever listens for a squeeze is told of every write a limit refused, by

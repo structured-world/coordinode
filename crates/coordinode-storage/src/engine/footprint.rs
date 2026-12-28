@@ -597,6 +597,25 @@ impl Footprint {
         }
     }
 
+    /// The bytes a write of `class` may still be admitted for, beside what is
+    /// charged and what admitted writes hold. `u64::MAX` without a limit.
+    pub(crate) fn admission_room(&self, class: Admit) -> u64 {
+        match self.limit() {
+            0 => u64::MAX,
+            // A footprint past the ceiling has no room: none, not an error.
+            _ => self.ceiling(class).saturating_sub(self.committed()),
+        }
+    }
+
+    /// How much of the endpoint, which has a limit, a write of `class` may
+    /// find taken and still be admitted.
+    fn ceiling(&self, class: Admit) -> u64 {
+        match class {
+            Admit::Client => self.client_ceiling(),
+            Admit::Recovery => self.enforced_limit(),
+        }
+    }
+
     /// Publish the room the store's next open needs here, from the manifests
     /// `files` names now; every change of those is published before the lock
     /// is released. An open writes the manifest of every tree anew, one tree
@@ -643,10 +662,7 @@ impl Footprint {
         if limit == 0 {
             return Ok(self.admission(0));
         }
-        let ceiling = match class {
-            Admit::Client => self.client_ceiling(),
-            Admit::Recovery => self.enforced_limit(),
-        };
+        let ceiling = self.ceiling(class);
         let promising = self.promising();
         // Read before the charged bytes: a write landing between the two
         // counts twice, never not at all.
@@ -669,6 +685,7 @@ impl Footprint {
                 limit,
                 "footprint refused a write"
             );
+            self.note_refused(bytes, Some(class));
             return Err(StorageError::CapacityExhausted {
                 endpoint_id: self.id.clone(),
                 used_bytes: need - bytes,
@@ -678,6 +695,8 @@ impl Footprint {
         #[cfg(test)]
         Self::run_hook(&self.on_admitting);
         self.admitted.fetch_add(bytes, Ordering::AcqRel);
+        // Bounded by the bytes the endpoint can hold.
+        self.note_since_refused(|refusal| refusal.admitted_since += bytes);
         Ok(self.admission(bytes))
     }
 
@@ -697,14 +716,7 @@ impl Footprint {
     /// and admitted is below the ceiling the class may use. Always without a
     /// limit.
     pub fn has_room(&self, class: Admit) -> bool {
-        if self.limit() == 0 {
-            return true;
-        }
-        let ceiling = match class {
-            Admit::Client => self.client_ceiling(),
-            Admit::Recovery => self.enforced_limit(),
-        };
-        self.committed() < ceiling
+        self.admission_room(class) > 0
     }
 
     /// The refusal of a write that found no room.
@@ -769,7 +781,7 @@ impl Footprint {
                 drop(promising);
                 metrics::counter!("coordinode_footprint_growth_refusals_total").increment(1);
                 // Bounded by the bytes the endpoint can hold.
-                self.note_refused(bytes + promised + left_to_open);
+                self.note_refused(bytes + left_to_open, maintenance.then_some(Admit::Recovery));
                 return Err(io::Error::new(
                     io::ErrorKind::StorageFull,
                     format!(
@@ -840,7 +852,9 @@ impl Footprint {
 
     /// Give back `bytes` a file no longer takes.
     fn give(&self, bytes: u64) {
-        let before = self.charged.fetch_sub(bytes, Ordering::AcqRel);
+        // Ordered before the look at who waits, as `watch_room` orders the
+        // other side.
+        let before = self.charged.fetch_sub(bytes, Ordering::SeqCst);
         debug_assert!(
             before >= bytes,
             "a footprint gives back only what it charged"
@@ -852,28 +866,55 @@ impl Footprint {
         }
     }
 
-    /// Tell this thread's [`LackProbe`], if it runs one, that growth here was
-    /// refused which `room` more bytes would have let through.
-    fn note_refused(&self, room: u64) {
+    /// Tell this thread's [`LackProbe`], if it runs one, that `room` was
+    /// refused here: to growth held to the charged bytes alone, or to a write
+    /// or growth held to what admitted writes leave `beside` them too.
+    fn note_refused(&self, room: u64, beside: Option<Admit>) {
         if !matches!(PROBED.get(), Probed::Off) {
-            PROBED.set(Probed::Refused {
+            PROBED.set(Probed::Refused(Refusal {
                 endpoint: self.this.as_ptr().addr(),
                 room,
-            });
+                beside,
+                admitted_since: 0,
+            }));
+        }
+    }
+
+    /// Change what this thread's [`LackProbe`] holds of a refusal here, if it
+    /// was refused here.
+    fn note_since_refused(&self, change: impl FnOnce(&mut Refusal)) {
+        if let Probed::Refused(mut refusal) = PROBED.get()
+            && refusal.endpoint == self.this.as_ptr().addr()
+        {
+            change(&mut refusal);
+            PROBED.set(Probed::Refused(refusal));
         }
     }
 
     /// Tell this thread's [`LackProbe`], if one was refused here, that the
-    /// work it follows gave `bytes` back since: its next run takes them anew.
+    /// work it follows gave `bytes` of files back since: its next run takes
+    /// them anew.
     fn note_given_back(&self, bytes: u64) {
-        if let Probed::Refused { endpoint, room } = PROBED.get()
-            && endpoint == self.this.as_ptr().addr()
-        {
-            PROBED.set(Probed::Refused {
-                endpoint,
+        // Bounded by the bytes the endpoint can hold.
+        self.note_since_refused(|refusal| refusal.room += bytes);
+    }
+
+    /// Give back `bytes` an admitted write held. No file gave anything: only
+    /// work held to what admitted writes leave has more room, and only it is
+    /// told.
+    fn end_admission(&self, bytes: u64) {
+        // Ordered before the look at who waits, as in `give`.
+        self.admitted.fetch_sub(bytes, Ordering::SeqCst);
+        self.note_since_refused(|refusal| {
+            let since = refusal.admitted_since.min(bytes);
+            refusal.admitted_since -= since;
+            if refusal.beside.is_some() {
                 // Bounded by the bytes the endpoint can hold.
-                room: room + bytes,
-            });
+                refusal.room += bytes - since;
+            }
+        });
+        if let Some(squeeze) = self.squeeze.get() {
+            squeeze.admission_ended();
         }
     }
 
@@ -1376,7 +1417,7 @@ impl Drop for Admission {
             return;
         }
         if let Some(footprint) = self.footprint.upgrade() {
-            footprint.admitted.fetch_sub(self.bytes, Ordering::AcqRel);
+            footprint.end_admission(self.bytes);
         }
     }
 }
@@ -1482,6 +1523,9 @@ struct Squeeze {
     /// Told of every change of room while they are held: see
     /// [`Footprints::watch_room`].
     watches: parking_lot::Mutex<Vec<Weak<ToldOfRoom>>>,
+    /// How many watches are held: the one load an admission that ends costs
+    /// while there is none.
+    watching: AtomicU32,
     /// Counts the changes of room seen while a flush ran or one was stalled.
     epoch: AtomicU64,
     /// Run when a flush failed, before it is registered as stalled.
@@ -1510,11 +1554,23 @@ std::thread_local! {
 enum Probed {
     /// No probe runs.
     Off,
-    /// No growth was refused.
+    /// Nothing was refused, or the work got past what was.
     Clear,
-    /// The endpoint at this address refused growth last, and its room has to
-    /// be this large for the same work to get past that point.
-    Refused { endpoint: usize, room: u64 },
+    /// The endpoint at this address refused growth or a write last, and its
+    /// room has to be this large for the same work to get past that point:
+    /// the room of growth, or of a write of the class `beside`.
+    Refused(Refusal),
+}
+
+/// What an endpoint refused the work a [`LackProbe`] follows.
+#[derive(Clone, Copy)]
+struct Refusal {
+    endpoint: usize,
+    room: u64,
+    beside: Option<Admit>,
+    /// What the work was admitted for after it and still holds, cleaning up:
+    /// none of the room it held when it was refused.
+    admitted_since: u64,
 }
 
 /// Follows the work of one thread to learn what room it lacked, if a lack of
@@ -1529,15 +1585,18 @@ pub struct LackProbe<'f> {
 /// The room work that ran out of it lacked.
 #[derive(Debug, Clone)]
 pub enum Lack {
-    /// An endpoint's limit: the same work gets past the growth it was refused
-    /// once the endpoint may grow by `need` bytes. What the work held when it
-    /// was refused and gave back since is counted in, so its own cleanup
-    /// never looks like room coming back.
+    /// An endpoint's limit: the same work gets past what it was refused once
+    /// the endpoint has `need` bytes of room. What the work held when it was
+    /// refused and gave back since is counted in, so its own cleanup never
+    /// looks like room coming back.
     Endpoint {
         /// The endpoint that refused it.
         footprint: Arc<Footprint>,
-        /// The bytes it needs to grow by.
+        /// The bytes it needs.
         need: u64,
+        /// `None` when only files take the room it needs. Otherwise admitted
+        /// writes hold it too, and it is the room of a write of this class.
+        beside: Option<Admit>,
     },
     /// The disk itself, which does not say how much was missing.
     Disk,
@@ -1546,15 +1605,16 @@ pub enum Lack {
 impl LackProbe<'_> {
     /// What the work lacked. Called once it failed and has cleaned up.
     pub fn found(self) -> Lack {
-        let Probed::Refused { endpoint, room } = PROBED.get() else {
+        let Probed::Refused(refusal) = PROBED.get() else {
             return Lack::Disk;
         };
         self.footprints
             .iter()
-            .find(|footprint| Arc::as_ptr(footprint).addr() == endpoint)
+            .find(|footprint| Arc::as_ptr(footprint).addr() == refusal.endpoint)
             .map_or(Lack::Disk, |footprint| Lack::Endpoint {
                 footprint: Arc::clone(footprint),
-                need: room,
+                need: refusal.room,
+                beside: refusal.beside,
             })
     }
 }
@@ -1570,6 +1630,9 @@ impl Drop for LackProbe<'_> {
 pub enum RoomChange {
     /// A file gave bytes back or a limit changed.
     Endpoint,
+    /// An admitted write gave back what it held. No file did, so growth has
+    /// no more room than before; work held to what admitted writes leave has.
+    Admission,
     /// The disk's free space was read anew.
     DiskRead,
 }
@@ -1590,6 +1653,14 @@ impl Squeeze {
             self.wake();
         }
         self.tell_watches(RoomChange::Endpoint);
+    }
+
+    /// An admitted write gave back what it held. One load while nobody
+    /// watches the room.
+    fn admission_ended(&self) {
+        if self.watching.load(Ordering::SeqCst) != 0 {
+            self.tell_watches(RoomChange::Admission);
+        }
     }
 
     /// Tell every [`RoomWatch`] held now to look at the room again.
@@ -1628,6 +1699,7 @@ impl Drop for RoomWatch {
             .watches
             .lock()
             .retain(|watch| !watch.ptr_eq(&own));
+        self.squeeze.watching.fetch_sub(1, Ordering::SeqCst);
         self.squeeze.attempts.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -1729,17 +1801,21 @@ impl Footprints {
         }
     }
 
-    /// Call `changed` whenever a file gives bytes back, a limit changes or
-    /// the disk's free space was read, until the returned watch drops: for
-    /// work that waits for more room than a flush does. It only passes the
-    /// word on: it runs on the thread that gave the room back, and says
-    /// nothing of how much there is. While no watch is held it costs the
-    /// writes nothing.
+    /// Call `changed` whenever a file or an admitted write gives bytes back, a
+    /// limit changes or the disk's free space was read, until the returned
+    /// watch drops: for work that waits for more room than a flush does. It
+    /// only passes the word on: it runs on the thread that gave the room back,
+    /// and says nothing of how much there is. While no watch is held it costs
+    /// a write that ends one load.
     pub fn watch_room(&self, changed: impl Fn(RoomChange) + Send + Sync + 'static) -> RoomWatch {
         let changed: Arc<ToldOfRoom> = Arc::new(changed);
         self.squeeze.watches.lock().push(Arc::downgrade(&changed));
         // Listed before it is counted: a change that sees the count finds it.
         self.squeeze.attempts.fetch_add(1, Ordering::SeqCst);
+        self.squeeze.watching.fetch_add(1, Ordering::SeqCst);
+        // Whoever looks at the room from here on sees what a change that
+        // missed the count gave back.
+        core::sync::atomic::fence(Ordering::SeqCst);
         RoomWatch {
             squeeze: Arc::clone(&self.squeeze),
             changed,
@@ -1758,6 +1834,14 @@ impl Footprints {
         LackProbe {
             footprints: self,
             _here: std::marker::PhantomData,
+        }
+    }
+
+    /// Work on this thread got past the refusal it met last: what stops it
+    /// later is not that. For whoever made room itself and asked again.
+    pub(crate) fn refusal_overcome(&self) {
+        if matches!(PROBED.get(), Probed::Refused(_)) {
+            PROBED.set(Probed::Clear);
         }
     }
 

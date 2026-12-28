@@ -50,6 +50,7 @@ fn a_lack_is_over_once_exactly_that_room_is_there() {
     let lack = |need| Lack::Endpoint {
         footprint: Arc::clone(footprint),
         need,
+        beside: None,
     };
     assert!(lack(room).is_over(engine.space()));
     assert!(!lack(room + 1).is_over(engine.space()));
@@ -57,9 +58,11 @@ fn a_lack_is_over_once_exactly_that_room_is_there() {
 }
 
 /// Work refused beside admitted writes lacks room on that endpoint until they
-/// give back what it asked for, whatever files alone would leave it; and what
-/// the work itself held when it was refused is no room that came back. Bug
-/// prevented: the same work tried again at once, refused each time.
+/// give back what it asked for, whatever files alone would leave it. What the
+/// work itself held when it was refused is no room that came back, and what it
+/// was admitted for since, cleaning up, is nothing it lacked. Bugs prevented:
+/// the same work tried again at once, refused each time; and a wait for more
+/// room than it needs.
 #[test]
 fn a_lack_beside_admitted_writes_lasts_until_they_give_enough_back() {
     let (_dir, engine) = engine(LIMIT);
@@ -73,7 +76,9 @@ fn a_lack_beside_admitted_writes_lasts_until_they_give_enough_back() {
     footprint
         .admit(2 * quarter, Admit::Recovery)
         .expect_err("a quarter is left");
+    let cleaning = footprint.admit(quarter, Admit::Recovery).unwrap();
     drop(own);
+    drop(cleaning);
     let lack = probe.found();
     assert!(
         matches!(&lack, Lack::Endpoint { footprint: full, .. } if Arc::ptr_eq(full, footprint)),
@@ -84,7 +89,9 @@ fn a_lack_beside_admitted_writes_lasts_until_they_give_enough_back() {
         "it needs three quarters, two are free"
     );
     drop(others);
-    assert!(lack.is_over(engine.space()));
+    let fourth = footprint.admit(quarter, Admit::Recovery).unwrap();
+    assert!(lack.is_over(engine.space()), "three quarters are enough");
+    drop(fourth);
 }
 
 /// A refused client write needs room below the ceiling client writes are held
