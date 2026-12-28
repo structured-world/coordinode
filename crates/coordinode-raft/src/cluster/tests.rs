@@ -273,9 +273,25 @@ async fn a_checkpoint_covers_an_entry_applied_before_the_rest_of_its_batch() {
         metrics.snapshot.map(|id| id.index)
     };
 
-    write(1).await.expect("joined").expect("the first write");
+    // The one entry a new leader appends on its own, at any moment after it
+    // leads: applied first, it takes no index between the test's writes.
+    let mut applied = node.subscribe_applied();
+    let recorded = applied.wait_for(|_| node.version.group_pair().is_some());
+    let recorded = tokio::time::timeout(WAIT, recorded).await;
+    drop(
+        recorded
+            .expect("recorded in time")
+            .expect("the member runs"),
+    );
+
+    let written = write(1).await.expect("joined").expect("the first write");
     node.checkpoint().await.expect("the first checkpoint");
     let covered = node.applied_index();
+    assert_eq!(
+        written.applied_index,
+        Some(covered),
+        "the write is the last"
+    );
     assert_eq!(snapshot(), Some(covered), "nothing is left to cover");
 
     // While the state machine is busy, what commits waits, and is then
