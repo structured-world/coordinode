@@ -27,6 +27,9 @@
 //! group forms, and a joining node is provisioned with it.
 
 pub mod admission;
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod answering_peer;
 mod append_reply;
 mod catch_up;
 mod compaction;

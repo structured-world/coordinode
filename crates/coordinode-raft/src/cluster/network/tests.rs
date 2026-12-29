@@ -8,9 +8,8 @@ use openraft::error::StreamingError;
 use tokio::time::Instant;
 
 use super::*;
+use crate::cluster::answering_peer::asking_one_that_answers;
 use crate::member::MemberIdentity;
-use crate::proto::replication::RaftEmpty;
-use crate::proto::replication::raft_service_server::{RaftService, RaftServiceServer};
 use crate::storage::{EngineWork, GroupPairs, SnapshotMeta, StoredMembership, Vote};
 
 const PEER: u64 = 2;
@@ -314,70 +313,17 @@ async fn a_dropped_snapshot_still_dialing_frees_its_pinned_store() {
     snapshot_lets_go(Before::Nothing, End::Dropped).await;
 }
 
-/// A peer that admits every snapshot and answers it with `0`, if anything.
-struct Answering(Option<RaftPayload>);
-
-type Answers = futures_util::stream::Iter<std::vec::IntoIter<Result<RaftPayload, tonic::Status>>>;
-
-fn not_asked<T>() -> Result<tonic::Response<T>, tonic::Status> {
-    Err(tonic::Status::unimplemented("only snapshots are answered"))
-}
-
-#[tonic::async_trait]
-impl RaftService for Answering {
-    async fn vote(
-        &self,
-        _: tonic::Request<RaftPayload>,
-    ) -> Result<tonic::Response<RaftPayload>, tonic::Status> {
-        not_asked()
-    }
-
-    async fn pre_vote(
-        &self,
-        _: tonic::Request<RaftPayload>,
-    ) -> Result<tonic::Response<RaftPayload>, tonic::Status> {
-        not_asked()
-    }
-
-    async fn append_entries(
-        &self,
-        _: tonic::Request<RaftPayload>,
-    ) -> Result<tonic::Response<RaftPayload>, tonic::Status> {
-        not_asked()
-    }
-
-    type StreamAppendStream = Answers;
-
-    async fn stream_append(
-        &self,
-        _: tonic::Request<tonic::Streaming<RaftPayload>>,
-    ) -> Result<tonic::Response<Answers>, tonic::Status> {
-        not_asked()
-    }
-
-    type SnapshotStream = Answers;
-
-    async fn snapshot(
-        &self,
-        _: tonic::Request<tonic::Streaming<RaftPayload>>,
-    ) -> Result<tonic::Response<Answers>, tonic::Status> {
-        let answers: Vec<_> = self.0.iter().cloned().map(Ok).collect();
-        Ok(tonic::Response::new(futures_util::stream::iter(answers)))
-    }
-
-    async fn transfer_leader(
-        &self,
-        _: tonic::Request<RaftPayload>,
-    ) -> Result<tonic::Response<RaftEmpty>, tonic::Status> {
-        not_asked()
-    }
-
-    async fn members(
-        &self,
-        _: tonic::Request<RaftPayload>,
-    ) -> Result<tonic::Response<RaftPayload>, tonic::Status> {
-        not_asked()
-    }
+/// What `call` of the forming group comes to when its peer gives `answers`.
+async fn answered<T>(
+    answers: Vec<RaftPayload>,
+    call: impl AsyncFnOnce(&mut GrpcNetwork) -> T,
+) -> T {
+    let pki = TestPki::new();
+    asking_one_that_answers(&pki, PEER, answers, async |addr| {
+        let (mut network, _closing, _applied) = network_to(&pki, addr, Before::Nothing).await;
+        call(&mut network).await
+    })
+    .await
 }
 
 /// What a snapshot of the forming group comes to when its peer answers it
@@ -385,27 +331,6 @@ impl RaftService for Answering {
 async fn snapshot_answered(
     answer: Option<RaftPayload>,
 ) -> Result<openraft::raft::SnapshotResponse<C>, StreamingError<C>> {
-    let pki = TestPki::new();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    let addr = listener.local_addr().expect("addr").to_string();
-    let bounds = PeerTimeouts::default();
-    let incoming = coordinode_wire::peer::incoming(
-        listener,
-        Some(&pki.context(PEER)),
-        coordinode_wire::peer::Accept {
-            clients: None,
-            handshake_timeout: bounds.handshake,
-            keepalive: bounds.keepalive,
-        },
-    )
-    .expect("listener TLS");
-    let server = tonic::transport::Server::builder()
-        .add_service(RaftServiceServer::new(Answering(answer)))
-        .serve_with_incoming(incoming);
-    let (mut network, _closing, _applied) = network_to(&pki, addr, Before::Nothing).await;
-
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = StorageEngine::open(&StorageConfig::with_endpoints(vec![EndpointConfig::new(
         "default",
@@ -425,15 +350,24 @@ async fn snapshot_answered(
             _work: EngineWork::default().start(),
         },
     };
-    let sent = network.full_snapshot(
-        Vote::new_committed(1, 1),
-        snapshot,
-        std::future::pending(),
-        RPCOption::new(DIAL * 4),
-    );
-    tokio::select! {
-        served = server => unreachable!("the peer stopped serving: {served:?}"),
-        sent = sent => sent,
+    answered(answer.into_iter().collect(), async |network| {
+        network
+            .full_snapshot(
+                Vote::new_committed(1, 1),
+                snapshot,
+                std::future::pending(),
+                RPCOption::new(DIAL * 4),
+            )
+            .await
+    })
+    .await
+}
+
+/// `answer` said to be of `group`.
+fn payload_of(group: u64, answer: &impl serde::Serialize) -> RaftPayload {
+    RaftPayload {
+        data: rmp_serde::to_vec(answer).expect("encode"),
+        group,
     }
 }
 
@@ -441,10 +375,7 @@ async fn snapshot_answered(
 fn answer_of(group: u64) -> Option<RaftPayload> {
     let vote = Vote::new_committed(1, 1);
     let response = openraft::raft::SnapshotResponse::<C>::new(vote);
-    Some(RaftPayload {
-        data: rmp_serde::to_vec(&response).expect("encode"),
-        group,
-    })
+    Some(payload_of(group, &response))
 }
 
 /// An answer for another group is not taken for this group's: it would move
@@ -466,6 +397,77 @@ async fn a_snapshot_counts_only_when_its_own_group_answers() {
             "{refused:?}"
         );
     }
+}
+
+/// Whether `refused` is a call refused for an answer of another group.
+fn is_of_another_group<T>(refused: &Result<T, RPCError<C>>) -> bool {
+    matches!(refused, Err(RPCError::Unreachable(e)) if e.to_string().contains("answered for group"))
+}
+
+/// A vote granted by another group elects nobody here, and neither does its
+/// promise of one. Bug prevented: the answer was read without its group, and
+/// a member of two groups could be counted for the one not asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vote_counts_only_when_its_own_group_grants_it() {
+    let own = crate::cluster::GroupId::FORMING.raw();
+    let granted = openraft::raft::VoteResponse::<C>::new(Vote::new(3, 1), None, true);
+    for pre_vote in [false, true] {
+        let asked = |group| {
+            answered(
+                vec![payload_of(group, &granted)],
+                async move |network: &mut GrpcNetwork| {
+                    let request = openraft::raft::VoteRequest::new(Vote::new(3, 1), None);
+                    let option = RPCOption::new(DIAL);
+                    if pre_vote {
+                        network.pre_vote(request, option).await
+                    } else {
+                        network.vote(request, option).await
+                    }
+                },
+            )
+        };
+        let taken = asked(own).await.expect("taken");
+        assert_eq!(taken, granted, "pre-vote: {pre_vote}");
+        let refused = asked(own + 1).await;
+        assert!(
+            is_of_another_group(&refused),
+            "pre-vote: {pre_vote}, {refused:?}"
+        );
+    }
+}
+
+/// Entries another group accepted are not accepted here: each answer of a
+/// stream is of the group that sent it, one after good ones too. Bug
+/// prevented: the answer was read without its group, and the leader counted
+/// entries towards their commit on a member that never took them.
+#[tokio::test(flavor = "multi_thread")]
+async fn entries_count_only_when_their_own_group_accepts_them() {
+    let own = crate::cluster::GroupId::FORMING.raw();
+    let accepted = |index| crate::storage::LogId::new(Vote::new_committed(1, 1).leader_id, index);
+    let answers = [(own, 4), (own + 1, 9)]
+        .map(|(group, index)| payload_of(group, &AppendReply::Accepted(Some(accepted(index)))));
+    let told = answered(answers.into(), async |network: &mut GrpcNetwork| {
+        let request = openraft::raft::AppendEntriesRequest {
+            vote: Vote::new_committed(1, 1),
+            prev_log_id: None,
+            entries: Vec::new(),
+            leader_commit: None,
+        };
+        let requests = futures_util::stream::once(std::future::ready(request))
+            .chain(futures_util::stream::pending());
+        let replies = network
+            .stream_append(requests, RPCOption::new(DIAL))
+            .await
+            .expect("opened");
+        replies.take(2).collect::<Vec<_>>().await
+    })
+    .await;
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(
+        matches!(&told[0], Ok(Ok(Some(through))) if *through == accepted(4)),
+        "{told:?}"
+    );
+    assert!(is_of_another_group(&told[1]), "{told:?}");
 }
 
 /// A transport that read part of the requests and stopped, as under flow

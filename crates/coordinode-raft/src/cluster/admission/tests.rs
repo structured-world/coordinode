@@ -130,6 +130,65 @@ fn a_membership_binds_identities_to_members() {
     assert_eq!(view.find(&spiffe("node")), None);
 }
 
+/// The members of another group are not taken for this group's, though both
+/// groups are of one deployment and the answer is otherwise the same. Bug
+/// prevented: only the deployment was checked, and a peer that is a member of
+/// the other group alone was admitted to this one.
+#[tokio::test(flavor = "multi_thread")]
+async fn members_are_learnt_only_from_an_answer_of_their_own_group() {
+    use coordinode_test_fixtures::TestPki;
+
+    use crate::cluster::answering_peer::asking_one_that_answers;
+    use crate::proto::replication::RaftPayload;
+    use crate::storage::GroupPairs;
+
+    const PEER: u64 = 2;
+    let (own, deployment) = (GroupId::FORMING, DeploymentId([9; 16]));
+    let told = MembersReply {
+        deployment: Some(deployment),
+        view: MemberView {
+            index: Some(4),
+            members: vec![member(PEER, Some(spiffe("node/2")), true)],
+        },
+    };
+    let asked = async |group: u64| {
+        let pki = TestPki::new();
+        let answer = RaftPayload {
+            data: rmp_serde::to_vec(&told).expect("encode"),
+            group,
+        };
+        asking_one_that_answers(&pki, PEER, vec![answer], async |addr| {
+            let (_applied, pairs) = tokio::sync::watch::channel(GroupPairs::from(Vec::new()));
+            let pair = coordinode_core::version::VersionPair {
+                engine: 1,
+                host_epoch: 0,
+            };
+            let ask = Ask {
+                group: own,
+                deployment,
+                known: None,
+                connections: Arc::new(PeerConnections::new(pki.context(1))),
+                gate: Arc::new(VersionGate::new(1, own, pair, pairs, Arc::default())),
+            };
+            let node = MemberNode::new(addr, Some(MemberIdentity::from(&pki.identity(PEER))));
+            ask.ask_one(&member_target(&node).expect("an identity"))
+                .await
+        })
+        .await
+    };
+    let taken = asked(own.raw()).await.expect("taken");
+    assert_eq!(taken.index, Some(4));
+    assert_eq!(taken.find(&spiffe("node/2")), Some((PEER, true)));
+
+    let refused = asked(own.raw() + 1).await.err();
+    assert!(
+        refused
+            .as_ref()
+            .is_some_and(|why| why.contains("answered for group")),
+        "{refused:?}"
+    );
+}
+
 /// A call speaking for another member than the one its caller is bound
 /// to is refused, naming why.
 #[test]
