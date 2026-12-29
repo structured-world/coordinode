@@ -1203,7 +1203,8 @@ struct ReceivedTree {
 ///
 /// `dir` exists or cannot be written, the stream is malformed, truncated or
 /// fails its checksum, a tree cannot be rebuilt from it, a tree of a
-/// namespace its catalog holds live is missing, or the receive was given up.
+/// namespace its catalog holds live or of a table it declares is missing, or
+/// the receive was given up.
 pub fn receive_store(
     reader: &mut impl Read,
     dir: &Path,
@@ -1270,10 +1271,18 @@ fn receive_store_on(
             // Bounded by the bytes on this disk: no overflow.
             TreeName::Table(..) => received.tables += tree.bytes,
         }
-        let catalog = tree.name == TreeName::Partition(TreeId::system(Partition::Deployment));
+        let name = tree.name.clone();
         let rebuilt = restore_tree(&received.config, tree)?;
-        if catalog {
-            live.extend(live_in(&rebuilt, lsm_tree::SeqNo::MAX)?);
+        match name {
+            TreeName::Partition(id) if id == TreeId::system(Partition::Deployment) => {
+                live.extend(live_in(&rebuilt, lsm_tree::SeqNo::MAX)?);
+            }
+            #[cfg(feature = "columnar")]
+            TreeName::Partition(TreeId {
+                scope: Scope::Namespace(namespace),
+                part: Partition::Schema,
+            }) => check_tables(&names, namespace, &rebuilt)?,
+            _ => {}
         }
     }
     check_complete(&names, &live)?;
@@ -1298,6 +1307,32 @@ fn check_complete(received: &ReceivedNames, live: &[NamespaceId]) -> StorageResu
             if !received.contains(&tree) {
                 return Err(malformed(format!("tree {} is missing", tree.encode())));
             }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a transfer without the tree of a table that `schema`, the received
+/// Schema tree of `namespace`, declares: an install makes the member's tables
+/// exactly the ones sent, so it would drop that table with its rows. A tree
+/// no table is declared for is what a drop cut short left, and no error.
+#[cfg(feature = "columnar")]
+fn check_tables(
+    received: &ReceivedNames,
+    namespace: NamespaceId,
+    schema: &lsm_tree::AnyTree,
+) -> StorageResult<()> {
+    for (table, label) in crate::engine::table_trees::declared_tables_in(schema)? {
+        // Under its own name, or under an id with its identity when it
+        // replaced another of the name.
+        let sent = [false, true].into_iter().any(|replaces| {
+            let tree = crate::columnar::tree_id(&table, label, replaces);
+            received.contains(&TreeName::Table(namespace, tree))
+        });
+        if !sent {
+            return Err(malformed(format!(
+                "the tree of table {table} of {namespace} is missing"
+            )));
         }
     }
     Ok(())
