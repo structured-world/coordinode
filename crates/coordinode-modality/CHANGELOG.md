@@ -2,6 +2,40 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.21.0 - 2026-12-29
+
+### Fixed
+
+- *(query)* read a label's carriers from one catalog view
+- *(index)* let a dropped index go once its commit lands
+- *(vector)* read stored nodes one at a time and miss none
+- *(vector)* tell a failed survey by its generation
+- *(vector)* bind an undeclared dimension in the catalog
+- *(index)* list a build's repairs on the reader's view
+- *(restore)* settle only the candidate a load read
+- *(restore)* accept a label change settling under a load
+- *(schema)* let a transaction see its own declarations
+- *(restore)* pay for the labels a batch depends on
+- *(restore)* pay for the implications a cycle check reads
+- *(restore)* hold a loaded type to what its label became
+- *(schema)* keep implications whole across drops and loads
+- *(schema)* find implying types by a reverse index
+
+### Performance
+
+- *(index)* learn of dropped definitions without a search
+- *(schema)* look for an own binding only after a schema change
+
+### Testing
+
+- *(vector)* cover reads that stop or miss a node
+- *(schema)* read a definition once before counting its check
+- *(schema)* state what each refusal comes from
+- *(schema)* keep the block cache out of a check's memory
+- *(schema)* stage the records of declared implications
+- *(schema)* measure what a cycle check leaves the commit
+- *(schema)* measure the check of a published cycle
+
 ## v0.20.0 - 2026-12-26
 
 ### Documentation

@@ -2,6 +2,19 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.21.0 - 2026-12-29
+
+### Fixed
+
+- *(search)* forget a removed file's name with its removal
+- *(search)* charge a removed file while a search maps it
+- *(storage)* keep charging what a failed removal leaves
+
+### Testing
+
+- *(search)* open nothing under a removed name
+- *(search)* read a reused name as its own file
+
 ## v0.20.0 - 2026-12-26
 
 ### Fixed

@@ -2,6 +2,77 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.21.0 - 2026-12-29
+
+### Documentation
+
+- *(query)* say what an empty index delta does not prove
+- *(query)* link a public item from public docs
+
+### Fixed
+
+- *(query)* read a label's carriers from one catalog view
+- *(embed)* cover a definition in force by its receipt
+- *(index)* let a dropped index go once its commit lands
+- *(vector)* read stored nodes one at a time and miss none
+- *(vector)* tell a refused outcome before the graph
+- *(vector)* keep the graph of a build with no outcome
+- *(vector)* read the index before a build resumes
+- *(vector)* tell a failed survey by its generation
+- *(vector)* bind an undeclared dimension in the catalog
+- *(index)* find a build and its repairs on one view
+- *(index)* list a build's repairs on the reader's view
+- *(vector)* judge a vector by one registration
+- *(vector)* hold a commit's first vectors together
+- *(vector)* judge an index again once it is replaced
+- *(vector)* refuse a failed index under partial recall
+- *(vector)* report an answer by the state its search met
+- *(server)* report the health of the index searched
+- *(index)* refuse a write a proved change cannot take
+- *(vector)* refuse a change an index cannot take
+- *(vector)* refuse a filled graph of another dimension
+- *(vector)* bind a build to the declared dimension
+- *(index)* end an index wait with its statement
+- *(index)* follow a change after a failed catalog read
+- *(query)* let a rebuild wait for a commit it meets
+- *(vector)* claim freshness only for what the index holds
+- *(query)* read back the rows of a table made in the same transaction
+- *(schema)* let a transaction see its own declarations
+- *(schema)* keep implications whole across drops and loads
+- *(schema)* find implying types by a reverse index
+
+### Performance
+
+- *(query)* resolve a label once per look at a change
+- *(storage)* install a snapshot's trees as a group
+- *(index)* learn of dropped definitions without a search
+
+### Refactored
+
+- *(query)* name the steps of a certification's end
+- *(query)* part a vector scan from its progress
+- split three functions at their own steps
+
+### Testing
+
+- *(query)* bind a label between two reads of one view
+- *(index)* cover drops that race the index build
+- *(vector)* cover reads that stop or miss a node
+- *(vector)* hold the graph after a refused outcome
+- *(vector)* meet a build that cannot record its outcome
+- *(vector)* take up a build whose index was not read
+- *(vector)* race two first vectors of an index
+- *(vector)* replace an index judging a vector
+- *(vector)* replace an index a read waits for
+- *(vector)* read a failed and a following index
+- *(vector)* report the state a partial answer had
+- *(vector)* register a filled graph of another dimension
+- *(index)* bound a deaf wait inside the test's time
+- *(index)* cover a catalog read that fails once
+- *(query)* rebuild an index beside a catalog commit
+- *(vector)* the watermark covers only what the index holds
+- *(query)* hold the catalog view of the reverse carriers
+
 ## v0.20.0 - 2026-12-26
 
 ### Fixed

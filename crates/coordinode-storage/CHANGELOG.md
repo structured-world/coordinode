@@ -2,6 +2,53 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.21.0 - 2026-12-29
+
+### Fixed
+
+- *(storage)* sync a commit no log holds before answering
+- *(storage)* tell a wait for room only what it waits for
+- *(storage)* wait for the room a refused record needs
+- *(storage)* give back room of a file never made
+- *(storage)* build a received store without syncing it
+- *(storage)* keep charging what a failed removal leaves
+- *(vector)* bind an undeclared dimension in the catalog
+- *(restore)* settle only the candidate a load read
+- *(restore)* accept a label change settling under a load
+- *(vector)* claim freshness only for what the index holds
+- *(query)* read back the rows of a table made in the same transaction
+- *(restore)* hold a loaded type to what its label became
+- *(storage)* remove the rows a cut short table drop left
+- *(raft)* refuse a peer that lays the catalog out otherwise
+- *(raft)* pay for a definition only while an image check reads it
+- *(schema)* keep implications whole across drops and loads
+- *(schema)* find implying types by a reverse index
+
+### Performance
+
+- *(storage)* write a received store in large pieces
+- *(raft)* read only field names to check a snapshot
+- *(storage)* install a snapshot's trees as a group
+- *(index)* learn of dropped definitions without a search
+
+### Refactored
+
+- *(storage)* name the steps of a commit
+
+### Testing
+
+- *(storage)* name what the unjournalled commit tests import
+- *(storage)* schema changes and controls of an unlogged commit
+- *(storage)* cut the power after a commit without a journal
+- *(storage)* count the writes of a received store
+- a refused record waits for room, not for the disk
+- tell a table from a pooled file, a wake from an install
+- *(storage)* fail the sync an intent really waits for
+- *(storage)* count the syncs of a received store
+- *(vector)* cover reads that stop or miss a node
+- *(claims)* tell a write check from a read definition
+- *(schema)* stage the records of declared implications
+
 ## v0.20.0 - 2026-12-26
 
 ### Documentation

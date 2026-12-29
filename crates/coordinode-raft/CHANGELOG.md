@@ -2,6 +2,51 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.21.0 - 2026-12-29
+
+### Documentation
+
+- *(raft)* say who is told the members
+
+### Fixed
+
+- *(raft)* take a peer's answer only for the group it was asked for
+- *(raft)* checkpoint through what is applied, not reported
+- *(storage)* tell a wait for room only what it waits for
+- *(storage)* wait for the room a refused record needs
+- *(raft)* let a member take a snapshot as long as it needs
+- *(raft)* free what a call holds while its peer is dialed
+- *(raft)* refuse a peer that lays the catalog out otherwise
+- *(raft)* pay for a definition only while an image check reads it
+- *(schema)* keep implications whole across drops and loads
+
+### Performance
+
+- *(raft)* read only field names to check a snapshot
+- *(storage)* install a snapshot's trees as a group
+
+### Refactored
+
+- split three functions at their own steps
+
+### Testing
+
+- *(raft)* hold every answer of a peer to its group
+- *(raft)* let the leader record its version first
+- *(raft)* register the writes the cut tests propose
+- *(raft)* call a checkpoint between entries applied together
+- *(raft)* purge the log only as far as its snapshot
+- *(raft)* name what the transfer tests import
+- a refused record waits for room, not for the disk
+- tell a table from a pooled file, a wake from an install
+- *(raft)* say where a hosted group's time goes
+- *(raft)* refuse the undecodable request, not the heartbeat
+- *(raft)* cover a member slower than a call to take a snapshot
+- *(storage)* count the syncs of a received store
+- *(raft)* keep the rows of a full member's snapshot off its log
+- *(raft)* bound what a call to a silent peer holds
+- *(raft)* ask an installed store what implies a label
+
 ## v0.20.0 - 2026-12-26
 
 ### Added
