@@ -4010,6 +4010,101 @@ impl<'a> ProjectionOutputs<'a> {
     }
 }
 
+/// `predicate`, a condition on the rows a projection of `items` gives, as the
+/// same condition on the row each is projected from. `None` unless every name
+/// it reads is passed on as it is, or stands for a bare variable, or for a
+/// property of one that the condition reads as a value.
+pub(crate) fn before_projection(
+    predicate: &crate::plan::expr::Expr,
+    items: &[ProjectItem],
+) -> Option<crate::plan::expr::Expr> {
+    use crate::plan::expr::Expr as PExpr;
+    // A `*` after a name may take the name back.
+    if items.iter().skip(1).any(|item| item.expr == PExpr::Star)
+        || ProjectionOutputs::of(items)
+            .first_unresolved(predicate, &mut Vec::new())
+            .is_some()
+    {
+        return None;
+    }
+    // From the last: a name given twice is the last one's.
+    let given: Vec<(&str, &PExpr)> = items
+        .iter()
+        .rev()
+        .filter_map(|item| match (item.alias.as_deref(), &item.expr) {
+            (Some(alias), expr) => Some((alias, expr)),
+            (None, expr @ PExpr::Variable(name)) => Some((name, expr)),
+            _ => None,
+        })
+        .collect();
+    let mut read = Vec::new();
+    crate::executor::runner::collect_expr_vars(predicate, &mut read);
+    let same_before = |name: &String| match given.iter().find(|(alias, _)| alias == name) {
+        None | Some((_, PExpr::Variable(_))) => true,
+        Some((_, PExpr::Property { base, .. })) => {
+            matches!(**base, PExpr::Variable(_)) && reads_as_value(predicate, name)
+        }
+        Some(_) => false,
+    };
+    if !read.iter().all(same_before) {
+        return None;
+    }
+    let is_renamed = |name: &String| {
+        given
+            .iter()
+            .find(|(alias, _)| alias == name)
+            .is_some_and(|(_, expr)| !matches!(expr, PExpr::Variable(same) if same == name))
+    };
+    if !read.iter().any(is_renamed) {
+        return Some(predicate.clone());
+    }
+    // A list variable of the condition could take the name put in.
+    if binds_locals(predicate) {
+        return None;
+    }
+    substitute_aliases(predicate.clone(), &given, &mut Vec::new()).ok()
+}
+
+/// Whether `expr` holds an expression with variables of its own.
+fn binds_locals(expr: &crate::plan::expr::Expr) -> bool {
+    use crate::plan::expr::Expr as PExpr;
+    if matches!(
+        expr,
+        PExpr::ListComprehension { .. } | PExpr::ListQuantifier { .. } | PExpr::Reduce { .. }
+    ) {
+        return true;
+    }
+    let mut any = false;
+    for_each_child(expr, |child| any |= binds_locals(child));
+    any
+}
+
+/// Whether `expr` reads the variable `name` only as an operand of comparisons,
+/// tests and arithmetic, where any expression of the same value may stand for
+/// it. A function may tell a variable from a value, and a field read of one
+/// may find a column of that name.
+fn reads_as_value(expr: &crate::plan::expr::Expr, name: &str) -> bool {
+    use crate::plan::expr::Expr as PExpr;
+    match expr {
+        PExpr::Variable(_) => true,
+        PExpr::Binary { .. }
+        | PExpr::Unary { .. }
+        | PExpr::IsNull { .. }
+        | PExpr::IsTyped { .. }
+        | PExpr::In { .. }
+        | PExpr::StringMatch { .. } => {
+            let mut all = true;
+            for_each_child(expr, |child| all &= reads_as_value(child, name));
+            all
+        }
+        other => {
+            let mut read = Vec::new();
+            crate::executor::runner::collect_expr_vars(other, &mut read);
+            read.iter().all(|read| read != name)
+        }
+    }
+}
+
 /// Call `f` on each direct child expression of `expr` that is evaluated in
 /// the same scope (local binders and subqueries are the caller's).
 pub(crate) fn for_each_child(

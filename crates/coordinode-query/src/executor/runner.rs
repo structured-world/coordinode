@@ -9306,22 +9306,36 @@ fn counted_nodes(
 /// The rows a LIMIT over `op` skips before those it keeps, when `op`'s rows
 /// are rows of one node scan in the scan's order: the scan itself, a
 /// projection without DISTINCT, a SKIP, or a filter, whose predicate goes
-/// to `residual`. A row SKIP drops below a filter may have passed it, so
-/// the skipped rows are counted among the passing ones either way. `None`
-/// for any other operator, which adds, merges or reorders rows, and for a
-/// filter whose predicate reads storage or names a temporal instant.
+/// to `residual`, said in the names of the scan's own rows. A row SKIP drops
+/// below a filter may have passed it, so the skipped rows are counted among
+/// the passing ones either way. `None` for any other operator, which adds,
+/// merges or reorders rows, and for a filter whose predicate reads storage,
+/// names a temporal instant, may answer otherwise when asked again, or cannot
+/// be judged on the scan's row.
 fn scan_rows_reach(
     op: &LogicalOp,
     searches: &super::text_searches::TextSearches,
     residual: &mut Vec<crate::plan::expr::Expr>,
 ) -> Option<usize> {
     match op {
-        LogicalOp::NodeScan { .. } => Some(0),
+        LogicalOp::NodeScan { variable, .. } => {
+            let mut read = Vec::new();
+            for predicate in residual.iter() {
+                collect_expr_vars(predicate, &mut read);
+            }
+            read.iter().all(|name| name == variable).then_some(0)
+        }
         LogicalOp::Project {
             input,
+            items,
             distinct: false,
             ..
-        } => scan_rows_reach(input, searches, residual),
+        } => {
+            for predicate in residual.iter_mut() {
+                *predicate = crate::planner::builder::before_projection(predicate, items)?;
+            }
+            scan_rows_reach(input, searches, residual)
+        }
         LogicalOp::Skip { input, count } => match eval_neutral(count, &Row::new()).ok()? {
             Value::Int(skip) => usize::try_from(skip)
                 .ok()?
@@ -9331,7 +9345,10 @@ fn scan_rows_reach(
         LogicalOp::Filter { input, predicate } => {
             let mut instants = Vec::new();
             named_instants(predicate, searches, &mut instants);
-            if neutral_contains_subplan(predicate) || !instants.is_empty() {
+            if neutral_contains_subplan(predicate)
+                || !instants.is_empty()
+                || !crate::planner::builder::repeatable(predicate)
+            {
                 return None;
             }
             residual.push(predicate.clone());
@@ -10081,7 +10098,7 @@ impl<'s, 'b, R: RowRevision> NodeScanFold<'s, 'b, R> {
             env,
             &mut self.kept,
         )? {
-            self.keep(row)?;
+            self.keep(row, &env.declared)?;
         }
         Ok(())
     }
@@ -10099,10 +10116,15 @@ impl<'s, 'b, R: RowRevision> NodeScanFold<'s, 'b, R> {
         self.passing
     }
 
-    /// Keep `row`, already charged to `kept` as it was built.
-    fn keep(&mut self, row: Row) -> Result<(), ExecutionError> {
+    /// Keep `row`, already charged to `kept` as it was built. The filters
+    /// compare under `declared`, as the operators above will.
+    fn keep(
+        &mut self,
+        row: Row,
+        declared: &super::members::Declared<'_>,
+    ) -> Result<(), ExecutionError> {
         if self.residual.iter().all(|predicate| {
-            crate::executor::eval_neutral::eval_neutral(predicate, &row)
+            eval_neutral_in(predicate, &row, declared)
                 .is_ok_and(|value| crate::executor::eval::is_truthy(&value))
         }) {
             self.passing += 1;
@@ -17452,7 +17474,7 @@ fn collect_filter_variables(op: &LogicalOp, vars: &mut Vec<String>) {
 
 /// Extract variable names from an expression tree.
 /// Covers all `Expr` variants that can contain nested variables.
-fn collect_expr_vars(expr: &crate::plan::expr::Expr, vars: &mut Vec<String>) {
+pub(crate) fn collect_expr_vars(expr: &crate::plan::expr::Expr, vars: &mut Vec<String>) {
     use crate::plan::expr::{Expr as PExpr, MapProjItem};
     match expr {
         PExpr::Variable(name) => vars.push(name.clone()),
