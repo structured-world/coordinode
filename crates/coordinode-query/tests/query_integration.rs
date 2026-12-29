@@ -2154,6 +2154,42 @@ fn a_percentile_that_is_no_number_is_refused() {
     }
 }
 
+/// A key that also reads what the projection drops is evaluated before it,
+/// with each alias replaced by what it names. A variable of a list expression
+/// may have the name put in: `m` stands for the row's `n` there still, not for
+/// the element, and the element keeps its own.
+#[test]
+fn order_by_reads_an_alias_among_list_variables() {
+    let fx = test_engine();
+    let mut interner = FieldInterner::new();
+    // By the second key alone the rows come as [2, 1].
+    for (key, expected) in [
+        // The element has a name of its own.
+        ("size([x IN [1] WHERE x = m])", [1, 2]),
+        // It has the name `m` stands for.
+        ("size([n IN [1] WHERE n = m])", [1, 2]),
+        ("[n IN [0] | n - m][0]", [1, 2]),
+        ("any(n IN [1] WHERE n = m)", [1, 2]),
+        ("reduce(n = 0, x IN [1] | n - m)", [1, 2]),
+        ("reduce(s = 0, n IN [1] | s - m)", [1, 2]),
+        // One such variable inside another, each of its own.
+        (
+            "size([n IN [1] WHERE size([n IN [n] WHERE n = m]) = 1])",
+            [1, 2],
+        ),
+        ("size([n IN [1] WHERE any(x IN [m] WHERE x = n)])", [1, 2]),
+        // The list is read before its element has the name.
+        ("[n IN [n] | 0 - n][0]", [1, 2]),
+        // The element has the alias's name, and hides it.
+        ("size([m IN [1] WHERE m = 1])", [2, 1]),
+    ] {
+        let query = format!("UNWIND [2, 1] AS n RETURN n AS m ORDER BY {key} DESC, n DESC");
+        let rows = run_cypher(&query, &fx.engine, &mut interner);
+        let order: Vec<_> = rows.iter().map(|row| row.get("m").cloned()).collect();
+        assert_eq!(order, expected.map(|m| Some(Value::Int(m))), "{query}");
+    }
+}
+
 /// An aggregate takes the arguments it is listed with, no more and no fewer.
 /// An extra one must not be dropped unread, a percentile must not become the
 /// median for want of its second one, and `*` stands for rows, which only
