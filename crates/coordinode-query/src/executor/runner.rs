@@ -9898,19 +9898,21 @@ fn read_label_members<R: RowRevision>(
                 Ok::<(), ExecutionError>(())
             })?;
         let env = NodeRowEnv::of(ctx);
-        for ((node, key), record) in batch.iter().zip(&keys).zip(&records) {
+        // Each record is let go once its row is built, so the next row is
+        // built in the memory it held.
+        for ((node, key), record) in batch.iter().zip(&keys).zip(records) {
             // A copy of a temporal node's state is no node record: the
             // node's versions answer.
-            let record = record.as_ref().filter(|paged| {
+            let record = record.filter(|paged| {
                 !coordinode_core::graph::node_history::is_node_copy(R::value(paged))
             });
             match record {
                 Some(paged) => {
-                    let value = R::value(paged);
+                    let value = R::value(&paged);
                     let bytes = kv_bytes(key, value);
                     tally.bytes += bytes;
                     let _row = budget.reserve(bytes)?;
-                    fold.row(key, value, R::of_paged(paged), &env)?;
+                    fold.row(key, value, R::of_paged(&paged), &env)?;
                     last_key = Some(key.clone());
                 }
                 // No plain record: a temporal node's versions, or a node
