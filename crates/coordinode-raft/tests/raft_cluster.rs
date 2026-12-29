@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use coordinode_core::txn::proposal::{
     MetadataCommand, Mutation, PartitionId, ProposalError, ProposalIdGenerator, ProposalPipeline,
-    RaftProposal,
+    RaftProposal, in_namespace,
 };
 use coordinode_core::txn::timestamp::Timestamp;
 use coordinode_raft::cluster::{
@@ -3056,7 +3056,9 @@ async fn await_condition(within: Duration, what: &str, cond: impl Fn() -> bool) 
 /// A follower that catches up by installing a snapshot reports the snapshot's
 /// entries as applied at once. On an idle cluster no later entry moves its
 /// applied watermark, so a causal read on it for an index the snapshot covers
-/// would otherwise wait for a write that never comes and time out.
+/// would otherwise wait for a write that never comes and time out. It then
+/// holds the newest value of every namespace, one the sender had closed for
+/// being idle included.
 #[tokio::test(flavor = "multi_thread")]
 async fn follower_caught_up_by_snapshot_serves_causal_reads_while_idle() {
     use openraft::async_runtime::watch::WatchReceiver;
@@ -3098,31 +3100,77 @@ async fn follower_caught_up_by_snapshot_serves_causal_reads_while_idle() {
             .expect("membership");
         tokio::time::sleep(Duration::from_millis(800)).await;
 
+        let pipeline = n1.node.pipeline();
+        let id_gen = ProposalIdGenerator::with_base(1u64 << 48);
+        let propose = |at: u64, mutations: Vec<Mutation>| {
+            pipeline
+                .propose_and_wait(&RaftProposal {
+                    id: id_gen.next(),
+                    mutations,
+                    commit_ts: Timestamp::from_raw(at),
+                    start_ts: Timestamp::from_raw(at - 1),
+                    bypass_rate_limiter: false,
+                })
+                .expect("propose")
+                .applied_index
+                .expect("a replicated write has an index")
+        };
+        let put = |key: &[u8], value: &[u8]| Mutation::Put {
+            partition: PartitionId::Node,
+            key: key.to_vec(),
+            value: value.to_vec(),
+        };
+        // One key with a value of its own in each of two namespaces, which
+        // node 3 holds before it goes down.
+        const KEY: &[u8] = b"node:1:both";
+        propose(
+            50,
+            unit![Mutation::Command(MetadataCommand::CreateNamespace {
+                name: "other".into(),
+                token: coordinode_storage::engine::metadata::namespace_token(),
+                storage: Default::default(),
+            })],
+        );
+        let sender = n1.engine.deployment();
+        let own = n1.engine.namespace();
+        let other = sender.namespace_id("other").expect("other");
+        assert_ne!(own, other);
+        let both = |of_own: &[u8], of_other: &[u8]| {
+            let mut mutations = in_namespace(own, [put(KEY, of_own)]);
+            mutations.extend(in_namespace(other, [put(KEY, of_other)]));
+            mutations
+        };
+        let held = |engine: &StorageEngine, id| {
+            engine
+                .deployment()
+                .engine(id)
+                .expect("bind")
+                .get(Partition::Node, KEY)
+                .expect("read")
+                .map(|value| value.to_vec())
+        };
+        let before = propose(51, both(b"own-before", b"other-before"));
+        await_condition(Duration::from_secs(10), "node 3 applies both", || {
+            n3.applied_through() > before
+        })
+        .await;
+        assert_eq!(held(&e3, own).as_deref(), Some(&b"own-before"[..]));
+        assert_eq!(held(&e3, other).as_deref(), Some(&b"other-before"[..]));
+
         // Node 3 goes down while the other two keep committing.
         n3.shutdown().await.expect("shutdown n3");
         drop(n3);
         drop(e3);
 
-        let pipeline = n1.node.pipeline();
-        let id_gen = ProposalIdGenerator::with_base(1u64 << 48);
+        propose(100, both(b"own-after", b"other-after"));
         let mut last = 0;
         for i in 1..=5u64 {
-            last = pipeline
-                .propose_and_wait(&RaftProposal {
-                    id: id_gen.next(),
-                    mutations: unit![Mutation::Put {
-                        partition: PartitionId::Node,
-                        key: format!("node:1:idle-{i}").into_bytes(),
-                        value: b"v".to_vec(),
-                    }],
-                    commit_ts: Timestamp::from_raw(100 + i),
-                    start_ts: Timestamp::from_raw(99 + i),
-                    bypass_rate_limiter: false,
-                })
-                .expect("propose")
-                .applied_index
-                .expect("a replicated write has an index");
+            last = propose(
+                100 + i,
+                unit![put(format!("node:1:idle-{i}").as_bytes(), b"v")],
+            );
         }
+        assert!(last > before);
 
         // Snapshot and purge on the leader, so node 3 can catch up only from
         // the snapshot.
@@ -3145,9 +3193,25 @@ async fn follower_caught_up_by_snapshot_serves_causal_reads_while_idle() {
         })
         .await;
 
+        // The sender closes the second namespace for being idle, as its own
+        // passes do. Two passes in a row: the first may find it reached since
+        // the one before. It takes a snapshot for node 3 all along, and one
+        // that opens the namespace again is right to: what counts is what
+        // node 3 installs of a namespace closed after its last write.
+        await_condition(Duration::from_secs(10), "the sender closes it", || {
+            (0..2).any(|_| {
+                sender.close_idle_namespaces().expect("pass");
+                !sender.namespace_is_open(other)
+            })
+        })
+        .await;
+
         // Restart node 3. The port was free during the downtime, so another
         // test may hold it for a moment; retry the bind.
         let e3 = open3();
+        assert_eq!(held(&e3, own).as_deref(), Some(&b"own-before"[..]));
+        assert_eq!(held(&e3, other).as_deref(), Some(&b"other-before"[..]));
+        assert!(n1.node.is_leader().await, "the sender leads");
         let mut reopened = None;
         for _ in 0..20 {
             match RaftNode::open_cluster(
@@ -3193,6 +3257,18 @@ async fn follower_caught_up_by_snapshot_serves_causal_reads_while_idle() {
             .await
             .expect("the snapshot already holds the index");
         assert!(n3.applied_through() > last);
+        // Read from node 3's own store, no write committed since.
+        assert_eq!(
+            e3.deployment().namespace_id("other").expect("other"),
+            other,
+            "the namespace keeps its id"
+        );
+        assert_eq!(held(&e3, own).as_deref(), Some(&b"own-after"[..]));
+        assert_eq!(
+            held(&e3, other).as_deref(),
+            Some(&b"other-after"[..]),
+            "the namespace closed on the sender did not arrive"
+        );
 
         n1.node.shutdown().await.expect("s1");
         n2.node.shutdown().await.expect("s2");

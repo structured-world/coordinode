@@ -2951,10 +2951,28 @@ async fn an_entry_after_the_snapshot_wins_over_the_installed_value() {
     );
 }
 
+/// Close `namespace` of `engine`'s store for being idle, as the member's own
+/// passes do, and leave the namespace `engine` is bound to open.
+fn close_idle(engine: &StorageEngine, namespace: coordinode_core::namespace::NamespaceId) {
+    let deployment = engine.deployment();
+    assert!(deployment.namespace_is_open(namespace), "nothing to close");
+    // A pass skips a namespace reached since the one before, or held by a
+    // background pass for a moment.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while deployment.namespace_is_open(namespace) {
+        assert!(std::time::Instant::now() < deadline, "never closed");
+        deployment.close_idle_namespaces().expect("pass");
+    }
+    assert!(deployment.namespace_is_open(engine.namespace()));
+}
+
 /// A snapshot carries every namespace of the leader's catalog with its
-/// trees: the follower serves each one's rows after the install, under the
-/// same id, and a namespace the follower held that the leader's catalog does
-/// not name is gone, its directories with it.
+/// trees, one closed for being idle included: the follower serves each one's
+/// rows after the install, under the same id, and a namespace the follower
+/// held that the leader's catalog does not name is gone, its directories with
+/// it.
+/// Bug prevented: only the namespaces open at the pin were sent, and the
+/// install replaced the follower's rows of a closed one with none.
 #[tokio::test]
 async fn a_snapshot_installs_every_namespace_of_the_leader() {
     use coordinode_core::txn::proposal::in_namespace;
@@ -2987,16 +3005,28 @@ async fn a_snapshot_installs_every_namespace_of_the_leader() {
         )],
     )
     .await;
+    close_idle(&leader, other);
     let (meta, bytes) = sent(pinned(&mut sm).await);
 
     let (follower_dir, follower) = test_engine();
     // Ids are handed out by each store alone: the follower's second
     // namespace takes the id the leader's "other" has, and its third one an
     // id the leader's catalog does not hold.
-    follower
+    let second = follower
         .deployment()
         .create_namespace("second")
         .expect("create second");
+    assert_eq!(second, other);
+    // An earlier value under each key: the install replaces both.
+    follower
+        .put(Partition::Node, b"node:1:k", b"earlier-default")
+        .expect("the follower's row");
+    follower
+        .deployment()
+        .engine(second)
+        .expect("bind second")
+        .put(Partition::Node, b"node:1:k", b"earlier-other")
+        .expect("the follower's row of its second namespace");
     let stale = follower
         .deployment()
         .create_namespace("stale")
@@ -3035,6 +3065,79 @@ async fn a_snapshot_installs_every_namespace_of_the_leader() {
         "the second namespace's rows did not arrive"
     );
     assert!(!stale_dir.exists(), "the follower's own namespace stayed");
+}
+
+/// A member's checkpoint holds the rows of a namespace closed for being idle
+/// when it was taken. The member keeps no journal of its own a reopen could
+/// bring them back from, so the trees of the copy are what is read.
+/// Bug prevented: the copy's catalog named the namespace live and its trees
+/// were left out.
+#[tokio::test]
+async fn a_members_checkpoint_holds_a_namespace_closed_when_it_was_taken() {
+    use coordinode_core::txn::proposal::in_namespace;
+    use openraft::entry::RaftEntry;
+
+    let (_dir, member) = test_engine();
+    let other = member
+        .deployment()
+        .create_namespace("other")
+        .expect("create other");
+    let put = |value: &[u8]| Mutation::Put {
+        partition: PartitionId::Node,
+        key: b"node:1:k".to_vec(),
+        value: value.to_vec(),
+    };
+    let mut mutations = in_namespace(member.namespace(), [put(b"of-default")]);
+    mutations.extend(in_namespace(other, [put(b"of-other")]));
+    let mut sm = CoordinodeStateMachine::new(Arc::clone(&member)).expect("open member");
+    apply_entries(
+        &mut sm,
+        vec![Entry::new_normal(
+            log_id(1, 1),
+            Request::single(RaftProposal {
+                id: coordinode_core::txn::proposal::ProposalId::from_raw(1),
+                mutations,
+                commit_ts: Timestamp::from_raw(10),
+                start_ts: Timestamp::from_raw(9),
+                bypass_rate_limiter: false,
+            }),
+        )],
+    )
+    .await;
+    close_idle(&member, other);
+
+    let parent = tempfile::tempdir().expect("checkpoint parent");
+    let target = parent.path().join("checkpoint");
+    // Off the runtime, as a server takes it: it blocks for the applies.
+    let taken = tokio::task::spawn_blocking({
+        let (member, target) = (Arc::clone(&member), target.clone());
+        move || member.deployment().create_checkpoint(&target)
+    });
+    taken.await.expect("join").expect("checkpoint");
+    assert!(
+        !target.join("oplog").exists(),
+        "a journal in the copy could bring the rows back"
+    );
+
+    let copy = coordinode_storage::engine::core::Deployment::open_checkpoint(&target)
+        .expect("open the checkpoint");
+    assert_eq!(copy.namespace_id("other").expect("other"), other);
+    let read = |id| {
+        copy.engine(id)
+            .expect("bind")
+            .get(Partition::Node, b"node:1:k")
+            .expect("read")
+            .map(|v| v.to_vec())
+    };
+    assert_eq!(
+        read(member.namespace()).as_deref(),
+        Some(&b"of-default"[..])
+    );
+    assert_eq!(
+        read(other).as_deref(),
+        Some(&b"of-other"[..]),
+        "the closed namespace's rows are not in the copy"
+    );
 }
 
 /// The store a leader sends brings a type with the reverse record of what it

@@ -1929,6 +1929,70 @@ fn a_replaced_catalog_retires_an_idle_namespace_too() {
     namesakes.assert_a_gone_and_b_whole();
 }
 
+/// A checkpoint holds the rows of a namespace closed for being idle when it
+/// was taken, its tables' included, beside those of an open one. The store
+/// keeps no journal, so nothing but the copy's trees can hold them.
+/// Bug prevented: the copy's catalog named the namespace live and its trees
+/// were left out.
+#[test]
+fn a_checkpoint_holds_a_namespace_closed_when_it_was_taken() {
+    let dir = TempDir::new().expect("tmp");
+    let backups = TempDir::new().expect("tmp");
+    let deployment = Deployment::open(&durable_cfg(&dir)).expect("open");
+    let open = deployment
+        .engine(deployment.create_namespace("open").expect("create open"))
+        .expect("bind open");
+    let closed_id = deployment
+        .create_namespace("closed")
+        .expect("create closed");
+    open.put(Partition::Node, b"k", b"of-open").expect("put");
+    {
+        let closed = deployment.engine(closed_id).expect("bind closed");
+        closed
+            .put(Partition::Node, b"k", b"of-closed")
+            .expect("put");
+        #[cfg(feature = "columnar")]
+        closed
+            .columnar_insert(
+                "t",
+                b"row".to_vec(),
+                b"of-closed".to_vec(),
+                closed.next_seqno(),
+            )
+            .expect("row");
+    }
+    close_idle(&deployment, &[closed_id]);
+    assert!(deployment.namespace_is_open(open.namespace()));
+
+    let checkpoint = backups.path().join("checkpoint");
+    deployment
+        .create_checkpoint(&checkpoint)
+        .expect("checkpoint");
+    assert!(
+        !checkpoint.join("oplog").exists(),
+        "a journal in the copy could bring the rows back"
+    );
+
+    let copy = Deployment::open_checkpoint(&checkpoint).expect("open the checkpoint");
+    assert_eq!(copy.namespace_id("closed").expect("closed"), closed_id);
+    let of_open = copy.engine(open.namespace()).expect("bind open");
+    assert_eq!(node(&of_open, b"k").as_deref(), Some(&b"of-open"[..]));
+    let of_closed = copy.engine(closed_id).expect("bind closed");
+    assert_eq!(
+        node(&of_closed, b"k").as_deref(),
+        Some(&b"of-closed"[..]),
+        "the closed namespace's rows are not in the copy"
+    );
+    #[cfg(feature = "columnar")]
+    assert_eq!(
+        of_closed
+            .columnar_scan("t", of_closed.snapshot())
+            .expect("scan"),
+        vec![(b"row".to_vec(), b"of-closed".to_vec())],
+        "the closed namespace's table is not in the copy"
+    );
+}
+
 /// A table rebuilt from a checkpoint takes the checkpoint's copy of its own
 /// namespace's table and replays only its own namespace's journalled rows,
 /// though a table of the same name in another namespace was written all
