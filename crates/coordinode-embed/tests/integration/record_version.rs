@@ -265,6 +265,24 @@ fn every_way_of_binding_a_node_brings_its_revision() {
              RETURN recordVersion(n) AS version",
             second,
         ),
+        // A subquery reads the nodes of its pattern itself, the outer one it
+        // starts from as well.
+        (
+            "MATCH (n:Item {rank: 0}) WITH [(n)-[:NEXT]->(m) | recordVersion(n)] AS v \
+             RETURN v[0] AS version",
+            first,
+        ),
+        (
+            "MATCH (n:Item {rank: 0}) WITH [(n)-[:NEXT]->(m) | recordVersion(m)] AS v \
+             RETURN v[0] AS version",
+            second,
+        ),
+        (
+            "MATCH (n:Item {rank: 0}) \
+             WITH COLLECT { MATCH (n)-[:NEXT]->(m) RETURN recordVersion(n) } AS v \
+             RETURN v[0] AS version",
+            first,
+        ),
         (
             "MATCH (n:Item {rank: 0}) CALL { WITH n WITH n AS m RETURN recordVersion(m) AS v } \
              RETURN v AS version",

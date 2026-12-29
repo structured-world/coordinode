@@ -117,7 +117,9 @@ fn a_name_used_again_asks_nothing_of_another_node() {
 }
 
 /// A subquery asks for what it names: of the nodes it finds itself, and of
-/// the outer row for those it does not.
+/// the outer row for those it does not. A node of the outer row its pattern
+/// goes through is read by the subquery again, so the outer read is asked for
+/// nothing.
 #[test]
 fn a_subquery_asks_for_its_own_nodes_and_the_outer_ones_it_reads() {
     let query = "MATCH (n:Item) RETURN COLLECT { MATCH (n)-[:HAS]->(m) RETURN recordVersion(m) }";
@@ -127,7 +129,8 @@ fn a_subquery_asks_for_its_own_nodes_and_the_outer_ones_it_reads() {
         "MATCH (n:Item) RETURN EXISTS { MATCH (m:Item) WHERE m.seen = recordVersion(n) }";
     assert_eq!(parts(correlated), ["", "n", "n"]);
     let mapped = "MATCH (n:Item) RETURN [(n)-[:HAS]->(m) | recordVersion(n)] AS v";
-    assert_eq!(parts(mapped)[1..3], ["n", "n"]);
+    // The same four parts.
+    assert_eq!(parts(mapped), ["", "", "n", "n"]);
 }
 
 /// The body of a call asks the outer row only for what it is lent, and its
