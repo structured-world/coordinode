@@ -2,9 +2,11 @@
 //! record of.
 //!
 //! A name means one binding between two projections: a projection starts the
-//! names anew, and so does the body of a subquery. Each such part has its own
-//! demand, so a name asked about in one part costs nothing to the reads of
-//! another that binds it to something else.
+//! names anew, and so does the body of a subquery. `UNWIND` and a subquery
+//! call may give a name of the row they read to something else, so what is
+//! below them is a part as well. Each part has its own demand: a name asked
+//! about in one costs nothing to the reads of another that binds it to
+//! something else.
 
 use std::sync::Arc;
 
@@ -42,9 +44,9 @@ impl AskedRevisions {
 }
 
 /// Work out which nodes each part of `plan` is asked `recordVersion` of:
-/// returned for the operators above its first projections, and set in every
-/// projection, subquery call and collecting subquery for the operators below
-/// or inside it. `None` where nothing is asked, whose reads are then the
+/// returned for the operators at its top, and set in every projection,
+/// `UNWIND`, subquery call and collecting subquery for the operators below or
+/// inside it. `None` where nothing is asked, whose reads are then the
 /// ordinary ones. Asked once per statement text, not per run.
 ///
 /// The variable of a comprehension, a quantifier or a `reduce` is an element
@@ -53,13 +55,14 @@ impl AskedRevisions {
 ///
 /// # Errors
 ///
-/// [`PlanError::RecordVersionArity`] for a call with other than one argument,
-/// whether or not a row would ever reach it.
+/// [`PlanError::RecordVersionArity`] for a call with other than one argument
+/// and [`PlanError::RecordVersionDistinct`] for one with DISTINCT, whether or
+/// not a row would ever reach it.
 pub fn asked_revisions(plan: &mut LogicalPlan) -> Result<Option<Arc<AskedRevisions>>, PlanError> {
     let mut demand = Demand::default();
     let part = demand.part(&mut plan.root, Names::default());
-    match demand.wrong_arity {
-        Some(got) => Err(PlanError::RecordVersionArity { got }),
+    match demand.wrong_call {
+        Some(refusal) => Err(refusal),
         None => Ok(AskedRevisions::of_each(part.asked)),
     }
 }
@@ -80,22 +83,20 @@ struct Demand {
     asked: Names,
     /// Those of every part read since the enclosing subquery began.
     seen: Names,
-    /// How many arguments the first call without exactly one was given.
-    wrong_arity: Option<usize>,
+    /// What the first call that is none is refused with.
+    wrong_call: Option<PlanError>,
 }
 
 impl Demand {
     /// Read the part under `root`, whose rows are asked for `above`.
     ///
-    /// Its operators are read before the bodies they call, which may ask for
-    /// more of the row they are lent, and both before the projections it
-    /// starts from, which have to pass on all of it.
+    /// Its operators are read before the parts below it, which have to pass on
+    /// all it asks for.
     fn part(&mut self, root: &mut LogicalOp, above: Names) -> Part {
         let enclosing = core::mem::replace(&mut self.asked, above);
         let starts_lent = self.operators(root);
-        self.bodies(root);
         let mut lent = Names::default();
-        self.projections(root, &mut lent);
+        self.parts_below(root, &mut lent);
         let asked = core::mem::replace(&mut self.asked, enclosing);
         if starts_lent {
             lent.extend(asked.iter().cloned());
@@ -108,9 +109,10 @@ impl Demand {
     /// starts from the row the part is lent.
     fn operators(&mut self, op: &mut LogicalOp) -> bool {
         match op {
-            LogicalOp::Project { .. } => false,
+            LogicalOp::Project { .. }
+            | LogicalOp::Unwind { .. }
+            | LogicalOp::CallSubquery { .. } => false,
             LogicalOp::Empty => true,
-            LogicalOp::CallSubquery { input, .. } => self.operators(input),
             LogicalOp::Foreach {
                 input, list, body, ..
             } => {
@@ -130,34 +132,44 @@ impl Demand {
         }
     }
 
-    /// Read the bodies of the part's subquery calls, the last called first:
-    /// it may be lent what an earlier one returns.
-    fn bodies(&mut self, op: &mut LogicalOp) {
+    /// Read the parts this one starts from, collecting what they ask of the
+    /// outer row in `lent`.
+    ///
+    /// The rows of `UNWIND` and of a call keep the columns of the row they
+    /// were made from, so this part asks for whatever those below them do: a
+    /// projection drops what nobody asks for past it.
+    fn parts_below(&mut self, op: &mut LogicalOp, lent: &mut Names) {
         match op {
-            LogicalOp::Project { .. } => {}
+            LogicalOp::Unwind {
+                input,
+                expr,
+                variable,
+                asked_revisions,
+            } => {
+                let mut above = self.asked.clone();
+                above.remove(variable);
+                let above = self.within(above, |demand| demand.expr(expr));
+                *asked_revisions = self.row_below(input, above, lent);
+            }
             LogicalOp::CallSubquery {
                 input,
                 body,
+                optional,
                 asked_revisions,
-                ..
+                body_revisions,
             } => {
                 let called = self.part(body, self.asked.clone());
-                self.asked.extend(called.lent);
-                *asked_revisions = AskedRevisions::of_each(called.asked);
-                self.bodies(input);
-            }
-            op => op.for_each_child_mut(&mut |child| {
-                if let OpChild::Op(op) = child {
-                    self.bodies(op);
+                let mut above = self.asked.clone();
+                // An optional call keeps the row its body has none for.
+                if !*optional {
+                    for name in names_given(body) {
+                        above.remove(name);
+                    }
                 }
-            }),
-        }
-    }
-
-    /// Read what is below the projections the part starts from, collecting
-    /// what it asks of the outer row in `lent`.
-    fn projections(&mut self, op: &mut LogicalOp, lent: &mut Names) {
-        match op {
+                above.extend(called.lent);
+                *body_revisions = AskedRevisions::of_each(called.asked);
+                *asked_revisions = self.row_below(input, above, lent);
+            }
             LogicalOp::Project {
                 input,
                 items,
@@ -169,13 +181,26 @@ impl Demand {
                 lent.extend(below.lent);
                 *asked_revisions = AskedRevisions::of_each(below.asked);
             }
-            LogicalOp::CallSubquery { input, .. } => self.projections(input, lent),
             op => op.for_each_child_mut(&mut |child| {
                 if let OpChild::Op(op) = child {
-                    self.projections(op, lent);
+                    self.parts_below(op, lent);
                 }
             }),
         }
+    }
+
+    /// Read `input`, whose rows this part adds to and which it asks for
+    /// `above`: the demand of its operators.
+    fn row_below(
+        &mut self,
+        input: &mut LogicalOp,
+        above: Names,
+        lent: &mut Names,
+    ) -> Option<Arc<AskedRevisions>> {
+        let below = self.part(input, above);
+        lent.extend(below.lent);
+        self.asked.extend(below.asked.iter().cloned());
+        AskedRevisions::of_each(below.asked)
     }
 
     /// What a projection of `items` asks its input for: the nodes its items
@@ -210,13 +235,23 @@ impl Demand {
     }
 
     fn expr(&mut self, expr: &mut Expr) {
-        if let Expr::Call { name, args, .. } = expr
+        if let Expr::Call {
+            name,
+            args,
+            distinct,
+        } = expr
             && ScalarFn::resolve(name) == Some(ScalarFn::RecordVersion)
         {
+            let got = args.len();
             match args.as_mut_slice() {
-                [argument] => self.argument(argument),
+                [argument] if !*distinct => self.argument(argument),
+                [_] => {
+                    self.wrong_call
+                        .get_or_insert(PlanError::RecordVersionDistinct);
+                }
                 _ => {
-                    self.wrong_arity.get_or_insert(args.len());
+                    self.wrong_call
+                        .get_or_insert(PlanError::RecordVersionArity { got });
                 }
             }
             return;
@@ -319,6 +354,22 @@ fn output_name(item: &ProjectItem) -> Option<&str> {
         (None, Expr::Variable(name)) => Some(name),
         _ => None,
     }
+}
+
+/// The names every row of the subquery `body` binds, as far as its last
+/// projection says them.
+fn names_given(mut body: &LogicalOp) -> impl Iterator<Item = &str> {
+    while let LogicalOp::Sort { input, .. }
+    | LogicalOp::Limit { input, .. }
+    | LogicalOp::Skip { input, .. } = body
+    {
+        body = input;
+    }
+    let items: &[ProjectItem] = match body {
+        LogicalOp::Project { items, .. } => items,
+        _ => &[],
+    };
+    items.iter().filter_map(output_name)
 }
 
 /// `variable` as a value alone: the same value, null for null, that names no

@@ -7448,8 +7448,9 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             input,
             expr,
             variable,
+            asked_revisions,
         } => {
-            let rows = execute_op(input, ctx)?;
+            let rows = with_revisions_of(asked_revisions, ctx, |ctx| execute_op(input, ctx))?;
             let mut unwound = execute_unwind(&rows, expr, variable, &ctx.budget)?;
             if ctx.asks_revision(variable) {
                 super::revisions::bind_values(&mut unwound, variable, ctx)?;
@@ -7773,11 +7774,12 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             body,
             optional,
             asked_revisions,
+            body_revisions,
         } => {
-            let input_rows = execute_op(input, ctx)?;
+            let input_rows = with_revisions_of(asked_revisions, ctx, |ctx| execute_op(input, ctx))?;
             let enclosing = ctx.foreach_scope.take();
             let outer = ctx.asked_revisions.clone();
-            let called = with_revisions_of(asked_revisions, ctx, |ctx| match outer {
+            let called = with_revisions_of(body_revisions, ctx, |ctx| match outer {
                 None => call_per_row(&input_rows, body, *optional, |_, _| {}, ctx),
                 Some(asked) => {
                     let shadow =
@@ -19917,6 +19919,13 @@ fn execute_create_node(
         ctx.engine.finish_columnar_statement(tree)?;
     }
 
+    // A name that was something else in the row the node is made for is the
+    // new node's now.
+    if let Some(variable) = variable
+        && ctx.asks_revision(variable)
+    {
+        super::revisions::bind_created(&mut results, variable, &ctx.budget)?;
+    }
     Ok(results)
 }
 

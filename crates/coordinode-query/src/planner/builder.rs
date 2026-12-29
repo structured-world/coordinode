@@ -37,6 +37,9 @@ pub enum PlanError {
     #[error("recordVersion() takes exactly one argument, a node; got {got}")]
     RecordVersionArity { got: usize },
 
+    #[error("recordVersion() is no aggregate and takes no DISTINCT")]
+    RecordVersionDistinct,
+
     #[error("{function}() takes the percentile as a number or a parameter")]
     PercentileShape { function: String },
 
@@ -598,6 +601,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
                 input: Box::new(input),
                 expr: super::lower_expr(&uc.expr)?,
                 variable: uc.variable.clone(),
+                asked_revisions: None,
             })
         }
         Clause::OrderBy(items) => {
@@ -762,6 +766,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
                 body: Box::new(body),
                 optional: cs.optional,
                 asked_revisions: None,
+                body_revisions: None,
             })
         }
         Clause::Call(cc) => {
@@ -3039,10 +3044,12 @@ fn descend_optimize_top_k(op: LogicalOp) -> LogicalOp {
             input,
             expr,
             variable,
+            asked_revisions,
         } => LogicalOp::Unwind {
             input: Box::new(optimize_vector_top_k(*input)),
             expr,
             variable,
+            asked_revisions,
         },
         LogicalOp::ProcedureCall {
             input,

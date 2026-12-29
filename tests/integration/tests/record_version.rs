@@ -491,6 +491,12 @@ async fn an_uncommitted_value_has_no_revision() {
                 "CREATE (n:Item {state: 'c'}) RETURN recordVersion(n) AS record_version",
                 HashMap::new(),
             ),
+            // The name was a plain value until the node was made.
+            (
+                "UNWIND [1] AS n CREATE (n:Item {state: 'c'}) \
+                 RETURN recordVersion(n) AS record_version",
+                HashMap::new(),
+            ),
         ] {
             let refused = app
                 .execute_cypher_with_params(query, params)

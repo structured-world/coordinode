@@ -3488,6 +3488,7 @@ fn unwind_list_expansion() {
                 crate::plan::expr::Expr::Literal(Value::Int(3)),
             ]),
             variable: "x".into(),
+            asked_revisions: None,
         },
     };
 
@@ -3512,6 +3513,7 @@ fn unwind_null_produces_empty() {
             input: Box::new(LogicalOp::Empty),
             expr: crate::plan::expr::Expr::Literal(Value::Null),
             variable: "x".into(),
+            asked_revisions: None,
         },
     };
 
@@ -3533,6 +3535,7 @@ fn unwind_scalar_single_row() {
             input: Box::new(LogicalOp::Empty),
             expr: crate::plan::expr::Expr::Literal(Value::Int(42)),
             variable: "x".into(),
+            asked_revisions: None,
         },
     };
 

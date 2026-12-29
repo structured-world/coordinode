@@ -737,6 +737,10 @@ pub enum LogicalOp {
         expr: crate::plan::expr::Expr,
         /// Variable name for each element.
         variable: String,
+        /// The nodes `input` has to bring the record revisions of, as
+        /// [`LogicalOp::Project`] says of its own: not the one `variable`
+        /// hides from here on.
+        asked_revisions: Option<Arc<AskedRevisions>>,
     },
 
     /// Vector similarity filter: evaluates vector distance per row.
@@ -1092,9 +1096,12 @@ pub enum LogicalOp {
         input: Box<LogicalOp>,
         body: Box<LogicalOp>,
         optional: bool,
-        /// The nodes the operators of `body` have to bring the record
-        /// revisions of, as [`LogicalOp::Project`] says of its input.
+        /// The nodes `input` has to bring the record revisions of, as
+        /// [`LogicalOp::Project`] says of its own: not those every row of
+        /// `body` hides, unless `body` itself reads them.
         asked_revisions: Option<Arc<AskedRevisions>>,
+        /// The same for the operators of `body`.
+        body_revisions: Option<Arc<AskedRevisions>>,
     },
 
     /// Empty input (no rows, used as leaf for standalone CREATE).
@@ -2959,6 +2966,7 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             input,
             expr,
             variable,
+            ..
         } => {
             output.push_str(&format!("{prefix}Unwind({expr:?} AS {variable})\n"));
             explain_op(input, indent + 1, output);

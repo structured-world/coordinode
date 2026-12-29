@@ -1,7 +1,7 @@
 //! The revisions of the records a statement's nodes were read from, carried
 //! in its rows from the read of each value to `recordVersion`.
 
-use coordinode_core::budget::MemoryCharge;
+use coordinode_core::budget::{MemoryCharge, QueryBudget};
 use coordinode_core::graph::node::NodeId;
 use coordinode_core::graph::types::Value;
 use coordinode_modality::LocalNodeStore;
@@ -107,6 +107,21 @@ pub(crate) fn bind_values(
     ctx.hold(rows.len() as u64 * added)?;
     for row in rows {
         bind_value(row, name);
+    }
+    Ok(())
+}
+
+/// Say in each of `rows` that `name` is bound to a node just made, which has
+/// no revision yet, whatever the name was in the row it was made for.
+pub(crate) fn bind_created(
+    rows: &mut [Row],
+    name: &str,
+    budget: &QueryBudget,
+) -> Result<(), ExecutionError> {
+    budget.work(rows.len() as u64)?;
+    let column = column(name);
+    for row in rows {
+        row.remove(&column);
     }
     Ok(())
 }

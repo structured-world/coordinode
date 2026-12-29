@@ -270,6 +270,18 @@ fn every_way_of_binding_a_node_brings_its_revision() {
              RETURN v AS version",
             first,
         ),
+        // The name a call would give stays the outer node's where the call
+        // finds nothing, and goes to the node it finds otherwise.
+        (
+            "MATCH (n:Item {rank: 0}) OPTIONAL CALL { MATCH (n:Absent) RETURN n } \
+             RETURN recordVersion(n) AS version",
+            first,
+        ),
+        (
+            "MATCH (n:Item {rank: 0}) CALL { MATCH (n:Item {rank: 1}) RETURN n } \
+             RETURN recordVersion(n) AS version",
+            second,
+        ),
     ] {
         let rows = run(&mut db, query);
         assert_eq!(rows.len(), 1, "{query}: {rows:?}");

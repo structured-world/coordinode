@@ -2,10 +2,11 @@ use super::*;
 use crate::frontend::{CypherFrontend, FrontendError, QueryFrontend as _};
 
 /// The variables each part of `text` is asked the revisions of, in name order
-/// and joined by commas: first the part above the first projection, then the
-/// one below each projection and in each subquery call, and in each
-/// collecting subquery above its own projection, as the plan holds them from
-/// its root down. A part asked for nothing is "".
+/// and joined by commas: first the part at the top, then the one below each
+/// projection and `UNWIND`, the one below each subquery call followed by the
+/// one in it, and in each collecting subquery the one above its own
+/// projection, as the plan holds them from its root down. A part asked for
+/// nothing is "".
 fn parts(text: &str) -> Vec<String> {
     fn told(asked: Option<&AskedRevisions>) -> String {
         let mut names: Vec<&str> = asked.into_iter().flat_map(|a| a.variables()).collect();
@@ -17,9 +18,17 @@ fn parts(text: &str) -> Vec<String> {
             LogicalOp::Project {
                 asked_revisions, ..
             }
-            | LogicalOp::CallSubquery {
+            | LogicalOp::Unwind {
                 asked_revisions, ..
             } => out.push(told(asked_revisions.as_deref())),
+            LogicalOp::CallSubquery {
+                asked_revisions,
+                body_revisions,
+                ..
+            } => {
+                out.push(told(asked_revisions.as_deref()));
+                out.push(told(body_revisions.as_deref()));
+            }
             _ => {}
         }
         op.for_each_child_mut(&mut |child| match child {
@@ -127,18 +136,59 @@ fn a_subquery_asks_for_its_own_nodes_and_the_outer_ones_it_reads() {
 fn a_called_subquery_asks_for_what_it_is_lent_and_what_it_returns() {
     let lent = "MATCH (n:Item) CALL { WITH n WITH n AS inner RETURN recordVersion(inner) AS v } \
                 RETURN v";
-    // The answer, its input, the body, and the body's three projections.
-    assert_eq!(parts(lent), ["", "n", "", "inner", "n", "n"]);
+    // The answer, its input, what the call reads, the body, and the body's
+    // three projections.
+    assert_eq!(parts(lent), ["", "n", "n", "", "inner", "n", "n"]);
     let returned = "MATCH (n:Item) CALL { MATCH (m:Item) RETURN m } RETURN recordVersion(m)";
-    assert_eq!(parts(returned), ["", "m", "m", "m"]);
+    assert_eq!(parts(returned), ["", "m", "", "m", "m"]);
     let unrelated = "MATCH (a:Item)-[:NEXT*1..3]->(n) \
                      CALL { MATCH (n:Other) RETURN recordVersion(n) AS v } RETURN v, a";
-    assert_eq!(parts(unrelated), ["", "", "", "n"]);
+    assert_eq!(parts(unrelated), ["", "", "", "", "n"]);
     let chained = "MATCH (n:Item) CALL { MATCH (m:Item) RETURN m } \
                    CALL { WITH m RETURN recordVersion(m) AS v } RETURN v";
     // The second call is lent what the first one returns, so the first and
-    // its body are asked for it.
-    assert_eq!(parts(chained), ["", "m", "", "m", "m", "m", "m"]);
+    // its body are asked for it, but not what the first one reads.
+    assert_eq!(parts(chained), ["", "m", "m", "", "", "m", "m", "m", "m"]);
+}
+
+/// A name `UNWIND` or a call gives to something else is not asked of the node
+/// it named before, unless that node is read as well: by the list, by what
+/// stands below, by the body, or by the answer for a row an optional call
+/// found nothing for.
+#[test]
+fn a_hidden_node_is_asked_for_only_where_it_is_read() {
+    for (query, expected) in [
+        (
+            "MATCH (n:Item) UNWIND [1] AS n RETURN recordVersion(n)",
+            &["", "n", ""][..],
+        ),
+        (
+            "MATCH (n:Item) UNWIND [1] AS x RETURN recordVersion(n)",
+            &["", "n", "n"],
+        ),
+        (
+            "MATCH (n:Item) UNWIND [recordVersion(n)] AS n RETURN n",
+            &["", "n", "n"],
+        ),
+        (
+            "MATCH (n:Item) WHERE recordVersion(n) IS NOT NULL UNWIND [1] AS n RETURN n",
+            &["", "n", "n"],
+        ),
+        (
+            "MATCH (n:Item) CALL { MATCH (n:Other) RETURN n LIMIT 1 } RETURN recordVersion(n)",
+            &["", "n", "", "n", "n"],
+        ),
+        (
+            "MATCH (n:Item) CALL { WITH n RETURN n } RETURN recordVersion(n)",
+            &["", "n", "n", "n", "n", "n"],
+        ),
+        (
+            "MATCH (n:Item) OPTIONAL CALL { MATCH (n:Other) RETURN n } RETURN recordVersion(n)",
+            &["", "n", "n", "n", "n"],
+        ),
+    ] {
+        assert_eq!(parts(query), expected, "{query}");
+    }
 }
 
 /// A list variable is no node, whatever its name means outside: a call on it
@@ -201,6 +251,27 @@ fn a_call_takes_one_argument() {
             "{query}: {refused:?}"
         );
     }
+}
+
+/// DISTINCT belongs to an aggregate's argument, which this call has none of;
+/// over the rows of the answer it is what it always is.
+#[test]
+fn a_call_takes_no_distinct() {
+    for query in [
+        "MATCH (n:Item) RETURN recordVersion(DISTINCT n) AS v",
+        "MATCH (n:Item) RETURN count(recordVersion(DISTINCT n)) AS v",
+    ] {
+        let refused = CypherFrontend::new().parse(query);
+        assert!(
+            matches!(
+                &refused,
+                Err(FrontendError::Plan(PlanError::RecordVersionDistinct))
+            ),
+            "{query}: {refused:?}"
+        );
+    }
+    let rows = "MATCH (n:Item) RETURN DISTINCT recordVersion(n) AS v";
+    assert_eq!(parts(rows), ["", "n"]);
 }
 
 /// The argument has to be a variable: nothing else names a node, and the
