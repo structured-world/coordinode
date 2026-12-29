@@ -1524,7 +1524,7 @@ pub(crate) async fn execute_on_session(
     batches: usize,
     operation: Option<OperationRef>,
 ) -> Result<(Vec<Row>, u64), ClientError> {
-    let (id, mut answers) = link.request(batches);
+    let (id, mut answers) = link.request(batches)?;
     // Dropped before its answer ends (a `select!`, a timeout), the statement
     // is cancelled at the server and its answer is no longer routed.
     let mut pending = session::Unanswered::new(link, id);

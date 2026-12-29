@@ -452,7 +452,7 @@ impl Subscription {
         // Room for every batch the window allows (a batch passes at least one
         // entry) and the answers around them, so the session never waits on
         // a subscription its caller is not reading.
-        let (request_id, mut frames) = link.request(options.window as usize + 4);
+        let (request_id, mut frames) = link.request(options.window as usize + 4)?;
         link.send(
             request_id,
             client_frame::Op::Subscribe(Subscribe {

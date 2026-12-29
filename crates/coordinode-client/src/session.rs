@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use prost::Message as _;
-use tokio::sync::mpsc;
+use tokio::sync::Notify;
+use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt as _};
 
@@ -19,12 +20,58 @@ use crate::proto::session::{ClientFrame, ServerFrame, SessionError, client_frame
 /// Frames queued to the server before a sender waits.
 const OUTBOUND: usize = 256;
 
-/// One open session.
+/// The requests of a session waiting for their answers, until it ends. No
+/// request is added after the end: one lock decides which came first.
+struct Requests {
+    /// Where the frames answering each open request go, by request id;
+    /// `None` once the session ended.
+    // no-std: spin::Mutex; held only to insert, remove, clone or take.
+    routes: Mutex<Option<HashMap<u64, mpsc::Sender<ServerFrame>>>>,
+    /// Wakes the frames waiting for room in the outbound queue at the end.
+    ended: Notify,
+}
+
+impl Requests {
+    fn new() -> Self {
+        Self {
+            routes: Mutex::new(Some(HashMap::new())),
+            ended: Notify::new(),
+        }
+    }
+
+    /// Where the answers to `request_id` go; `None` when nobody waits for
+    /// them.
+    fn route(&self, request_id: u64) -> Option<mpsc::Sender<ServerFrame>> {
+        self.routes.lock().as_ref()?.get(&request_id).cloned()
+    }
+
+    fn have_ended(&self) -> bool {
+        self.routes.lock().is_none()
+    }
+
+    /// End every waiting request, and refuse the ones that come later.
+    fn end(&self) {
+        let ended = self.routes.lock().take();
+        // Dropping its route ends the wait of each request.
+        drop(ended);
+        self.ended.notify_waiters();
+    }
+}
+
+/// Ends the session's requests however its reader stops, dropped with its
+/// runtime included.
+struct Reader(Arc<Requests>);
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
+/// One session.
 pub(crate) struct SessionLink {
     out: mpsc::Sender<ClientFrame>,
-    /// Where the frames answering each open request go, by request id.
-    // no-std: spin::Mutex; held only to insert, remove or clone one sender.
-    routes: Arc<Mutex<HashMap<u64, mpsc::Sender<ServerFrame>>>>,
+    requests: Arc<Requests>,
     next_id: AtomicU64,
     /// The causal bound this client last configured on the session: the
     /// server raises the session's bound and never lowers it, so neither
@@ -60,25 +107,22 @@ impl SessionLink {
         out: mpsc::Sender<ClientFrame>,
         mut inbound: impl Stream<Item = Result<ServerFrame, tonic::Status>> + Send + Unpin + 'static,
     ) -> Arc<Self> {
-        let routes: Arc<Mutex<HashMap<u64, mpsc::Sender<ServerFrame>>>> = Arc::default();
-        let reader_routes = Arc::clone(&routes);
+        let requests = Arc::new(Requests::new());
+        let reader = Reader(Arc::clone(&requests));
         tokio::spawn(async move {
             // Ends when the server closes the session or the transport fails.
             while let Some(Ok(frame)) = inbound.next().await {
-                let route = reader_routes.lock().get(&frame.request_id).cloned();
                 // A frame for no open request (an unsolicited connection
                 // status, an answer after its request was dropped) has nobody
                 // to take it.
-                if let Some(route) = route {
+                if let Some(route) = reader.0.route(frame.request_id) {
                     let _ = route.send(frame).await;
                 }
             }
-            // Closing every route ends every waiting request.
-            reader_routes.lock().clear();
         });
         Arc::new(Self {
             out,
-            routes,
+            requests,
             next_id: AtomicU64::new(1),
             causal_floor: AtomicU64::new(0),
         })
@@ -91,7 +135,7 @@ impl SessionLink {
         let (out, rx) = mpsc::channel(outbound);
         let link = Arc::new(Self {
             out,
-            routes: Arc::default(),
+            requests: Arc::new(Requests::new()),
             next_id: AtomicU64::new(1),
             causal_floor: AtomicU64::new(0),
         });
@@ -102,8 +146,7 @@ impl SessionLink {
     /// request takes it.
     #[cfg(test)]
     pub(crate) async fn deliver(&self, frame: ServerFrame) -> bool {
-        let route = self.routes.lock().get(&frame.request_id).cloned();
-        match route {
+        match self.requests.route(frame.request_id) {
             Some(route) => route.send(frame).await.is_ok(),
             None => false,
         }
@@ -112,7 +155,7 @@ impl SessionLink {
     /// How many requests still have their answers routed.
     #[cfg(test)]
     pub(crate) fn open_routes(&self) -> usize {
-        self.routes.lock().len()
+        self.requests.routes.lock().as_ref().map_or(0, HashMap::len)
     }
 
     /// Raise the session's causal bound to `after` (a commit timestamp), if
@@ -148,9 +191,10 @@ impl SessionLink {
         Ok(())
     }
 
-    /// Whether the session has ended.
+    /// Whether the session takes no more requests: its answers ended, or the
+    /// transport let its outbound side go.
     pub(crate) fn is_closed(&self) -> bool {
-        self.out.is_closed()
+        self.out.is_closed() || self.requests.have_ended()
     }
 
     /// A request id no other request of the session uses, for a frame whose
@@ -161,31 +205,64 @@ impl SessionLink {
 
     /// A fresh request id and the receiver of the frames that answer it, up to
     /// `capacity` of them buffered before the session waits on the receiver.
-    pub(crate) fn request(&self, capacity: usize) -> (u64, mpsc::Receiver<ServerFrame>) {
+    /// The receiver ends with the session.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::SessionClosed`] when the session has ended.
+    pub(crate) fn request(
+        &self,
+        capacity: usize,
+    ) -> Result<(u64, mpsc::Receiver<ServerFrame>), ClientError> {
         let id = self.fresh_id();
         let (tx, rx) = mpsc::channel(capacity.max(1));
-        self.routes.lock().insert(id, tx);
-        (id, rx)
+        match self.requests.routes.lock().as_mut() {
+            Some(routes) => routes.insert(id, tx),
+            None => return Err(ClientError::SessionClosed),
+        };
+        Ok((id, rx))
     }
 
     /// Stop routing answers to `request_id`.
     pub(crate) fn forget(&self, request_id: u64) {
-        self.routes.lock().remove(&request_id);
+        if let Some(routes) = self.requests.routes.lock().as_mut() {
+            routes.remove(&request_id);
+        }
     }
 
-    /// Send `op` as request `request_id`.
+    /// Send `op` as request `request_id`, waiting for room in the outbound
+    /// queue while the session is open.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::SessionClosed`] when the session ended first: the frame
+    /// was not queued.
     pub(crate) async fn send(
         &self,
         request_id: u64,
         op: client_frame::Op,
     ) -> Result<(), ClientError> {
-        self.out
-            .send(ClientFrame {
-                request_id,
-                op: Some(op),
-            })
-            .await
-            .map_err(|_| ClientError::SessionClosed)
+        if self.requests.have_ended() {
+            return Err(ClientError::SessionClosed);
+        }
+        let frame = match self.out.try_send(ClientFrame {
+            request_id,
+            op: Some(op),
+        }) {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Closed(_)) => return Err(ClientError::SessionClosed),
+            Err(TrySendError::Full(frame)) => frame,
+        };
+        // Taken before the look at the end, it is woken by one after the look.
+        let ended = self.requests.ended.notified();
+        if self.requests.have_ended() {
+            return Err(ClientError::SessionClosed);
+        }
+        tokio::select! {
+            biased;
+            () = ended => Err(ClientError::SessionClosed),
+            sent = self.out.send(frame) => sent.map_err(|_| ClientError::SessionClosed),
+        }
     }
 
     /// Send `op` as request `request_id` without waiting: for a frame sent
@@ -202,7 +279,7 @@ impl SessionLink {
 
     /// Send `op` and wait for the one frame that answers it.
     pub(crate) async fn call(&self, op: client_frame::Op) -> Result<ServerFrame, ClientError> {
-        let (id, mut answers) = self.request(1);
+        let (id, mut answers) = self.request(1)?;
         let sent = self.send(id, op).await;
         let answer = match sent {
             Ok(()) => answers.recv().await.ok_or(ClientError::SessionClosed),

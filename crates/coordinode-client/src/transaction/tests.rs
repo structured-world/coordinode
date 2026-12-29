@@ -333,7 +333,7 @@ async fn a_commit_dropped_before_its_answer_asks_to_cancel_it() {
     let (link, mut frames) = SessionLink::detached(1);
     let commit = || client_frame::Op::Commit(Commit::default());
 
-    let (id, _answers) = link.request(1);
+    let (id, _answers) = link.request(1).unwrap();
     let mut pending = Unanswered::new(&link, id);
     pending.send(commit()).await.unwrap();
     assert!(matches!(
@@ -354,7 +354,7 @@ async fn a_commit_dropped_before_its_answer_asks_to_cancel_it() {
     assert_ne!(frame.request_id, id, "the Cancel is a request of its own");
     assert_eq!(link.open_routes(), 0);
 
-    let (id, _answers) = link.request(1);
+    let (id, _answers) = link.request(1).unwrap();
     let mut pending = Unanswered::new(&link, id);
     pending.send(commit()).await.unwrap();
     frames.try_recv().unwrap();
@@ -366,7 +366,7 @@ async fn a_commit_dropped_before_its_answer_asks_to_cancel_it() {
     );
 
     // A full queue: the attempt is dropped, nothing waits on it.
-    let (id, _answers) = link.request(1);
+    let (id, _answers) = link.request(1).unwrap();
     let mut pending = Unanswered::new(&link, id);
     pending.send(commit()).await.unwrap();
     drop(pending);

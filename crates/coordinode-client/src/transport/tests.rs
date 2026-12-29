@@ -434,7 +434,7 @@ async fn a_client_opens_another_session_once_its_answers_ended() {
     let (out, _held) = tokio::sync::mpsc::channel(4);
     let (answers, inbound) = tokio::sync::mpsc::channel(1);
     let ended = SessionLink::start(out, ReceiverStream::new(inbound));
-    let (_id, mut waiting) = ended.request(1);
+    let (_id, mut waiting) = ended.request(1).unwrap();
     drop(answers);
     assert!(waiting.recv().await.is_none(), "its reader has ended");
     client.session = Some(Arc::clone(&ended));

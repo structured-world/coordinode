@@ -385,7 +385,8 @@ impl Transaction {
                 u32::try_from(wait.as_millis()).unwrap_or(u32::MAX).max(1)
             }),
         };
-        let (id, mut answers) = self.link.request(1);
+        // Refused here on an ended session, the commit was never sent.
+        let (id, mut answers) = self.link.request(1)?;
         // Dropped before its answer, the commit asks to be cancelled, if the
         // queue has room: one still waiting its turn on its keys then stops
         // before it is submitted; otherwise it runs to its end, and its

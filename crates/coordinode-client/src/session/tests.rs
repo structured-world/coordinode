@@ -29,7 +29,7 @@ async fn at_once<T>(waits: impl Future<Output = T>) -> T {
 
 /// End the session, and return once its reader has let its requests go.
 async fn end(link: &SessionLink, answers: Answers) {
-    let (_id, mut waiting) = link.request(1);
+    let (_id, mut waiting) = link.request(1).unwrap();
     drop(answers);
     assert!(at_once(waiting.recv()).await.is_none());
 }
@@ -110,6 +110,22 @@ async fn a_frame_waiting_for_room_when_the_session_ends_is_refused() {
     assert!(matches!(sent, Err(ClientError::SessionClosed)), "{sent:?}");
     assert_eq!(frames.try_recv().unwrap().request_id, 1);
     assert!(frames.try_recv().is_err(), "the refused frame was queued");
+}
+
+/// A session whose runtime is gone has ended too: a caller on another
+/// runtime is refused, not left waiting for a reader that no longer runs.
+#[test]
+fn a_session_ends_with_the_runtime_that_read_it() {
+    let reading = tokio::runtime::Runtime::new().unwrap();
+    let (link, _frames, _answers) = reading.block_on(async { session(4) });
+    drop(reading);
+
+    let calling = tokio::runtime::Runtime::new().unwrap();
+    let answered = calling.block_on(async { at_once(link.call(cancel())).await });
+    assert!(
+        matches!(answered, Err(ClientError::SessionClosed)),
+        "{answered:?}"
+    );
 }
 
 /// An open session answers each request its own frames, and a full queue
