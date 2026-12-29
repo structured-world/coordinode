@@ -580,21 +580,6 @@ fn a_transfer_lacking_a_tree_its_catalog_implies_is_refused() {
         .deployment()
         .create_namespace("other")
         .expect("create other");
-    let send = |lacking: Option<TreeId>| {
-        let held = source.hold_live_sets().expect("hold");
-        let mut pinned = source
-            .pin_fenced(PinScope::Replicated, &held)
-            .expect("pin")
-            .expect("nothing changed");
-        if let Some(lacking) = lacking {
-            let whole = pinned.trees.len();
-            pinned
-                .trees
-                .retain(|tree| tree.name != TreeName::Partition(lacking));
-            assert_eq!(pinned.trees.len(), whole - 1, "{} was sent", lacking.name());
-        }
-        stream(&mut StoreTransfer::new(pinned).expect("transfer"))
-    };
     let target = tempfile::tempdir().expect("tempdir");
     let scope = Scope::Namespace(other);
     for (at, lacking) in scope
@@ -604,8 +589,9 @@ fn a_transfer_lacking_a_tree_its_catalog_implies_is_refused() {
         .enumerate()
     {
         let dir = target.path().join(format!("lacking-{at}"));
-        let err = receive_store(&mut send(Some(lacking)).as_slice(), &dir, || false)
-            .expect_err("a tree is missing");
+        let sent = sent_without(&source, Some(&TreeName::Partition(lacking)));
+        let err =
+            receive_store(&mut sent.as_slice(), &dir, || false).expect_err("a tree is missing");
         assert!(
             matches!(&err, StorageError::Serialization(m)
                 if m.contains(&format!("tree {} is missing", lacking.name()))),
@@ -615,13 +601,107 @@ fn a_transfer_lacking_a_tree_its_catalog_implies_is_refused() {
     }
 
     let dir = target.path().join("whole");
-    let received = receive_store(&mut send(None).as_slice(), &dir, || false).expect("empty trees");
+    let sent = sent_without(&source, None);
+    let received = receive_store(&mut sent.as_slice(), &dir, || false).expect("empty trees");
     let copy = received.read().expect("open");
     let rows = copy.namespace(other).expect("other");
     assert_eq!(
         rows.engine.get(Partition::Node, b"node:1:k").expect("get"),
         None
     );
+}
+
+/// What a transfer of `source` sends, whole or without its tree `lacking`,
+/// its checksum over what it sends.
+fn sent_without(source: &StorageEngine, lacking: Option<&TreeName>) -> Vec<u8> {
+    let held = source.hold_live_sets().expect("hold");
+    let mut pinned = source
+        .pin_fenced(PinScope::Replicated, &held)
+        .expect("pin")
+        .expect("nothing changed");
+    if let Some(lacking) = lacking {
+        let whole = pinned.trees.len();
+        pinned.trees.retain(|tree| tree.name != *lacking);
+        assert_eq!(pinned.trees.len(), whole - 1, "{lacking:?} was sent");
+    }
+    stream(&mut StoreTransfer::new(pinned).expect("transfer"))
+}
+
+/// A whole stream whose catalog declares a `STORAGE COLUMNAR` table it brings
+/// no tree of is refused and leaves nothing, whichever id the tree has; a
+/// table without rows, a label that is no table and a tree no table is
+/// declared for are received. Bug prevented: only the tables sent were
+/// looked at, so the install dropped the member's own table with its rows.
+#[cfg(feature = "columnar")]
+#[test]
+fn a_transfer_lacking_a_declared_table_is_refused() {
+    use coordinode_core::schema::definition::{
+        LabelSchema, PlacementPolicy, StorageLayout, encode_label_current_revision_key,
+        encode_label_schema_key,
+    };
+    use coordinode_core::schema::label_id::{BindingState, LabelBinding, LabelId};
+
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let source = open(source_dir.path());
+    let declare = |id: u32, name: &str, layout: StorageLayout, state: BindingState| {
+        let id = LabelId::new(id).expect("an id");
+        let mut schema = LabelSchema::new(name, PlacementPolicy::NodeId);
+        schema.set_storage_layout(layout);
+        source
+            .put(
+                Partition::Schema,
+                &encode_label_schema_key(id, schema.schema_revision),
+                &schema.to_msgpack().expect("encode"),
+            )
+            .expect("definition");
+        let binding = LabelBinding {
+            id,
+            revision: schema.schema_revision,
+            state,
+        };
+        source
+            .put(
+                Partition::Schema,
+                &encode_label_current_revision_key(name),
+                &binding.encode(),
+            )
+            .expect("binding");
+        id
+    };
+    declare(1, "Trade", StorageLayout::Columnar, BindingState::Declared);
+    let again = declare(2, "Quote", StorageLayout::Columnar, BindingState::Declared);
+    declare(3, "Person", StorageLayout::Row, BindingState::Declared);
+    declare(4, "Dropped", StorageLayout::Columnar, BindingState::Retired);
+    // A table declared again in the transaction that dropped its namesake
+    // has a tree under an id of its own; "Stray" is declared nowhere.
+    let replaced = crate::columnar::tree_id("Quote", again, true);
+    for tree in ["Trade", &replaced, "Stray"] {
+        source.create_columnar_table(tree).expect("create");
+    }
+
+    let target = tempfile::tempdir().expect("tempdir");
+    for (at, table, tree) in [(0, "Trade", "Trade"), (1, "Quote", &replaced)] {
+        let lacking = TreeName::Table(source.namespace(), tree.to_owned());
+        let dir = target.path().join(format!("lacking-{at}"));
+        let sent = sent_without(&source, Some(&lacking));
+        let err = receive_store(&mut sent.as_slice(), &dir, || false)
+            .expect_err("a declared table is missing");
+        assert!(
+            matches!(&err, StorageError::Serialization(m)
+                if m.contains(&format!("table {table} of namespace"))),
+            "{err}"
+        );
+        assert!(!dir.exists(), "nothing of the stream is left");
+    }
+
+    for lacking in [
+        None,
+        Some(TreeName::Table(source.namespace(), "Stray".to_owned())),
+    ] {
+        let dir = target.path().join(format!("whole-{}", lacking.is_some()));
+        let sent = sent_without(&source, lacking.as_ref());
+        receive_store(&mut sent.as_slice(), &dir, || false).expect("every declared table is sent");
+    }
 }
 
 /// A transfer keeps the namespaces it was taken of open until it drops: an
