@@ -464,12 +464,32 @@ pub(super) fn eval_property_without_column(
 
 /// `key` of the map or document bound to `variable`; NULL when neither is.
 fn member_of_bound(variable: &str, key: &str, row: &Row) -> Value {
-    match row.get(variable) {
-        Some(Value::Document(doc)) => rmpv_to_value(
-            &coordinode_core::graph::document::extract_at_path(doc, &[key]),
-        ),
-        Some(Value::Map(map)) => map.get(key).cloned().unwrap_or(Value::Null),
-        _ => Value::Null,
+    row.get(variable)
+        .and_then(|bound| member_at(bound, &[key]))
+        .unwrap_or(Value::Null)
+}
+
+/// What `held` holds at `path`, however many maps and documents lie on the
+/// way, and NULL where the path leads nowhere. `None` when `held` is neither
+/// a map nor a document, and so has no members to ask for.
+fn member_at(held: &Value, path: &[&str]) -> Option<Value> {
+    match held {
+        Value::Document(doc) => Some(rmpv_to_value(
+            &coordinode_core::graph::document::extract_at_path(doc, path),
+        )),
+        Value::Map(map) => {
+            let (key, rest) = path.split_first()?;
+            let member = map.get(*key);
+            Some(
+                if rest.is_empty() {
+                    member.cloned()
+                } else {
+                    member.and_then(|member| member_at(member, rest))
+                }
+                .unwrap_or(Value::Null),
+            )
+        }
+        _ => None,
     }
 }
 
@@ -497,34 +517,17 @@ fn eval_property_path(
                 if remaining.is_empty() {
                     return Ok(val.clone());
                 }
-                match val {
-                    Value::Document(doc) => {
-                        let path_refs: Vec<&str> = remaining.iter().map(String::as_str).collect();
-                        let extracted =
-                            coordinode_core::graph::document::extract_at_path(doc, &path_refs);
-                        return Ok(rmpv_to_value(&extracted));
-                    }
-                    Value::Map(map) if remaining.len() == 1 => {
-                        return Ok(map
-                            .get(remaining[0].as_str())
-                            .cloned()
-                            .unwrap_or(Value::Null));
-                    }
-                    _ => continue,
+                let path: Vec<&str> = remaining.iter().map(String::as_str).collect();
+                if let Some(member) = member_at(val, &path) {
+                    return Ok(member);
                 }
             }
         }
         Ok(Value::Null)
     } else {
         // Non-variable base (function result, etc.): evaluate then index.
-        Ok(match eval_neutral_in(base, row, env)? {
-            Value::Map(map) => map.get(key).cloned().unwrap_or(Value::Null),
-            Value::Document(ref doc) => {
-                let extracted = coordinode_core::graph::document::extract_at_path(doc, &[key]);
-                rmpv_to_value(&extracted)
-            }
-            _ => Value::Null,
-        })
+        let held = eval_neutral_in(base, row, env)?;
+        Ok(member_at(&held, &[key]).unwrap_or(Value::Null))
     }
 }
 

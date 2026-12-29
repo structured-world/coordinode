@@ -7540,6 +7540,32 @@ fn a_projected_property_is_read_with_and_without_an_alias() {
     assert_eq!(row.get("gone"), Some(&Value::Null));
 }
 
+/// A path through maps nested in a map a variable is bound to reaches the
+/// value at its end, not NULL, wherever the statement reads it.
+#[test]
+fn a_path_through_nested_maps_reaches_its_value() {
+    let fx = test_engine();
+    let mut interner = FieldInterner::new();
+    let rows = run_cypher(
+        "WITH {inner: {ssid: 'guest', deep: {channel: 6}}} AS m \
+         WHERE m.inner.ssid = 'guest' \
+         RETURN m.inner.ssid, m.inner.deep.channel AS channel, m.inner.none.channel AS none, \
+         m.inner.ssid.more AS past",
+        &fx.engine,
+        &mut interner,
+    );
+    assert_eq!(rows.len(), 1, "the filter reads the nested value");
+    let row = &rows[0];
+    assert_eq!(
+        row.get("m.inner.ssid"),
+        Some(&Value::String("guest".into()))
+    );
+    assert_eq!(row.get("channel"), Some(&Value::Int(6)));
+    // A key no map holds, and a member asked of a string.
+    assert_eq!(row.get("none"), Some(&Value::Null));
+    assert_eq!(row.get("past"), Some(&Value::Null));
+}
+
 #[test]
 fn set_deep_path_on_document_property() {
     let fx = test_engine();
