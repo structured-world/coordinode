@@ -354,11 +354,55 @@ fn a_limit_reads_only_the_members_it_keeps() {
         ),
         [1]
     );
+    // The filter stands above a projection passing on the node, renamed or
+    // not, or the property it reads.
+    for query in [
+        "MATCH (n:Wide) WITH n WHERE n.i >= 1 RETURN n.i AS i, size(n.payload) AS s LIMIT 1",
+        "MATCH (n:Wide) WITH n AS w WHERE w.i >= 1 RETURN w.i AS i, size(w.payload) AS s LIMIT 1",
+        "MATCH (n:Wide) WITH n.i AS n, size(n.payload) AS s WHERE n >= 1 RETURN n AS i, s LIMIT 1",
+    ] {
+        assert_eq!(first(&mut db, query), [1], "{query}");
+    }
     assert!(
         db.execute_cypher("MATCH (n:Wide) RETURN n.i AS i, size(n.payload) AS s")
             .is_err(),
         "all members do not fit the limit"
     );
+}
+
+/// A filter above a projection reads the projected names: a LIMIT over it
+/// ends the scan at the row the filter keeps, not at one the same condition
+/// holds for under the scan's names.
+#[test]
+fn a_limit_counts_rows_a_filter_keeps_after_the_names_change() {
+    let (mut db, _dir) = open_db();
+    db.execute_cypher("CREATE (:Item {name: 'none'})")
+        .expect("without a rank");
+    db.execute_cypher("CREATE (:Item {name: 'seven', rank: 7})")
+        .expect("with a rank");
+    for (query, expected) in [
+        (
+            "MATCH (n:Item) WITH n.rank AS n WHERE n IS NOT NULL RETURN n AS v",
+            Value::Int(7),
+        ),
+        // The name is given to the property on the way.
+        (
+            "MATCH (n:Item) WITH n AS m WITH m.rank AS n WHERE n IS NOT NULL RETURN n AS v",
+            Value::Int(7),
+        ),
+        // A value computed from the node, under the node's name.
+        (
+            "MATCH (n:Item) WITH coalesce(n.rank, -1) AS n WHERE n > 0 RETURN n AS v",
+            Value::Int(7),
+        ),
+    ] {
+        let whole = db.execute_cypher(query).expect(query);
+        assert_eq!(whole.len(), 1, "{query}: {whole:?}");
+        assert_eq!(whole[0].get("v"), Some(&expected), "{query}");
+        let limited = format!("{query} LIMIT 1");
+        let rows = db.execute_cypher(&limited).expect(&limited);
+        assert_eq!(rows, whole, "{limited}");
+    }
 }
 
 /// A scan holds only the properties its statement reads: every wide member's

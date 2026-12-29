@@ -8309,3 +8309,49 @@ fn a_commit_the_log_refused_answers_as_a_conflict() {
         );
     }
 }
+
+/// A LIMIT bounds the scan below it by a filter only where the filter can be
+/// judged on the scan's own row with the same answer: said in its names, once
+/// and for all, and with nothing a projection dropped or computed.
+#[test]
+fn a_limit_judges_a_filter_only_in_the_names_of_the_scan() {
+    let condition = |text: &str| {
+        let query = crate::cypher::parser::parse(text).expect("parse");
+        let plan = crate::planner::build_logical_plan(&query).expect("plan");
+        let LogicalOp::Limit { input, .. } = plan.root else {
+            unreachable!("{text}: no LIMIT on top");
+        };
+        let mut residual = Vec::new();
+        scan_rows_reach(&input, &Default::default(), &mut residual).map(|_| residual)
+    };
+    let same = condition("MATCH (n:Item) WHERE n.rank > 1 RETURN n LIMIT 1");
+    assert_eq!(same.as_ref().map(Vec::len), Some(1));
+    for bounded in [
+        "WITH n WHERE n.rank > 1 RETURN n",
+        "WITH n AS m WHERE m.rank > 1 RETURN m",
+        "WITH *, 1 AS one WHERE n.rank > 1 RETURN n",
+        "WITH n.rank AS r WHERE r > 1 RETURN r",
+        "WITH n.rank AS n WHERE n > 1 RETURN n",
+        "WITH n AS m WITH m.rank AS n WHERE n > 1 RETURN n",
+        "WITH n.name AS r, n.rank AS r WHERE r > 1 RETURN r",
+    ] {
+        let text = format!("MATCH (n:Item) {bounded} LIMIT 1");
+        assert_eq!(condition(&text), same, "{text}");
+    }
+    for unbounded in [
+        // Not the value the condition reads, or not one the scan's row has.
+        "WITH n.rank + 1 AS n WHERE n > 1 RETURN n",
+        "WITH n.rank AS r WHERE n.name IS NULL RETURN r",
+        "WITH n.body AS n WHERE n.rank > 1 RETURN n",
+        "WITH n.rank AS n WHERE id(n) > 1 RETURN n",
+        "WITH n.rank AS n, * WHERE n > 1 RETURN n",
+        // The list variable is not the node its name would become.
+        "WITH n AS m WHERE size([n IN m.tags WHERE n = m.rank]) > 1 RETURN m",
+        // Another answer each time it is asked.
+        "WHERE rand() > 0.5 RETURN n",
+        "WHERE coalesce(n.rank, rand()) > 0.5 RETURN n",
+    ] {
+        let text = format!("MATCH (n:Item) {unbounded} LIMIT 1");
+        assert_eq!(condition(&text), None, "{text}");
+    }
+}

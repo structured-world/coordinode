@@ -170,6 +170,36 @@ fn stored(db: &mut Database, key: &str) -> Value {
     .expect("a body")
 }
 
+/// A LIMIT ends its scan at the row the filter keeps, and the filter compares
+/// unordered members as such: a document it finds equal in another order is
+/// not that row, whether the property is read of the node or was projected.
+#[test]
+fn a_limit_counts_rows_by_what_their_unordered_members_hold() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = open_declared(dir.path());
+    let written = body(members());
+    let mut turned = members();
+    turned.reverse();
+    let turned = body(turned);
+    create(&mut db, "same", written).expect("same");
+    create(&mut db, "other", body(Vec::new())).expect("other");
+    for query in [
+        "MATCH (n:Fact) WHERE n.body <> $c RETURN n.key AS key",
+        "MATCH (n:Fact) WITH n.key AS key, n.body AS b WHERE b <> $c RETURN key",
+    ] {
+        for query in [query.to_owned(), format!("{query} LIMIT 1")] {
+            let rows = db
+                .execute_cypher_with_params(
+                    &query,
+                    params(vec![("c", Value::Document(turned.clone()))]),
+                )
+                .expect(&query);
+            let keys: Vec<_> = rows.iter().map(|row| row.get("key")).collect();
+            assert_eq!(keys, [Some(&Value::String("other".into()))], "{query}");
+        }
+    }
+}
+
 /// The fields of a document compare by name with nothing declared: a
 /// document written in one order of its pairs equals, after a reopen, the
 /// same document supplied with its pairs reversed, whichever order was
