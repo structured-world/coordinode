@@ -2105,6 +2105,55 @@ fn aggregate_percentile_disc_with_query_parameter() {
     );
 }
 
+/// Only a number says which percentile is meant. Anything else is refused and
+/// never answered with the median: an expression as the query is planned, the
+/// value of a parameter as the query runs. Ages are [25, 30, 30, 35, 40], so
+/// a median would be 30.
+#[test]
+fn a_percentile_that_is_no_number_is_refused() {
+    let (fx, mut interner) = setup_social_graph();
+    for function in ["percentileCont", "percentileDisc"] {
+        for argument in [
+            "n.age",
+            "'0.9'",
+            "null",
+            "recordVersion()",
+            "recordVersion(n)",
+        ] {
+            for query in [
+                format!("MATCH (n:Person) RETURN {function}(n.age, {argument}) AS p"),
+                format!("MATCH (n:Person) WITH {function}(n.age, {argument}) AS p RETURN p"),
+            ] {
+                let ast = parse(&query).unwrap_or_else(|e| panic!("{query}: {e}"));
+                let refused = build_logical_plan(&ast);
+                assert!(
+                    matches!(&refused, Err(e) if e.to_string().contains(function)),
+                    "{query}: {refused:?}"
+                );
+            }
+        }
+
+        let query = format!("MATCH (n:Person) RETURN {function}(n.age, $p) AS p");
+        for value in [
+            Value::Binary(7u64.to_be_bytes().to_vec()),
+            Value::String("0.9".into()),
+            Value::Null,
+        ] {
+            let params = std::collections::HashMap::from([("p".to_owned(), value.clone())]);
+            let refused = try_run_cypher_with_params(&query, &fx.engine, &mut interner, params);
+            assert!(
+                matches!(&refused, Err(e) if e.to_string().contains(function)),
+                "{query} with {value:?}: {refused:?}"
+            );
+        }
+
+        // Below the range is a number still, and means the lowest value.
+        let below = format!("MATCH (n:Person) RETURN {function}(n.age, -0.5) AS p");
+        let rows = run_cypher(&below, &fx.engine, &mut interner);
+        assert_eq!(rows[0].get("p"), Some(&Value::Float(25.0)), "{below}");
+    }
+}
+
 #[test]
 fn query_parameter_in_where_clause() {
     // Verify that $params in WHERE predicates are substituted before execution.
