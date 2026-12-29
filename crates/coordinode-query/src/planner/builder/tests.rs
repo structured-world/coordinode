@@ -949,6 +949,23 @@ fn vector_top_k_pattern_b_alias_via_with() {
     }
 }
 
+/// A distance the rows were grouped by was computed below the grouping, whose
+/// rows have no vector left to search by: it is sorted as it is.
+#[test]
+fn vector_top_k_of_a_grouping_key_not_optimized() {
+    let root = plan_root(
+        "MATCH (n:Doc) \
+             WITH vector_distance(n.embedding, [1.0, 0.0]) AS d, count(*) AS c \
+             ORDER BY d \
+             LIMIT 10 \
+             RETURN d, c",
+    );
+    assert!(
+        find_vector_top_k(&root).is_none(),
+        "a grouping key is not searched for again: {root:?}"
+    );
+}
+
 /// No LIMIT → no optimization (Sort remains).
 #[test]
 fn vector_top_k_no_limit_not_optimized() {

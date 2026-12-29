@@ -12423,9 +12423,8 @@ fn test_set_map_assign_on_relationship_persists_properties() {
 
 /// A grouping key that is not a bare property must survive the aggregation.
 ///
-/// The aggregate emits each group key under the expression's rendered name,
-/// then the projection re-evaluated the expression against that aggregated
-/// row, where the underlying bindings no longer exist. Grouping was right and
+/// The projection above an aggregate re-evaluated the key's expression against
+/// the aggregated row, where the underlying bindings no longer exist. Grouping was right and
 /// the counts were right, but the key column came back NULL, so
 /// `RETURN type(r) AS rel, count(*) AS n` reported correct totals for
 /// relationships it could not name.
@@ -12503,6 +12502,78 @@ fn test_computed_group_key_survives_aggregation() {
         "type(r) as a grouping key must name the relationship type"
     );
     assert_eq!(by_type[1].get("n"), Some(&Value::Int(1)));
+}
+
+/// Two grouping keys calling one function each keep their own value: through
+/// RETURN, through WITH beside the node they were computed from, and under the
+/// default column name.
+#[test]
+fn test_group_keys_of_one_function_keep_their_own_values() {
+    let fx = test_engine();
+    let mut interner = FieldInterner::new();
+    let allocator = NodeIdAllocator::resume_from(NodeId::from_raw(1));
+    let mut run = |query: &str| run_cypher_with_alloc(query, &fx.engine, &mut interner, &allocator);
+    let text = |value: &str| Some(Value::String(value.into()));
+    run("CREATE (:Player {name: 'a', team: 'red'}) RETURN 1");
+    run("CREATE (:Player {name: 'b', team: 'blue'}) RETURN 1");
+
+    let grouped = run(
+        "MATCH (n:Player) RETURN toUpper(n.name) AS name, toUpper(n.team) AS team, count(*) AS n \
+         ORDER BY team",
+    );
+    let seen: Vec<_> = grouped
+        .iter()
+        .map(|row| (row.get("name").cloned(), row.get("team").cloned()))
+        .collect();
+    assert_eq!(
+        seen,
+        [(text("B"), text("BLUE")), (text("A"), text("RED"))],
+        "each key gives its own value"
+    );
+
+    let carried = run(
+        "MATCH (n:Player) WITH n, toUpper(n.name) AS name, toUpper(n.team) AS team, count(*) AS c \
+         ORDER BY team DESC RETURN n.name AS own, name, team",
+    );
+    let seen: Vec<_> = carried
+        .iter()
+        .map(|row| {
+            let column = |name: &str| row.get(name).cloned();
+            (column("own"), column("name"), column("team"))
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (text("a"), text("A"), text("RED")),
+            (text("b"), text("B"), text("BLUE"))
+        ],
+        "the keys and the node they came from go on together"
+    );
+
+    let unnamed = run("MATCH (n:Player {name: 'a'}) RETURN toUpper(n.name), count(*) AS c");
+    assert_eq!(unnamed.len(), 1);
+    let columns: Vec<&str> = unnamed[0].keys().map(String::as_str).collect();
+    assert_eq!(columns, ["c", "toUpper"], "the names the statement gives");
+    assert_eq!(unnamed[0].get("toUpper").cloned(), text("A"));
+}
+
+/// A column the statement names like a function does not stand in for a call
+/// of that function.
+#[test]
+fn test_a_column_named_like_a_function_is_not_its_call() {
+    let fx = test_engine();
+    let mut interner = FieldInterner::new();
+    let allocator = NodeIdAllocator::resume_from(NodeId::from_raw(1));
+    let mut run = |query: &str| run_cypher_with_alloc(query, &fx.engine, &mut interner, &allocator);
+    run("CREATE (:Player {name: 'a'}) RETURN 1");
+
+    let rows = run(
+        "MATCH (n:Player) WITH n, 'x' AS toUpper RETURN toUpper(n.name) AS name, toUpper AS other",
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get("name"), Some(&Value::String("A".into())));
+    assert_eq!(rows[0].get("other"), Some(&Value::String("x".into())));
 }
 
 /// Path elements carry their properties, so a predicate over `nodes(p)` filters.
