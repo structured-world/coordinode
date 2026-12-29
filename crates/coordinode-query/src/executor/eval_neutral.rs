@@ -473,24 +473,26 @@ fn member_of_bound(variable: &str, key: &str, row: &Row) -> Value {
 /// way, and NULL where the path leads nowhere. `None` when `held` is neither
 /// a map nor a document, and so has no members to ask for.
 fn member_at(held: &Value, path: &[&str]) -> Option<Value> {
-    match held {
-        Value::Document(doc) => Some(rmpv_to_value(
-            &coordinode_core::graph::document::extract_at_path(doc, path),
-        )),
-        Value::Map(map) => {
-            let (key, rest) = path.split_first()?;
-            let member = map.get(*key);
-            Some(
-                if rest.is_empty() {
-                    member.cloned()
-                } else {
-                    member.and_then(|member| member_at(member, rest))
-                }
-                .unwrap_or(Value::Null),
-            )
-        }
-        _ => None,
+    if !matches!(held, Value::Map(_) | Value::Document(_)) {
+        return None;
     }
+    let mut held = held;
+    let mut path = path;
+    while let Some((key, rest)) = path.split_first() {
+        held = match held {
+            Value::Map(map) => match map.get(*key) {
+                Some(member) => member,
+                None => return Some(Value::Null),
+            },
+            Value::Document(doc) => {
+                let member = coordinode_core::graph::document::extract_at_path(doc, path);
+                return Some(rmpv_to_value(&member));
+            }
+            _ => return Some(Value::Null),
+        };
+        path = rest;
+    }
+    Some(held.clone())
 }
 
 /// `base.key` for a `base` that is no plain variable, out of what the row
@@ -504,51 +506,42 @@ fn eval_property_path(
     env: &Declared<'_>,
     own_column: bool,
 ) -> Result<Value, EvalError> {
-    if let Some((var_name, full_path)) = collect_property_path(base, key) {
-        let longest = full_path.len() - usize::from(!own_column);
-        for split in (0..=longest).rev() {
-            let row_key = if split == 0 {
-                var_name.clone()
-            } else {
-                format!("{var_name}.{}", full_path[..split].join("."))
-            };
-            if let Some(val) = row.get(&row_key) {
-                let remaining = &full_path[split..];
-                if remaining.is_empty() {
-                    return Ok(val.clone());
-                }
-                let path: Vec<&str> = remaining.iter().map(String::as_str).collect();
-                if let Some(member) = member_at(val, &path) {
-                    return Ok(member);
-                }
-            }
-        }
-        Ok(Value::Null)
-    } else {
+    let Some((variable, mut path)) = super::members::read_of(base) else {
         // Non-variable base (function result, etc.): evaluate then index.
         let held = eval_neutral_in(base, row, env)?;
-        Ok(member_at(&held, &[key]).unwrap_or(Value::Null))
+        return Ok(member_at(&held, &[key]).unwrap_or(Value::Null));
+    };
+    // The column of the path up to `key`, cut by a key at a time.
+    let steps: usize = path.iter().map(|step| 1 + step.len()).sum();
+    let mut column = String::with_capacity(variable.len() + steps + 1 + key.len());
+    column.push_str(variable);
+    for step in &path {
+        column.push('.');
+        column.push_str(step);
     }
-}
-
-/// Collect a pure `base.key` dot-path into `(variable, path)`, or `None` if the
-/// chain is not a plain variable/property chain.
-fn collect_property_path(base: &Expr, outer_key: &str) -> Option<(String, Vec<String>)> {
-    let mut path = vec![outer_key.to_string()];
-    let mut current = base;
-    loop {
-        match current {
-            Expr::Variable(name) => {
-                path.reverse();
-                return Some((name.clone(), path));
-            }
-            Expr::Property { base, key } => {
-                path.push(key.clone());
-                current = base;
-            }
-            _ => return None,
+    if own_column {
+        let shorter = column.len();
+        column.push('.');
+        column.push_str(key);
+        if let Some(val) = row.get(&column) {
+            return Ok(val.clone());
+        }
+        column.truncate(shorter);
+    }
+    path.push(key);
+    for split in (0..path.len()).rev() {
+        if let Some(member) = row
+            .get(&column)
+            .and_then(|held| member_at(held, &path[split..]))
+        {
+            return Ok(member);
+        }
+        if split > 0 {
+            // The last key of the column and the dot before it.
+            column.truncate(column.len() - path[split - 1].len() - 1);
         }
     }
+    Ok(Value::Null)
 }
 
 #[cfg(test)]

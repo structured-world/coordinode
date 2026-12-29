@@ -7482,8 +7482,6 @@ fn explain_shows_language_in_text_filter() {
 
 // ── Document Path-Targeted Updates ───────────────────────────────────
 
-/// SET n.config.network.ssid = "home" on a node with a DOCUMENT property.
-/// Verifies the merge operand is applied and readable via dot-notation.
 /// A projected property is looked up under a name made once for the statement:
 /// under the column it is projected as when it has no alias, and under its own
 /// when it has one. A row without that column still answers from the map or
@@ -7566,6 +7564,8 @@ fn a_path_through_nested_maps_reaches_its_value() {
     assert_eq!(row.get("past"), Some(&Value::Null));
 }
 
+/// SET n.config.network.ssid = "home" on a node with a DOCUMENT property.
+/// Verifies the merge operand is applied and readable via dot-notation.
 #[test]
 fn set_deep_path_on_document_property() {
     let fx = test_engine();
