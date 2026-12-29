@@ -2,6 +2,17 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.21.1 - 2026-12-29
+
+### Fixed
+
+- *(client)* queue nothing on an ended session
+- *(client)* end every request with its session
+
+### Testing
+
+- *(client)* cover requests on a session that ended
+
 ## v0.20.0 - 2026-12-26
 
 ### Fixed
