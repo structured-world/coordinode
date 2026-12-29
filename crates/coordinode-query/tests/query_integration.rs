@@ -2154,6 +2154,65 @@ fn a_percentile_that_is_no_number_is_refused() {
     }
 }
 
+/// An aggregate takes the arguments it is listed with, no more and no fewer.
+/// An extra one must not be dropped unread, a percentile must not become the
+/// median for want of its second one, and `*` stands for rows, which only
+/// `count` takes.
+#[test]
+fn an_aggregate_with_other_arguments_is_refused() {
+    let plan = |call: &str, returned: bool| {
+        let query = if returned {
+            format!("MATCH (n:Person) RETURN {call} AS v")
+        } else {
+            format!("MATCH (n:Person) WITH {call} AS v RETURN v")
+        };
+        let ast = parse(&query).unwrap_or_else(|e| panic!("{query}: {e}"));
+        build_logical_plan(&ast)
+    };
+    for returned in [true, false] {
+        for (function, arguments) in [
+            ("count", "n.age"),
+            ("sum", "n.age"),
+            ("avg", "n.age"),
+            ("min", "n.age"),
+            ("max", "n.age"),
+            ("collect", "n.age"),
+            ("stDev", "n.age"),
+            ("stDevP", "n.age"),
+            ("percentileCont", "n.age, 0.9"),
+            ("percentileDisc", "n.age, $p"),
+        ] {
+            let call = format!("{function}({arguments})");
+            let accepted = plan(&call, returned);
+            assert!(accepted.is_ok(), "{call}: {accepted:?}");
+
+            let mut wrong = vec![
+                format!("{function}()"),
+                format!("{function}({arguments}, recordVersion())"),
+                format!("{function}(DISTINCT {arguments}, 1)"),
+            ];
+            if function != "count" {
+                wrong.push(format!("{function}(*)"));
+            }
+            if arguments.contains(',') {
+                wrong.push(format!("{function}(n.age)"));
+            }
+            for call in wrong {
+                let refused = plan(&call, returned);
+                assert!(
+                    matches!(&refused, Err(e) if {
+                        let said = e.to_string();
+                        said.contains(function) && said.contains("argument")
+                    }),
+                    "{call}: {refused:?}"
+                );
+            }
+        }
+        let rows = plan("count(*)", returned);
+        assert!(rows.is_ok(), "count(*): {rows:?}");
+    }
+}
+
 #[test]
 fn query_parameter_in_where_clause() {
     // Verify that $params in WHERE predicates are substituted before execution.

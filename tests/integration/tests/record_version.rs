@@ -732,6 +732,37 @@ async fn only_a_bound_node_has_a_revision() {
                 "{query}: {refused}"
             );
         }
+
+        // DISTINCT is about rows: of the answer it stays, of one call's
+        // argument it says nothing.
+        let query = "MATCH (n:Item) RETURN recordVersion(DISTINCT n) AS v";
+        let refused = app
+            .execute_cypher_with_params(query, HashMap::new())
+            .await
+            .expect_err(query);
+        assert_eq!(
+            refused.server().map(|e| e.code()),
+            Some(tonic::Code::InvalidArgument),
+            "{query}: {refused}"
+        );
+        assert!(
+            refused.to_string().contains("DISTINCT"),
+            "{query}: {refused}"
+        );
+        let row = only(
+            read_after(
+                &mut app,
+                "MATCH (n:Item) RETURN DISTINCT recordVersion(n) AS record_version",
+                HashMap::new(),
+                created,
+            )
+            .await,
+        );
+        assert_ne!(
+            row["record_version"],
+            Value::Null,
+            "both nodes were made by one commit"
+        );
     }
     server.stop().await;
 }
