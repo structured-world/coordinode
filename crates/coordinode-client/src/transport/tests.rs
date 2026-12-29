@@ -411,6 +411,47 @@ async fn a_session_stream_runs_both_ways_at_once() {
     );
 }
 
+/// A client whose session's answers ended opens another for its next call,
+/// though the transport still holds the ended one's outbound side. Bug
+/// prevented: the ended session passed for an open one and was used again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_opens_another_session_once_its_answers_ended() {
+    use crate::session::SessionLink;
+
+    let served = serve(65_535).await;
+    let mut client = crate::CoordinodeClient::connect(&served.endpoint)
+        .await
+        .unwrap();
+    let (out, _held) = tokio::sync::mpsc::channel(4);
+    let ended = SessionLink::start(out, tokio_stream::pending());
+    client.session = Some(Arc::clone(&ended));
+    let reused = client.session().await.unwrap();
+    assert!(
+        Arc::ptr_eq(&reused, &ended),
+        "an open session is used again"
+    );
+
+    let (out, _held) = tokio::sync::mpsc::channel(4);
+    let (answers, inbound) = tokio::sync::mpsc::channel(1);
+    let ended = SessionLink::start(out, ReceiverStream::new(inbound));
+    let (_id, mut waiting) = ended.request(1);
+    drop(answers);
+    assert!(waiting.recv().await.is_none(), "its reader has ended");
+    client.session = Some(Arc::clone(&ended));
+
+    let next = client.session().await.unwrap();
+    assert!(!Arc::ptr_eq(&next, &ended), "the ended session is reused");
+    let answered = tokio::time::timeout(
+        Duration::from_secs(5),
+        next.call(crate::proto::session::client_frame::Op::Cancel(
+            Default::default(),
+        )),
+    )
+    .await
+    .expect("the new session answers");
+    assert!(answered.is_ok(), "{answered:?}");
+}
+
 /// Two frames ready before the stream opens, the first larger than the
 /// encoder's yield threshold so they arrive as two body frames, both reach
 /// the server once and in order, and the stream ends cleanly after them.

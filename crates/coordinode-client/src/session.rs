@@ -9,6 +9,7 @@ use parking_lot::Mutex;
 use prost::Message as _;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{Stream, StreamExt as _};
 
 use crate::config::ClientConfig;
 use crate::error::ClientError;
@@ -46,15 +47,24 @@ impl SessionLink {
         if config.debug_source_tracking {
             crate::source::inject_app_metadata(request.metadata_mut(), config);
         }
-        let mut inbound = SessionServiceClient::new(channel)
+        let inbound = SessionServiceClient::new(channel)
             .session(request)
             .await?
             .into_inner();
+        Ok(Self::start(out, inbound))
+    }
+
+    /// The session sending its frames to `out`, answered by `inbound`, whose
+    /// end is the session's.
+    pub(crate) fn start(
+        out: mpsc::Sender<ClientFrame>,
+        mut inbound: impl Stream<Item = Result<ServerFrame, tonic::Status>> + Send + Unpin + 'static,
+    ) -> Arc<Self> {
         let routes: Arc<Mutex<HashMap<u64, mpsc::Sender<ServerFrame>>>> = Arc::default();
         let reader_routes = Arc::clone(&routes);
         tokio::spawn(async move {
             // Ends when the server closes the session or the transport fails.
-            while let Ok(Some(frame)) = inbound.message().await {
+            while let Some(Ok(frame)) = inbound.next().await {
                 let route = reader_routes.lock().get(&frame.request_id).cloned();
                 // A frame for no open request (an unsolicited connection
                 // status, an answer after its request was dropped) has nobody
@@ -66,12 +76,12 @@ impl SessionLink {
             // Closing every route ends every waiting request.
             reader_routes.lock().clear();
         });
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             out,
             routes,
             next_id: AtomicU64::new(1),
             causal_floor: AtomicU64::new(0),
-        }))
+        })
     }
 
     /// A link with no server behind it: the frames it sends arrive on the
@@ -274,3 +284,7 @@ pub(crate) fn error_status(error: SessionError) -> tonic::Status {
         None => tonic::Status::new(tonic::Code::from_i32(error.code as i32), error.message),
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests;
