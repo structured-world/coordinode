@@ -245,6 +245,97 @@ async fn a_commit_dropped_before_it_was_queued_still_rolls_back() {
     );
 }
 
+/// A session whose answers end when the returned sender is dropped, its
+/// outbound side, `outbound` frames at most waiting there, still held.
+fn ending(
+    outbound: usize,
+) -> (
+    Arc<SessionLink>,
+    tokio::sync::mpsc::Receiver<crate::proto::session::ClientFrame>,
+    tokio::sync::mpsc::Sender<Result<crate::proto::session::ServerFrame, tonic::Status>>,
+) {
+    let (out, frames) = tokio::sync::mpsc::channel(outbound);
+    let (answers, inbound) = tokio::sync::mpsc::channel(1);
+    let link = SessionLink::start(out, tokio_stream::wrappers::ReceiverStream::new(inbound));
+    (link, frames, answers)
+}
+
+/// A rollback refused because the session ended was not sent, and the
+/// transaction dropped with the refusal sends none either. Bug prevented:
+/// the drop queued the rollback the caller had just been told was not sent.
+#[tokio::test]
+async fn a_rollback_refused_on_an_ended_session_is_not_sent() {
+    let (link, mut frames, answers) = ending(4);
+    let tx = open_on(Arc::clone(&link));
+    let (_id, mut waiting) = link.request(1).unwrap();
+    drop(answers);
+    assert!(waiting.recv().await.is_none(), "the session ended");
+
+    let rolled_back = tx.rollback().await;
+    assert!(
+        matches!(rolled_back, Err(ClientError::SessionClosed)),
+        "{rolled_back:?}"
+    );
+    let ops = sent(&mut frames);
+    assert!(ops.is_empty(), "{ops:?}");
+}
+
+/// A commit under an operation is unknown only once it may have been sent:
+/// one still waiting for room when the session ends is refused and never
+/// sent, one queued before the end is OutcomeUnknown. Neither leaves a
+/// rollback behind.
+#[tokio::test]
+async fn a_commit_is_unknown_only_once_it_was_queued() {
+    let operation = op();
+    let options = || CommitOptions {
+        operation: Some(operation),
+        ..Default::default()
+    };
+
+    let (link, mut frames, answers) = ending(1);
+    let (_id, mut waiting) = link.request(1).unwrap();
+    assert!(link.try_send(
+        link.fresh_id(),
+        client_frame::Op::Cancel(Default::default())
+    ));
+    let committing = open_on(Arc::clone(&link)).commit(options());
+    tokio::pin!(committing);
+    tokio::select! {
+        biased;
+        done = &mut committing => panic!("committed into a full queue: {done:?}"),
+        () = std::future::ready(()) => {}
+    }
+    drop(answers);
+    assert!(waiting.recv().await.is_none(), "the session ended");
+    let filler = frames.try_recv().unwrap();
+    assert!(matches!(filler.op, Some(client_frame::Op::Cancel(_))));
+    let refused = committing.await;
+    assert!(
+        matches!(refused, Err(ClientError::SessionClosed)),
+        "{refused:?}"
+    );
+    let ops = sent(&mut frames);
+    assert!(ops.is_empty(), "{ops:?}");
+
+    let (link, mut frames, answers) = ending(4);
+    let committing = open_on(Arc::clone(&link)).commit(options());
+    tokio::pin!(committing);
+    let frame = tokio::select! {
+        done = &mut committing => panic!("answered with no server: {done:?}"),
+        frame = frames.recv() => frame.expect("the commit left the client"),
+    };
+    assert!(matches!(frame.op, Some(client_frame::Op::Commit(_))));
+    drop(answers);
+    match committing.await {
+        Err(ClientError::OutcomeUnknown {
+            operation: named, ..
+        }) => assert_eq!(named, operation),
+        other => panic!("a lost answer is an unknown outcome: {other:?}"),
+    }
+    let ops = sent(&mut frames);
+    assert!(ops.is_empty(), "{ops:?}");
+}
+
 /// A statement answered whole leaves the transaction open: its commit goes
 /// out. So does one refused as busy before it ran.
 #[tokio::test]
@@ -334,7 +425,7 @@ async fn a_commit_dropped_before_its_answer_asks_to_cancel_it() {
     let commit = || client_frame::Op::Commit(Commit::default());
 
     let (id, _answers) = link.request(1).unwrap();
-    let mut pending = Unanswered::new(&link, id);
+    let mut pending = Unanswered::new(&*link, id);
     pending.send(commit()).await.unwrap();
     assert!(matches!(
         frames.try_recv().unwrap().op,
@@ -355,7 +446,7 @@ async fn a_commit_dropped_before_its_answer_asks_to_cancel_it() {
     assert_eq!(link.open_routes(), 0);
 
     let (id, _answers) = link.request(1).unwrap();
-    let mut pending = Unanswered::new(&link, id);
+    let mut pending = Unanswered::new(&*link, id);
     pending.send(commit()).await.unwrap();
     frames.try_recv().unwrap();
     pending.answered();
@@ -367,7 +458,7 @@ async fn a_commit_dropped_before_its_answer_asks_to_cancel_it() {
 
     // A full queue: the attempt is dropped, nothing waits on it.
     let (id, _answers) = link.request(1).unwrap();
-    let mut pending = Unanswered::new(&link, id);
+    let mut pending = Unanswered::new(&*link, id);
     pending.send(commit()).await.unwrap();
     drop(pending);
     // The commit that filled the queue.

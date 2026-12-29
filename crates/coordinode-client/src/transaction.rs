@@ -363,8 +363,10 @@ impl Transaction {
     /// - [`ClientError::OutcomeUnknown`]: the commit may have been submitted
     ///   and its answer was lost; resolve the operation it carries.
     /// - [`ClientError::OperationSettled`]: the operation settled already.
-    /// - [`ClientError::SessionClosed`] for a commit that named no
-    ///   operation: its outcome is unknown and cannot be resolved.
+    /// - [`ClientError::SessionClosed`]: for a commit under an operation, the
+    ///   session ended before the commit was sent, and nothing was submitted.
+    ///   For one that named no operation the commit may have been sent too:
+    ///   its outcome is unknown and cannot be resolved.
     /// - [`ClientError::InvalidArgument`] for a transaction whose statement
     ///   failed; roll it back instead.
     pub async fn commit(mut self, options: CommitOptions) -> Result<Committed, ClientError> {
@@ -391,7 +393,7 @@ impl Transaction {
         // queue has room: one still waiting its turn on its keys then stops
         // before it is submitted; otherwise it runs to its end, and its
         // outcome is resolved by its operation.
-        let mut pending = crate::session::Unanswered::new(&self.link, id);
+        let mut pending = crate::session::Unanswered::new(&*self.link, id);
         // Not queued yet, the commit was never sent: a drop or a closed
         // stream still leaves the rollback to try.
         pending.send(client_frame::Op::Commit(commit)).await?;

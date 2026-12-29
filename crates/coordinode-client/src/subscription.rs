@@ -30,8 +30,8 @@ use crate::proto::replication::{
     logical_change,
 };
 use crate::proto::session::server_frame::Event;
-use crate::proto::session::{Cancel, Credit, Subscribe, client_frame};
-use crate::session::{SessionLink, error_status};
+use crate::proto::session::{Credit, Subscribe, client_frame};
+use crate::session::{SessionLink, Unanswered, error_status};
 
 /// Log entries granted to the server at a time unless set otherwise.
 pub const DEFAULT_WINDOW: u32 = 256;
@@ -432,8 +432,8 @@ impl ChangeBatch {
 /// An open subscription. Dropping it ends delivery; a named registration
 /// stays.
 pub struct Subscription {
-    link: Arc<SessionLink>,
-    request_id: u64,
+    /// Ends delivery on the server when dropped; the registration stays.
+    request: Unanswered<Arc<SessionLink>>,
     frames: mpsc::Receiver<crate::proto::session::ServerFrame>,
     /// The registration it reads as; `None` for an ordinary watch.
     registration: Option<(String, u64)>,
@@ -453,31 +453,30 @@ impl Subscription {
         // entry) and the answers around them, so the session never waits on
         // a subscription its caller is not reading.
         let (request_id, mut frames) = link.request(options.window as usize + 4)?;
-        link.send(
-            request_id,
-            client_frame::Op::Subscribe(Subscribe {
+        // Dropped before the answer, it ends the delivery the server may have
+        // started.
+        let mut request = Unanswered::new(link, request_id);
+        request
+            .send(client_frame::Op::Subscribe(Subscribe {
                 request: Some(options.request()),
                 credit: options.window,
-            }),
-        )
-        .await?;
-        let subscribed = match frames.recv().await.and_then(|f| f.event) {
+            }))
+            .await?;
+        let Some(answer) = frames.recv().await else {
+            return Err(ClientError::SessionClosed);
+        };
+        let subscribed = match answer.event {
             Some(Event::Subscribed(subscribed)) => subscribed,
             Some(Event::Error(error)) => {
-                link.forget(request_id);
+                request.answered();
                 return Err(error_status(error).into());
             }
-            Some(other) => {
-                link.forget(request_id);
-                return Err(ClientError::UnexpectedAnswer(format!("{other:?}")));
-            }
-            None => return Err(ClientError::SessionClosed),
+            other => return Err(ClientError::UnexpectedAnswer(format!("{other:?}"))),
         };
         let registration = (!options.consumer_id.is_empty())
             .then(|| (options.consumer_id.clone(), subscribed.incarnation));
         Ok(Self {
-            link,
-            request_id,
+            request,
             frames,
             registration,
             start: Cursor(subscribed.cursor),
@@ -536,7 +535,11 @@ impl Subscription {
                     })?;
                     return Ok(Some(ChangeBatch::from_proto(batch)));
                 }
-                Some(Event::Error(error)) => return Err(error_status(error).into()),
+                Some(Event::Error(error)) => {
+                    // The server ended the delivery itself.
+                    self.request.answered();
+                    return Err(error_status(error).into());
+                }
                 // Nothing else is answered on the subscription's request.
                 _ => {}
             }
@@ -558,7 +561,8 @@ impl Subscription {
             .clone()
             .ok_or(ClientError::NotRegistered)?;
         let answer = self
-            .link
+            .request
+            .link()
             .call(client_frame::Op::Acknowledge(
                 AcknowledgeSubscriptionRequest {
                     consumer_id,
@@ -588,7 +592,8 @@ impl Subscription {
             .clone()
             .ok_or(ClientError::NotRegistered)?;
         let answer = self
-            .link
+            .request
+            .link()
             .call(client_frame::Op::CancelSubscription(
                 CancelSubscriptionRequest {
                     consumer_id,
@@ -611,30 +616,20 @@ impl Subscription {
         }
         // Answered only when refused, and a refusal of a credit for an open
         // subscription cannot happen; nobody waits for it.
-        self.link
-            .send(
-                self.link.fresh_id(),
-                client_frame::Op::Credit(Credit {
-                    target_request_id: self.request_id,
-                    events: entries,
-                }),
-            )
-            .await?;
+        let link = self.request.link();
+        link.send(
+            link.fresh_id(),
+            client_frame::Op::Credit(Credit {
+                target_request_id: self.request.id(),
+                events: entries,
+            }),
+        )
+        .await?;
         self.outstanding = self.window;
         Ok(())
     }
 }
 
-impl Drop for Subscription {
-    fn drop(&mut self) {
-        self.link.forget(self.request_id);
-        // Ends delivery on the server; the registration stays. A full
-        // outbound queue or an ended session leaves nothing to stop.
-        let _ = self.link.try_send(
-            self.link.fresh_id(),
-            client_frame::Op::Cancel(Cancel {
-                target_request_id: self.request_id,
-            }),
-        );
-    }
-}
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests;

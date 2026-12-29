@@ -112,6 +112,53 @@ async fn a_frame_waiting_for_room_when_the_session_ends_is_refused() {
     assert!(frames.try_recv().is_err(), "the refused frame was queued");
 }
 
+/// Neither way of queueing a frame reaches the queue of an ended session,
+/// also when the end comes together with room for a frame that waited.
+#[tokio::test]
+async fn room_that_comes_with_the_end_takes_no_frame() {
+    let (link, mut frames, answers) = session(1);
+    let (_id, mut waiting) = link.request(1).unwrap();
+    link.send(100, cancel()).await.unwrap();
+    let sending = link.send(101, cancel());
+    tokio::pin!(sending);
+    tokio::select! {
+        biased;
+        sent = &mut sending => panic!("sent into a full queue: {sent:?}"),
+        () = std::future::ready(()) => {}
+    }
+    drop(answers);
+    assert!(at_once(waiting.recv()).await.is_none());
+    assert_eq!(frames.try_recv().unwrap().request_id, 100);
+
+    let sent = at_once(sending).await;
+    assert!(matches!(sent, Err(ClientError::SessionClosed)), "{sent:?}");
+    assert!(!link.try_send(102, cancel()), "queued after the end");
+    let queued = frames.try_recv();
+    assert!(queued.is_err(), "{queued:?}");
+}
+
+/// A call dropped before its answer leaves no route behind on a session that
+/// stays open, and cancels nothing: what it sent runs to its end.
+#[tokio::test]
+async fn a_call_dropped_before_its_answer_leaves_no_route() {
+    let (link, mut frames, _answers) = session(4);
+    {
+        let calling = link.call(client_frame::Op::Acknowledge(Default::default()));
+        tokio::pin!(calling);
+        tokio::select! {
+            answered = &mut calling => panic!("answered with no server: {answered:?}"),
+            frame = frames.recv() => {
+                frame.expect("the call was sent");
+            }
+        }
+        assert_eq!(link.open_routes(), 1);
+    }
+    assert_eq!(link.open_routes(), 0);
+    let queued = frames.try_recv();
+    assert!(queued.is_err(), "{queued:?}");
+    assert!(!link.is_closed());
+}
+
 /// A session whose runtime is gone has ended too: a caller on another
 /// runtime is refused, not left waiting for a reader that no longer runs.
 #[test]

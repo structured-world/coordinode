@@ -1,7 +1,8 @@
 //! The client's persistent session: one bidirectional stream to the server,
 //! with the frames it answers routed to whoever sent the request.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::ops::Deref;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -22,39 +23,40 @@ const OUTBOUND: usize = 256;
 
 /// The requests of a session waiting for their answers, until it ends. No
 /// request is added after the end: one lock decides which came first.
+#[derive(Default)]
 struct Requests {
-    /// Where the frames answering each open request go, by request id;
-    /// `None` once the session ended.
+    /// Where the frames answering each open request go, by request id.
     // no-std: spin::Mutex; held only to insert, remove, clone or take.
-    routes: Mutex<Option<HashMap<u64, mpsc::Sender<ServerFrame>>>>,
+    routes: Mutex<HashMap<u64, mpsc::Sender<ServerFrame>>>,
+    /// Set once, under the lock of `routes`, so no route is added after it.
+    /// Read without the lock where a frame is queued.
+    ended: AtomicBool,
     /// Wakes the frames waiting for room in the outbound queue at the end.
-    ended: Notify,
+    // no-std: a list of wakers under spin::Mutex.
+    wake: Notify,
 }
 
 impl Requests {
-    fn new() -> Self {
-        Self {
-            routes: Mutex::new(Some(HashMap::new())),
-            ended: Notify::new(),
-        }
-    }
-
     /// Where the answers to `request_id` go; `None` when nobody waits for
     /// them.
     fn route(&self, request_id: u64) -> Option<mpsc::Sender<ServerFrame>> {
-        self.routes.lock().as_ref()?.get(&request_id).cloned()
+        self.routes.lock().get(&request_id).cloned()
     }
 
     fn have_ended(&self) -> bool {
-        self.routes.lock().is_none()
+        self.ended.load(Ordering::Acquire)
     }
 
     /// End every waiting request, and refuse the ones that come later.
     fn end(&self) {
-        let ended = self.routes.lock().take();
+        let ended = {
+            let mut routes = self.routes.lock();
+            self.ended.store(true, Ordering::Release);
+            core::mem::take(&mut *routes)
+        };
         // Dropping its route ends the wait of each request.
         drop(ended);
-        self.ended.notify_waiters();
+        self.wake.notify_waiters();
     }
 }
 
@@ -107,7 +109,7 @@ impl SessionLink {
         out: mpsc::Sender<ClientFrame>,
         mut inbound: impl Stream<Item = Result<ServerFrame, tonic::Status>> + Send + Unpin + 'static,
     ) -> Arc<Self> {
-        let requests = Arc::new(Requests::new());
+        let requests = Arc::new(Requests::default());
         let reader = Reader(Arc::clone(&requests));
         tokio::spawn(async move {
             // Ends when the server closes the session or the transport fails.
@@ -135,7 +137,7 @@ impl SessionLink {
         let (out, rx) = mpsc::channel(outbound);
         let link = Arc::new(Self {
             out,
-            requests: Arc::new(Requests::new()),
+            requests: Arc::default(),
             next_id: AtomicU64::new(1),
             causal_floor: AtomicU64::new(0),
         });
@@ -155,7 +157,7 @@ impl SessionLink {
     /// How many requests still have their answers routed.
     #[cfg(test)]
     pub(crate) fn open_routes(&self) -> usize {
-        self.requests.routes.lock().as_ref().map_or(0, HashMap::len)
+        self.requests.routes.lock().len()
     }
 
     /// Raise the session's causal bound to `after` (a commit timestamp), if
@@ -216,27 +218,29 @@ impl SessionLink {
     ) -> Result<(u64, mpsc::Receiver<ServerFrame>), ClientError> {
         let id = self.fresh_id();
         let (tx, rx) = mpsc::channel(capacity.max(1));
-        match self.requests.routes.lock().as_mut() {
-            Some(routes) => routes.insert(id, tx),
-            None => return Err(ClientError::SessionClosed),
-        };
+        let mut routes = self.requests.routes.lock();
+        // Under the lock the end is set with: a route added here is one the
+        // end takes away.
+        if self.requests.have_ended() {
+            return Err(ClientError::SessionClosed);
+        }
+        routes.insert(id, tx);
         Ok((id, rx))
     }
 
     /// Stop routing answers to `request_id`.
-    pub(crate) fn forget(&self, request_id: u64) {
-        if let Some(routes) = self.requests.routes.lock().as_mut() {
-            routes.remove(&request_id);
-        }
+    fn forget(&self, request_id: u64) {
+        self.requests.routes.lock().remove(&request_id);
     }
 
     /// Send `op` as request `request_id`, waiting for room in the outbound
-    /// queue while the session is open.
+    /// queue while the session is open. Success means it was queued and may
+    /// reach the server, also when the session ends at the same moment.
     ///
     /// # Errors
     ///
     /// [`ClientError::SessionClosed`] when the session ended first: the frame
-    /// was not queued.
+    /// was not queued, and none is queued after it.
     pub(crate) async fn send(
         &self,
         request_id: u64,
@@ -254,39 +258,47 @@ impl SessionLink {
             Err(TrySendError::Full(frame)) => frame,
         };
         // Taken before the look at the end, it is woken by one after the look.
-        let ended = self.requests.ended.notified();
+        let ended = self.requests.wake.notified();
         if self.requests.have_ended() {
             return Err(ClientError::SessionClosed);
         }
-        tokio::select! {
+        let room = tokio::select! {
             biased;
-            () = ended => Err(ClientError::SessionClosed),
-            sent = self.out.send(frame) => sent.map_err(|_| ClientError::SessionClosed),
+            () = ended => return Err(ClientError::SessionClosed),
+            room = self.out.reserve() => room.map_err(|_| ClientError::SessionClosed)?,
+        };
+        // Room may come between the end and its wake: the frame is not
+        // queued then either.
+        if self.requests.have_ended() {
+            return Err(ClientError::SessionClosed);
         }
+        room.send(frame);
+        Ok(())
     }
 
     /// Send `op` as request `request_id` without waiting: for a frame sent
-    /// where waiting is impossible (a drop). `false` when it could not be
-    /// queued.
+    /// where waiting is impossible (a drop). `false` when it was not queued:
+    /// the queue is full, or the session ended.
     pub(crate) fn try_send(&self, request_id: u64, op: client_frame::Op) -> bool {
-        self.out
-            .try_send(ClientFrame {
-                request_id,
-                op: Some(op),
-            })
-            .is_ok()
+        !self.requests.have_ended()
+            && self
+                .out
+                .try_send(ClientFrame {
+                    request_id,
+                    op: Some(op),
+                })
+                .is_ok()
     }
 
-    /// Send `op` and wait for the one frame that answers it.
+    /// Send `op` and wait for the one frame that answers it. The operations
+    /// sent this way run to their end on the server: a caller that stops
+    /// waiting only lets the answer go.
     pub(crate) async fn call(&self, op: client_frame::Op) -> Result<ServerFrame, ClientError> {
         let (id, mut answers) = self.request(1)?;
-        let sent = self.send(id, op).await;
-        let answer = match sent {
-            Ok(()) => answers.recv().await.ok_or(ClientError::SessionClosed),
-            Err(e) => Err(e),
-        };
-        self.forget(id);
-        answer
+        // Sent past the hold, which then has nothing to cancel.
+        let _hold = Unanswered::new(self, id);
+        self.send(id, op).await?;
+        answers.recv().await.ok_or(ClientError::SessionClosed)
     }
 }
 
@@ -295,49 +307,51 @@ impl SessionLink {
 /// not answered to its end is cancelled at the server, if the outbound queue
 /// has room. On a full or closed stream the Cancel cannot be sent, and the
 /// request's outcome stays unknown.
-pub(crate) struct Unanswered<'a> {
-    link: &'a SessionLink,
+pub(crate) struct Unanswered<L: Deref<Target = SessionLink>> {
+    link: L,
     id: u64,
-    stage: Stage,
+    /// Whether the server may still be at work on it: sent through the hold,
+    /// its answer not ended.
+    cancels: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Stage {
-    /// Not queued: the server never saw it.
-    Unsent,
-    /// Queued, its answer not ended.
-    Sent,
-    /// Its answer ended.
-    Answered,
-}
-
-impl<'a> Unanswered<'a> {
+impl<L: Deref<Target = SessionLink>> Unanswered<L> {
     /// Hold request `id` of `link`, not sent yet.
-    pub(crate) fn new(link: &'a SessionLink, id: u64) -> Self {
+    pub(crate) fn new(link: L, id: u64) -> Self {
         Self {
             link,
             id,
-            stage: Stage::Unsent,
+            cancels: false,
         }
+    }
+
+    /// The session the request was made on.
+    pub(crate) fn link(&self) -> &SessionLink {
+        &self.link
+    }
+
+    /// The request's id.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     /// Send `op` as the request.
     pub(crate) async fn send(&mut self, op: client_frame::Op) -> Result<(), ClientError> {
         self.link.send(self.id, op).await?;
-        self.stage = Stage::Sent;
+        self.cancels = true;
         Ok(())
     }
 
     /// Its answer ended: nothing is left to cancel.
     pub(crate) fn answered(&mut self) {
-        self.stage = Stage::Answered;
+        self.cancels = false;
     }
 }
 
-impl Drop for Unanswered<'_> {
+impl<L: Deref<Target = SessionLink>> Drop for Unanswered<L> {
     fn drop(&mut self) {
         self.link.forget(self.id);
-        if self.stage == Stage::Sent {
+        if self.cancels {
             let _queued = self.link.try_send(
                 self.link.fresh_id(),
                 client_frame::Op::Cancel(crate::proto::session::Cancel {
