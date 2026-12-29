@@ -528,7 +528,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "sha2",
- "smallvec",
+ "smallvec 1.16.7",
  "streamvbyte64",
  "thiserror",
  "tracing",
@@ -536,9 +536,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-lsm-tree"
-version = "8.2.0"
+version = "8.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "883f4b5ac821b6c29f872793c3f6ea213c39f52170ff01511707508e33de0494"
+checksum = "48ca1e79d4c6a40bb0e4f52e261b859f16a9b3f0605b6b44d303c740b9a31623"
 dependencies = [
  "arc-swap",
  "cpufeatures",
@@ -547,14 +547,14 @@ dependencies = [
  "libc",
  "libm",
  "log",
- "lz4_flex",
+ "lz4_flex 1.0.1",
  "once_cell",
  "parking_lot",
  "parking_lot_core",
  "portable-atomic",
  "rustc-hash",
  "self_cell",
- "smallvec",
+ "smallvec 2.0.0",
  "spin 0.12.3",
  "structured-zstd",
  "tempfile",
@@ -575,7 +575,6 @@ dependencies = [
  "flume",
  "fs4 1.1.1",
  "log",
- "lz4_flex",
  "metrics",
  "parking_lot",
  "rayon",
@@ -586,7 +585,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_bytes",
- "smallvec",
+ "smallvec 1.16.7",
  "tempfile",
  "thiserror",
  "tracing",
@@ -607,7 +606,7 @@ dependencies = [
  "rayon",
  "rustc-hash",
  "serde",
- "smallvec",
+ "smallvec 1.16.7",
  "thiserror",
  "tracing",
 ]
@@ -712,7 +711,7 @@ dependencies = [
  "lock_api 0.5.0",
  "log",
  "lru",
- "lz4_flex",
+ "lz4_flex 0.14.2",
  "matchers",
  "maybe-dangling",
  "measure_time",
@@ -781,7 +780,7 @@ dependencies = [
  "sharded-slab",
  "sketches-ddsketch",
  "slab",
- "smallvec",
+ "smallvec 1.16.7",
  "spin 0.9.9",
  "sqlparser",
  "stable_deref_trait",
@@ -1627,7 +1626,7 @@ dependencies = [
  "httpdate",
  "itoa",
  "pin-project-lite",
- "smallvec",
+ "smallvec 1.16.7",
  "tokio",
  "want",
 ]
@@ -1647,9 +1646,9 @@ dependencies = [
 
 [[package]]
 name = "hyper-util"
-version = "0.1.22"
+version = "0.1.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a"
+checksum = "3ed6bc133d1596e01ed1c7cffec4c4e3cf6de9ff0e22bd3e805c89977614a2a7"
 dependencies = [
  "bytes",
  "futures-channel",
@@ -1835,9 +1834,12 @@ name = "lz4_flex"
 version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
-dependencies = [
- "twox-hash",
-]
+
+[[package]]
+name = "lz4_flex"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c3c60ef283d6bf3869b85affecc9245a1ea7ca0c428df9a4e201c2a8bf06d8c"
 
 [[package]]
 name = "matchers"
@@ -2138,7 +2140,7 @@ checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
 dependencies = [
  "libc",
  "redox_syscall",
- "smallvec",
+ "smallvec 1.16.7",
  "windows-link 0.2.1",
 ]
 
@@ -2968,6 +2970,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "smallvec"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67e30a71d94fb456138fe66a47afec4a944113e0ae911e6f58237c089ed39915"
+
+[[package]]
 name = "socket2"
 version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3124,7 +3132,7 @@ dependencies = [
  "levenshtein_automata",
  "log",
  "lru",
- "lz4_flex",
+ "lz4_flex 0.14.2",
  "measure_time",
  "memmap2",
  "once_cell",
@@ -3136,7 +3144,7 @@ dependencies = [
  "serde-tuple-vec-map",
  "serde_json",
  "sketches-ddsketch",
- "smallvec",
+ "smallvec 1.16.7",
  "tantivy-bitpacker",
  "tantivy-columnar",
  "tantivy-common",
@@ -3628,7 +3636,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sharded-slab",
- "smallvec",
+ "smallvec 1.16.7",
  "thread_local",
  "tracing",
  "tracing-core",

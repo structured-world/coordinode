@@ -4484,6 +4484,74 @@ async fn a_reopened_member_stands_on_the_bound_its_log_brings() {
     assert!(at(t + 3, b"node:00:b"), "closed by the next entry");
 }
 
+/// A member brought up by a snapshot of a quiet group has a view as soon as
+/// the snapshot is installed, and the read already waiting for its first one
+/// is woken: nothing else comes to it until somebody writes. The group's last
+/// entries reached the log out of timestamp order, so the first left its own
+/// commit open and the second closed the log just past it.
+/// Bug prevented: the member took the bound of the first, below a commit it
+/// held, and its reads waited for an entry nobody was to send.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_installed_from_a_quiet_group_serves_the_read_that_waits() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::task::{Context, Poll, Waker};
+
+    #[derive(Default)]
+    struct Woken(AtomicUsize);
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let leader = coordinode_test_fixtures::PowerRig::new();
+    let (sender, oracle) = open_rig_engine(&leader);
+    let mut sending =
+        CoordinodeStateMachine::with_oracle(Arc::clone(&sender), Some(oracle.clone()))
+            .expect("open");
+    let t = oracle.next().as_raw();
+    apply_entries(
+        &mut sending,
+        vec![
+            capture_entry(1, t + 2, PartitionId::Node, b"node:00:b", b"v", t + 1),
+            capture_entry(2, t + 1, PartitionId::Node, b"node:00:a", b"v", t + 3),
+        ],
+    )
+    .await;
+    assert_eq!(sender.settled_view(), Some(t + 3), "the group is closed");
+    let (meta, bytes) = sent(pinned(&mut sending).await);
+
+    let joiner = coordinode_test_fixtures::PowerRig::new();
+    let (engine, oracle) = open_rig_engine(&joiner);
+    let mut sm =
+        CoordinodeStateMachine::with_oracle(Arc::clone(&engine), Some(oracle)).expect("open");
+    let woken = Arc::new(Woken::default());
+    let waker = Waker::from(Arc::clone(&woken));
+    let mut read = core::pin::pin!(engine.pending_commits().whole_above(0, engine.view_scope()));
+    let mut poll = || read.as_mut().poll(&mut Context::from_waker(&waker));
+    assert_eq!(poll(), Poll::Pending, "nothing to read yet");
+
+    let snapshot = received(&engine, &bytes);
+    sm.install_snapshot(&meta, snapshot).await.expect("install");
+    let woken = woken.0.load(Ordering::SeqCst) > 0;
+    assert_eq!(
+        (
+            engine.closure_frontier(),
+            engine.settled_view(),
+            woken,
+            poll()
+        ),
+        (t + 3, Some(t + 3), true, Poll::Ready(())),
+        "from {t}: the bound, the view, whether the read was woken and what it finds"
+    );
+    for key in [b"node:00:a", b"node:00:b"] {
+        let row = engine
+            .snapshot_get(&(t + 3), Partition::Node, key)
+            .expect("the view is served");
+        assert_eq!(row.as_deref(), Some(b"v".as_slice()));
+    }
+}
+
 /// The same member reopened after its clock passed the bound, its Registry
 /// tree compacted (as maintenance does at any time: each apply writes the
 /// tree's coverage marker) before the capture pins its cut: the capture

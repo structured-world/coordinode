@@ -120,7 +120,7 @@ impl PieceEncoding {
     fn encode(self, raw: &[u8]) -> Vec<u8> {
         match self {
             PieceEncoding::None => raw.to_vec(),
-            PieceEncoding::Lz4 => lz4_flex::compress_prepend_size(raw),
+            PieceEncoding::Lz4 => lz4_flex::block::compress_prepend_size(raw),
             PieceEncoding::Zstd(level) => {
                 structured_zstd::encoding::compress_to_vec(raw, level.to_structured())
             }
@@ -135,7 +135,7 @@ impl PieceEncoding {
                 .write_all(wire)
                 .map_err(|e| SwarmError::Source(format!("write piece: {e}"))),
             PieceEncoding::Lz4 => {
-                let raw = lz4_flex::decompress_size_prepended(wire)
+                let raw = lz4_flex::block::decompress_size_prepended(wire)
                     .map_err(|e| SwarmError::Source(format!("lz4 decode: {e}")))?;
                 sink.write_all(&raw)
                     .map_err(|e| SwarmError::Source(format!("write piece: {e}")))

@@ -48,11 +48,11 @@ publish = false
 # Storage: coordinode-lsm-tree from crates.io, the sole LSM engine.
 # 6.0 and later read and write only the 6.0 on-disk format (7.0 keeps it), so a
 # store written through 5.x is refused at open (the engine format marker names
-# it first). The floor is the oldest release the code actually needs: 8.1,
-# whose clean close of a tree without level routes leaves its durability to
-# the flushes it already persisted (`persist_flushes`) instead of syncing its
-# edit log again, which a stop on a slow disk paid once per tree.
-lsm-tree = { package = "coordinode-lsm-tree", version = "8.1", default-features = false }
+# it first). The floor is the oldest release the code actually needs: 8.2.1,
+# where a flush and a copy taken from a pin keep the last of two writes of one
+# key at one timestamp. The closed bound's record is written so, and a copy
+# that took the first answered a bound below a commit it held.
+lsm-tree = { package = "coordinode-lsm-tree", version = "8.2.1", default-features = false }
 
 # Consensus. The floor is 0.10.2, the first release that cancels an abandoned
 # stream_append producer and a pending snapshot acquisition.

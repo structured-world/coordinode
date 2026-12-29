@@ -808,7 +808,7 @@ dependencies = [
  "proptest",
  "rmp-serde",
  "serde",
- "smallvec",
+ "smallvec 1.16.7",
  "tempfile",
  "thiserror 2.0.27",
  "tokio",
@@ -831,7 +831,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "sha2 0.11.3",
- "smallvec",
+ "smallvec 1.16.7",
  "streamvbyte64",
  "tempfile",
  "thiserror 2.0.27",
@@ -908,9 +908,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-lsm-tree"
-version = "8.2.0"
+version = "8.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "883f4b5ac821b6c29f872793c3f6ea213c39f52170ff01511707508e33de0494"
+checksum = "48ca1e79d4c6a40bb0e4f52e261b859f16a9b3f0605b6b44d303c740b9a31623"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -921,7 +921,7 @@ dependencies = [
  "libc",
  "libm",
  "log",
- "lz4_flex",
+ "lz4_flex 1.0.1",
  "once_cell",
  "parking_lot 0.13.0",
  "parking_lot_core 0.10.0",
@@ -930,7 +930,7 @@ dependencies = [
  "reed-solomon-simd",
  "rustc-hash",
  "self_cell",
- "smallvec",
+ "smallvec 2.0.0",
  "spin 0.12.3",
  "structured-zstd",
  "tempfile",
@@ -971,7 +971,7 @@ dependencies = [
  "rmpv",
  "s2",
  "serde",
- "smallvec",
+ "smallvec 1.16.7",
  "tempfile",
  "thiserror 2.0.27",
  "tracing",
@@ -1004,7 +1004,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "smallvec",
+ "smallvec 1.16.7",
  "sqlparser",
  "tempfile",
  "thiserror 2.0.27",
@@ -1207,7 +1207,6 @@ dependencies = [
  "flume",
  "fs4 1.1.1",
  "log",
- "lz4_flex",
  "metrics",
  "nanoid",
  "parking_lot 0.13.0",
@@ -1222,7 +1221,7 @@ dependencies = [
  "serde",
  "serde_bytes",
  "serde_json",
- "smallvec",
+ "smallvec 1.16.7",
  "tempfile",
  "test-log",
  "thiserror 2.0.27",
@@ -1235,7 +1234,7 @@ dependencies = [
 name = "coordinode-swarm"
 version = "0.21.1"
 dependencies = [
- "lz4_flex",
+ "lz4_flex 1.0.1",
  "structured-zstd",
  "thiserror 2.0.27",
  "xxhash-rust",
@@ -1297,7 +1296,7 @@ dependencies = [
  "rmp-serde",
  "rustc-hash",
  "serde",
- "smallvec",
+ "smallvec 1.16.7",
  "tempfile",
  "thiserror 2.0.27",
  "tracing",
@@ -1436,7 +1435,7 @@ dependencies = [
  "lock_api 0.5.0",
  "log",
  "lru",
- "lz4_flex",
+ "lz4_flex 0.14.2",
  "matchers",
  "maybe-dangling",
  "measure_time",
@@ -1505,7 +1504,7 @@ dependencies = [
  "sharded-slab",
  "sketches-ddsketch",
  "slab",
- "smallvec",
+ "smallvec 1.16.7",
  "spin 0.9.9",
  "sqlparser",
  "stable_deref_trait",
@@ -2185,7 +2184,7 @@ checksum = "1b8874945f036109c72242964c1174cf99434e30cfa45bf45fedc983f50046f8"
 dependencies = [
  "hashbag",
  "left-right",
- "smallvec",
+ "smallvec 1.16.7",
 ]
 
 [[package]]
@@ -2514,7 +2513,7 @@ version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c0c9c8d86604ffb2ea33fd74af1c56902afeabd6570996f27088cd56cbcdaec"
 dependencies = [
- "smallvec",
+ "smallvec 1.16.7",
 ]
 
 [[package]]
@@ -2695,7 +2694,7 @@ dependencies = [
  "httpdate",
  "itoa",
  "pin-project-lite",
- "smallvec",
+ "smallvec 1.16.7",
  "tokio",
  "want",
 ]
@@ -2730,9 +2729,9 @@ dependencies = [
 
 [[package]]
 name = "hyper-util"
-version = "0.1.22"
+version = "0.1.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a"
+checksum = "3ed6bc133d1596e01ed1c7cffec4c4e3cf6de9ff0e22bd3e805c89977614a2a7"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -2814,7 +2813,7 @@ dependencies = [
  "icu_normalizer_data",
  "icu_properties",
  "icu_provider",
- "smallvec",
+ "smallvec 1.16.7",
  "zerovec",
 ]
 
@@ -2873,7 +2872,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
 dependencies = [
  "idna_adapter",
- "smallvec",
+ "smallvec 1.16.7",
  "utf8_iter",
 ]
 
@@ -3138,9 +3137,9 @@ dependencies = [
 
 [[package]]
 name = "lindera"
-version = "7.4.3"
+version = "7.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0cf7b487723b38ca49338c54ef49bec2a9d55ed830cd3e45ca725b86d681ab82"
+checksum = "261cb1770c0f88492b876dc1b41592e7bea8efa6200fdda44a8763d1e33d73af"
 dependencies = [
  "lindera-analysis",
  "lindera-segmenter",
@@ -3148,14 +3147,13 @@ dependencies = [
 
 [[package]]
 name = "lindera-analysis"
-version = "7.4.3"
+version = "7.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3ac33e382b6b3b508b54c7a1bbb57a9c99e0d10957ab41c2038435aa5e0b34e"
+checksum = "ca659167f731a426325074d2a21601ce2ddfd1ed1c6400e49a3b085c270069e2"
 dependencies = [
  "anyhow",
  "daachorse",
  "kanaria",
- "lindera-crf",
  "lindera-segmenter",
  "log",
  "regex",
@@ -3169,9 +3167,9 @@ dependencies = [
 
 [[package]]
 name = "lindera-crf"
-version = "7.4.3"
+version = "7.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0abfcc291531f01374a83776dd461b262e17fbf2e2077e108f1e05d8f7211fba"
+checksum = "68363d6f587212fcb2f82181c8a43d98460f504b4f643b605d03a3756e456927"
 dependencies = [
  "hashbrown 0.17.2",
  "rkyv",
@@ -3179,9 +3177,9 @@ dependencies = [
 
 [[package]]
 name = "lindera-dictionary"
-version = "7.4.3"
+version = "7.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f24efb2e0d6d3f03c898665069ee79a0b5037f200617ff3b860d29819405c71"
+checksum = "142736576501bba89f408acbed8c2b9c9ab8fedd3f1892761d39cc1673b5b4dc"
 dependencies = [
  "anyhow",
  "byteorder",
@@ -3212,29 +3210,30 @@ dependencies = [
 
 [[package]]
 name = "lindera-ipadic"
-version = "7.4.3"
+version = "7.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba3f69ee0da11d04badfdb71f75d623a49396000da4847c05d07a9b066ddfc32"
+checksum = "58a758533f757d9465edb71a5346235d4d3148ac1c8d27f5287d029569439f76"
 dependencies = [
  "lindera-dictionary",
 ]
 
 [[package]]
 name = "lindera-ko-dic"
-version = "7.4.3"
+version = "7.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00865d02992face482e3cce524613749138eaebd225661e936b2d7674bc842b5"
+checksum = "cfb22daebfc56ef3206e9ebea3e643e0981942870a6992b89590e3bbed342f61"
 dependencies = [
  "lindera-dictionary",
 ]
 
 [[package]]
 name = "lindera-segmenter"
-version = "7.4.3"
+version = "7.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "613867a3712e283c34fe4ff8d1d85aad94d8e6b94c70bc9dce1676032268b2a5"
+checksum = "8cda5e70d9cd2539edc82f73953b2011831b1470bb85525bd492274861b6be9c"
 dependencies = [
  "anyhow",
+ "lindera-crf",
  "lindera-dictionary",
  "lindera-ipadic",
  "lindera-ko-dic",
@@ -3310,6 +3309,12 @@ name = "lz4_flex"
 version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
+
+[[package]]
+name = "lz4_flex"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c3c60ef283d6bf3869b85affecc9245a1ea7ca0c428df9a4e201c2a8bf06d8c"
 dependencies = [
  "twox-hash",
 ]
@@ -3513,7 +3518,7 @@ version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77a5d83df9f36fe23f0c3648c6bbb8b0298bb5f1939c8f2704431371f4b84d43"
 dependencies = [
- "smallvec",
+ "smallvec 1.16.7",
 ]
 
 [[package]]
@@ -3717,7 +3722,7 @@ dependencies = [
  "quorum-set",
  "rand 0.10.5",
  "serde",
- "smallvec",
+ "smallvec 1.16.7",
  "thiserror 2.0.27",
  "tracing",
  "validit",
@@ -3859,7 +3864,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "redox_syscall 0.5.18",
- "smallvec",
+ "smallvec 1.16.7",
  "windows-link 0.2.1",
 ]
 
@@ -3871,7 +3876,7 @@ checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
 dependencies = [
  "libc",
  "redox_syscall 0.9.5",
- "smallvec",
+ "smallvec 1.16.7",
  "windows-link 0.2.1",
 ]
 
@@ -4637,9 +4642,9 @@ dependencies = [
 
 [[package]]
 name = "reqwest"
-version = "0.13.5"
+version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
+checksum = "0e0653e9e1f72c9407e6ce9b60f1b71b1a8a1d73ad6ba82a8060205ac785ebe6"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -4663,7 +4668,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower",
- "tower-http 0.6.11",
+ "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
@@ -5063,7 +5068,7 @@ dependencies = [
  "nohash-hasher",
  "num-traits",
  "serde_core",
- "smallvec",
+ "smallvec 1.16.7",
  "zmij",
 ]
 
@@ -5324,6 +5329,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "smallvec"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67e30a71d94fb456138fe66a47afec4a944113e0ae911e6f58237c089ed39915"
+
+[[package]]
 name = "smol_str"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5460,7 +5471,7 @@ dependencies = [
  "tonic-types",
  "tonic-web",
  "tower",
- "tower-http 0.7.1",
+ "tower-http",
  "tracing",
  "url",
  "webpki-roots",
@@ -5603,7 +5614,7 @@ dependencies = [
  "levenshtein_automata",
  "log",
  "lru",
- "lz4_flex",
+ "lz4_flex 0.14.2",
  "measure_time",
  "memmap2",
  "once_cell",
@@ -5615,7 +5626,7 @@ dependencies = [
  "serde-tuple-vec-map",
  "serde_json",
  "sketches-ddsketch",
- "smallvec",
+ "smallvec 1.16.7",
  "tantivy-bitpacker",
  "tantivy-columnar",
  "tantivy-common",
@@ -6155,37 +6166,22 @@ dependencies = [
 
 [[package]]
 name = "tower-http"
-version = "0.6.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cfcf7e2740e6fc6d4d688b4ef00650406bb94adf4731e43c096c3a19fe40840"
-dependencies = [
- "bitflags 2.13.3",
- "bytes",
- "futures-util",
- "http",
- "http-body",
- "pin-project-lite",
- "tower",
- "tower-layer",
- "tower-service",
- "url",
-]
-
-[[package]]
-name = "tower-http"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "08a05a66a4fdd61cbbe0a1d755ffe0ca6aba159dd4820936a0ff8a8278245b9c"
 dependencies = [
  "bitflags 2.13.3",
  "bytes",
+ "futures-util",
  "http",
  "http-body",
  "percent-encoding",
  "pin-project-lite",
+ "tower",
  "tower-layer",
  "tower-service",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -6279,7 +6275,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sharded-slab",
- "smallvec",
+ "smallvec 1.16.7",
  "thread_local",
  "tracing",
  "tracing-core",

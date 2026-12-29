@@ -98,7 +98,7 @@ lock_api-9fbad63c4bcf4a8f = { package = "lock_api", version = "0.4" }
 lock_api-d8f496e17d97b5cb = { package = "lock_api", version = "0.5" }
 log = { version = "0.4", default-features = false, features = ["std"] }
 lru = { version = "0.18" }
-lz4_flex = { version = "0.14" }
+lz4_flex = { version = "0.14", default-features = false }
 matchers = { version = "0.2", default-features = false }
 maybe-dangling = { version = "0.1" }
 measure_time = { version = "0.9", default-features = false }
@@ -187,7 +187,7 @@ tracing-log = { version = "0.2", default-features = false, features = ["log-trac
 tracing-serde = { version = "0.2", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracking-allocator = { version = "0.4", default-features = false }
-twox-hash = { version = "2", default-features = false, features = ["xxhash32", "xxhash64"] }
+twox-hash = { version = "2", default-features = false, features = ["xxhash64"] }
 typeid = { version = "1", default-features = false }
 typenum = { version = "1", default-features = false, features = ["const-generics"] }
 typetag = { version = "0.2", default-features = false }
@@ -297,7 +297,7 @@ lock_api-9fbad63c4bcf4a8f = { package = "lock_api", version = "0.4" }
 lock_api-d8f496e17d97b5cb = { package = "lock_api", version = "0.5" }
 log = { version = "0.4", default-features = false, features = ["std"] }
 lru = { version = "0.18" }
-lz4_flex = { version = "0.14" }
+lz4_flex = { version = "0.14", default-features = false }
 matchers = { version = "0.2", default-features = false }
 maybe-dangling = { version = "0.1" }
 measure_time = { version = "0.9", default-features = false }
@@ -400,7 +400,7 @@ tracing-log = { version = "0.2", default-features = false, features = ["log-trac
 tracing-serde = { version = "0.2", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracking-allocator = { version = "0.4", default-features = false }
-twox-hash = { version = "2", default-features = false, features = ["xxhash32", "xxhash64"] }
+twox-hash = { version = "2", default-features = false, features = ["xxhash64"] }
 typeid = { version = "1", default-features = false }
 typenum = { version = "1", default-features = false, features = ["const-generics"] }
 typetag = { version = "0.2", default-features = false }

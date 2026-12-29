@@ -482,6 +482,81 @@ fn a_transfer_holds_the_store_as_it_was_pinned() {
     assert_eq!(rows(&copy.records), expected);
 }
 
+/// Entry `index` of a group's log applied as a state machine applies it: its
+/// commit, if any, the closure records it plans, then its bound.
+fn closing_entry(engine: &StorageEngine, index: u64, commit: Option<u64>, below: u64) {
+    if let Some(ts) = commit {
+        engine.note_raft_effects(ts);
+        engine.note_raft_applied(index, ts);
+    }
+    let (records, at) = engine
+        .closure_record(below, index, false)
+        .expect("plan the closure records")
+        .expect("the entry changes the ledger");
+    engine
+        .apply_raft_proposal(&records, at, index, 0, |_| false)
+        .expect("write the closure records");
+    engine
+        .raise_closure_frontier(below, index)
+        .expect("install the plan");
+}
+
+/// A record written over at its own timestamp travels as it was last
+/// written, to another member and into a checkpoint. The closed bound's
+/// record is such a one: an entry whose bound leaves its own commit open and
+/// the entry closing just past that commit both write it at the commit's
+/// timestamp.
+/// Bug prevented: a copy took the equal versions the other way round and
+/// answered the bound the first of them carried, below a commit it holds.
+#[test]
+fn a_record_written_over_at_its_own_timestamp_travels_as_last_written() {
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let oracle = std::sync::Arc::new(coordinode_core::txn::timestamp::TimestampOracle::new());
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        source_dir.path(),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let source =
+        StorageEngine::open_with_oracle(&config, std::sync::Arc::clone(&oracle)).expect("open");
+    let commit = oracle.next().as_raw();
+    closing_entry(&source, 1, Some(commit), commit);
+    closing_entry(&source, 2, None, commit + 1);
+    let answered = source.closure_frontier();
+    // From the source's own tree, not from what it holds in memory.
+    source.reload_closure_frontier().expect("read the bound");
+    let stored = source.closure_frontier();
+
+    let bytes = stream(&mut source.pin_store().expect("pin"));
+    let target = tempfile::tempdir().expect("tempdir");
+    let received = receive_store(
+        &mut bytes.as_slice(),
+        &target.path().join("received"),
+        || false,
+    )
+    .expect("receive");
+    let checkpoint = target.path().join("checkpoint");
+    source.create_checkpoint(&checkpoint).expect("checkpoint");
+    let bound_in = |dir: &Path| {
+        let copy = StorageEngine::open_checkpoint(dir).expect("open the copy");
+        copy.reload_closure_frontier().expect("read the bound");
+        copy.closure_frontier()
+    };
+    let bounds = [
+        answered,
+        stored,
+        bound_in(&received.dir),
+        bound_in(&checkpoint),
+    ];
+    assert_eq!(
+        bounds,
+        [commit + 1; 4],
+        "commit {commit}: in the source's memory, in its tree, in the received store, in the checkpoint"
+    );
+}
+
 /// A receive nobody waits for any more stops at the next tree and removes
 /// what it wrote, though its stream arrived whole. Bug prevented: it went on
 /// rebuilding every tree beside the attempt that had taken its place.

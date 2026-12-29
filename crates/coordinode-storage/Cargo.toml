@@ -11,7 +11,7 @@ documentation = "https://docs.rs/coordinode-storage"
 
 [features]
 default = ["lz4", "zstd", "columnar", "io-uring"]
-lz4 = ["lsm-tree/lz4", "dep:lz4_flex"]
+lz4 = ["lsm-tree/lz4"]
 # Pure-Rust zstd (no C library). On by default: the cold LSM levels compress
 # with it unless the configuration says otherwise.
 zstd = ["lsm-tree/zstd"]
@@ -79,7 +79,6 @@ lsm-tree = { workspace = true, features = ["std"] }
 flume = { version = "0.12.0", default-features = false }
 log = "0.4.35"
 tempfile = "3.27.0"
-lz4_flex = { version = "0.14.2", optional = true }
 # NOTE: zstd compression is provided by lsm-tree's `zstd` feature, which uses
 # pure-Rust `structured-zstd` (no C FFI / zstd-sys). CoordiNode never links C zstd.
 
