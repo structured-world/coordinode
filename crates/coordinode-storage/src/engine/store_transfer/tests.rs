@@ -212,7 +212,7 @@ fn a_tree_missing_stored_entries_is_not_rebuilt() {
     populated(&source);
     let sent = stream(&mut source.pin_store().expect("pin"));
     let target = tempfile::tempdir().expect("tempdir");
-    let trees = read_trees(&mut sent.as_slice(), target.path()).expect("read the trees");
+    let (trees, _) = read_trees(&mut sent.as_slice(), target.path()).expect("read the trees");
     let tree = trees
         .into_iter()
         .find(|tree| tree.name == TreeName::Partition(source.tree_id(Partition::Node)))
@@ -221,7 +221,9 @@ fn a_tree_missing_stored_entries_is_not_rebuilt() {
     let whole = std::fs::read(&entries).expect("read");
     std::fs::write(&entries, &whole[..whole.len() - 4]).expect("cut");
     let config = Deployment::read_base_config(target.path());
-    let err = restore_tree(&config, tree).expect_err("the last entry is cut");
+    let err = restore_tree(&config, tree)
+        .err()
+        .expect("the last entry is cut");
     assert!(matches!(err, StorageError::Serialization(_)), "{err}");
 }
 
@@ -543,6 +545,163 @@ fn a_damaged_stream_is_refused_and_leaves_nothing() {
         );
         assert!(!dir.exists(), "{name}: the directory is removed");
     }
+}
+
+/// Another namespace of `source`'s store with one row, let go of.
+fn other_namespace(source: &StorageEngine) -> NamespaceId {
+    let deployment = source.deployment();
+    let other = deployment.create_namespace("other").expect("create other");
+    deployment
+        .engine(other)
+        .expect("bind other")
+        .put(Partition::Node, b"node:1:k", b"of-other")
+        .expect("put");
+    other
+}
+
+/// Passes that close what is idle; more than one, since the first finds a
+/// set reached since the pass before.
+fn idle_passes(source: &StorageEngine) {
+    for _ in 0..3 {
+        source.deployment().close_idle_namespaces().expect("pass");
+    }
+}
+
+/// A whole stream, its checksum right, that lacks a tree of a namespace its
+/// own catalog holds live is refused and leaves nothing, whichever tree it
+/// is; the same trees sent empty are received. Bug prevented: the open of the
+/// received store made the absent trees empty, and the install replaced the
+/// member's rows with them.
+#[test]
+fn a_transfer_lacking_a_tree_its_catalog_implies_is_refused() {
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let source = open(source_dir.path());
+    let other = source
+        .deployment()
+        .create_namespace("other")
+        .expect("create other");
+    let send = |lacking: Option<TreeId>| {
+        let held = source.hold_live_sets().expect("hold");
+        let mut pinned = source
+            .pin_fenced(PinScope::Replicated, &held)
+            .expect("pin")
+            .expect("nothing changed");
+        if let Some(lacking) = lacking {
+            let whole = pinned.trees.len();
+            pinned
+                .trees
+                .retain(|tree| tree.name != TreeName::Partition(lacking));
+            assert_eq!(pinned.trees.len(), whole - 1, "{} was sent", lacking.name());
+        }
+        stream(&mut StoreTransfer::new(pinned).expect("transfer"))
+    };
+    let target = tempfile::tempdir().expect("tempdir");
+    let scope = Scope::Namespace(other);
+    for (at, lacking) in scope
+        .partitions()
+        .map(|part| TreeId { scope, part })
+        .chain([TreeId::system(Partition::Deployment)])
+        .enumerate()
+    {
+        let dir = target.path().join(format!("lacking-{at}"));
+        let err = receive_store(&mut send(Some(lacking)).as_slice(), &dir, || false)
+            .expect_err("a tree is missing");
+        assert!(
+            matches!(&err, StorageError::Serialization(m)
+                if m.contains(&format!("tree {} is missing", lacking.name()))),
+            "{err}"
+        );
+        assert!(!dir.exists(), "nothing of the stream is left");
+    }
+
+    let dir = target.path().join("whole");
+    let received = receive_store(&mut send(None).as_slice(), &dir, || false).expect("empty trees");
+    let copy = received.read().expect("open");
+    let rows = copy.namespace(other).expect("other");
+    assert_eq!(
+        rows.engine.get(Partition::Node, b"node:1:k").expect("get"),
+        None
+    );
+}
+
+/// A transfer keeps the namespaces it was taken of open until it drops: an
+/// idle pass meanwhile closes none, and a use of one goes on at once. Bug
+/// prevented: a pin keeps its tree's directory taken, so a namespace closed
+/// under a transfer opened again only when the transfer was over.
+#[test]
+fn a_namespace_stays_open_while_a_transfer_of_it_lives() {
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let source = open(source_dir.path());
+    let other = other_namespace(&source);
+    let transfer = source.pin_store().expect("pin");
+    idle_passes(&source);
+    assert!(source.deployment().namespace_is_open(other));
+
+    drop(transfer);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while source.deployment().namespace_is_open(other) {
+        assert!(std::time::Instant::now() < deadline, "never closed");
+        idle_passes(&source);
+    }
+}
+
+/// The trees pinned are those of the sets held before the cut: a set an idle
+/// pass has out of the engine for a moment, to put it back once it finds the
+/// holder, is in the copy all the same.
+#[test]
+fn a_set_out_of_the_engine_at_the_cut_is_pinned_all_the_same() {
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let source = open(source_dir.path());
+    let other = other_namespace(&source);
+    let held = source.hold_live_sets().expect("hold");
+    let sets = source.coordinator().sets();
+    let out = sets.remove(other).expect("open");
+    let of_other = |pinned: PinnedStore| {
+        pinned
+            .trees
+            .iter()
+            .filter(|tree| {
+                matches!(tree.name, TreeName::Partition(id) if id.scope == Scope::Namespace(other))
+            })
+            .count()
+    };
+    let every = Scope::Namespace(other).partitions().count();
+    let sent = source.pin_fenced(PinScope::Replicated, &held).expect("pin");
+    assert_eq!(sent.map(of_other), Some(every), "a transfer");
+    let kept = source.pin_at_cut(&held).expect("pin");
+    assert_eq!(kept.map(|(p, _)| of_other(p)), Some(every), "a checkpoint");
+    sets.insert(out);
+}
+
+/// A namespace created after the sets were held is not left out of the
+/// copy: the cut is refused, and the copy holds the sets anew.
+#[test]
+fn a_namespace_created_before_the_cut_is_in_the_copy() {
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let source = open(source_dir.path());
+    let held = source.hold_live_sets().expect("hold");
+    let other = other_namespace(&source);
+    assert!(
+        source
+            .pin_fenced(PinScope::Replicated, &held)
+            .expect("pin")
+            .is_none()
+    );
+    assert!(source.pin_at_cut(&held).expect("pin").is_none());
+
+    let bytes = stream(&mut source.pin_store().expect("pin anew"));
+    let target = tempfile::tempdir().expect("tempdir");
+    let received =
+        receive_store(&mut bytes.as_slice(), &target.path().join("r"), || false).expect("receive");
+    let copy = received.read().expect("open");
+    let rows = copy.namespace(other).expect("other");
+    assert_eq!(
+        rows.engine
+            .get(Partition::Node, b"node:1:k")
+            .expect("get")
+            .as_deref(),
+        Some(&b"of-other"[..])
+    );
 }
 
 /// A table name in the stream places files under the received directory

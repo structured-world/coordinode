@@ -38,7 +38,9 @@
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use coordinode_core::namespace::NamespaceState;
 use lsm_tree::{AbstractTree, PinnedEntry, PinnedFile, PinnedRangeTombstone, PinnedVersion};
 use xxhash_rust::xxh3::Xxh3;
 
@@ -47,6 +49,7 @@ use crate::engine::core::{
     ColumnarTable, Deployment, RaftApplyState, RaftPosition, RowsCopy, StorageEngine,
 };
 use crate::engine::coverage::{Domain, TreeCoverage};
+use crate::engine::open_sets::SetTrees;
 use crate::engine::partition::Partition;
 use crate::engine::scope::{NAMESPACES_DIR, NamespaceId, Scope, TreeId};
 use crate::error::{StorageError, StorageResult};
@@ -101,7 +104,7 @@ impl FileKind {
 }
 
 /// Which tree of the store a pin is of.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum TreeName {
     Partition(TreeId),
     /// A `STORAGE COLUMNAR` table of a namespace, by its id.
@@ -191,6 +194,73 @@ impl PinnedTree {
     }
 }
 
+/// The sets of the live namespaces, held open.
+type LiveSets = std::collections::BTreeMap<NamespaceId, Arc<SetTrees>>;
+
+/// The trees of a store pinned at one cut.
+struct PinnedStore {
+    trees: Vec<PinnedTree>,
+    /// The sealed inventory of the index copies, for a transfer.
+    inventory: Option<Vec<u8>>,
+    /// The sets the trees belong to, held as long as the pins: a pin keeps
+    /// its tree's directory taken, so a namespace closed for being idle
+    /// meanwhile could not open again before the copy is done.
+    sets: Vec<Arc<SetTrees>>,
+}
+
+/// The namespaces the catalog in `records` holds live below `at`.
+fn live_in(
+    records: &lsm_tree::AnyTree,
+    at: lsm_tree::SeqNo,
+) -> StorageResult<impl Iterator<Item = NamespaceId> + use<>> {
+    let catalog = crate::engine::core::namespace_open::catalog_at(records, at)?;
+    Ok(catalog
+        .into_iter()
+        .filter(|(_, record)| record.state == NamespaceState::Live)
+        .map(|(id, _)| id))
+}
+
+/// Every `STORAGE COLUMNAR` table's tree in `sets`, with its namespace and
+/// its id; none without columnar support.
+fn table_trees<'a>(
+    sets: impl IntoIterator<Item = &'a Arc<SetTrees>>,
+) -> Vec<(NamespaceId, String, lsm_tree::AnyTree)> {
+    #[cfg(feature = "columnar")]
+    return sets
+        .into_iter()
+        .filter_map(|set| match (set.scope(), set.columnar()) {
+            (Scope::Namespace(namespace), Some(registry)) => Some((namespace, registry)),
+            _ => None,
+        })
+        .flat_map(|(namespace, registry)| {
+            registry
+                .table_ids()
+                .into_iter()
+                .filter_map(move |table| registry.get(&table).map(|tree| (namespace, table, tree)))
+        })
+        .collect();
+    #[cfg(not(feature = "columnar"))]
+    {
+        drop(sets);
+        Vec::new()
+    }
+}
+
+/// Whether a copy begun at `started` may look again after a namespace was
+/// created between the opening of the live sets and the cut.
+///
+/// # Errors
+///
+/// [`StorageError::CutNotReady`] once it did so for [`CHECKPOINT_CUT_WAIT`].
+fn retry_changed_catalog(started: std::time::Instant) -> StorageResult<()> {
+    if started.elapsed() < CHECKPOINT_CUT_WAIT {
+        return Ok(());
+    }
+    Err(StorageError::CutNotReady {
+        reason: "namespaces are created faster than their trees are opened for the copy".into(),
+    })
+}
+
 /// One piece of the stream, in order.
 enum Part {
     /// Bytes encoded when the transfer was taken.
@@ -231,6 +301,8 @@ pub struct StoreTransfer {
     /// with the snapshot that holds it.
     hasher: Box<Xxh3>,
     len: u64,
+    /// See [`PinnedStore::sets`]; declared after the pins it outlives.
+    _sets: Vec<Arc<SetTrees>>,
 }
 
 impl std::fmt::Debug for StoreTransfer {
@@ -243,7 +315,12 @@ impl std::fmt::Debug for StoreTransfer {
 }
 
 impl StoreTransfer {
-    fn new(trees: Vec<PinnedTree>, inventory: Option<Vec<u8>>) -> StorageResult<Self> {
+    fn new(pinned: PinnedStore) -> StorageResult<Self> {
+        let PinnedStore {
+            trees,
+            inventory,
+            sets,
+        } = pinned;
         let mut parts = Vec::new();
         let mut head = Vec::new();
         head.extend_from_slice(&MAGIC);
@@ -319,6 +396,7 @@ impl StoreTransfer {
             cursor: None,
             hasher: Box::new(Xxh3::new()),
             len,
+            _sets: sets,
         })
     }
 
@@ -441,8 +519,10 @@ impl Deployment {
     /// the applies paused, so they hold exactly the applied entries, and a
     /// partition installed from a peer further along carries its own
     /// position. Call it where the caller knows the applies' position (the
-    /// state machine, between two applies); it costs no file I/O on the
-    /// partition trees.
+    /// state machine, between two applies). A namespace closed for being idle
+    /// is opened first, which reads its files and may repair a tree: a state
+    /// machine waiting for the pin applies nothing meanwhile. The pins
+    /// themselves flush nothing.
     ///
     /// Blocks; call it off the async runtime.
     ///
@@ -451,51 +531,79 @@ impl Deployment {
     /// A tree, a coverage record or the index inventory cannot be read, or a
     /// header field exceeds the stream's limits.
     pub fn pin_store(&self) -> StorageResult<StoreTransfer> {
-        let (trees, inventory) = self.pin_fenced(PinScope::Replicated)?;
-        StoreTransfer::new(trees, inventory)
+        let started = std::time::Instant::now();
+        loop {
+            let held = self.hold_live_sets()?;
+            if let Some(pinned) = self.pin_fenced(PinScope::Replicated, &held)? {
+                return StoreTransfer::new(pinned);
+            }
+            retry_changed_catalog(started)?;
+        }
+    }
+
+    /// Open every live namespace's set that is closed and hold each: a set
+    /// held is not closed for being idle, so the trees a copy is made of are
+    /// the ones held here whatever the idle passes do meanwhile. Done before
+    /// the applies pause or a flush lock is taken, since an open reads files,
+    /// may repair a tree and waits for one still closing.
+    ///
+    /// # Errors
+    ///
+    /// The catalog cannot be read or a namespace's trees cannot be opened.
+    fn hold_live_sets(&self) -> StorageResult<LiveSets> {
+        let mut held = LiveSets::new();
+        for (namespace, _) in self.live_namespaces()? {
+            match self.namespace_set(namespace) {
+                Ok(set) => {
+                    held.insert(namespace, set);
+                }
+                // Dropped since the catalog was read.
+                Err(StorageError::UnknownNamespace { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(held)
+    }
+
+    /// The system set and the set of every namespace the catalog holds live
+    /// below `at`, taken from `held`; `None` when one of them is not there.
+    fn sets_at(
+        &self,
+        held: &LiveSets,
+        at: lsm_tree::SeqNo,
+    ) -> StorageResult<Option<Vec<Arc<SetTrees>>>> {
+        let mut sets = vec![Arc::clone(self.coordinator().sets().system())];
+        for namespace in live_in(self.system_tree(Partition::Deployment)?, at)? {
+            let Some(set) = held.get(&namespace) else {
+                return Ok(None);
+            };
+            sets.push(Arc::clone(set));
+        }
+        Ok(Some(sets))
     }
 
     /// [`Self::pin_trees`] of `scope`, with the applies paused when a Raft
-    /// state machine runs over the store.
-    fn pin_fenced(&self, scope: PinScope) -> StorageResult<(Vec<PinnedTree>, Option<Vec<u8>>)> {
+    /// state machine runs over the store. `None` when a namespace live by then
+    /// is not in `held`.
+    fn pin_fenced(&self, scope: PinScope, held: &LiveSets) -> StorageResult<Option<PinnedStore>> {
+        let pin = |applies: Option<&RaftApplyState>| {
+            self.sets_at(held, lsm_tree::SeqNo::MAX)?
+                .map(|sets| self.pin_trees(applies, scope, sets))
+                .transpose()
+        };
         match self.raft_fence() {
             Some(fence) => {
                 let mut pinned = None;
                 fence.with_applies_paused(&mut |applies, _| {
-                    pinned = Some(self.pin_trees(Some(applies), scope, self.table_trees())?);
+                    pinned = Some(pin(Some(applies))?);
                     Ok(())
                 })?;
                 pinned.ok_or_else(|| {
                     StorageError::InvalidConfig("the Raft apply fence never ran the pin".into())
                 })
             }
-            None => self.pin_trees(None, scope, self.table_trees()),
+            None => pin(None),
         }
-    }
-
-    /// Every `STORAGE COLUMNAR` table's tree of every namespace, with the
-    /// namespace and its id; none without columnar support.
-    fn table_trees(&self) -> Vec<(NamespaceId, String, lsm_tree::AnyTree)> {
-        #[cfg(feature = "columnar")]
-        return self
-            .coordinator()
-            .sets()
-            .namespace_sets()
-            .iter()
-            .filter_map(|set| match (set.scope(), set.columnar()) {
-                (crate::engine::scope::Scope::Namespace(namespace), Some(registry)) => {
-                    Some((namespace, registry))
-                }
-                _ => None,
-            })
-            .flat_map(|(namespace, registry)| {
-                registry.table_ids().into_iter().filter_map(move |table| {
-                    registry.get(&table).map(|tree| (namespace, table, tree))
-                })
-            })
-            .collect();
-        #[cfg(not(feature = "columnar"))]
-        Vec::new()
     }
 
     /// Pin every tree at one cut of a store no Raft log orders: a commit is
@@ -515,17 +623,18 @@ impl Deployment {
     /// flush lock is held), a table flushed before held only earlier writes,
     /// and a compaction only rewrites what tables already hold. So it is
     /// only in the pinned memtables, which the copy is built from below
-    /// `bound`. Returns the trees and `bound`.
+    /// `bound`. Returns the trees and `bound`, or `None` when a namespace
+    /// live below it is not in `held`: its flushes were not held back.
     ///
     /// # Errors
     ///
     /// [`StorageError::CutNotReady`] when a write below the cut is still in
     /// flight after [`CHECKPOINT_CUT_WAIT`]; a tree cannot be read.
-    fn pin_at_cut(&self) -> StorageResult<(Vec<PinnedTree>, u64)> {
-        let parts = self.coordinator().trees();
-        let tables = self.table_trees();
-        let _no_flush: Vec<_> = parts
-            .iter()
+    fn pin_at_cut(&self, held: &LiveSets) -> StorageResult<Option<(PinnedStore, u64)>> {
+        let sets = || std::iter::once(self.coordinator().sets().system()).chain(held.values());
+        let tables = table_trees(sets());
+        let _no_flush: Vec<_> = sets()
+            .flat_map(|set| set.iter())
             .map(|(_, tree)| tree.get_flush_lock())
             .chain(tables.iter().map(|(_, _, tree)| tree.get_flush_lock()))
             .collect();
@@ -538,22 +647,23 @@ impl Deployment {
             .map_err(|ts| StorageError::CutNotReady {
                 reason: format!("a commit at {ts} below the checkpoint is in flight"),
             })?;
-        let (trees, _) = self.pin_trees(None, PinScope::Whole, tables.clone())?;
-        Ok((trees, bound))
+        let Some(sets) = self.sets_at(held, bound)? else {
+            return Ok(None);
+        };
+        Ok(Some((self.pin_trees(None, PinScope::Whole, sets)?, bound)))
     }
 
-    /// Pin the trees of `scope` and the `tables`, with the applies at
-    /// `applies` when a Raft state machine runs, and for a transfer take the
-    /// sealed index inventory.
+    /// Pin the trees of `scope` in `sets`, their tables' included, with the
+    /// applies at `applies` when a Raft state machine runs, and for a
+    /// transfer take the sealed index inventory.
     fn pin_trees(
         &self,
         applies: Option<&RaftApplyState>,
         scope: PinScope,
-        tables: Vec<(NamespaceId, String, lsm_tree::AnyTree)>,
-    ) -> StorageResult<(Vec<PinnedTree>, Option<Vec<u8>>)> {
-        let open = self.coordinator().trees();
-        let mut trees = Vec::with_capacity(open.len());
-        for (id, tree) in &open {
+        sets: Vec<Arc<SetTrees>>,
+    ) -> StorageResult<PinnedStore> {
+        let mut trees = Vec::new();
+        for (id, tree) in sets.iter().flat_map(|set| set.iter()) {
             let part = id.part;
             if part == Partition::Raft && scope == PinScope::Replicated {
                 continue;
@@ -562,7 +672,7 @@ impl Deployment {
             // travels only with a transfer to another member.
             let position = match applies {
                 Some(applies)
-                    if scope == PinScope::Replicated && applies.floor(*id) > applies.next() =>
+                    if scope == PinScope::Replicated && applies.floor(id) > applies.next() =>
                 {
                     TreeCoverage::read(tree, Domain::Raft)?
                         .base()
@@ -574,7 +684,7 @@ impl Deployment {
                 _ => None,
             };
             trees.push(PinnedTree {
-                name: TreeName::Partition(*id),
+                name: TreeName::Partition(id),
                 position,
                 pin: tree.pin(),
                 _held: None,
@@ -584,7 +694,7 @@ impl Deployment {
                 hook(part);
             }
         }
-        for (namespace, table_id, tree) in tables {
+        for (namespace, table_id, tree) in table_trees(&sets) {
             trees.push(PinnedTree {
                 name: TreeName::Table(namespace, table_id),
                 position: None,
@@ -592,8 +702,13 @@ impl Deployment {
                 _held: (scope == PinScope::Whole).then_some(tree),
             });
         }
+        let mut pinned = PinnedStore {
+            trees,
+            inventory: None,
+            sets,
+        };
         if scope == PinScope::Whole {
-            return Ok((trees, None));
+            return Ok(pinned);
         }
         // Taken while nothing applies, as the trees are, and sealed at once:
         // the receiver keeps the evidence of what this member proved. An
@@ -603,16 +718,15 @@ impl Deployment {
         let namespace = match self.sole_namespace() {
             Ok(namespace) => namespace,
             Err(StorageError::NoNamespace { .. } | StorageError::SeveralNamespaces { .. }) => {
-                return Ok((trees, None));
+                return Ok(pinned);
             }
             Err(e) => return Err(e),
         };
         let store = self.engine(namespace)?;
-        let inventory = match store.capture_index_inventory()? {
-            Some(captured) => store.seal_index_inventory(&captured)?,
-            None => None,
-        };
-        Ok((trees, inventory))
+        if let Some(captured) = store.capture_index_inventory()? {
+            pinned.inventory = store.seal_index_inventory(&captured)?;
+        }
+        Ok(pinned)
     }
 
     /// Build every tree of the store in `target`, as it is now, from pinned
@@ -624,8 +738,6 @@ impl Deployment {
     /// paused; otherwise at one cut every commit is in whole or not at all
     /// ([`Self::pin_at_cut`]), and a journal copied beside the trees replays
     /// the commits past it.
-    ///
-    /// # Errors
     ///
     /// With the trees pinned, and the set of trees still held, it reads where
     /// the journal under `journal` ends and returns it: the copy of the
@@ -651,26 +763,41 @@ impl Deployment {
             operation: "checkpoint",
             waited_ms: u64::try_from(CHECKPOINT_CUT_WAIT.as_millis()).unwrap_or(u64::MAX),
         };
-        let alone = self
-            .tree_set_gate()
-            .exclusive(CHECKPOINT_CUT_WAIT)
-            .ok_or_else(busy)?;
-        self.refuse_while_repairing()?;
-        let (trees, bound) = match self.raft_fence() {
-            Some(_) => (self.pin_fenced(PinScope::Whole)?.0, None),
-            None => {
-                let (trees, bound) = self.pin_at_cut()?;
-                self.check_catalog(&trees)?;
-                (trees, Some(bound))
+        let started = std::time::Instant::now();
+        let (alone, pinned, bound) = loop {
+            // Before the set of trees is held: opening one takes no turn from
+            // the operations that change it.
+            let held = self.hold_live_sets()?;
+            let alone = self
+                .tree_set_gate()
+                .exclusive(CHECKPOINT_CUT_WAIT)
+                .ok_or_else(busy)?;
+            self.refuse_while_repairing()?;
+            let cut = match self.raft_fence() {
+                Some(_) => self
+                    .pin_fenced(PinScope::Whole, &held)?
+                    .map(|pinned| (pinned, None)),
+                None => self
+                    .pin_at_cut(&held)?
+                    .map(|(pinned, bound)| (pinned, Some(bound))),
+            };
+            if let Some((pinned, bound)) = cut {
+                break (alone, pinned, bound);
             }
+            drop(alone);
+            retry_changed_catalog(started)?;
         };
+        let trees = &pinned.trees;
+        if bound.is_some() {
+            self.check_catalog(trees)?;
+        }
         let end = journal.map(|src| self.journal_end(src)).transpose()?;
         drop(alone);
         #[cfg(any(test, feature = "test-faults"))]
         if let Some(hook) = self.on_trees_pinned.lock().as_mut() {
             hook();
         }
-        for tree in &trees {
+        for tree in trees {
             summary.total_bytes += self.materialize(tree, target, bound)?;
             let held = bound.map_or(tree.pin.seqno(), |bound| tree.pin.seqno().min(bound));
             summary.max_seqno = summary.max_seqno.max(held);
@@ -1075,8 +1202,8 @@ struct ReceivedTree {
 /// # Errors
 ///
 /// `dir` exists or cannot be written, the stream is malformed, truncated or
-/// fails its checksum, a tree cannot be rebuilt from it, or the receive was
-/// given up.
+/// fails its checksum, a tree cannot be rebuilt from it, a tree of a
+/// namespace its catalog holds live is missing, or the receive was given up.
 pub fn receive_store(
     reader: &mut impl Read,
     dir: &Path,
@@ -1109,7 +1236,7 @@ fn receive_store_on(
         inner: reader,
         hasher: Xxh3::new(),
     };
-    let trees = read_trees(&mut hashing, dir)?;
+    let (trees, names) = read_trees(&mut hashing, dir)?;
     received.inventory = match read_u8(&mut hashing)? {
         0 => None,
         1 => Some(read_bytes(&mut hashing)?),
@@ -1128,6 +1255,7 @@ fn receive_store_on(
         return Err(malformed("bytes past the checksum".into()));
     }
 
+    let mut live = Vec::new();
     for tree in trees {
         if given_up() {
             return Err(StorageError::Io(
@@ -1142,8 +1270,13 @@ fn receive_store_on(
             // Bounded by the bytes on this disk: no overflow.
             TreeName::Table(..) => received.tables += tree.bytes,
         }
-        restore_tree(&received.config, tree)?;
+        let catalog = tree.name == TreeName::Partition(TreeId::system(Partition::Deployment));
+        let rebuilt = restore_tree(&received.config, tree)?;
+        if catalog {
+            live.extend(live_in(&rebuilt, lsm_tree::SeqNo::MAX)?);
+        }
     }
+    check_complete(&names, &live)?;
     // A received store is measured by the engine that opens it; the transfer
     // writes beside the member's store unheld by its footprint. What a peer
     // sent is not judged here: the open of the received store reads its
@@ -1152,8 +1285,33 @@ fn receive_store_on(
     Ok(received)
 }
 
-/// Read every tree of the stream, writing its files into place under `dir`.
-fn read_trees(reader: &mut impl Read, dir: &Path) -> StorageResult<Vec<ReceivedTree>> {
+/// Refuse a transfer without the tree of every replicated partition of the
+/// deployment and of each namespace in `live`, the ones its own catalog holds
+/// live. The checksum says only that the stream is the one sent: an open of
+/// the received store would make an absent tree empty, and an install would
+/// replace the member's rows with none. A tree sent empty is a tree sent.
+fn check_complete(received: &ReceivedNames, live: &[NamespaceId]) -> StorageResult<()> {
+    let scopes = std::iter::once(Scope::System).chain(live.iter().map(|&id| Scope::Namespace(id)));
+    for scope in scopes {
+        for part in scope.partitions().filter(|&part| part != Partition::Raft) {
+            let tree = TreeName::Partition(TreeId { scope, part });
+            if !received.contains(&tree) {
+                return Err(malformed(format!("tree {} is missing", tree.encode())));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The names of the trees a stream carries, each once.
+type ReceivedNames = std::collections::BTreeSet<TreeName>;
+
+/// Read every tree of the stream, writing its files into place under `dir`,
+/// and return the trees with their names.
+fn read_trees(
+    reader: &mut impl Read,
+    dir: &Path,
+) -> StorageResult<(Vec<ReceivedTree>, ReceivedNames)> {
     let mut magic = [0u8; 4];
     reader.read_exact(&mut magic).map_err(read_error)?;
     if magic != MAGIC {
@@ -1165,11 +1323,12 @@ fn read_trees(reader: &mut impl Read, dir: &Path) -> StorageResult<Vec<ReceivedT
     }
     let count = read_u32(reader)?;
     let mut trees: Vec<ReceivedTree> = Vec::new();
+    let mut names = ReceivedNames::new();
     for _ in 0..count {
         let name = String::from_utf8(read_short(reader)?)
             .map_err(|_| malformed("a tree name is not UTF-8".into()))?;
         let name = TreeName::decode(&name)?;
-        if trees.iter().any(|t| t.name == name) {
+        if !names.insert(name.clone()) {
             return Err(malformed(format!("tree {} twice", name.encode())));
         }
         let position = match read_u8(reader)? {
@@ -1227,7 +1386,7 @@ fn read_trees(reader: &mut impl Read, dir: &Path) -> StorageResult<Vec<ReceivedT
             bytes,
         });
     }
-    Ok(trees)
+    Ok((trees, names))
 }
 
 /// Copy the entries of one tree, as the stream encodes them, into a new file
@@ -1328,8 +1487,8 @@ impl Iterator for StoredEntries {
 }
 
 /// Rebuild `tree` in its folder of the store `store` configures, as the
-/// engine opens that tree.
-fn restore_tree(store: &StorageConfig, tree: ReceivedTree) -> StorageResult<()> {
+/// engine opens that tree, and return it open.
+fn restore_tree(store: &StorageConfig, tree: ReceivedTree) -> StorageResult<lsm_tree::AnyTree> {
     let seqno =
         lsm_tree::SharedSequenceNumberGenerator::from(lsm_tree::SequenceNumberCounter::default());
     let config = match &tree.name {
@@ -1352,7 +1511,7 @@ fn restore_tree(store: &StorageConfig, tree: ReceivedTree) -> StorageResult<()> 
         .transpose()?;
     // Each tree is closed again at once: it needs no empty table files made
     // ahead of tables it never writes.
-    config
+    let rebuilt = config
         .table_file_pool(0)
         .restore_pinned(&tree.layout, entries.iter_mut().flatten(), tree.tombstones)
         .map_err(|e| StorageError::Io(format!("rebuild {}: {e}", tree.name.encode())))?;
@@ -1364,7 +1523,7 @@ fn restore_tree(store: &StorageConfig, tree: ReceivedTree) -> StorageResult<()> 
         std::fs::remove_file(path)
             .map_err(|e| StorageError::Io(format!("remove {path:?}: {e}")))?;
     }
-    Ok(())
+    Ok(rebuilt)
 }
 
 /// The encoded size of `entries`.
