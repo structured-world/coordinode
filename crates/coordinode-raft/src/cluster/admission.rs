@@ -613,7 +613,8 @@ impl Ask {
             .await
             .map_err(|status| status.to_string())?
             .into_inner();
-        let reply: MembersReply = rmp_serde::from_slice(&reply.data).map_err(|e| e.to_string())?;
+        let reply = super::network::of_group(self.group.raw(), reply).map_err(|e| e.to_string())?;
+        let reply: MembersReply = rmp_serde::from_slice(&reply).map_err(|e| e.to_string())?;
         if reply.deployment != Some(self.deployment) {
             return Err("the member belongs to another deployment".to_owned());
         }

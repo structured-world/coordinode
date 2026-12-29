@@ -64,6 +64,28 @@ fn deserialize<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T, RPCErro
     })
 }
 
+/// What `answer` carries, if it is of `group`, which was asked. A peer hosts
+/// replicas of several groups, and what one of them answers says nothing of
+/// another: not its vote, its position in the log or its members.
+pub(super) fn of_group(group: u64, answer: RaftPayload) -> std::io::Result<Vec<u8>> {
+    if answer.group != group {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("group {group} was answered for group {}", answer.group),
+        ));
+    }
+    Ok(answer.data)
+}
+
+/// The consensus message `answer` of `group` carries.
+fn read_answer<T: serde::de::DeserializeOwned>(
+    group: u64,
+    answer: RaftPayload,
+) -> Result<T, RPCError<C>> {
+    let data = of_group(group, answer).map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?;
+    deserialize(&data)
+}
+
 fn tonic_to_rpc_error(status: tonic::Status) -> RPCError<C> {
     RPCError::Unreachable(Unreachable::new(&std::io::Error::new(
         std::io::ErrorKind::ConnectionAborted,
@@ -458,7 +480,7 @@ impl NetVote<C> for GrpcNetwork {
             let client = self.get_client().await?;
             let response = client.vote(request).await.map_err(|s| refused(&gate, s))?;
             learn(&gate, response.metadata());
-            deserialize(&response.into_inner().data)
+            read_answer(self.group, response.into_inner())
         })
         .await
     }
@@ -493,7 +515,7 @@ impl NetVote<C> for GrpcNetwork {
                 .await
                 .map_err(|s| refused(&gate, s))?;
             learn(&gate, response.metadata());
-            deserialize(&response.into_inner().data)
+            read_answer(self.group, response.into_inner())
         })
         .await
     }
@@ -581,7 +603,7 @@ impl NetStreamAppend<C> for GrpcNetwork {
                     )));
                 }
                 let payload = result.map_err(tonic_to_rpc_error)?;
-                let reply: AppendReply = deserialize(&payload.data)?;
+                let reply: AppendReply = read_answer(group, payload)?;
                 #[cfg(feature = "stage-timing")]
                 if let AppendReply::Accepted(Some(accepted)) = &reply {
                     coordinode_storage::stage_timing::trace::answered_through(
@@ -795,16 +817,9 @@ impl GrpcNetwork {
                     "the peer ended the transfer without an answer",
                 ))
             })?;
-        // The answer moves the peer's position in this group and in no other.
-        if answer.group != group {
-            return Err(invalid(format!(
-                "a snapshot of group {group} was answered for group {}",
-                answer.group
-            )));
-        }
-        let snap_response: openraft::raft::SnapshotResponse<C> =
-            rmp_serde::from_slice(&answer.data)
-                .map_err(|e| invalid(format!("deserialize snapshot response: {e}")))?;
+        let answer = of_group(group, answer).map_err(io_unreachable)?;
+        let snap_response: openraft::raft::SnapshotResponse<C> = rmp_serde::from_slice(&answer)
+            .map_err(|e| invalid(format!("deserialize snapshot response: {e}")))?;
 
         tracing::info!("snapshot transfer to {} complete", target_addr);
         Ok(snap_response)
