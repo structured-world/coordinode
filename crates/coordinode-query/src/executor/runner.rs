@@ -9001,14 +9001,22 @@ fn keep_matching(
 struct ProjectedName {
     /// The column the grouping below computed it in, if that did.
     computed: Option<String>,
+    /// The column a property is read from when the row has it, which is the
+    /// first place its evaluation looks; `None` for any other expression.
+    /// Named here, for a row is asked for it without spelling it again.
+    read: Option<String>,
     /// The column it is projected as.
     column: String,
 }
 
 impl ProjectedName {
     fn of(item: &crate::planner::logical::ProjectItem) -> Self {
+        use crate::plan::expr::Expr;
+        let is_property = matches!(item.expr, Expr::Property { .. })
+            && super::members::read_of(&item.expr).is_some();
         Self {
             computed: item.group_key.map(computed_key_column),
+            read: is_property.then(|| expr_display_name_neutral(&item.expr)),
             column: match &item.alias {
                 Some(alias) => alias.clone(),
                 None => expr_display_name_neutral(&item.expr),
@@ -9091,13 +9099,17 @@ fn project_item(
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<(), ExecutionError> {
     let column = &name.column;
-    let val = match &name.computed {
+    let val = if let Some(read) = name.read.as_ref().and_then(|read| row.get(read)) {
+        read.clone()
+    } else if let Some(computed) = &name.computed {
         // Computed by the grouping, from bindings this row no longer has:
         // evaluating it here would give NULL.
-        Some(computed) => row.get(computed).cloned().unwrap_or(Value::Null),
+        row.get(computed).cloned().unwrap_or(Value::Null)
+    } else if neutral_contains_subplan(expr) {
         // Pattern comprehensions and EXISTS read storage.
-        None if neutral_contains_subplan(expr) => eval_neutral_with_storage(expr, row, ctx)?,
-        None => eval_neutral_in(expr, row, &ctx.declared())?,
+        eval_neutral_with_storage(expr, row, ctx)?
+    } else {
+        eval_neutral_in(expr, row, &ctx.declared())?
     };
     // A document taken out of a property that declares unordered members
     // keeps where it came from, so a later comparison of it means what
