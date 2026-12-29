@@ -7484,6 +7484,62 @@ fn explain_shows_language_in_text_filter() {
 
 /// SET n.config.network.ssid = "home" on a node with a DOCUMENT property.
 /// Verifies the merge operand is applied and readable via dot-notation.
+/// A projected property is looked up under a name made once for the statement:
+/// under the column it is projected as when it has no alias, and under its own
+/// when it has one. A row without that column still answers from the map or
+/// document the path leads to, and with NULL when nothing holds the property.
+#[test]
+fn a_projected_property_is_read_with_and_without_an_alias() {
+    let fx = test_engine();
+    let engine = &fx.engine;
+    let mut interner = FieldInterner::new();
+    let network = rmpv::Value::Map(vec![("ssid".into(), "home".into())]);
+    let config = rmpv::Value::Map(vec![("network".into(), network)]);
+    insert_node(
+        engine,
+        1,
+        1,
+        "Device",
+        &[
+            ("name", Value::String("sensor".into())),
+            ("config", Value::Document(config)),
+        ],
+        &mut interner,
+    );
+    let mut one = |query: &str| {
+        let rows = run_cypher(query, engine, &mut interner);
+        assert_eq!(rows.len(), 1, "{query}");
+        rows.into_iter().next().unwrap()
+    };
+    let text = |value: &str| Some(Value::String(value.into()));
+
+    // Stored columns. An alias equal to another property's name gives the
+    // aliased one, and both items keep their own values.
+    let row = one("MATCH (d:Device) RETURN d.name, d.name AS title, d.missing AS name");
+    assert_eq!(row.get("d.name").cloned(), text("sensor"));
+    assert_eq!(row.get("title").cloned(), text("sensor"));
+    assert_eq!(row.get("name"), Some(&Value::Null));
+
+    // No such property, by either name.
+    let row = one("MATCH (d:Device) RETURN d.missing, d.missing AS gone");
+    assert_eq!(row.get("d.missing"), Some(&Value::Null));
+    assert_eq!(row.get("gone"), Some(&Value::Null));
+
+    // A path into a stored document, and past what it holds.
+    let row = one("MATCH (d:Device) \
+         RETURN d.config.network.ssid, d.config.network.ssid AS ssid, d.config.none.ssid AS none");
+    assert_eq!(row.get("d.config.network.ssid").cloned(), text("home"));
+    assert_eq!(row.get("ssid").cloned(), text("home"));
+    assert_eq!(row.get("none"), Some(&Value::Null));
+
+    // A map bound to the variable has no columns of its own.
+    let row = one("MATCH (d:Device) WITH {name: d.name} AS m \
+         RETURN m.name, m.name AS title, m.gone AS gone");
+    assert_eq!(row.get("m.name").cloned(), text("sensor"));
+    assert_eq!(row.get("title").cloned(), text("sensor"));
+    assert_eq!(row.get("gone"), Some(&Value::Null));
+}
+
 #[test]
 fn set_deep_path_on_document_property() {
     let fx = test_engine();

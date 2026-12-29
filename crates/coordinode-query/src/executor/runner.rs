@@ -40,7 +40,7 @@ use coordinode_storage::engine::transaction::Transaction;
 use coordinode_storage::engine::{KeepRevision, Revision, StorageSnapshot};
 
 use super::eval::{EvalError, eval_binary_op, eval_unary_op, is_truthy};
-use super::eval_neutral::{eval_neutral, eval_neutral_in};
+use super::eval_neutral::{eval_neutral, eval_neutral_in, eval_property_without_column};
 use super::revisions::RowRevision;
 use super::row::Row;
 use crate::index::vector_registry::{CommittedVectors, GainedNode};
@@ -8996,31 +8996,63 @@ fn keep_matching(
     Ok(kept)
 }
 
-/// The names of a projection item, derived once for the statement rather
-/// than per row.
-struct ProjectedName {
-    /// The column the grouping below computed it in, if that did.
-    computed: Option<String>,
-    /// The column a property is read from when the row has it, which is the
-    /// first place its evaluation looks; `None` for any other expression.
-    /// Named here, for a row is asked for it without spelling it again.
-    read: Option<String>,
+/// The names of a projection item and where its value comes from, derived
+/// once for the statement rather than per row.
+struct ProjectedName<'p> {
     /// The column it is projected as.
     column: String,
+    source: ProjectedFrom<'p>,
 }
 
-impl ProjectedName {
-    fn of(item: &crate::planner::logical::ProjectItem) -> Self {
+/// Where a projection item's value comes from.
+enum ProjectedFrom<'p> {
+    /// The column the grouping below computed it in.
+    Grouping(String),
+    /// The property `base.key` of a variable: its own column, else what the
+    /// path to it is bound to.
+    Property {
+        base: &'p crate::plan::expr::Expr,
+        key: &'p str,
+        /// Its own column's name; `None` when it is projected under it.
+        own: Option<String>,
+    },
+    /// An expression that reads storage: a comprehension, a subquery.
+    Storage,
+    /// Any other expression, evaluated on the row.
+    Row,
+}
+
+impl<'p> ProjectedName<'p> {
+    fn of(item: &'p crate::planner::logical::ProjectItem) -> Self {
         use crate::plan::expr::Expr;
-        let is_property = matches!(item.expr, Expr::Property { .. })
-            && super::members::read_of(&item.expr).is_some();
+        let source = match (&item.expr, item.group_key) {
+            (_, Some(position)) => ProjectedFrom::Grouping(computed_key_column(position)),
+            (Expr::Property { base, key }, None)
+                if super::members::read_of(&item.expr).is_some() =>
+            {
+                let own = item
+                    .alias
+                    .as_ref()
+                    .map(|_| expr_display_name_neutral(&item.expr));
+                ProjectedFrom::Property { base, key, own }
+            }
+            (expr, None) if neutral_contains_subplan(expr) => ProjectedFrom::Storage,
+            _ => ProjectedFrom::Row,
+        };
         Self {
-            computed: item.group_key.map(computed_key_column),
-            read: is_property.then(|| expr_display_name_neutral(&item.expr)),
             column: match &item.alias {
                 Some(alias) => alias.clone(),
                 None => expr_display_name_neutral(&item.expr),
             },
+            source,
+        }
+    }
+
+    /// The column of the grouping below that only this item reads, if any.
+    fn computed(&self) -> Option<&String> {
+        match &self.source {
+            ProjectedFrom::Grouping(computed) => Some(computed),
+            _ => None,
         }
     }
 }
@@ -9037,7 +9069,7 @@ fn project_rows(
     keeps_origins: bool,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
-    let names: Vec<ProjectedName> = items.iter().map(ProjectedName::of).collect();
+    let names: Vec<ProjectedName<'_>> = items.iter().map(ProjectedName::of).collect();
     let above = ctx.asked_revisions.clone();
     if below.is_none() && above.is_none() {
         return project_each(rows, (items, &names), keeps_origins, |_, _| {}, ctx);
@@ -9054,7 +9086,10 @@ fn project_rows(
 /// Project every row onto `items`, named `names`, and `finish` what it became.
 fn project_each(
     rows: Vec<Row>,
-    (items, names): (&[crate::planner::logical::ProjectItem], &[ProjectedName]),
+    (items, names): (
+        &[crate::planner::logical::ProjectItem],
+        &[ProjectedName<'_>],
+    ),
     keeps_origins: bool,
     finish: impl Fn(&Row, &mut Row),
     ctx: &mut ExecutionContext<'_>,
@@ -9074,7 +9109,7 @@ fn project_each(
                 // Star: copy all columns but the ones only a projection of
                 // the grouping reads.
                 out.extend(row.clone());
-                for computed in names.iter().filter_map(|name| name.computed.as_ref()) {
+                for computed in names.iter().filter_map(ProjectedName::computed) {
                     out.remove(computed);
                 }
             } else {
@@ -9092,24 +9127,24 @@ fn project_each(
 /// Add the columns of one projected expression of `row` to `out`.
 fn project_item(
     expr: &crate::plan::expr::Expr,
-    name: &ProjectedName,
+    name: &ProjectedName<'_>,
     row: &Row,
     keeps_origins: bool,
     out: &mut Row,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<(), ExecutionError> {
     let column = &name.column;
-    let val = if let Some(read) = name.read.as_ref().and_then(|read| row.get(read)) {
-        read.clone()
-    } else if let Some(computed) = &name.computed {
+    let val = match &name.source {
+        ProjectedFrom::Property { base, key, own } => match row.get(own.as_ref().unwrap_or(column))
+        {
+            Some(value) => value.clone(),
+            None => eval_property_without_column(base, key, row, &ctx.declared())?,
+        },
         // Computed by the grouping, from bindings this row no longer has:
         // evaluating it here would give NULL.
-        row.get(computed).cloned().unwrap_or(Value::Null)
-    } else if neutral_contains_subplan(expr) {
-        // Pattern comprehensions and EXISTS read storage.
-        eval_neutral_with_storage(expr, row, ctx)?
-    } else {
-        eval_neutral_in(expr, row, &ctx.declared())?
+        ProjectedFrom::Grouping(computed) => row.get(computed).cloned().unwrap_or(Value::Null),
+        ProjectedFrom::Storage => eval_neutral_with_storage(expr, row, ctx)?,
+        ProjectedFrom::Row => eval_neutral_in(expr, row, &ctx.declared())?,
     };
     // A document taken out of a property that declares unordered members
     // keeps where it came from, so a later comparison of it means what

@@ -437,22 +437,56 @@ fn eval_property(
     row: &Row,
     env: &Declared<'_>,
 ) -> Result<Value, EvalError> {
-    // `var.key`, the common read, without building the path: the column
-    // `var.key` itself, or a map or document bound to `var` holding `key`.
+    // `var.key`, the common read, without building the path.
     if let Expr::Variable(var_name) = base {
-        if let Some(val) = super::row::property(row, var_name, key) {
-            return Ok(val.clone());
-        }
-        return Ok(match row.get(var_name.as_str()) {
-            Some(Value::Document(doc)) => rmpv_to_value(
-                &coordinode_core::graph::document::extract_at_path(doc, &[key]),
-            ),
-            Some(Value::Map(map)) => map.get(key).cloned().unwrap_or(Value::Null),
-            _ => Value::Null,
+        return Ok(match super::row::property(row, var_name, key) {
+            Some(val) => val.clone(),
+            None => member_of_bound(var_name, key, row),
         });
     }
+    eval_property_path(base, key, row, env, true)
+}
+
+/// [`eval_property`] for a row already found to have no column of the whole
+/// path `base.key`: what a shorter path of it, or its variable, is bound to
+/// may still hold it.
+pub(super) fn eval_property_without_column(
+    base: &Expr,
+    key: &str,
+    row: &Row,
+    env: &Declared<'_>,
+) -> Result<Value, EvalError> {
+    if let Expr::Variable(var_name) = base {
+        return Ok(member_of_bound(var_name, key, row));
+    }
+    eval_property_path(base, key, row, env, false)
+}
+
+/// `key` of the map or document bound to `variable`; NULL when neither is.
+fn member_of_bound(variable: &str, key: &str, row: &Row) -> Value {
+    match row.get(variable) {
+        Some(Value::Document(doc)) => rmpv_to_value(
+            &coordinode_core::graph::document::extract_at_path(doc, &[key]),
+        ),
+        Some(Value::Map(map)) => map.get(key).cloned().unwrap_or(Value::Null),
+        _ => Value::Null,
+    }
+}
+
+/// `base.key` for a `base` that is no plain variable, out of what the row
+/// binds along the path, the longest binding first. The column of the whole
+/// path is looked up only if `own_column`: otherwise the caller did, and the
+/// row has none.
+fn eval_property_path(
+    base: &Expr,
+    key: &str,
+    row: &Row,
+    env: &Declared<'_>,
+    own_column: bool,
+) -> Result<Value, EvalError> {
     if let Some((var_name, full_path)) = collect_property_path(base, key) {
-        for split in (0..=full_path.len()).rev() {
+        let longest = full_path.len() - usize::from(!own_column);
+        for split in (0..=longest).rev() {
             let row_key = if split == 0 {
                 var_name.clone()
             } else {
