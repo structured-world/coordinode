@@ -35,7 +35,8 @@ pub enum DatabaseError {
     #[error("parse error: {0}")]
     Parse(ParseError),
 
-    /// The statement parsed but no plan answers it.
+    /// The statement parsed but no plan answers it: a fault in the statement,
+    /// which running it again does not change.
     #[error("plan error: {0}")]
     Plan(String),
 
@@ -1152,7 +1153,12 @@ impl From<ParseError> for DatabaseError {
 
 impl From<PlanError> for DatabaseError {
     fn from(e: PlanError) -> Self {
-        Self::Plan(e.to_string())
+        match e {
+            // A fault of this process, not of the statement: told apart here,
+            // while the kind is known.
+            PlanError::ExtensionPayloadEncode(_) => Self::Other(e.to_string()),
+            _ => Self::Plan(e.to_string()),
+        }
     }
 }
 

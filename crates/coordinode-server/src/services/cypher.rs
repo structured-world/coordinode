@@ -358,6 +358,9 @@ pub(crate) fn db_error_to_status(err: DatabaseError) -> Status {
                 [],
             );
         }
+        DatabaseError::Plan(_) => {
+            return status_with_reason(Code::InvalidArgument, rendered, Reason::QuerySemantics, []);
+        }
         DatabaseError::Arithmetic(EvalError::VectorDomain(domain))
         | DatabaseError::VectorDomain(domain) => {
             return status_with_reason(
