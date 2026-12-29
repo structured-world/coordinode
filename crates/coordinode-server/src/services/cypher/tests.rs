@@ -1348,6 +1348,29 @@ fn query_faults_are_invalid_argument_with_a_reason() {
     }
 }
 
+/// A query no plan can be made of is the caller's fault as well: a retry of
+/// it meets the same refusal. A plan the server could not encode is its own.
+#[test]
+fn a_query_no_plan_can_be_made_of_is_invalid_argument() {
+    use coordinode_query::frontend::{CypherFrontend, QueryFrontend};
+    use coordinode_query::planner::PlanError;
+    use tonic_types::StatusExt;
+
+    let refused = CypherFrontend::new()
+        .parse("MATCH (n:Item) RETURN DISTINCT n.a ORDER BY n.b")
+        .expect_err("the projection drops what the order reads");
+    let status = db_error_to_status(DatabaseError::from(refused));
+    assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+    assert!(status.message().contains("DISTINCT"), "{status:?}");
+    let details = status.get_error_details();
+    let info = details.error_info().expect("ErrorInfo");
+    assert_eq!(info.reason, "QUERY_SEMANTICS");
+
+    let failed = DatabaseError::from(PlanError::ExtensionPayloadEncode("no bytes".into()));
+    let status = db_error_to_status(failed);
+    assert_eq!(status.code(), tonic::Code::Internal, "{status:?}");
+}
+
 /// A vector its metric cannot evaluate is the caller's fault, INVALID_ARGUMENT
 /// with the reason and the numbers in the metadata: from a vector function, a
 /// query or a candidate (`VECTOR_DOMAIN`) and from a write a vector index
