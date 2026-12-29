@@ -4,11 +4,14 @@
 //! Each clause modifies the "current working set" by wrapping the previous
 //! operator in a new one.
 
-use super::logical::{AggregateItem, LogicalOp, LogicalPlan, ProjectItem, YieldColumn};
+use super::logical::{
+    AggregateItem, LogicalOp, LogicalPlan, ProjectItem, YieldColumn, is_computed_key,
+};
 use super::repeats::{RepeatGuard, repeat_guards};
 use crate::cypher::ast::{
     BinaryOperator, CallYield, Clause, Direction, Expr, MapProjectionItem, MatchClause,
-    NodePattern, Pattern, PatternElement, Query, RelationshipPattern, ReturnClause, WithClause,
+    NodePattern, Pattern, PatternElement, Query, RelationshipPattern, ReturnClause, ReturnItem,
+    WithClause,
 };
 use crate::function::AggregateFn;
 use coordinode_core::graph::types::{Value, VectorConsistencyMode};
@@ -3226,9 +3229,11 @@ fn top_k_by_alias(
     else {
         return Err(Box::new(input));
     };
+    // A distance the rows were grouped by is computed below the grouping,
+    // from vectors its rows no longer have.
     let ranked = items
         .iter()
-        .position(|it| it.alias.as_deref() == Some(alias))
+        .position(|it| it.alias.as_deref() == Some(alias) && it.group_key.is_none())
         .and_then(|idx| Some((idx, match_vector_distance_call(&items[idx].expr)?)))
         .filter(|(_, (_, _, function))| is_valid_direction(function, ascending));
     let Some((idx, (vector_expr, query_vector, function))) = ranked else {
@@ -3247,6 +3252,7 @@ fn top_k_by_alias(
     items.push(ProjectItem {
         expr: crate::plan::expr::Expr::Variable(alias.to_string()),
         alias: Some(alias.to_string()),
+        group_key: None,
     });
     Ok(LogicalOp::Project {
         input: Box::new(LogicalOp::VectorTopK {
@@ -3642,6 +3648,22 @@ fn build_step(
     })
 }
 
+/// Add what `item` gives to the keys of a grouping, and return the column
+/// that projects it from the grouping's rows.
+fn group_by_item(
+    item: &ReturnItem,
+    group_by: &mut Vec<crate::plan::expr::Expr>,
+) -> Result<ProjectItem, PlanError> {
+    let expr = super::lower_expr(&item.expr)?;
+    let group_key = is_computed_key(&expr).then_some(group_by.len());
+    group_by.push(expr.clone());
+    Ok(ProjectItem {
+        expr,
+        alias: item.alias.clone(),
+        group_key,
+    })
+}
+
 /// Build a RETURN clause into Project (or Aggregate + Project).
 fn build_return_op(input: LogicalOp, rc: &ReturnClause) -> Result<LogicalOp, PlanError> {
     // Check if any return items contain aggregation functions
@@ -3686,14 +3708,11 @@ fn build_return_op(input: LogicalOp, rc: &ReturnClause) -> Result<LogicalOp, Pla
                     project_items.push(ProjectItem {
                         expr: crate::plan::expr::Expr::Variable(agg_col.clone()),
                         alias: item.alias.clone(),
+                        group_key: None,
                     });
                 }
             } else {
-                group_by.push(super::lower_expr(&item.expr)?);
-                project_items.push(ProjectItem {
-                    expr: super::lower_expr(&item.expr)?,
-                    alias: item.alias.clone(),
-                });
+                project_items.push(group_by_item(item, &mut group_by)?);
             }
         }
 
@@ -3716,6 +3735,7 @@ fn build_return_op(input: LogicalOp, rc: &ReturnClause) -> Result<LogicalOp, Pla
                 Ok(ProjectItem {
                     expr: super::lower_expr(&i.expr)?,
                     alias: i.alias.clone(),
+                    group_key: None,
                 })
             })
             .collect::<Result<Vec<_>, PlanError>>()?;
@@ -4268,14 +4288,11 @@ fn build_with_op(input: LogicalOp, wc: &WithClause) -> Result<LogicalOp, PlanErr
                     project_items.push(ProjectItem {
                         expr: crate::plan::expr::Expr::Variable(agg_col.clone()),
                         alias: item.alias.clone(),
+                        group_key: None,
                     });
                 }
             } else {
-                group_by.push(super::lower_expr(&item.expr)?);
-                project_items.push(ProjectItem {
-                    expr: super::lower_expr(&item.expr)?,
-                    alias: item.alias.clone(),
-                });
+                project_items.push(group_by_item(item, &mut group_by)?);
             }
         }
 
@@ -4298,6 +4315,7 @@ fn build_with_op(input: LogicalOp, wc: &WithClause) -> Result<LogicalOp, PlanErr
                 Ok(ProjectItem {
                     expr: super::lower_expr(&i.expr)?,
                     alias: i.alias.clone(),
+                    group_key: None,
                 })
             })
             .collect::<Result<Vec<_>, PlanError>>()?;
@@ -5712,6 +5730,7 @@ fn ensure_rrf_passthrough(op: LogicalOp) -> LogicalOp {
                 items.push(ProjectItem {
                     expr: crate::plan::expr::Expr::Variable("__rrf_score__".to_string()),
                     alias: Some("__rrf_score__".to_string()),
+                    group_key: None,
                 });
             }
             LogicalOp::Project {
@@ -6118,6 +6137,7 @@ fn ensure_doc_passthrough(op: LogicalOp) -> LogicalOp {
                 items.push(ProjectItem {
                     expr: crate::plan::expr::Expr::Variable("__doc_score__".to_string()),
                     alias: Some("__doc_score__".to_string()),
+                    group_key: None,
                 });
             }
             LogicalOp::Project {

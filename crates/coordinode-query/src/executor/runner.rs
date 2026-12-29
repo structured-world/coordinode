@@ -46,7 +46,9 @@ use crate::index::vector_registry::{CommittedVectors, GainedNode};
 use crate::index::{IndexDelta, IndexState, OnlineDuringBuild};
 use crate::plan::ViolationMode;
 use crate::plan::{Direction, LengthBound};
-use crate::planner::logical::{AggregateItem, LogicalOp, LogicalPlan};
+use crate::planner::logical::{
+    AggregateItem, LogicalOp, LogicalPlan, computed_key_column, is_computed_key,
+};
 use crate::planner::repeats::{PassedOn, RepeatGuard};
 use repeats::{crossed_before, crossed_the_pair, drop_passed_on, take_passed_on};
 
@@ -8906,26 +8908,21 @@ fn keep_matching(
 /// The names of a projection item, derived once for the statement rather
 /// than per row.
 struct ProjectedName {
-    /// The expression as rendered: the column an upstream stage may have
-    /// materialised it under. `None` for a variable or a star.
-    rendered: Option<String>,
+    /// The column the grouping below computed it in, if that did.
+    computed: Option<String>,
     /// The column it is projected as.
     column: String,
 }
 
 impl ProjectedName {
     fn of(item: &crate::planner::logical::ProjectItem) -> Self {
-        use crate::plan::expr::Expr;
-        let rendered = match &item.expr {
-            Expr::Variable(_) | Expr::Star => None,
-            expr => Some(expr_display_name_neutral(expr)),
-        };
-        let column = match (&item.alias, &rendered) {
-            (Some(alias), _) => alias.clone(),
-            (None, Some(rendered)) => rendered.clone(),
-            (None, None) => expr_display_name_neutral(&item.expr),
-        };
-        Self { rendered, column }
+        Self {
+            computed: item.group_key.map(computed_key_column),
+            column: match &item.alias {
+                Some(alias) => alias.clone(),
+                None => expr_display_name_neutral(&item.expr),
+            },
+        }
     }
 }
 
@@ -8950,8 +8947,12 @@ fn project_rows(
         let mut out = Row::new();
         for (item, name) in items.iter().zip(&names) {
             if item.expr == crate::plan::expr::Expr::Star {
-                // Star: copy all columns
+                // Star: copy all columns but the ones only a projection of
+                // the grouping reads.
                 out.extend(row.clone());
+                for computed in names.iter().filter_map(|name| name.computed.as_ref()) {
+                    out.remove(computed);
+                }
             } else {
                 project_item(&item.expr, name, &row, keeps_origins, &mut out, ctx)?;
             }
@@ -8973,19 +8974,10 @@ fn project_item(
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<(), ExecutionError> {
     let column = &name.column;
-    // A column already carrying this expression's own rendered name was
-    // computed upstream from bindings this row no longer has: an aggregate
-    // emits each grouping key that way, and by the time projection runs, `n`
-    // and `r` are gone. Re-deriving it there yields NULL, so `type(r) AS rel,
-    // count(*)` grouped correctly and then could not name the group. Take the
-    // materialised value; a bare property resolves to the same column either
-    // way.
-    let materialised = name
-        .rendered
-        .as_ref()
-        .and_then(|rendered| row.get(rendered).cloned());
-    let val = match materialised {
-        Some(v) => v,
+    let val = match &name.computed {
+        // Computed by the grouping, from bindings this row no longer has:
+        // evaluating it here would give NULL.
+        Some(computed) => row.get(computed).cloned().unwrap_or(Value::Null),
         // Pattern comprehensions and EXISTS read storage.
         None if neutral_contains_subplan(expr) => eval_neutral_with_storage(expr, row, ctx)?,
         None => eval_neutral_in(expr, row, &ctx.declared())?,
@@ -17727,6 +17719,19 @@ fn execute_aggregate(
     let budget = Arc::clone(&ctx.budget);
     let budget = budget.as_ref();
     let mut edges = EdgeIdentities::default();
+    // The column each key goes out in: its place for a computed one, which
+    // the projection above reads it by, else the name it is read under.
+    let columns: Vec<String> = group_by
+        .iter()
+        .enumerate()
+        .map(|(at, key)| {
+            if is_computed_key(key) {
+                computed_key_column(at)
+            } else {
+                expr_display_name_neutral(key)
+            }
+        })
+        .collect();
     // Group rows by group-by key.
     let mut groups: Vec<(Vec<Value>, Vec<&Row>)> = Vec::new();
     // The groups are the operator's own memory: each key and each member
@@ -17796,8 +17801,7 @@ fn execute_aggregate(
         // Add group-by values
         for (i, expr) in group_by.iter().enumerate() {
             let val = key.get(i).cloned().unwrap_or(Value::Null);
-            let col = expr_display_name_neutral(expr);
-            out.insert(col, val);
+            out.insert(columns[i].clone(), val);
             // A bare variable groups by the entity's identity, and its
             // property and auxiliary columns (`a.prop`, `a.__labels__`) go
             // with it, as a projection passes them through: without them

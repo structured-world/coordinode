@@ -96,6 +96,7 @@ fn read_user_age(
                     expr: Box::new(Expr::Variable("n".into())),
                     property: "age".into(),
                 }),
+                group_key: None,
             }],
             distinct: false,
         },

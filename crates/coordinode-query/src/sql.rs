@@ -688,6 +688,7 @@ fn lower_projection(items: &[SelectItem], var: &str) -> Result<Vec<ProjectItem>,
                 out.push(ProjectItem {
                     alias: Some(var.to_string()),
                     expr: Expr::Variable(var.to_string()),
+                    group_key: None,
                 });
             }
             SelectItem::UnnamedExpr(expr) => {
@@ -695,11 +696,13 @@ fn lower_projection(items: &[SelectItem], var: &str) -> Result<Vec<ProjectItem>,
                 out.push(ProjectItem {
                     alias,
                     expr: lower_expr(expr, var)?,
+                    group_key: None,
                 });
             }
             SelectItem::ExprWithAlias { expr, alias } => out.push(ProjectItem {
                 alias: Some(alias.value.clone()),
                 expr: lower_expr(expr, var)?,
+                group_key: None,
             }),
             SelectItem::QualifiedWildcard(..) => {
                 return Err(unsupported("qualified wildcard in SELECT"));

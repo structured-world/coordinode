@@ -352,6 +352,7 @@ fn knn_without_index_detected_below_a_projection() {
                     property: "name".to_string(),
                 }),
                 alias: None,
+                group_key: None,
             }],
             distinct: false,
         }),

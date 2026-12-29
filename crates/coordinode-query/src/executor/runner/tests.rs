@@ -865,6 +865,7 @@ fn node_scan_all() {
             items: vec![crate::planner::logical::ProjectItem {
                 expr: nx(Expr::Star),
                 alias: None,
+                group_key: None,
             }],
             distinct: false,
         },
@@ -893,6 +894,7 @@ fn node_scan_by_label() {
             items: vec![crate::planner::logical::ProjectItem {
                 expr: nx(Expr::Star),
                 alias: None,
+                group_key: None,
             }],
             distinct: false,
         },
@@ -924,6 +926,7 @@ fn node_scan_with_property_filter() {
             items: vec![crate::planner::logical::ProjectItem {
                 expr: nx(Expr::Star),
                 alias: None,
+                group_key: None,
             }],
             distinct: false,
         },
@@ -979,6 +982,7 @@ fn traverse_outgoing() {
                     property: "name".into(),
                 }),
                 alias: Some("name".into()),
+                group_key: None,
             }],
             distinct: false,
         },
@@ -1027,6 +1031,7 @@ fn filter_by_age() {
                     property: "name".into(),
                 }),
                 alias: Some("name".into()),
+                group_key: None,
             }],
             distinct: false,
         },
@@ -1067,6 +1072,7 @@ fn aggregate_count() {
             items: vec![crate::planner::logical::ProjectItem {
                 expr: nx(Expr::Variable("cnt".into())),
                 alias: None,
+                group_key: None,
             }],
             distinct: false,
         },
@@ -1123,10 +1129,12 @@ fn aggregate_sum_avg() {
                 crate::planner::logical::ProjectItem {
                     expr: nx(Expr::Variable("total".into())),
                     alias: None,
+                    group_key: None,
                 },
                 crate::planner::logical::ProjectItem {
                     expr: nx(Expr::Variable("average".into())),
                     alias: None,
+                    group_key: None,
                 },
             ],
             distinct: false,
@@ -1452,6 +1460,7 @@ fn sort_and_limit() {
                                 property: "name".into(),
                             }),
                             alias: Some("name".into()),
+                            group_key: None,
                         },
                         crate::planner::logical::ProjectItem {
                             expr: nx(Expr::PropertyAccess {
@@ -1459,6 +1468,7 @@ fn sort_and_limit() {
                                 property: "age".into(),
                             }),
                             alias: Some("age".into()),
+                            group_key: None,
                         },
                     ],
                     distinct: false,
@@ -1503,6 +1513,7 @@ fn empty_scan() {
             items: vec![crate::planner::logical::ProjectItem {
                 expr: nx(Expr::Star),
                 alias: None,
+                group_key: None,
             }],
             distinct: false,
         },
@@ -1585,6 +1596,7 @@ fn create_and_return() {
                     property: "name".into(),
                 }),
                 alias: Some("name".into()),
+                group_key: None,
             }],
             distinct: false,
         },
@@ -2353,6 +2365,7 @@ fn adaptive_parallel_on_super_node() {
             items: vec![crate::planner::logical::ProjectItem {
                 expr: nx(Expr::Star),
                 alias: None,
+                group_key: None,
             }],
             distinct: false,
         },
@@ -2715,6 +2728,7 @@ fn as_of_timestamp_sets_snapshot() {
             items: vec![crate::planner::logical::ProjectItem {
                 expr: nx(Expr::Star),
                 alias: None,
+                group_key: None,
             }],
             distinct: false,
         },
@@ -2769,6 +2783,7 @@ fn as_of_timestamp_rejects_expired() {
             items: vec![crate::planner::logical::ProjectItem {
                 expr: nx(Expr::Star),
                 alias: None,
+                group_key: None,
             }],
             distinct: false,
         },
@@ -2828,6 +2843,7 @@ fn as_of_timestamp_string_is_parsed_as_rfc3339() {
             items: vec![crate::planner::logical::ProjectItem {
                 expr: nx(Expr::Star),
                 alias: None,
+                group_key: None,
             }],
             distinct: false,
         },
@@ -2853,6 +2869,7 @@ fn users_as_of(ts: Value) -> LogicalPlan {
             items: vec![crate::planner::logical::ProjectItem {
                 expr: nx(Expr::Star),
                 alias: None,
+                group_key: None,
             }],
             distinct: false,
         },
@@ -2950,6 +2967,7 @@ fn no_timestamp_leaves_snapshot_none() {
             items: vec![crate::planner::logical::ProjectItem {
                 expr: nx(Expr::Star),
                 alias: None,
+                group_key: None,
             }],
             distinct: false,
         },
@@ -4021,12 +4039,14 @@ fn aggregate_pipeline_with_then_group_by() {
                 items: vec![ProjectItem {
                     expr: nx(Expr::Variable("cnt".into())),
                     alias: Some("cnt".into()),
+                    group_key: None,
                 }],
                 distinct: false,
             }),
             items: vec![ProjectItem {
                 expr: nx(Expr::Variable("cnt".into())),
                 alias: Some("total".into()),
+                group_key: None,
             }],
             distinct: false,
         },

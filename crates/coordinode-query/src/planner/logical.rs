@@ -1683,6 +1683,24 @@ pub fn select_edge_vector_strategy(
 pub struct ProjectItem {
     pub expr: crate::plan::expr::Expr,
     pub alias: Option<String>,
+    /// The key of the grouping below this column gives, by its place among
+    /// the keys: `expr` is computed there, from bindings the group no longer
+    /// has. `None` for a column evaluated here, which a variable and its
+    /// properties are in either case.
+    pub group_key: Option<usize>,
+}
+
+/// Whether a grouping computes `key`, rather than passing on a column its
+/// rows already have: a variable or a property of one.
+pub(crate) fn is_computed_key(key: &crate::plan::expr::Expr) -> bool {
+    !matches!(key, crate::plan::expr::Expr::Star)
+        && crate::executor::members::read_of(key).is_none()
+}
+
+/// The column a grouping gives its computed key at `position` in. No name of
+/// a statement: a quoted one ends at a backtick.
+pub(crate) fn computed_key_column(position: usize) -> String {
+    format!("``key{position}")
 }
 
 /// An aggregate computation.
