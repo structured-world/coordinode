@@ -392,7 +392,9 @@ pub(crate) fn db_error_to_status(err: DatabaseError) -> Status {
                 EvalError::Budget(stop) => {
                     return db_error_to_status(DatabaseError::Budget(*stop));
                 }
-                EvalError::NotANode(_) => (Reason::QuerySemantics, Vec::new()),
+                EvalError::NotANode(_) | EvalError::PercentileNotNumeric(_) => {
+                    (Reason::QuerySemantics, Vec::new())
+                }
                 EvalError::RevisionUnavailable => {
                     return db_error_to_status(DatabaseError::RevisionUnavailable {
                         partition: "node",

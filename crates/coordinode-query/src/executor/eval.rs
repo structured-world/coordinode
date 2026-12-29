@@ -165,6 +165,11 @@ pub enum EvalError {
     #[error("{0}() takes a node")]
     NotANode(&'static str),
 
+    /// The parameter given to the named function as its percentile holds no
+    /// number. The median in its place would pass for the one asked for.
+    #[error("{0}() takes the percentile as a number")]
+    PercentileNotNumeric(String),
+
     /// The revision of a node whose value no known commit wrote: the
     /// statement's own transaction did, or the store did not keep which.
     /// Another revision in its place would condition a later write on a

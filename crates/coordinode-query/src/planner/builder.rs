@@ -37,6 +37,9 @@ pub enum PlanError {
     #[error("recordVersion() takes exactly one argument, a node; got {got}")]
     RecordVersionArity { got: usize },
 
+    #[error("{function}() takes the percentile as a number or a parameter")]
+    PercentileShape { function: String },
+
     #[error(
         "rrf_score() takes exactly 2 arguments: rrf_score([method_exprs...], {{vector: ..., text: ...}}); \
          k=60 is the IR standard (Cormack et al. 2009) and is not tunable"
@@ -3679,6 +3682,62 @@ fn group_by_item(
     })
 }
 
+/// The aggregate a call of the aggregating function `name` computes into
+/// `column`.
+fn aggregate_item(
+    name: &str,
+    args: &[Expr],
+    distinct: bool,
+    column: &str,
+) -> Result<AggregateItem, PlanError> {
+    let arg = match args.first() {
+        Some(a) => super::lower_expr(a)?,
+        None => crate::plan::expr::Expr::Star,
+    };
+    let percentile_expr = match args.get(1) {
+        Some(percentile) if takes_percentile(name) => Some(percentile_argument(name, percentile)?),
+        _ => None,
+    };
+    Ok(AggregateItem {
+        function: name.to_owned(),
+        arg,
+        distinct,
+        alias: Some(column.to_owned()),
+        percentile_expr,
+    })
+}
+
+/// The percentile given to `function`: a numeric literal, or a parameter,
+/// whose value is known only as the query runs. It is one for the whole
+/// group, so nothing that reads a row can say it.
+fn percentile_argument(
+    function: &str,
+    argument: &Expr,
+) -> Result<crate::plan::expr::Expr, PlanError> {
+    use crate::plan::expr::{Expr as PExpr, UnOp};
+    let lowered = super::lower_expr(argument)?;
+    let negated = match &lowered {
+        PExpr::Literal(Value::Int(_) | Value::Float(_)) | PExpr::Parameter(_) => {
+            return Ok(lowered);
+        }
+        PExpr::Unary {
+            op: UnOp::Neg,
+            operand,
+        } => match operand.as_ref() {
+            PExpr::Literal(Value::Int(n)) => Some(-(*n as f64)),
+            PExpr::Literal(Value::Float(f)) => Some(-f),
+            _ => None,
+        },
+        _ => None,
+    };
+    match negated {
+        Some(number) => Ok(PExpr::Literal(Value::Float(number))),
+        None => Err(PlanError::PercentileShape {
+            function: function.to_owned(),
+        }),
+    }
+}
+
 /// Build a RETURN clause into Project (or Aggregate + Project).
 fn build_return_op(input: LogicalOp, rc: &ReturnClause) -> Result<LogicalOp, PlanError> {
     // Check if any return items contain aggregation functions
@@ -3698,27 +3757,9 @@ fn build_return_op(input: LogicalOp, rc: &ReturnClause) -> Result<LogicalOp, Pla
                     distinct,
                 } = &item.expr
                 {
-                    let arg = match args.first() {
-                        Some(a) => super::lower_expr(a)?,
-                        None => crate::plan::expr::Expr::Star,
-                    };
                     // Use alias or function name as the column key
                     let agg_col = item.alias.clone().unwrap_or_else(|| name.clone());
-                    // For percentileCont/percentileDisc, store the second argument expression.
-                    // Storing the raw Expr (not a pre-evaluated float) lets the executor resolve
-                    // query parameters ($p) at runtime against the params map in ExecutionContext.
-                    let percentile_expr = if takes_percentile(name) {
-                        args.get(1).map(super::lower_expr).transpose()?
-                    } else {
-                        None
-                    };
-                    aggregates.push(AggregateItem {
-                        function: name.clone(),
-                        arg,
-                        distinct: *distinct,
-                        alias: Some(agg_col.clone()),
-                        percentile_expr,
-                    });
+                    aggregates.push(aggregate_item(name, args, *distinct, &agg_col)?);
                     // Project references the pre-computed aggregate column
                     project_items.push(ProjectItem {
                         expr: crate::plan::expr::Expr::Variable(agg_col.clone()),
@@ -4289,22 +4330,7 @@ fn build_with_op(input: LogicalOp, wc: &WithClause) -> Result<LogicalOp, PlanErr
                 } = &item.expr
                 {
                     let agg_col = item.alias.clone().unwrap_or_else(|| name.clone());
-                    let arg = match args.first() {
-                        Some(a) => super::lower_expr(a)?,
-                        None => crate::plan::expr::Expr::Star,
-                    };
-                    let percentile_expr = if takes_percentile(name) {
-                        args.get(1).map(super::lower_expr).transpose()?
-                    } else {
-                        None
-                    };
-                    aggregates.push(AggregateItem {
-                        function: name.clone(),
-                        arg,
-                        distinct: *distinct,
-                        alias: Some(agg_col.clone()),
-                        percentile_expr,
-                    });
+                    aggregates.push(aggregate_item(name, args, *distinct, &agg_col)?);
                     project_items.push(ProjectItem {
                         expr: crate::plan::expr::Expr::Variable(agg_col.clone()),
                         alias: item.alias.clone(),

@@ -1385,6 +1385,9 @@ impl LogicalOp {
                 }
                 for agg in aggregates {
                     f(OpChild::Expr(&mut agg.arg));
+                    if let Some(percentile) = &mut agg.percentile_expr {
+                        f(OpChild::Expr(percentile));
+                    }
                 }
             }
             LogicalOp::Sort { input, items } => {
@@ -1740,10 +1743,10 @@ pub struct AggregateItem {
     pub distinct: bool,
     /// Output alias.
     pub alias: Option<String>,
-    /// Second argument expression for percentileCont / percentileDisc.
-    /// Must evaluate to a Float or Int in [0.0, 1.0].
-    /// Accepts literal values (`0.9`) and query parameters (`$p`).
-    /// `None` means the argument was absent or not a scalar expression — executor falls back to 0.5.
+    /// The percentile of percentileCont / percentileDisc: a numeric literal
+    /// (`0.9`) or a query parameter (`$p`), which the run replaces with its
+    /// value. A number outside [0.0, 1.0] is taken as the nearest end, any
+    /// other value is refused. `None` when absent: the median, 0.5.
     pub percentile_expr: Option<crate::plan::expr::Expr>,
 }
 

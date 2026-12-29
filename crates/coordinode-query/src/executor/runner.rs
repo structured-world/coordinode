@@ -17839,28 +17839,6 @@ fn shortest_path(
     Ok(Value::Null)
 }
 
-/// Evaluate a scalar expression that may be a literal or a query parameter.
-///
-/// Used for aggregate function arguments (e.g., the `p` in `percentileCont(x, p)`)
-/// where the value is expected to be a numeric constant or a bound parameter (`$p`).
-/// Returns `None` for complex expressions or unresolvable/non-numeric values.
-fn eval_scalar_expr(
-    expr: &crate::plan::expr::Expr,
-    params: &HashMap<String, coordinode_core::graph::types::Value>,
-) -> Option<f64> {
-    use crate::plan::expr::Expr as PExpr;
-    match expr {
-        PExpr::Literal(Value::Float(f)) => Some(*f),
-        PExpr::Literal(Value::Int(i)) => Some(*i as f64),
-        PExpr::Parameter(name) => params.get(name).and_then(|v| match v {
-            Value::Float(f) => Some(*f),
-            Value::Int(i) => Some(*i as f64),
-            _ => None,
-        }),
-        _ => None,
-    }
-}
-
 /// The variable a group key names bare, whose entity's columns go with it.
 fn carried_variable(expr: &crate::plan::expr::Expr) -> Option<&str> {
     match expr {
@@ -18229,14 +18207,17 @@ fn compute_aggregate(
         AggregateFn::Max => first_ordered(values, std::cmp::Ordering::Greater),
         AggregateFn::Collect => Value::Array(values),
         AggregateFn::PercentileCont | AggregateFn::PercentileDisc => {
-            // Percentile from the second argument expression; supports literals and $params.
-            // Falls back to 0.5 (median) when the argument is absent or not a numeric scalar.
-            let percentile = agg
-                .percentile_expr
-                .as_ref()
-                .and_then(|e| eval_scalar_expr(e, &ctx.params))
-                .unwrap_or(0.5)
-                .clamp(0.0, 1.0);
+            // A parameter is its value by now; the median when none is given.
+            use crate::plan::expr::Expr as PExpr;
+            let percentile = match &agg.percentile_expr {
+                None => 0.5,
+                Some(PExpr::Literal(Value::Float(f))) => *f,
+                Some(PExpr::Literal(Value::Int(n))) => *n as f64,
+                Some(_) => {
+                    return Err(EvalError::PercentileNotNumeric(agg.function.clone()).into());
+                }
+            }
+            .clamp(0.0, 1.0);
             let discrete = function == AggregateFn::PercentileDisc;
             percentile_of(numbers(&values).collect(), percentile, discrete)
         }

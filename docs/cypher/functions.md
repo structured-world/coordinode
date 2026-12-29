@@ -424,7 +424,7 @@ Aggregation functions require a GROUP BY context (explicit or implicit via non-a
 
 A relationship variable is grouped by, and counted by `DISTINCT`, as the relationship it is: its type, its source and target, and the property its type is `DISCRIMINATED BY`, or `valid_from` for a temporal type. `count(DISTINCT type(r))` counts the types.
 
-The percentile functions accept a literal (`0.9`) or a named query parameter (`$p`) as the percentile argument. Out-of-range values are clamped to `[0.0, 1.0]`.
+The percentile functions accept a literal (`0.9`) or a named query parameter (`$p`) as the percentile argument. Out-of-range values are clamped to `[0.0, 1.0]`. Any other expression, and a parameter that holds no number, is an error (`INVALID_ARGUMENT`).
 
 ```cypher
 // Literal percentile
