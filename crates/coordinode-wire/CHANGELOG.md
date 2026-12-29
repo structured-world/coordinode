@@ -2,6 +2,12 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.21.0 - 2026-12-29
+
+### Fixed
+
+- *(raft)* let a member take a snapshot as long as it needs
+
 ## v0.20.0 - 2026-12-26
 
 ### Fixed

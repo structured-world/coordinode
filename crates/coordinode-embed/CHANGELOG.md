@@ -2,6 +2,86 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.21.0 - 2026-12-29
+
+### Fixed
+
+- *(embed)* cover a definition in force by its receipt
+- *(storage)* keep charging what a failed removal leaves
+- *(index)* let a dropped index go once its commit lands
+- *(embed)* gate the replica's registry handle
+- *(vector)* tell a failed survey by its generation
+- *(vector)* bind an undeclared dimension in the catalog
+- *(index)* list repairs on the view a statement reads
+- *(index)* find a build and its repairs on one view
+- *(index)* list a build's repairs on the reader's view
+- *(restore)* settle only the candidate a load read
+- *(restore)* accept a label change settling under a load
+- *(server)* report the health of the index searched
+- *(index)* refuse a write a proved change cannot take
+- *(vector)* refuse a change an index cannot take
+- *(vector)* bind a build to the declared dimension
+- *(index)* end an index wait with its statement
+- *(index)* follow a change after a failed catalog read
+- *(vector)* claim freshness only for what the index holds
+- *(query)* read back the rows of a table made in the same transaction
+- *(restore)* pay for the labels a batch depends on
+- *(restore)* pay for the implications a cycle check reads
+- *(restore)* hold a loaded type to what its label became
+- *(storage)* remove the rows a cut short table drop left
+- *(schema)* keep implications whole across drops and loads
+- *(schema)* find implying types by a reverse index
+
+### Refactored
+
+- *(vector)* split following a change
+
+### Testing
+
+- *(embed)* say where a memory test's data is stored
+- *(query)* bind a label between two reads of one view
+- *(embed)* refuse a unique change at its combinations
+- *(embed)* read a graph once it is filled for its label
+- *(embed)* name the batches a label scan missed
+- *(embed)* name the rows a label scan missed
+- *(embed)* take the publication time before the proof goes on
+- *(embed)* name the publication an activation follows
+- *(server)* follow a change in force to a member behind it
+- *(embed)* hold a vector build at its own step
+- *(embed)* move a directory right after its close
+- *(index)* hold a DROP to the end of its transaction
+- *(index)* cover drops that race the index build
+- *(vector)* hold the graph after a refused outcome
+- *(vector)* meet a build that cannot record its outcome
+- *(vector)* first dimension, nodes stored before
+- *(index)* drop the constraint that owns the repaired index
+- *(index)* tell a dropped build from one with no repairs
+- *(index)* list a build's repairs as a view holds them
+- *(replication)* answer the build after its bound is let go
+- *(replication)* read a repair at a follower's view
+- *(backup)* settle a label change inside a load's batch
+- *(embed)* tell a refused read from one out of time
+- *(vector)* name the reason of a mixed commit
+- *(vector)* mix dimensions in the first commit
+- *(embed)* await the taken commit, not the graph's size
+- *(vector)* rank enough rows to use the failed index
+- *(vector)* read a failed and a following index
+- *(index)* hold writes to the indexes a change brings
+- *(vector)* check the graph after a refusal
+- *(vector)* gain a node an index cannot take
+- *(index)* bound a deaf wait inside the test's time
+- *(text)* fail the fold and its rebuild, not the look
+- *(index)* cover a catalog read that fails once
+- *(embed)* read a definition once a view holds it
+- *(vector)* the watermark covers only what the index holds
+- *(embed)* wait for a whole vector graph, not an empty delta
+- *(schema)* state what each refusal comes from
+- *(schema)* measure the check of a published cycle
+- *(embed)* tell a replacement's row from the old table's
+- *(embed)* drop a table beside what a replacement left
+- *(embed)* count catalog keys by the whole name
+- *(embed)* define a type beside a sibling put in force
+
 ## v0.20.0 - 2026-12-26
 
 ### Documentation

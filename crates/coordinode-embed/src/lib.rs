@@ -6,15 +6,15 @@
 //!
 //! ```toml
 //! [dependencies]
-//! coordinode-embed = "0.20"
+//! coordinode-embed = "0.21"
 //! # Query parameters and result values are coordinode_core types.
-//! coordinode-core = "0.20"
+//! coordinode-core = "0.21"
 //! ```
 //!
 //! The registry package includes generated protocol bindings, so consumers do
 //! not need a proto submodule or protobuf generation tools. Builds on current stable Rust.
 //! `Database::open_with_config` takes a `coordinode_storage` configuration:
-//! add `coordinode-storage = "0.20"` to set endpoints, limits or retention.
+//! add `coordinode-storage = "0.21"` to set endpoints, limits or retention.
 //!
 //! ## Example
 //!

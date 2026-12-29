@@ -2,6 +2,17 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.21.0 - 2026-12-29
+
+### Fixed
+
+- *(vector)* bind an undeclared dimension in the catalog
+- *(vector)* judge a vector by one registration
+- *(vector)* refuse a filled graph of another dimension
+- *(vector)* bind a build to the declared dimension
+- *(index)* follow a change after a failed catalog read
+- *(vector)* claim freshness only for what the index holds
+
 ## v0.19.0 - 2026-12-22
 
 ### Refactored

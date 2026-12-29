@@ -2,6 +2,22 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.21.0 - 2026-12-29
+
+### Fixed
+
+- *(vector)* bind an undeclared dimension in the catalog
+- *(restore)* settle only the candidate a load read
+- *(restore)* accept a label change settling under a load
+- *(restore)* pay for the implications a cycle check reads
+- *(restore)* hold a loaded type to what its label became
+- *(schema)* keep implications whole across drops and loads
+- *(schema)* find implying types by a reverse index
+
+### Refactored
+
+- split three functions at their own steps
+
 ## v0.20.0 - 2026-12-26
 
 ### Fixed

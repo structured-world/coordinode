@@ -1,5 +1,175 @@
 # Changelog
 
+## v0.21.0 - 2026-12-29
+
+### Documentation
+
+- *(server)* say which commit a receipt names
+- *(query)* say what an empty index delta does not prove
+- *(query)* link a public item from public docs
+- *(raft)* say who is told the members
+
+### Fixed
+
+- *(raft)* let a member take a snapshot as long as it needs
+- *(embed)* cover a definition in force by its receipt
+- *(vector)* tell a failed survey by its generation
+- *(vector)* bind an undeclared dimension in the catalog
+- *(index)* find a build and its repairs on one view
+- *(server)* report the health of the index searched
+- *(vector)* claim freshness only for what the index holds
+- *(raft)* refuse a peer that lays the catalog out otherwise
+- *(restore)* settle only the candidate a load read
+- *(restore)* accept a label change settling under a load
+- *(restore)* pay for the implications a cycle check reads
+- *(restore)* hold a loaded type to what its label became
+- *(schema)* keep implications whole across drops and loads
+- *(schema)* find implying types by a reverse index
+- *(storage)* keep charging what a failed removal leaves
+- *(index)* let a dropped index go once its commit lands
+- *(embed)* gate the replica's registry handle
+- *(index)* list repairs on the view a statement reads
+- *(index)* list a build's repairs on the reader's view
+- *(index)* refuse a write a proved change cannot take
+- *(vector)* refuse a change an index cannot take
+- *(vector)* bind a build to the declared dimension
+- *(index)* end an index wait with its statement
+- *(index)* follow a change after a failed catalog read
+- *(query)* read back the rows of a table made in the same transaction
+- *(restore)* pay for the labels a batch depends on
+- *(storage)* remove the rows a cut short table drop left
+- *(query)* read a label's carriers from one catalog view
+- *(vector)* read stored nodes one at a time and miss none
+- *(schema)* let a transaction see its own declarations
+- *(vector)* tell a refused outcome before the graph
+- *(vector)* keep the graph of a build with no outcome
+- *(vector)* read the index before a build resumes
+- *(vector)* judge a vector by one registration
+- *(vector)* hold a commit's first vectors together
+- *(vector)* judge an index again once it is replaced
+- *(vector)* refuse a failed index under partial recall
+- *(vector)* report an answer by the state its search met
+- *(vector)* refuse a filled graph of another dimension
+- *(query)* let a rebuild wait for a commit it meets
+- *(raft)* take a peer's answer only for the group it was asked for
+- *(raft)* checkpoint through what is applied, not reported
+- *(storage)* tell a wait for room only what it waits for
+- *(storage)* wait for the room a refused record needs
+- *(raft)* free what a call holds while its peer is dialed
+- *(raft)* pay for a definition only while an image check reads it
+- *(search)* forget a removed file's name with its removal
+- *(search)* charge a removed file while a search maps it
+- *(storage)* sync a commit no log holds before answering
+- *(storage)* give back room of a file never made
+- *(storage)* build a received store without syncing it
+
+### Performance
+
+- *(index)* learn of dropped definitions without a search
+- *(schema)* look for an own binding only after a schema change
+- *(query)* resolve a label once per look at a change
+- *(storage)* install a snapshot's trees as a group
+- *(raft)* read only field names to check a snapshot
+- *(storage)* write a received store in large pieces
+
+### Refactored
+
+- split three functions at their own steps
+- *(vector)* split following a change
+- *(query)* name the steps of a certification's end
+- *(query)* part a vector scan from its progress
+- *(storage)* name the steps of a commit
+
+### Testing
+
+- *(server)* give the members of a read route their roles as measured
+- *(embed)* take the publication time before the proof goes on
+- *(embed)* name the publication an activation follows
+- *(server)* follow a change in force to a member behind it
+- *(server)* keep a test watermark above real commits
+- *(index)* hold the view below a drop on a member of a group
+- *(index)* drop the constraint that owns the repaired index
+- *(index)* tell a dropped build from one with no repairs
+- *(server)* follow a change by its new call
+- *(vector)* read a failed and a following index
+- *(vector)* report the state a partial answer had
+- *(server)* bind the reported health to the search
+- *(server)* report only an index that ranked
+- *(server)* wait for a definition, not for its bound name
+- *(integration)* call segment transfer in the members' codec
+- *(embed)* say where a memory test's data is stored
+- *(query)* bind a label between two reads of one view
+- *(embed)* refuse a unique change at its combinations
+- *(embed)* read a graph once it is filled for its label
+- *(embed)* name the batches a label scan missed
+- *(embed)* name the rows a label scan missed
+- *(embed)* hold a vector build at its own step
+- *(embed)* move a directory right after its close
+- *(index)* hold a DROP to the end of its transaction
+- *(index)* cover drops that race the index build
+- *(vector)* hold the graph after a refused outcome
+- *(vector)* meet a build that cannot record its outcome
+- *(vector)* first dimension, nodes stored before
+- *(index)* list a build's repairs as a view holds them
+- *(replication)* answer the build after its bound is let go
+- *(replication)* read a repair at a follower's view
+- *(backup)* settle a label change inside a load's batch
+- *(embed)* tell a refused read from one out of time
+- *(vector)* name the reason of a mixed commit
+- *(vector)* mix dimensions in the first commit
+- *(embed)* await the taken commit, not the graph's size
+- *(vector)* rank enough rows to use the failed index
+- *(index)* hold writes to the indexes a change brings
+- *(vector)* check the graph after a refusal
+- *(vector)* gain a node an index cannot take
+- *(index)* bound a deaf wait inside the test's time
+- *(text)* fail the fold and its rebuild, not the look
+- *(index)* cover a catalog read that fails once
+- *(embed)* read a definition once a view holds it
+- *(vector)* the watermark covers only what the index holds
+- *(embed)* wait for a whole vector graph, not an empty delta
+- *(schema)* state what each refusal comes from
+- *(schema)* measure the check of a published cycle
+- *(embed)* tell a replacement's row from the old table's
+- *(embed)* drop a table beside what a replacement left
+- *(embed)* count catalog keys by the whole name
+- *(embed)* define a type beside a sibling put in force
+- *(vector)* cover reads that stop or miss a node
+- *(schema)* read a definition once before counting its check
+- *(schema)* keep the block cache out of a check's memory
+- *(schema)* stage the records of declared implications
+- *(schema)* measure what a cycle check leaves the commit
+- *(vector)* take up a build whose index was not read
+- *(vector)* race two first vectors of an index
+- *(vector)* replace an index judging a vector
+- *(vector)* replace an index a read waits for
+- *(vector)* register a filled graph of another dimension
+- *(query)* rebuild an index beside a catalog commit
+- *(query)* hold the catalog view of the reverse carriers
+- *(raft)* hold every answer of a peer to its group
+- *(raft)* let the leader record its version first
+- *(raft)* register the writes the cut tests propose
+- *(raft)* call a checkpoint between entries applied together
+- *(raft)* purge the log only as far as its snapshot
+- *(raft)* name what the transfer tests import
+- a refused record waits for room, not for the disk
+- tell a table from a pooled file, a wake from an install
+- *(raft)* say where a hosted group's time goes
+- *(raft)* refuse the undecodable request, not the heartbeat
+- *(raft)* cover a member slower than a call to take a snapshot
+- *(storage)* count the syncs of a received store
+- *(raft)* keep the rows of a full member's snapshot off its log
+- *(raft)* bound what a call to a silent peer holds
+- *(raft)* ask an installed store what implies a label
+- *(search)* open nothing under a removed name
+- *(search)* read a reused name as its own file
+- *(storage)* name what the unjournalled commit tests import
+- *(storage)* schema changes and controls of an unlogged commit
+- *(storage)* cut the power after a commit without a journal
+- *(storage)* count the writes of a received store
+- *(storage)* fail the sync an intent really waits for
+- *(claims)* tell a write check from a read definition
+
 ## v0.20.0 - 2026-12-26
 
 ### Added
