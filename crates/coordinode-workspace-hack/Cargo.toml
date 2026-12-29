@@ -21,7 +21,6 @@ aes = { version = "0.9", default-features = false }
 aes-gcm = { version = "0.11" }
 aho-corasick = { version = "1" }
 allocator-api2 = { version = "0.2", default-features = false, features = ["alloc"] }
-anes = { version = "0.1" }
 anstream = { version = "1", default-features = false, features = ["auto", "wincon"] }
 anstyle = { version = "1" }
 anstyle-parse = { version = "1" }
@@ -38,17 +37,10 @@ block-buffer = { version = "0.12", default-features = false }
 bon = { version = "3" }
 byteorder = { version = "1" }
 bytes = { version = "1" }
-cast = { version = "0.3", default-features = false }
 census = { version = "0.4", default-features = false }
 cfg-if = { version = "1", default-features = false }
 chacha20 = { version = "0.10", default-features = false, features = ["rng"] }
-ciborium = { version = "0.2" }
-ciborium-io = { version = "0.2", default-features = false, features = ["std"] }
-ciborium-ll = { version = "0.2", default-features = false }
 cipher = { version = "0.5", default-features = false, features = ["stream-wrapper"] }
-clap = { version = "4", default-features = false, features = ["help", "std"] }
-clap_builder = { version = "4", default-features = false, features = ["help", "std"] }
-clap_lex = { version = "1", default-features = false }
 cmov = { version = "0.5", default-features = false }
 colorchoice = { version = "1", default-features = false }
 const-oid = { version = "0.10", default-features = false }
@@ -56,8 +48,6 @@ core_detect = { version = "1" }
 cpubits = { version = "0.1", default-features = false }
 crc32c = { version = "0.6", default-features = false }
 crc32fast = { version = "1" }
-criterion = { version = "0.8", features = ["html_reports"] }
-criterion-plot = { version = "0.8", default-features = false }
 crossbeam-channel = { version = "0.5" }
 crossbeam-deque = { version = "0.8" }
 crossbeam-epoch = { version = "0.9" }
@@ -71,7 +61,6 @@ deranged = { version = "0.5", features = ["serde"] }
 digest = { version = "0.11", features = ["alloc", "mac", "oid"] }
 downcast-rs = { version = "2" }
 either = { version = "1", default-features = false, features = ["use_std"] }
-endian-type = { version = "0.2", default-features = false }
 env_filter = { version = "2", default-features = false, features = ["std"] }
 env_logger = { version = "0.11", default-features = false, features = ["auto-color"] }
 equivalent = { version = "1", default-features = false }
@@ -92,18 +81,15 @@ futures-util = { version = "0.3" }
 getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-features = false, features = ["std"] }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 ghash = { version = "0.6", default-features = false }
-half = { version = "2", default-features = false }
 hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }
-hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["default-hasher", "inline-more", "raw-entry"] }
+hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }
 hmac = { version = "0.13", default-features = false }
 htmlescape = { version = "0.3", default-features = false }
 hybrid-array = { version = "0.4", default-features = false }
-indexmap = { version = "2", default-features = false, features = ["std"] }
 inout = { version = "0.2", default-features = false }
 inventory = { version = "0.3", default-features = false }
 is_terminal_polyfill = { version = "1" }
-itertools-582f2526e08bb6a0 = { package = "itertools", version = "0.14" }
-itertools-594e8ee84c453af0 = { package = "itertools", version = "0.13" }
+itertools = { version = "0.14" }
 itoa = { version = "1", default-features = false }
 lazy_static = { version = "1", default-features = false }
 levenshtein_automata = { version = "0.2", default-features = false }
@@ -119,11 +105,9 @@ measure_time = { version = "0.9", default-features = false }
 memchr = { version = "2" }
 memmap2 = { version = "0.9", default-features = false }
 metrics = { version = "0.25", default-features = false }
-metrics-util = { version = "0.21" }
 minimal-lexical = { version = "0.2", default-features = false, features = ["std"] }
 murmurhash32 = { version = "0.4", default-features = false }
 nanoid = { version = "0.5" }
-nibble_vec = { version = "0.1", default-features = false }
 nom = { version = "7" }
 nu-ansi-term = { version = "0.50" }
 num-bigint = { version = "0.4", default-features = false }
@@ -132,31 +116,23 @@ num-integer = { version = "0.1", default-features = false, features = ["i128"] }
 num-traits = { version = "0.2", features = ["i128"] }
 once_cell = { version = "1" }
 oneshot = { version = "0.1" }
-oorandom = { version = "11", default-features = false }
 ordered-float = { version = "5" }
 ownedbytes = { version = "0.9", default-features = false }
-page_size = { version = "0.6", default-features = false }
 parking_lot = { version = "0.13" }
 parking_lot_core = { version = "0.10", default-features = false }
 pest = { version = "2", default-features = false, features = ["memchr"] }
 pin-project-lite = { version = "0.2", default-features = false }
-plotters = { version = "0.3", default-features = false, features = ["area_series", "line_series", "svg_backend"] }
-plotters-backend = { version = "0.3", default-features = false }
-plotters-svg = { version = "0.3", default-features = false }
 polyval = { version = "0.7", default-features = false, features = ["hazmat"] }
 powerfmt = { version = "0.2", default-features = false }
 ppv-lite86 = { version = "0.2", default-features = false, features = ["simd", "std"] }
 proptest = { version = "1" }
-quanta = { version = "0.12", default-features = false }
 quick-error = { version = "1", default-features = false }
-radix_trie = { version = "0.3", default-features = false }
 rand-274715c4dabd11b0 = { package = "rand", version = "0.9" }
 rand-93f6ce9d446188ac = { package = "rand", version = "0.10" }
 rand_chacha = { version = "0.9", default-features = false, features = ["std"] }
 rand_core-274715c4dabd11b0 = { package = "rand_core", version = "0.9", default-features = false, features = ["os_rng", "std"] }
 rand_core-93f6ce9d446188ac = { package = "rand_core", version = "0.10", default-features = false }
 rand_xorshift = { version = "0.5", default-features = false }
-rand_xoshiro = { version = "0.8", default-features = false }
 rapidhash = { version = "4", default-features = false }
 rayon = { version = "1", default-features = false }
 rayon-core = { version = "1", default-features = false }
@@ -204,7 +180,6 @@ thiserror = { version = "2" }
 thread_local = { version = "1", default-features = false }
 time = { version = "0.3", features = ["serde-well-known"] }
 time-core = { version = "0.1", default-features = false }
-tinytemplate = { version = "1", default-features = false }
 tinyvec = { version = "1", features = ["alloc"] }
 tracing = { version = "0.1" }
 tracing-core = { version = "0.1" }
@@ -225,10 +200,9 @@ utf8-ranges = { version = "1", default-features = false }
 utf8parse = { version = "0.2" }
 uuid = { version = "1", features = ["serde", "v4"] }
 wait-timeout = { version = "0.2", default-features = false }
-walkdir = { version = "2", default-features = false }
 whatlang = { version = "0.18", default-features = false }
 xxhash-rust = { version = "0.8", default-features = false, features = ["xxh3"] }
-zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
+zerocopy = { version = "0.8", default-features = false, features = ["simd"] }
 zeroize = { version = "1" }
 zmij = { version = "1", default-features = false }
 
@@ -238,7 +212,6 @@ aes = { version = "0.9", default-features = false }
 aes-gcm = { version = "0.11" }
 aho-corasick = { version = "1" }
 allocator-api2 = { version = "0.2", default-features = false, features = ["alloc"] }
-anes = { version = "0.1" }
 anstream = { version = "1", default-features = false, features = ["auto", "wincon"] }
 anstyle = { version = "1" }
 anstyle-parse = { version = "1" }
@@ -258,17 +231,10 @@ bon = { version = "3" }
 bon-macros = { version = "3", features = ["alloc", "std"] }
 byteorder = { version = "1" }
 bytes = { version = "1" }
-cast = { version = "0.3", default-features = false }
 census = { version = "0.4", default-features = false }
 cfg-if = { version = "1", default-features = false }
 chacha20 = { version = "0.10", default-features = false, features = ["rng"] }
-ciborium = { version = "0.2" }
-ciborium-io = { version = "0.2", default-features = false, features = ["std"] }
-ciborium-ll = { version = "0.2", default-features = false }
 cipher = { version = "0.5", default-features = false, features = ["stream-wrapper"] }
-clap = { version = "4", default-features = false, features = ["help", "std"] }
-clap_builder = { version = "4", default-features = false, features = ["help", "std"] }
-clap_lex = { version = "1", default-features = false }
 cmov = { version = "0.5", default-features = false }
 colorchoice = { version = "1", default-features = false }
 const-oid = { version = "0.10", default-features = false }
@@ -276,8 +242,6 @@ core_detect = { version = "1" }
 cpubits = { version = "0.1", default-features = false }
 crc32c = { version = "0.6", default-features = false }
 crc32fast = { version = "1" }
-criterion = { version = "0.8", features = ["html_reports"] }
-criterion-plot = { version = "0.8", default-features = false }
 crossbeam-channel = { version = "0.5" }
 crossbeam-deque = { version = "0.8" }
 crossbeam-epoch = { version = "0.9" }
@@ -294,7 +258,6 @@ deranged = { version = "0.5", features = ["serde"] }
 digest = { version = "0.11", features = ["alloc", "mac", "oid"] }
 downcast-rs = { version = "2" }
 either = { version = "1", default-features = false, features = ["use_std"] }
-endian-type = { version = "0.2", default-features = false }
 env_filter = { version = "2", default-features = false, features = ["std"] }
 env_logger = { version = "0.11", default-features = false, features = ["auto-color"] }
 equivalent = { version = "1", default-features = false }
@@ -316,19 +279,16 @@ futures-util = { version = "0.3" }
 getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-features = false, features = ["std"] }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 ghash = { version = "0.6", default-features = false }
-half = { version = "2", default-features = false }
 hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }
-hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["default-hasher", "inline-more", "raw-entry"] }
+hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }
 hmac = { version = "0.13", default-features = false }
 htmlescape = { version = "0.3", default-features = false }
 hybrid-array = { version = "0.4", default-features = false }
 ident_case = { version = "1", default-features = false }
-indexmap = { version = "2", default-features = false, features = ["std"] }
 inout = { version = "0.2", default-features = false }
 inventory = { version = "0.3", default-features = false }
 is_terminal_polyfill = { version = "1" }
-itertools-582f2526e08bb6a0 = { package = "itertools", version = "0.14" }
-itertools-594e8ee84c453af0 = { package = "itertools", version = "0.13" }
+itertools = { version = "0.14" }
 itoa = { version = "1", default-features = false }
 lazy_static = { version = "1", default-features = false }
 levenshtein_automata = { version = "0.2", default-features = false }
@@ -344,11 +304,9 @@ measure_time = { version = "0.9", default-features = false }
 memchr = { version = "2" }
 memmap2 = { version = "0.9", default-features = false }
 metrics = { version = "0.25", default-features = false }
-metrics-util = { version = "0.21" }
 minimal-lexical = { version = "0.2", default-features = false, features = ["std"] }
 murmurhash32 = { version = "0.4", default-features = false }
 nanoid = { version = "0.5" }
-nibble_vec = { version = "0.1", default-features = false }
 nom = { version = "7" }
 nu-ansi-term = { version = "0.50" }
 num-bigint = { version = "0.4", default-features = false }
@@ -357,34 +315,26 @@ num-integer = { version = "0.1", default-features = false, features = ["i128"] }
 num-traits = { version = "0.2", features = ["i128"] }
 once_cell = { version = "1" }
 oneshot = { version = "0.1" }
-oorandom = { version = "11", default-features = false }
 ordered-float = { version = "5" }
 ownedbytes = { version = "0.9", default-features = false }
-page_size = { version = "0.6", default-features = false }
 parking_lot = { version = "0.13" }
 parking_lot_core = { version = "0.10", default-features = false }
 pest = { version = "2", default-features = false, features = ["memchr"] }
 pin-project-lite = { version = "0.2", default-features = false }
-plotters = { version = "0.3", default-features = false, features = ["area_series", "line_series", "svg_backend"] }
-plotters-backend = { version = "0.3", default-features = false }
-plotters-svg = { version = "0.3", default-features = false }
 polyval = { version = "0.7", default-features = false, features = ["hazmat"] }
 powerfmt = { version = "0.2", default-features = false }
 ppv-lite86 = { version = "0.2", default-features = false, features = ["simd", "std"] }
 prettyplease = { version = "0.3", default-features = false }
 proc-macro2 = { version = "1" }
 proptest = { version = "1" }
-quanta = { version = "0.12", default-features = false }
 quick-error = { version = "1", default-features = false }
 quote = { version = "1" }
-radix_trie = { version = "0.3", default-features = false }
 rand-274715c4dabd11b0 = { package = "rand", version = "0.9" }
 rand-93f6ce9d446188ac = { package = "rand", version = "0.10" }
 rand_chacha = { version = "0.9", default-features = false, features = ["std"] }
 rand_core-274715c4dabd11b0 = { package = "rand_core", version = "0.9", default-features = false, features = ["os_rng", "std"] }
 rand_core-93f6ce9d446188ac = { package = "rand_core", version = "0.10", default-features = false }
 rand_xorshift = { version = "0.5", default-features = false }
-rand_xoshiro = { version = "0.8", default-features = false }
 rapidhash = { version = "4", default-features = false }
 rayon = { version = "1", default-features = false }
 rayon-core = { version = "1", default-features = false }
@@ -423,7 +373,7 @@ streamvbyte64 = { version = "0.2", default-features = false }
 strsim = { version = "0.11", default-features = false }
 structured-zstd = { version = "0.5" }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "full", "visit", "visit-mut"] }
-syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["full"] }
+syn-f595c2ba2a3f28df = { package = "syn", version = "2", default-features = false, features = ["full", "parsing", "printing", "proc-macro"] }
 tantivy = { version = "0.27", default-features = false, features = ["lz4-compression", "mmap", "stemmer", "stopwords"] }
 tantivy-bitpacker = { version = "0.27", default-features = false }
 tantivy-columnar = { version = "0.27", default-features = false }
@@ -442,7 +392,6 @@ thiserror-impl = { version = "2", default-features = false }
 thread_local = { version = "1", default-features = false }
 time = { version = "0.3", features = ["serde-well-known"] }
 time-core = { version = "0.1", default-features = false }
-tinytemplate = { version = "1", default-features = false }
 tinyvec = { version = "1", features = ["alloc"] }
 tracing = { version = "0.1" }
 tracing-attributes = { version = "0.1", default-features = false }
@@ -466,37 +415,27 @@ utf8-ranges = { version = "1", default-features = false }
 utf8parse = { version = "0.2" }
 uuid = { version = "1", features = ["serde", "v4"] }
 wait-timeout = { version = "0.2", default-features = false }
-walkdir = { version = "2", default-features = false }
 whatlang = { version = "0.18", default-features = false }
 xxhash-rust = { version = "0.8", default-features = false, features = ["xxh3"] }
-zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
-zerocopy-derive = { version = "0.8", default-features = false }
+zerocopy = { version = "0.8", default-features = false, features = ["simd"] }
 zeroize = { version = "1" }
 zmij = { version = "1", default-features = false }
 
 [target.x86_64-unknown-linux-gnu.dependencies]
-alloca = { version = "0.4", default-features = false }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 cpufeatures = { version = "0.3", default-features = false }
 libc = { version = "0.2" }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "ioctl", "no_std"] }
-raw-cpuid = { version = "11", default-features = false }
 rustix = { version = "1", features = ["fs"] }
 
 [target.x86_64-unknown-linux-gnu.build-dependencies]
-alloca = { version = "0.4", default-features = false }
 bitflags = { version = "2", default-features = false, features = ["std"] }
-cc = { version = "1", default-features = false }
 cpufeatures = { version = "0.3", default-features = false }
-find-msvc-tools = { version = "0.1", default-features = false }
 libc = { version = "0.2" }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "ioctl", "no_std"] }
-raw-cpuid = { version = "11", default-features = false }
 rustix = { version = "1", features = ["fs"] }
-shlex = { version = "2" }
 
 [target.aarch64-unknown-linux-gnu.dependencies]
-alloca = { version = "0.4", default-features = false }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 cpufeatures = { version = "0.3", default-features = false }
 libc = { version = "0.2" }
@@ -504,39 +443,27 @@ linux-raw-sys = { version = "0.12", default-features = false, features = ["auxve
 rustix = { version = "1", features = ["fs"] }
 
 [target.aarch64-unknown-linux-gnu.build-dependencies]
-alloca = { version = "0.4", default-features = false }
 bitflags = { version = "2", default-features = false, features = ["std"] }
-cc = { version = "1", default-features = false }
 cpufeatures = { version = "0.3", default-features = false }
-find-msvc-tools = { version = "0.1", default-features = false }
 libc = { version = "0.2" }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "ioctl", "no_std"] }
 rustix = { version = "1", features = ["fs"] }
-shlex = { version = "2" }
 
 [target.x86_64-unknown-linux-musl.dependencies]
-alloca = { version = "0.4", default-features = false }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 cpufeatures = { version = "0.3", default-features = false }
 libc = { version = "0.2" }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "ioctl", "no_std"] }
-raw-cpuid = { version = "11", default-features = false }
 rustix = { version = "1", features = ["fs"] }
 
 [target.x86_64-unknown-linux-musl.build-dependencies]
-alloca = { version = "0.4", default-features = false }
 bitflags = { version = "2", default-features = false, features = ["std"] }
-cc = { version = "1", default-features = false }
 cpufeatures = { version = "0.3", default-features = false }
-find-msvc-tools = { version = "0.1", default-features = false }
 libc = { version = "0.2" }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "ioctl", "no_std"] }
-raw-cpuid = { version = "11", default-features = false }
 rustix = { version = "1", features = ["fs"] }
-shlex = { version = "2" }
 
 [target.aarch64-unknown-linux-musl.dependencies]
-alloca = { version = "0.4", default-features = false }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 cpufeatures = { version = "0.3", default-features = false }
 libc = { version = "0.2" }
@@ -544,18 +471,13 @@ linux-raw-sys = { version = "0.12", default-features = false, features = ["auxve
 rustix = { version = "1", features = ["fs"] }
 
 [target.aarch64-unknown-linux-musl.build-dependencies]
-alloca = { version = "0.4", default-features = false }
 bitflags = { version = "2", default-features = false, features = ["std"] }
-cc = { version = "1", default-features = false }
 cpufeatures = { version = "0.3", default-features = false }
-find-msvc-tools = { version = "0.1", default-features = false }
 libc = { version = "0.2" }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "ioctl", "no_std"] }
 rustix = { version = "1", features = ["fs"] }
-shlex = { version = "2" }
 
 [target.aarch64-apple-darwin.dependencies]
-alloca = { version = "0.4", default-features = false }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 cpufeatures = { version = "0.3", default-features = false }
 errno = { version = "0.3", default-features = false, features = ["std"] }
@@ -563,24 +485,18 @@ libc = { version = "0.2" }
 rustix = { version = "1", features = ["fs"] }
 
 [target.aarch64-apple-darwin.build-dependencies]
-alloca = { version = "0.4", default-features = false }
 bitflags = { version = "2", default-features = false, features = ["std"] }
-cc = { version = "1", default-features = false }
 cpufeatures = { version = "0.3", default-features = false }
 errno = { version = "0.3", default-features = false, features = ["std"] }
-find-msvc-tools = { version = "0.1", default-features = false }
 libc = { version = "0.2" }
 rustix = { version = "1", features = ["fs"] }
-shlex = { version = "2" }
 
 [target.x86_64-pc-windows-msvc.dependencies]
-alloca = { version = "0.4", default-features = false }
 anstyle-wincon = { version = "3", default-features = false }
 cpufeatures = { version = "0.3", default-features = false }
 file-id = { version = "0.2", default-features = false }
 once_cell_polyfill = { version = "1" }
-raw-cpuid = { version = "11", default-features = false }
-winapi = { version = "0.3", default-features = false, features = ["profileapi", "sysinfoapi"] }
+winapi = { version = "0.3", default-features = false }
 winapi-util = { version = "0.1", default-features = false }
 windows-link-26f2e2773eea2a46 = { package = "windows-link", version = "0.101", default-features = false }
 windows-link-6f8ce4dd05d13bba = { package = "windows-link", version = "0.2", default-features = false }
@@ -594,16 +510,11 @@ windows_x86_64_msvc-b21d60becc0929df = { package = "windows_x86_64_msvc", versio
 windows_x86_64_msvc-c1a53b25704bd5ca = { package = "windows_x86_64_msvc", version = "0.53", default-features = false }
 
 [target.x86_64-pc-windows-msvc.build-dependencies]
-alloca = { version = "0.4", default-features = false }
 anstyle-wincon = { version = "3", default-features = false }
-cc = { version = "1", default-features = false }
 cpufeatures = { version = "0.3", default-features = false }
 file-id = { version = "0.2", default-features = false }
-find-msvc-tools = { version = "0.1", default-features = false }
 once_cell_polyfill = { version = "1" }
-raw-cpuid = { version = "11", default-features = false }
-shlex = { version = "2" }
-winapi = { version = "0.3", default-features = false, features = ["profileapi", "sysinfoapi"] }
+winapi = { version = "0.3", default-features = false }
 winapi-util = { version = "0.1", default-features = false }
 windows-link-26f2e2773eea2a46 = { package = "windows-link", version = "0.101", default-features = false }
 windows-link-6f8ce4dd05d13bba = { package = "windows-link", version = "0.2", default-features = false }

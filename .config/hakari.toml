@@ -103,4 +103,10 @@ third-party = [
     # TLS over tokio, which the inter-node channel and the routing bench use:
     # unified here it would bring tokio back into that build.
     { name = "tokio-rustls" },
+    # Of the members unified here, only benches and tests use these. Unified,
+    # they would be ordinary dependencies of every crate, with their browser
+    # bindings (plotters and quanta over web-sys), whose js-sys depends on
+    # tokio on one of its targets.
+    { name = "criterion" },
+    { name = "metrics-util" },
 ]
