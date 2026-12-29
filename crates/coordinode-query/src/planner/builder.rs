@@ -4080,7 +4080,7 @@ pub(crate) fn before_projection(
     if !read.iter().any(is_renamed) {
         return Some(predicate.clone());
     }
-    // A list variable of the condition could take the name put in.
+    // A condition with variables of its own is left to the filter.
     if binds_locals(predicate) {
         return None;
     }
@@ -4200,31 +4200,39 @@ pub(crate) fn for_each_child(
 }
 
 /// `expr` with each projection alias it reads replaced by the expression
-/// the alias names, so it evaluates before the projection. A local binder
-/// shadows an alias of its name. An alias whose expression would not give
-/// the same value when evaluated again is refused.
+/// the alias names, so it evaluates before the projection. A variable of a
+/// list expression hides an alias of its name, and is written under another
+/// one where an expression put in may read a variable of its own
+/// ([`bind_local`]); `bound` holds those in scope, the innermost last, each
+/// with the name it is written under. An alias whose expression would not
+/// give the same value when evaluated again is refused.
 fn substitute_aliases(
     expr: crate::plan::expr::Expr,
     aliases: &[(&str, &crate::plan::expr::Expr)],
-    bound: &mut Vec<String>,
+    bound: &mut Vec<(String, String)>,
 ) -> Result<crate::plan::expr::Expr, PlanError> {
     use crate::plan::expr::{Expr as PExpr, MapProjItem};
-    let sub = |e: Box<PExpr>, bound: &mut Vec<String>| -> Result<Box<PExpr>, PlanError> {
+    let sub = |e: Box<PExpr>, bound: &mut Vec<(String, String)>| -> Result<Box<PExpr>, PlanError> {
         Ok(Box::new(substitute_aliases(*e, aliases, bound)?))
     };
     Ok(match expr {
-        PExpr::Variable(name) if !bound.contains(&name) => match aliases
-            .iter()
-            .find_map(|(alias, named)| (*alias == name).then_some(*named))
-        {
-            Some(named) => {
-                if !repeatable(named) {
-                    return Err(PlanError::OrderByColumnNotRepeatable { column: name });
-                }
-                (*named).clone()
+        PExpr::Variable(name) => {
+            if let Some((_, written)) = bound.iter().rev().find(|(local, _)| *local == name) {
+                return Ok(PExpr::Variable(written.clone()));
             }
-            None => PExpr::Variable(name),
-        },
+            match aliases
+                .iter()
+                .find_map(|(alias, named)| (*alias == name).then_some(*named))
+            {
+                Some(named) => {
+                    if !repeatable(named) {
+                        return Err(PlanError::OrderByColumnNotRepeatable { column: name });
+                    }
+                    (*named).clone()
+                }
+                None => PExpr::Variable(name),
+            }
+        }
         PExpr::Property { base, key } => PExpr::Property {
             base: sub(base, bound)?,
             key,
@@ -4331,7 +4339,7 @@ fn substitute_aliases(
             map,
         } => {
             let list = sub(list, bound)?;
-            bound.push(var.clone());
+            let var = bind_local(var, aliases, bound);
             let filter = filter.map(|f| sub(f, bound)).transpose();
             let map = map.map(|m| sub(m, bound)).transpose();
             bound.pop();
@@ -4349,7 +4357,7 @@ fn substitute_aliases(
             predicate,
         } => {
             let list = sub(list, bound)?;
-            bound.push(var.clone());
+            let var = bind_local(var, aliases, bound);
             let predicate = sub(predicate, bound);
             bound.pop();
             PExpr::ListQuantifier {
@@ -4368,8 +4376,8 @@ fn substitute_aliases(
         } => {
             let init = sub(init, bound)?;
             let list = sub(list, bound)?;
-            bound.push(acc.clone());
-            bound.push(var.clone());
+            let acc = bind_local(acc, aliases, bound);
+            let var = bind_local(var, aliases, bound);
             let step = sub(step, bound);
             bound.truncate(bound.len() - 2);
             PExpr::Reduce {
@@ -4382,6 +4390,28 @@ fn substitute_aliases(
         }
         other => other,
     })
+}
+
+/// Bring the variable `name` of a list expression into scope: the name to
+/// write it under. That is its own, unless an expression of `aliases` reads a
+/// variable called that, which it would hide; then it is one no identifier can
+/// spell (a quoted one ends at a backtick), and no other in scope has.
+fn bind_local(
+    name: String,
+    aliases: &[(&str, &crate::plan::expr::Expr)],
+    bound: &mut Vec<(String, String)>,
+) -> String {
+    let mut read = Vec::new();
+    for (_, named) in aliases {
+        crate::executor::runner::collect_expr_vars(named, &mut read);
+    }
+    let written = if read.contains(&name) {
+        format!("``local{}", bound.len())
+    } else {
+        name.clone()
+    };
+    bound.push((name, written.clone()));
+    written
 }
 
 /// Whether evaluating `expr` again over the same row gives the value the
