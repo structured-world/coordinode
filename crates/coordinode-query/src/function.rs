@@ -674,6 +674,23 @@ function_table! {
     }
 }
 
+impl AggregateFn {
+    /// How many arguments a call takes. `count(*)` has the rows for its one.
+    pub(crate) fn arity(self) -> usize {
+        match self {
+            Self::PercentileCont | Self::PercentileDisc => 2,
+            Self::Count
+            | Self::Sum
+            | Self::Avg
+            | Self::Min
+            | Self::Max
+            | Self::Collect
+            | Self::StDev
+            | Self::StDevP => 1,
+        }
+    }
+}
+
 /// Every listed function, scalar and aggregating, in name order.
 pub fn catalog() -> Vec<FunctionEntry> {
     let mut all: Vec<FunctionEntry> = SCALAR_FUNCTIONS

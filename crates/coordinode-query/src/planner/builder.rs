@@ -40,6 +40,13 @@ pub enum PlanError {
     #[error("recordVersion() is no aggregate and takes no DISTINCT")]
     RecordVersionDistinct,
 
+    #[error("wrong number of arguments: {function}() takes {takes}, got {got}")]
+    AggregateArity {
+        function: String,
+        takes: usize,
+        got: usize,
+    },
+
     #[error("{function}() takes the percentile as a number or a parameter")]
     PercentileShape { function: String },
 
@@ -3689,22 +3696,31 @@ fn group_by_item(
     })
 }
 
-/// The aggregate a call of the aggregating function `name` computes into
-/// `column`.
+/// The aggregate a call of `function`, written `name`, computes into `column`.
 fn aggregate_item(
+    function: AggregateFn,
     name: &str,
     args: &[Expr],
     distinct: bool,
     column: &str,
 ) -> Result<AggregateItem, PlanError> {
-    let arg = match args.first() {
-        Some(a) => super::lower_expr(a)?,
-        None => crate::plan::expr::Expr::Star,
+    let (arg, percentile) = match (function, args) {
+        (AggregateFn::Count, [rows @ Expr::Star]) => (rows, None),
+        (_, [arg, rest @ ..]) if args.len() == function.arity() && *arg != Expr::Star => {
+            (arg, rest.first())
+        }
+        _ => {
+            return Err(PlanError::AggregateArity {
+                function: name.to_owned(),
+                takes: function.arity(),
+                got: args.iter().filter(|arg| **arg != Expr::Star).count(),
+            });
+        }
     };
-    let percentile_expr = match args.get(1) {
-        Some(percentile) if takes_percentile(name) => Some(percentile_argument(name, percentile)?),
-        _ => None,
-    };
+    let arg = super::lower_expr(arg)?;
+    let percentile_expr = percentile
+        .map(|percentile| percentile_argument(name, percentile))
+        .transpose()?;
     Ok(AggregateItem {
         function: name.to_owned(),
         arg,
@@ -3757,23 +3773,22 @@ fn build_return_op(input: LogicalOp, rc: &ReturnClause) -> Result<LogicalOp, Pla
         let mut project_items = Vec::new();
 
         for item in &rc.items {
-            if is_aggregate_expr(&item.expr) {
-                if let Expr::FunctionCall {
-                    name,
-                    args,
-                    distinct,
-                } = &item.expr
-                {
-                    // Use alias or function name as the column key
-                    let agg_col = item.alias.clone().unwrap_or_else(|| name.clone());
-                    aggregates.push(aggregate_item(name, args, *distinct, &agg_col)?);
-                    // Project references the pre-computed aggregate column
-                    project_items.push(ProjectItem {
-                        expr: crate::plan::expr::Expr::Variable(agg_col.clone()),
-                        alias: item.alias.clone(),
-                        group_key: None,
-                    });
-                }
+            if let Expr::FunctionCall {
+                name,
+                args,
+                distinct,
+            } = &item.expr
+                && let Some(function) = AggregateFn::resolve(name)
+            {
+                // Use alias or function name as the column key
+                let agg_col = item.alias.clone().unwrap_or_else(|| name.clone());
+                aggregates.push(aggregate_item(function, name, args, *distinct, &agg_col)?);
+                // Project references the pre-computed aggregate column
+                project_items.push(ProjectItem {
+                    expr: crate::plan::expr::Expr::Variable(agg_col),
+                    alias: item.alias.clone(),
+                    group_key: None,
+                });
             } else {
                 project_items.push(group_by_item(item, &mut group_by)?);
             }
@@ -4424,21 +4439,20 @@ fn build_with_op(input: LogicalOp, wc: &WithClause) -> Result<LogicalOp, PlanErr
         let mut project_items = Vec::new();
 
         for item in &wc.items {
-            if is_aggregate_expr(&item.expr) {
-                if let Expr::FunctionCall {
-                    name,
-                    args,
-                    distinct,
-                } = &item.expr
-                {
-                    let agg_col = item.alias.clone().unwrap_or_else(|| name.clone());
-                    aggregates.push(aggregate_item(name, args, *distinct, &agg_col)?);
-                    project_items.push(ProjectItem {
-                        expr: crate::plan::expr::Expr::Variable(agg_col.clone()),
-                        alias: item.alias.clone(),
-                        group_key: None,
-                    });
-                }
+            if let Expr::FunctionCall {
+                name,
+                args,
+                distinct,
+            } = &item.expr
+                && let Some(function) = AggregateFn::resolve(name)
+            {
+                let agg_col = item.alias.clone().unwrap_or_else(|| name.clone());
+                aggregates.push(aggregate_item(function, name, args, *distinct, &agg_col)?);
+                project_items.push(ProjectItem {
+                    expr: crate::plan::expr::Expr::Variable(agg_col),
+                    alias: item.alias.clone(),
+                    group_key: None,
+                });
             } else {
                 project_items.push(group_by_item(item, &mut group_by)?);
             }
@@ -4575,14 +4589,6 @@ fn is_aggregate_expr(expr: &Expr) -> bool {
     matches!(
         expr,
         Expr::FunctionCall { name, .. } if AggregateFn::resolve(name).is_some()
-    )
-}
-
-/// Whether an aggregate takes a percentile as its second argument.
-fn takes_percentile(name: &str) -> bool {
-    matches!(
-        AggregateFn::resolve(name),
-        Some(AggregateFn::PercentileCont | AggregateFn::PercentileDisc)
     )
 }
 
