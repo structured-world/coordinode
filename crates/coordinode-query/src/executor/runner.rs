@@ -9880,6 +9880,16 @@ fn read_label_members<R: RowRevision>(
     use core::ops::ControlFlow;
     let label = scan.label;
     let shard = ctx.shard_id;
+    let resumes = paging.is_some();
+    // The key a paged read resumes after, in the memory of the one before:
+    // only its reader asks for it.
+    let note_last = |last: &mut Option<Vec<u8>>, key: &[u8]| {
+        if resumes {
+            let last = last.get_or_insert_default();
+            last.clear();
+            last.extend_from_slice(key);
+        }
+    };
     let (mut after, limit) = match paging {
         Some((resume, limit)) => (
             resume.as_deref().and_then(|key| {
@@ -9960,7 +9970,7 @@ fn read_label_members<R: RowRevision>(
                     tally.bytes += bytes;
                     let _row = budget.reserve(bytes)?;
                     fold.row(key, value, R::of_paged(&paged), &env)?;
-                    last_key = Some(key.clone());
+                    note_last(&mut last_key, key);
                 }
                 // No plain record: a temporal node's versions, or a node
                 // deleted since its posting was read.
@@ -9971,7 +9981,7 @@ fn read_label_members<R: RowRevision>(
                         budget,
                         |key, value| {
                             tally.bytes += kv_bytes(key, value);
-                            last_key = Some(key.to_vec());
+                            note_last(&mut last_key, key);
                             fold.row(key, value, R::unknown(), &env)
                         },
                     )?;
