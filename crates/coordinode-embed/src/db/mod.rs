@@ -555,6 +555,8 @@ struct StatementRun<'r> {
     build_wait: Option<Duration>,
     /// What its text searches take their indexes for together.
     text_searches: Option<&'r Arc<planner::text_searches::SharedSearches>>,
+    /// The nodes it asks the record revisions of.
+    asked_revisions: Option<&'r Arc<planner::record_revisions::AskedRevisions>>,
     /// The causal bound the view must hold; `None` when there is none to
     /// check.
     causal_after_ts: Option<u64>,
@@ -638,6 +640,7 @@ pub struct StatementRest {
     fingerprint: u64,
     build_wait: Option<Duration>,
     text_searches: Option<Arc<planner::text_searches::SharedSearches>>,
+    asked_revisions: Option<Arc<planner::record_revisions::AskedRevisions>>,
     /// The call site the statement is recorded at; `None` when not recorded.
     recorded: Option<Option<SourceContext>>,
     session: QuerySession,
@@ -898,6 +901,8 @@ struct Statement<'q> {
     build_wait: Option<Duration>,
     /// What its text searches take their indexes for together.
     text_searches: Option<&'q Arc<planner::text_searches::SharedSearches>>,
+    /// The nodes it asks the record revisions of.
+    asked_revisions: Option<&'q Arc<planner::record_revisions::AskedRevisions>>,
     /// `plan` is already the plan that runs, its access path chosen.
     optimized: bool,
     /// Where the statement's optimized form is kept when it is a point
@@ -980,6 +985,7 @@ fn point_source(op: &planner::LogicalOp) -> Option<&planner::LogicalOp> {
             input,
             items,
             distinct: false,
+            ..
         } if items.iter().all(|item| plain(&item.expr)) => point_source(input),
         planner::LogicalOp::Limit {
             input,
@@ -1019,6 +1025,8 @@ struct CachedPlan {
     writes: coordinode_query::frontend::StatementWrites,
     /// What its text searches take their indexes for together.
     text_searches: Option<Arc<planner::text_searches::SharedSearches>>,
+    /// The nodes it asks the record revisions of.
+    asked_revisions: Option<Arc<planner::record_revisions::AskedRevisions>>,
     /// The optimized form, kept when the statement is a point read through
     /// a B-tree index; `None` for a statement that cannot become one.
     point: Option<PointSlot>,
@@ -1035,6 +1043,7 @@ impl From<coordinode_query::frontend::ParsedQuery> for CachedPlan {
             vector_build_wait: parsed.vector_build_wait,
             writes: parsed.writes,
             text_searches: parsed.text_searches,
+            asked_revisions: parsed.asked_revisions,
             point,
         }
     }
@@ -3925,6 +3934,7 @@ impl Database {
             fingerprint,
             build_wait,
             text_searches,
+            asked_revisions,
             recorded,
             session,
             goes_on,
@@ -3940,6 +3950,7 @@ impl Database {
                 fingerprint,
                 build_wait,
                 text_searches: text_searches.as_ref(),
+                asked_revisions: asked_revisions.as_ref(),
                 optimized: true,
                 point: None,
                 advised,
@@ -4468,6 +4479,7 @@ impl Database {
                 fingerprint: cached.fingerprint,
                 build_wait: cached.vector_build_wait,
                 text_searches: cached.text_searches.as_ref(),
+                asked_revisions: cached.asked_revisions.as_ref(),
                 optimized,
                 point: cached.point.as_ref().filter(|_| !optimized),
                 advised: None,
@@ -4520,6 +4532,7 @@ impl Database {
             fingerprint: fp,
             build_wait: hinted_build_wait,
             text_searches,
+            asked_revisions,
             optimized,
             point,
             mut advised,
@@ -4598,6 +4611,7 @@ impl Database {
             as_of,
             build_wait: hinted_build_wait,
             text_searches,
+            asked_revisions,
             causal_after_ts,
             reexecutable: std::cell::Cell::new(reexecutable),
             first_step,
@@ -4621,6 +4635,7 @@ impl Database {
             fingerprint: fp,
             build_wait: hinted_build_wait,
             text_searches: text_searches.cloned(),
+            asked_revisions: asked_revisions.cloned(),
             recorded: recorded.map(|source| source.cloned()),
             session: session.clone(),
             goes_on,
@@ -5380,6 +5395,7 @@ impl Database {
             text_searches: coordinode_query::executor::text_searches::TextSearches::over(
                 run.text_searches.cloned(),
             ),
+            asked_revisions: run.asked_revisions.cloned(),
             final_projection: 0,
             index_scopes: Default::default(),
             labels: Default::default(),

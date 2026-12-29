@@ -15,6 +15,7 @@ use std::time::Duration;
 use coordinode_client::schema::{self, ScalarType, SchemaMode, SchemaPackage};
 use coordinode_client::{
     ClientError, CommitOptions, CoordinodeClient, Expect, OperationOutcome, Reason, Value,
+    record_version,
 };
 
 #[tokio::main]
@@ -70,7 +71,8 @@ async fn main() -> Result<(), ClientError> {
     // it a store and keeps each reference before sending it.
     let issuer = client.enroll_issuer(*b"example-app-0001", None).await?;
 
-    // A conditional commit: only while the node is at the version read.
+    // A conditional commit: only while the node is at the version read. One
+    // query returns the value the change is built on and its version.
     let rows = client
         .execute_cypher(
             "CREATE (a:Account {email: 'owner@example.com', level: 1}) RETURN id(a) AS id",
@@ -80,11 +82,24 @@ async fn main() -> Result<(), ClientError> {
         unreachable!("CREATE ... RETURN id(a) returns an integer");
     };
     let node = u64::try_from(id).expect("node ids are not negative");
-    let version = client.node_version(node).await?.expect("the node exists");
+    let rows = client
+        .execute_cypher_with_params(
+            "MATCH (a:Account) WHERE id(a) = $id \
+             RETURN a.level AS level, recordVersion(a) AS version",
+            HashMap::from([("id".to_owned(), Value::Int(id))]),
+        )
+        .await?;
+    let version = record_version(&rows[0], "version")?.expect("a matched node is not null");
+    let Some(Value::Int(level)) = rows[0].get("level") else {
+        unreachable!("the account was created with a level");
+    };
     let mut tx = client.begin().await?;
     tx.execute_with_params(
-        "MATCH (a) WHERE id(a) = $id SET a.level = 2",
-        HashMap::from([("id".to_owned(), Value::Int(id))]),
+        "MATCH (a:Account) WHERE id(a) = $id SET a.level = $level",
+        HashMap::from([
+            ("id".to_owned(), Value::Int(id)),
+            ("level".to_owned(), Value::Int(level + 1)),
+        ]),
     )
     .await?;
     match tx

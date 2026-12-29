@@ -207,10 +207,11 @@ impl<'a> Uses<'a> {
                 base => self.expr(base)?,
             },
             Expr::Variable(var) => self.use_whole(var),
-            // The id and label columns stay in every row.
+            // The id and label columns stay in every row, and a revision is
+            // the record's, whatever is read of it.
             Expr::Call { name, args, .. }
                 if matches!(args.as_slice(), [Expr::Variable(_)])
-                    && ["id", "labels", "elementid"]
+                    && ["id", "labels", "elementid", "recordversion"]
                         .iter()
                         .any(|f| name.eq_ignore_ascii_case(f)) => {}
             Expr::Call { args, .. } | Expr::List(args) => {
@@ -296,10 +297,12 @@ impl<'a> Uses<'a> {
             Expr::CollectSubplan {
                 subplan,
                 projection: other,
+                ..
             }
             | Expr::PatternComprehension {
                 subplan,
                 map: other,
+                ..
             } => {
                 self.op(&subplan.root)?;
                 self.expr(other)?;

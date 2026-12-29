@@ -24,6 +24,82 @@ pub(crate) const STAMP_LEN: usize = 8;
 /// condition it names that state of the record, which ends at its next write.
 pub const UNKNOWN: u64 = 0;
 
+/// What a reader of records keeps of each one's revision: nothing (`()`), or
+/// the revision itself ([`Revision`]). A read generic over it is compiled
+/// once for each, so a reader that asks for no revision takes none, stores
+/// none and tests nothing per record.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` does not say what a reader keeps of a record's revision",
+    label = "not a revision slot",
+    note = "pass `()` for a reader that needs no revisions, `Revision` for one that does"
+)]
+pub trait KeepRevision: Copy {
+    /// A record's value as a page of a scan holds it, copied out of storage.
+    type Paged;
+
+    /// Keep what `revision` gives, asked only by a reader that keeps it.
+    fn keep(revision: impl FnOnce() -> u64) -> Self;
+
+    /// The copy of `value` a page holds, with what this keeps of its
+    /// revision.
+    fn page(self, value: &[u8]) -> Self::Paged;
+
+    /// The value in `paged`.
+    fn value(paged: &Self::Paged) -> &[u8];
+
+    /// What `paged` keeps of the value's revision.
+    fn of_paged(paged: &Self::Paged) -> Self;
+}
+
+impl KeepRevision for () {
+    type Paged = Vec<u8>;
+
+    #[inline]
+    fn keep(_: impl FnOnce() -> u64) -> Self {}
+
+    #[inline]
+    fn page(self, value: &[u8]) -> Vec<u8> {
+        value.to_vec()
+    }
+
+    #[inline]
+    fn value(paged: &Vec<u8>) -> &[u8] {
+        paged
+    }
+
+    #[inline]
+    fn of_paged(_: &Vec<u8>) -> Self {}
+}
+
+/// The revision a record was read with: the timestamp of the commit that
+/// wrote the value read, or [`UNKNOWN`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Revision(pub u64);
+
+impl KeepRevision for Revision {
+    type Paged = (Vec<u8>, Revision);
+
+    #[inline]
+    fn keep(revision: impl FnOnce() -> u64) -> Self {
+        Self(revision())
+    }
+
+    #[inline]
+    fn page(self, value: &[u8]) -> Self::Paged {
+        (value.to_vec(), self)
+    }
+
+    #[inline]
+    fn value(paged: &Self::Paged) -> &[u8] {
+        &paged.0
+    }
+
+    #[inline]
+    fn of_paged(paged: &Self::Paged) -> Self {
+        paged.1
+    }
+}
+
 /// Whether the value stored at `key` of `part` carries a stamp.
 #[inline]
 pub(crate) fn stamped(part: Partition, key: &[u8]) -> bool {
@@ -85,6 +161,26 @@ pub(crate) fn payload_of(value: &[u8]) -> lsm_tree::Result<&[u8]> {
         .ok_or(lsm_tree::Error::InvalidHeader(
             "a stored record is shorter than its revision stamp",
         ))
+}
+
+/// What `value`, stored at `key` of `part`, holds: its payload, in place, and
+/// its revision, [`UNKNOWN`] for a key whose values carry none.
+///
+/// # Errors
+///
+/// As [`payload_of`].
+#[inline]
+pub(crate) fn record_of<'v>(
+    part: Partition,
+    key: &[u8],
+    value: &'v [u8],
+) -> lsm_tree::Result<(&'v [u8], u64)> {
+    if !stamped(part, key) {
+        return Ok((value, UNKNOWN));
+    }
+    split(value).ok_or(lsm_tree::Error::InvalidHeader(
+        "a stored record is shorter than its revision stamp",
+    ))
 }
 
 /// The payload of `value` read at `key` of `part`, copied out of the tree's

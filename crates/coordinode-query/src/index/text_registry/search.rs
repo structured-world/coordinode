@@ -300,7 +300,7 @@ fn for_each_node_of(
             let mut versions = Vec::new();
             let prefix = LocalNodeStore.version_prefix(shard_id, id);
             let work = |units| meter.add(units);
-            LocalNodeStore::prefix_for_each_uncharged(txn, &prefix, work, |key, stored| {
+            LocalNodeStore::prefix_for_each_record(txn, &prefix, work, |key, stored, ()| {
                 memory.row((key.len() + stored.len()) as u64)?;
                 if let Some((_, _, from)) = decode_temporal_node_key(key) {
                     let record = memory.decode(stored, Some(&mut versions))?;
@@ -337,7 +337,7 @@ fn for_each_node(
     };
     let prefix = LocalNodeStore.shard_scan_prefix(shard_id);
     let work = |units| meter.add(units);
-    LocalNodeStore::prefix_for_each_uncharged(txn, &prefix, work, |key, stored| {
+    LocalNodeStore::prefix_for_each_record(txn, &prefix, work, |key, stored, ()| {
         memory.row((key.len() + stored.len()) as u64)?;
         grouper.push(memory, (key, stored), ReadMemory::decode, &mut visit)
     })?;

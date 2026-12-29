@@ -990,6 +990,12 @@ impl From<ExecutionError> for DatabaseError {
             },
             E::Arithmetic(EvalError::VectorDomain(e)) | E::VectorDomain(e) => Self::VectorDomain(e),
             E::Arithmetic(EvalError::Budget(stop)) => Self::Budget(stop),
+            // The two that are no arithmetic: a wrong argument, and what a
+            // conditioned write of the same record is refused with.
+            E::Arithmetic(e @ EvalError::NotANode(_)) => Self::Semantic(e.to_string()),
+            E::Arithmetic(EvalError::RevisionUnavailable) => Self::RevisionUnavailable {
+                partition: coordinode_storage::engine::partition::Partition::Node.name(),
+            },
             E::Arithmetic(eval) => Self::Arithmetic(eval),
             E::VectorRefused {
                 label,

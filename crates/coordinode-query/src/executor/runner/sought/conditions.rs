@@ -18,6 +18,7 @@ use super::{Asked, Values, variable_of};
 use crate::executor::columns::NodeColumns;
 use crate::executor::eval_neutral::eval_neutral_in;
 use crate::executor::members::Declared;
+use crate::executor::revisions::add_read_columns;
 use crate::executor::row::{
     Row, column_entry_bytes, column_lookup_bytes, key_entry_bytes, property, row_held_bytes,
 };
@@ -74,6 +75,7 @@ pub(super) fn condition(
     };
     let mut names = Vec::new();
     collect_expr_vars(expr, &mut names);
+    add_read_columns(expr, &mut names);
     names.sort_unstable();
     names.dedup();
     // A node named twice is read at the first place; one without a name is
@@ -204,6 +206,9 @@ impl Judge {
             match element {
                 Some(SoughtElement::Node { id, record, .. }) => {
                     let id = id.as_raw();
+                    // Without a revision: a filter that asks for one fails
+                    // here, and the statement judges the match itself.
+                    let record = (*record, ());
                     let node = node_row_from(variable, id, record, &[], &env, &mut charge)?;
                     bound.extend(node.into_iter().flatten());
                 }

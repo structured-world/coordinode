@@ -414,6 +414,9 @@ pub struct Deployment {
     /// The catalog work done, while a test asks for it.
     #[cfg(any(test, feature = "test-faults"))]
     pub(crate) catalog_trace: crate::engine::catalog_trace::CatalogTrace,
+    /// The reads of node records, counted for tests that bound them.
+    #[cfg(any(test, feature = "test-faults"))]
+    node_reads: crate::engine::node_reads::NodeReadCounts,
     /// Test hook: run once a `STORAGE COLUMNAR` row has landed in its tree.
     #[cfg(any(test, feature = "test-faults"))]
     on_columnar_row: parking_lot::Mutex<Option<Box<dyn FnMut() + Send>>>,
@@ -1888,6 +1891,8 @@ impl Deployment {
             on_table_dropped: parking_lot::Mutex::new(None),
             #[cfg(any(test, feature = "test-faults"))]
             catalog_trace: crate::engine::catalog_trace::CatalogTrace::default(),
+            #[cfg(any(test, feature = "test-faults"))]
+            node_reads: crate::engine::node_reads::NodeReadCounts::default(),
             #[cfg(any(test, feature = "test-faults"))]
             on_columnar_row: parking_lot::Mutex::new(None),
             #[cfg(any(test, feature = "test-faults"))]
@@ -3515,7 +3520,10 @@ impl StorageEngine {
     ) -> Option<&'a [u8]> {
         use crate::engine::installation::Located;
         #[cfg(any(test, feature = "test-faults"))]
-        self.catalog_trace.looked_up(part, key);
+        {
+            self.catalog_trace.looked_up(part, key);
+            self.node_reads.got(part);
+        }
         if part != Partition::Idx {
             return Some(key);
         }
@@ -3543,7 +3551,9 @@ impl StorageEngine {
             _ => coverage::user_prefix(part, tree, prefix, seqno),
         };
         #[cfg(any(test, feature = "test-faults"))]
-        let entries = self.catalog_trace.scanned(part, prefix, entries);
+        let entries = self
+            .node_reads
+            .scanned(part, self.catalog_trace.scanned(part, prefix, entries));
         Ok(entries)
     }
 
@@ -3566,7 +3576,7 @@ impl StorageEngine {
             Bound::Excluded(k) => Bound::Excluded(k),
             Bound::Unbounded => Bound::Included(coverage::USER_KEYSPACE_START),
         };
-        Ok(match part {
+        let entries = match part {
             Partition::Idx => {
                 let bindings = self.installations()?.current();
                 bindings.check_history(lo, hi, seqno)?;
@@ -3583,7 +3593,10 @@ impl StorageEngine {
                         .map(move |inner| crate::engine::StorageGuard::raw(part, inner)),
                 )
             }
-        })
+        };
+        #[cfg(any(test, feature = "test-faults"))]
+        let entries = self.node_reads.scanned(part, entries);
+        Ok(entries)
     }
 
     /// Point lookups of the logical `keys` of `part` at `seqno` through one
@@ -3599,6 +3612,8 @@ impl StorageEngine {
     ) -> StorageResult<Vec<Option<lsm_tree::UserValue>>> {
         use crate::engine::installation::Located;
         let tree = self.tree(part)?;
+        #[cfg(any(test, feature = "test-faults"))]
+        self.node_reads.got_batch(part, keys.len());
         if part != Partition::Idx {
             return Ok(tree.multi_get(keys.iter().copied(), seqno)?);
         }
@@ -8202,11 +8217,8 @@ impl StorageEngine {
                 continue;
             };
             // A view of the payload inside the tree's buffer: no copy.
-            let v = if crate::engine::revision::stamped(part, keys[slot]) {
-                crate::engine::revision::payload_of(&stored).map_err(StorageError::from)?
-            } else {
-                &stored
-            };
+            let (v, revision) = crate::engine::revision::record_of(part, keys[slot], &stored)
+                .map_err(StorageError::from)?;
             self.access_tracker.record(id, keys[slot]);
             match (&self.tiered_cache, tickets.get(n)) {
                 (Some(cache), Some(ticket)) => {
@@ -8215,7 +8227,7 @@ impl StorageEngine {
                     cache.fill(id, keys[slot], &bytes, weight, *ticket);
                     each(slot, Some(StoredValue::Cached(&bytes)))?;
                 }
-                _ => each(slot, Some(StoredValue::Tree(v)))?,
+                _ => each(slot, Some(StoredValue::Tree(v, revision)))?,
             }
         }
         Ok(())
@@ -10105,6 +10117,13 @@ impl Deployment {
         self.catalog_trace.take()
     }
 
+    /// How often this engine has read node records so far, and how many. For
+    /// tests that bound what a statement reads.
+    #[cfg(any(test, feature = "test-faults"))]
+    pub fn node_reads(&self) -> crate::engine::node_reads::NodeReads {
+        self.node_reads.so_far()
+    }
+
     /// Run `hook` once a transaction whose drop of a table committed has
     /// removed the table's tree, before it lets the set of trees go. For
     /// tests of what a capture sees of a drop under way.
@@ -11532,6 +11551,27 @@ impl StorageEngine {
         key: &[u8],
         inspect: impl FnOnce(Option<&[u8]>) -> R,
     ) -> StorageResult<R> {
+        self.with_snapshot_record(snapshot, part, key, |record| {
+            inspect(record.map(|(payload, _)| payload))
+        })
+    }
+
+    /// [`Self::with_snapshot_value`] handing `inspect` the value's revision
+    /// beside it, from the bytes this one read found: the timestamp of the
+    /// commit that wrote it, or [`crate::engine::revision::UNKNOWN`] for a
+    /// record that names none.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::with_snapshot_value`].
+    #[inline]
+    pub fn with_snapshot_record<R>(
+        &self,
+        snapshot: &lsm_tree::SeqNo,
+        part: Partition,
+        key: &[u8],
+        inspect: impl FnOnce(Option<(&[u8], u64)>) -> R,
+    ) -> StorageResult<R> {
         self.check_snapshot_retained(part, *snapshot)?;
         self.check_history_of(part, key, *snapshot)?;
         let mut buf = Vec::new();
@@ -11539,14 +11579,11 @@ impl StorageEngine {
             return Ok(inspect(None));
         };
         let value = self.tree(part)?.get(stored, *snapshot)?;
-        let payload = match &value {
-            Some(stored) if crate::engine::revision::stamped(part, key) => {
-                Some(crate::engine::revision::payload_of(stored)?)
-            }
-            Some(stored) => Some(&stored[..]),
+        let record = match &value {
+            Some(stored) => Some(crate::engine::revision::record_of(part, key, stored)?),
             None => None,
         };
-        Ok(inspect(payload))
+        Ok(inspect(record))
     }
 
     /// Refuse a read of the index generation `key` belongs to at a snapshot
@@ -11647,12 +11684,9 @@ impl StorageEngine {
                 continue;
             };
             // A view of the payload inside the tree's buffer: no copy.
-            let payload = if crate::engine::revision::stamped(part, key) {
-                crate::engine::revision::payload_of(stored).map_err(StorageError::from)?
-            } else {
-                stored
-            };
-            each(slot, Some(StoredValue::Tree(payload)))?;
+            let (payload, revision) = crate::engine::revision::record_of(part, key, stored)
+                .map_err(StorageError::from)?;
+            each(slot, Some(StoredValue::Tree(payload, revision)))?;
         }
         Ok(())
     }
@@ -12689,10 +12723,11 @@ pub(crate) fn reserve_slots(
 /// Neither is the reader's memory; what the reader keeps, it copies.
 #[derive(Debug, Clone, Copy)]
 pub enum StoredValue<'a> {
-    /// Held by the tiered cache.
+    /// Held by the tiered cache, which keeps no revision.
     Cached(&'a bytes::Bytes),
-    /// A view into the block the tree read it from.
-    Tree(&'a [u8]),
+    /// A view into the block the tree read it from, and the revision stored
+    /// with it ([`crate::engine::revision::UNKNOWN`] when it names none).
+    Tree(&'a [u8], u64),
 }
 
 impl<'a> StoredValue<'a> {
@@ -12700,7 +12735,16 @@ impl<'a> StoredValue<'a> {
     pub fn as_bytes(self) -> &'a [u8] {
         match self {
             Self::Cached(bytes) => bytes,
-            Self::Tree(value) => value,
+            Self::Tree(value, _) => value,
+        }
+    }
+
+    /// The timestamp of the commit that wrote the value, or
+    /// [`crate::engine::revision::UNKNOWN`] when what holds it does not say.
+    pub fn revision(self) -> u64 {
+        match self {
+            Self::Cached(_) => crate::engine::revision::UNKNOWN,
+            Self::Tree(_, revision) => revision,
         }
     }
 
@@ -12709,7 +12753,7 @@ impl<'a> StoredValue<'a> {
     pub fn to_bytes(self) -> bytes::Bytes {
         match self {
             Self::Cached(bytes) => bytes.clone(),
-            Self::Tree(value) => bytes::Bytes::copy_from_slice(value),
+            Self::Tree(value, _) => bytes::Bytes::copy_from_slice(value),
         }
     }
 }

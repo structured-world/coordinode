@@ -34,6 +34,63 @@ fn round_trip_scalars() {
     }
 }
 
+/// The row of one column `version` holding `value`.
+fn versioned(value: Value) -> Row {
+    Row::from([("version".to_owned(), value)])
+}
+
+/// Every bit of a version survives from the wire to the number a condition on
+/// it sends, one past `i64::MAX` too: decoded as the answer's column is, never
+/// through a signed integer.
+#[test]
+fn a_version_keeps_all_its_bits() {
+    for version in [1, 0x0102_0304_0506_0708, 1 << 63 | 1, u64::MAX] {
+        let answered = from_proto(PropertyValue {
+            value: Some(property_value::Value::BytesValue(
+                version.to_be_bytes().to_vec(),
+            )),
+        })
+        .expect("a well-formed value");
+        let read = record_version(&versioned(answered), "version").expect("a version");
+        assert_eq!(read, Some(version));
+    }
+}
+
+/// A null node has no version, which is not the same as asking for a column
+/// the query did not return.
+#[test]
+fn a_null_version_is_not_a_missing_column() {
+    let row = versioned(Value::Null);
+    assert_eq!(record_version(&row, "version").expect("null"), None);
+    let missing = record_version(&row, "verson").expect_err("no such column");
+    assert!(
+        matches!(&missing, ClientError::InvalidArgument(m) if m.contains("verson")),
+        "{missing}"
+    );
+}
+
+/// Nothing but a version becomes one: a zero, which no write has, a BINARY
+/// value of another length and a number are refused, so none of them can
+/// stand for a condition.
+#[test]
+fn what_is_no_version_is_refused() {
+    for value in [
+        Value::Bytes(vec![0; 8]),
+        Value::Bytes(Vec::new()),
+        Value::Bytes(vec![1; 7]),
+        Value::Bytes(vec![1; 9]),
+        Value::Int(1),
+        Value::String("00000001".to_owned()),
+        Value::List(vec![Value::Bytes(vec![1; 8])]),
+    ] {
+        let refused = record_version(&versioned(value.clone()), "version").expect_err("no version");
+        assert!(
+            matches!(&refused, ClientError::InvalidArgument(m) if m.contains("version")),
+            "{value:?}: {refused}"
+        );
+    }
+}
+
 /// A document holding nested binary, `u64::MAX` and an ordered array.
 fn document() -> rmpv::Value {
     rmpv::Value::Map(vec![

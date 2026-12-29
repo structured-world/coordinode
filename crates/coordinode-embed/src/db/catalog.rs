@@ -482,6 +482,7 @@ impl Database {
                 fingerprint,
                 build_wait: None,
                 text_searches: None,
+                asked_revisions: None,
                 optimized: false,
                 point: None,
                 advised: None,

@@ -318,7 +318,7 @@ fn vector_problem(
 /// metadata (`endpoint-id`, `used-bytes`, `hard-limit-bytes`).
 ///
 /// Remaining variants keep their pre-existing categorisation:
-/// Parse/Semantic → `invalid_argument`; Plan/Execution/Storage(other)/Other
+/// Parse/Semantic/Plan → `invalid_argument`; Execution/Storage(other)/Other
 /// → `internal`.
 /// Translate a database failure into the status a client sees.
 ///
@@ -391,6 +391,12 @@ pub(crate) fn db_error_to_status(err: DatabaseError) -> Status {
                 // Taken by the arm above too.
                 EvalError::Budget(stop) => {
                     return db_error_to_status(DatabaseError::Budget(*stop));
+                }
+                EvalError::NotANode(_) => (Reason::QuerySemantics, Vec::new()),
+                EvalError::RevisionUnavailable => {
+                    return db_error_to_status(DatabaseError::RevisionUnavailable {
+                        partition: "node",
+                    });
                 }
             };
             return status_with_reason(Code::InvalidArgument, eval.to_string(), reason, metadata);

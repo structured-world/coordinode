@@ -7,10 +7,12 @@
 //! executor runs the subplan directly instead of re-parsing a dialect clause.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use coordinode_core::graph::types::Value;
 
 use crate::planner::logical::LogicalPlan;
+use crate::planner::record_revisions::AskedRevisions;
 
 /// Binary operator over two expressions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,12 +163,18 @@ pub enum Expr {
     CollectSubplan {
         subplan: Box<LogicalPlan>,
         projection: Box<Expr>,
+        /// The nodes the subplan's rows have to bring the record revisions
+        /// of, for `projection`; `None` for none, which it is built with
+        /// ([`asked_revisions`](crate::planner::record_revisions::asked_revisions)).
+        asked_revisions: Option<Arc<AskedRevisions>>,
     },
     /// Pattern comprehension: collect `map` over each row of a correlated
     /// subplan (the pattern + its filter lowered into the subplan).
     PatternComprehension {
         subplan: Box<LogicalPlan>,
         map: Box<Expr>,
+        /// As [`Expr::CollectSubplan`] has it, for `map`.
+        asked_revisions: Option<Arc<AskedRevisions>>,
     },
     /// Star expression (`count(*)` / `RETURN *`).
     Star,
@@ -272,10 +280,12 @@ impl Expr {
             Expr::CollectSubplan {
                 subplan,
                 projection: other,
+                ..
             }
             | Expr::PatternComprehension {
                 subplan,
                 map: other,
+                ..
             } => {
                 f(ExprChild::Plan(subplan));
                 f(ExprChild::Expr(other));

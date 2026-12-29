@@ -99,6 +99,7 @@ fn read_user_age(
                 group_key: None,
             }],
             distinct: false,
+            asked_revisions: None,
         },
     };
     let mut ctx = super::helpers::make_ctx_legacy(engine, interner, allocator);

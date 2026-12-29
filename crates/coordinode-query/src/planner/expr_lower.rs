@@ -151,6 +151,7 @@ pub fn lower_expr(e: &CExpr) -> Result<PExpr, PlanError> {
         CExpr::CollectSubquery { match_clause, expr } => PExpr::CollectSubplan {
             subplan: Box::new(plan_match_clause((**match_clause).clone())?),
             projection: lower_boxed(expr)?,
+            asked_revisions: None,
         },
         CExpr::PatternComprehension {
             pattern,
@@ -162,6 +163,7 @@ pub fn lower_expr(e: &CExpr) -> Result<PExpr, PlanError> {
                 where_clause.as_deref().cloned(),
             )?),
             map: lower_boxed(map)?,
+            asked_revisions: None,
         },
     })
 }

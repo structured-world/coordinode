@@ -233,14 +233,25 @@ tokens explicitly.
 ### Conditional commits
 
 A commit can hold to node versions read earlier, so a change built on a read
-does not overwrite a write that landed in between:
+does not overwrite a write that landed in between. One query returns the
+values and, with [`recordVersion`](../cypher/functions.md#record-version), the
+version they were written at:
 
 ```rust
-use coordinode_client::{CommitOptions, Expect, Reason};
+use coordinode_client::{CommitOptions, Expect, Reason, record_version};
 
-let version = client.node_version(node_id).await?.expect("the node exists");
+let rows = client
+    .execute_cypher_with_params(
+        "MATCH (a:Account {email: $email}) \
+         RETURN id(a) AS id, a.level AS level, recordVersion(a) AS version",
+        by_email,
+    )
+    .await?;
+let row = rows.first().expect("the account exists");
+let version = record_version(row, "version")?.expect("a matched node is not null");
+// ... take `node_id` and compute the new level from the same row ...
 let mut tx = client.begin().await?;
-tx.execute_with_params("MATCH (a) WHERE id(a) = $id SET a.level = 2", params).await?;
+tx.execute_with_params("MATCH (a) WHERE id(a) = $id SET a.level = $level", params).await?;
 match tx
     .commit(CommitOptions {
         expect: vec![Expect::version(node_id, version)],
@@ -256,6 +267,12 @@ match tx
     Err(e) => return Err(e.into()),
 }
 ```
+
+`record_version` answers `None` for a null node and refuses a missing column or
+a value that is no version, so none of them becomes a condition by accident.
+A query of several nodes returns a version for each, under its own column.
+`node_version(node_id)` asks for the version alone, for a node whose values
+came from elsewhere.
 
 `Expect::absent(node_id)` commits only while the node does not exist.
 `CommitOptions::overlap_wait` lets a commit wait for commits already being

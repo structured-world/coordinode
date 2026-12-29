@@ -158,6 +158,19 @@ pub enum EvalError {
     /// The statement's budget does not cover a comparison of documents.
     #[error(transparent)]
     Budget(#[from] coordinode_core::budget::BudgetStop),
+
+    /// The named function takes a node, and was given something else: a node
+    /// id, a map shaped like a node, a relationship. NULL would pass for a
+    /// node that was not found.
+    #[error("{0}() takes a node")]
+    NotANode(&'static str),
+
+    /// The revision of a node whose value no known commit wrote: the
+    /// statement's own transaction did, or the store did not keep which.
+    /// Another revision in its place would condition a later write on a
+    /// value the caller never saw.
+    #[error("the node's value has no committed revision that is known")]
+    RevisionUnavailable,
 }
 
 /// `None` from a `checked_*` integer operation means the exact result does not
@@ -524,6 +537,9 @@ fn eval_scalar_function(
         // id(n) → raw NodeId u64 (deprecated; prefer elementId).
         // Kept for Neo4j v4 driver compatibility.
         ScalarFn::Id => bound_node_id(first_arg_var, row).map_or(Value::Null, Value::Int),
+        ScalarFn::RecordVersion => {
+            super::revisions::record_version(first_arg_var, args.first(), row)?
+        }
         ScalarFn::Labels => Value::Array(labels(first_arg_var, row)),
         // startNode(r) / endNode(r) → the relationship's source / target node
         // id, matching how `id()` surfaces nodes as integers in this model.

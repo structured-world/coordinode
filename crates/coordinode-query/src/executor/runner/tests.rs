@@ -771,6 +771,7 @@ fn make_ctx<'a>(
         label_schema_cache: std::collections::HashMap::new(),
         member_cache: Default::default(),
         text_searches: Default::default(),
+        asked_revisions: None,
         final_projection: 0,
         index_scopes: Default::default(),
         labels: Default::default(),
@@ -868,6 +869,7 @@ fn node_scan_all() {
                 group_key: None,
             }],
             distinct: false,
+            asked_revisions: None,
         },
     };
 
@@ -897,6 +899,7 @@ fn node_scan_by_label() {
                 group_key: None,
             }],
             distinct: false,
+            asked_revisions: None,
         },
     };
 
@@ -929,6 +932,7 @@ fn node_scan_with_property_filter() {
                 group_key: None,
             }],
             distinct: false,
+            asked_revisions: None,
         },
     };
 
@@ -985,6 +989,7 @@ fn traverse_outgoing() {
                 group_key: None,
             }],
             distinct: false,
+            asked_revisions: None,
         },
     };
 
@@ -1034,6 +1039,7 @@ fn filter_by_age() {
                 group_key: None,
             }],
             distinct: false,
+            asked_revisions: None,
         },
     };
 
@@ -1075,6 +1081,7 @@ fn aggregate_count() {
                 group_key: None,
             }],
             distinct: false,
+            asked_revisions: None,
         },
     };
 
@@ -1138,6 +1145,7 @@ fn aggregate_sum_avg() {
                 },
             ],
             distinct: false,
+            asked_revisions: None,
         },
     };
 
@@ -1472,6 +1480,7 @@ fn sort_and_limit() {
                         },
                     ],
                     distinct: false,
+                    asked_revisions: None,
                 }),
                 items: vec![crate::plan::SortItem {
                     expr: nx(Expr::Variable("age".into())),
@@ -1516,6 +1525,7 @@ fn empty_scan() {
                 group_key: None,
             }],
             distinct: false,
+            asked_revisions: None,
         },
     };
 
@@ -1599,6 +1609,7 @@ fn create_and_return() {
                 group_key: None,
             }],
             distinct: false,
+            asked_revisions: None,
         },
     };
 
@@ -2368,6 +2379,7 @@ fn adaptive_parallel_on_super_node() {
                 group_key: None,
             }],
             distinct: false,
+            asked_revisions: None,
         },
     };
 
@@ -2731,6 +2743,7 @@ fn as_of_timestamp_sets_snapshot() {
                 group_key: None,
             }],
             distinct: false,
+            asked_revisions: None,
         },
     };
 
@@ -2786,6 +2799,7 @@ fn as_of_timestamp_rejects_expired() {
                 group_key: None,
             }],
             distinct: false,
+            asked_revisions: None,
         },
     };
 
@@ -2846,6 +2860,7 @@ fn as_of_timestamp_string_is_parsed_as_rfc3339() {
                 group_key: None,
             }],
             distinct: false,
+            asked_revisions: None,
         },
     };
 
@@ -2872,6 +2887,7 @@ fn users_as_of(ts: Value) -> LogicalPlan {
                 group_key: None,
             }],
             distinct: false,
+            asked_revisions: None,
         },
     }
 }
@@ -2970,6 +2986,7 @@ fn no_timestamp_leaves_snapshot_none() {
                 group_key: None,
             }],
             distinct: false,
+            asked_revisions: None,
         },
     };
 
@@ -4042,6 +4059,7 @@ fn aggregate_pipeline_with_then_group_by() {
                     group_key: None,
                 }],
                 distinct: false,
+                asked_revisions: None,
             }),
             items: vec![ProjectItem {
                 expr: nx(Expr::Variable("cnt".into())),
@@ -4049,6 +4067,7 @@ fn aggregate_pipeline_with_then_group_by() {
                 group_key: None,
             }],
             distinct: false,
+            asked_revisions: None,
         },
     };
 
@@ -4525,7 +4544,7 @@ fn a_scan_of_bound_nodes_pays_for_one_list() {
             starts: (1..=NODES as i64 + 1).map(|id| (id, far.clone())).collect(),
         }];
         ctx.budget = Arc::new(QueryBudget::new(64 << 20));
-        let rows = scan_bound_nodes(&variable, &labels, &[], &mut ctx)
+        let rows = scan_bound_nodes::<()>(&variable, &labels, &[], &mut ctx)
             .expect("scan")
             .expect("bound");
         assert_eq!(rows.len(), NODES as usize);
@@ -4549,7 +4568,7 @@ fn a_scan_of_bound_nodes_pays_for_one_list() {
         assert!(spare < list_bytes::<Row>(rows.len()));
         ctx.bound_scans[0].starts = (1..=NODES as i64 + 1).map(|id| (id, far.clone())).collect();
         ctx.budget = Arc::new(QueryBudget::new(held + spare));
-        let again = scan_bound_nodes(&variable, &labels, &[], &mut ctx).expect("fits");
+        let again = scan_bound_nodes::<()>(&variable, &labels, &[], &mut ctx).expect("fits");
         assert_eq!(again, Some(rows));
     }
 }

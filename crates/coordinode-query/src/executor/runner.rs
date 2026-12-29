@@ -34,13 +34,14 @@ use coordinode_storage::engine::core::StorageEngine;
 // crate are the partition-parameterised transaction primitives below (which
 // take it by argument) and test fixtures. Production execution goes through the
 // typed Layer-4 stores. See the crate-level `#![deny(clippy::disallowed_types)]`.
-use coordinode_storage::engine::StorageSnapshot;
 #[allow(clippy::disallowed_types)]
 use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::transaction::Transaction;
+use coordinode_storage::engine::{KeepRevision, Revision, StorageSnapshot};
 
 use super::eval::{EvalError, eval_binary_op, eval_unary_op, is_truthy};
 use super::eval_neutral::{eval_neutral, eval_neutral_in};
+use super::revisions::RowRevision;
 use super::row::Row;
 use crate::index::vector_registry::{CommittedVectors, GainedNode};
 use crate::index::{IndexDelta, IndexState, OnlineDuringBuild};
@@ -49,6 +50,7 @@ use crate::plan::{Direction, LengthBound};
 use crate::planner::logical::{
     AggregateItem, LogicalOp, LogicalPlan, computed_key_column, is_computed_key,
 };
+use crate::planner::record_revisions::AskedRevisions;
 use crate::planner::repeats::{PassedOn, RepeatGuard};
 use repeats::{crossed_before, crossed_the_pair, drop_passed_on, take_passed_on};
 
@@ -1903,6 +1905,11 @@ pub struct ExecutionContext<'a> {
 
     /// The statement's text searches, answered together. Set per statement.
     pub text_searches: super::text_searches::TextSearches,
+
+    /// The nodes whose record revisions the part of the plan being run asks
+    /// for; `None` for a part that asks for none, whose reads bring none.
+    /// Set per statement, for the operators above its first projections.
+    pub asked_revisions: Option<Arc<AskedRevisions>>,
 
     /// Where in the plan the projection the statement answers with stands,
     /// zero when it answers with none: that projection keeps no origin
@@ -4646,18 +4653,38 @@ impl<'a> ExecutionContext<'a> {
         shard_id: u16,
         node_id: NodeId,
     ) -> Result<Option<NodeRecord>, ExecutionError> {
+        let read = self.read_node_record(shard_id, node_id)?;
+        Ok(read.map(|(record, ())| record))
+    }
+
+    /// [`Self::mvcc_get_node`] with what `R` keeps of the record's revision.
+    fn read_node_record<R: KeepRevision>(
+        &mut self,
+        shard_id: u16,
+        node_id: NodeId,
+    ) -> Result<Option<(NodeRecord, R)>, ExecutionError> {
         // Layer-4 LocalNodeStore owns key encoding + node-delta RYOW and does
         // the OCC-tracked read; the query layer keeps the decode +
         // its diagnostic error contract (node id in the message).
-        use coordinode_modality::{LocalNodeStore, NodeStore as _};
+        use coordinode_modality::LocalNodeStore;
         self.sync_txn_state();
-        let Some(bytes) = LocalNodeStore.get_raw_tracked(&mut self.txn, shard_id, node_id)? else {
+        let read = LocalNodeStore::get_raw_record(&mut self.txn, shard_id, node_id)?;
+        let Some((bytes, revision)) = read else {
             return Ok(None);
         };
         let record = NodeRecord::from_msgpack(&bytes).map_err(|e| {
             ExecutionError::Serialization(format!("node {} deserialization: {e}", node_id.as_raw()))
         })?;
-        Ok(Some(record))
+        Ok(Some((record, revision)))
+    }
+
+    /// Whether the statement asks for the revision of the node `variable`
+    /// binds. Asked once by an operator, which then reads either with
+    /// revisions or without, never by its rows.
+    fn asks_revision(&self, variable: &str) -> bool {
+        self.asked_revisions
+            .as_ref()
+            .is_some_and(|asked| asked.of(variable))
     }
 
     /// Stage the planner-statistics counter deltas for a node row created
@@ -6227,6 +6254,7 @@ pub(crate) fn varlen_target_dedup(root: &LogicalOp) -> Option<TargetDedup> {
                 input,
                 items,
                 distinct,
+                ..
             } => {
                 let whole = |expr: &Expr| match expr {
                     Expr::Star | Expr::Variable(_) => true,
@@ -6699,6 +6727,9 @@ fn run_plan(
         if ctx.member_cache.made_origins() {
             rows.iter_mut().for_each(super::members::drop_origins);
         }
+        if ctx.asked_revisions.is_some() {
+            rows.iter_mut().for_each(super::revisions::drop_columns);
+        }
         rows
     })
 }
@@ -6983,15 +7014,42 @@ fn first_unaccounted_operator(op: &LogicalOp) -> Option<&'static str> {
 }
 
 /// Run `write`, the part of an operator that may write nodes: the text
-/// searches inside it and after it read what it wrote.
-fn while_writing<T>(
+/// searches inside it and after it read what it wrote, and a node it wrote
+/// has no revision in the rows it gives.
+fn while_writing(
     ctx: &mut ExecutionContext<'_>,
-    write: impl FnOnce(&mut ExecutionContext<'_>) -> Result<T, ExecutionError>,
-) -> Result<T, ExecutionError> {
+    write: impl FnOnce(&mut ExecutionContext<'_>) -> Result<Vec<Row>, ExecutionError>,
+) -> Result<Vec<Row>, ExecutionError> {
     let enclosing = ctx.text_searches.begin_write();
     let written = write(ctx);
     ctx.text_searches.end_write(enclosing);
-    written
+    forget_written_revisions(written?, ctx)
+}
+
+/// `rows` after an operator that may have written the nodes they bind: a
+/// statement that asks for revisions gets none for what it wrote itself.
+fn forget_written_revisions(
+    mut rows: Vec<Row>,
+    ctx: &ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    if let Some(asked) = &ctx.asked_revisions {
+        super::revisions::forget_written(&mut rows, asked, ctx)?;
+    }
+    Ok(rows)
+}
+
+/// Run one part of the plan, whose nodes are to bring the revisions `asked`
+/// names, or none. The demand of the part around it comes back afterwards,
+/// whether the run finished or was refused.
+fn with_revisions_of<T>(
+    asked: &Option<Arc<AskedRevisions>>,
+    ctx: &mut ExecutionContext<'_>,
+    run: impl FnOnce(&mut ExecutionContext<'_>) -> T,
+) -> T {
+    let around = core::mem::replace(&mut ctx.asked_revisions, asked.clone());
+    let ran = run(ctx);
+    ctx.asked_revisions = around;
+    ran
 }
 
 /// Execute a single logical operator recursively.
@@ -7116,14 +7174,13 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             query_string,
             language,
         } => {
-            let rows = execute_text_index_scan(
-                label,
-                property,
-                binding,
-                query_string,
-                language.as_deref(),
-                ctx,
-            )?;
+            let scan = if ctx.asks_revision(binding) {
+                execute_text_index_scan::<Revision>
+            } else {
+                execute_text_index_scan::<()>
+            };
+            let language = language.as_deref();
+            let rows = scan(label, property, binding, query_string, language, ctx)?;
             charge_returned(ctx, 0, rows)
         }
 
@@ -7196,8 +7253,9 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             input,
             items,
             distinct,
+            asked_revisions,
         } => {
-            let rows = execute_op(input, ctx)?;
+            let rows = with_revisions_of(asked_revisions, ctx, |ctx| execute_op(input, ctx))?;
             if ctx.txn.reads_for_update() {
                 protect_yielded_nodes(input, &rows, ctx);
             }
@@ -7206,7 +7264,12 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             // The projection a statement answers with keeps values only: an
             // origin is for a comparison further on.
             let keeps_origins = ctx.final_projection != core::ptr::from_ref(op) as usize;
-            let mut result = project_rows(rows, items, keeps_origins, ctx)?;
+            let mut result = project_rows(
+                rows,
+                (items, asked_revisions.as_deref()),
+                keeps_origins,
+                ctx,
+            )?;
             if *distinct {
                 drop_repeated(&mut result, ctx)?;
             }
@@ -7387,7 +7450,11 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             variable,
         } => {
             let rows = execute_op(input, ctx)?;
-            execute_unwind(&rows, expr, variable, &ctx.budget)
+            let mut unwound = execute_unwind(&rows, expr, variable, &ctx.budget)?;
+            if ctx.asks_revision(variable) {
+                super::revisions::bind_values(&mut unwound, variable, ctx)?;
+            }
+            Ok(unwound)
         }
 
         LogicalOp::LeftOuterJoin { left, right } => {
@@ -7691,21 +7758,35 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             // adds the loop variable on top of the current row.
             // The enclosing scope comes back however the loop ended.
             let enclosing = ctx.foreach_scope.take();
-            let ran = run_foreach(&input_rows, variable, list, body, ctx);
+            let ran = if ctx.asks_revision(variable) {
+                run_foreach::<true>(&input_rows, variable, list, body, ctx)
+            } else {
+                run_foreach::<false>(&input_rows, variable, list, body, ctx)
+            };
             ctx.foreach_scope = enclosing;
-            ran.map(|()| input_rows)
+            ran?;
+            forget_written_revisions(input_rows, ctx)
         }
 
         LogicalOp::CallSubquery {
             input,
             body,
             optional,
+            asked_revisions,
         } => {
             let input_rows = execute_op(input, ctx)?;
             let enclosing = ctx.foreach_scope.take();
-            let called = call_per_row(&input_rows, body, *optional, ctx);
+            let outer = ctx.asked_revisions.clone();
+            let called = with_revisions_of(asked_revisions, ctx, |ctx| match outer {
+                None => call_per_row(&input_rows, body, *optional, |_, _| {}, ctx),
+                Some(asked) => {
+                    let shadow =
+                        |row: &mut Row, sub: &Row| super::revisions::shadow(row, sub, &asked);
+                    call_per_row(&input_rows, body, *optional, shadow, ctx)
+                }
+            });
             ctx.foreach_scope = enclosing;
-            called
+            forget_written_revisions(called?, ctx)
         }
 
         LogicalOp::CreateNode {
@@ -8306,7 +8387,7 @@ fn execute_from_bound(
 /// their ids as the statement sees them now; `None` when no row binds them,
 /// or they are kept where an id does not lead: in a COLUMNAR table, in the
 /// retained history, or in the pages of a cursor.
-fn scan_bound_nodes(
+fn scan_bound_nodes<R: RowRevision>(
     variable: &str,
     labels: &[String],
     property_filters: &[(String, crate::plan::expr::Expr)],
@@ -8339,7 +8420,7 @@ fn scan_bound_nodes(
     let starts = core::mem::take(&mut ctx.bound_scans[at].starts);
     for (id, reached) in &starts {
         work.add(1)?;
-        let found = node_row_by_id(
+        let found = node_row_by_id::<R>(
             variable,
             &ids,
             *id,
@@ -8764,8 +8845,10 @@ impl VectorRanking<'_> {
 }
 
 /// Run `body` for each element of `list`, evaluated per input row, with that
-/// row and the element bound to `variable` as its scope.
-fn run_foreach(
+/// row and the element bound to `variable` as its scope. `ASKED` when the
+/// statement asks for the revision of a node of that name, which the element
+/// is not.
+fn run_foreach<const ASKED: bool>(
     input_rows: &[Row],
     variable: &str,
     list: &crate::plan::expr::Expr,
@@ -8785,6 +8868,9 @@ fn run_foreach(
         };
         for elem in elems {
             let mut scoped = row.clone();
+            if ASKED {
+                super::revisions::bind_value(&mut scoped, variable);
+            }
             scoped.insert(variable.to_owned(), elem);
             ctx.foreach_scope = Some(scoped);
             ctx.budget.work(1)?;
@@ -8800,11 +8886,13 @@ fn run_foreach(
 
 /// Run a subquery's `body` once per input row and join what it yields to the
 /// row. An `optional` call yielding nothing keeps the row: the subquery's
-/// columns read as NULL, being absent.
+/// columns read as NULL, being absent. `shadow` prepares the copy of the outer
+/// row for the names the subquery's row binds again.
 fn call_per_row(
     input_rows: &[Row],
     body: &LogicalOp,
     optional: bool,
+    shadow: impl Fn(&mut Row, &Row),
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
     let mut result = Vec::new();
@@ -8823,6 +8911,7 @@ fn call_per_row(
                 }
                 for sub_row in sub_rows {
                     let mut merged = row.clone();
+                    shadow(&mut merged, &sub_row);
                     merged.extend(sub_row);
                     keep_joined(ctx, merged, &mut result)?;
                 }
@@ -8926,12 +9015,38 @@ impl ProjectedName {
     }
 }
 
-/// Project every row onto `items`. `keeps_origins` when a later stage may
-/// still compare what it is given.
+/// Project every row onto `items`, whose nodes bring the revisions `below`
+/// names. `keeps_origins` when a later stage may still compare what it is
+/// given.
 fn project_rows(
     rows: Vec<Row>,
-    items: &[crate::planner::logical::ProjectItem],
+    (items, below): (
+        &[crate::planner::logical::ProjectItem],
+        Option<&AskedRevisions>,
+    ),
     keeps_origins: bool,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    let names: Vec<ProjectedName> = items.iter().map(ProjectedName::of).collect();
+    let above = ctx.asked_revisions.clone();
+    if below.is_none() && above.is_none() {
+        return project_each(rows, (items, &names), keeps_origins, |_, _| {}, ctx);
+    }
+    let given = items.iter().zip(&names).map(|(item, name)| {
+        let whole_row = item.expr == crate::plan::expr::Expr::Star;
+        (!whole_row).then(|| (name.column.as_str(), carried_variable(&item.expr)))
+    });
+    let revisions = super::revisions::ProjectedRevisions::of(given, below, above.as_deref());
+    let carry = |row: &Row, out: &mut Row| revisions.carry(row, out);
+    project_each(rows, (items, &names), keeps_origins, carry, ctx)
+}
+
+/// Project every row onto `items`, named `names`, and `finish` what it became.
+fn project_each(
+    rows: Vec<Row>,
+    (items, names): (&[crate::planner::logical::ProjectItem], &[ProjectedName]),
+    keeps_origins: bool,
+    finish: impl Fn(&Row, &mut Row),
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
     ctx.hold((rows.len() * core::mem::size_of::<Row>()) as u64)?;
@@ -8940,12 +9055,11 @@ fn project_rows(
         .iter()
         .flat_map(|item| super::members::compared_variables(&item.expr))
         .collect();
-    let names: Vec<ProjectedName> = items.iter().map(ProjectedName::of).collect();
     for row in rows {
         ctx.budget.work(1)?;
         ctx.load_compared_definitions(&compared, &row)?;
         let mut out = Row::new();
-        for (item, name) in items.iter().zip(&names) {
+        for (item, name) in items.iter().zip(names) {
             if item.expr == crate::plan::expr::Expr::Star {
                 // Star: copy all columns but the ones only a projection of
                 // the grouping reads.
@@ -8957,6 +9071,7 @@ fn project_rows(
                 project_item(&item.expr, name, &row, keeps_origins, &mut out, ctx)?;
             }
         }
+        finish(&row, &mut out);
         // A projected row is new memory, held for the later stages.
         ctx.hold(crate::executor::row::row_held_bytes(&out))?;
         result.push(out);
@@ -9232,11 +9347,26 @@ fn execute_node_scan(
     property_filters: &[(String, crate::plan::expr::Expr)],
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
+    if ctx.asks_revision(variable) {
+        scan_nodes::<Revision>(variable, labels, property_filters, ctx)
+    } else {
+        scan_nodes::<()>(variable, labels, property_filters, ctx)
+    }
+}
+
+/// [`execute_node_scan`] putting in each row what `R` keeps of its record's
+/// revision.
+fn scan_nodes<R: RowRevision>(
+    variable: &str,
+    labels: &[String],
+    property_filters: &[(String, crate::plan::expr::Expr)],
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
     let cap = ctx.scan_row_cap.take();
     if let Some(known_at) = ctx.history_at {
         return scan_history(variable, labels, property_filters, known_at, cap, ctx);
     }
-    if let Some(rows) = scan_bound_nodes(variable, labels, property_filters, ctx)? {
+    if let Some(rows) = scan_bound_nodes::<R>(variable, labels, property_filters, ctx)? {
         return Ok(rows);
     }
     // The pattern's labels by identity: a label without one is carried by
@@ -9256,7 +9386,8 @@ fn execute_node_scan(
 
     // A COLUMNAR table's rows live in its own columnar tree, not the node path;
     // scan there at the read snapshot. The (key, value) shape matches the node
-    // prefix scan, so the rows fold the same way.
+    // prefix scan, so the rows fold the same way; but a row is put together
+    // from column groups with no one committed revision to name.
     let columnar_label = labels.first().and_then(|l| {
         ctx.load_current_label_schema(l)
             .ok()
@@ -9279,7 +9410,7 @@ fn execute_node_scan(
     // Its own handle: rows kept stay charged after this scan lets go of the
     // statement.
     let budget = Arc::clone(&ctx.budget);
-    let mut fold = NodeScanFold::new(
+    let mut fold = NodeScanFold::<R>::new(
         (variable, &label_ids, property_filters),
         (ctx.instant_for(variable), ctx.timeline_fields()),
         &budget,
@@ -9306,18 +9437,22 @@ fn execute_node_scan(
             ctx.mvcc_read_ts.as_raw(),
             ctx.txn.private_table_tree(&table, label),
             &budget,
-            |key, value| fold.row(key, value, &env),
+            |key, value| fold.row(key, value, R::unknown(), &env),
         )?;
     } else if let Some((resume, limit)) = paging {
         // Keyset-paged source (server-side cursor): one page held at a time.
-        let mut page = LocalNodeStore.prefix_scan_paged_tracked(
+        let mut page = LocalNodeStore::prefix_scan_paged_records::<R>(
             &mut ctx.txn,
             &prefix_bytes,
             resume.as_deref(),
             limit,
         )?;
-        let mut page_charge =
-            budget.reserve(page.rows.iter().map(|(k, v)| kv_bytes(k, v)).sum())?;
+        let mut page_charge = budget.reserve(
+            page.rows
+                .iter()
+                .map(|(key, paged)| kv_bytes(key, R::value(paged)))
+                .sum(),
+        )?;
         // A page that ends inside one temporal node's versions would
         // project a partial timeline: read that node's versions whole and
         // resume after the last of them.
@@ -9327,14 +9462,15 @@ fn execute_node_scan(
                 .last()
                 .and_then(|(key, _)| decode_temporal_node_key(key));
             if let Some((shard, node_id, _)) = cut {
-                let mut all: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+                let mut all: Vec<(Vec<u8>, R::Paged)> = Vec::new();
                 LocalNodeStore.prefix_for_each(
                     &ctx.txn,
                     &LocalNodeStore.version_prefix(shard, node_id),
                     &budget,
                     |key, value| {
                         page_charge.grow(kv_bytes(key, value))?;
-                        all.push((key.to_vec(), value.to_vec()));
+                        // A temporal node's state names no one revision.
+                        all.push((key.to_vec(), R::unknown().page(value)));
                         Ok::<(), ExecutionError>(())
                     },
                 )?;
@@ -9350,15 +9486,18 @@ fn execute_node_scan(
             paging.exhausted = page.exhausted;
         }
         let env = NodeRowEnv::of(ctx);
-        for (key, value) in &page.rows {
+        for (key, paged) in &page.rows {
             budget.work(1)?;
-            fold.row(key, value, &env)?;
+            fold.row(key, R::value(paged), R::of_paged(paged), &env)?;
         }
     } else {
         let env = NodeRowEnv::of(ctx);
-        LocalNodeStore.prefix_for_each(&ctx.txn, &prefix_bytes, &budget, |key, value| {
-            fold.row(key, value, &env)
-        })?;
+        LocalNodeStore::prefix_for_each_record(
+            &ctx.txn,
+            &prefix_bytes,
+            |units| budget.work(units),
+            |key, value, revision| fold.row(key, value, revision, &env),
+        )?;
     }
     fold.finish(ctx)
 }
@@ -9431,7 +9570,9 @@ fn scan_history(
     for &label in label_ids {
         ctx.compile_implied(label)?;
     }
-    let mut fold = NodeScanFold::new(
+    // A version of the retained history is past what a later write could be
+    // conditioned on: its rows name no revision.
+    let mut fold = NodeScanFold::<()>::new(
         (variable, label_ids, property_filters),
         (ctx.instant_for(variable), ctx.timeline_fields()),
         &budget,
@@ -9450,7 +9591,7 @@ fn scan_history(
             let key = coordinode_core::graph::node::encode_temporal_node_key(
                 shard_id, node_id, valid_from,
             );
-            fold.row(&key, record, &env)
+            fold.row(&key, record, (), &env)
         },
     )?;
     fold.finish(ctx)
@@ -9625,11 +9766,11 @@ const LABEL_SCAN_BATCH: usize = 256;
 /// candidates after the resume key, and the page's end recorded. With
 /// `cap`, it stops once that many of the fold's rows pass the filters above
 /// the scan: the first such rows in key order are then all among them.
-fn scan_label_members(
+fn scan_label_members<R: RowRevision>(
     scan: &LabelLookupScan,
     paging: Option<(Option<Vec<u8>>, usize)>,
     cap: Option<usize>,
-    fold: &mut NodeScanFold<'_, '_>,
+    fold: &mut NodeScanFold<'_, '_, R>,
     budget: &coordinode_core::budget::QueryBudget,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<(), ExecutionError> {
@@ -9657,11 +9798,11 @@ struct ScanTally {
 }
 
 /// The reading half of [`scan_label_members`], counting into `tally`.
-fn read_label_members(
+fn read_label_members<R: RowRevision>(
     scan: &LabelLookupScan,
     paging: Option<(Option<Vec<u8>>, usize)>,
     cap: Option<usize>,
-    fold: &mut NodeScanFold<'_, '_>,
+    fold: &mut NodeScanFold<'_, '_, R>,
     budget: &coordinode_core::budget::QueryBudget,
     ctx: &mut ExecutionContext<'_>,
     tally: &mut ScanTally,
@@ -9730,18 +9871,27 @@ fn read_label_members(
         )?;
         let keys: Vec<Vec<u8>> = batch.iter().map(|id| encode_node_key(shard, *id)).collect();
         let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
-        let records = ctx.txn.multi_read_untracked(Partition::Node, &key_refs)?;
+        let mut records: Vec<Option<R::Paged>> = Vec::with_capacity(keys.len());
+        records.resize_with(keys.len(), || None);
+        ctx.txn
+            .multi_read_records_each(Partition::Node, &key_refs, None, |slot, record| {
+                records[slot] = record.map(|(value, revision): (_, R)| revision.page(value));
+                Ok::<(), ExecutionError>(())
+            })?;
         let env = NodeRowEnv::of(ctx);
-        for ((node, key), record) in batch.iter().zip(&keys).zip(records) {
+        for ((node, key), record) in batch.iter().zip(&keys).zip(&records) {
             // A copy of a temporal node's state is no node record: the
             // node's versions answer.
-            let record = record.filter(|b| !coordinode_core::graph::node_history::is_node_copy(b));
+            let record = record.as_ref().filter(|paged| {
+                !coordinode_core::graph::node_history::is_node_copy(R::value(paged))
+            });
             match record {
-                Some(value) => {
-                    let bytes = kv_bytes(key, &value);
+                Some(paged) => {
+                    let value = R::value(paged);
+                    let bytes = kv_bytes(key, value);
                     tally.bytes += bytes;
                     let _row = budget.reserve(bytes)?;
-                    fold.row(key, &value, &env)?;
+                    fold.row(key, value, R::of_paged(paged), &env)?;
                     last_key = Some(key.clone());
                 }
                 // No plain record: a temporal node's versions, or a node
@@ -9754,7 +9904,7 @@ fn read_label_members(
                         |key, value| {
                             tally.bytes += kv_bytes(key, value);
                             last_key = Some(key.to_vec());
-                            fold.row(key, value, &env)
+                            fold.row(key, value, R::unknown(), &env)
                         },
                     )?;
                 }
@@ -9785,7 +9935,7 @@ fn kv_bytes(key: &[u8], value: &[u8]) -> u64 {
 /// The rows of a node scan, built while its records stream past and charged
 /// to the query's budget as they are kept: what the scan examines is never
 /// held beyond the record in hand.
-struct NodeScanFold<'s, 'b> {
+struct NodeScanFold<'s, 'b, R> {
     variable: &'s str,
     /// The pattern's labels, by identity.
     labels: &'s [LabelId],
@@ -9802,16 +9952,16 @@ struct NodeScanFold<'s, 'b> {
     versions_bytes: u64,
     versions_of: Option<NodeId>,
     /// Records whose primary label's schema was not loaded when they streamed
-    /// past, with the position of their row among `results`: built once the
-    /// scan lets go of the transaction.
-    deferred: Vec<(usize, u64, NodeRecord)>,
+    /// past, with the position of their row among `results` and what is kept
+    /// of their revision: built once the scan lets go of the transaction.
+    deferred: Vec<(usize, u64, NodeRecord, R)>,
     /// The filters a LIMIT above the scan applies to its rows; rows passing
     /// them are counted in `passing`.
     residual: &'s [crate::plan::expr::Expr],
     passing: usize,
 }
 
-impl<'s, 'b> NodeScanFold<'s, 'b> {
+impl<'s, 'b, R: RowRevision> NodeScanFold<'s, 'b, R> {
     fn new(
         (variable, labels, property_filters): (
             &'s str,
@@ -9838,11 +9988,12 @@ impl<'s, 'b> NodeScanFold<'s, 'b> {
         }
     }
 
-    /// Fold one scanned row in.
+    /// Fold one scanned row in, read at `revision`.
     fn row(
         &mut self,
         key: &[u8],
         value: &[u8],
+        revision: R,
         env: &NodeRowEnv<'_>,
     ) -> Result<(), ExecutionError> {
         let temporal = decode_temporal_node_key(key);
@@ -9880,10 +10031,12 @@ impl<'s, 'b> NodeScanFold<'s, 'b> {
         if let Some(previous) = self.versions_of.take() {
             self.flush_versions(previous, env)?;
         }
-        self.state(decode_node_id_from_key(key), record, env)
+        self.state(decode_node_id_from_key(key), record, revision, env)
     }
 
     /// The row of the node `versions_of` named, from its gathered versions.
+    /// Its state is what they make together at the instant read, not one
+    /// record a later write could be conditioned on: it names no revision.
     fn flush_versions(
         &mut self,
         node_id: NodeId,
@@ -9894,7 +10047,7 @@ impl<'s, 'b> NodeScanFold<'s, 'b> {
         let state =
             crate::executor::temporal_read::state_at(versions, self.at, self.fields).positive();
         let result = match state {
-            Some((_, record)) => self.state(node_id.as_raw(), record, env),
+            Some((_, record)) => self.state(node_id.as_raw(), record, R::unknown(), env),
             None => Ok(()),
         };
         self.kept.shrink(held);
@@ -9906,13 +10059,15 @@ impl<'s, 'b> NodeScanFold<'s, 'b> {
         &mut self,
         node_id: u64,
         record: NodeRecord,
+        revision: R,
         env: &NodeRowEnv<'_>,
     ) -> Result<(), ExecutionError> {
         // The pattern's labels are judged with the row: both need what the
         // node's type implies, which a record of a type not met yet waits for.
         if !env.can_build(&record) {
             self.kept.grow(record.held_bytes())?;
-            self.deferred.push((self.results.len(), node_id, record));
+            self.deferred
+                .push((self.results.len(), node_id, record, revision));
             return Ok(());
         }
         if !carries_all(&record, self.labels, env.labels.implied()) {
@@ -9921,7 +10076,7 @@ impl<'s, 'b> NodeScanFold<'s, 'b> {
         if let Some(row) = node_row_from(
             self.variable,
             node_id,
-            &record,
+            (&record, revision),
             self.property_filters,
             env,
             &mut self.kept,
@@ -9965,14 +10120,14 @@ impl<'s, 'b> NodeScanFold<'s, 'b> {
             self.flush_versions(previous, &env)?;
         }
         // From the last, so the positions of the earlier ones still hold.
-        while let Some((position, node_id, record)) = self.deferred.pop() {
+        while let Some((position, node_id, record, revision)) = self.deferred.pop() {
             let bytes = record.held_bytes();
             cache_label_schema(&record, ctx)?;
             let row = if carries_all(&record, self.labels, ctx.labels.implied()) {
                 node_row_from(
                     self.variable,
                     node_id,
-                    &record,
+                    (&record, revision),
                     self.property_filters,
                     &NodeRowEnv::of(ctx),
                     &mut self.kept,
@@ -10018,25 +10173,24 @@ fn instant_value(at: &crate::plan::expr::Expr) -> Option<i64> {
 }
 
 /// The record one stored version of a temporal node holds.
-/// Keep `record` of node `id`, read under `read`, in `list` under `kept`:
+/// Keep `record`, a node's with its id, read under `read`, in `list` under `kept`:
 /// the list's growth is charged before it grows, by as many slots as it
 /// holds and at least four, which pays for the record's struct, and the
 /// `heap` bytes the record holds past it move from `read`, paid once.
-fn keep_record<'b>(
-    list: &mut Vec<(u64, NodeRecord)>,
+fn keep_record<'b, R>(
+    list: &mut NodeRecords<R>,
     kept: &mut coordinode_core::budget::MemoryCharge<'b>,
     read: &mut coordinode_core::budget::MemoryCharge<'b>,
-    id: u64,
-    record: NodeRecord,
+    record: (u64, NodeRecord, R),
     heap: u64,
 ) -> Result<(), ExecutionError> {
     if list.len() == list.capacity() {
         let more = list.len().max(4);
-        kept.grow(list_bytes::<(u64, NodeRecord)>(more))?;
+        kept.grow(list_bytes::<(u64, NodeRecord, R)>(more))?;
         list.reserve_exact(more);
     }
     read.transfer(heap, kept)?;
-    list.push((id, record));
+    list.push(record);
     Ok(())
 }
 
@@ -10226,11 +10380,11 @@ fn carries_all(
 /// The row a node scan produces for `record`, or `None` when the record
 /// lacks one of `labels` or fails one of the inline `property_filters`. The
 /// row is charged to `charge` as [`node_row_from`] charges it.
-fn node_row_if_matching(
+fn node_row_if_matching<R: RowRevision>(
     variable: &str,
     labels: &[LabelId],
     node_id: u64,
-    record: &NodeRecord,
+    (record, revision): (&NodeRecord, R),
     property_filters: &[(String, crate::plan::expr::Expr)],
     ctx: &mut ExecutionContext<'_>,
     charge: &mut coordinode_core::budget::MemoryCharge<'_>,
@@ -10242,7 +10396,7 @@ fn node_row_if_matching(
     node_row_from(
         variable,
         node_id,
-        record,
+        (record, revision),
         property_filters,
         &NodeRowEnv::of(ctx),
         charge,
@@ -10317,16 +10471,17 @@ impl<'e> NodeRowEnv<'e> {
 }
 
 /// [`node_row_if_matching`] for a record that carries every label of the
-/// pattern and whose primary label's schema `env` holds.
+/// pattern and whose primary label's schema `env` holds, with what is kept
+/// of the revision it was read at.
 ///
 /// Every entry of the row, and the copies the inline filters are evaluated
 /// against, is charged to `charge` before it is made. A row returned leaves
 /// exactly what it holds charged; a row the filters reject, or a failure,
 /// leaves nothing.
-fn node_row_from(
+fn node_row_from<R: RowRevision>(
     variable: &str,
     node_id: u64,
-    record: &NodeRecord,
+    record: (&NodeRecord, R),
     property_filters: &[(String, crate::plan::expr::Expr)],
     env: &NodeRowEnv<'_>,
     charge: &mut coordinode_core::budget::MemoryCharge<'_>,
@@ -10376,10 +10531,10 @@ fn insert_charged(
 
 /// The body of [`node_row_from`]: what it charges stays charged, the copies
 /// evaluated against aside.
-fn build_node_row(
+fn build_node_row<R: RowRevision>(
     variable: &str,
     node_id: u64,
-    record: &NodeRecord,
+    (record, revision): (&NodeRecord, R),
     property_filters: &[(String, crate::plan::expr::Expr)],
     env: &NodeRowEnv<'_>,
     charge: &mut coordinode_core::budget::MemoryCharge<'_>,
@@ -10391,6 +10546,7 @@ fn build_node_row(
     )?;
     let mut row = Row::new();
     row.insert(variable.to_string(), id);
+    revision.bind(&mut row, variable, charge)?;
     let schema = env.schema_of(record);
     // Only the properties the statement reads, unless a computed property,
     // whose expression may read any other, is declared.
@@ -10607,7 +10763,9 @@ struct OuterReads {
 }
 
 impl TraversalFilters {
-    fn of(params: &TraverseParams<'_>, outer: Option<&Row>) -> Self {
+    fn of(params: &TraverseParams<'_>, ctx: &ExecutionContext<'_>) -> Self {
+        let outer = ctx.correlated_row.as_ref();
+        let revised = ctx.asked_revisions.is_some();
         let edge_stages = match params.length {
             None => Vec::new(),
             Some(_) => {
@@ -10639,6 +10797,9 @@ impl TraversalFilters {
             .map(|(_, expr)| {
                 let mut names = Vec::new();
                 collect_expr_vars(expr, &mut names);
+                if revised {
+                    super::revisions::add_read_columns(expr, &mut names);
+                }
                 names.sort_unstable();
                 names.dedup();
                 let read = names.len();
@@ -10800,7 +10961,11 @@ fn scan_by_table_key(
     if !point_access_allowed(ctx) {
         return Ok(None);
     }
-    let rows = table_key_rows(variable, labels, key_filters, property_filters, ctx)?;
+    let rows = if ctx.asks_revision(variable) {
+        table_key_rows::<Revision>(variable, labels, key_filters, property_filters, ctx)?
+    } else {
+        table_key_rows::<()>(variable, labels, key_filters, property_filters, ctx)?
+    };
     if rows.is_some() {
         end_paged_scan(ctx);
     }
@@ -10827,7 +10992,7 @@ fn end_paged_scan(ctx: &mut ExecutionContext<'_>) {
 }
 
 /// [`scan_by_table_key`]'s lookup, whichever way the scan is delivered.
-fn table_key_rows(
+fn table_key_rows<R: RowRevision>(
     variable: &str,
     labels: &[String],
     key_filters: &[(String, crate::plan::expr::Expr)],
@@ -10877,7 +11042,7 @@ fn table_key_rows(
     let Some(node_id) = holder else {
         return Ok(Some(Vec::new()));
     };
-    let Some(record) = ctx.mvcc_get_node(ctx.shard_id, node_id)? else {
+    let Some((record, revision)) = ctx.read_node_record::<R>(ctx.shard_id, node_id)? else {
         return Ok(Some(Vec::new()));
     };
     let Some(ids) = ctx.pattern_label_ids(labels)? else {
@@ -10889,7 +11054,7 @@ fn table_key_rows(
         variable,
         &ids,
         node_id.as_raw(),
-        &record,
+        (&record, revision),
         property_filters,
         ctx,
         &mut kept,
@@ -11115,15 +11280,27 @@ fn scan_by_node_id(
     };
     let budget = Arc::clone(&ctx.budget);
     let mut kept = budget.empty_charge();
-    let found = node_row_by_id(
-        variable,
-        &ids,
-        id,
-        property_filters,
-        ctx,
-        &budget,
-        &mut kept,
-    )?;
+    let found = if ctx.asks_revision(variable) {
+        node_row_by_id::<Revision>(
+            variable,
+            &ids,
+            id,
+            property_filters,
+            ctx,
+            &budget,
+            &mut kept,
+        )?
+    } else {
+        node_row_by_id::<()>(
+            variable,
+            &ids,
+            id,
+            property_filters,
+            ctx,
+            &budget,
+            &mut kept,
+        )?
+    };
     let Some(row) = found else {
         return Ok(Vec::new());
     };
@@ -11139,7 +11316,7 @@ fn scan_by_node_id(
 /// node, it does not carry `labels`, or it does not pass `property_filters`.
 /// What the row holds is charged to `kept`, the slot it is put in aside; a
 /// temporal state is charged to `budget`, the statement's, while it is read.
-fn node_row_by_id(
+fn node_row_by_id<R: RowRevision>(
     variable: &str,
     labels: &[LabelId],
     id: i64,
@@ -11154,18 +11331,27 @@ fn node_row_by_id(
     };
     let node_id = NodeId::from_raw(raw);
     // A temporal node's state stays charged while its row is built from it.
-    let (record, _state) = match ctx.mvcc_get_node(ctx.shard_id, node_id)? {
-        Some(record) => (Some(record), None),
+    let (read, _state) = match ctx.read_node_record::<R>(ctx.shard_id, node_id)? {
+        Some(read) => (Some(read), None),
         None => {
             let at = ctx.instant_for(variable);
             let (state, charge) = ctx.temporal_node_state_charged(node_id, at, budget)?;
-            (state.positive().map(|(_, record)| record), Some(charge))
+            let state = state.positive().map(|(_, record)| (record, R::unknown()));
+            (state, Some(charge))
         }
     };
-    let Some(record) = record else {
+    let Some((record, revision)) = read else {
         return Ok(None);
     };
-    node_row_if_matching(variable, labels, raw, &record, property_filters, ctx, kept)
+    node_row_if_matching(
+        variable,
+        labels,
+        raw,
+        (&record, revision),
+        property_filters,
+        ctx,
+        kept,
+    )
 }
 
 /// The `variable.column = value` conjuncts of `predicate`, as scan filters.
@@ -11203,6 +11389,23 @@ fn equality_filters(
 /// then fetches each node record and builds result rows in the same format
 /// as `execute_node_scan` (variable → node_id, variable.prop → value).
 fn execute_btree_index_scan(
+    variable: &str,
+    label: &str,
+    index: crate::index::IndexId,
+    property: &str,
+    value_expr: &crate::plan::expr::Expr,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    if ctx.asks_revision(variable) {
+        index_scan_rows::<Revision>(variable, label, index, property, value_expr, ctx)
+    } else {
+        index_scan_rows::<()>(variable, label, index, property, value_expr, ctx)
+    }
+}
+
+/// [`execute_btree_index_scan`] putting in each row what `R` keeps of its
+/// record's revision.
+fn index_scan_rows<R: RowRevision>(
     variable: &str,
     label: &str,
     index: crate::index::IndexId,
@@ -11309,23 +11512,22 @@ fn execute_btree_index_scan(
         // ever held, so a candidate resolves to its state valid at the
         // instant this variable reads at; one with no live state there is no
         // match.
-        let (records, _batch): (Vec<Option<NodeRecord>>, _) = if temporal {
+        let (records, _batch): (Vec<Option<(NodeRecord, R)>>, _) = if temporal {
             // The list charged before it exists, each state's record as it
             // is read, kept with the batch while its rows are built.
-            let mut charge = budget.reserve(list_bytes::<Option<NodeRecord>>(batch.len()))?;
+            let mut charge = budget.reserve(list_bytes::<Option<(NodeRecord, R)>>(batch.len()))?;
             let mut states = Vec::with_capacity(batch.len());
             for id in batch {
                 let (state, mut record) = ctx.temporal_node_state_charged(*id, at, &budget)?;
                 record.transfer(record.bytes(), &mut charge)?;
-                states.push(state.positive().map(|(_, record)| record));
+                states.push(state.positive().map(|(_, record)| (record, R::unknown())));
             }
             (states, charge)
         } else {
-            use coordinode_modality::NodeStore as _;
             // One batched multi_get (single version snapshot + batched
             // bloom/SST traversal) rather than a per-id lookup loop, each
             // record charged before it is decoded.
-            coordinode_modality::LocalNodeStore.get_many_charged(
+            coordinode_modality::LocalNodeStore::get_many_records(
                 &ctx.txn,
                 ctx.shard_id,
                 batch,
@@ -11363,10 +11565,10 @@ impl IndexCandidates<'_> {
     /// Append the rows of `ids`, whose records are `records`, to `results`,
     /// charging them to `kept`. `false` when an entry shows the index wrong:
     /// the caller answers the key from the records instead.
-    fn rows(
+    fn rows<R: RowRevision>(
         &self,
         ids: &[NodeId],
-        records: Vec<Option<NodeRecord>>,
+        records: Vec<Option<(NodeRecord, R)>>,
         kept: &mut coordinode_core::budget::MemoryCharge<'_>,
         results: &mut Vec<Row>,
         ctx: &mut ExecutionContext<'_>,
@@ -11380,16 +11582,17 @@ impl IndexCandidates<'_> {
             // whose own entries do not include the value) shows the index
             // wrong: its other entries prove nothing either, and the records
             // answer instead, within the same budget.
-            let held = record_opt.as_ref().and_then(|record| {
+            let record = record_opt.as_ref().map(|(record, _)| record);
+            let held = record.and_then(|record| {
                 crate::index::registry::record_lookup(record, ctx.interner)(self.property)
             });
             if held.as_ref() != Some(self.key) {
-                if ctx.index_entry_disagrees(self.index, self.key, id, record_opt.as_ref())? {
+                if ctx.index_entry_disagrees(self.index, self.key, id, record)? {
                     return Ok(false);
                 }
                 continue;
             }
-            let Some(record) = record_opt else {
+            let Some((record, revision)) = record_opt else {
                 continue;
             };
             // The label check guards against entries of relabeled nodes.
@@ -11397,7 +11600,7 @@ impl IndexCandidates<'_> {
                 self.variable,
                 self.labels,
                 id.as_raw(),
-                &record,
+                (&record, revision),
                 &[],
                 ctx,
                 kept,
@@ -11657,13 +11860,53 @@ fn execute_hnsw_scan(
         k,
         index_name,
     };
-    let field = ctx.interner.lookup(property);
+    let output = RankedOutput {
+        binding,
+        distance_alias,
+        vectors_only,
+    };
+    if ctx.asks_revision(binding) {
+        rank_candidates::<Revision>(&search, output, judged, wait, ctx)
+    } else {
+        rank_candidates::<()>(&search, output, judged, wait, ctx)
+    }
+}
+
+/// What an index scan makes of the nodes it ranked.
+#[derive(Clone, Copy)]
+struct RankedOutput<'a> {
+    /// The variable each is bound to.
+    binding: &'a str,
+    /// The column its score goes in, when one is named.
+    distance_alias: Option<&'a str>,
+    /// Whether nodes without a vector are left out of the answer.
+    vectors_only: bool,
+}
+
+/// The rows of the `search.k` nodes ranked first, each with what `R` keeps of
+/// its record's revision; `None` when only a scan of the label can answer.
+/// `judged` is the index as it was found ready, after waiting on `wait`.
+fn rank_candidates<R: RowRevision>(
+    search: &IndexSearch<'_>,
+    output: RankedOutput<'_>,
+    judged: crate::index::vector_registry::Serving,
+    wait: IndexReadWait,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Option<Vec<Row>>, ExecutionError> {
+    let RankedOutput {
+        binding,
+        distance_alias,
+        vectors_only,
+    } = output;
+    let (qv, function, k) = (search.query, search.function, search.k);
+    let budget = Arc::clone(&ctx.budget);
+    let field = ctx.interner.lookup(search.property);
     let Some(ViewCandidates {
         found: mut candidates,
         written,
         mut held,
         health,
-    }) = view_candidates(&search, field, judged, &budget, wait, ctx)?
+    }) = view_candidates::<R>(search, field, judged, &budget, wait, ctx)?
     else {
         // Index disappeared between planning and execution (concurrent
         // DROP), was replaced by one of another metric, or does not hold
@@ -11673,20 +11916,20 @@ fn execute_hnsw_scan(
     #[cfg(any(test, feature = "test-hooks"))]
     let from_index = candidates
         .iter()
-        .map(|(id, _)| NodeId::from_raw(*id))
+        .map(|(id, ..)| NodeId::from_raw(*id))
         .collect();
-    held.grow(list_bytes::<(u64, NodeRecord)>(written.len()))?;
+    held.grow(list_bytes::<(u64, NodeRecord, R)>(written.len()))?;
     candidates.extend(written);
     // One scale for the index's hits and the written nodes: the function the
     // query orders by, computed exactly on each vector, equal scores by id.
-    held.grow(list_bytes::<(u64, NodeRecord, f64)>(candidates.len()))?;
-    let mut scored = Vec::with_capacity(candidates.len());
-    for (id, record) in candidates {
+    held.grow(list_bytes::<ScoredHit<R>>(candidates.len()))?;
+    let mut scored: Vec<ScoredHit<R>> = Vec::with_capacity(candidates.len());
+    for (id, record, revision) in candidates {
         let Some(vector) = field.and_then(|field| record_vector(&record, field)) else {
             continue;
         };
-        let score = vector_function_score(function, &qv, &vector)?;
-        scored.push((id, record, score));
+        let score = vector_function_score(function, qv, &vector)?;
+        scored.push((id, score, record, revision));
     }
     // Fewer than k vectors: the nodes without one follow them, with NULL
     // keys, and only the scan finds those, unless the query keeps them out.
@@ -11696,9 +11939,9 @@ fn execute_hnsw_scan(
     let ascending = vector_function_ascending(function);
     scored.sort_by(|a, b| {
         let order = if ascending {
-            a.2.total_cmp(&b.2)
+            a.1.total_cmp(&b.1)
         } else {
-            b.2.total_cmp(&a.2)
+            b.1.total_cmp(&a.1)
         };
         order.then(a.0.cmp(&b.0))
     });
@@ -11709,7 +11952,7 @@ fn execute_hnsw_scan(
     rows_charge.grow(list_bytes::<Row>(scored.len()))?;
     let mut results = Vec::with_capacity(scored.len());
 
-    for (id, record, score) in scored {
+    for (id, score, record, revision) in scored {
         let mut row = Row::new();
         row.insert(binding.to_string(), Value::Int(id as i64));
         insert_stored_properties(&mut row, binding, &record, ctx.interner);
@@ -11720,6 +11963,7 @@ fn execute_hnsw_scan(
             row.insert(alias.to_string(), Value::Float(score));
         }
         rows_charge.grow(crate::executor::row::row_held_bytes(&row))?;
+        revision.bind(&mut row, binding, &mut rows_charge)?;
         results.push(row);
     }
     rows_charge.keep_until_query_ends();
@@ -11749,8 +11993,8 @@ pub fn take_index_answer() -> Option<Vec<NodeId>> {
     INDEX_ANSWER.take()
 }
 
-/// Node records by id.
-type NodeRecords = Vec<(u64, NodeRecord)>;
+/// Node records by id, with what is kept of their revisions.
+type NodeRecords<R> = Vec<(u64, NodeRecord, R)>;
 
 /// A top-k search of one vector index.
 struct IndexSearch<'a> {
@@ -11854,13 +12098,13 @@ impl IndexSearch<'_> {
 }
 
 /// What [`view_candidates`] found.
-struct ViewCandidates<'b> {
+struct ViewCandidates<'b, R> {
     /// Those the index finds nearest that the view leaves to it, at least `k`
     /// of them while it holds as many, with every one as near as the k-th.
-    found: NodeRecords,
+    found: NodeRecords<R>,
     /// Those carrying the label and a vector that the view answers for
     /// itself, every such node of the shard when which those are is not known.
-    written: NodeRecords,
+    written: NodeRecords<R>,
     /// Pays for all of them.
     held: coordinode_core::budget::MemoryCharge<'b>,
     /// The state of the index before the search `found` is of; `None` when
@@ -11877,14 +12121,14 @@ struct ViewCandidates<'b> {
 /// again after each search; and a commit stamped below the view may land
 /// while the records are read, so they are read until none that did wrote
 /// one of them. The commits stamped below a view are finite in number.
-fn view_candidates<'b>(
+fn view_candidates<'b, R: RowRevision>(
     search: &IndexSearch<'_>,
     field: Option<u32>,
     mut judged: crate::index::vector_registry::Serving,
     budget: &'b coordinode_core::budget::QueryBudget,
     mut wait: IndexReadWait,
     ctx: &mut ExecutionContext<'_>,
-) -> Result<Option<ViewCandidates<'b>>, ExecutionError> {
+) -> Result<Option<ViewCandidates<'b, R>>, ExecutionError> {
     let registry = search.indexes.registry;
     let index = (search.label, search.property);
     let k = search.k;
@@ -11941,7 +12185,7 @@ fn view_candidates<'b>(
         let _lists = budget.reserve(
             list_bytes::<&coordinode_vector::hnsw::SearchResult>(hits.len())
                 .checked_add(list_bytes::<NodeId>(hits.len()))
-                .and_then(|b| b.checked_add(list_bytes::<(u64, f64, NodeRecord)>(hits.len())))
+                .and_then(|b| b.checked_add(list_bytes::<ScoredHit<R>>(hits.len())))
                 .unwrap_or(u64::MAX),
         )?;
         // Until the records read of these hits, and of the delta, are of one
@@ -11972,10 +12216,12 @@ fn view_candidates<'b>(
         };
         if let Some((found, written, mut held)) = whole {
             // The found records are the candidates now.
-            held.grow(list_bytes::<(u64, NodeRecord)>(found.len()))?;
+            held.grow(list_bytes::<(u64, NodeRecord, R)>(found.len()))?;
             let found = found.into_iter();
             return Ok(Some(ViewCandidates {
-                found: found.map(|(id, _, record)| (id, record)).collect(),
+                found: found
+                    .map(|(id, _, record, revision)| (id, record, revision))
+                    .collect(),
                 written,
                 held,
                 // Nothing of the search is left once every node is the view's.
@@ -11986,18 +12232,21 @@ fn view_candidates<'b>(
     }
 }
 
+/// A hit of an index with its id, score and record, and what is kept of the
+/// record's revision.
+type ScoredHit<R> = (u64, f64, NodeRecord, R);
+
 /// The records of the hits that carry `label_id`, with their id and score, in
 /// the hits' order, so similarity order stays; each is charged to `held` as
 /// it is found.
-fn carried_hits<'b>(
+fn carried_hits<'b, R: RowRevision>(
     hits: &[&coordinode_vector::hnsw::SearchResult],
     label_id: Option<LabelId>,
     budget: &'b coordinode_core::budget::QueryBudget,
     held: &mut coordinode_core::budget::MemoryCharge<'b>,
     ctx: &mut ExecutionContext<'_>,
-) -> Result<Vec<(u64, f64, NodeRecord)>, ExecutionError> {
-    use coordinode_modality::NodeStore as _;
-    let nodes = coordinode_modality::LocalNodeStore;
+) -> Result<Vec<ScoredHit<R>>, ExecutionError> {
+    use coordinode_modality::LocalNodeStore;
     let ids: Vec<NodeId> = hits.iter().map(|h| NodeId::from_raw(h.id)).collect();
     let mut found = Vec::with_capacity(hits.len());
     // Hydrated a batch at a time: one batch's records are read, and charged,
@@ -12010,16 +12259,16 @@ fn carried_hits<'b>(
         // Each record charged before it is decoded; a kept one takes its
         // share of the batch's charge along, paid once.
         let (records, mut batch) =
-            nodes.get_many_charged(&ctx.txn, ctx.shard_id, batch_ids, budget)?;
+            LocalNodeStore::get_many_records(&ctx.txn, ctx.shard_id, batch_ids, budget)?;
         for (hit, record) in batch_hits.iter().zip(records) {
-            let Some(record) = record else {
+            let Some((record, revision)) = record else {
                 continue;
             };
             if let Some(label_id) = label_id
                 && ctx.carries(&record.labels, label_id)?
             {
                 batch.transfer(record.held_bytes(), held)?;
-                found.push((hit.id, hit.score, record));
+                found.push((hit.id, hit.score, record, revision));
             }
         }
     }
@@ -12049,8 +12298,8 @@ fn insert_stored_properties(
 /// `(label, property)` matches for `query`, as this statement reads the store
 /// (the same view `TextFilter` uses), fetched in one batch and shaped as the
 /// `NodeScan` rows it replaces, in node-id order, each carrying its score for
-/// `text_score()`.
-fn execute_text_index_scan(
+/// `text_score()`, and what `R` keeps of its record's revision.
+fn execute_text_index_scan<R: RowRevision>(
     label: &str,
     property: &str,
     binding: &str,
@@ -12058,8 +12307,6 @@ fn execute_text_index_scan(
     language: Option<&str>,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
-    use coordinode_modality::NodeStore as _;
-
     let Some(registry) = ctx.text_index_registry else {
         return Err(text_match_missing_index_error(Some(label), Some(property)));
     };
@@ -12082,7 +12329,7 @@ fn execute_text_index_scan(
     ctx.budget.work(ids.len() as u64)?;
     // The matched records, each charged before it is decoded and held while
     // their rows are built.
-    let (records, _records) = coordinode_modality::LocalNodeStore.get_many_charged(
+    let (records, _records) = coordinode_modality::LocalNodeStore::get_many_records::<R>(
         &ctx.txn,
         ctx.shard_id,
         &ids,
@@ -12098,14 +12345,15 @@ fn execute_text_index_scan(
         // A temporal node has no row of its own: its state at the instant
         // the binding reads at, as the label scan projects it, charged while
         // its row is built.
-        let (record, _state) = match record {
-            Some(record) => (Some(record), None),
+        let (read, _state) = match record {
+            Some(read) => (Some(read), None),
             None => {
                 let (state, charge) = ctx.temporal_node_state_charged(id, at, &budget)?;
-                (state.positive().map(|(_, record)| record), Some(charge))
+                let state = state.positive().map(|(_, record)| (record, R::unknown()));
+                (state, Some(charge))
             }
         };
-        let Some(record) = record else {
+        let Some((record, revision)) = read else {
             continue;
         };
         if !ctx.carries(&record.labels, label_id)? {
@@ -12113,6 +12361,8 @@ fn execute_text_index_scan(
         }
         let mut row = Row::new();
         row.insert(binding.to_string(), Value::Int(id.as_raw() as i64));
+        // The caller charges the rows whole.
+        revision.bind(&mut row, binding, &mut budget.empty_charge())?;
         for (field_id, value) in &record.props {
             if let Some(field_name) = ctx.interner.resolve(*field_id) {
                 row.insert(format!("{binding}.{field_name}"), value.clone());
@@ -12234,15 +12484,15 @@ fn have_unused(
 /// charged to `held`; every such node of the shard when the delta is unknown.
 /// A vector of another width than the query's is kept: scoring it is a domain
 /// error, not a reason to leave the node out.
-fn written_vector_nodes<'b>(
+fn written_vector_nodes<'b, R: RowRevision>(
     delta: &IndexDelta,
     label_id: Option<LabelId>,
     field: Option<u32>,
     budget: &'b coordinode_core::budget::QueryBudget,
     held: &mut coordinode_core::budget::MemoryCharge<'b>,
     ctx: &mut ExecutionContext<'_>,
-) -> Result<NodeRecords, ExecutionError> {
-    use coordinode_modality::NodeStore as _;
+) -> Result<NodeRecords<R>, ExecutionError> {
+    use coordinode_modality::LocalNodeStore;
     // A label without an identity is carried by no node.
     let Some(label_id) = label_id else {
         return Ok(Vec::new());
@@ -12251,8 +12501,7 @@ fn written_vector_nodes<'b>(
         // No node has ever carried the property.
         return Ok(Vec::new());
     };
-    let nodes = coordinode_modality::LocalNodeStore;
-    let mut with_vector = Vec::new();
+    let mut with_vector: NodeRecords<R> = Vec::new();
     // Every record read is a unit of work; the ones kept are held while the
     // statement ranks and builds rows from them.
     match delta {
@@ -12268,12 +12517,13 @@ fn written_vector_nodes<'b>(
             // kept take their share along and stay charged.
             for batch in ids_sorted.chunks(CANDIDATE_BATCH) {
                 let (records, mut read) =
-                    nodes.get_many_charged(&ctx.txn, ctx.shard_id, batch, budget)?;
+                    LocalNodeStore::get_many_records(&ctx.txn, ctx.shard_id, batch, budget)?;
                 for (id, record) in batch.iter().zip(records) {
-                    if let Some(record) = record.filter(|r| holds_vector(r, field)) {
+                    if let Some((record, revision)) = record.filter(|(r, _)| holds_vector(r, field))
+                    {
                         let heap = record.held_bytes() - core::mem::size_of::<NodeRecord>() as u64;
-                        let id = id.as_raw();
-                        keep_record(&mut with_vector, held, &mut read, id, record, heap)?;
+                        let kept = (id.as_raw(), record, revision);
+                        keep_record(&mut with_vector, held, &mut read, kept, heap)?;
                     }
                 }
             }
@@ -12284,26 +12534,25 @@ fn written_vector_nodes<'b>(
             // and spent again by the next; one that is kept takes its share
             // along.
             let mut read = budget.empty_charge();
-            coordinode_modality::LocalNodeStore::for_each_stored_in_shard(
+            LocalNodeStore::for_each_stored_in_shard(
                 &ctx.txn,
                 ctx.shard_id,
                 |rows| work.add(rows),
-                |id, bytes| {
+                |id, bytes, revision| {
                     let stored = bytes.len() as u64;
                     have_unused(&mut read, 0, stored)?;
                     let (record, decoded) =
-                        coordinode_modality::LocalNodeStore::decode_record_reserving(
-                            bytes,
-                            |bound| have_unused(&mut read, stored, bound),
-                        )?;
+                        LocalNodeStore::decode_record_reserving(bytes, |bound| {
+                            have_unused(&mut read, stored, bound)
+                        })?;
                     if holds_vector(&record, field) {
                         if with_vector.len() == with_vector.capacity() {
                             // The list asks for its room with nothing kept
                             // from it unused.
                             read.shrink(read.bytes() - stored - decoded);
                         }
-                        let id = id.as_raw();
-                        keep_record(&mut with_vector, held, &mut read, id, record, decoded)?;
+                        let kept = (id.as_raw(), record, revision);
+                        keep_record(&mut with_vector, held, &mut read, kept, decoded)?;
                     } else {
                         drop(record);
                     }
@@ -12321,11 +12570,11 @@ fn written_vector_nodes<'b>(
     // The label is judged once the scan is done: what a node's type
     // implies is compiled from the statement's catalog view. The records
     // were charged as they were kept; the list is reserved before it exists.
-    held.grow(list_bytes::<(u64, NodeRecord)>(with_vector.len()))?;
+    held.grow(list_bytes::<(u64, NodeRecord, R)>(with_vector.len()))?;
     let mut written = Vec::with_capacity(with_vector.len());
-    for (id, record) in with_vector {
+    for (id, record, revision) in with_vector {
         if ctx.carries(&record.labels, label_id)? {
-            written.push((id, record));
+            written.push((id, record, revision));
         }
     }
     Ok(written)
@@ -12382,10 +12631,13 @@ fn execute_traverse(
     // does; a target with no live state there gives no row. Detected per
     // target at row-build time in `build_target_rows`.
 
-    if let Some(lb) = params.length {
-        execute_varlen_traverse(input_rows, params, lb, ctx)
-    } else {
-        execute_single_hop_traverse(input_rows, params, ctx)
+    // Decided once for the operator: the rows of a target whose revision
+    // nobody asked for are built by code that knows of none.
+    match (params.length, ctx.asks_revision(params.target_variable)) {
+        (Some(lb), false) => execute_varlen_traverse::<()>(input_rows, params, lb, ctx),
+        (Some(lb), true) => execute_varlen_traverse::<Revision>(input_rows, params, lb, ctx),
+        (None, false) => execute_single_hop_traverse::<()>(input_rows, params, ctx),
+        (None, true) => execute_single_hop_traverse::<Revision>(input_rows, params, ctx),
     }
 }
 
@@ -12916,10 +13168,10 @@ struct TargetRowParams<'a> {
     source: RowSource<'a>,
 }
 
-/// A traversal target's records with their `valid_from`, and the charge
-/// paying for them.
-type ChargedTargets<'b> = (
-    Vec<(NodeRecord, Option<i64>)>,
+/// A traversal target's records with their `valid_from` and what is kept of
+/// their revisions, and the charge paying for them.
+type ChargedTargets<'b, R> = (
+    Vec<(NodeRecord, Option<i64>, R)>,
     coordinode_core::budget::MemoryCharge<'b>,
 );
 
@@ -12927,26 +13179,26 @@ type ChargedTargets<'b> = (
 /// with its `valid_from`; empty when the node has no live state then. The
 /// returned charge, on `budget`, pays for the list and the record for as
 /// long as the caller holds them.
-fn temporal_target_state<'b>(
+fn temporal_target_state<'b, R: RowRevision>(
     ctx: &mut ExecutionContext<'_>,
     target_id: NodeId,
     variable: &str,
     budget: &'b coordinode_core::budget::QueryBudget,
-) -> Result<ChargedTargets<'b>, ExecutionError> {
+) -> Result<ChargedTargets<'b, R>, ExecutionError> {
     let at = ctx.instant_for(variable);
     let (state, mut charge) = ctx.temporal_node_state_charged(target_id, at, budget)?;
     let Some((valid_from, record)) = state.positive() else {
         return Ok((Vec::new(), charge));
     };
-    charge.grow(list_bytes::<(NodeRecord, Option<i64>)>(1))?;
+    charge.grow(list_bytes::<(NodeRecord, Option<i64>, R)>(1))?;
     // A list of one holds room for exactly one.
-    Ok((vec![(record, Some(valid_from))], charge))
+    Ok((vec![(record, Some(valid_from), R::unknown())], charge))
 }
 
 /// Fetch a target node and build output rows. Returns `Vec` because temporal
 /// edges fan out across versions: a single neighbor pair contributes one row
 /// per stored `valid_from`. A hop over any other edge gives 0 or 1 rows.
-fn build_target_rows(
+fn build_target_rows<R: RowRevision>(
     trp: &TargetRowParams<'_>,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
@@ -12957,7 +13209,7 @@ fn build_target_rows(
     // At most one (record, valid_from) pair: the target's state, if any. A
     // temporal target's stays charged while its rows are built.
     let budget = Arc::clone(&ctx.budget);
-    let (target_records, _target) = target_state(ctx, target_id, params, &budget)?;
+    let (target_records, _target) = target_state::<R>(ctx, target_id, params, &budget)?;
     if target_records.is_empty() {
         return Ok(Vec::new());
     }
@@ -12970,7 +13222,7 @@ fn build_target_rows(
     // base out_row carrying the target's properties + version axes,
     // then apply the edge-property fan-out + filter pipeline below.
     let mut materialised_rows: Vec<Row> = Vec::with_capacity(target_records.len());
-    for (target_record, valid_from_opt) in target_records {
+    for (target_record, valid_from_opt, revision) in target_records {
         if !has_all_labels(&target_record, &target_label_ids, ctx)? {
             continue;
         }
@@ -12980,6 +13232,9 @@ fn build_target_rows(
             target_variable.to_string(),
             Value::Int(trp.hop.target as i64),
         );
+        // The caller charges the rows whole once they are kept.
+        let mut column = budget.empty_charge();
+        revision.bind(&mut out_row, target_variable, &mut column)?;
         insert_stored_properties(&mut out_row, target_variable, &target_record, ctx.interner);
 
         let target_label =
@@ -13035,16 +13290,16 @@ fn targets_temporal_label(params: &TraverseParams<'_>, ctx: &mut ExecutionContex
 /// target as its timeline's state at the instant the target variable reads
 /// at, any other by a point read. Label schemas do not change within one
 /// query, so the per-row check is cheap.
-fn target_state<'b>(
+fn target_state<'b, R: RowRevision>(
     ctx: &mut ExecutionContext<'_>,
     target_id: NodeId,
     params: &TraverseParams<'_>,
     budget: &'b coordinode_core::budget::QueryBudget,
-) -> Result<ChargedTargets<'b>, ExecutionError> {
+) -> Result<ChargedTargets<'b, R>, ExecutionError> {
     if !targets_temporal_label(params, ctx)
-        && let Some(record) = ctx.mvcc_get_node(ctx.shard_id, target_id)?
+        && let Some((record, revision)) = ctx.read_node_record(ctx.shard_id, target_id)?
     {
-        return Ok((vec![(record, None)], budget.empty_charge()));
+        return Ok((vec![(record, None, revision)], budget.empty_charge()));
     }
     // No plain row: the target may be a temporal node the pattern does not
     // name by label, which lives under per-version keys only. It is read the
@@ -13323,7 +13578,7 @@ struct ParallelCtx<'a> {
 /// A target with no plain record is pushed to `unresolved` rather than
 /// dropped: it may be a temporal node the pattern does not label, whose
 /// versions only the sequential path reads.
-fn process_targets_parallel(
+fn process_targets_parallel<R: RowRevision>(
     neighbors: &[(u64, Hop)],
     targets: &ParallelTargets<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
@@ -13337,7 +13592,7 @@ fn process_targets_parallel(
             // that does not match yields nothing.
             let rows: Vec<_> = chunk
                 .iter()
-                .filter_map(|&(src, hop)| targets.row(src, hop, &mut labels).transpose())
+                .filter_map(|&(src, hop)| targets.row::<R>(src, hop, &mut labels).transpose())
                 .collect();
             // One merge per chunk, including an absent schema's revision 0.
             // A read-only attempt has no validation cost at commit; a writer
@@ -13371,7 +13626,7 @@ struct ChunkLabels {
 impl ParallelTargets<'_> {
     /// The row of the target `hop` reaches from `src`, or `None` when it does
     /// not match the pattern or is left to the sequential path.
-    fn row(
+    fn row<R: RowRevision>(
         &self,
         src: u64,
         hop: Hop,
@@ -13381,9 +13636,9 @@ impl ParallelTargets<'_> {
         // seqno (a Copy value) is the shared unit across rayon workers, so no
         // &mut Transaction crosses threads. The store owns key encoding and
         // hands the key back for OCC.
-        use coordinode_modality::{LocalNodeStore, NodeStore as _};
+        use coordinode_modality::LocalNodeStore;
         let pctx = self.pctx;
-        let read = LocalNodeStore.read_record_at_snapshot(
+        let read = LocalNodeStore::read_revised_at_snapshot::<R>(
             pctx.engine,
             pctx.mvcc_snapshot,
             pctx.shard_id,
@@ -13392,7 +13647,7 @@ impl ParallelTargets<'_> {
         let Ok((target_key, target_record)) = read else {
             return Ok(None);
         };
-        let Some(target_record) = target_record else {
+        let Some((target_record, revision)) = target_record else {
             if let Ok(mut guard) = self.unresolved.lock() {
                 guard.push((src, hop));
             }
@@ -13410,6 +13665,9 @@ impl ParallelTargets<'_> {
         let Some(mut row) = self.target_columns(target_record, hop.target, labels)? else {
             return Ok(None);
         };
+        // The caller charges the row whole once it is kept.
+        let mut column = pctx.budget.empty_charge();
+        revision.bind(&mut row, self.source.params.target_variable, &mut column)?;
         self.bind_edge(&mut row, src, hop);
         // Inside a correlated join a filter reads the outer row too, as the
         // sequential path does.
@@ -13530,7 +13788,7 @@ fn builds_in_parallel(
 /// The rows of `neighbors` built in parallel, and the targets with no plain
 /// record (temporal nodes the pattern does not label, or dangling edges),
 /// which the sequential path reads, versions included.
-fn rows_in_parallel(
+fn rows_in_parallel<R: RowRevision>(
     neighbors: &[(u64, Hop)],
     row: &Row,
     source: RowSource<'_>,
@@ -13561,7 +13819,7 @@ fn rows_in_parallel(
         pctx: &pctx,
         unresolved: Mutex::new(Vec::new()),
     };
-    let rows = process_targets_parallel(neighbors, &targets)?;
+    let rows = process_targets_parallel::<R>(neighbors, &targets)?;
     let unresolved = targets.unresolved.into_inner().unwrap_or_default();
     let ParallelCtx {
         schema_reads,
@@ -13588,7 +13846,7 @@ fn rows_in_parallel(
 
 /// The rows of the target `hop` reaches from the node `from`, built
 /// sequentially for the input row `input_row`.
-fn rows_of_hop(
+fn rows_of_hop<R: RowRevision>(
     (from, hop): SourcedHop,
     input_row: &Row,
     source: RowSource<'_>,
@@ -13600,7 +13858,7 @@ fn rows_of_hop(
         hop,
         source,
     };
-    build_target_rows(&trp, ctx)
+    build_target_rows::<R>(&trp, ctx)
 }
 
 /// The catalog at the parallel section's snapshot, which every worker reads
@@ -13653,7 +13911,7 @@ impl FarNode {
 }
 
 /// Single-hop traversal: the original behavior for patterns without `*`.
-fn execute_single_hop_traverse(
+fn execute_single_hop_traverse<R: RowRevision>(
     input_rows: &mut [Row],
     params: &TraverseParams<'_>,
     ctx: &mut ExecutionContext<'_>,
@@ -13663,7 +13921,7 @@ fn execute_single_hop_traverse(
     let mut out = KeptRows::on(&budget);
     // The outer row a correlated join lends stays the same for the whole
     // traversal: what its filters read of it is found once.
-    let filters = TraversalFilters::of(params, ctx.correlated_row.as_ref());
+    let filters = TraversalFilters::of(params, ctx);
     let mut crossed = CrossedEdges::on(&budget);
     let several_per_pair = params.several_per_pair();
     let told_apart = params.edge_variable.is_some() || params.path_variable.is_some();
@@ -13733,7 +13991,7 @@ fn execute_single_hop_traverse(
                 ctx.adaptive.parallel_threshold,
             ));
             let with_src: Vec<(u64, Hop)> = neighbors.iter().map(|&hop| (src, hop)).collect();
-            keep_rows_in_parallel(&with_src, row, rows, &mut out, ctx)?;
+            keep_rows_in_parallel::<R>(&with_src, row, rows, &mut out, ctx)?;
         } else {
             // One-hop named path: source -> target, over the edge as it is
             // stored.
@@ -13745,7 +14003,7 @@ fn execute_single_hop_traverse(
                 }
             };
             let hops = neighbors.iter().map(|&hop| (src, hop));
-            keep_rows_in_sequence(hops.enumerate(), row, route, rows, &mut out, ctx)?;
+            keep_rows_in_sequence::<R>(hops.enumerate(), row, route, rows, &mut out, ctx)?;
         }
         drop(held);
     }
@@ -13792,17 +14050,17 @@ impl<'b> KeptRows<'b> {
 /// Keep the rows of `neighbors`, built in parallel; the targets that path
 /// cannot read follow sequentially. It runs only where no route is bound or
 /// passed on whole.
-fn keep_rows_in_parallel(
+fn keep_rows_in_parallel<R: RowRevision>(
     neighbors: &[(u64, Hop)],
     row: &Row,
     source: RowSource<'_>,
     out: &mut KeptRows<'_>,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<(), ExecutionError> {
-    let (rows, unresolved) = rows_in_parallel(neighbors, row, source, out.budget, ctx)?;
+    let (rows, unresolved) = rows_in_parallel::<R>(neighbors, row, source, out.budget, ctx)?;
     out.keep(rows)?;
     for hop in unresolved {
-        let mut rows = rows_of_hop(hop, row, source, ctx)?;
+        let mut rows = rows_of_hop::<R>(hop, row, source, ctx)?;
         for row in &mut rows {
             source.pass_on_hop(row, hop);
         }
@@ -13814,7 +14072,7 @@ fn keep_rows_in_parallel(
 /// Keep the rows of `neighbors`, built one target at a time, each with the
 /// `route` of the place given with it bound when the pattern names its path,
 /// and passed on when a later step may meet its relationships.
-fn keep_rows_in_sequence(
+fn keep_rows_in_sequence<R: RowRevision>(
     neighbors: impl IntoIterator<Item = (usize, SourcedHop)>,
     input_row: &Row,
     route: impl Fn(usize) -> PathValue,
@@ -13823,7 +14081,7 @@ fn keep_rows_in_sequence(
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<(), ExecutionError> {
     for (at, hop) in neighbors {
-        let mut rows = rows_of_hop(hop, input_row, source, ctx)?;
+        let mut rows = rows_of_hop::<R>(hop, input_row, source, ctx)?;
         source.bind_route(&mut rows, hop, || route(at));
         out.keep(rows)?;
     }
@@ -13926,7 +14184,7 @@ fn expand_frontier(
 /// the specified types from the source. A path runs over no relationship
 /// twice; two paths may share any of theirs. When nothing the query returns
 /// tells the paths to one target apart, each target gives its rows once.
-fn execute_varlen_traverse(
+fn execute_varlen_traverse<R: RowRevision>(
     input_rows: &mut [Row],
     params: &TraverseParams<'_>,
     lb: LengthBound,
@@ -13949,12 +14207,14 @@ fn execute_varlen_traverse(
     // too short where a longer one is not.
     let shortest_suffices = dedup_targets && min_hops <= 1;
 
-    // Minimal emission: when nothing above reads more of the target than its id
-    // AND it carries no label or inline property filter to check, emit a bare
+    // Minimal emission: when nothing above reads more of the target than its id,
+    // its revision included, AND it carries no label or inline property filter
+    // to check, emit a bare
     // target binding and skip the whole per-row materialisation (target node
     // read + decode + property formatting + computed-property injection) that
     // dominates a dense traversal.
     let minimal_emit = params.target_dedup.is_some_and(|dedup| dedup.ids_only)
+        && !ctx.asks_revision(params.target_variable)
         && params.target_labels.is_empty()
         && params.target_filters.is_empty();
 
@@ -13965,7 +14225,7 @@ fn execute_varlen_traverse(
     // traversal: what its filters read of it is found once.
     let traversal = VarlenTraversal {
         params,
-        filters: TraversalFilters::of(params, ctx.correlated_row.as_ref()),
+        filters: TraversalFilters::of(params, ctx),
         min_hops,
         max_hops,
         dedup_targets,
@@ -13988,9 +14248,9 @@ fn execute_varlen_traverse(
             earlier: &earlier,
         };
         if shortest_suffices {
-            traversal.keep_targets(origin, &mut out, ctx)?;
+            traversal.keep_targets::<R>(origin, &mut out, ctx)?;
         } else {
-            traversal.keep_paths(origin, &mut out, ctx)?;
+            traversal.keep_paths::<R>(origin, &mut out, ctx)?;
         }
     }
 
@@ -14023,7 +14283,7 @@ struct Origin<'a> {
 impl VarlenTraversal<'_> {
     /// Keep the rows of each target some path from `origin` reaches. Only for
     /// a traversal whose shortest path to a target is long enough.
-    fn keep_targets(
+    fn keep_targets<R: RowRevision>(
         &self,
         origin: Origin<'_>,
         out: &mut KeptRows<'_>,
@@ -14049,14 +14309,14 @@ impl VarlenTraversal<'_> {
                 nodes: Vec::new(),
                 rels: Vec::new(),
             };
-            self.keep_rows(&reached, origin, &[], route, out, ctx)?;
+            self.keep_rows::<R>(&reached, origin, &[], route, out, ctx)?;
         }
         Ok(())
     }
 
     /// Keep the rows of each path from `origin`, or of each target the paths
     /// reach when targets are emitted once.
-    fn keep_paths(
+    fn keep_paths<R: RowRevision>(
         &self,
         origin: Origin<'_>,
         out: &mut KeptRows<'_>,
@@ -14099,10 +14359,10 @@ impl VarlenTraversal<'_> {
             let first = walk.frontier.start;
             let route = |at: usize| walk.route(first + at, params.edge_types);
             if judged_at_end {
-                self.keep_rows_judged_at_end(&walk, &reached, origin, out, ctx)?;
+                self.keep_rows_judged_at_end::<R>(&walk, &reached, origin, out, ctx)?;
                 continue;
             }
-            self.keep_rows(&reached, origin, &walk.crossed.edges, route, out, ctx)?;
+            self.keep_rows::<R>(&reached, origin, &walk.crossed.edges, route, out, ctx)?;
         }
         Ok(())
     }
@@ -14111,7 +14371,7 @@ impl VarlenTraversal<'_> {
     /// hops are `reached`, for a pattern with a condition on its
     /// relationships that reads the node a path ends at: it is judged with
     /// each row, on every hop of the path.
-    fn keep_rows_judged_at_end(
+    fn keep_rows_judged_at_end<R: RowRevision>(
         &self,
         walk: &PathWalk<'_>,
         reached: &[SourcedHop],
@@ -14130,7 +14390,7 @@ impl VarlenTraversal<'_> {
                 continue;
             }
             let mut kept = Vec::new();
-            for row in rows_of_hop(hop, origin.row, source, ctx)? {
+            for row in rows_of_hop::<R>(hop, origin.row, source, ctx)? {
                 if walk.earlier_hops_hold(place, &row, ctx)? {
                     kept.push(row);
                 }
@@ -14145,7 +14405,7 @@ impl VarlenTraversal<'_> {
     /// them, in parallel if there are enough of them. `crossed` are the edges
     /// they name, and `route` is the path that ends with the hop at a place
     /// in `reached`.
-    fn keep_rows(
+    fn keep_rows<R: RowRevision>(
         &self,
         reached: &[SourcedHop],
         origin: Origin<'_>,
@@ -14183,10 +14443,10 @@ impl VarlenTraversal<'_> {
             FarNode::Only(_) => hops.clone().count(),
         };
         if !builds_in_parallel(kept, params, ctx) {
-            return keep_rows_in_sequence(hops, row, route, source, out, ctx);
+            return keep_rows_in_sequence::<R>(hops, row, route, source, out, ctx);
         }
         if kept == reached.len() {
-            return keep_rows_in_parallel(reached, row, source, out, ctx);
+            return keep_rows_in_parallel::<R>(reached, row, source, out, ctx);
         }
         // No route is bound here, so the places are not needed.
         let _ending = out
@@ -14194,7 +14454,7 @@ impl VarlenTraversal<'_> {
             .reserve((kept * core::mem::size_of::<SourcedHop>()) as u64)?;
         let mut ending = Vec::with_capacity(kept);
         ending.extend(hops.map(|(_, hop)| hop));
-        keep_rows_in_parallel(&ending, row, source, out, ctx)
+        keep_rows_in_parallel::<R>(&ending, row, source, out, ctx)
     }
 }
 
@@ -16916,7 +17176,12 @@ fn join_by_index_key(
             };
             slots.push(Some(at));
         }
-        answer_shared_keys(&mut keys, &left_rows, right, &scan, prev_corr.as_ref(), ctx)?;
+        let answer = if ctx.asks_revision(scan.variable) {
+            answer_shared_keys::<Revision>
+        } else {
+            answer_shared_keys::<()>
+        };
+        answer(&mut keys, &left_rows, right, &scan, prev_corr.as_ref(), ctx)?;
 
         let mut result = Vec::new();
         let mut work = BatchedWork::new(&budget);
@@ -16982,7 +17247,7 @@ struct SharedKey {
 /// wrong) runs the lookup itself for its first left row, which reaches the
 /// per-row answer, records included. `outer` is the enclosing correlation
 /// that lookup sees under its left row.
-fn answer_shared_keys(
+fn answer_shared_keys<R: RowRevision>(
     keys: &mut [SharedKey],
     left_rows: &[Row],
     right: &LogicalOp,
@@ -16990,7 +17255,6 @@ fn answer_shared_keys(
     outer: Option<&Row>,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<(), ExecutionError> {
-    use coordinode_modality::NodeStore as _;
     let alone = |at: usize, keys: &mut [SharedKey], ctx: &mut ExecutionContext<'_>| {
         let left = &left_rows[keys[at].row];
         ctx.correlated_row = Some(match outer {
@@ -17030,7 +17294,7 @@ fn answer_shared_keys(
             list_bytes::<&Value>(end - start)
                 .checked_add(2 * list_bytes::<u8>((end - start) * slot))
                 .and_then(|b| b.checked_add(list_bytes::<NodeId>(CANDIDATE_BATCH)))
-                .and_then(|b| b.checked_add(list_bytes::<Option<NodeRecord>>(CANDIDATE_BATCH)))
+                .and_then(|b| b.checked_add(list_bytes::<Option<(NodeRecord, R)>>(CANDIDATE_BATCH)))
                 .unwrap_or(u64::MAX),
         )?;
         let found = {
@@ -17059,7 +17323,7 @@ fn answer_shared_keys(
         while group.peek().is_some() {
             let (members, ids) = next_key_group(&mut group, end - start);
             // Each record charged before it is decoded.
-            let (records, _batch) = coordinode_modality::LocalNodeStore.get_many_charged(
+            let (records, _batch) = coordinode_modality::LocalNodeStore::get_many_records(
                 &ctx.txn,
                 ctx.shard_id,
                 &ids,
@@ -17067,7 +17331,7 @@ fn answer_shared_keys(
             )?;
             let mut records = records.into_iter();
             for (at, member_ids) in members {
-                let mut member_records: Vec<Option<NodeRecord>> =
+                let mut member_records: Vec<Option<(NodeRecord, R)>> =
                     Vec::with_capacity(member_ids.len());
                 member_records.extend(records.by_ref().take(member_ids.len()));
                 let mut rows = Vec::new();
@@ -17789,6 +18053,12 @@ fn execute_aggregate(
     }
 
     let mut results = Vec::new();
+    // The nodes grouped by whose revision goes with them.
+    let revised: Vec<&str> = group_by
+        .iter()
+        .filter_map(carried_variable)
+        .filter(|variable| ctx.asks_revision(variable))
+        .collect();
 
     for (key, group_rows) in &groups {
         let mut out = Row::new();
@@ -17851,6 +18121,11 @@ fn execute_aggregate(
             moved <= charged,
             "a copy measured {moved} bytes against its source's {charged}"
         );
+        if let Some(first) = group_rows.first() {
+            for variable in &revised {
+                super::revisions::pass_on(first, variable, &mut out, variable);
+            }
+        }
         budget
             .reserve(crate::executor::row::row_held_bytes(&out) - moved)?
             .keep_until_query_ends();
@@ -18275,7 +18550,8 @@ fn right_has_correlated_filter(op: &LogicalOp) -> bool {
     scan_filter_references_outside(op, &bound)
 }
 
-fn collect_bound_vars(op: &LogicalOp, out: &mut std::collections::HashSet<String>) {
+/// Add to `out` the variables the operators under `op` bind.
+pub(crate) fn collect_bound_vars(op: &LogicalOp, out: &mut std::collections::HashSet<String>) {
     match op {
         LogicalOp::NodeScan { variable, .. } | LogicalOp::IndexScan { variable, .. } => {
             out.insert(variable.clone());
@@ -18673,7 +18949,7 @@ fn eval_neutral_with_storage(
         ),
         PExpr::CountSubplan(subplan) => ctx.in_budget_part(
             |ctx| {
-                let rows = correlated_subplan_rows(subplan, row, ctx)?;
+                let rows = correlated_subplan_rows((subplan, &None), row, ctx)?;
                 Ok(Value::Int(i64::try_from(rows.len()).unwrap_or(i64::MAX)))
             },
             |_, value| Ok(value),
@@ -18681,9 +18957,10 @@ fn eval_neutral_with_storage(
         PExpr::CollectSubplan {
             subplan,
             projection,
+            asked_revisions,
         } => ctx.in_budget_part(
             |ctx| {
-                let rows = correlated_subplan_rows(subplan, row, ctx)?;
+                let rows = correlated_subplan_rows((subplan, asked_revisions), row, ctx)?;
                 Ok(Value::Array(
                     rows.iter()
                         .map(|er| eval_neutral(projection, er))
@@ -18692,9 +18969,13 @@ fn eval_neutral_with_storage(
             },
             |_, value| Ok(value),
         ),
-        PExpr::PatternComprehension { subplan, map } => ctx.in_budget_part(
+        PExpr::PatternComprehension {
+            subplan,
+            map,
+            asked_revisions,
+        } => ctx.in_budget_part(
             |ctx| {
-                let rows = correlated_subplan_rows(subplan, row, ctx)?;
+                let rows = correlated_subplan_rows((subplan, asked_revisions), row, ctx)?;
                 Ok(Value::Array(
                     rows.iter()
                         .map(|er| eval_neutral(map, er))
@@ -18803,7 +19084,7 @@ fn exists_subplan_matches(
     row: &Row,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Value, ExecutionError> {
-    let rows = run_correlated(subplan, row, ctx)?;
+    let rows = run_correlated((subplan, &None), row, ctx)?;
     ctx.budget.work(rows.len() as u64)?;
     let any = rows
         .iter()
@@ -18811,12 +19092,12 @@ fn exists_subplan_matches(
     Ok(Value::Bool(any))
 }
 
-/// The rows of `subplan` run for the outer `row`: its filters and index
-/// lookups see the outer bindings (a key the outer row computed, such as a
-/// WITH alias), and the outer correlation comes back afterwards, whether
-/// the run finished or was refused.
+/// The rows of `subplan` run for the outer `row`, with the revisions they are
+/// asked for: its filters and index lookups see the outer bindings (a key the
+/// outer row computed, such as a WITH alias), and the outer correlation comes
+/// back afterwards, whether the run finished or was refused.
 fn run_correlated(
-    subplan: &crate::planner::logical::LogicalPlan,
+    (subplan, asked): AskedSubplan<'_>,
     row: &Row,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
@@ -18825,23 +19106,48 @@ fn run_correlated(
     let mut outer = ctx.correlated_row.clone().unwrap_or_default();
     outer.extend(row.iter().map(|(k, v)| (k.clone(), v.clone())));
     let previous = ctx.correlated_row.replace(outer);
-    let rows = execute_op(&subplan.root, ctx);
+    let rows = with_revisions_of(asked, ctx, |ctx| execute_op(&subplan.root, ctx));
     ctx.correlated_row = previous;
     rows
 }
+
+/// A subplan, and the nodes its rows bring the revisions of.
+type AskedSubplan<'p> = (
+    &'p crate::planner::logical::LogicalPlan,
+    &'p Option<Arc<AskedRevisions>>,
+);
 
 /// Execute an embedded subplan correlated with the outer `row`: keep only rows
 /// that agree with the outer bindings on shared variables, each merged with the
 /// outer bindings. Shared by neutral `COUNT`/`COLLECT`/pattern-comprehension.
 fn correlated_subplan_rows(
-    subplan: &crate::planner::logical::LogicalPlan,
+    subplan: AskedSubplan<'_>,
     row: &Row,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
     let rows = run_correlated(subplan, row, ctx)?;
+    if subplan.1.is_none() {
+        return join_agreeing(rows, row, |_| true, ctx);
+    }
+    // A revision is no binding to agree on: the outer name may be a value
+    // the subplan finds the node of.
+    join_agreeing(rows, row, |name| !super::revisions::is_column(name), ctx)
+}
+
+/// Each of `rows` that agrees with `row` on every column both have and
+/// `compared` holds for, over a copy of `row`.
+fn join_agreeing(
+    rows: Vec<Row>,
+    row: &Row,
+    compared: impl Fn(&str) -> bool,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
     let mut merged_rows = Vec::new();
     for rr in rows {
-        if rr.iter().all(|(k, v)| row.get(k).is_none_or(|ov| ov == v)) {
+        let agrees = rr
+            .iter()
+            .all(|(k, v)| row.get(k).is_none_or(|ov| ov == v || !compared(k)));
+        if agrees {
             let mut merged = row.clone();
             merged.extend(rr);
             keep_joined(ctx, merged, &mut merged_rows)?;
@@ -26437,6 +26743,11 @@ fn execute_trigger_body_inline(
     let mut plan = crate::planner::builder::build_logical_plan(&query).map_err(|e| {
         ExecutionError::Unsupported(format!("trigger `{}` body plan failed: {e}", trigger.name))
     })?;
+    // Before anything of the statement around it gives way to the body's own.
+    let own_revisions =
+        crate::planner::record_revisions::asked_revisions(&mut plan).map_err(|e| {
+            ExecutionError::Unsupported(format!("trigger `{}` body plan failed: {e}", trigger.name))
+        })?;
     plan.root.substitute_params(params);
     // The body is part of the statement that fired it: it spends the same
     // budget, and an unproved index in it answers from the records only when
@@ -26448,7 +26759,10 @@ fn execute_trigger_body_inline(
     let mut own = super::text_searches::TextSearches::over(shared);
     own.name_instants(&mut plan.root, instant_value);
     let searches = core::mem::replace(&mut ctx.text_searches, own);
+    // So are the revisions it asks for.
+    let asked = core::mem::replace(&mut ctx.asked_revisions, own_revisions);
     let ran = execute_op(&plan.root, ctx);
+    ctx.asked_revisions = asked;
     ctx.text_searches = searches;
     // The body's plan ends here, and with it the places its constants were
     // known by.

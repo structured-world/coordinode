@@ -409,7 +409,8 @@ impl<'e> Declared<'e> {
 /// leaving the statement, or one whose values are merged with others',
 /// carries values only.
 pub(crate) fn drop_origins(row: &mut Row) {
-    // Every origin column, and no other, starts with the mark.
+    // Every origin column starts with the mark, and besides them only the
+    // column of a node's revision, which stays with its node.
     let mut after = [0u8; 4];
     let after: &str = char::from(ORIGIN_MARK as u8 + 1).encode_utf8(&mut after);
     let mut mark = [0u8; 4];
@@ -419,6 +420,7 @@ pub(crate) fn drop_origins(row: &mut Row) {
             core::ops::Bound::Included(mark),
             core::ops::Bound::Excluded(after),
         ))
+        .filter(|(column, _)| !super::revisions::is_column(column))
         .map(|(column, _)| column.clone())
         .collect();
     for column in origins {

@@ -79,6 +79,7 @@ impl QueryFrontend for SqlFrontend {
                 vector_consistency_hinted: false,
                 vector_build_wait: None,
                 text_searches: None,
+                asked_revisions: None,
             });
         }
         let statements = parse_bounded(text)?;
@@ -112,6 +113,8 @@ impl QueryFrontend for SqlFrontend {
             },
             // SQL here has no text search.
             text_searches: None,
+            // Nor any call for a record's revision.
+            asked_revisions: None,
         })
     }
 
@@ -675,6 +678,7 @@ fn lower_select(query: &SqlQuery) -> Result<LogicalOp, FrontendError> {
         input: Box::new(filtered),
         items,
         distinct: select.distinct.is_some(),
+        asked_revisions: None,
     })
 }
 

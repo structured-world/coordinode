@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::Row;
 use crate::error::ClientError;
 use crate::proto::common::{PropertyValue, property_value};
 
@@ -153,6 +154,54 @@ fn write_utc(f: &mut std::fmt::Formatter<'_>, us: i64) -> std::fmt::Result {
         secs % 60,
         in_day % 1_000_000
     )
+}
+
+/// The node version a query returned in `column` as `recordVersion(n)`: the
+/// number [`Expect::version`](crate::Expect::version) takes, so a commit can
+/// hold to the very state the row shows. `None` for a node that is NULL in
+/// this row, as an `OPTIONAL MATCH` without a match leaves it.
+///
+/// ```
+/// use coordinode_client::{Row, Value, record_version};
+///
+/// let row = Row::from([
+///     ("state".to_owned(), Value::String("open".to_owned())),
+///     // What the server sends for `recordVersion(n) AS version`.
+///     ("version".to_owned(), Value::Bytes(vec![0, 6, 60, 154, 0, 0, 0, 1])),
+/// ]);
+/// assert_eq!(record_version(&row, "version")?, Some(0x0006_3c9a_0000_0001));
+/// # Ok::<(), coordinode_client::ClientError>(())
+/// ```
+///
+/// # Errors
+///
+/// [`ClientError::InvalidArgument`] when the row has no such column, or the
+/// column holds anything but a version: another type, a BINARY value of
+/// another length, or the zero no write has. No version is guessed from it.
+pub fn record_version(row: &Row, column: &str) -> Result<Option<u64>, ClientError> {
+    let not_a_version = |found: &str| {
+        ClientError::InvalidArgument(format!(
+            "column {column:?} holds {found}, not a recordVersion() result"
+        ))
+    };
+    let token = match row.get(column) {
+        None => {
+            return Err(ClientError::InvalidArgument(format!(
+                "the row has no column {column:?}"
+            )));
+        }
+        Some(Value::Null) => return Ok(None),
+        Some(Value::Bytes(token)) => token,
+        Some(_) => return Err(not_a_version("a value of another type")),
+    };
+    let token: [u8; 8] = token
+        .as_slice()
+        .try_into()
+        .map_err(|_| not_a_version(&format!("{} bytes", token.len())))?;
+    match u64::from_be_bytes(token) {
+        0 => Err(not_a_version("a zero version")),
+        version => Ok(Some(version)),
+    }
 }
 
 /// Convert a proto `PropertyValue` to a client-side [`Value`].

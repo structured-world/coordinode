@@ -96,6 +96,7 @@ fn make_test_ctx<'a>(
         label_schema_cache: HashMap::new(),
         member_cache: Default::default(),
         text_searches: Default::default(),
+        asked_revisions: None,
         final_projection: 0,
         index_scopes: Default::default(),
         labels: Default::default(),

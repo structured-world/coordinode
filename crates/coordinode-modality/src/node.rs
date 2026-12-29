@@ -38,6 +38,7 @@ use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::scope::TreeId;
 use coordinode_storage::engine::transaction::{PagedScan, Transaction};
+use coordinode_storage::engine::{KeepRevision, UNKNOWN_REVISION};
 
 use crate::error::{StoreError, StoreResult};
 use coordinode_core::graph::node_history::{HistoryLayout, is_node_copy};
@@ -690,11 +691,11 @@ fn merge_rows<V>(a: Vec<(Vec<u8>, V)>, b: Vec<(Vec<u8>, V)>) -> Vec<(Vec<u8>, V)
 /// Pages of node rows from each of `parts`, read with `page` from the same
 /// resume point, as one page of at most `limit` in key order: the rows past
 /// the `limit` smallest are left for the page after it.
-fn merge_pages(
+fn merge_pages<S: KeepRevision>(
     parts: &[Partition],
     limit: usize,
-    mut page: impl FnMut(Partition) -> StoreResult<PagedScan>,
-) -> StoreResult<PagedScan> {
+    mut page: impl FnMut(Partition) -> StoreResult<PagedScan<S>>,
+) -> StoreResult<PagedScan<S>> {
     let mut rows = Vec::new();
     let mut exhausted = true;
     for &part in parts {
@@ -709,7 +710,7 @@ fn merge_pages(
     // Resumed after the last row read, a copy of a temporal node's state
     // included, which the page itself leaves out: it is no node row.
     let last_key = rows.last().map(|(k, _)| k.clone());
-    rows.retain(|(_, value)| !is_node_copy(value));
+    rows.retain(|(_, value)| !is_node_copy(S::value(value)));
     Ok(PagedScan {
         rows,
         last_key,
@@ -760,7 +761,7 @@ pub struct LocalNodeStore;
 /// A list of `len` empty record slots holding room for exactly `len`: built
 /// as a boxed slice, whose allocation is its length, so a charge of `len`
 /// slots pays for all of it whatever a growing list would round up to.
-fn no_records(len: usize) -> Vec<Option<NodeRecord>> {
+fn no_records<T>(len: usize) -> Vec<Option<T>> {
     core::iter::repeat_with(|| None)
         .take(len)
         .collect::<Box<[_]>>()
@@ -827,30 +828,156 @@ impl LocalNodeStore {
 
     /// Hand the node rows under `prefix` as `txn` sees them, its own writes
     /// included, to `visit` in key order, as [`NodeStore::prefix_for_each`]
-    /// does, for a reader that charges the rows itself (see
-    /// [`Transaction::prefix_for_each_merged_uncharged`]).
+    /// does, for a reader that charges the rows itself, with what `S` keeps
+    /// of each one's revision (see [`Transaction::prefix_for_each_record`]).
     ///
     /// # Errors
     ///
     /// A storage failure, or the first error of `work` or `visit`.
-    pub fn prefix_for_each_uncharged<E>(
+    pub fn prefix_for_each_record<S: KeepRevision, E>(
         txn: &Transaction,
         prefix: &[u8],
         work: impl FnMut(u64) -> Result<(), coordinode_core::budget::BudgetStop>,
-        mut visit: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
+        mut visit: impl FnMut(&[u8], &[u8], S) -> Result<(), E>,
     ) -> Result<(), E>
     where
         E: From<coordinode_storage::error::StorageError>
             + From<coordinode_core::budget::BudgetStop>,
     {
         let parts = row_partitions(prefix);
-        txn.prefix_for_each_merged_uncharged(parts, prefix, work, |key, value| {
+        txn.prefix_for_each_record(parts, prefix, work, |key, value, revision| {
             // A copy of a temporal node's state is no node row.
             if is_node_copy(value) {
                 return Ok(());
             }
-            visit(key, value)
+            visit(key, value, revision)
         })
+    }
+
+    /// The page [`NodeStore::prefix_scan_paged_tracked`] reads, its rows
+    /// holding what `S` keeps of their revisions.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure.
+    pub fn prefix_scan_paged_records<S: KeepRevision>(
+        txn: &mut Transaction,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+    ) -> StoreResult<PagedScan<S>> {
+        merge_pages(row_partitions(prefix), limit, |part| {
+            Ok(txn.prefix_scan_paged_records(part, prefix, start_after, limit)?)
+        })
+    }
+
+    /// The record [`NodeStore::get_raw_tracked`] reads, as stored, with what
+    /// `S` keeps of its revision: the transaction's own changes to the node
+    /// are applied first, and a record they made has no revision yet.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, or a buffered change that does not decode.
+    pub fn get_raw_record<S: KeepRevision>(
+        txn: &mut Transaction,
+        shard_id: u16,
+        node_id: NodeId,
+    ) -> StoreResult<Option<(Vec<u8>, S)>> {
+        let key = encode_node_key(shard_id, node_id);
+        Self::materialize_pending_deltas(txn, &key)?;
+        // Reads are not tracked, as in [`Transaction::get`].
+        Ok(txn.read_record_with(Partition::Node, &key, |record| {
+            record
+                .filter(|(bytes, _)| !is_node_copy(bytes))
+                .map(|(bytes, revision)| (bytes.to_vec(), revision))
+        })?)
+    }
+
+    /// [`NodeStore::get_many_charged`] with what `S` keeps of each record's
+    /// revision beside it, from the one batched read.
+    ///
+    /// # Errors
+    ///
+    /// As [`NodeStore::get_many_charged`].
+    #[allow(clippy::type_complexity)]
+    pub fn get_many_records<'b, S: KeepRevision>(
+        txn: &Transaction,
+        shard_id: u16,
+        node_ids: &[NodeId],
+        budget: &'b coordinode_core::budget::QueryBudget,
+    ) -> StoreResult<(
+        Vec<Option<(NodeRecord, S)>>,
+        coordinode_core::budget::MemoryCharge<'b>,
+    )> {
+        Self::collect_charged(txn, shard_id, node_ids, budget, |record, revision| {
+            (record, revision)
+        })
+    }
+
+    /// The records of `node_ids`, each as `keep` makes it of the record and
+    /// its revision, in one list with the charge paying for it.
+    #[allow(clippy::type_complexity)]
+    fn collect_charged<'b, S: KeepRevision, T>(
+        txn: &Transaction,
+        shard_id: u16,
+        node_ids: &[NodeId],
+        budget: &'b coordinode_core::budget::QueryBudget,
+        keep: impl Fn(NodeRecord, S) -> T,
+    ) -> StoreResult<(Vec<Option<T>>, coordinode_core::budget::MemoryCharge<'b>)> {
+        // A list longer than memory asks for more than any limit.
+        let list = node_ids
+            .len()
+            .checked_mul(core::mem::size_of::<Option<T>>())
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .unwrap_or(u64::MAX);
+        let mut charge = budget.reserve(list)?;
+        let mut records = no_records(node_ids.len());
+        // Each record's struct sits in the list charged above; its heap is
+        // charged before it is decoded.
+        Self::for_each_record_of(txn, shard_id, node_ids, Some(budget), |slot, record| {
+            if let Some((bytes, revision)) = record {
+                let record = Self::decode_record_charged(bytes, &mut charge)?;
+                records[slot] = Some(keep(record, revision));
+            }
+            Ok::<(), StoreError>(())
+        })?;
+        Ok((records, charge))
+    }
+
+    /// The record of `node_id` in `snapshot`, or the latest one without it,
+    /// with its key and what `S` keeps of its revision: what
+    /// [`NodeStore::read_record_at_snapshot`] reads. A record read without a
+    /// snapshot names no revision.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, or a record that does not decode.
+    #[allow(clippy::type_complexity)]
+    pub fn read_revised_at_snapshot<S: KeepRevision>(
+        engine: &StorageEngine,
+        snapshot: Option<lsm_tree::SeqNo>,
+        shard_id: u16,
+        node_id: NodeId,
+    ) -> StoreResult<(Vec<u8>, Option<(NodeRecord, S)>)> {
+        let key = encode_node_key(shard_id, node_id);
+        let record = match snapshot {
+            Some(snap) => {
+                engine.with_snapshot_record(&snap, Partition::Node, &key, |record| {
+                    record
+                        .filter(|(bytes, _)| !is_node_copy(bytes))
+                        .map(|(bytes, revision)| {
+                            Ok::<_, StoreError>((Self::decode_record(bytes)?, S::keep(|| revision)))
+                        })
+                        .transpose()
+                })??
+            }
+            None => {
+                let bytes = Self::ordinary(engine.get(Partition::Node, &key)?);
+                let record = bytes.as_deref().map(Self::decode_record).transpose()?;
+                record.map(|record| (record, S::keep(|| UNKNOWN_REVISION)))
+            }
+        };
+        Ok((key, record))
     }
 
     /// Visit every node record of shard `shard_id` as `txn` sees them, its own
@@ -858,16 +985,17 @@ impl LocalNodeStore {
     /// they are held, never copied: a reader under a budget charges them
     /// first, and the record before it decodes it with
     /// [`Self::decode_record_charged`]. `work` is told of each row read, and
-    /// stops the scan with what it fails with.
+    /// stops the scan with what it fails with. Beside the bytes comes what
+    /// `S` keeps of the record's revision.
     ///
     /// # Errors
     ///
     /// A storage failure, or the first error of `work` or `visit`.
-    pub fn for_each_stored_in_shard<E>(
+    pub fn for_each_stored_in_shard<S: KeepRevision, E>(
         txn: &Transaction,
         shard_id: u16,
         work: impl FnMut(u64) -> Result<(), coordinode_core::budget::BudgetStop>,
-        mut visit: impl FnMut(NodeId, &[u8]) -> Result<(), E>,
+        mut visit: impl FnMut(NodeId, &[u8], S) -> Result<(), E>,
     ) -> Result<(), E>
     where
         E: From<coordinode_storage::error::StorageError>
@@ -876,10 +1004,10 @@ impl LocalNodeStore {
         let prefix = Self.shard_scan_prefix(shard_id);
         // The versions of temporal nodes are kept apart, and not walked.
         let parts = &[Partition::Node];
-        txn.prefix_for_each_merged_uncharged(parts, &prefix, work, |key, value| {
+        txn.prefix_for_each_record(parts, &prefix, work, |key, value, revision| {
             match coordinode_core::graph::node::decode_node_key(key) {
                 // A copy of a temporal node's state is no node record.
-                Some((_, id)) if !is_node_copy(value) => visit(id, value),
+                Some((_, id)) if !is_node_copy(value) => visit(id, value, revision),
                 _ => Ok(()),
             }
         })
@@ -903,6 +1031,28 @@ impl LocalNodeStore {
         node_ids: &[NodeId],
         budget: Option<&coordinode_core::budget::QueryBudget>,
         mut each: impl FnMut(usize, Option<&[u8]>) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        E: From<coordinode_storage::error::StorageError>
+            + From<coordinode_core::budget::BudgetStop>,
+    {
+        Self::for_each_record_of(txn, shard_id, node_ids, budget, |slot, record| {
+            each(slot, record.map(|(bytes, ())| bytes))
+        })
+    }
+
+    /// [`Self::for_each_stored_of`] handing `each` what `S` keeps of every
+    /// record's revision beside its bytes.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::for_each_stored_of`].
+    pub fn for_each_record_of<S: KeepRevision, E>(
+        txn: &Transaction,
+        shard_id: u16,
+        node_ids: &[NodeId],
+        budget: Option<&coordinode_core::budget::QueryBudget>,
+        mut each: impl FnMut(usize, Option<(&[u8], S)>) -> Result<(), E>,
     ) -> Result<(), E>
     where
         E: From<coordinode_storage::error::StorageError>
@@ -934,13 +1084,10 @@ impl LocalNodeStore {
                 .iter()
                 .map(<[u8; NODE_KEY_LEN]>::as_slice),
         );
-        txn.multi_read_untracked_each(
-            Partition::Node,
-            &key_refs,
-            budget,
+        txn.multi_read_records_each(Partition::Node, &key_refs, budget, |slot, record| {
             // A copy of a temporal node's state is no node record.
-            |slot, value| each(slot, Self::ordinary(value)),
-        )
+            each(slot, record.filter(|(bytes, _)| !is_node_copy(bytes)))
+        })
     }
 
     /// `bytes` as a node record read, a copy of a temporal node's state
@@ -1262,6 +1409,17 @@ impl LocalNodeStore {
             && Partition::of_node_row(key) == partition
     }
 
+    /// Whether the writes staged in `buffer` replace or remove the record of
+    /// node `node_id`. A change staged as a merge operand is not in a write
+    /// buffer.
+    pub fn is_written_in(
+        buffer: &coordinode_storage::engine::transaction::WriteBuffer,
+        shard_id: u16,
+        node_id: NodeId,
+    ) -> bool {
+        buffer.contains_key(&(Partition::Node, encode_node_key(shard_id, node_id)))
+    }
+
     /// The version of the commit that last wrote the node row `key`, as
     /// `txn` conditions on it (`Transaction::record_condition`).
     ///
@@ -1446,23 +1604,7 @@ impl NodeStore for LocalNodeStore {
         Vec<Option<NodeRecord>>,
         coordinode_core::budget::MemoryCharge<'b>,
     )> {
-        // A list longer than memory asks for more than any limit.
-        let list = node_ids
-            .len()
-            .checked_mul(core::mem::size_of::<Option<NodeRecord>>())
-            .and_then(|bytes| u64::try_from(bytes).ok())
-            .unwrap_or(u64::MAX);
-        let mut charge = budget.reserve(list)?;
-        let mut records = no_records(node_ids.len());
-        // Each record's struct sits in the list charged above; its heap is
-        // charged before it is decoded.
-        Self::for_each_stored_of(txn, shard_id, node_ids, Some(budget), |slot, bytes| {
-            if let Some(bytes) = bytes {
-                records[slot] = Some(Self::decode_record_charged(bytes, &mut charge)?);
-            }
-            Ok::<(), StoreError>(())
-        })?;
-        Ok((records, charge))
+        Self::collect_charged(txn, shard_id, node_ids, budget, |record, ()| record)
     }
 
     fn get_raw_tracked(
@@ -1471,11 +1613,8 @@ impl NodeStore for LocalNodeStore {
         shard_id: u16,
         node_id: NodeId,
     ) -> StoreResult<Option<Vec<u8>>> {
-        let key = encode_node_key(shard_id, node_id);
-        // RYOW: surface pending document deltas for this node before the
-        // OCC-tracked read.
-        Self::materialize_pending_deltas(txn, &key)?;
-        Ok(Self::ordinary(txn.get(Partition::Node, &key)?))
+        let record = Self::get_raw_record(txn, shard_id, node_id)?;
+        Ok(record.map(|(bytes, ())| bytes))
     }
 
     fn peek_raw(
@@ -1623,9 +1762,7 @@ impl NodeStore for LocalNodeStore {
         start_after: Option<&[u8]>,
         limit: usize,
     ) -> StoreResult<PagedScan> {
-        merge_pages(row_partitions(prefix), limit, |part| {
-            Ok(txn.prefix_scan_paged(part, prefix, start_after, limit)?)
-        })
+        Self::prefix_scan_paged_records(txn, prefix, start_after, limit)
     }
 
     fn prefix_scan_paged_charged(
@@ -1797,17 +1934,8 @@ impl NodeStore for LocalNodeStore {
         shard_id: u16,
         node_id: NodeId,
     ) -> StoreResult<(Vec<u8>, Option<NodeRecord>)> {
-        let key = encode_node_key(shard_id, node_id);
-        let record = match snapshot {
-            Some(snap) => engine.with_snapshot_value(&snap, Partition::Node, &key, |bytes| {
-                Self::ordinary(bytes).map(Self::decode_record).transpose()
-            })??,
-            None => {
-                let bytes = Self::ordinary(engine.get(Partition::Node, &key)?);
-                bytes.as_deref().map(Self::decode_record).transpose()?
-            }
-        };
-        Ok((key, record))
+        let (key, record) = Self::read_revised_at_snapshot(engine, snapshot, shard_id, node_id)?;
+        Ok((key, record.map(|(record, ())| record)))
     }
 
     fn read_raw_at_snapshot(
@@ -1980,7 +2108,7 @@ impl NodeStore for LocalNodeStore {
     ) -> StoreResult<()> {
         // No budget to count to.
         let work = |_| Ok(());
-        Self::for_each_stored_in_shard(txn, shard_id, work, |node_id, bytes| {
+        Self::for_each_stored_in_shard(txn, shard_id, work, |node_id, bytes, ()| {
             visit(node_id, Self::decode_record(bytes)?)
         })
     }

@@ -36,12 +36,12 @@ use coordinode_core::txn::sought::SoughtMatch;
 use coordinode_core::txn::timestamp::{Timestamp, TimestampOracle};
 use coordinode_core::txn::write_concern::{Journal, WriteConcern};
 
-use crate::engine::StorageSnapshot;
 use crate::engine::coordinator::{MultiModalCoordinator, OccScope, SnapshotPin};
 use crate::engine::core::StorageEngine;
 use crate::engine::merge::{encode_add_batch, encode_counter_delta, encode_remove};
 use crate::engine::open_txns::OpenTransaction;
 use crate::engine::partition::Partition;
+use crate::engine::{KeepRevision, StorageSnapshot};
 use crate::error::{StorageError, StorageResult};
 
 /// A key/value pair returned by [`Transaction::prefix_scan`].
@@ -1792,6 +1792,40 @@ impl<'a> Transaction<'a> {
         key: &[u8],
         read: impl FnOnce(Option<&[u8]>) -> R,
     ) -> StorageResult<R> {
+        self.read_record_with(part, key, |record: Option<(&[u8], ())>| {
+            read(record.map(|(value, ())| value))
+        })
+    }
+
+    /// `revision` as a reader of this transaction is told it. Without a
+    /// snapshot none is told, in every form of read: whether the latest
+    /// value comes from the cache, which keeps no stamp, or from the tree is
+    /// not the reader's to see.
+    #[inline]
+    fn told_revision(&self, revision: u64) -> u64 {
+        if self.snapshot.is_some() {
+            revision
+        } else {
+            crate::engine::UNKNOWN_REVISION
+        }
+    }
+
+    /// [`Self::read_with`] handing `read` what `S` keeps of the value's
+    /// revision beside it, taken from the same bytes. A value this
+    /// transaction wrote has no revision yet, and one read without a
+    /// snapshot names none: both are [`crate::engine::UNKNOWN_REVISION`].
+    ///
+    /// # Errors
+    ///
+    /// A storage failure.
+    #[inline]
+    pub fn read_record_with<S: KeepRevision, R>(
+        &self,
+        part: Partition,
+        key: &[u8],
+        read: impl FnOnce(Option<(&[u8], S)>) -> R,
+    ) -> StorageResult<R> {
+        let unknown = || S::keep(|| crate::engine::UNKNOWN_REVISION);
         // Read-your-own-writes: a value this transaction wrote shadows storage
         // and is deliberately NOT added to the OCC read-set (you cannot
         // conflict with yourself). A statement that wrote nothing, every read,
@@ -1799,11 +1833,18 @@ impl<'a> Transaction<'a> {
         if !self.write_buffer.is_empty()
             && let Some(buffered) = self.write_buffer.get(&(part, key.to_vec()))
         {
-            return Ok(read(buffered.as_deref()));
+            return Ok(read(buffered.as_deref().map(|value| (value, unknown()))));
         }
         match self.snapshot {
-            Some(snap) => self.engine.with_snapshot_value(&snap, part, key, read),
-            None => Ok(read(self.engine.get(part, key)?.as_deref())),
+            Some(snap) => self
+                .engine
+                .with_snapshot_record(&snap, part, key, |record| {
+                    read(record.map(|(value, revision)| (value, S::keep(|| revision))))
+                }),
+            None => {
+                let value = self.engine.get(part, key)?;
+                Ok(read(value.as_deref().map(|value| (value, unknown()))))
+            }
         }
     }
 
@@ -2222,19 +2263,12 @@ impl<'a> Transaction<'a> {
         Ok(out)
     }
 
-    /// [`Self::multi_read_untracked`] handing each key's value to `each`
-    /// where it is held instead of copying it out: `each` gets the key's
-    /// index and its value or `None`, once per key, in no promised order.
-    /// A key this transaction wrote is answered from its write buffer (a
-    /// delete there is `None`), the others with one batched read through the
-    /// transaction's snapshot, or the latest state without one. A reader
-    /// holding to a memory budget charges a value before it copies or decodes
-    /// it; under `budget`, what this read keeps aside for the keys is charged
-    /// before it exists, as in [`StorageEngine::multi_get_each`].
+    /// [`Self::multi_read_untracked_each`] for a reader that takes no
+    /// revisions.
     ///
     /// # Errors
     ///
-    /// A storage failure, the budget's refusal, or what `each` returns.
+    /// As [`Self::multi_read_records_each`].
     pub fn multi_read_untracked_each<
         E: From<StorageError> + From<coordinode_core::budget::BudgetStop>,
     >(
@@ -2243,6 +2277,36 @@ impl<'a> Transaction<'a> {
         keys: &[&[u8]],
         budget: Option<&coordinode_core::budget::QueryBudget>,
         mut each: impl FnMut(usize, Option<&[u8]>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.multi_read_records_each(part, keys, budget, |slot, record: Option<(&[u8], ())>| {
+            each(slot, record.map(|(value, ())| value))
+        })
+    }
+
+    /// [`Self::multi_read_untracked`] handing each key's value to `each`
+    /// where it is held instead of copying it out: `each` gets the key's
+    /// index and its value or `None`, once per key, in no promised order.
+    /// A key this transaction wrote is answered from its write buffer (a
+    /// delete there is `None`), the others with one batched read through the
+    /// transaction's snapshot, or the latest state without one. A reader
+    /// holding to a memory budget charges a value before it copies or decodes
+    /// it; under `budget`, what this read keeps aside for the keys is charged
+    /// before it exists, as in [`StorageEngine::multi_get_each`]. Beside a
+    /// value comes what `S` keeps of its revision, as in
+    /// [`Self::read_record_with`].
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, the budget's refusal, or what `each` returns.
+    pub fn multi_read_records_each<
+        S: KeepRevision,
+        E: From<StorageError> + From<coordinode_core::budget::BudgetStop>,
+    >(
+        &self,
+        part: Partition,
+        keys: &[&[u8]],
+        budget: Option<&coordinode_core::budget::QueryBudget>,
+        mut each: impl FnMut(usize, Option<(&[u8], S)>) -> Result<(), E>,
     ) -> Result<(), E> {
         // The write buffer is probed with one key buffer as long as the
         // longest key, reused for every key.
@@ -2276,10 +2340,11 @@ impl<'a> Transaction<'a> {
 
         if !miss_keys.is_empty() {
             let mut read = |n: usize, value: Option<crate::engine::core::StoredValue<'_>>| {
-                each(
-                    miss_idx[n],
-                    value.map(crate::engine::core::StoredValue::as_bytes),
-                )
+                let record = value.map(|value| {
+                    let revision = S::keep(|| self.told_revision(value.revision()));
+                    (value.as_bytes(), revision)
+                });
+                each(miss_idx[n], record)
             };
             match self.snapshot {
                 Some(snap) => self
@@ -2304,7 +2369,8 @@ impl<'a> Transaction<'a> {
             probe.1.clear();
             probe.1.extend_from_slice(key);
             if let Some(buffered) = self.write_buffer.get(&probe) {
-                each(i, buffered.as_deref())?;
+                let unknown = S::keep(|| crate::engine::UNKNOWN_REVISION);
+                each(i, buffered.as_deref().map(|value| (value, unknown)))?;
             }
         }
         Ok(())
@@ -4964,11 +5030,11 @@ impl<'a> Transaction<'a> {
     where
         E: From<StorageError> + From<coordinode_core::budget::BudgetStop>,
     {
-        self.prefix_for_each_merged_uncharged(
+        self.prefix_for_each_record(
             parts,
             prefix,
             |units| budget.work(units),
-            |key, value| {
+            |key, value, ()| {
                 let _row = budget.reserve(row_bytes(key, value))?;
                 visit(key, value)
             },
@@ -4978,17 +5044,20 @@ impl<'a> Transaction<'a> {
     /// [`Self::prefix_for_each_merged`] for a reader that charges the rows
     /// itself: nothing is reserved for a row, so `visit` pays for its bytes
     /// first, from memory it reserved for many. `work` is told of each row
-    /// read, and stops the scan with what it fails with.
+    /// read, and stops the scan with what it fails with. `visit` also gets
+    /// what `S` keeps of each row's revision, taken from the row read; a row
+    /// this transaction wrote has none yet
+    /// ([`crate::engine::UNKNOWN_REVISION`]).
     ///
     /// # Errors
     ///
     /// A storage failure, or the first error of `work` or `visit`.
-    pub fn prefix_for_each_merged_uncharged<E>(
+    pub fn prefix_for_each_record<S: KeepRevision, E>(
         &self,
         parts: &[Partition],
         prefix: &[u8],
         mut work: impl FnMut(u64) -> Result<(), coordinode_core::budget::BudgetStop>,
-        mut visit: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
+        mut visit: impl FnMut(&[u8], &[u8], S) -> Result<(), E>,
     ) -> Result<(), E>
     where
         E: From<StorageError> + From<coordinode_core::budget::BudgetStop>,
@@ -5032,7 +5101,8 @@ impl<'a> Transaction<'a> {
                 return Ok(());
             };
             work(1)?;
-            visit(row.key(), row.value())?;
+            let revision = S::keep(|| self.told_revision(row.revision()));
+            visit(row.key(), row.value(), revision)?;
         }
     }
 
@@ -5126,6 +5196,22 @@ impl<'a> Transaction<'a> {
         start_after: Option<&[u8]>,
         limit: usize,
     ) -> StorageResult<PagedScan> {
+        self.prefix_scan_paged_records(part, prefix, start_after, limit)
+    }
+
+    /// [`Self::prefix_scan_paged`] whose rows also hold what `S` keeps of
+    /// their revisions.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure.
+    pub fn prefix_scan_paged_records<S: KeepRevision>(
+        &mut self,
+        part: Partition,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+    ) -> StorageResult<PagedScan<S>> {
         let start = match start_after {
             Some(after) => {
                 // The smallest key strictly greater than `after`.
@@ -5138,7 +5224,7 @@ impl<'a> Transaction<'a> {
         let end = prefix_upper_bound(prefix);
         let iter = self.base_range_seekable(part, &start, &end)?;
 
-        let mut rows: Vec<KvPair> = Vec::with_capacity(limit);
+        let mut rows = Vec::with_capacity(limit);
         let mut exhausted = true;
         for guard in iter {
             let (key, value) = guard.into_inner()?;
@@ -5150,7 +5236,8 @@ impl<'a> Transaction<'a> {
                 exhausted = false;
                 break;
             }
-            rows.push((key.to_vec(), value.to_vec()));
+            let revision = S::keep(|| self.told_revision(value.revision()));
+            rows.push((key.to_vec(), revision.page(&value)));
         }
 
         // Paged rows are not conflict-tracked by default. This is the exact
@@ -5158,7 +5245,7 @@ impl<'a> Transaction<'a> {
         // observed page into the conflict set would make large read-mostly
         // transactions unable to commit next to any writer. FOR UPDATE opts
         // the rows the caller will update back in, via `ensure_occ_scope`.
-        let last_key = rows.last().map(|(k, _)| k.clone());
+        let last_key = rows.last().map(|(k, _): &(Vec<u8>, _)| k.clone());
         Ok(PagedScan {
             rows,
             last_key,
@@ -5308,6 +5395,14 @@ impl MergeRow<'_> {
             Self::Own(_, value) => value,
         }
     }
+
+    /// The timestamp of the commit that wrote the row.
+    fn revision(&self) -> u64 {
+        match self {
+            Self::Stored(_, value) => value.revision(),
+            Self::Own(..) => crate::engine::UNKNOWN_REVISION,
+        }
+    }
 }
 
 /// A transaction's own writes under a prefix: each key with its value, or
@@ -5384,10 +5479,12 @@ impl<'s> MergeSource<'s> {
     }
 }
 
-/// One page of a keyset-resumed prefix scan (see [`Transaction::prefix_scan_paged`]).
-pub struct PagedScan {
+/// One page of a keyset-resumed prefix scan (see
+/// [`Transaction::prefix_scan_paged`]), its rows holding what `S` keeps of
+/// their revisions.
+pub struct PagedScan<S: KeepRevision = ()> {
     /// The page's rows, in key order.
-    pub rows: Vec<KvPair>,
+    pub rows: Vec<(Vec<u8>, S::Paged)>,
     /// Storage key of the last row returned: the resume point for the next page.
     /// `None` when the page is empty.
     pub last_key: Option<Vec<u8>>,

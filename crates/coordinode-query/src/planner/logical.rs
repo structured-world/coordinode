@@ -5,7 +5,9 @@
 //! (physical plan handles that).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use super::record_revisions::AskedRevisions;
 use crate::plan::{Direction, LengthBound};
 use coordinode_core::graph::stats::StorageStats;
 use coordinode_core::graph::types::{Value, VectorConsistencyMode};
@@ -279,6 +281,11 @@ pub enum LogicalOp {
         input: Box<LogicalOp>,
         items: Vec<ProjectItem>,
         distinct: bool,
+        /// The nodes `input` has to bring the record revisions of, for the
+        /// items here or for a name they pass on. `None` for none, which a
+        /// plan is built with
+        /// ([`asked_revisions`](super::record_revisions::asked_revisions)).
+        asked_revisions: Option<Arc<AskedRevisions>>,
     },
 
     /// Aggregate: GROUP BY + aggregate functions.
@@ -1085,6 +1092,9 @@ pub enum LogicalOp {
         input: Box<LogicalOp>,
         body: Box<LogicalOp>,
         optional: bool,
+        /// The nodes the operators of `body` have to bring the record
+        /// revisions of, as [`LogicalOp::Project`] says of its input.
+        asked_revisions: Option<Arc<AskedRevisions>>,
     },
 
     /// Empty input (no rows, used as leaf for standalone CREATE).
@@ -1327,6 +1337,15 @@ impl LogicalOp {
     /// own, its inputs', the MERGE and UPSERT patterns' and SET items'), at
     /// its top: the expression's children are `f`'s to reach.
     pub fn for_each_expr_mut(&mut self, f: &mut impl FnMut(&mut crate::plan::expr::Expr)) {
+        self.for_each_child_mut(&mut |child| match child {
+            OpChild::Op(op) => op.for_each_expr_mut(f),
+            OpChild::Expr(expr) => f(expr),
+        });
+    }
+
+    /// Call `f` on each direct child of this operator: the operators it runs,
+    /// the MERGE and UPSERT patterns among them, and its own expressions.
+    pub(crate) fn for_each_child_mut(&mut self, f: &mut impl FnMut(OpChild<'_>)) {
         match self {
             // Opaque extension payload carries no expressions.
             LogicalOp::Extension { .. } => {}
@@ -1339,20 +1358,20 @@ impl LogicalOp {
                 edge_filters,
                 ..
             } => {
-                input.for_each_expr_mut(f);
+                f(OpChild::Op(input));
                 for_each_property_expr(target_filters, f);
                 for_each_property_expr(edge_filters, f);
             }
-            LogicalOp::IndexScan { value_expr, .. } => f(value_expr),
-            LogicalOp::NodeCountFromCounter { fallback, .. } => fallback.for_each_expr_mut(f),
+            LogicalOp::IndexScan { value_expr, .. } => f(OpChild::Expr(value_expr)),
+            LogicalOp::NodeCountFromCounter { fallback, .. } => f(OpChild::Op(fallback)),
             LogicalOp::Filter { input, predicate } => {
-                input.for_each_expr_mut(f);
-                f(predicate);
+                f(OpChild::Op(input));
+                f(OpChild::Expr(predicate));
             }
             LogicalOp::Project { input, items, .. } => {
-                input.for_each_expr_mut(f);
+                f(OpChild::Op(input));
                 for item in items {
-                    f(&mut item.expr);
+                    f(OpChild::Expr(&mut item.expr));
                 }
             }
             LogicalOp::Aggregate {
@@ -1360,55 +1379,57 @@ impl LogicalOp {
                 group_by,
                 aggregates,
             } => {
-                input.for_each_expr_mut(f);
-                group_by.iter_mut().for_each(&mut *f);
+                f(OpChild::Op(input));
+                for key in group_by {
+                    f(OpChild::Expr(key));
+                }
                 for agg in aggregates {
-                    f(&mut agg.arg);
+                    f(OpChild::Expr(&mut agg.arg));
                 }
             }
             LogicalOp::Sort { input, items } => {
-                input.for_each_expr_mut(f);
+                f(OpChild::Op(input));
                 for item in items {
-                    f(&mut item.expr);
+                    f(OpChild::Expr(&mut item.expr));
                 }
             }
             LogicalOp::Limit { input, count } | LogicalOp::Skip { input, count } => {
-                input.for_each_expr_mut(f);
-                f(count);
+                f(OpChild::Op(input));
+                f(OpChild::Expr(count));
             }
             LogicalOp::CartesianProduct { left, right }
             | LogicalOp::LeftOuterJoin { left, right } => {
-                left.for_each_expr_mut(f);
-                right.for_each_expr_mut(f);
+                f(OpChild::Op(left));
+                f(OpChild::Op(right));
             }
             LogicalOp::Union { inputs, .. } => {
                 for input in inputs {
-                    input.for_each_expr_mut(f);
+                    f(OpChild::Op(input));
                 }
             }
             LogicalOp::Foreach {
                 input, list, body, ..
             } => {
-                input.for_each_expr_mut(f);
-                f(list);
-                body.for_each_expr_mut(f);
+                f(OpChild::Op(input));
+                f(OpChild::Expr(list));
+                f(OpChild::Op(body));
             }
             LogicalOp::CallSubquery { input, body, .. } => {
-                input.for_each_expr_mut(f);
-                body.for_each_expr_mut(f);
+                f(OpChild::Op(input));
+                f(OpChild::Op(body));
             }
             LogicalOp::CreateNode {
                 input, properties, ..
             } => {
                 if let Some(inp) = input {
-                    inp.for_each_expr_mut(f);
+                    f(OpChild::Op(inp));
                 }
                 for_each_property_expr(properties, f);
             }
             LogicalOp::CreateEdge {
                 input, properties, ..
             } => {
-                input.for_each_expr_mut(f);
+                f(OpChild::Op(input));
                 for_each_property_expr(properties, f);
             }
             LogicalOp::Update {
@@ -1416,23 +1437,23 @@ impl LogicalOp {
                 items,
                 violation_mode: _,
             } => {
-                input.for_each_expr_mut(f);
+                f(OpChild::Op(input));
                 for_each_set_expr(items, f);
             }
             LogicalOp::RemoveOp { input, .. }
             | LogicalOp::Delete { input, .. }
             | LogicalOp::TextFilter { input, .. }
             | LogicalOp::ShortestPath { input, .. }
-            | LogicalOp::RedirectEdges { input, .. } => input.for_each_expr_mut(f),
+            | LogicalOp::RedirectEdges { input, .. } => f(OpChild::Op(input)),
             LogicalOp::DetachDocument {
                 input, transfer, ..
             }
             | LogicalOp::AttachDocument {
                 input, transfer, ..
             } => {
-                input.for_each_expr_mut(f);
+                f(OpChild::Op(input));
                 if let Some(t) = transfer {
-                    f(&mut t.predicate);
+                    f(OpChild::Expr(&mut t.predicate));
                 }
             }
             LogicalOp::Merge {
@@ -1441,7 +1462,7 @@ impl LogicalOp {
                 on_create,
                 ..
             } => {
-                pattern.for_each_expr_mut(f);
+                f(OpChild::Op(pattern));
                 for_each_set_expr(on_match, f);
                 for_each_set_expr(on_create, f);
             }
@@ -1450,13 +1471,13 @@ impl LogicalOp {
                 on_match,
                 on_create,
             } => {
-                pattern.for_each_expr_mut(f);
+                f(OpChild::Op(pattern));
                 for_each_set_expr(on_match, f);
-                on_create.for_each_expr_mut(f);
+                f(OpChild::Op(on_create));
             }
             LogicalOp::Unwind { input, expr, .. } => {
-                input.for_each_expr_mut(f);
-                f(expr);
+                f(OpChild::Op(input));
+                f(OpChild::Expr(expr));
             }
             LogicalOp::VectorFilter {
                 input,
@@ -1476,11 +1497,11 @@ impl LogicalOp {
                 query_vector,
                 ..
             } => {
-                input.for_each_expr_mut(f);
-                f(vector_expr);
-                f(query_vector);
+                f(OpChild::Op(input));
+                f(OpChild::Expr(vector_expr));
+                f(OpChild::Expr(query_vector));
             }
-            LogicalOp::HnswScan { query_vector, .. } => f(query_vector),
+            LogicalOp::HnswScan { query_vector, .. } => f(OpChild::Expr(query_vector)),
             // The query string is a literal the planner extracted.
             LogicalOp::TextIndexScan { .. } => {}
             LogicalOp::MaxSimTopK {
@@ -1489,18 +1510,18 @@ impl LogicalOp {
                 query_expr,
                 ..
             } => {
-                input.for_each_expr_mut(f);
-                f(doc_expr);
-                f(query_expr);
+                f(OpChild::Op(input));
+                f(OpChild::Expr(doc_expr));
+                f(OpChild::Expr(query_expr));
             }
             LogicalOp::EncryptedFilter {
                 input,
                 field_expr,
                 token_expr,
             } => {
-                input.for_each_expr_mut(f);
-                f(field_expr);
-                f(token_expr);
+                f(OpChild::Op(input));
+                f(OpChild::Expr(field_expr));
+                f(OpChild::Expr(token_expr));
             }
             LogicalOp::ProcedureCall {
                 input,
@@ -1508,8 +1529,10 @@ impl LogicalOp {
                 filter,
                 ..
             } => {
-                input.for_each_expr_mut(f);
-                args.iter_mut().chain(filter).for_each(f);
+                f(OpChild::Op(input));
+                for expr in args.iter_mut().chain(filter) {
+                    f(OpChild::Expr(expr));
+                }
             }
             LogicalOp::RankFuse {
                 input,
@@ -1518,12 +1541,10 @@ impl LogicalOp {
                 query_text,
                 ..
             } => {
-                input.for_each_expr_mut(f);
-                methods
-                    .iter_mut()
-                    .chain(query_vector)
-                    .chain(query_text)
-                    .for_each(f);
+                f(OpChild::Op(input));
+                for expr in methods.iter_mut().chain(query_vector).chain(query_text) {
+                    f(OpChild::Expr(expr));
+                }
             }
             LogicalOp::DocScore {
                 input,
@@ -1533,16 +1554,15 @@ impl LogicalOp {
                 gamma,
                 ..
             } => {
-                input.for_each_expr_mut(f);
-                f(query_vector);
-                f(alpha);
-                f(beta);
-                f(gamma);
+                f(OpChild::Op(input));
+                for expr in [query_vector, alpha, beta, gamma] {
+                    f(OpChild::Expr(expr));
+                }
             }
             LogicalOp::MergeNodes {
                 input, conflict, ..
             } => {
-                input.for_each_expr_mut(f);
+                f(OpChild::Op(input));
                 if let crate::plan::MergeNodesConflictStrategy::SetExpressions(items) = conflict {
                     for_each_set_expr(items, f);
                 }
@@ -1553,16 +1573,16 @@ impl LogicalOp {
                 as_of,
                 ..
             } => {
-                input.for_each_expr_mut(f);
+                f(OpChild::Op(input));
                 for_each_set_expr(set_items, f);
                 if let Some(e) = as_of {
-                    f(e);
+                    f(OpChild::Expr(e));
                 }
             }
             LogicalOp::RetypeNode {
                 input, set_items, ..
             } => {
-                input.for_each_expr_mut(f);
+                f(OpChild::Op(input));
                 for_each_set_expr(set_items, f);
             }
             LogicalOp::AlterLabel { .. }
@@ -1602,29 +1622,35 @@ impl LogicalOp {
     }
 }
 
+/// A direct child of a [`LogicalOp`]: an operator it runs, or an expression
+/// of its own.
+pub(crate) enum OpChild<'a> {
+    /// An input, a body or a pattern.
+    Op(&'a mut LogicalOp),
+    /// A predicate, item, key, argument or value.
+    Expr(&'a mut crate::plan::expr::Expr),
+}
+
 /// Call `f` on the expression each named property is given or compared to.
 fn for_each_property_expr(
     properties: &mut [(String, crate::plan::expr::Expr)],
-    f: &mut impl FnMut(&mut crate::plan::expr::Expr),
+    f: &mut impl FnMut(OpChild<'_>),
 ) {
     for (_, expr) in properties {
-        f(expr);
+        f(OpChild::Expr(expr));
     }
 }
 
 /// Call `f` on the expressions of SET `items`.
-fn for_each_set_expr(
-    items: &mut [crate::plan::SetItem],
-    f: &mut impl FnMut(&mut crate::plan::expr::Expr),
-) {
+fn for_each_set_expr(items: &mut [crate::plan::SetItem], f: &mut impl FnMut(OpChild<'_>)) {
     use crate::plan::SetItem;
     for item in items {
         match item {
             SetItem::Property { expr, .. }
             | SetItem::PropertyPath { expr, .. }
             | SetItem::ReplaceProperties { expr, .. }
-            | SetItem::MergeProperties { expr, .. } => f(expr),
-            SetItem::DocFunction { value_expr, .. } => f(value_expr),
+            | SetItem::MergeProperties { expr, .. } => f(OpChild::Expr(expr)),
+            SetItem::DocFunction { value_expr, .. } => f(OpChild::Expr(value_expr)),
             SetItem::AddLabel { .. } => {}
         }
     }
@@ -2095,6 +2121,7 @@ fn estimate_op_cost(
             input,
             body,
             optional,
+            ..
         } => {
             let (input_cost, input_rows) = estimate_op_cost(input, defaults, stats, hints);
             let (body_cost, body_rows) = estimate_op_cost(body, defaults, stats, hints);
@@ -2635,6 +2662,7 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             input,
             items,
             distinct,
+            ..
         } => {
             let dist = tag(*distinct, " DISTINCT");
             let cols: Vec<String> = items
@@ -2717,6 +2745,7 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             input,
             body,
             optional,
+            ..
         } => {
             let optional = tag(*optional, "Optional");
             output.push_str(&format!("{prefix}{optional}CallSubquery\n"));

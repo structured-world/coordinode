@@ -38,6 +38,8 @@ pub mod metadata;
 pub mod metered_fs;
 pub(crate) mod namespace_reaper;
 pub(crate) mod node_copies;
+#[cfg(any(test, feature = "test-faults"))]
+pub mod node_reads;
 pub mod open_sets;
 pub mod open_txns;
 pub mod operations;
@@ -51,6 +53,7 @@ pub mod retention_stats;
 pub(crate) mod revision;
 pub(crate) mod view_fs;
 pub use revision::UNKNOWN as UNKNOWN_REVISION;
+pub use revision::{KeepRevision, Revision};
 pub mod routing;
 pub mod scope;
 pub mod space;
@@ -287,6 +290,18 @@ impl Payload {
     #[inline]
     pub fn to_vec(&self) -> Vec<u8> {
         self.as_slice().to_vec()
+    }
+
+    /// The timestamp of the commit that wrote the record, read from the
+    /// stamp stored after the payload; [`revision::UNKNOWN`] for a record
+    /// that carries none.
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        if self.value.len() == self.len {
+            return revision::UNKNOWN;
+        }
+        // A value longer than its payload ends in exactly one stamp.
+        revision::split(&self.value).map_or(revision::UNKNOWN, |(_, revision)| revision)
     }
 }
 

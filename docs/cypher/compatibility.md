@@ -53,6 +53,7 @@ The common Neo4j scalar surface is implemented. See the [functions reference](./
 | `trim`, `ltrim`, `rtrim`, `btrim`, `left`, `right`, `substring`, `replace`, `split`, `reverse`, `normalize`, `charLength`, `isEmpty` | ✅ Supported |
 | `head`, `tail`, `last`, `range`, `nodes`, `relationships` | ✅ Supported |
 | `id`, `elementId`, `properties`, `keys` | ✅ Supported |
+| `recordVersion` (the commit a node was read at, for conditional commits) | 🔷 Extension |
 | Function names in any case (`COALESCE`, `toupper`) | ✅ Supported |
 | `dbms.procedures()`, `dbms.functions()`, `db.advisor.*` | ✅ Supported |
 | Other `db.*` / `dbms.*` built-in procedures | 📋 Planned |

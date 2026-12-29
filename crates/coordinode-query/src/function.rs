@@ -161,6 +161,12 @@ function_table! {
             category: "Scalar",
             description: "Returns the numeric id of a node.",
         },
+        RecordVersion {
+            names: ["recordVersion"],
+            params: "(input :: NODE) :: BINARY",
+            category: "Scalar",
+            description: "Returns the revision of the node value read, for a conditional commit.",
+        },
         Labels {
             names: ["labels"],
             params: "(input :: NODE) :: LIST<STRING>",

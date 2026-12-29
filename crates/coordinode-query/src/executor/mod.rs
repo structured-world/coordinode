@@ -12,6 +12,7 @@ pub mod instant;
 pub mod label_kinds;
 pub(crate) mod members;
 pub mod namespaces;
+pub(crate) mod revisions;
 pub mod row;
 pub mod runner;
 pub(crate) mod temporal_read;

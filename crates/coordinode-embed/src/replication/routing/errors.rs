@@ -454,6 +454,14 @@ fn to_wire(err: DatabaseError) -> wire::RoutedError {
                 EvalError::VectorDomain(e) => return to_wire(E::VectorDomain(e)),
                 // A spent budget is its own case, wherever it was met.
                 EvalError::Budget(stop) => return to_wire(E::Budget(stop)),
+                // Neither is arithmetic: each travels as the error it is
+                // answered as.
+                e @ EvalError::NotANode(_) => return to_wire(E::Semantic(e.to_string())),
+                EvalError::RevisionUnavailable => {
+                    return to_wire(E::RevisionUnavailable {
+                        partition: coordinode_storage::engine::partition::Partition::Node.name(),
+                    });
+                }
             }),
         }),
         E::VectorRefused {

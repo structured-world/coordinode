@@ -355,6 +355,7 @@ fn knn_without_index_detected_below_a_projection() {
                 group_key: None,
             }],
             distinct: false,
+            asked_revisions: None,
         }),
         count: crate::plan::expr::Expr::Literal(Value::Int(10)),
     });

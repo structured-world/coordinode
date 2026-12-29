@@ -38,6 +38,9 @@ pub struct ParsedQuery {
     /// other
     /// ([`shared_text_searches`](crate::planner::text_searches::shared_text_searches)).
     pub text_searches: Option<std::sync::Arc<crate::planner::text_searches::SharedSearches>>,
+    /// The nodes it asks the record revisions of, if it asks any
+    /// ([`asked_revisions`](crate::planner::record_revisions::asked_revisions)).
+    pub asked_revisions: Option<std::sync::Arc<crate::planner::record_revisions::AskedRevisions>>,
 }
 
 /// Whether a statement writes: through one of its own clauses, or through a
@@ -133,6 +136,8 @@ impl QueryFrontend for CypherFrontend {
         }
         let mut plan = crate::planner::build_logical_plan(&ast).map_err(FrontendError::Plan)?;
         let text_searches = crate::planner::text_searches::shared_text_searches(&mut plan);
+        let asked_revisions = crate::planner::record_revisions::asked_revisions(&mut plan)
+            .map_err(FrontendError::Plan)?;
         let vector_consistency_hinted = ast
             .hints
             .iter()
@@ -160,6 +165,7 @@ impl QueryFrontend for CypherFrontend {
                 calls: calls.into_inner(),
             },
             text_searches,
+            asked_revisions,
         })
     }
 

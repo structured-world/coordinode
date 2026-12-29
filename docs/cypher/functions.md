@@ -28,7 +28,27 @@ Functions that compute a single value from their arguments.
 | `now` | `now()` | Timestamp | Current timestamp (microseconds since epoch) |
 | `id` | `id(n)` | Integer | Raw 64-bit node identifier. **Neo4j v4 driver compatibility only** — use `elementId` for new code |
 | `elementId` | `elementId(n)` | String | 13-character Crockford base32 encoding of the node ID. Stable across schema changes; case-insensitive on input |
+| `recordVersion` 🔷 | `recordVersion(n)` | Binary | The version of node `n` as this query read it. See [Record version](#record-version) |
 
+### Record version ✅ 🔷
+
+`recordVersion(n)` returns the version of the state of `n` the query read: the timestamp of the commit that wrote it, as eight bytes, most significant first. The version and the properties in one row belong to the same write, whatever commits while the query runs. It is the version a [conditional commit](../guide/transactions.md#writing-at-the-version-you-read) holds to.
+
+```cypher
+MATCH (d:Definition)-[:DEFINES]->(n:Item)
+WHERE id(n) = $id
+WITH n, d AS definition
+RETURN n.state, recordVersion(n) AS item_version,
+       definition.body, recordVersion(definition) AS definition_version
+```
+
+- The function takes one argument, a variable bound to a node, under any name `WITH` gives it. Each node has its own version. An id, a map, a relationship or a property is an error (`INVALID_ARGUMENT`), and so is a variable that `UNWIND`, `FOREACH` or a list expression binds to an element of a list: `MATCH` the node to read its version. Another number of arguments is refused before the query reads anything.
+- It is `null` for a `null` node, such as an `OPTIONAL MATCH` without a match.
+- Writing an equal value again is a new version. Adding or removing a relationship does not change the version of the nodes it connects.
+- A node this transaction or statement created or changed has no version before the commit, and neither has a value no single commit is known to have written: a node of a `TEMPORAL` label, a row of a `STORAGE COLUMNAR` table, a historical state taken from the kept history. The query fails with `FAILED_PRECONDITION`, reason `REVISION_UNAVAILABLE`; no other version is substituted.
+- Pass the value on as it is, or read it with the client's own function (`record_version` in the Rust client). Do not order or compute with it in Cypher.
+
+The version comes with the read of the node: asking for it adds no lookup, and a query that does not ask pays nothing.
 
 ### Vector Functions ✅ 🔷
 

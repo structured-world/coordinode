@@ -34,6 +34,9 @@ pub enum PlanError {
     #[error("shortestPath() {0}")]
     ShortestPathShape(String),
 
+    #[error("recordVersion() takes exactly one argument, a node; got {got}")]
+    RecordVersionArity { got: usize },
+
     #[error(
         "rrf_score() takes exactly 2 arguments: rrf_score([method_exprs...], {{vector: ..., text: ...}}); \
          k=60 is the IR standard (Cormack et al. 2009) and is not tunable"
@@ -755,6 +758,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
                 input: Box::new(input),
                 body: Box::new(body),
                 optional: cs.optional,
+                asked_revisions: None,
             })
         }
         Clause::Call(cc) => {
@@ -2863,10 +2867,12 @@ fn optimize_edge_vector_search(op: LogicalOp) -> LogicalOp {
             input,
             items,
             distinct,
+            asked_revisions,
         } => LogicalOp::Project {
             input: Box::new(optimize_edge_vector_search(*input)),
             items,
             distinct,
+            asked_revisions,
         },
         LogicalOp::Aggregate {
             input,
@@ -2998,10 +3004,12 @@ fn descend_optimize_top_k(op: LogicalOp) -> LogicalOp {
             input,
             items,
             distinct,
+            asked_revisions,
         } => LogicalOp::Project {
             input: Box::new(optimize_vector_top_k(*input)),
             items,
             distinct,
+            asked_revisions,
         },
         LogicalOp::Aggregate {
             input,
@@ -3092,6 +3100,7 @@ fn rewrite_top_k_at_root(op: LogicalOp) -> LogicalOp {
         input: projected,
         items,
         distinct: false,
+        asked_revisions,
     } = *limit_input
     {
         if !matches!(projected.as_ref(), LogicalOp::Sort { .. }) {
@@ -3100,6 +3109,7 @@ fn rewrite_top_k_at_root(op: LogicalOp) -> LogicalOp {
                     input: projected,
                     items,
                     distinct: false,
+                    asked_revisions,
                 }),
                 count,
             };
@@ -3113,6 +3123,7 @@ fn rewrite_top_k_at_root(op: LogicalOp) -> LogicalOp {
                     input,
                     items,
                     distinct: false,
+                    asked_revisions,
                 }),
                 count,
             },
@@ -3120,6 +3131,7 @@ fn rewrite_top_k_at_root(op: LogicalOp) -> LogicalOp {
                 input: Box::new(top_k),
                 items,
                 distinct: false,
+                asked_revisions,
             },
         };
     }
@@ -3225,6 +3237,7 @@ fn top_k_by_alias(
         input: proj_input,
         mut items,
         distinct,
+        asked_revisions,
     } = input
     else {
         return Err(Box::new(input));
@@ -3241,6 +3254,7 @@ fn top_k_by_alias(
             input: proj_input,
             items,
             distinct,
+            asked_revisions,
         }));
     };
 
@@ -3267,6 +3281,7 @@ fn top_k_by_alias(
         }),
         items,
         distinct,
+        asked_revisions,
     })
 }
 
@@ -3726,6 +3741,7 @@ fn build_return_op(input: LogicalOp, rc: &ReturnClause) -> Result<LogicalOp, Pla
             input: Box::new(agg_op),
             items: project_items,
             distinct: rc.distinct,
+            asked_revisions: None,
         })
     } else {
         let items: Vec<ProjectItem> = rc
@@ -3744,6 +3760,7 @@ fn build_return_op(input: LogicalOp, rc: &ReturnClause) -> Result<LogicalOp, Pla
             input: Box::new(input),
             items,
             distinct: rc.distinct,
+            asked_revisions: None,
         })
     }
 }
@@ -3765,6 +3782,7 @@ fn build_order_by(
         input: below,
         items: columns,
         distinct,
+        asked_revisions,
     } = input
     else {
         return Ok(LogicalOp::Sort {
@@ -3782,6 +3800,7 @@ fn build_order_by(
                 input: below,
                 items: columns,
                 distinct,
+                asked_revisions,
             }),
             items,
         });
@@ -3817,6 +3836,7 @@ fn build_order_by(
         }),
         items: columns,
         distinct,
+        asked_revisions,
     })
 }
 
@@ -4306,6 +4326,7 @@ fn build_with_op(input: LogicalOp, wc: &WithClause) -> Result<LogicalOp, PlanErr
             input: Box::new(agg_op),
             items: project_items,
             distinct: wc.distinct,
+            asked_revisions: None,
         }
     } else {
         let items: Vec<ProjectItem> = wc
@@ -4324,6 +4345,7 @@ fn build_with_op(input: LogicalOp, wc: &WithClause) -> Result<LogicalOp, PlanErr
             input: Box::new(input),
             items,
             distinct: wc.distinct,
+            asked_revisions: None,
         }
     };
 
@@ -5664,6 +5686,7 @@ fn wrap_rank_fuse(op: LogicalOp, sig: &RrfCallSig, sort_touches_rrf: &mut bool) 
             input,
             mut items,
             distinct,
+            asked_revisions,
         } => {
             // Rewrite items first.
             for it in items.iter_mut() {
@@ -5684,6 +5707,7 @@ fn wrap_rank_fuse(op: LogicalOp, sig: &RrfCallSig, sort_touches_rrf: &mut bool) 
                 input: Box::new(fused_input),
                 items,
                 distinct,
+                asked_revisions,
             }
         }
         LogicalOp::Sort { input, mut items } => {
@@ -5721,6 +5745,7 @@ fn ensure_rrf_passthrough(op: LogicalOp) -> LogicalOp {
             input,
             mut items,
             distinct,
+            asked_revisions,
         } => {
             let already_present = items.iter().any(|it| {
                 it.alias.as_deref() == Some("__rrf_score__")
@@ -5737,6 +5762,7 @@ fn ensure_rrf_passthrough(op: LogicalOp) -> LogicalOp {
                 input,
                 items,
                 distinct,
+                asked_revisions,
             }
         }
         LogicalOp::Sort { input, items } => LogicalOp::Sort {
@@ -6080,6 +6106,7 @@ fn wrap_doc_score(op: LogicalOp, sig: &DocScoreSig, sort_touches_doc: &mut bool)
             input,
             mut items,
             distinct,
+            asked_revisions,
         } => {
             for it in items.iter_mut() {
                 rewrite_doc_in_expr_neutral(&mut it.expr);
@@ -6096,6 +6123,7 @@ fn wrap_doc_score(op: LogicalOp, sig: &DocScoreSig, sort_touches_doc: &mut bool)
                 input: Box::new(fused_input),
                 items,
                 distinct,
+                asked_revisions,
             }
         }
         LogicalOp::Sort { input, mut items } => {
@@ -6128,6 +6156,7 @@ fn ensure_doc_passthrough(op: LogicalOp) -> LogicalOp {
             input,
             mut items,
             distinct,
+            asked_revisions,
         } => {
             let already_present = items.iter().any(|it| {
                 it.alias.as_deref() == Some("__doc_score__")
@@ -6144,6 +6173,7 @@ fn ensure_doc_passthrough(op: LogicalOp) -> LogicalOp {
                 input,
                 items,
                 distinct,
+                asked_revisions,
             }
         }
         LogicalOp::Sort { input, items } => LogicalOp::Sort {
@@ -6231,10 +6261,12 @@ pub(crate) fn lift_temporal_filter(op: LogicalOp) -> LogicalOp {
             input,
             items,
             distinct,
+            asked_revisions,
         } => LogicalOp::Project {
             input: Box::new(lift_temporal_filter(*input)),
             items,
             distinct,
+            asked_revisions,
         },
         LogicalOp::Sort { input, items } => LogicalOp::Sort {
             input: Box::new(lift_temporal_filter(*input)),
