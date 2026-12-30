@@ -491,11 +491,16 @@ fn a_slowed_table_holds_its_rows_to_the_write_rate() {
         held >= std::time::Duration::from_millis(500),
         "a megabyte past the burst at a megabyte a second took {held:?}"
     );
+    // The burst is spent, so a commit held to this rate waits a minute: a slow
+    // disk is not taken for the limiter.
+    engine.set_write_slowdown_rate(1024 * 1024 / 60);
     let started = std::time::Instant::now();
     commit_node_write(&engine, &oracle, b"node:free", &value);
+    let took = started.elapsed();
+    assert_eq!(engine.write_pressure(), WritePressure::None);
     assert!(
-        started.elapsed() < std::time::Duration::from_millis(500),
-        "the table's slowdown held a partition commit"
+        took < std::time::Duration::from_secs(45),
+        "the table's slowdown held a partition commit: it took {took:?}"
     );
 }
 

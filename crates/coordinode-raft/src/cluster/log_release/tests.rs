@@ -314,13 +314,26 @@ async fn a_refused_write_finishes_a_purge_put_off_for_lack_of_room() {
 }
 
 /// Have openraft hold a snapshot at what `node` applied; the index it covers.
+/// The flush before it takes as long as the disk does; once it is over,
+/// openraft has the snapshot within a bound.
 async fn snapshot(node: &RaftNode) -> u64 {
+    use crate::storage::LAST_PERSISTED;
+
+    LAST_PERSISTED.lock().take();
     let covering = node.compaction.cover(&node.raft, node.applied_index());
-    let covered = tokio::time::timeout(Duration::from_secs(10), covering)
-        .await
-        .expect("in time")
-        .expect("the member runs");
-    match covered {
+    let mut covering = core::pin::pin!(covering);
+    let flushed = async {
+        while LAST_PERSISTED.lock().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let covered = tokio::select! {
+        covered = covering.as_mut() => covered,
+        () = flushed => tokio::time::timeout(Duration::from_secs(10), covering.as_mut())
+            .await
+            .expect("openraft holds the snapshot once the store is flushed"),
+    };
+    match covered.expect("the member runs") {
         Compacted::Through(through) => through,
         Compacted::NoRoom => unreachable!("the store has room"),
     }

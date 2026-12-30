@@ -1447,6 +1447,9 @@ impl LostTable {
         let old = engine.current_seqno();
         let before = records_table_ids(&engine);
 
+        // One flush takes the three commits: a store open for longer than a
+        // memtable may age has the monitor write out the first of them alone.
+        let held = engine.hold_flush_monitor().expect("the monitor runs");
         commit_record(&engine, b"catalog:x", b"last");
         commit_record(&engine, b"catalog:new", b"only here");
         engine
@@ -1459,6 +1462,7 @@ impl LostTable {
             )
             .expect("commit");
         engine.persist().expect("persist the table to lose");
+        drop(held);
         let victim = &records_table_ids(&engine) - &before;
         assert_eq!(victim.len(), 1, "the commits are in a table of their own");
         let victim = victim.into_iter().next().expect("the table");

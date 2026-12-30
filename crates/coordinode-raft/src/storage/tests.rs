@@ -1709,6 +1709,30 @@ async fn until_it_waits<T: core::fmt::Debug>(
     }
 }
 
+/// Drive `install`, which waits for room, to its end. Room coming back has it
+/// begin again within a bound, which `begins` counts past `tried`; how long
+/// the install then takes is the disk's.
+async fn until_installed(
+    tried: u32,
+    begins: &mut tokio::sync::watch::Receiver<u32>,
+    mut install: core::pin::Pin<&mut impl Future<Output = Result<(), std::io::Error>>>,
+) {
+    let again = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::select! {
+            begins = begins.wait_for(|n| *n > tried) => {
+                begins.expect("the member stands");
+                None
+            }
+            installed = install.as_mut() => Some(installed),
+        }
+    });
+    let installed = match again.await.expect("room coming back ends the wait") {
+        Some(installed) => installed,
+        None => install.await,
+    };
+    installed.expect("the snapshot installs");
+}
+
 /// Between two readings of the disk's free space, for a test that must see
 /// room come back without one.
 const NO_READING_MS: u64 = 3_600_000;
@@ -2128,20 +2152,7 @@ async fn an_install_command_without_room_completes_once_there_is_some() {
 
         let tried = *begins.borrow_and_update();
         give_room_back(&engine, &scratch, taken);
-        let again = tokio::time::timeout(Duration::from_secs(20), async {
-            tokio::select! {
-                begins = begins.wait_for(|n| *n > tried) => {
-                    begins.expect("the member stands");
-                    None
-                }
-                installed = install.as_mut() => Some(installed),
-            }
-        });
-        let installed = match again.await.expect("room coming back ends the wait") {
-            Some(installed) => installed,
-            None => install.await,
-        };
-        installed.expect("the snapshot installs");
+        until_installed(tried, &mut begins, install).await;
     }
     assert_eq!(holds(&engine), (false, true), "exactly the snapshot");
     assert!(charged(&engine) <= crate::limited_store::LIMIT);
@@ -2190,6 +2201,7 @@ async fn a_wait_for_room_admitted_writes_hold_ends_when_they_give_it_back() {
 /// unfinished, and the same install completes once room is back.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_install_that_runs_out_of_room_partway_is_finished_later() {
+    log_steps();
     let mut stopped_after = 0;
     // From none to less than the snapshot's 2 MiB row.
     for left in [0, 64 << 10, 256 << 10, 1 << 20, 3 << 19] {
@@ -2198,19 +2210,23 @@ async fn an_install_that_runs_out_of_room_partway_is_finished_later() {
         let snapshot = received(&engine, &member.bytes);
         let scratch = member.dir.path().join("scratch");
         let taken = leave_room_once(&mut member, left);
+        let (begun, mut begins) = tokio::sync::watch::channel(0u32);
+        let take_room = member.sm.before_install.take().expect("set just now");
+        member.sm.before_install = Some(Arc::new(move || {
+            take_room();
+            begun.send_modify(|n| *n += 1);
+        }));
         let before = room_waits();
         let mut install = core::pin::pin!(member.sm.install_snapshot(&member.meta, snapshot));
         until_it_waits(before, install.as_mut()).await;
+        let tried = *begins.borrow_and_update();
         assert!(engine.deployment().install_unfinished(), "{left}");
         stopped_after += usize::from(!engine.pending_rebuilds().expect("intents").is_empty());
         assert!(charged(&engine) <= crate::limited_store::LIMIT, "{left}");
 
         let charge = taken.lock().expect("taken").take().expect("taken once");
         give_room_back(&engine, &scratch, charge);
-        tokio::time::timeout(Duration::from_secs(20), install)
-            .await
-            .expect("room coming back wakes the install")
-            .expect("the snapshot installs");
+        until_installed(tried, &mut begins, install).await;
         assert_eq!(
             holds(&engine),
             (false, true),
