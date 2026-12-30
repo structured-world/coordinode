@@ -155,7 +155,7 @@ fn lose(config: &StorageConfig, dir: &Path) {
     fs.remove_dir_all(dir).expect("lose the tree");
 }
 
-fn copy_dir(from: &Path, to: &Path) {
+pub(super) fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).expect("create");
     for entry in std::fs::read_dir(from).expect("list") {
         let entry = entry.expect("entry");
@@ -614,6 +614,76 @@ fn a_journal_purge_during_an_idle_close_keeps_the_columnar_row_in_memory() {
     }
 }
 
+/// A row of a columnar table an acknowledged commit left in the journal alone
+/// has its only copy there for a build without columnar support, which has no
+/// tree to apply it to. No purge of that build takes the entry, in the run
+/// that found it or in the next one, until the row's namespace is dropped.
+#[cfg(not(feature = "columnar"))]
+#[test]
+fn a_columnar_row_this_build_cannot_apply_keeps_its_journal_entry() {
+    use coordinode_core::schema::label_id::LabelId;
+
+    use crate::oplog::convert::resolve_entry_ops;
+    use crate::oplog::entry::OplogOp;
+
+    for purge in PURGES {
+        let case = format!("{purge:?}");
+        let rig = PowerRig::new();
+        let config = config_of(&rig);
+        let store = Store::open(&config, &case);
+        let (busy, idle) = (store.create("busy"), store.create("idle"));
+        let row = Mutation::TableRow {
+            tree: "t@1".into(),
+            label: LabelId::new(1).expect("a label id"),
+            key: b"key".to_vec(),
+            value: b"exact value".to_vec(),
+        };
+        // As a build with the support left it: journalled, in no file.
+        let index = {
+            let journal = store.deployment.journal_in_use().expect("a journal");
+            let mut journal = journal.lock().expect("journal lock");
+            let unit = in_namespace(idle, [row]);
+            let ts = store.oracle.next().as_raw();
+            journal.append(&unit, ts, Journal::Journal).expect("append")
+        };
+        rig.kill(store.deployment);
+
+        for run in 0..2 {
+            let case = format!("{case}, run {run}");
+            let store = Store::open(&config, &case);
+            for i in 0..4 {
+                store.write(busy, &[&format!("{run}-{i}")]);
+            }
+            store.try_purge(purge).expect("purge");
+            let (first, _) = store.journal();
+            assert!(first <= index, "{case}: {first} is kept of {index}");
+            let engine = store.deployment.engine(busy).expect("bind");
+            let entries = engine.oplog_read_since(index).expect("read");
+            let entries = entries.expect("a journal");
+            assert_eq!(entries[0].index, index, "{case}");
+            let ops = resolve_entry_ops(&entries[0].ops).expect("decode");
+            let kept = ops.iter().any(|op| {
+                matches!(
+                    op,
+                    OplogOp::ColumnarInsert { table_id, key, value, label: Some(1) }
+                        if table_id == "t@1" && key == b"key" && value == b"exact value"
+                )
+            });
+            assert!(kept, "{case}: {ops:?}");
+            drop(engine);
+            rig.kill(store.deployment);
+        }
+
+        let store = Store::open(&config, &case);
+        store.deployment.drop_namespace("idle").expect("drop");
+        store.deployment.persist().expect("persist");
+        rig.kill(store.deployment);
+        let store = Store::open(&config, &case);
+        store.purge_all_so_far(purge, busy, "after the drop");
+        rig.cut(store.deployment);
+    }
+}
+
 /// A tree of a closed namespace that is gone, or is the one it was before the
 /// namespace was last written to, lacks entries the journal no longer holds:
 /// what is recorded of its namespace and of the trees beside it does not
@@ -908,6 +978,105 @@ fn the_files_of_a_dropped_table_do_not_pass_for_the_one_made_again() {
             assert_eq!(rows(&store, "t"), [row("new")], "{case}");
             assert_eq!(rows(&store, "quiet"), [row("quiet")], "{case}");
             rig.cut(store.deployment);
+        }
+    }
+}
+
+/// A declared table without a tree, whose rows an earlier release journalled
+/// under the table's name alone: the journal holds every entry from the first,
+/// and still does not tell whose the rows are. Both opens are refused for that
+/// reason, not for a beginning the journal has, and change nothing. Bug
+/// prevented: the refusal named an empty range of entries as missing.
+#[cfg(feature = "columnar")]
+#[test]
+fn a_whole_journal_that_does_not_tell_whose_the_rows_are_refuses_the_table() {
+    use coordinode_core::schema::definition::{
+        LabelSchema, StorageLayout, encode_label_current_revision_key, encode_label_schema_key,
+    };
+    use coordinode_core::schema::label_id::{BindingState, LabelBinding, LabelId};
+
+    use crate::engine::rebuild::RebuildRefusal;
+    use crate::engine::scope::Scope;
+
+    for declared_first in [true, false] {
+        let case = format!("declared first {declared_first}");
+        let rig = PowerRig::new();
+        let config = config_of(&rig);
+        let store = Store::open(&config, &case);
+        let own = store.create("own");
+        let declare = || {
+            let id = LabelId::new(1).expect("a label id");
+            let mut schema = LabelSchema::new_node_id("T");
+            schema.set_storage_layout(StorageLayout::Columnar);
+            let binding = LabelBinding {
+                id,
+                revision: 1,
+                state: BindingState::Declared,
+            };
+            let puts = [
+                (
+                    encode_label_schema_key(id, 1),
+                    schema.to_msgpack().expect("encode"),
+                ),
+                (
+                    encode_label_current_revision_key("T"),
+                    binding.encode().to_vec(),
+                ),
+            ]
+            .map(|(key, value)| Mutation::Put {
+                partition: PartitionId::Schema,
+                key,
+                value,
+            });
+            let engine = store.deployment.engine(own).expect("bind");
+            let ts = store.oracle.next().as_raw();
+            engine
+                .commit_logged(&in_namespace(own, puts), ts, Journal::Journal)
+                .expect("declare");
+        };
+        if declared_first {
+            declare();
+        }
+        let (_, row_at) = store.journal();
+        store
+            .deployment
+            .engine(own)
+            .expect("bind")
+            .columnar_insert(
+                "T",
+                b"key".to_vec(),
+                b"row".to_vec(),
+                store.oracle.next().as_raw(),
+            )
+            .expect("insert");
+        if !declared_first {
+            declare();
+        }
+        assert_eq!(store.journal().0, 0, "{case}: the journal is whole");
+        rig.kill(store.deployment);
+        let tables = config.endpoints[0]
+            .path
+            .join(Scope::Namespace(own).dir())
+            .join(crate::columnar::TABLES_DIR);
+        lose(&config, &tables.join("T"));
+
+        let expected = if declared_first {
+            RebuildRefusal::CatalogChanged { index: row_at }
+        } else {
+            RebuildRefusal::TableUndeclared
+        };
+        let before = recovery_files(&config);
+        for open in 0..2 {
+            let refused = Store::try_open(&config).err();
+            assert!(
+                matches!(
+                    &refused,
+                    Some(StorageError::TreeUnrecoverable { tree, reason, .. })
+                        if tree.starts_with("T@1 columnar table of ") && *reason == expected
+                ),
+                "{case}, open {open}: {refused:?}"
+            );
+            assert!(recovery_files(&config) == before, "{case}: changed");
         }
     }
 }

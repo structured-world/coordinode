@@ -84,10 +84,8 @@ pub struct CommitOutcome {
 pub enum CommitError {
     /// Write-write conflict: a key this transaction WROTE was also written by
     /// a transaction that committed after `read_ts` (first-committer-wins).
-    /// Nothing staged was applied, and re-running the whole transaction is the
-    /// intended response. The message names the cause alone: whether a run
-    /// again repeats rows that landed beside the commit
-    /// ([`Transaction::has_landed_rows`]) is for the caller to tell.
+    /// Nothing was applied, and re-running the whole transaction is the
+    /// intended response.
     #[error("{0}")]
     Conflict(String),
     /// This member leads in `term`, and the attempt's view was chosen before
@@ -650,14 +648,11 @@ pub struct Transaction<'a> {
     /// creation until its last state drops. `None` only once
     /// [`Self::take_state`] has moved it to the parked state.
     open: Option<OpenTransaction>,
-    /// The `STORAGE COLUMNAR` tables this transaction creates and drops, and
-    /// the set of trees, held from the first change it makes to them outside
-    /// its commit until its last state drops ([`Self::hold_tree_set`]).
+    /// The `STORAGE COLUMNAR` tables this transaction creates and drops, the
+    /// rows it stages for such tables, and the set of trees, held from the
+    /// first of either until its last state drops.
     #[cfg(feature = "columnar")]
     tables: crate::engine::table_trees::TableTrees,
-    /// Rows of this attempt landed in such a table's tree beside its commit
-    /// ([`Self::note_rows_landed`]).
-    rows_landed: bool,
     /// DERIVED index work: entries staged in the write buffer that the unit
     /// logs as sealed work rather than as mutations.
     derived: derived::DerivedLedger,
@@ -781,6 +776,8 @@ fn changes_application_data(mutations: &[Mutation]) -> bool {
                 | PartitionId::VectorF32
                 | PartitionId::NodeHistory
         ),
+        // A row of a table is a node.
+        Mutation::TableRow { .. } => true,
         Mutation::Command(_)
         | Mutation::Derive(_)
         | Mutation::Operation(_)
@@ -842,9 +839,6 @@ pub struct TransactionState {
     /// set of trees stays held until then.
     #[cfg(feature = "columnar")]
     tables: crate::engine::table_trees::TableTrees,
-    /// Parked: the rows one statement landed stay whatever becomes of the
-    /// commit, which says so when it is refused.
-    rows_landed: bool,
     /// Parked with the write buffer whose index entries it describes.
     derived: derived::DerivedLedger,
     /// Parked with the write buffer: the removals commit with its writes.
@@ -871,6 +865,10 @@ pub struct TransactionState {
 /// themselves.
 const STAGED_WRITE: usize =
     core::mem::size_of::<((Partition, Vec<u8>), Option<Vec<u8>>)>() + core::mem::size_of::<u64>();
+/// Bytes one staged row of a `STORAGE COLUMNAR` table holds beside its key and
+/// value.
+#[cfg(feature = "columnar")]
+const STAGED_ROW: usize = core::mem::size_of::<(Vec<u8>, Vec<u8>)>() + core::mem::size_of::<u64>();
 /// Bytes one staged adjacency operand holds beside its key.
 const STAGED_ADJ: usize = core::mem::size_of::<(Vec<u8>, AdjOp)>();
 /// Bytes one staged node delta holds beside its key and operand.
@@ -1000,7 +998,11 @@ impl TransactionState {
             .iter()
             .map(|pattern| pattern.held_bytes() as usize)
             .sum();
-        writes + adj_ops + node_deltas + protected + sought
+        #[cfg(feature = "columnar")]
+        let table_rows = self.tables.staged_bytes();
+        #[cfg(not(feature = "columnar"))]
+        let table_rows = 0;
+        writes + adj_ops + node_deltas + protected + sought + table_rows
     }
 }
 
@@ -1153,7 +1155,6 @@ impl<'a> Transaction<'a> {
             open: Some(engine.open_transaction()),
             #[cfg(feature = "columnar")]
             tables: Default::default(),
-            rows_landed: false,
             derived: derived::DerivedLedger::default(),
             range_removals: Vec::new(),
             stamped: BTreeMap::new(),
@@ -1466,7 +1467,6 @@ impl<'a> Transaction<'a> {
             open: self.open,
             #[cfg(feature = "columnar")]
             tables: self.tables,
-            rows_landed: self.rows_landed,
             derived: self.derived,
             range_removals: self.range_removals,
             stamped: self.stamped,
@@ -1512,7 +1512,6 @@ impl<'a> Transaction<'a> {
             open: self.open.take(),
             #[cfg(feature = "columnar")]
             tables: std::mem::take(&mut self.tables),
-            rows_landed: self.rows_landed,
             derived: std::mem::take(&mut self.derived),
             range_removals: std::mem::take(&mut self.range_removals),
             stamped: std::mem::take(&mut self.stamped),
@@ -1566,7 +1565,6 @@ impl<'a> Transaction<'a> {
             open: state.open,
             #[cfg(feature = "columnar")]
             tables: state.tables,
-            rows_landed: state.rows_landed,
             derived: state.derived,
             range_removals: state.range_removals,
             stamped: state.stamped,
@@ -1585,27 +1583,89 @@ impl<'a> Transaction<'a> {
         }
     }
 
-    /// Hold the engine's set of trees for this transaction, once: a statement
-    /// about to change the trees outside its commit (write `STORAGE
-    /// COLUMNAR` rows, create or drop such a table) calls this first, and the
-    /// set stays held until the transaction's last state drops, after its
-    /// commit or its abandonment, so a capture never sees it half done. Waits
-    /// while a capture or a repair has the set.
+    /// Stage a row of the `STORAGE COLUMNAR` table `table`, declared as
+    /// `label` in this transaction's view. It commits in the transaction's
+    /// unit beside its other writes, at the same timestamp, or not at all;
+    /// until then only this transaction reads it ([`Self::table_for_each`]).
+    /// The engine's set of trees is held from the first such row until the
+    /// transaction's last state drops, so a capture never takes part of the
+    /// unit.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::TableTreeMissing`] when the table has no tree,
+    /// [`StorageError::TableCreatedSinceRead`] when its tree belongs to a
+    /// table another transaction created under the name after this one's
+    /// snapshot, or the budget's refusal: nothing is staged.
     #[cfg(feature = "columnar")]
-    pub fn hold_tree_set(&mut self) -> &crate::engine::tree_set::TreeSetHold {
-        self.tables.hold(self.engine)
+    pub fn put_table_row(
+        &mut self,
+        (table, label): (&str, coordinode_core::schema::label_id::LabelId),
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> StorageResult<()> {
+        self.admit_staged(STAGED_ROW + key.len() + value.len())?;
+        self.tables.stage_row(
+            self.engine,
+            self.read_ts.as_raw(),
+            (table, label),
+            key,
+            value,
+        )
     }
 
-    /// Record that a row landed in a `STORAGE COLUMNAR` table, where a
-    /// refused commit does not take it back.
-    pub fn note_rows_landed(&mut self) {
-        self.rows_landed = true;
+    /// The rows of the `STORAGE COLUMNAR` table `table`, declared as `label`
+    /// in this transaction's view, handed to `visit` in key order: those
+    /// committed at `snapshot`
+    /// ([`StorageEngine::columnar_for_each`]) and those this transaction
+    /// staged ([`Self::put_table_row`]), which replace a committed row of
+    /// their key.
+    ///
+    /// # Errors
+    ///
+    /// As [`StorageEngine::columnar_for_each`].
+    #[cfg(feature = "columnar")]
+    pub fn table_for_each<E>(
+        &self,
+        (table, label): (&str, coordinode_core::schema::label_id::LabelId),
+        snapshot: Timestamp,
+        budget: &coordinode_core::budget::QueryBudget,
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        E: From<StorageError> + From<coordinode_core::budget::BudgetStop>,
+    {
+        let mut own = self.tables.rows_of(table, label).peekable();
+        self.engine.columnar_for_each(
+            (table, label),
+            snapshot.as_raw(),
+            budget,
+            |key, value| {
+                while let Some((own_key, own_value)) = own.next_if(|(k, _)| *k < key) {
+                    budget.work(1)?;
+                    visit(own_key, own_value)?;
+                }
+                match own.next_if(|(k, _)| *k == key) {
+                    Some((own_key, own_value)) => visit(own_key, own_value),
+                    None => visit(key, value),
+                }
+            },
+        )?;
+        for (key, value) in own {
+            budget.work(1)?;
+            visit(key, value)?;
+        }
+        Ok(())
     }
 
-    /// Whether rows of this attempt stay whatever becomes of its commit: run
-    /// again, the statement would write them once more.
-    pub fn has_landed_rows(&self) -> bool {
-        self.rows_landed
+    /// Whether this transaction staged rows of `STORAGE COLUMNAR` tables.
+    fn stages_table_rows(&self) -> bool {
+        #[cfg(feature = "columnar")]
+        {
+            self.tables.has_rows()
+        }
+        #[cfg(not(feature = "columnar"))]
+        false
     }
 
     /// Create the tree of the `STORAGE COLUMNAR` table `table`, whose
@@ -1645,26 +1705,6 @@ impl<'a> Transaction<'a> {
             self.tables.settle(self.engine);
         }
         Ok(())
-    }
-
-    /// What a row this transaction writes to `table` is checked against
-    /// ([`StorageEngine::columnar_insert_existing`]): its snapshot, and the
-    /// stamp of the tree it created under the name, if it did.
-    #[cfg(feature = "columnar")]
-    pub fn table_read(&self, table: &str) -> (lsm_tree::SeqNo, Option<lsm_tree::SeqNo>) {
-        (self.read_ts.as_raw(), self.tables.created_here(table))
-    }
-
-    /// The stamp of the tree this transaction created for `table` declared as
-    /// `label`, for [`StorageEngine::columnar_for_each`] to read whole; `None`
-    /// for a table others may write to.
-    #[cfg(feature = "columnar")]
-    pub fn private_table_tree(
-        &self,
-        table: &str,
-        label: coordinode_core::schema::label_id::LabelId,
-    ) -> Option<lsm_tree::SeqNo> {
-        self.tables.private(table, label)
     }
 
     /// Whether this transaction creates or drops `STORAGE COLUMNAR` tables.
@@ -3056,6 +3096,7 @@ impl<'a> Transaction<'a> {
             || !self.merge_adj_ops.is_empty()
             || !self.merge_node_deltas.is_empty()
             || !self.merge_counter_deltas.is_empty()
+            || self.stages_table_rows()
     }
 
     /// Refuse the commit when a record stated with [`Self::expect_version`]
@@ -3613,7 +3654,7 @@ impl<'a> Transaction<'a> {
     /// effect only when nothing the registered key leaves out comes with it
     /// (another record, merge operands, kept counts sealed in later, range
     /// removals, stamped history, derived maintenance, catalog commands,
-    /// created tables).
+    /// created tables, rows of tables).
     fn footprint(
         &self,
         scope: &[crate::engine::pending::TreeKey],
@@ -3633,6 +3674,7 @@ impl<'a> Transaction<'a> {
             && self.derived.is_empty()
             && self.catalog_changes.is_empty()
             && !self.changes_tables()
+            && !self.stages_table_rows()
         {
             Footprint::SinglePoint
         } else {
@@ -3658,7 +3700,8 @@ impl<'a> Transaction<'a> {
         let staged = !self.write_buffer.is_empty()
             || self.has_pending_merges()
             || !self.range_removals.is_empty()
-            || !self.stamped.is_empty();
+            || !self.stamped.is_empty()
+            || self.stages_table_rows();
         if staged {
             return false;
         }
@@ -3930,6 +3973,12 @@ impl<'a> Transaction<'a> {
         self.check_protected_reads()?;
 
         self.check_written_scope(scope)?;
+
+        // The trees the staged rows go into, before the unit reaches the log:
+        // the claims on the tables' definitions keep them there from here.
+        #[cfg(feature = "columnar")]
+        self.tables
+            .check_staged(self.engine, self.read_ts.as_raw())?;
 
         // Take the buffered point writes; the commit below applies and
         // replicates them. The rules this attempt settles go with them only
@@ -4328,7 +4377,12 @@ impl<'a> Transaction<'a> {
     /// entries are never gated.
     fn pass_write_pressure(&self) -> Result<(), CommitError> {
         use crate::engine::core::WritePressure;
-        match self.engine.write_pressure() {
+        let pressure = self.engine.write_pressure();
+        // The unit lands whole: the tables its rows go into weigh with the
+        // partitions.
+        #[cfg(feature = "columnar")]
+        let pressure = pressure.worse(self.tables.pressure(self.engine));
+        match pressure {
             WritePressure::Stop => return Err(CommitError::Backpressure),
             // Under slowdown a commit waits its turn at the write rate, so
             // writes slow down in bytes per second well before the stop
@@ -4341,6 +4395,8 @@ impl<'a> Transaction<'a> {
                         (key.len() + value.as_ref().map_or(0, Vec::len)) as u64
                     })
                     .sum();
+                #[cfg(feature = "columnar")]
+                let bytes = bytes + self.tables.staged_bytes() as u64;
                 let delay = self.engine.write_slowdown_delay(bytes);
                 if !delay.is_zero() {
                     std::thread::sleep(delay);
@@ -4398,6 +4454,12 @@ impl<'a> Transaction<'a> {
         for (key, delta) in self.merge_counter_deltas.drain().filter(|(_, d)| *d != 0) {
             self.engine
                 .merge(Partition::Counter, &key, &encode_counter_delta(delta))?;
+        }
+        #[cfg(feature = "columnar")]
+        {
+            self.tables
+                .check_staged(self.engine, self.read_ts.as_raw())?;
+            self.tables.write_rows(self.engine)?;
         }
         self.publish_schema_change();
         Ok(CommitOutcome {
@@ -4858,6 +4920,9 @@ impl<'a> Transaction<'a> {
             // refused before the log.
             .filter_map(|(at, _)| u32::try_from(at).ok())
             .collect();
+        // Past every position counted above.
+        #[cfg(feature = "columnar")]
+        mutations.extend(self.tables.take_rows());
         // The unit names the namespace its rows belong to before them; the
         // positions DERIVED work names count it, so it goes in first.
         mutations.insert(0, Mutation::Namespace(self.engine.namespace()));

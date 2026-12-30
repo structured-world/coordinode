@@ -941,6 +941,10 @@ pub struct StorageConfig {
     /// syncs nothing.
     pub(crate) disposable: bool,
 
+    /// The store is a cut another one reads what it needs from (a checkpoint,
+    /// a received copy): a part of it nobody asks for refuses nothing.
+    pub(crate) read_base: bool,
+
     /// Free space, in bytes, below which every new write is refused before
     /// it reaches the disk, on any filesystem under a durable endpoint. A
     /// write that hit a full disk would fail in an fsync of the consensus
@@ -1207,6 +1211,7 @@ impl StorageConfig {
             local_journal_compact_entries: 4096,
             relocated: false,
             disposable: false,
+            read_base: false,
             min_free_bytes: crate::engine::space::DEFAULT_MIN_FREE_BYTES,
             resume_free_bytes: crate::engine::space::DEFAULT_RESUME_FREE_BYTES,
             free_space_check_ms: crate::engine::space::DEFAULT_FREE_SPACE_CHECK_MS,

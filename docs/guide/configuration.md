@@ -880,14 +880,16 @@ the metrics as one series, `partition="tables"` (the worst table's tier and
 the tables' total debt), and each table also as its own
 `coordinode_storage_table_backpressure_tier{namespace="…",table="…"}` and
 `coordinode_storage_table_compaction_debt_bytes{namespace="…",table="…"}`,
-where `namespace` is the id of the namespace the table is named in: two
+where `namespace` is the id of the namespace the table is named in and
+`table` is `name@id`, the table's name and its label id: two
 namespaces may each hold a table of one name, and each is judged, flushed
-and compacted on its own. A table's series exists exactly while the table
-does: `DROP TABLE` removes it once its transaction commits, leaving a table
-of the same name in another namespace untouched, and a table created again
-under the name starts a series of its own. One created in the transaction
-that dropped its predecessor is labelled `table="name@id"`, where `id` is the
-new table's label id. `DROP NAMESPACE` removes the series of all its
+and compacted on its own. A table's series exists exactly while its files
+do: `DROP TABLE` removes it once its transaction commits, on a member of a
+group when the member next removes the beginning of its replicated log. A
+table of the same name in another namespace is untouched, and a table created
+again under the name starts a series of its own, with an id of its own. To
+follow a table by its name alone, match `table=~"name@.*"`.
+`DROP NAMESPACE` removes the series of all its
 tables at once, before their files are gone; a namespace closed for being
 idle keeps them. The warning logged on a stop names the table and
 its namespace. Read-only traffic is unaffected, and replicated (Raft) entry

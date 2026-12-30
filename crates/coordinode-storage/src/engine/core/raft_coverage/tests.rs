@@ -9,6 +9,8 @@ use super::*;
 use crate::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
 
 mod openings;
+#[cfg(feature = "columnar")]
+mod tables;
 
 fn config(dir: &TempDir) -> StorageConfig {
     StorageConfig::with_endpoints(vec![EndpointConfig::new(
@@ -50,6 +52,36 @@ fn a_store_without_raft_applies_has_no_record() {
     assert!(!coverage.has_record());
     assert_eq!(coverage.resume_point(), None);
     assert_eq!(coverage.skip_until(), 0);
+}
+
+/// A build without columnar support cannot read what the `STORAGE COLUMNAR`
+/// tables a store keeps lack of the group's log, so it lets none of the log
+/// go; without such a table the partitions alone tell. Bug prevented: rows
+/// not yet in their table's files were purged with the log, and the next
+/// build with the support found them nowhere.
+#[cfg(not(feature = "columnar"))]
+#[test]
+fn tables_this_build_does_not_open_hold_the_log() {
+    let dir = TempDir::new().expect("dir");
+    let (engine, _) = open(&dir);
+    engine
+        .reset_raft_coverage(5, b"id-of-4")
+        .expect("establish");
+    let floors = || {
+        let durable = engine.raft_durable_floor().expect("floor");
+        (durable, engine.raft_log_needed_from().expect("needed"))
+    };
+    assert_eq!(floors(), (5, 5));
+
+    // The directory of a namespace's tables is not yet a table.
+    let tables = dir
+        .path()
+        .join(Scope::Namespace(engine.namespace()).dir())
+        .join(crate::engine::scope::TABLES_DIR);
+    std::fs::create_dir_all(&tables).expect("the tables' directory");
+    assert_eq!(floors(), (5, 5));
+    std::fs::create_dir(tables.join("Trade@1")).expect("a table");
+    assert_eq!(floors(), (0, 0));
 }
 
 #[test]
@@ -203,6 +235,47 @@ fn the_floors_go_once_the_applies_reach_the_furthest_tree() {
     assert!(applies.skips(tree(1), 11), "an install after the catch-up");
     applies.applied(11);
     assert!(applies.ahead.is_empty());
+}
+
+/// A table's floor is that of one tree of one namespace, never goes back, and
+/// goes with the others once the applies reach the furthest of all: a table
+/// alone keeps it, and so does a partition further along than the table.
+/// Bug prevented: a table installed further along than the applies was given
+/// the entries it holds a second time.
+#[test]
+fn a_tables_floor_is_kept_until_the_applies_reach_the_furthest_tree() {
+    let table = |ns, id| UnitTree::Table {
+        namespace: NamespaceId::from_raw(ns),
+        id,
+    };
+    let node = TreeId::namespace(NamespaceId::from_raw(1), Partition::Node);
+    let mut applies = RaftApplyState::new(3);
+    applies.raise_table_floor(NamespaceId::from_raw(1), "T@1".into(), 6);
+    applies.raise_table_floor(NamespaceId::from_raw(1), "T@1".into(), 4);
+    assert!(applies.skips(table(1, "T@1"), 5));
+    assert!(!applies.skips(table(1, "T@1"), 6));
+    assert!(!applies.skips(table(1, "T@2"), 5), "another table");
+    assert!(!applies.skips(table(2, "T@1"), 5), "another namespace");
+    assert!(!applies.skips(node, 5), "no partition is ahead");
+    applies.applied(4);
+    assert!(applies.skips(table(1, "T@1"), 5), "entry 5 is held");
+    applies.applied(5);
+    assert!(applies.tables.is_empty(), "nothing is ahead");
+    assert_eq!(applies.next(), 6);
+
+    applies.raise_table_floor(NamespaceId::from_raw(1), "T@1".into(), 8);
+    applies.raise_floor(node, 9);
+    applies.applied(7);
+    assert!(applies.skips(node, 8));
+    assert!(!applies.skips(table(1, "T@1"), 8), "the table is passed");
+    applies.applied(8);
+    assert!(applies.tables.is_empty() && applies.ahead.is_empty());
+    applies.raise_table_floor(NamespaceId::from_raw(1), "T@1".into(), 12);
+    applies.reset(9);
+    assert!(
+        !applies.skips(table(1, "T@1"), 11),
+        "an install starts anew"
+    );
 }
 
 #[test]

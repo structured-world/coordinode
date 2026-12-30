@@ -48,6 +48,13 @@ fn the_in_place_view_reads_what_an_entry_encodes() {
             table_id: "t".into(),
             key: b"ck".to_vec(),
             value: b"cv".to_vec(),
+            label: None,
+        },
+        OplogOp::ColumnarInsert {
+            table_id: "t".into(),
+            key: b"cl".to_vec(),
+            value: b"cw".to_vec(),
+            label: Some(3),
         },
         OplogOp::Derive {
             work: b"work".to_vec(),
@@ -124,10 +131,12 @@ fn the_in_place_view_reads_what_an_entry_encodes() {
                 table_id,
                 key,
                 value,
+                label,
             } => OplogOp::ColumnarInsert {
                 table_id: table_id.to_owned(),
                 key: key.to_vec(),
                 value: value.to_vec(),
+                label,
             },
             OplogOpRef::Derive { work } => OplogOp::Derive {
                 work: work.to_vec(),
@@ -139,6 +148,50 @@ fn the_in_place_view_reads_what_an_entry_encodes() {
         })
         .collect();
     assert_eq!(owned, entry.ops);
+}
+
+/// A columnar row journalled before rows named their table's identity has
+/// three fields: both forms read it, as a row that names none, and one written
+/// without an identity now keeps those very bytes.
+#[test]
+fn a_columnar_row_without_a_table_identity_keeps_its_encoding() {
+    #[derive(serde::Serialize)]
+    enum Before<'a> {
+        ColumnarInsert {
+            table_id: &'a str,
+            #[serde(with = "serde_bytes")]
+            key: &'a [u8],
+            #[serde(with = "serde_bytes")]
+            value: &'a [u8],
+        },
+    }
+    let before = rmp_serde::to_vec(&Before::ColumnarInsert {
+        table_id: "t",
+        key: b"ck",
+        value: b"cv",
+    })
+    .expect("encode");
+    let row = OplogOp::ColumnarInsert {
+        table_id: "t".into(),
+        key: b"ck".to_vec(),
+        value: b"cv".to_vec(),
+        label: None,
+    };
+    assert_eq!(rmp_serde::to_vec(&row).expect("encode"), before);
+    assert_eq!(
+        rmp_serde::from_slice::<OplogOp>(&before).expect("the owned form"),
+        row
+    );
+    let view = rmp_serde::from_slice::<OplogOpRef<'_>>(&before).expect("the view");
+    assert!(matches!(
+        view,
+        OplogOpRef::ColumnarInsert {
+            table_id: "t",
+            key: b"ck",
+            value: b"cv",
+            label: None,
+        }
+    ));
 }
 
 #[test]

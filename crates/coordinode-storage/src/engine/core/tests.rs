@@ -3645,7 +3645,7 @@ fn interrupted_cleanup_reopens_exact_and_completes() {
     {
         engine
             .apply_raft_proposal(&records, at, closing, 0, |tree| {
-                tree.part == Partition::Deployment
+                tree.partition() == Some(Partition::Deployment)
             })
             .expect("skipped");
     }

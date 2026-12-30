@@ -827,7 +827,7 @@ fn install_verified(
         stale_deleted += keys_to_delete.len();
     }
 
-    let tables = install_tables(engine, parsed.tables)?;
+    let tables = install_tables(engine, parsed.tables, |_| None)?;
     if replaces_index {
         engine
             .index_transfer_installed(parsed.index_inventory.as_deref())
@@ -845,14 +845,19 @@ fn install_verified(
 }
 
 /// Make the receiver's columnar tables the snapshot's; a version 1 snapshot
-/// leaves them alone. Returns how many tables were installed.
-fn install_tables(engine: &StorageEngine, tables: Option<Vec<ColumnarTable>>) -> io::Result<usize> {
+/// leaves them alone. `position_of` tells where in the log a table's rows
+/// stand, if anywhere. Returns how many tables were installed.
+fn install_tables<'p>(
+    engine: &StorageEngine,
+    tables: Option<Vec<ColumnarTable>>,
+    position_of: impl Fn(&str) -> Option<(u64, &'p [u8])>,
+) -> io::Result<usize> {
     let Some(tables) = tables else {
         return Ok(0);
     };
     let count = tables.len();
     engine
-        .replace_columnar_tables(tables)
+        .replace_columnar_tables(tables, position_of)
         .map_err(|e| install_error("snapshot columnar tables", &e))?;
     Ok(count)
 }
@@ -1412,6 +1417,27 @@ pub fn install_image(
                 check.checksum, walked.checksum
             )));
         }
+        // A table read as empty would hide that its rows did not come.
+        let missing = {
+            // The walk over the catalog, and the definition it reads for the
+            // name it stands at.
+            let scan = engine
+                .scan_hold_bytes(Partition::Schema, check.longest_record)
+                .map_err(|e| storage("read the installed catalog", e))?;
+            // Both are of a record that is in memory here: no overflow.
+            let _walk = budget
+                .reserve(scan + check.longest_record)
+                .map_err(memory_refused)?;
+            engine
+                .first_table_without_tree()
+                .map_err(|e| storage("read the installed catalog", e))?
+        };
+        if let Some((name, tree)) = missing {
+            return Err(io::Error::other(format!(
+                "the image declares the columnar table {name} and does not hold it as {tree}; \
+                 nothing installed is served"
+            )));
+        }
         engine
             .index_transfer_installed(
                 installing
@@ -1818,12 +1844,15 @@ pub(crate) fn replace_with_received(
             let source_tables = source
                 .columnar_tables()
                 .map_err(|e| storage("read the snapshot's columnar tables", e))?;
-            tables += install_tables(&target, Some(source_tables))?;
+            tables += install_tables(&target, Some(source_tables), |table| {
+                let ahead = received.table_position(source.id(), table);
+                Some(ahead.map_or((next, payload), |at| (at.next, at.payload.as_slice())))
+            })?;
         }
-        // Each install above bound the trees it replaced: every partition but
-        // the consensus log's, which the snapshot carries no rows of. That
-        // tree is bound last: a crash before leaves it at its own record,
-        // below the snapshot, and the install is taken again.
+        // Each install above bound the trees it replaced: every table, and
+        // every partition but the consensus log's, which the snapshot carries
+        // no rows of. That tree is bound last: a crash before leaves it at
+        // its own record, below the snapshot, and the install is taken again.
         deployment
             .bind_raft_log_tree(next, payload)
             .map_err(|e| storage("bind the consensus log's tree to the snapshot", e))?;

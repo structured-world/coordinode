@@ -1325,7 +1325,6 @@ impl Database {
             pipeline: Some(self.pipeline.as_ref()),
             id_gen: Some(&self.proposal_id_gen),
         };
-        let rows_stay = txn.has_landed_rows();
         let defines = txn.has_schema_changes();
         let committed = coordinode_query::executor::runner::commit_checked_post_state(
             &mut txn,
@@ -1335,18 +1334,11 @@ impl Database {
             Some(&self.vector_index_registry),
             Some(&self.text_index_registry),
         );
-        let refused = match committed {
-            Ok(Ok(outcome)) => Ok(outcome),
-            Ok(Err(e)) => Err(self.commit_error(id, e)),
-            Err(refused) => Err(refused.into()),
+        let outcome = match committed {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(e)) => return Err(self.commit_error(id, e)),
+            Err(refused) => return Err(refused.into()),
         };
-        let outcome = refused.map_err(|refused: DatabaseError| {
-            if rows_stay {
-                refused.with_landed_rows()
-            } else {
-                refused
-            }
-        })?;
         // An interactive transaction is always opened against the oracle, so
         // the storage commit always carries a commit timestamp. A missing one
         // is an engine invariant violation, surfaced as an error rather than

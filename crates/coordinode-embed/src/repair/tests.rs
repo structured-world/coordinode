@@ -15,6 +15,7 @@ use super::*;
 mod after_checkpoint;
 mod checked_damage;
 mod damaged_result;
+mod no_checkpoint;
 mod ranges;
 
 /// The directory of `part`'s tree under the endpoint or checkpoint `root`.
@@ -1740,8 +1741,9 @@ fn a_rebuilt_table_keeps_refusing_a_transaction_older_than_it() {
         .oplog_read_since(from)
         .expect("read journal")
         .expect("journal");
+    let tree = engine.table_tree_id("Trade").expect("the tree's id");
     let rebuilt = engine
-        .repair_table_from_checkpoint(&checkpoint, &suffix, "Trade", &[])
+        .repair_table_from_checkpoint(&checkpoint, &suffix, &tree, &[])
         .expect("rebuild");
     assert!(matches!(rebuilt, Rebuild::Rebuilt { .. }), "{rebuilt:?}");
 
@@ -1756,7 +1758,7 @@ fn a_rebuilt_table_keeps_refusing_a_transaction_older_than_it() {
         "{stale:?}"
     );
     assert_eq!(
-        engine.columnar_scan("Trade", u64::MAX).expect("scan").len(),
+        engine.columnar_scan(&tree, u64::MAX).expect("scan").len(),
         1,
         "the rebuilt table holds its own row only"
     );

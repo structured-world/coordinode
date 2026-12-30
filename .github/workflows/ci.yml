@@ -312,6 +312,18 @@ jobs:
         run: >-
           cargo nextest run --fail-fast --locked --all-features -p coordinode-vector
           --run-ignored only -E 'test(=hnsw::tests::recall_mid_scale_l2_10k)'
+      - name: Columnar rows across a build without columnar support (nextest)
+        # Every other job builds all features. A selection each, so a rename
+        # of either test fails the job.
+        run: |
+          no_columnar() {
+            cargo nextest run --fail-fast --locked -p coordinode-storage --lib \
+              --no-default-features --features lz4,zstd \
+              --ignore-default-filter --no-tests fail -E "test(=$1)"
+          }
+          no_columnar engine::closed_sets::tests::what_is_recorded_of_a_table_outlives_a_build_that_opens_none
+          no_columnar engine::core::oplog_journal_recovery_tests::purged_journal::a_columnar_row_this_build_cannot_apply_keeps_its_journal_entry
+          scripts/columnar-handoff.sh
 
   release-remaining-windows:
     name: Release remaining tests (Windows ${{ matrix.shard }}/5)

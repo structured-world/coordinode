@@ -12,6 +12,16 @@ fn put(partition: PartitionId, key: &[u8], value: &[u8]) -> Mutation {
     }
 }
 
+/// A row of the table whose tree is `tree`, declared under label `raw`.
+fn table_row(tree: &str, raw: u32, key: &[u8], value: &[u8]) -> Mutation {
+    Mutation::TableRow {
+        tree: tree.to_owned(),
+        label: label(raw),
+        key: key.to_vec(),
+        value: value.to_vec(),
+    }
+}
+
 /// The namespace the units of these tests write.
 const NS: crate::namespace::NamespaceId = crate::namespace::NamespaceId::from_raw(1);
 
@@ -67,6 +77,8 @@ fn mixed() -> RaftProposal {
         }),
         put(PartitionId::Registry, b"", b""),
         put(PartitionId::VectorF32, b"vec:1:42", &email),
+        table_row("Trade@7", 7, b"node:1:44", &email),
+        table_row("Trade@7", 7, b"node:1:45", b""),
         // Both range removals among the row changes, the command not counted.
         effects_with(vec![5, 6]),
     ])
@@ -230,8 +242,8 @@ fn unknown_flags_and_tags_are_refused() {
     for tag in [
         // One past the last partition a frame numbers.
         KIND_PUT | ((PARTITIONS.len() as u8) << 3),
-        // The one past the acting principal.
-        KIND_COMMAND | (3 << 3),
+        // The one past a table's row.
+        KIND_COMMAND | (4 << 3),
         KIND_DERIVE | (1 << 3),
         KIND_OPERATION | (1 << 3),
         KIND_EFFECTS | (1 << 3),
@@ -923,6 +935,94 @@ fn a_run_must_name_an_earlier_range_removal() {
     }
 }
 
+/// The rows of a table do not move the positions a run is named by, which count
+/// the changes of partitions, and a reader of rows keeps them.
+#[test]
+fn a_tables_rows_do_not_move_the_positions_of_runs() {
+    let range = Mutation::RemoveRange {
+        partition: PartitionId::Node,
+        start: b"node:1:1".to_vec(),
+        end: b"node:1:5".to_vec(),
+    };
+    let row = table_row("Trade@7", 7, b"node:1:9", b"r");
+    let good = proposal(vec![row.clone(), range.clone(), effects_with(vec![0])]);
+    let frame = encode_proposal(&good).expect("encode");
+    assert_eq!(decode(&frame).expect("decode"), good);
+    let (rows, _) = decode_proposal_rows(&frame, &DecodeLimits::DEFAULT).expect("rows");
+    assert_eq!(rows.mutations, good.mutations);
+
+    // Where the removal would be if the row counted.
+    let bad = vec![row, range, effects_with(vec![1])];
+    assert!(matches!(
+        encode_proposal(&proposal(bad.clone())),
+        Err(FrameError::Effects(_))
+    ));
+    assert!(matches!(
+        decode(&unchecked_frame(&crate::txn::proposal::in_namespace(
+            NS, bad
+        ))),
+        Err(FrameError::Effects(_))
+    ));
+}
+
+/// The rows of one table in one unit write its tree's id once.
+#[test]
+fn the_rows_of_a_table_name_its_tree_once() {
+    let tree = "a table of a rather long name, repeated by each of its rows@7";
+    let of = |count: u8| {
+        let rows = (0..count).map(|n| table_row(tree, 7, &[b'k', n], &[n]));
+        let unit = proposal(rows.collect());
+        let frame = encode_proposal(&unit).expect("encode");
+        assert_eq!(decode(&frame).expect("decode"), unit);
+        frame.len()
+    };
+    let (one, many) = (of(1), of(20));
+    assert!(
+        many < one + 19 * tree.len() / 2,
+        "{many} bytes for 20 rows, {one} for one"
+    );
+}
+
+/// A row whose table cannot be told, by a tree id that is not UTF-8 or a label
+/// that names none, is refused rather than written somewhere else.
+#[test]
+fn a_row_of_no_table_is_refused() {
+    let unit = [
+        Mutation::Namespace(NS),
+        table_row("Trade@7", 7, b"node:1:1", b"v"),
+    ];
+    let mut body = header(2);
+    let mut encoder = Encoder::default();
+    for mutation in &unit {
+        encoder.op(mutation, &mut body).expect("op");
+    }
+    let tree = b"Trade@7";
+    let at = body
+        .windows(tree.len())
+        .position(|bytes| bytes == tree)
+        .expect("the tree's id is in the body");
+    let label_at = at + tree.len();
+    assert_eq!(body[label_at], 7, "the label follows the tree's id");
+    assert_eq!(
+        decode(&signed(body.clone())).expect("whole").mutations,
+        unit
+    );
+
+    let changed = |at: usize, byte: u8| {
+        let mut body = body.clone();
+        body[at] = byte;
+        decode(&signed(body))
+    };
+    assert_eq!(
+        changed(at, 0xFF),
+        Err(FrameError::TableRow("the tree id is not UTF-8"))
+    );
+    assert_eq!(
+        changed(label_at, 0),
+        Err(FrameError::TableRow("label id out of range"))
+    );
+}
+
 /// Label id 0 names no label: a context carrying it is refused rather than
 /// read as some label.
 #[test]
@@ -1030,6 +1130,7 @@ fn the_deployments_writes_need_no_namespace() {
 fn a_namespaces_data_before_any_namespace_is_refused() {
     let unscoped = [
         put(PartitionId::Node, b"node:1:1", b"v"),
+        table_row("Trade@7", 7, b"node:1:1", b"v"),
         Mutation::Command(MetadataCommand::RegisterFields {
             names: vec!["email".into()],
         }),

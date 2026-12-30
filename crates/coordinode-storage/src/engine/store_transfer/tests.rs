@@ -514,6 +514,58 @@ fn a_columnar_table_travels_with_rows_still_in_its_memtable() {
     assert_eq!(rows, [expected]);
 }
 
+/// A table a restart found flushed further than the other trees holds rows of
+/// entries the applies have not reached again: the copy says so, and says
+/// nothing of a table that stands where they do. Bug prevented: the receiver
+/// recorded such a table at the snapshot's position and served the later rows
+/// as of it.
+#[cfg(feature = "columnar")]
+#[test]
+fn a_table_ahead_of_the_applies_travels_with_its_position() {
+    use crate::engine::core::RaftApplyFence;
+
+    struct AppliedBelow(u64);
+    impl RaftApplyFence for AppliedBelow {
+        fn with_applies_paused(
+            &self,
+            work: &mut dyn FnMut(&mut RaftApplyState, &[u8]) -> StorageResult<()>,
+        ) -> StorageResult<()> {
+            work(&mut RaftApplyState::new(self.0), &[])
+        }
+    }
+
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let source = open(source_dir.path());
+    let position = |next, payload: &[u8]| RaftPosition {
+        next,
+        payload: payload.to_vec(),
+    };
+    let (ahead, level) = (position(9, b"id-of-8"), position(5, b"id-of-4"));
+    let rows = vec![(b"k".to_vec(), b"v".to_vec())];
+    source
+        .replace_columnar_tables(
+            vec![("Ahead@1".into(), rows.clone()), ("Level@2".into(), rows)],
+            |id| {
+                let at = if id == "Ahead@1" { &ahead } else { &level };
+                Some((at.next, at.payload.as_slice()))
+            },
+        )
+        .expect("install");
+    source.register_raft_fence(std::sync::Arc::new(AppliedBelow(5)));
+
+    let sent = stream(&mut source.pin_store().expect("pin"));
+    let target = tempfile::tempdir().expect("tempdir");
+    let dir = target.path().join("received");
+    let received = receive_store(&mut sent.as_slice(), &dir, || false).expect("receive");
+    let own = source.namespace();
+    let at = received.table_position(own, "Ahead@1").expect("ahead");
+    assert_eq!((at.next, &at.payload), (ahead.next, &ahead.payload));
+    assert!(received.table_position(own, "Level@2").is_none());
+    let another = NamespaceId::from_raw(own.as_raw() + 1);
+    assert!(received.table_position(another, "Ahead@1").is_none());
+    assert!(received.positions().is_empty(), "no partition is ahead");
+}
+
 /// A pin keeps what it pinned: writes and compactions after it change the
 /// source, never the stream.
 #[test]
@@ -766,9 +818,9 @@ fn sent_without(source: &StorageEngine, lacking: Option<&TreeName>) -> Vec<u8> {
 }
 
 /// A whole stream whose catalog declares a `STORAGE COLUMNAR` table it brings
-/// no tree of is refused and leaves nothing, whichever id the tree has; a
-/// table without rows, a label that is no table and a tree no table is
-/// declared for are received. Bug prevented: only the tables sent were
+/// no tree of is refused and leaves nothing, a tree under the table's bare
+/// name notwithstanding; a table without rows, a label that is no table and a
+/// tree no table is declared for are received. Bug prevented: only the tables sent were
 /// looked at, so the install dropped the member's own table with its rows.
 #[cfg(feature = "columnar")]
 #[test]
@@ -806,20 +858,20 @@ fn a_transfer_lacking_a_declared_table_is_refused() {
             .expect("binding");
         id
     };
-    declare(1, "Trade", StorageLayout::Columnar, BindingState::Declared);
-    let again = declare(2, "Quote", StorageLayout::Columnar, BindingState::Declared);
+    let trade = declare(1, "Trade", StorageLayout::Columnar, BindingState::Declared);
+    let quote = declare(2, "Quote", StorageLayout::Columnar, BindingState::Declared);
     declare(3, "Person", StorageLayout::Row, BindingState::Declared);
     declare(4, "Dropped", StorageLayout::Columnar, BindingState::Retired);
-    // A table declared again in the transaction that dropped its namesake
-    // has a tree under an id of its own; "Stray" is declared nowhere.
-    let replaced = crate::columnar::tree_id("Quote", again, true);
-    for tree in ["Trade", &replaced, "Stray"] {
+    let trade = crate::columnar::tree_id("Trade", trade);
+    let quote = crate::columnar::tree_id("Quote", quote);
+    // "Trade" names no declaration; "Stray" is declared nowhere.
+    for tree in [&trade, &quote, "Trade", "Stray"] {
         source.create_columnar_table(tree).expect("create");
     }
 
     let target = tempfile::tempdir().expect("tempdir");
-    for (at, table, tree) in [(0, "Trade", "Trade"), (1, "Quote", &replaced)] {
-        let lacking = TreeName::Table(source.namespace(), tree.to_owned());
+    for (at, table, tree) in [(0, "Trade", &trade), (1, "Quote", &quote)] {
+        let lacking = TreeName::Table(source.namespace(), tree.clone());
         let dir = target.path().join(format!("lacking-{at}"));
         let sent = sent_without(&source, Some(&lacking));
         let err = receive_store(&mut sent.as_slice(), &dir, || false)
@@ -840,6 +892,210 @@ fn a_transfer_lacking_a_declared_table_is_refused() {
         let sent = sent_without(&source, lacking.as_ref());
         receive_store(&mut sent.as_slice(), &dir, || false).expect("every declared table is sent");
     }
+}
+
+/// The two writes declaring, or with `Retired` dropping, the
+/// `STORAGE COLUMNAR` table `name` as `id`.
+#[cfg(feature = "columnar")]
+fn table_writes(
+    id: u32,
+    name: &str,
+    state: coordinode_core::schema::label_id::BindingState,
+) -> [(Vec<u8>, Vec<u8>); 2] {
+    use coordinode_core::schema::definition::{
+        LabelSchema, PlacementPolicy, StorageLayout, encode_label_current_revision_key,
+        encode_label_schema_key,
+    };
+    use coordinode_core::schema::label_id::{LabelBinding, LabelId};
+
+    let id = LabelId::new(id).expect("an id");
+    let mut schema = LabelSchema::new(name, PlacementPolicy::NodeId);
+    schema.set_storage_layout(StorageLayout::Columnar);
+    let binding = LabelBinding {
+        id,
+        revision: schema.schema_revision,
+        state,
+    };
+    [
+        (
+            encode_label_schema_key(id, schema.schema_revision),
+            schema.to_msgpack().expect("encode"),
+        ),
+        (
+            encode_label_current_revision_key(name),
+            binding.encode().to_vec(),
+        ),
+    ]
+}
+
+/// The rows a reader finds in the table `name` declared as `id`.
+#[cfg(feature = "columnar")]
+fn declared_rows(engine: &StorageEngine, name: &str, id: u32) -> Rows {
+    let label = coordinode_core::schema::label_id::LabelId::new(id).expect("an id");
+    let mut rows = Rows::new();
+    engine
+        .columnar_for_each::<StorageError>(
+            (name, label),
+            u64::MAX,
+            &coordinode_core::budget::QueryBudget::new(1 << 20),
+            |key, value| {
+                rows.push((key.to_vec(), value.to_vec()));
+                Ok(())
+            },
+        )
+        .expect("read the table");
+    rows
+}
+
+/// The tree of the table `name` declared as `id`.
+#[cfg(feature = "columnar")]
+fn tree_of(name: &str, id: u32) -> String {
+    let label = coordinode_core::schema::label_id::LabelId::new(id).expect("an id");
+    crate::columnar::tree_id(name, label)
+}
+
+/// A transfer brings each table under its declaration: one with rows, one
+/// without, both made before the store grew into a group, and one declared
+/// since under a dropped one's name, whose tree is still there.
+#[cfg(feature = "columnar")]
+#[test]
+fn a_transfer_brings_the_tables_as_they_are_declared() {
+    use coordinode_core::schema::label_id::BindingState::{Declared, Retired};
+    use coordinode_core::txn::proposal::{Mutation, PartitionId};
+
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let target = tempfile::tempdir().expect("tempdir");
+    let source = open(source_dir.path());
+    let namespace = source.namespace();
+    let old = vec![(b"row:1".to_vec(), b"qty=10".to_vec())];
+    for (id, name) in [(1, "Trade"), (2, "Quote")] {
+        source
+            .create_columnar_table(&tree_of(name, id))
+            .expect("create");
+        for (key, value) in table_writes(id, name, Declared) {
+            source.put(Partition::Schema, &key, &value).expect("put");
+        }
+    }
+    let (key, value) = old[0].clone();
+    source
+        .columnar_insert(&tree_of("Trade", 1), key, value, source.next_seqno())
+        .expect("insert");
+    source
+        .reset_raft_coverage(5, b"id-of-4")
+        .expect("grow into a group");
+
+    let receive = |sent: &[u8], name: &str| {
+        let dir = target.path().join(name);
+        receive_store(&mut &*sent, &dir, || false)
+    };
+    let received = receive(&sent_without(&source, None), "grown").expect("the tables it has");
+    let copy = received.read().expect("open");
+    let tables = copy.namespace(namespace).expect("the namespace").engine;
+    assert_eq!(declared_rows(&tables, "Trade", 1), old);
+    assert_eq!(declared_rows(&tables, "Quote", 2), []);
+
+    let apply = |index: u64, writes: [(Vec<u8>, Vec<u8>); 2]| {
+        let puts = writes.map(|(key, value)| Mutation::Put {
+            partition: PartitionId::Schema,
+            key,
+            value,
+        });
+        let unit = crate::engine::scope::store_unit(puts);
+        source
+            .apply_raft_proposal(&unit, source.next_seqno(), index, 0, |_| false)
+            .expect("apply");
+    };
+    apply(5, table_writes(1, "Trade", Retired));
+    apply(6, table_writes(3, "Trade", Declared));
+    let received = receive(&sent_without(&source, None), "declared-again").expect("whole");
+    let copy = received.read().expect("open");
+    let tables = copy.namespace(namespace).expect("the namespace").engine;
+    assert_eq!(declared_rows(&tables, "Trade", 3), [], "a new, empty table");
+    assert_eq!(declared_rows(&tables, "Quote", 2), []);
+}
+
+/// A table with an acknowledged row whose tree is lost, beside a tree under
+/// the bare name with another row, which names no declaration: nobody takes
+/// the second for the first. Who receives such a store refuses it, and the
+/// member that lost the tree, whose own history cannot give the row back, is
+/// not opened, however often it is tried, and keeps what it has. A cut read
+/// for its other parts still opens, and refuses the table. Bug prevented: the
+/// old tree answered for the table with an earlier table's rows, or the table
+/// read as empty.
+#[cfg(feature = "columnar")]
+#[test]
+fn a_tree_that_names_no_declaration_stands_for_no_table() {
+    use coordinode_core::schema::label_id::BindingState::Declared;
+
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let source = open(source_dir.path());
+    let namespace = source.namespace();
+    let own = tree_of("Trade", 3);
+    for (tree, value) in [("Trade", b"qty=10"), (own.as_str(), b"qty=20")] {
+        source.create_columnar_table(tree).expect("create");
+        source
+            .columnar_insert(tree, b"k".to_vec(), value.to_vec(), source.next_seqno())
+            .expect("insert");
+    }
+    for (key, value) in table_writes(3, "Trade", Declared) {
+        source.put(Partition::Schema, &key, &value).expect("put");
+    }
+    source
+        .reset_raft_coverage(5, b"id-of-4")
+        .expect("stand in a group");
+    assert_eq!(
+        declared_rows(&source, "Trade", 3),
+        [(b"k".to_vec(), b"qty=20".to_vec())]
+    );
+
+    let target = tempfile::tempdir().expect("tempdir");
+    let dir = target.path().join("received");
+    let lacking = TreeName::Table(namespace, own.clone());
+    let sent = sent_without(&source, Some(&lacking));
+    let err = receive_store(&mut sent.as_slice(), &dir, || false).expect_err("a table is missing");
+    assert!(
+        matches!(&err, StorageError::Serialization(m) if m.contains("table Trade of namespace")),
+        "{err}"
+    );
+    assert!(!dir.exists(), "nothing of the stream is left");
+
+    source.persist().expect("persist");
+    drop(source);
+    let tables = source_dir
+        .path()
+        .join(Scope::Namespace(namespace).dir())
+        .join(crate::engine::scope::TABLES_DIR);
+    std::fs::remove_dir_all(tables.join(&own)).expect("lose the tree");
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        source_dir.path(),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    for attempt in ["first", "second"] {
+        let refused = StorageEngine::open(&config).err();
+        assert!(
+            matches!(&refused, Some(StorageError::TableTreeUndeclared { table, tree, .. })
+                if table == "Trade" && *tree == own),
+            "{attempt}: {refused:?}"
+        );
+        assert!(tables.join("Trade").is_dir(), "{attempt}: kept");
+        assert!(!tables.join(&own).exists(), "{attempt}: nothing made");
+    }
+
+    let cut = StorageEngine::open_checkpoint(source_dir.path()).expect("the rest is whole");
+    let label = coordinode_core::schema::label_id::LabelId::new(3).expect("an id");
+    let read = cut.columnar_for_each::<StorageError>(
+        ("Trade", label),
+        u64::MAX,
+        &coordinode_core::budget::QueryBudget::new(1 << 20),
+        |_, _| Ok(()),
+    );
+    assert!(
+        matches!(&read, Err(StorageError::TableTreeMissing { table }) if table == "Trade"),
+        "{read:?}"
+    );
 }
 
 /// A transfer keeps the namespaces it was taken of open until it drops: an

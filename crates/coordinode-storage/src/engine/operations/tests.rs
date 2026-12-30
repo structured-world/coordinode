@@ -357,7 +357,7 @@ fn a_new_incarnation_fences_the_old_one() {
 fn a_retransmitted_unit_in_the_log_applies_once() {
     let dir = TempDir::new().unwrap();
     let (engine, oracle) = open(&dir);
-    let keep = |_| false;
+    let keep = |_: crate::engine::core::UnitTree<'_>| false;
     engine
         .apply_raft_proposal(&[enroll(1)], oracle.next().as_raw(), 1, 0, keep)
         .unwrap();
@@ -371,7 +371,9 @@ fn a_retransmitted_unit_in_the_log_applies_once() {
     assert!(unit_skipped(&engine, at(3)).unwrap());
     // Delivered again: the applying unit's partitions already hold it.
     engine
-        .apply_raft_proposal(&unit, ts, 2, 0, |tree| tree.part == Partition::Counter)
+        .apply_raft_proposal(&unit, ts, 2, 0, |tree| {
+            tree.partition() == Some(Partition::Counter)
+        })
         .unwrap();
     assert_eq!(counter(&engine), 1);
     assert!(!unit_skipped(&engine, at(2)).unwrap());

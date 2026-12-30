@@ -125,6 +125,41 @@ pub(crate) fn write_replaced(tree: &AnyTree, seqno: SeqNo) {
     tree.insert(REPLACED_KEY, tree.retention_floor().to_be_bytes(), seqno);
 }
 
+/// The record as a table's replacement carries it among the new rows: the
+/// floor is set by the install itself, so it is left empty until
+/// [`write_replaced`], or [`complete_replaced`] when the process stopped
+/// between the two, puts it in.
+#[cfg(feature = "columnar")]
+pub(crate) const REPLACED_JUST_NOW: ([u8; 4], &[u8]) = (REPLACED_KEY, &[]);
+
+/// Put the floor into the record of a table's replacement the process
+/// stopped right after. For a tree nobody else has reached since it was
+/// opened: its floor is still the one the replacement left, whose member held
+/// the collection of history below it. `repaired` says that opening the tree
+/// repaired it, and what the floor is now is the repair's: it is then never
+/// taken for the replacement's.
+///
+/// # Errors
+///
+/// The tree cannot be read, or the record cannot be made durable.
+#[cfg(feature = "columnar")]
+pub(crate) fn complete_replaced(tree: &AnyTree, repaired: bool) -> StorageResult<()> {
+    if tree
+        .get(REPLACED_KEY, SeqNo::MAX)?
+        .is_none_or(|value| !value.is_empty())
+    {
+        return Ok(());
+    }
+    let floor = if repaired { 0 } else { tree.retention_floor() };
+    // Just above the replacement's rows, so below whatever the store's clock
+    // stamps on the record's removal.
+    let at = tree.get_highest_seqno().map_or(0, |highest| highest + 1);
+    tree.insert(REPLACED_KEY, floor.to_be_bytes(), at);
+    tree.flush_active_memtable(0)?;
+    tree.persist_flushes()?;
+    Ok(())
+}
+
 /// The floor the replacement recorded by [`write_replaced`] left; `None` for
 /// a tree that holds no such record.
 pub(crate) fn replaced_floor(tree: &AnyTree) -> StorageResult<Option<SeqNo>> {
@@ -246,6 +281,16 @@ pub(crate) struct Mark {
 }
 
 impl Mark {
+    /// The marker of entry `index` of the store's own journal, one apply.
+    #[cfg(feature = "columnar")]
+    pub(crate) fn of_journal(index: u64) -> Self {
+        Self {
+            domain: Domain::Journal,
+            index,
+            sub: 0,
+        }
+    }
+
     pub(crate) fn key(self) -> [u8; MARKER_LEN] {
         self.domain.marker_key(self.index, self.sub)
     }
@@ -378,6 +423,12 @@ impl TreeCoverage {
     /// The indices this tree holds markers for above its base.
     pub(crate) fn marked_indices(&self) -> impl Iterator<Item = u64> + '_ {
         self.sparse.iter().map(|&(index, _)| index)
+    }
+
+    /// The applies below `next` this tree holds markers for above its base.
+    #[cfg(feature = "columnar")]
+    pub(crate) fn marked_below(&self, next: u64) -> impl Iterator<Item = (u64, u32)> + '_ {
+        self.sparse.range(..(next, 0)).copied()
     }
 
     /// One past the highest index this tree records as covered.
@@ -742,18 +793,19 @@ pub(crate) fn write_fold(
 /// [`write_fold`] for a `STORAGE COLUMNAR` table tree. A columnar table is
 /// written only by its own rows, so its markers are few and known, and each
 /// is removed by a point tombstone rather than a range one: `markers` are the
-/// indices below `next` marked in this table since its last fold.
+/// applies below `next` marked in this table since its last fold.
 #[cfg(feature = "columnar")]
 pub(crate) fn write_table_fold(
     tree: &AnyTree,
     domain: Domain,
     next: u64,
-    markers: &[u64],
+    payload: &[u8],
+    markers: impl IntoIterator<Item = (u64, u32)>,
     seqno: SeqNo,
 ) {
-    tree.insert(domain.base_key(), encode_base(next, &[]), seqno);
-    for &index in markers {
-        tree.remove(domain.marker_key(index, 0), seqno);
+    tree.insert(domain.base_key(), encode_base(next, payload), seqno);
+    for (index, sub) in markers {
+        tree.remove(domain.marker_key(index, sub), seqno);
     }
 }
 

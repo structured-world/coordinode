@@ -1577,6 +1577,41 @@ fn a_restoration_cut_short_is_made_again_and_stays_narrow() {
     lost.assert_restored(&engine);
 }
 
+/// History collected before a table was lost stays collected once its records
+/// are restored: a snapshot from before the collection is refused, now and
+/// after another open, and every later one is answered. Bug prevented: the
+/// repaired tree forgot what had been collected and answered such a snapshot
+/// from rows that no longer say what it saw.
+#[test]
+fn a_restoration_does_not_serve_history_collected_before_the_loss() {
+    use lsm_tree::AbstractTree as _;
+    let mut floor = 0;
+    let lost = LostTable::with(
+        |engine| {
+            commit_record(engine, b"catalog:gone", b"dropped later");
+            engine.persist().expect("persist");
+            let records = engine.tree(Partition::Deployment).expect("the records");
+            records
+                .major_compact(u64::MAX, engine.current_seqno())
+                .expect("collect history");
+            floor = records.retention_floor();
+        },
+        |_| (),
+        |_| (),
+    );
+    assert!(floor > 0 && floor < lost.old, "collected up to {floor}");
+    for open in 0..2 {
+        let engine =
+            open_journaled(&lost.store.config).unwrap_or_else(|e| panic!("open {open}: {e}"));
+        lost.assert_restored(&engine);
+        let read = engine.system_snapshot_get(&floor, Partition::Deployment, b"zone:a");
+        assert!(
+            matches!(&read, Err(StorageError::SnapshotOutsideRetention { .. })),
+            "open {open}: a snapshot at {floor} is answered {read:?}"
+        );
+    }
+}
+
 /// Ranges of records removed in one step since the checkpoint, none of them
 /// near the lost table's keys, leave the restoration as narrow as it is
 /// without them: the removal a table holds and the one the journal alone

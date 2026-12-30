@@ -10,6 +10,7 @@
 use std::borrow::Cow;
 
 use coordinode_core::index::derive::resolve_unit;
+use coordinode_core::schema::label_id::LabelId;
 use coordinode_core::txn::frame::decode_unit;
 use coordinode_core::txn::operation::LogPosition;
 use coordinode_core::txn::proposal::{Mutation, PartitionId};
@@ -80,6 +81,17 @@ pub fn mutation_to_op(m: &Mutation) -> StorageResult<OplogOp> {
         Mutation::Namespace(namespace) => OplogOp::Namespace {
             id: namespace.as_raw(),
         },
+        Mutation::TableRow {
+            tree,
+            label,
+            key,
+            value,
+        } => OplogOp::ColumnarInsert {
+            table_id: tree.clone(),
+            key: key.clone(),
+            value: value.clone(),
+            label: Some(label.get()),
+        },
     })
 }
 
@@ -144,10 +156,24 @@ fn op_to_mutation(op: &OplogOp) -> StorageResult<Mutation> {
         OplogOp::Namespace { id } => {
             Mutation::Namespace(coordinode_core::namespace::NamespaceId::from_raw(*id))
         }
+        OplogOp::ColumnarInsert {
+            table_id,
+            key,
+            value,
+            label: Some(label),
+        } => Mutation::TableRow {
+            tree: table_id.clone(),
+            label: LabelId::new(*label).ok_or_else(|| {
+                StorageError::Serialization(format!("a row of table {table_id} names label 0"))
+            })?,
+            key: key.clone(),
+            value: value.clone(),
+        },
+        // A row that names no table identity was written past every unit.
         OplogOp::Noop
         | OplogOp::RaftEntry { .. }
         | OplogOp::RaftTruncation { .. }
-        | OplogOp::ColumnarInsert { .. }
+        | OplogOp::ColumnarInsert { label: None, .. }
         | OplogOp::Unit { .. } => {
             return Err(StorageError::Serialization(
                 "derived index work shares its entry with a non-data op".into(),

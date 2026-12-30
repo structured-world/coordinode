@@ -304,14 +304,27 @@ impl Bootstrap<'_> {
 ///
 /// # Errors
 ///
-/// [`StorageError::Io`] when a file could not be read. It may be whole:
-/// replacing a tree over it would answer a passing refusal with a rebuild, so
-/// the open fails with nothing changed, and the next one looks again.
+/// As [`tree_reads_whole`].
 fn reads_whole(
     records: &AnyTree,
     maintenance: &Arc<lsm_tree::rate_limiter::RateLimiter>,
 ) -> StorageResult<bool> {
-    let report = records.verify_checksum_with(
+    tree_reads_whole(records, "the deployment's records", maintenance)
+}
+
+/// Whether every block of `tree`, called `what`, matches its checksum.
+///
+/// # Errors
+///
+/// [`StorageError::Io`] when a file could not be read. It may be whole:
+/// replacing a tree over it would answer a passing refusal with a rebuild, so
+/// the open fails with nothing changed, and the next one looks again.
+pub(super) fn tree_reads_whole(
+    tree: &AnyTree,
+    what: &str,
+    maintenance: &Arc<lsm_tree::rate_limiter::RateLimiter>,
+) -> StorageResult<bool> {
+    let report = tree.verify_checksum_with(
         &lsm_tree::verify::VerifyOptions::default().rate_limiter(Arc::clone(maintenance)),
     );
     if let Some(unread) = report
@@ -320,11 +333,11 @@ fn reads_whole(
         .find(|error| !crate::scrub::is_corruption(error))
     {
         return Err(StorageError::Io(format!(
-            "the deployment's records could not be checked in full: {unread}"
+            "{what} could not be checked in full: {unread}"
         )));
     }
     for error in &report.errors {
-        tracing::error!(%error, "the deployment's records hold a corrupt block");
+        tracing::error!(%error, "{what}: a corrupt block");
     }
     Ok(report.errors.is_empty())
 }
@@ -434,33 +447,51 @@ impl DeploymentRebuild {
     /// where it cannot be read or names another binding than the kept records
     /// do.
     fn replay_floor(&self) -> StorageResult<u64> {
-        use coordinode_core::group::DEPLOYMENT_KEY;
-        use coordinode_core::group::ENROLLED_DEPLOYMENT_KEY;
-        let kept = |name: &[u8]| {
-            self.kept
-                .iter()
-                .find(|(key, _)| key.as_slice() == name)
-                .map(|(_, value)| crate::engine::revision::payload_of(value))
-                .transpose()
-        };
-        let recorded = kept(DEPLOYMENT_KEY)?
-            .map(|id| {
-                DeploymentId::from_slice(id).ok_or_else(|| {
-                    StorageError::Serialization("the deployment record does not decode".into())
-                })
-            })
-            .transpose()?;
-        let bound = crate::engine::metadata::binding_of(recorded, kept(ENROLLED_DEPLOYMENT_KEY)?)?;
-        match sealed_replay_floor(&self.checkpoint, bound) {
-            Ok(floor) => Ok(floor),
-            Err(e) => {
-                tracing::warn!(
-                    checkpoint = %self.checkpoint.display(),
-                    error = %e,
-                    "the checkpoint's replay floor proves nothing of the purged journal"
-                );
-                Ok(0)
-            }
+        let floor = floor_of_own(&self.checkpoint, |name| {
+            let kept = self.kept.iter().find(|(key, _)| key.as_slice() == name);
+            Ok(kept.map(|(_, value)| value.as_slice()))
+        })?;
+        Ok(floor.unwrap_or(0))
+    }
+}
+
+/// The floor `checkpoint` was sealed with by the store whose records `stored`
+/// reads by key, as stored; `None`, which proves nothing, where it cannot be
+/// read or names another binding than those records do.
+///
+/// # Errors
+///
+/// A record cannot be read, or does not decode.
+pub(super) fn floor_of_own<V: AsRef<[u8]>>(
+    checkpoint: &Path,
+    stored: impl Fn(&[u8]) -> StorageResult<Option<V>>,
+) -> StorageResult<Option<u64>> {
+    use crate::engine::revision::payload_of;
+    use coordinode_core::group::{DEPLOYMENT_KEY, ENROLLED_DEPLOYMENT_KEY};
+
+    let recorded = match stored(DEPLOYMENT_KEY)? {
+        Some(id) => Some(
+            DeploymentId::from_slice(payload_of(id.as_ref())?).ok_or_else(|| {
+                StorageError::Serialization("the deployment record does not decode".into())
+            })?,
+        ),
+        None => None,
+    };
+    let enrolled = stored(ENROLLED_DEPLOYMENT_KEY)?;
+    let enrolled = enrolled
+        .as_ref()
+        .map(|id| payload_of(id.as_ref()))
+        .transpose()?;
+    let bound = crate::engine::metadata::binding_of(recorded, enrolled)?;
+    match sealed_replay_floor(checkpoint, bound) {
+        Ok(floor) => Ok(Some(floor)),
+        Err(e) => {
+            tracing::warn!(
+                checkpoint = %checkpoint.display(),
+                error = %e,
+                "the checkpoint's replay floor proves nothing of the purged journal"
+            );
+            Ok(None)
         }
     }
 }

@@ -5416,10 +5416,6 @@ impl Database {
         } else {
             execute(plan, &mut ctx)
         };
-        let rows_stay = ran.is_err() && ctx.txn.has_landed_rows();
-        if rows_stay {
-            run.reexecutable.set(false);
-        }
         let results = match ran {
             Err(ExecutionError::Suspended) => {
                 use coordinode_query::executor::catalog_wait::CatalogWait;
@@ -5489,14 +5485,7 @@ impl Database {
                     commit_ts,
                 }));
             }
-            Err(e) => {
-                let refused = DatabaseError::from(e);
-                return Err(if rows_stay {
-                    refused.with_landed_rows()
-                } else {
-                    refused
-                });
-            }
+            Err(e) => return Err(e.into()),
             Ok(results) => results,
         };
         // Park the (uncommitted) transaction state so the caller can re-hold it

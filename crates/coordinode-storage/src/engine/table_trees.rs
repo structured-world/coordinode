@@ -1,15 +1,19 @@
 //! The `STORAGE COLUMNAR` table trees one transaction creates and drops,
-//! made to follow its outcome.
+//! made to follow its outcome, and the rows it writes into such tables.
+//!
+//! Rows are staged here and commit in the transaction's unit beside its other
+//! writes ([`Mutation::TableRow`]): nothing of them is in a tree before the
+//! commit is decided, and the transaction reads them back from here.
 //!
 //! A tree is no part of a commit: it is a directory of its own. A table's
-//! creation needs its tree before the commit, for the rows the transaction
-//! writes, so a transaction that does not commit removes the trees it made.
+//! creation needs its tree before the commit, for the rows the unit carries,
+//! so a transaction that does not commit removes the trees it made.
 //! A drop removes nothing until the commit is decided: a refused one, or a
 //! rollback, leaves the table with every row. A transaction that drops a
-//! table and creates another of the name has both trees until then, the new
-//! one under an id of its own ([`tree_id`]); others read the one the catalog
-//! declares. Trees are told apart by the stamp of their creation, so nothing
-//! here reaches a table made under the name by another transaction.
+//! table and creates another of the name has both trees until then; others
+//! read the one the catalog declares. A tree's id names the declaration it is
+//! of ([`tree_id`]), and its stamp the creation, so nothing here reaches a
+//! table made under the name by another transaction.
 //!
 //! A commit whose outcome is not known leaves both kinds of tree in place,
 //! as does a crash between a commit and the removal. What was left goes with
@@ -18,15 +22,20 @@
 //! ([`ColumnarTableRegistry::create_undecided`]); a store outside a group
 //! removes it when it opens ([`StorageEngine::remove_left_tables`]).
 //!
+//! Every member of a group makes a table's tree as it applies the declaration,
+//! and removes the tree of a dropped one before it lets the log's entries go.
+//!
 //! [`ColumnarTableRegistry::create_undecided`]: crate::columnar::ColumnarTableRegistry::create_undecided
 
+use std::collections::BTreeMap;
 use std::sync::Weak;
 
 use coordinode_core::schema::label_id::LabelId;
+use coordinode_core::txn::proposal::Mutation;
 
 use crate::columnar::{ColumnarTableRegistry, Declared, tree_id};
 use crate::engine::claims::evaluate::{current_binding, label_body};
-use crate::engine::core::StorageEngine;
+use crate::engine::core::{StorageEngine, WritePressure};
 use crate::engine::transaction::WriteBuffer;
 use crate::engine::tree_set::TreeSetHold;
 use crate::error::{StorageError, StorageResult};
@@ -47,79 +56,110 @@ pub(crate) fn live_label(engine: &StorageEngine, name: &str) -> StorageResult<Op
 /// What the catalog as committed now holds under the table name `name`. A
 /// definition whose body is missing tells nothing of it.
 pub(crate) fn declared_table(engine: &StorageEngine, name: &str) -> StorageResult<Declared> {
-    let Some(binding) = current_binding(engine, name, &WriteBuffer::new())? else {
+    declared_table_with(engine, name, &WriteBuffer::new())
+}
+
+/// [`declared_table`] once the catalog writes `staged` holds have landed.
+pub(crate) fn declared_table_with(
+    engine: &StorageEngine,
+    name: &str,
+    staged: &WriteBuffer,
+) -> StorageResult<Declared> {
+    let Some(binding) = current_binding(engine, name, staged)? else {
         return Ok(Declared::Unbound);
     };
     let revision = binding.declared_revision();
     if revision == 0 {
         return Ok(Declared::NoTable);
     }
-    Ok(
-        match label_body(engine, name, revision, &WriteBuffer::new())? {
-            Some(schema) if schema.is_columnar() => Declared::Table(binding.id),
-            Some(_) => Declared::NoTable,
-            None => Declared::Unbound,
-        },
-    )
+    Ok(match label_body(engine, name, revision, staged)? {
+        Some(schema) if schema.is_columnar() => Declared::Table(binding.id),
+        Some(_) => Declared::NoTable,
+        None => Declared::Unbound,
+    })
 }
 
-/// Every table the catalog in `schema`, a namespace's Schema tree, declares
-/// now, by name, with its identity. Read from the tree alone, for a store
-/// that is not open. A definition whose body is missing tells nothing of it.
+/// The first table the catalog in `schema`, a namespace's Schema tree,
+/// declares now whose tree, by its id, is not there as `has_tree` tells. Read
+/// from the tree alone, for a store that is not open, and one declaration at a
+/// time: a catalog of any size is held in no memory. A definition whose body
+/// is missing tells nothing of it.
 ///
 /// # Errors
 ///
 /// The tree cannot be read, or a record does not decode.
-pub(crate) fn declared_tables_in(
+pub(crate) fn first_table_without_tree(
     schema: &lsm_tree::AnyTree,
-) -> StorageResult<Vec<(String, LabelId)>> {
+    mut has_tree: impl FnMut(String) -> bool,
+) -> StorageResult<Option<(String, LabelId)>> {
     use coordinode_core::schema::definition::LABEL_CURRENT_REVISION_KEY_PREFIX;
     use lsm_tree::{AbstractTree as _, Guard as _};
 
-    let mut tables = Vec::new();
     for guard in schema.prefix(
         LABEL_CURRENT_REVISION_KEY_PREFIX,
         lsm_tree::SeqNo::MAX,
         None,
     ) {
         let (key, value) = guard.into_inner()?;
-        if let Some(label) = table_bound_by(schema, &key, &value)? {
+        if let Declared::Table(label) = bound_by(schema, &key, &value, lsm_tree::SeqNo::MAX)? {
             let name = std::str::from_utf8(&key[LABEL_CURRENT_REVISION_KEY_PREFIX.len()..])
                 .map_err(|e| undecodable(&key, &e))?;
-            tables.push((name.to_owned(), label));
+            if !has_tree(tree_id(name, label)) {
+                return Ok(Some((name.to_owned(), label)));
+            }
         }
     }
-    Ok(tables)
+    Ok(None)
 }
 
 /// The identity of the table the catalog in `schema`, a namespace's Schema
 /// tree, declares now under `name`; `None` when it declares none. As
-/// [`declared_tables_in`].
+/// [`first_table_without_tree`].
 ///
 /// # Errors
 ///
-/// As [`declared_tables_in`].
+/// As [`first_table_without_tree`].
 pub(crate) fn declared_table_in(
     schema: &lsm_tree::AnyTree,
     name: &str,
 ) -> StorageResult<Option<LabelId>> {
+    Ok(
+        match declared_table_at(schema, name, lsm_tree::SeqNo::MAX)? {
+            Declared::Table(label) => Some(label),
+            Declared::NoTable | Declared::Unbound => None,
+        },
+    )
+}
+
+/// What the catalog in `schema`, a namespace's Schema tree, holds under the
+/// table name `name` at `snapshot`. A definition whose body is missing tells
+/// nothing of it.
+///
+/// # Errors
+///
+/// As [`first_table_without_tree`].
+pub(crate) fn declared_table_at(
+    schema: &lsm_tree::AnyTree,
+    name: &str,
+    snapshot: lsm_tree::SeqNo,
+) -> StorageResult<Declared> {
     use lsm_tree::AbstractTree as _;
 
     let key = coordinode_core::schema::definition::encode_label_current_revision_key(name);
-    match schema.get(&key, lsm_tree::SeqNo::MAX)? {
-        Some(value) => table_bound_by(schema, &key, &value),
-        None => Ok(None),
+    match schema.get(&key, snapshot)? {
+        Some(value) => bound_by(schema, &key, &value, snapshot),
+        None => Ok(Declared::Unbound),
     }
 }
 
-/// The identity of the table the name binding `value`, stored at `key` of
-/// `schema`, declares; `None` when what it declares is no `STORAGE COLUMNAR`
-/// table, or its definition has no body.
-fn table_bound_by(
+/// What the name binding `value`, stored at `key` of `schema`, declares at
+/// `snapshot`.
+fn bound_by(
     schema: &lsm_tree::AnyTree,
     key: &[u8],
     value: &[u8],
-) -> StorageResult<Option<LabelId>> {
+    snapshot: lsm_tree::SeqNo,
+) -> StorageResult<Declared> {
     use coordinode_core::schema::definition::{LabelSchema, encode_label_schema_key};
     use coordinode_core::schema::label_id::LabelBinding;
     use lsm_tree::AbstractTree as _;
@@ -129,15 +169,19 @@ fn table_bound_by(
         .ok_or_else(|| undecodable(key, &"not a name binding"))?;
     let revision = binding.declared_revision();
     if revision == 0 {
-        return Ok(None);
+        return Ok(Declared::NoTable);
     }
     let definition = encode_label_schema_key(binding.id, revision);
-    let Some(body) = schema.get(&definition, lsm_tree::SeqNo::MAX)? else {
-        return Ok(None);
+    let Some(body) = schema.get(&definition, snapshot)? else {
+        return Ok(Declared::Unbound);
     };
     let declared =
         LabelSchema::from_msgpack(payload(&body)?).map_err(|e| undecodable(&definition, &e))?;
-    Ok(declared.is_columnar().then_some(binding.id))
+    Ok(if declared.is_columnar() {
+        Declared::Table(binding.id)
+    } else {
+        Declared::NoTable
+    })
 }
 
 fn undecodable(key: &[u8], why: &dyn std::fmt::Display) -> StorageError {
@@ -163,6 +207,14 @@ struct Dropped {
     label: LabelId,
 }
 
+/// The rows a transaction writes into the table declared as `label`.
+pub(crate) struct StagedRows {
+    table: String,
+    label: LabelId,
+    tree: String,
+    rows: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
 /// See the [module docs](self). Undoes what it holds when it drops
 /// undecided.
 #[derive(Default)]
@@ -173,6 +225,9 @@ pub(crate) struct TableTrees {
     registry: Weak<ColumnarTableRegistry>,
     created: Vec<Created>,
     dropped: Vec<Dropped>,
+    /// The rows the transaction writes, by table, until its commit takes
+    /// them into its unit.
+    staged: Vec<StagedRows>,
     /// The commit was handed over: what it created is no longer this
     /// transaction's to remove.
     settled: bool,
@@ -193,21 +248,151 @@ impl TableTrees {
         self.created.iter().find(|created| created.table == table)
     }
 
-    /// The stamp of the tree the transaction created for `table`.
-    pub(crate) fn created_here(&self, table: &str) -> Option<u64> {
-        self.own(table).map(|created| created.stamp)
+    /// Stage a row of `table`, declared as `label` in the transaction's
+    /// view, which reads at `read_at`. The rows of a table all go into the
+    /// tree its first one found.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::check_tree`]; nothing is staged.
+    pub(crate) fn stage_row(
+        &mut self,
+        engine: &StorageEngine,
+        read_at: u64,
+        (table, label): (&str, LabelId),
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> StorageResult<()> {
+        let at = match self
+            .staged
+            .iter()
+            .position(|staged| staged.label == label && staged.table == table)
+        {
+            Some(at) => at,
+            None => {
+                self.hold(engine);
+                let tree = tree_id(table, label);
+                self.check_tree(engine, read_at, table, &tree)?;
+                self.staged.push(StagedRows {
+                    table: table.to_owned(),
+                    label,
+                    tree,
+                    rows: BTreeMap::new(),
+                });
+                self.staged.len() - 1
+            }
+        };
+        self.staged[at].rows.insert(key, value);
+        Ok(())
     }
 
-    /// The stamp of the tree the transaction created for `table` declared as
-    /// `label`, while nobody else can reach it: until the commit is handed
-    /// over every row in it is this transaction's.
-    pub(crate) fn private(&self, table: &str, label: LabelId) -> Option<u64> {
-        if self.settled {
-            return None;
+    /// Refuse a row of `table` whose tree `tree` is not the one the
+    /// transaction read the table with: rows go into the tree the table's
+    /// creation made, never into one standing in for it.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::TableTreeMissing`] when there is no such tree;
+    /// [`StorageError::TableCreatedSinceRead`] when it is newer than
+    /// `read_at` and another transaction made it.
+    fn check_tree(
+        &self,
+        engine: &StorageEngine,
+        read_at: u64,
+        table: &str,
+        tree: &str,
+    ) -> StorageResult<()> {
+        let stamp = engine
+            .table_registry()?
+            .upgrade()
+            .and_then(|registry| registry.stamp(tree))
+            .ok_or_else(|| StorageError::TableTreeMissing {
+                table: table.to_owned(),
+            })?;
+        if stamp > read_at && self.own(table).map(|own| own.stamp) != Some(stamp) {
+            return Err(StorageError::TableCreatedSinceRead {
+                table: table.to_owned(),
+            });
         }
-        self.own(table)
-            .filter(|created| created.label == label)
-            .map(|created| created.stamp)
+        Ok(())
+    }
+
+    /// [`Self::check_tree`] for every table with staged rows, before the
+    /// commit hands them over.
+    pub(crate) fn check_staged(&self, engine: &StorageEngine, read_at: u64) -> StorageResult<()> {
+        self.staged
+            .iter()
+            .try_for_each(|staged| self.check_tree(engine, read_at, &staged.table, &staged.tree))
+    }
+
+    /// Whether any row is staged.
+    pub(crate) fn has_rows(&self) -> bool {
+        !self.staged.is_empty()
+    }
+
+    /// The bytes of the staged rows, keys and values.
+    pub(crate) fn staged_bytes(&self) -> usize {
+        self.staged
+            .iter()
+            .flat_map(|staged| &staged.rows)
+            .map(|(key, value)| key.len() + value.len())
+            .sum()
+    }
+
+    /// The worst verdict the staged rows meet in their tables.
+    pub(crate) fn pressure(&self, engine: &StorageEngine) -> WritePressure {
+        self.staged
+            .iter()
+            .map(|staged| engine.columnar_write_pressure(&staged.tree))
+            .fold(WritePressure::None, WritePressure::worse)
+    }
+
+    /// The staged rows of `table` declared as `label`, in key order.
+    pub(crate) fn rows_of(
+        &self,
+        table: &str,
+        label: LabelId,
+    ) -> impl Iterator<Item = (&[u8], &[u8])> {
+        self.staged
+            .iter()
+            .filter(move |staged| staged.label == label && staged.table == table)
+            .flat_map(|staged| &staged.rows)
+            .map(|(key, value)| (key.as_slice(), value.as_slice()))
+    }
+
+    /// Take the staged rows as the unit's operations, by table and in key
+    /// order.
+    pub(crate) fn take_rows(&mut self) -> impl Iterator<Item = Mutation> + use<> {
+        std::mem::take(&mut self.staged).into_iter().flat_map(
+            |StagedRows {
+                 label, tree, rows, ..
+             }| {
+                rows.into_iter()
+                    .map(move |(key, value)| Mutation::TableRow {
+                        tree: tree.clone(),
+                        label,
+                        key,
+                        value,
+                    })
+            },
+        )
+    }
+
+    /// Write the staged rows at once, each table's durable when it is done:
+    /// how a transaction without a clock, which commits no unit, ends.
+    ///
+    /// # Errors
+    ///
+    /// A tree refuses its rows.
+    pub(crate) fn write_rows(&mut self, engine: &StorageEngine) -> StorageResult<()> {
+        for StagedRows { tree, rows, .. } in std::mem::take(&mut self.staged) {
+            let held = self.hold(engine);
+            for (key, value) in rows {
+                engine.columnar_insert_held(held, &tree, key, value, engine.next_seqno())?;
+            }
+            engine.finish_columnar_statement(&tree)?;
+        }
+        Ok(())
     }
 
     /// Create the tree of `table`, the transaction's own until it commits.
@@ -228,7 +413,7 @@ impl TableTrees {
             .iter()
             .find(|dropped| dropped.table == table)
             .map(|dropped| (dropped.tree.as_str(), dropped.label));
-        let tree = tree_id(table, label, replaces.is_some());
+        let tree = tree_id(table, label);
         let stamp = engine.create_undecided_table(&tree, replaces)?;
         self.created.push(Created {
             table: table.to_owned(),
@@ -251,6 +436,8 @@ impl TableTrees {
         staged: &WriteBuffer,
     ) -> StorageResult<()> {
         self.hold(engine);
+        // Rows written to it go with it.
+        self.staged.retain(|rows| rows.table != table);
         let registry = engine.table_registry()?;
         self.registry = registry.clone();
         let Some(registry) = registry.upgrade() else {
@@ -264,11 +451,11 @@ impl TableTrees {
         let Some(label) = current_binding(engine, table, staged)?.map(|binding| binding.id) else {
             return Ok(());
         };
-        let tree = registry.id_of(table, label);
+        let tree = tree_id(table, label);
         if let Some(stamp) = registry.stamp(&tree) {
             self.dropped.push(Dropped {
                 table: table.to_owned(),
-                tree: tree.into_owned(),
+                tree,
                 stamp,
                 label,
             });
@@ -299,6 +486,12 @@ impl TableTrees {
                     tracing::warn!(%table, %error, "a created table is not confirmed");
                 }
             }
+        }
+        if engine.applies_group_log() {
+            // The catalog's own tree may still lose the drop to a crash and
+            // take it from the log again: the trees go with the log's entries.
+            self.dropped.clear();
+            return;
         }
         // One commit retired them all, so one sync covers every tree.
         let mut synced = false;
@@ -337,6 +530,7 @@ impl TableTrees {
     /// Nothing of the transaction applies: remove the trees it created and
     /// keep the ones it would have dropped.
     pub(crate) fn undo(&mut self) {
+        self.staged.clear();
         self.dropped.clear();
         let created = std::mem::take(&mut self.created);
         if self.settled || created.is_empty() {
@@ -361,3 +555,7 @@ impl Drop for TableTrees {
         self.undo();
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic)]
+mod tests;

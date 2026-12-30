@@ -639,65 +639,32 @@ fn an_upsert_during_a_unique_build_matches_the_node_it_missed() {
     assert_eq!(seen(&db), [1]);
 }
 
-/// A row of a columnar table lands as it is made, so a statement that wrote
-/// one is not run again by the server: it would write the row once more. The
-/// conflict goes to the caller, and does not say that nothing was applied.
+const TRADES: &str = "MATCH (t:Trade) RETURN t.qty AS n";
+
+/// A row of a columnar table commits with the node beside it: an UPSERT that
+/// missed the node of another leaves no row of the run refused, waits for
+/// that node and matches it when it runs again.
 #[test]
-fn a_statement_that_landed_columnar_rows_is_not_run_again() {
+fn an_upsert_run_again_leaves_no_columnar_row_of_the_refused_run() {
     const WITH_TRADE: &str = "UPSERT MATCH (u:User {email: 'a@x'}) \
          ON CREATE CREATE (u:User {email: 'a@x', seen: 0}), (t:Trade {qty: 1})";
     let (db, _dir) = open();
     run(&db, "CREATE TABLE Trade (qty INT) STORAGE COLUMNAR").expect("the table");
     let (_, held) = hold_in_flight(&db, EffectOwner::Shared);
     run(&db, WITH_TRADE).expect("the first");
-    let asleep = sleeps();
-    let refused = run(&db, WITH_TRADE).expect_err("refused");
-    assert!(
-        matches!(
-            refused,
-            DatabaseError::TransactionConflict {
-                transaction: None,
-                ..
-            }
-        ),
-        "{refused:?}"
-    );
-    let told = refused.to_string();
-    assert!(!told.to_lowercase().contains("nothing"), "{told}");
-    assert!(told.contains("STORAGE COLUMNAR tables stay"), "{told}");
-    assert_eq!(sleeps(), asleep, "it did not wait to run again");
-    drop(held);
-    assert_eq!(seen(&db), [0], "one node, matched by nobody");
-    assert_eq!(
-        numbers(&db, "MATCH (t:Trade) RETURN t.qty AS n"),
-        [1, 1],
-        "the row of each run"
-    );
+    run_again_beside(&db, WITH_TRADE, held);
+    assert_eq!(seen(&db), [0], "one node, created once");
+    assert_eq!(numbers(&db, TRADES), [1], "the row of the first alone");
 }
 
-/// A conflict over a key says the same of the rows that landed, of a
-/// statement by itself and of a transaction refused at its commit, and gives
-/// no advice that goes against it. Without such rows it says nothing of them.
+/// Columnar rows share the outcome of the key written beside them: a
+/// transaction refused at its commit over that key leaves none, and a
+/// statement by itself, run again over the other's write, leaves one.
 #[test]
-fn a_conflict_over_a_key_tells_of_the_columnar_rows_that_stay() {
+fn a_conflict_over_a_key_leaves_no_columnar_row_of_the_refused_run() {
     const COUNT: &str = "MATCH (u:User) SET u.seen = u.seen + 1";
     const COUNT_AND_TRADE: &str =
         "MATCH (u:User) SET u.seen = u.seen + 1 CREATE (t:Trade {qty: 1})";
-    let assert_told = |refused: &DatabaseError, stay: bool| {
-        assert!(
-            matches!(refused, DatabaseError::TransactionConflict { message, .. }
-                if message.contains("was also written by")),
-            "{refused:?}"
-        );
-        let told = refused.to_string();
-        assert!(!told.to_lowercase().contains("nothing"), "{told}");
-        assert!(!told.contains("retry"), "{told}");
-        assert_eq!(
-            told.contains("STORAGE COLUMNAR tables stay"),
-            stay,
-            "{told}"
-        );
-    };
     let open = || {
         let (db, dir) = open();
         run(&db, "CREATE TABLE Trade (qty INT) STORAGE COLUMNAR").expect("the table");
@@ -705,19 +672,22 @@ fn a_conflict_over_a_key_tells_of_the_columnar_rows_that_stay() {
         (Arc::new(db), dir)
     };
 
-    for (statement, trades) in [(COUNT_AND_TRADE, &[1][..]), (COUNT, &[])] {
-        let (db, _dir) = open();
-        let id = db.begin_transaction().expect("begin");
-        db.execute_in_transaction(id, statement, None)
-            .expect("the statement");
-        run(&db, COUNT).expect("the one beside it");
-        let refused = db.commit_transaction(id).expect_err("refused");
-        assert_told(&refused, !trades.is_empty());
-        assert_eq!(seen(&db), [1], "the one beside it alone");
-        assert_eq!(numbers(&db, "MATCH (t:Trade) RETURN t.qty AS n"), trades);
-    }
+    let (db, _dir) = open();
+    let id = db.begin_transaction().expect("begin");
+    db.execute_in_transaction(id, COUNT_AND_TRADE, None)
+        .expect("the statement");
+    run(&db, COUNT).expect("the one beside it");
+    let refused = db.commit_transaction(id).expect_err("refused");
+    assert!(
+        matches!(&refused, DatabaseError::TransactionConflict { transaction, message }
+            if *transaction == Some(id) && message.contains("was also written by")),
+        "{refused:?}"
+    );
+    assert_eq!(seen(&db), [1], "the one beside it alone");
+    let trades = numbers(&db, TRADES);
+    assert!(trades.is_empty(), "nothing of the refused: {trades:?}");
 
-    // By itself, with the other commit between its view and its reads.
+    // By itself, with the other commit between its first view and its reads.
     let (db, _dir) = open();
     let beside = Arc::downgrade(&db);
     db.engine().set_snapshot_pinned_hook(Some(Box::new(move || {
@@ -730,10 +700,9 @@ fn a_conflict_over_a_key_tells_of_the_columnar_rows_that_stay() {
                 .expect("the one beside it");
         });
     })));
-    let refused = run(&db, COUNT_AND_TRADE).expect_err("not run again");
-    assert_told(&refused, true);
-    assert_eq!(seen(&db), [1]);
-    assert_eq!(numbers(&db, "MATCH (t:Trade) RETURN t.qty AS n"), [1]);
+    run(&db, COUNT_AND_TRADE).expect("run again by itself");
+    assert_eq!(seen(&db), [2], "a second run, over the other's write");
+    assert_eq!(numbers(&db, TRADES), [1], "of the run that committed");
 }
 
 /// An UPSERT that found no path is refused exactly when a MATCH of the same

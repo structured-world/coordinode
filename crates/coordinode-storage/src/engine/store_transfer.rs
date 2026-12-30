@@ -735,9 +735,23 @@ impl Deployment {
             }
         }
         for (namespace, table_id, tree) in table_trees(&sets) {
+            // Ahead of the applies after a restart that found it flushed
+            // further than the other trees.
+            let position = match applies {
+                Some(applies) if scope == PinScope::Replicated => {
+                    TreeCoverage::read(&tree, Domain::Raft)?
+                        .base()
+                        .filter(|(next, _)| *next > applies.next())
+                        .map(|(next, payload)| RaftPosition {
+                            next,
+                            payload: payload.to_vec(),
+                        })
+                }
+                _ => None,
+            };
             trees.push(PinnedTree {
                 name: TreeName::Table(namespace, table_id),
-                position: None,
+                position,
                 pin: tree.pin(),
                 _held: (scope == PinScope::Whole).then_some(tree),
             });
@@ -895,7 +909,7 @@ impl Deployment {
             #[cfg(feature = "columnar")]
             let declared = tables
                 .iter()
-                .map(|table| engine.table_tree_id(table).map(String::from))
+                .map(|table| engine.table_tree_id(table))
                 .collect::<StorageResult<std::collections::BTreeSet<String>>>()?;
             #[cfg(not(feature = "columnar"))]
             let declared: std::collections::BTreeSet<String> = tables.into_iter().collect();
@@ -1029,6 +1043,8 @@ pub struct ReceivedStore {
     config: Box<StorageConfig>,
     inventory: Option<Vec<u8>>,
     positions: Vec<(TreeId, RaftPosition)>,
+    /// As `positions`, of the columnar tables.
+    table_positions: Vec<(NamespaceId, String, RaftPosition)>,
     /// The bytes installing each partition's tree is taken to write at most:
     /// what was received of it, until [`Self::measure_rows`] finds less.
     sizes: Vec<(TreeId, u64)>,
@@ -1108,6 +1124,23 @@ impl ReceivedStore {
     #[must_use]
     pub fn positions(&self) -> &[(TreeId, RaftPosition)] {
         &self.positions
+    }
+
+    /// The columnar tables that stand past the transfer's position, by
+    /// namespace and tree id, each with its own.
+    #[must_use]
+    pub fn table_positions(&self) -> &[(NamespaceId, String, RaftPosition)] {
+        &self.table_positions
+    }
+
+    /// Where the columnar table with the tree `id` of `namespace` stands,
+    /// when that is past the transfer's position.
+    #[must_use]
+    pub fn table_position(&self, namespace: NamespaceId, id: &str) -> Option<&RaftPosition> {
+        self.table_positions
+            .iter()
+            .find(|(of, table, _)| *of == namespace && table == id)
+            .map(|(_, _, position)| position)
     }
 }
 
@@ -1284,6 +1317,7 @@ fn receive_store_on(
         config: Box::new(Deployment::read_base_config(dir).disposable_on(fs)),
         inventory: None,
         positions: Vec::new(),
+        table_positions: Vec::new(),
         sizes: Vec::new(),
         measured: false,
         tables: 0,
@@ -1318,8 +1352,15 @@ fn receive_store_on(
                 "the receive of a store was given up".into(),
             ));
         }
-        if let (TreeName::Partition(id), Some(position)) = (&tree.name, &tree.position) {
-            received.positions.push((*id, position.clone()));
+        if let Some(position) = &tree.position {
+            let position = position.clone();
+            match &tree.name {
+                TreeName::Partition(id) => received.positions.push((*id, position)),
+                TreeName::Table(namespace, id) => {
+                    let table = (*namespace, id.clone(), position);
+                    received.table_positions.push(table);
+                }
+            }
         }
         match &tree.name {
             TreeName::Partition(id) => received.sizes.push((*id, tree.bytes)),
@@ -1369,28 +1410,24 @@ fn check_complete(received: &ReceivedNames, live: &[NamespaceId]) -> StorageResu
 
 /// Refuse a transfer without the tree of a table that `schema`, the received
 /// Schema tree of `namespace`, declares: an install makes the member's tables
-/// exactly the ones sent, so it would drop that table with its rows. A tree
-/// no table is declared for is what a drop cut short left, and no error.
+/// exactly the ones sent, so it would drop that table with its rows. The tree
+/// of an earlier table of the name does not stand for it. A tree no table is
+/// declared for is what a drop cut short left, and no error.
 #[cfg(feature = "columnar")]
 fn check_tables(
     received: &ReceivedNames,
     namespace: NamespaceId,
     schema: &lsm_tree::AnyTree,
 ) -> StorageResult<()> {
-    for (table, label) in crate::engine::table_trees::declared_tables_in(schema)? {
-        // Under its own name, or under an id with its identity when it
-        // replaced another of the name.
-        let sent = [false, true].into_iter().any(|replaces| {
-            let tree = crate::columnar::tree_id(&table, label, replaces);
-            received.contains(&TreeName::Table(namespace, tree))
-        });
-        if !sent {
-            return Err(malformed(format!(
-                "the tree of table {table} of {namespace} is missing"
-            )));
-        }
+    let missing = crate::engine::table_trees::first_table_without_tree(schema, |tree| {
+        received.contains(&TreeName::Table(namespace, tree))
+    })?;
+    match missing {
+        Some((table, _)) => Err(malformed(format!(
+            "the tree of table {table} of {namespace} is missing"
+        ))),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// The names of the trees a stream carries, each once.

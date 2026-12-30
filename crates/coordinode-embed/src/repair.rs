@@ -530,6 +530,20 @@ fn repair(
             }
         }
     }
+    // A catalog made whole tells which of the trees the open missed are
+    // declared tables': they are rebuilt in this pass, before anything takes
+    // the store for repaired or lets the journal go.
+    for tree in &repaired {
+        let (Scope::Namespace(namespace), Partition::Schema) = (tree.scope, tree.part) else {
+            continue;
+        };
+        for id in engine.deployment().engine(namespace)?.lost_tables()? {
+            let table = (namespace, id);
+            if !corrupt_tables.contains(&table) {
+                corrupt_tables.push(table);
+            }
+        }
+    }
     let mut repaired_tables = Vec::with_capacity(corrupt_tables.len());
     let mut refused_tables = Vec::new();
     for table in &corrupt_tables {

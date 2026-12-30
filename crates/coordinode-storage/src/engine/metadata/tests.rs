@@ -147,7 +147,7 @@ fn a_conditional_registry_write_follows_the_registry_partition() {
             oracle.next().as_raw(),
             1,
             0,
-            |tree| tree.part != Partition::Registry,
+            |tree| tree.partition() != Some(Partition::Registry),
         )
         .unwrap();
     assert_eq!(read().as_deref(), Some(&b"live"[..]));
@@ -158,7 +158,7 @@ fn a_conditional_registry_write_follows_the_registry_partition() {
     );
     engine
         .apply_raft_proposal(&[ending], oracle.next().as_raw(), 2, 0, |tree| {
-            tree.part == Partition::Registry
+            tree.partition() == Some(Partition::Registry)
         })
         .unwrap();
     assert_eq!(read().as_deref(), Some(&b"live"[..]));

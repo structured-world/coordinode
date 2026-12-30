@@ -5,6 +5,21 @@
 /// it does for an abort.
 pub const CHILD_KILL_SIGNAL: i32 = 9;
 
+/// Whether `status` is that of a child its parent killed: death by
+/// [`CHILD_KILL_SIGNAL`] on Unix. Windows ends a killed process with exit code
+/// 1, which a failure of the process's own can share.
+pub fn ended_by_kill(status: std::process::ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        status.signal() == Some(CHILD_KILL_SIGNAL)
+    }
+    #[cfg(not(unix))]
+    {
+        status.code() == Some(1)
+    }
+}
+
 /// SIGKILL to this process on Unix; an abort elsewhere, or if the signal
 /// could not be sent. The calling thread does nothing more after sending it.
 pub fn die_killed() -> ! {

@@ -526,18 +526,26 @@ async fn a_full_group_refuses_writes_and_keeps_serving_reads() {
 
 /// A store written by the embedded library without replication opens as the
 /// member a group is formed around, and what it held reaches a member that
-/// joins it empty: growth on the same directory, no export or import. A
-/// member that holds data of its own is refused as a joiner.
+/// joins it empty: growth on the same directory, no export or import. Its
+/// columnar tables come under the trees they had, the one without a row
+/// included, and take rows from the group. A member that holds data of its own
+/// is refused as a joiner.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_store_written_without_replication_grows_into_a_group_in_place() {
     let result = tokio::time::timeout(TEST_TIMEOUT, async {
         let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-        {
+        let trees = {
             let mut alone = Database::open(dirs[0].path()).unwrap();
-            alone
-                .execute_cypher("CREATE (:Before {k: 1}), (:Before {k: 2})")
-                .unwrap();
-        }
+            for statement in [
+                "CREATE (:Before {k: 1}), (:Before {k: 2})",
+                "CREATE TABLE Trade (id BIGINT PRIMARY KEY, qty INT) STORAGE COLUMNAR",
+                "CREATE TABLE Quote (id BIGINT PRIMARY KEY, qty INT) STORAGE COLUMNAR",
+                "CREATE (:Trade {id: 1, qty: 10}), (:Trade {id: 2, qty: 11})",
+            ] {
+                alone.execute_cypher(statement).expect(statement);
+            }
+            ["Trade", "Quote"].map(|table| alone.engine().table_tree_id(table).unwrap())
+        };
         // The third directory holds data of its own.
         {
             let mut other = Database::open(dirs[2].path()).unwrap();
@@ -555,6 +563,8 @@ async fn a_store_written_without_replication_grows_into_a_group_in_place() {
         .await
         .unwrap();
         assert_eq!(count(&founder, "Before"), 2, "the store keeps its data");
+        assert_eq!(quantities(&founder, "Trade"), [10, 11]);
+        assert!(quantities(&founder, "Quote").is_empty());
         let enrollment = founder.enrollment(addr(p1)).expect("enrollment");
 
         let (joiner, added) = tokio::join!(
@@ -584,6 +594,19 @@ async fn a_store_written_without_replication_grows_into_a_group_in_place() {
             count(&joiner, "After") == 1
         })
         .await;
+        founder
+            .database()
+            .write()
+            .execute_cypher("CREATE (:Quote {id: 7, qty: 70})")
+            .unwrap();
+        applied_as(&joiner, &founder).await;
+        for member in [&founder, &joiner] {
+            assert_eq!(quantities(member, "Trade"), [10, 11]);
+            assert_eq!(quantities(member, "Quote"), [70]);
+            let engine = member.member().engine();
+            let held = ["Trade", "Quote"].map(|table| engine.table_tree_id(table).unwrap());
+            assert_eq!(held, trees, "the trees they had before the growth");
+        }
 
         let refused = open(
             3,
@@ -854,6 +877,154 @@ async fn a_group_fails_over_and_its_members_rejoin() {
         reopened.shutdown().await.unwrap();
         for m in members.into_iter().rev() {
             m.shutdown().await.unwrap();
+        }
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
+/// The quantities in the columnar table `table` as `member` holds it, which has
+/// the table declared and its tree there, in order.
+fn quantities(member: &ReplicatedDatabase, table: &str) -> Vec<i64> {
+    let engine = member.member().engine();
+    let tree = engine.table_tree_id(table).expect("the tree's id");
+    assert!(
+        engine.columnar_table_tree(&tree).is_some(),
+        "member {} has no tree for {table}",
+        member.node_id()
+    );
+    let rows = member
+        .database()
+        .write()
+        .execute_cypher(&format!("MATCH (t:{table}) RETURN t.qty AS qty"))
+        .expect("read the table");
+    let mut held: Vec<i64> = rows
+        .iter()
+        .map(|row| match row.get("qty") {
+            Some(Value::Int(qty)) => *qty,
+            other => panic!("a quantity: {other:?}"),
+        })
+        .collect();
+    held.sort_unstable();
+    held
+}
+
+/// Wait until `member` has applied what `of` has, and until a read on either
+/// sees all of it: a read with no bound of its own takes the view the group's
+/// log closed, which reaches a member after the entries do, the one that
+/// wrote them included.
+async fn applied_as(member: &ReplicatedDatabase, of: &ReplicatedDatabase) {
+    let through = of.member().node().applied_index();
+    let receipt = of.database().read().causal_receipt();
+    wait_until("the member applies the leader's entries", || {
+        member.member().node().applied_index() >= through
+    })
+    .await;
+    for reader in [member, of] {
+        let engine = reader.member().engine();
+        let whole = engine
+            .pending_commits()
+            .whole_above(receipt, engine.view_scope());
+        let served = tokio::time::timeout(Duration::from_secs(30), whole).await;
+        assert!(
+            served.is_ok(),
+            "member {} serves {:?}, not {receipt}",
+            reader.node_id(),
+            engine.settled_view()
+        );
+    }
+}
+
+/// A columnar table dropped and declared again in commits of its own is a new
+/// table on every member: empty on the one that only applied the commits,
+/// taking its first row there once that member leads, and the same for a
+/// member that got it, and an empty table beside it, by a snapshot, reopened
+/// included. Bug prevented: the applying member had no tree for a table
+/// without rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_columnar_table_made_again_is_a_new_one_on_every_member() {
+    const DECLARED: &str = "(id BIGINT PRIMARY KEY, qty INT) STORAGE COLUMNAR";
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (mut members, ports) = group(&dirs[..2], None).await;
+        let run = |member: &ReplicatedDatabase, statement: &str| {
+            let done = member.database().write().execute_cypher(statement);
+            done.unwrap_or_else(|e| panic!("{statement}: {e}"));
+        };
+        run(&members[0], &format!("CREATE TABLE Trade {DECLARED}"));
+        run(
+            &members[0],
+            "CREATE (:Trade {id: 1, qty: 10}), (:Trade {id: 2, qty: 11})",
+        );
+        applied_as(&members[1], &members[0]).await;
+        assert_eq!(quantities(&members[1], "Trade"), [10, 11]);
+
+        run(&members[0], "DROP TABLE Trade");
+        run(&members[0], &format!("CREATE TABLE Trade {DECLARED}"));
+        run(&members[0], &format!("CREATE TABLE Quote {DECLARED}"));
+        applied_as(&members[1], &members[0]).await;
+        for member in &members {
+            assert!(quantities(member, "Trade").is_empty(), "a new table");
+            assert!(quantities(member, "Quote").is_empty());
+        }
+
+        members[0].transfer_leadership(2).await.unwrap();
+        run(&members[1], "CREATE (:Trade {id: 1, qty: 20})");
+        applied_as(&members[0], &members[1]).await;
+        for member in &members {
+            assert_eq!(quantities(member, "Trade"), [20]);
+        }
+
+        // The log's beginning goes, so the next member starts from a snapshot.
+        let through = members[1].member().node().applied_index();
+        let raft = Arc::clone(members[1].member().node().raft());
+        let patience = Some(Duration::from_secs(30));
+        members[1].member().node().checkpoint().await.unwrap();
+        let built = raft
+            .wait(patience)
+            .metrics(
+                |m| m.snapshot.is_some_and(|id| id.index >= through),
+                "a snapshot of the tables",
+            )
+            .await
+            .unwrap();
+        let covered = built.snapshot.expect("built").index;
+        raft.trigger().purge_log(covered).await.unwrap();
+        raft.wait(patience)
+            .metrics(
+                |m| m.purged.is_some_and(|id| id.index >= covered),
+                "the log through the snapshot is given back",
+            )
+            .await
+            .unwrap();
+        let join = || {
+            let at = addr(ports[1]);
+            Founding::Join(members[1].enrollment(at).expect("enrollment"))
+        };
+        let port = alloc_port();
+        let ordinary = ElectionPreference::Ordinary;
+        let (joined, added) = tokio::join!(
+            open(3, dirs[2].path(), port, join(), ordinary),
+            members[1].add_learner(3, addr(port), PKI.identity(3)),
+        );
+        added.unwrap();
+        let joined = joined.unwrap();
+        applied_as(&joined, &members[1]).await;
+        assert_eq!(quantities(&joined, "Trade"), [20]);
+        assert!(quantities(&joined, "Quote").is_empty());
+
+        joined.shutdown().await.unwrap();
+        run(&members[1], "CREATE (:Quote {id: 7, qty: 70})");
+        let joined = open(3, dirs[2].path(), port, join(), ordinary)
+            .await
+            .unwrap();
+        applied_as(&joined, &members[1]).await;
+        assert_eq!(quantities(&joined, "Trade"), [20]);
+        assert_eq!(quantities(&joined, "Quote"), [70]);
+
+        members.push(joined);
+        for member in members.into_iter().rev() {
+            member.shutdown().await.unwrap();
         }
     })
     .await;

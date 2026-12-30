@@ -87,9 +87,9 @@ pub enum StorageError {
     #[error(
         "the journal at {path} no longer holds entries {from} to {to} (the last one not \
          included), and the tree {tree} does not record having taken them: refusing to open over \
-         a write that may be lost. The journal is unchanged. Keep this directory as it is; to \
-         move the data, take a logical backup from a copy of it with the last release that opens \
-         the copy, and restore that into an empty directory"
+         a write that may be lost. The journal is unchanged. Keep this directory as it is, and \
+         restore into an empty one from a source known to hold every write: a backup of the whole \
+         store, or another member of its group"
     )]
     CoverageUnprovable {
         /// The journal's directory.
@@ -341,14 +341,41 @@ pub enum StorageError {
         trees_only: Vec<String>,
     },
 
-    /// A `STORAGE COLUMNAR` table the catalog declares has no tree to write
-    /// a row to: it was removed by other means than the table's drop. No new
-    /// tree is made in its place, which would hold none of the table's rows
-    /// under its name; the table is dropped again.
-    #[error("table {table} has no tree: drop it again")]
+    /// A `STORAGE COLUMNAR` table the caller's view declares has no tree: it
+    /// was removed by other means than the table's drop, or the table was
+    /// dropped since the view was taken. Its rows are neither read as none
+    /// nor written to a new tree, which would hold none of the earlier ones.
+    #[error(
+        "table {table} has no tree: its rows cannot be read or written; run the statement again \
+         if the table was dropped meanwhile, else open the store again, which restores the table \
+         or refuses the store"
+    )]
     TableTreeMissing {
         /// The table.
         table: String,
+    },
+
+    /// The store keeps a `STORAGE COLUMNAR` table in a tree whose name does
+    /// not say which declaration of the table it is of, and has none that
+    /// does. Whether the rows are the declared table's or an earlier one's is
+    /// not told, so they are not served.
+    /// Refusing it changes nothing.
+    #[error(
+        "{path} lacks {tree}, the tree of table {table} of {namespace}, and nothing it holds gives \
+         the rows back; a tree under the bare name of the table is there, but nothing tells which \
+         declaration of the table its rows are of, so they are not served in its place. The store \
+         is unchanged. Keep this directory as it is, and restore into an empty one from a source \
+         known to hold the table's rows; a logical backup does not hold them"
+    )]
+    TableTreeUndeclared {
+        /// The data directory refused.
+        path: String,
+        /// The namespace of the table.
+        namespace: coordinode_core::namespace::NamespaceId,
+        /// The table.
+        table: String,
+        /// The tree the declared table has.
+        tree: String,
     },
 
     /// A `STORAGE COLUMNAR` table was dropped and created again under its

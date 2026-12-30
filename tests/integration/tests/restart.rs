@@ -15,7 +15,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use coordinode_client::Value;
+use coordinode_client::{CoordinodeClient, Value};
 use coordinode_integration::harness::CoordinodeProcess;
 use coordinode_integration::proto::common::{
     PropertyValue, Vector, property_value::Value as PvKind,
@@ -780,6 +780,7 @@ storage:
     segment_max_entries: 16
 raft_snapshot_entries: 8
 raft_snapshot_min_interval_secs: 1
+checkpoint_enabled: true
 checkpoint_interval_secs: 2
 ";
 
@@ -928,6 +929,308 @@ async fn acknowledged_writes_survive_every_kind_of_stop() {
             &format!("an in-flight kill, round {round}"),
         );
     }
+    let taken = std::fs::read_dir(proc.data_dir().join("checkpoints"))
+        .map_or(0, |checkpoints| checkpoints.count());
+    eprintln!("checkpoints on disk after the stops: {taken}");
+}
+
+/// A server that turns its log over by itself under load, as
+/// [`CHURN_CONFIG`]'s does, and never takes a checkpoint: a kill leaves it
+/// its tables and what remains of the log.
+const NO_CHECKPOINT_CONFIG: &str = "\
+client_access: trusted
+storage:
+  endpoints: []
+  oplog:
+    segment_max_entries: 16
+raft_snapshot_entries: 64
+raft_snapshot_min_interval_secs: 1
+checkpoint_enabled: false
+";
+
+/// One client's writes: each statement creates a node of its `stream` and
+/// increments the stream's tally, so a statement applied twice shows as a
+/// tally ahead of its nodes.
+#[derive(Debug, Clone)]
+struct LoadStream {
+    name: String,
+    /// The nodes the store must hold, exactly.
+    kept: std::collections::BTreeSet<i64>,
+    /// The number the next statement writes.
+    next: i64,
+}
+
+/// The text node `seq` of `stream` is written with.
+fn load_value(stream: &str, seq: i64) -> String {
+    format!("{stream}-value-{seq}")
+}
+
+/// Write statement `seq` of `stream`, acknowledged at majority with the
+/// journal.
+async fn write_loaded(
+    client: &mut coordinode_integration::proto::query::cypher_service_client::CypherServiceClient<
+        coordinode_integration::harness::NamedChannel,
+    >,
+    stream: &str,
+    seq: i64,
+) -> Result<(), tonic::Status> {
+    use coordinode_integration::proto::replication::{
+        Journal, WriteConcern, WriteConcernMode, write_concern::W,
+    };
+    let parameters = HashMap::from([
+        ("stream".to_string(), pv_string(stream)),
+        (
+            "seq".to_string(),
+            PropertyValue {
+                value: Some(PvKind::IntValue(seq)),
+            },
+        ),
+        ("value".to_string(), pv_string(&load_value(stream, seq))),
+    ]);
+    client
+        .execute_cypher(ExecuteCypherRequest {
+            query: "MATCH (t:Tally {stream: $stream}) \
+                    CREATE (:Loaded {stream: $stream, seq: $seq, value: $value}) \
+                    SET doc_inc(t.data.n, 1)"
+                .to_string(),
+            parameters,
+            write_concern: Some(WriteConcern {
+                w: Some(W::Mode(WriteConcernMode::Majority as i32)),
+                journal: Journal::Journal as i32,
+                timeout_ms: 0,
+            }),
+            ..Default::default()
+        })
+        .await
+        .map(drop)
+}
+
+/// Read `stream` back with an ordinary client: exactly the nodes of its
+/// `kept`, each once with its value, with or without the statement the kill
+/// left unanswered, and a tally of as many. An unanswered statement found
+/// there joins `kept`, so what one start answered must stay the answer.
+async fn assert_stream_whole(proc: &CoordinodeProcess, stream: &mut LoadStream, context: &str) {
+    let params = HashMap::from([("stream".to_string(), pv_string(&stream.name))]);
+    let rows = cypher(
+        proc,
+        "MATCH (n:Loaded) WHERE n.stream = $stream RETURN n.seq AS seq, n.value AS value",
+        params.clone(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{context}: read {}: {e}", stream.name));
+    let mut found = std::collections::BTreeSet::new();
+    for row in &rows {
+        let Some(PvKind::IntValue(seq)) = row["seq"].value else {
+            panic!(
+                "{context}: a node of {} without a number: {row:?}",
+                stream.name
+            );
+        };
+        assert_eq!(
+            row["value"],
+            pv_string(&load_value(&stream.name, seq)),
+            "{context}: node {seq} of {}",
+            stream.name
+        );
+        assert!(
+            found.insert(seq),
+            "{context}: node {seq} of {} is there twice",
+            stream.name
+        );
+    }
+    if found.contains(&stream.next) {
+        stream.kept.insert(stream.next);
+    }
+    // Its number is spent either way: a later start may not bring it.
+    stream.next += 1;
+    let lost: Vec<_> = stream.kept.difference(&found).take(20).collect();
+    let foreign: Vec<_> = found.difference(&stream.kept).take(20).collect();
+    assert!(
+        lost.is_empty() && foreign.is_empty(),
+        "{context}: {} keeps {} nodes, {} found; lost {lost:?}, never acknowledged or gone \
+         before {foreign:?} (first 20 of each)",
+        stream.name,
+        stream.kept.len(),
+        found.len()
+    );
+    let tally = cypher(
+        proc,
+        "MATCH (t:Tally {stream: $stream}) RETURN t.data.n AS n",
+        params,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{context}: tally of {}: {e}", stream.name));
+    assert_eq!(tally.len(), 1, "{context}: {tally:?}");
+    let counted = match tally[0]["n"].value {
+        Some(PvKind::IntValue(n)) => n as f64,
+        Some(PvKind::FloatValue(n)) => n,
+        ref other => panic!("{context}: the tally of {} is {other:?}", stream.name),
+    };
+    assert_eq!(
+        counted,
+        stream.kept.len() as f64,
+        "{context}: the tally of {} against its nodes",
+        stream.name
+    );
+}
+
+/// The first index of the oldest segment the server's log still has: above
+/// what it began with once the log was cleaned up.
+fn oldest_log_index(proc: &CoordinodeProcess) -> Option<u64> {
+    oldest_segment(proc, "oplog")
+}
+
+/// [`oldest_log_index`] of the log kept under `log` in the data directory.
+fn oldest_segment(proc: &CoordinodeProcess, log: &str) -> Option<u64> {
+    std::fs::read_dir(proc.data_dir().join(log).join("0"))
+        .expect("the log's directory")
+        .filter_map(|entry| {
+            let name = entry.expect("entry").file_name();
+            let index = name
+                .to_str()?
+                .strip_prefix("oplog-")?
+                .strip_suffix(".bin")?;
+            index.parse::<u64>().ok()
+        })
+        .min()
+}
+
+/// A server killed with SIGKILL at random moments of a running load, with no
+/// checkpoint and its log cleaned up all the time, loses no acknowledged
+/// write and applies none twice. Clients write without a pause and learn of
+/// the kill by losing their connection; nothing is flushed, stopped or waited
+/// for first. The server starts over the same directory and ordinary clients
+/// read it back, again and again.
+///
+/// `COORDINODE_KILL_FUZZ_SEED` replays a reported run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_killed_under_load_with_no_checkpoint_keeps_every_acknowledged_write() {
+    /// The campaign with its checks, within the test runner's limit of two
+    /// minutes: giving up here names the seed and ends the server. The
+    /// runner's limit ends both where the server is in the test's group.
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(105);
+
+    let seed = std::env::var("COORDINODE_KILL_FUZZ_SEED")
+        .map_or_else(|_| rand::random(), |seed| seed.parse().expect("a number"));
+    eprintln!("kill under load: seed {seed}");
+    if tokio::time::timeout(LIMIT, kill_under_load(seed))
+        .await
+        .is_err()
+    {
+        panic!("seed {seed}: the campaign was not over in {LIMIT:?}");
+    }
+}
+
+/// The campaign of
+/// [`a_server_killed_under_load_with_no_checkpoint_keeps_every_acknowledged_write`].
+async fn kill_under_load(seed: u64) {
+    use rand::{RngExt as _, SeedableRng as _};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// No round starts later than this: the last one and its check have the
+    /// rest of the campaign's limit.
+    const LAST_ROUND_STARTS: Duration = Duration::from_secs(60);
+    const CLIENTS: usize = 4;
+
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+
+    let started = Instant::now();
+    let mut proc = CoordinodeProcess::start_for_kills(NO_CHECKPOINT_CONFIG).await;
+    let mut streams: Vec<LoadStream> = (0..CLIENTS)
+        .map(|client| LoadStream {
+            name: format!("client-{client}"),
+            kept: std::collections::BTreeSet::new(),
+            next: 0,
+        })
+        .collect();
+    for stream in &streams {
+        cypher(
+            &proc,
+            "CREATE (:Tally {stream: $stream, data: {n: 0}})",
+            HashMap::from([("stream".to_string(), pv_string(&stream.name))]),
+        )
+        .await
+        .expect("create a tally");
+    }
+    let began_at = oldest_log_index(&proc).expect("a log segment");
+
+    let (mut kills, mut acknowledged, mut cleaned) = (0u32, 0usize, false);
+    while started.elapsed() < LAST_ROUND_STARTS {
+        let killed = Arc::new(AtomicBool::new(false));
+        let writing = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut writers = Vec::new();
+        for stream in &streams {
+            let mut client = proc.cypher_client().await;
+            let (killed, writing) = (Arc::clone(&killed), Arc::clone(&writing));
+            let mut stream = stream.clone();
+            writers.push(tokio::spawn(async move {
+                let mut count = 0usize;
+                loop {
+                    match write_loaded(&mut client, &stream.name, stream.next).await {
+                        Ok(()) => {
+                            stream.kept.insert(stream.next);
+                            stream.next += 1;
+                            count += 1;
+                            if count == 1 {
+                                writing.add_permits(1);
+                            }
+                        }
+                        // The statement `next` names is left unanswered.
+                        Err(status) => {
+                            let after_the_kill = killed.load(Ordering::Acquire);
+                            return (stream, count, after_the_kill, status);
+                        }
+                    }
+                }
+            }));
+        }
+        // Any moment from the load's first acknowledged write on.
+        tokio::time::timeout(Duration::from_secs(30), writing.acquire())
+            .await
+            .unwrap_or_else(|_| panic!("seed {seed}, kill {kills}: no write acknowledged"))
+            .expect("the semaphore stays open")
+            .forget();
+        let delay = Duration::from_millis(rng.random_range(0..1_500));
+        tokio::time::sleep(delay).await;
+
+        let context = format!("seed {seed}, kill {kills}, {delay:?} into the load");
+        cleaned |= oldest_log_index(&proc).is_some_and(|oldest| oldest > began_at);
+        killed.store(true, Ordering::Release);
+        proc = proc.restart_unclean().await;
+        kills += 1;
+
+        for (stream, writer) in streams.iter_mut().zip(writers) {
+            let (written, count, after_the_kill, status) =
+                writer.await.expect("the writer ends at the kill");
+            assert!(
+                after_the_kill,
+                "{context}: a write of {} failed before the kill: {status}",
+                written.name
+            );
+            acknowledged += count;
+            *stream = written;
+            assert_stream_whole(&proc, stream, &context).await;
+        }
+        assert!(
+            !proc.data_dir().join("checkpoints").exists(),
+            "{context}: a checkpoint was taken"
+        );
+    }
+    eprintln!(
+        "kill under load: seed {seed}, {kills} kills, {acknowledged} acknowledged writes, all \
+         kept once, {:?}",
+        started.elapsed()
+    );
+    // Each kill fell after its round's first acknowledged write; the second
+    // is what checks the first one's writes across another kill.
+    assert!(
+        kills >= 2,
+        "seed {seed}: {kills} kills under load, two are the least"
+    );
+    assert!(cleaned, "seed {seed}: the log was never cleaned up");
+    proc.stop().await;
 }
 
 /// An index first used in a namespace after the server compacted its
@@ -949,70 +1252,40 @@ async fn an_index_first_used_after_a_journal_compaction_outlives_a_clean_stop() 
     reopen_after_a_journal_compaction(false).await;
 }
 
-/// Compact the member-local journal under one namespace's index, use another
-/// namespace's first index after it, and read everything acknowledged after
-/// each of two stops: kills when `unclean`, clean stops otherwise.
-async fn reopen_after_a_journal_compaction(unclean: bool) {
-    use coordinode_client::CoordinodeClient;
+/// A server that takes over a store another start wrote keeps what it
+/// acknowledges there itself: indexes it creates and nodes it writes, with
+/// the member-local journal compacted between them, are read after its next
+/// starts beside the nodes it found. The first start may be another
+/// release's: a server that opened its store, took writes for a while and
+/// refused the store at its next start made them all unreachable. Killed
+/// every time, so each start seals a segment left incomplete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_into_a_store_taken_over_outlive_a_kill() {
+    take_over_write_and_reopen(true).await;
+}
 
-    async fn connect(proc: &CoordinodeProcess, namespace: &str) -> CoordinodeClient {
-        CoordinodeClient::builder(proc.endpoint())
-            .namespace(namespace)
-            .build()
-            .await
-            .expect("connect")
-    }
-    async fn write(client: &mut CoordinodeClient, seqs: std::ops::Range<i64>) {
-        for seq in seqs {
-            client
-                .execute_cypher(format!("CREATE (:Acked {{seq: {seq}}})"))
-                .await
-                .unwrap_or_else(|e| panic!("write {seq}: {e}"));
-        }
-    }
-    async fn index(client: &mut CoordinodeClient) {
-        client
-            .execute_cypher("CREATE INDEX acked_seq ON :Acked(seq)")
-            .await
-            .expect("create the index");
-    }
-    /// Node `seq` read by the index.
-    async fn assert_found(client: &mut CoordinodeClient, seq: i64, when: &str) {
-        let rows = client
-            .execute_cypher(format!(
-                "MATCH (n:Acked {{seq: {seq}}}) RETURN n.seq AS seq"
-            ))
-            .await
-            .expect("read by the sequence number");
-        assert_eq!(rows.len(), 1, "one node {when}: {rows:?}");
-        assert_eq!(rows[0]["seq"], Value::Int(seq), "{when}");
-    }
-    /// Every node of `0..count`, by a label scan.
-    async fn assert_all(client: &mut CoordinodeClient, count: i64, when: &str) {
-        let rows = client
-            .execute_cypher("MATCH (n:Acked) RETURN n.seq AS seq")
-            .await
-            .expect("read every node");
-        let mut stored: Vec<i64> = rows
-            .iter()
-            .map(|row| match row["seq"] {
-                Value::Int(seq) => seq,
-                ref other => panic!("unexpected seq {other:?}"),
-            })
-            .collect();
-        stored.sort_unstable();
-        assert_eq!(stored, (0..count).collect::<Vec<_>>(), "{when}");
-    }
+/// The same store stopped cleanly every time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_into_a_store_taken_over_outlive_a_clean_stop() {
+    take_over_write_and_reopen(false).await;
+}
 
-    // The writes of the first namespace make a compaction due, which its
-    // first read by the index runs; what follows is too little for another.
-    const FIRST: i64 = 64;
-    const SECOND: i64 = 3;
-    let mut proc = CoordinodeProcess::start_with_config(
-        "client_access: trusted\n\
-         storage:\n  endpoints: []\n  oplog:\n    local_journal_compact_entries: 32\n",
-    )
-    .await;
+/// Compacts the member-local journal every 32 entries.
+const COMPACTING_CONFIG: &str = "client_access: trusted\n\
+    storage:\n  endpoints: []\n  oplog:\n    local_journal_compact_entries: 32\n";
+
+/// The writes one namespace takes to make a compaction of the journal due
+/// under [`COMPACTING_CONFIG`], which the first read by a new index runs.
+const COMPACTING_WRITES: i64 = 64;
+
+/// Writes too few to make another one due.
+const FEW_WRITES: i64 = 3;
+
+/// A server run with `config`, with the namespaces `first` and `second`. This
+/// start and every later one is tried once: an open that fails is not hidden
+/// by the next.
+async fn start_with_namespaces(config: &str) -> CoordinodeProcess {
+    let proc = CoordinodeProcess::start_for_kills(config).await;
     let mut admin = proc.application().await;
     for name in ["first", "second"] {
         admin
@@ -1020,32 +1293,147 @@ async fn reopen_after_a_journal_compaction(unclean: bool) {
             .await
             .expect("create the namespace");
     }
-    drop(admin);
-    let mut first = connect(&proc, "first").await;
-    index(&mut first).await;
-    write(&mut first, 0..FIRST).await;
-    assert_found(&mut first, FIRST - 1, "in the first namespace").await;
-    let mut second = connect(&proc, "second").await;
-    index(&mut second).await;
-    write(&mut second, 0..SECOND).await;
-    assert_found(&mut second, SECOND - 1, "in the second namespace").await;
-    drop(first);
-    drop(second);
+    proc
+}
+
+/// Start the server again over its directory: after a kill when `unclean`,
+/// after a stop that ended by itself otherwise.
+async fn start_again(proc: CoordinodeProcess, unclean: bool) -> CoordinodeProcess {
+    if unclean {
+        proc.restart_unclean().await
+    } else {
+        proc.restart_after_clean_stop().await
+    }
+}
+
+async fn client_of(proc: &CoordinodeProcess, namespace: &str) -> CoordinodeClient {
+    CoordinodeClient::builder(proc.endpoint())
+        .namespace(namespace)
+        .build()
+        .await
+        .expect("connect")
+}
+
+async fn write_seqs(client: &mut CoordinodeClient, seqs: std::ops::Range<i64>) {
+    for seq in seqs {
+        client
+            .execute_cypher(format!("CREATE (:Acked {{seq: {seq}}})"))
+            .await
+            .unwrap_or_else(|e| panic!("write {seq}: {e}"));
+    }
+}
+
+async fn index_acked(client: &mut CoordinodeClient) {
+    client
+        .execute_cypher("CREATE INDEX acked_seq ON :Acked(seq)")
+        .await
+        .expect("create the index");
+}
+
+/// Node `seq` read by the index.
+async fn assert_acked_found(client: &mut CoordinodeClient, seq: i64, when: &str) {
+    let rows = client
+        .execute_cypher(format!(
+            "MATCH (n:Acked {{seq: {seq}}}) RETURN n.seq AS seq"
+        ))
+        .await
+        .expect("read by the sequence number");
+    assert_eq!(rows.len(), 1, "node {seq} {when}: {rows:?}");
+    assert_eq!(rows[0]["seq"], Value::Int(seq), "{when}");
+}
+
+/// Every node of `0..count`, by a label scan.
+async fn assert_all_acked(client: &mut CoordinodeClient, count: i64, when: &str) {
+    let rows = client
+        .execute_cypher("MATCH (n:Acked) RETURN n.seq AS seq")
+        .await
+        .expect("read every node");
+    let mut stored: Vec<i64> = rows
+        .iter()
+        .map(|row| match row["seq"] {
+            Value::Int(seq) => seq,
+            ref other => panic!("unexpected seq {other:?}"),
+        })
+        .collect();
+    stored.sort_unstable();
+    assert_eq!(stored, (0..count).collect::<Vec<_>>(), "{when}");
+}
+
+/// Compact the member-local journal under one namespace's index, use another
+/// namespace's first index after it, and read everything acknowledged after
+/// each of two stops: kills when `unclean`, clean stops otherwise.
+async fn reopen_after_a_journal_compaction(unclean: bool) {
+    let mut proc = start_with_namespaces(COMPACTING_CONFIG).await;
+    let written = [("first", COMPACTING_WRITES), ("second", FEW_WRITES)];
+    for (name, count) in written {
+        let mut client = client_of(&proc, name).await;
+        index_acked(&mut client).await;
+        write_seqs(&mut client, 0..count).await;
+        assert_acked_found(&mut client, count - 1, name).await;
+    }
 
     for stop in 1..=2 {
-        proc = if unclean {
-            proc.restart_unclean().await
-        } else {
-            let proc = proc.restart().await;
-            proc.wait_for_leader(std::time::Duration::from_secs(15))
-                .await;
-            proc
-        };
-        for (name, count) in [("first", FIRST), ("second", SECOND)] {
+        proc = start_again(proc, unclean).await;
+        for (name, count) in written {
             let when = format!("in namespace {name} after stop {stop}, unclean {unclean}");
-            let mut client = connect(&proc, name).await;
-            assert_all(&mut client, count, &when).await;
-            assert_found(&mut client, count - 1, &when).await;
+            let mut client = client_of(&proc, name).await;
+            assert_all_acked(&mut client, count, &when).await;
+            assert_acked_found(&mut client, count - 1, &when).await;
+        }
+    }
+    proc.stop().await;
+}
+
+/// Let one start fill a store without an index, a second create the indexes
+/// and write into it across a compaction of the member-local journal, and
+/// read what both acknowledged after each of two more: stopped by kills when
+/// `unclean`, cleanly otherwise. The first start compacts nothing: a journal
+/// another release cut short is refused at the open, before any write.
+async fn take_over_write_and_reopen(unclean: bool) {
+    let mut proc =
+        start_with_namespaces("client_access: trusted\nstorage:\n  endpoints: []\n").await;
+    for (name, count) in [("first", COMPACTING_WRITES), ("second", FEW_WRITES)] {
+        let mut client = client_of(&proc, name).await;
+        write_seqs(&mut client, 0..count).await;
+    }
+    let began_at = oldest_segment(&proc, "local-journal");
+    assert_eq!(began_at, Some(0), "the journal is whole");
+
+    proc.reconfigure(COMPACTING_CONFIG);
+    proc = start_again(proc, unclean).await;
+    let mut first = client_of(&proc, "first").await;
+    assert_all_acked(&mut first, COMPACTING_WRITES, "in the store found").await;
+    write_seqs(&mut first, COMPACTING_WRITES..2 * COMPACTING_WRITES).await;
+    assert_eq!(
+        oldest_segment(&proc, "local-journal"),
+        began_at,
+        "still whole"
+    );
+    index_acked(&mut first).await;
+    assert_acked_found(&mut first, 2 * COMPACTING_WRITES - 1, "written since").await;
+    // No segment left is a compaction no entry has followed yet.
+    let oldest = oldest_segment(&proc, "local-journal");
+    assert!(
+        oldest.is_none_or(|oldest| oldest > 0),
+        "the journal is compacted before the second namespace's index: {oldest:?}"
+    );
+    let mut second = client_of(&proc, "second").await;
+    assert_all_acked(&mut second, FEW_WRITES, "in the store found").await;
+    index_acked(&mut second).await;
+    write_seqs(&mut second, FEW_WRITES..2 * FEW_WRITES).await;
+    assert_acked_found(&mut second, 2 * FEW_WRITES - 1, "written since").await;
+    drop((first, second));
+
+    for stop in 2..=3 {
+        proc = start_again(proc, unclean).await;
+        for (name, each) in [("first", COMPACTING_WRITES), ("second", FEW_WRITES)] {
+            let when = format!("in namespace {name} after stop {stop}, unclean {unclean}");
+            let mut client = client_of(&proc, name).await;
+            assert_all_acked(&mut client, 2 * each, &when).await;
+            // By the index: each start's first and last node.
+            for seq in [0, each - 1, each, 2 * each - 1] {
+                assert_acked_found(&mut client, seq, &when).await;
+            }
         }
     }
     proc.stop().await;

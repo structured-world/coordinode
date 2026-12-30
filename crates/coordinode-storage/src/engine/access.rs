@@ -138,9 +138,9 @@ fn needs(
                     add(need);
                 }
             }
-            // Index maintenance and the meaning of the unit's rows go with
-            // the rows a writer writes.
-            Mutation::Derive(_) | Mutation::Effects(_) => {
+            // A table's row is data like a node's. Index maintenance and the
+            // meaning of the unit's rows go with the rows a writer writes.
+            Mutation::TableRow { .. } | Mutation::Derive(_) | Mutation::Effects(_) => {
                 add(on(namespace, NamespaceRole::Writer));
             }
             // Ownership of the operation is the issuer's, checked apart.

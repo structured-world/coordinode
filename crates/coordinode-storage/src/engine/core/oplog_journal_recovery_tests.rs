@@ -24,6 +24,7 @@ use crate::engine::scope::{NamespaceId, TreeId};
 use crate::error::{StorageError, StorageResult};
 use coordinode_core::txn::write_concern::Journal;
 
+mod columnar_handoff;
 mod journal_tail;
 mod lost_member_records;
 mod member_checkpoint;
@@ -3888,6 +3889,72 @@ fn folded_columnar_coverage_hides_its_record_and_replays_nothing_twice() {
             ]
         );
         rig.cut(engine);
+    }
+}
+
+/// A commit writes two tables and a partition, its rows of the tables taking
+/// turns. Whichever of the three has it on disk when the power goes, the
+/// replay gives every other one the whole of what it lacks, and an open after
+/// that finds nothing to add. Bug prevented: a table took the first of its
+/// rows with the entry's marker, and the rest were passed over as held.
+#[cfg(feature = "columnar")]
+#[test]
+fn a_replayed_commit_gives_each_table_all_its_rows() {
+    let label = coordinode_core::schema::label_id::LabelId::new(1).expect("a label id");
+    let row = |table: &str, key: &str| Mutation::TableRow {
+        tree: crate::columnar::tree_id(table, label),
+        label,
+        key: key.as_bytes().to_vec(),
+        value: b"v".to_vec(),
+    };
+    let node = Mutation::Put {
+        partition: PartitionId::Node,
+        key: b"node:00:1".to_vec(),
+        value: b"n".to_vec(),
+    };
+    for on_disk in [None, Some("Trade"), Some("Quote"), Some("Node")] {
+        let rig = PowerRig::new();
+        let (engine, oracle) = rig.open();
+        for table in ["Trade", "Quote"] {
+            let tree = crate::columnar::tree_id(table, label);
+            engine.create_columnar_table(&tree).expect("create");
+        }
+        write_batch(
+            &engine,
+            &oracle,
+            &[
+                row("Trade", "t1"),
+                row("Quote", "q1"),
+                node.clone(),
+                row("Trade", "t2"),
+                row("Quote", "q2"),
+            ],
+        );
+        match on_disk {
+            Some("Node") => engine
+                .tree(Partition::Node)
+                .expect("tree")
+                .flush_active_memtable(0)
+                .expect("flush"),
+            Some(table) => engine
+                .flush_columnar_table(&crate::columnar::tree_id(table, label))
+                .expect("flush"),
+            None => {}
+        }
+        rig.cut(engine);
+
+        for open in 0..2 {
+            let (engine, _) = rig.open();
+            for (table, keys) in [("Trade", ["t1", "t2"]), ("Quote", ["q1", "q2"])] {
+                let tree = crate::columnar::tree_id(table, label);
+                let held = engine.columnar_scan(&tree, u64::MAX).expect("scan");
+                let whole = keys.map(|key| (key.as_bytes().to_vec(), b"v".to_vec()));
+                assert_eq!(held, whole, "{on_disk:?} on disk, open {open}: {table}");
+            }
+            let read = engine.get(Partition::Node, b"node:00:1").expect("read");
+            assert!(read.is_some(), "{on_disk:?} on disk, open {open}");
+            rig.cut(engine);
+        }
     }
 }
 

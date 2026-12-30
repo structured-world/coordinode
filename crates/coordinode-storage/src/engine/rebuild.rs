@@ -6,13 +6,26 @@
 //! checkpoint and the journal cannot prove the tree's state, the rebuild is
 //! refused and the tree is left as it was.
 
+#[cfg(feature = "columnar")]
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "columnar")]
+use coordinode_core::schema::definition::{
+    LABEL_CURRENT_REVISION_KEY_PREFIX, LabelSchema, encode_label_current_revision_key,
+    encode_label_schema_key,
+};
+#[cfg(feature = "columnar")]
+use coordinode_core::schema::label_id::{LabelBinding, LabelId};
 #[cfg(feature = "columnar")]
 use lsm_tree::AbstractTree as _;
 use lsm_tree::{AnyTree, ScanSinceEvent};
 
+#[cfg(feature = "columnar")]
+use crate::columnar::{split_tree_id, table_of_tree, tree_id, undeclared_tree_id};
 use crate::engine::closed_sets::Lifetimes;
+#[cfg(feature = "columnar")]
+use crate::engine::coverage::Domain;
 use crate::engine::coverage::TreeCoverage;
 use crate::engine::oplog_journal::JournalHold;
 #[cfg(feature = "columnar")]
@@ -222,17 +235,42 @@ impl RetainedJournal {
         })
     }
 
-    /// The entries from the one that created `namespace`, before which nothing
-    /// was written to its trees; `None` when the journal does not hold it.
-    /// Whether they are all there is another question
-    /// ([`uncovered_from`]).
-    pub(crate) fn since_creation(&self, namespace: NamespaceId) -> Option<&[OplogEntry]> {
-        let created = *self.lifetimes.created.get(&namespace)?;
-        let at = self
-            .entries
-            .binary_search_by_key(&created, |entry| entry.index)
-            .ok()?;
-        Some(&self.entries[at..])
+    /// [`whole_history`] of `namespace` in this journal.
+    pub(crate) fn whole_history(
+        &self,
+        namespace: NamespaceId,
+        applied: (u64, &[u64]),
+    ) -> Result<&[OplogEntry], RebuildRefusal> {
+        whole_history(&self.entries, &self.lifetimes, namespace, applied)
+    }
+}
+
+/// The `entries` of a journal, whose `lifetimes` they tell, from the one that
+/// created `namespace`, before which nothing was written to its trees: every
+/// one of `applied` since, or a refusal.
+pub(crate) fn whole_history<'j>(
+    entries: &'j [OplogEntry],
+    lifetimes: &Lifetimes,
+    namespace: NamespaceId,
+    applied: (u64, &[u64]),
+) -> Result<&'j [OplogEntry], RebuildRefusal> {
+    let first = lifetimes.created.get(&namespace).and_then(|created| {
+        entries
+            .binary_search_by_key(created, |entry| entry.index)
+            .ok()
+    });
+    let Some(first) = first else {
+        return Err(RebuildRefusal::BeginningLost);
+    };
+    let history = &entries[first..];
+    match uncovered_from(
+        entries[first].index,
+        &TreeCoverage::default(),
+        history,
+        applied,
+    ) {
+        Some(refusal) => Err(refusal),
+        None => Ok(history),
     }
 }
 
@@ -297,14 +335,17 @@ pub(crate) fn uncovered_from<'j>(
         .map(|index| RebuildRefusal::UncoveredEntry { index })
 }
 
-/// The first entry of `suffix` the checkpoint's schema partition (coverage
-/// `catalog_held`) does not hold that writes one of `catalog_keys`.
+/// The first entry of `suffix` the checkpoint's schema partition of
+/// `namespace` (coverage `catalog_held`) does not hold that writes one of
+/// `catalog_keys` there. A table of the same name in another namespace has
+/// the same keys.
 ///
 /// # Errors
 ///
 /// An entry's ops do not decode.
 #[cfg(feature = "columnar")]
 pub(crate) fn catalog_change(
+    namespace: NamespaceId,
     catalog_held: &TreeCoverage,
     suffix: &[OplogEntry],
     catalog_keys: &[Vec<u8>],
@@ -313,8 +354,13 @@ pub(crate) fn catalog_change(
         if catalog_held.contains(entry.index, 0) {
             continue;
         }
+        let mut other = false;
         for op in crate::oplog::convert::resolve_entry_ops(&entry.ops)?.iter() {
-            if op_partition(op) != Some(Partition::Schema) {
+            if let OplogOp::Namespace { id } = op {
+                other = *id != namespace.as_raw();
+                continue;
+            }
+            if other || op_partition(op) != Some(Partition::Schema) {
                 continue;
             }
             let touched = match op {
@@ -334,13 +380,208 @@ pub(crate) fn catalog_change(
     Ok(None)
 }
 
+/// What the journal tells of the table a name is bound to.
+#[cfg(feature = "columnar")]
+pub(crate) struct TableInForce {
+    pub(crate) label: LabelId,
+    /// The tree its rows go to.
+    pub(crate) tree: String,
+    /// Whether it is declared `STORAGE COLUMNAR`.
+    pub(crate) columnar: bool,
+    /// The entry that bound the name to it.
+    since: u64,
+    /// The first later entry with rows of the name for another tree: which
+    /// one is the table's is then not told.
+    elsewhere: Option<u64>,
+    /// Rows for its tree that name no table identity stand before the entry
+    /// that declared it, while no table in force had the tree. Such a row was
+    /// journalled as it was written, its table's declaration when the
+    /// transaction committed, and an attempt that did not commit left rows
+    /// under the very same id: whose these are is not told.
+    undecided_rows: bool,
+}
+
+#[cfg(feature = "columnar")]
+impl TableInForce {
+    /// The refusal of a journal that does not say which tree is the table's,
+    /// or which rows of that tree are.
+    pub(crate) fn unclear(&self) -> Option<RebuildRefusal> {
+        if self.undecided_rows {
+            return Some(RebuildRefusal::TableUndeclared);
+        }
+        self.elsewhere
+            .map(|index| RebuildRefusal::CatalogChanged { index })
+    }
+}
+
+/// The tables in force by name, as journal entries noted in their order tell
+/// them. Entries that do not begin where a namespace does may leave out what
+/// a name was bound to before, and with it which tree a table has.
+#[cfg(feature = "columnar")]
+#[derive(Default)]
+pub(crate) struct TablesInForce(BTreeMap<NamespaceId, NamesInForce>);
+
+/// [`TablesInForce`] of one namespace.
+#[cfg(feature = "columnar")]
+#[derive(Default)]
+struct NamesInForce {
+    bound: BTreeMap<String, TableInForce>,
+    /// The trees that took rows naming no table identity while no table in
+    /// force had them.
+    undecided: BTreeSet<String>,
+}
+
+#[cfg(feature = "columnar")]
+impl TablesInForce {
+    /// Follow entry `index`, resolved as `ops`. A binding or a definition that
+    /// does not decode tells nothing of its name.
+    pub(crate) fn note(&mut self, index: u64, ops: &[OplogOp]) {
+        // The names first: rows of the entry that binds one may stand before
+        // the binding, and those of the table it replaced say nothing.
+        let mut namespace = None;
+        for op in ops {
+            if let OplogOp::Namespace { id } = op {
+                namespace = Some(NamespaceId::from_raw(*id));
+                continue;
+            }
+            let Some(namespace) = namespace else {
+                continue;
+            };
+            if op_partition(op) == Some(Partition::Schema) {
+                self.note_binding(namespace, index, op, ops);
+            }
+        }
+        let mut names = None;
+        for op in ops {
+            match op {
+                OplogOp::Namespace { id } => {
+                    names = Some(self.0.entry(NamespaceId::from_raw(*id)).or_default());
+                }
+                // One that names its table's identity committed with its
+                // unit: it says whose it is by itself.
+                OplogOp::ColumnarInsert {
+                    table_id,
+                    label: None,
+                    ..
+                } => {
+                    let Some(names) = names.as_mut() else {
+                        continue;
+                    };
+                    let table = names.bound.get_mut(table_of_tree(table_id));
+                    if let Some(table) = table {
+                        if table.columnar && table.tree == *table_id {
+                            continue;
+                        }
+                        if table.since < index {
+                            table.elsewhere.get_or_insert(index);
+                        }
+                    }
+                    if !names.undecided.contains(table_id) {
+                        names.undecided.insert(table_id.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Follow `op`, a write to the Schema tree of `namespace` in entry
+    /// `index`, whose ops hold the definition a new binding names.
+    fn note_binding(&mut self, namespace: NamespaceId, index: u64, op: &OplogOp, ops: &[OplogOp]) {
+        let (key, binding) = match op {
+            OplogOp::Insert { key, value, .. } => (key, LabelBinding::decode(value)),
+            OplogOp::Delete { key, .. } | OplogOp::Merge { key, .. } => (key, None),
+            OplogOp::RemoveRange { start, end, .. } => {
+                if let Some(names) = self.0.get_mut(&namespace) {
+                    names.bound.retain(|name, _| {
+                        let pointer = encode_label_current_revision_key(name);
+                        pointer < *start || *end <= pointer
+                    });
+                }
+                return;
+            }
+            _ => return,
+        };
+        let name = key
+            .strip_prefix(LABEL_CURRENT_REVISION_KEY_PREFIX)
+            .and_then(|name| std::str::from_utf8(name).ok());
+        let Some(name) = name else {
+            return;
+        };
+        let names = self.0.entry(namespace).or_default();
+        let before = names.bound.remove(name);
+        let Some((binding, label)) = binding.and_then(|b| b.live_id().map(|label| (b, label)))
+        else {
+            return;
+        };
+        // Another namespace's definition in the entry may have the same key.
+        let definition = encode_label_schema_key(label, binding.declared_revision());
+        let mut of = None;
+        let body = ops.iter().find_map(|op| match op {
+            OplogOp::Namespace { id } => {
+                of = Some(*id);
+                None
+            }
+            OplogOp::Insert { key, value, .. }
+                if of == Some(namespace.as_raw()) && *key == definition =>
+            {
+                Some(value)
+            }
+            _ => None,
+        });
+        let declared = match body.map(|body| LabelSchema::from_msgpack(body)) {
+            Some(Ok(schema)) => Some(schema.is_columnar()),
+            Some(Err(_)) => return,
+            None => None,
+        };
+        let table = match before {
+            Some(same) if same.label == label => TableInForce {
+                columnar: declared.unwrap_or(same.columnar),
+                ..same
+            },
+            _ => {
+                let tree = tree_id(name, label);
+                // Rows of a tree that names no declaration may be of any.
+                let of_any = undeclared_tree_id(name).is_some_and(|id| names.undecided.remove(id));
+                TableInForce {
+                    label,
+                    undecided_rows: names.undecided.remove(&tree) || of_any,
+                    tree,
+                    columnar: declared.unwrap_or(false),
+                    since: index,
+                    elsewhere: None,
+                }
+            }
+        };
+        names.bound.insert(name.to_owned(), table);
+    }
+
+    /// The table `name` is bound to in `namespace`.
+    pub(crate) fn get(&self, namespace: NamespaceId, name: &str) -> Option<&TableInForce> {
+        self.0.get(&namespace)?.bound.get(name)
+    }
+
+    /// Every `STORAGE COLUMNAR` table, by its namespace and name.
+    pub(crate) fn tables(&self) -> impl Iterator<Item = (NamespaceId, &str, &TableInForce)> {
+        self.0.iter().flat_map(|(&namespace, names)| {
+            names
+                .bound
+                .iter()
+                .filter(|(_, table)| table.columnar)
+                .map(move |(name, table)| (namespace, name.as_str(), table))
+        })
+    }
+}
+
 /// The entries of `history`, all that was written to `namespace` since its
 /// creation, from the one that declared the table in force the tree `id` is
 /// of. A table dropped before it under the same name wrote rows under the same
 /// id: they are not this one's. Refused when the journal does not show that
-/// the tree is the table's: the name is not bound now, or not readably, or is
-/// bound to another table than `id` names, or the table wrote rows under
-/// another id.
+/// the tree is the table's: the name is not bound now, or not readably, or its
+/// table has another tree than `id`, or rows were written under another id.
+/// Refused, too, when it holds rows of the tree from before the declaration
+/// that name no table identity, and so not whether the transaction that
+/// declared the table wrote them.
 ///
 /// # Errors
 ///
@@ -351,71 +592,70 @@ pub(crate) fn table_history<'j>(
     namespace: NamespaceId,
     id: &str,
 ) -> StorageResult<Result<&'j [OplogEntry], RebuildRefusal>> {
-    use coordinode_core::schema::definition::encode_label_current_revision_key;
-    use coordinode_core::schema::label_id::LabelBinding;
-
-    use crate::columnar::{table_of_tree, tree_id};
-
-    let name = table_of_tree(id);
-    let pointer = encode_label_current_revision_key(name);
-    // The table in force, where its declaration stands in `history`, and the
-    // first entry with rows of the name under another id since.
-    let mut declared = None;
-    let mut elsewhere = None;
-    for (at, entry) in history.iter().enumerate() {
-        let ops = crate::oplog::convert::resolve_entry_ops(&entry.ops)?;
-        let mut current = None;
-        for op in ops.iter() {
-            if let OplogOp::Namespace { id } = op {
-                current = Some(*id);
-                continue;
-            }
-            if current != Some(namespace.as_raw()) {
-                continue;
-            }
-            let schema = op_partition(op) == Some(Partition::Schema);
-            let bound = match op {
-                OplogOp::ColumnarInsert { table_id, .. } => {
-                    if table_id != id && table_of_tree(table_id) == name {
-                        elsewhere = elsewhere.or(Some(entry.index));
-                    }
-                    continue;
-                }
-                OplogOp::Insert { key, value, .. } if schema && *key == pointer => {
-                    LabelBinding::decode(value).and_then(|binding| binding.live_id())
-                }
-                OplogOp::Delete { key, .. } | OplogOp::Merge { key, .. }
-                    if schema && *key == pointer =>
-                {
-                    None
-                }
-                OplogOp::RemoveRange { start, end, .. }
-                    if schema && *start <= pointer && pointer < *end =>
-                {
-                    None
-                }
-                _ => continue,
-            };
-            declared = match (bound, declared) {
-                (Some(label), Some((of, since))) if label == of => Some((of, since)),
-                (Some(label), _) => {
-                    elsewhere = None;
-                    Some((label, at))
-                }
-                (None, _) => None,
-            };
-        }
+    let mut tables = TablesInForce::default();
+    for entry in history {
+        tables.note(
+            entry.index,
+            &crate::oplog::convert::resolve_entry_ops(&entry.ops)?,
+        );
     }
-    let Some((label, since)) = declared else {
+    let table = tables
+        .get(namespace, table_of_tree(id))
+        .filter(|table| table.columnar && table.tree == id);
+    let Some(table) = table else {
         return Ok(Err(RebuildRefusal::TableUndeclared));
     };
-    if id != name && id != tree_id(name, label, true) {
-        return Ok(Err(RebuildRefusal::TableUndeclared));
+    if let Some(refusal) = table.unclear() {
+        return Ok(Err(refusal));
     }
-    if let Some(index) = elsewhere {
-        return Ok(Err(RebuildRefusal::CatalogChanged { index }));
+    let from = history.partition_point(|entry| entry.index < table.since);
+    Ok(Ok(&history[from..]))
+}
+
+/// Why the tree `id` of a table may have held more than the journal's
+/// `entries` tell of it, `None` when it did not: the table was declared after
+/// `catalog`, a whole copy of its namespace's Schema tree, was taken, and
+/// every one of the `applied` entries that copy lacks is among `entries`.
+///
+/// A label's identity is given to one declaration, in the entry that records
+/// it, and its record stays. A row names the table it is of by that identity,
+/// so none stands before the declaration. A copy that knows the identity as a
+/// table's says nothing of when the table's rows began: what the entries then
+/// hold may be an attribute change.
+///
+/// # Errors
+///
+/// The copy cannot be read, or a record of it does not decode.
+#[cfg(feature = "columnar")]
+pub(crate) fn rows_before_the_journal(
+    catalog: &AnyTree,
+    entries: &[OplogEntry],
+    applied: (u64, &[u64]),
+    id: &str,
+) -> StorageResult<Option<RebuildRefusal>> {
+    use coordinode_core::schema::label_id::label_id_key;
+
+    let Some((name, label)) = split_tree_id(id) else {
+        return Ok(Some(RebuildRefusal::TableUndeclared));
+    };
+    if catalog.contains_key(label_id_key(label), lsm_tree::SeqNo::MAX)? {
+        // A name used before it is declared has its identity since then, and
+        // no table yet.
+        let pointer = encode_label_current_revision_key(name);
+        let bound = catalog.get(&pointer, lsm_tree::SeqNo::MAX)?;
+        let undeclared = match &bound {
+            Some(stored) => LabelBinding::decode(crate::engine::revision::payload_of(stored)?)
+                .is_some_and(|bound| {
+                    bound.live_id() == Some(label) && bound.declared_revision() == 0
+                }),
+            None => false,
+        };
+        if !undeclared {
+            return Ok(Some(RebuildRefusal::MissingFromCheckpoint));
+        }
     }
-    Ok(Ok(&history[since..]))
+    let held = TreeCoverage::read(catalog, Domain::Journal)?;
+    Ok(uncovered_entry(&held, entries, applied))
 }
 
 /// Every version, merge operand and deletion `tree` still holds, oldest seqno

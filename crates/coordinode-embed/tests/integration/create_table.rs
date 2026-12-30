@@ -5,6 +5,8 @@
 use coordinode_core::graph::types::Value;
 use coordinode_embed::db::Database;
 
+use super::backup_tables::trees_of;
+
 /// SQL admission fails before execution, preserving the original row through
 /// reopen rather than applying any prefix of a refused update.
 #[test]
@@ -76,8 +78,11 @@ fn create_columnar_table_creates_tree_and_persists_schema() {
         .expect("create columnar table");
     assert_eq!(rows.len(), 1);
 
-    // The per-table columnar tree is opened at CREATE TABLE time.
-    assert!(db.engine().columnar_table_tree("Trade").is_some());
+    // The per-table columnar tree is opened at CREATE TABLE time, under an id
+    // that names the declaration.
+    let tree = db.engine().table_tree_id("Trade").expect("the tree's id");
+    assert_ne!(tree, "Trade");
+    assert!(db.engine().columnar_table_tree(&tree).is_some());
 
     // Re-creating the same table is rejected (schema persisted).
     assert!(
@@ -129,10 +134,7 @@ fn a_unique_column_is_refused_and_leaves_nothing() {
                 ))
                 .expect_err("UNIQUE on a column is refused");
             assert!(err.to_string().contains("UNIQUE"), "{storage}: {err}");
-            assert!(
-                db.engine().columnar_table_tree("Acct").is_none(),
-                "{storage}"
-            );
+            assert!(trees_of(dir.path(), "Acct").is_empty(), "{storage}");
             assert!(db.label_schemas().expect("labels").is_empty(), "{storage}");
             assert!(
                 db.constraints().expect("constraints").is_empty(),
@@ -140,10 +142,7 @@ fn a_unique_column_is_refused_and_leaves_nothing() {
             );
         }
         let mut db = Database::open(dir.path()).expect("reopen");
-        assert!(
-            db.engine().columnar_table_tree("Acct").is_none(),
-            "{storage}"
-        );
+        assert!(trees_of(dir.path(), "Acct").is_empty(), "{storage}");
         assert!(db.label_schemas().expect("labels").is_empty(), "{storage}");
         db.execute_cypher(&format!(
             "CREATE TABLE Acct (id BIGINT PRIMARY KEY, email STRING) STORAGE {storage}"
@@ -161,7 +160,7 @@ fn create_row_table_persists_without_columnar_tree() {
         .expect("create row table");
 
     // A ROW table stays on the node path; no columnar tree is created.
-    assert!(db.engine().columnar_table_tree("Account").is_none());
+    assert!(trees_of(dir.path(), "Account").is_empty());
 }
 
 #[test]
@@ -171,17 +170,20 @@ fn drop_columnar_table_removes_tree_and_allows_recreate() {
 
     db.execute_cypher("CREATE TABLE Trade (id BIGINT PRIMARY KEY, qty INT) STORAGE COLUMNAR")
         .expect("create");
-    assert!(db.engine().columnar_table_tree("Trade").is_some());
+    let first = trees_of(dir.path(), "Trade");
+    assert_eq!(first.len(), 1);
 
     let rows = db.execute_cypher("DROP TABLE Trade").expect("drop");
     assert_eq!(rows.len(), 1);
     // Tree gone, schema tombstoned.
-    assert!(db.engine().columnar_table_tree("Trade").is_none());
+    assert!(trees_of(dir.path(), "Trade").is_empty());
 
-    // The name is free again: re-create succeeds.
+    // The name is free again: re-create succeeds, with a tree of its own.
     db.execute_cypher("CREATE TABLE Trade (id BIGINT PRIMARY KEY) STORAGE COLUMNAR")
         .expect("recreate");
-    assert!(db.engine().columnar_table_tree("Trade").is_some());
+    let second = trees_of(dir.path(), "Trade");
+    assert_eq!(second.len(), 1);
+    assert_ne!(first, second);
 }
 
 /// A columnar table whose L0 crossed the stop threshold refuses the next
@@ -225,6 +227,7 @@ fn a_stopped_columnar_table_refuses_its_statements_and_not_the_graphs() {
     let mut db = Database::open_with_config(config).expect("open db");
     db.execute_cypher("CREATE TABLE Event (kind STRING, body STRING) STORAGE COLUMNAR")
         .expect("create");
+    let event = db.engine().table_tree_id("Event").expect("the tree's id");
     let body = "x".repeat(8 * 1024);
     let insert = format!("CREATE (:Event {{kind: 'tick', body: '{body}'}})");
     let count = |db: &mut Database| {
@@ -268,7 +271,7 @@ fn a_stopped_columnar_table_refuses_its_statements_and_not_the_graphs() {
         loop {
             let own = own_verdict(db);
             if db.engine().write_pressure() == own {
-                assert_eq!(db.engine().columnar_write_pressure("Event"), table);
+                assert_eq!(db.engine().columnar_write_pressure(&event), table);
                 return own;
             }
             assert!(
@@ -289,12 +292,12 @@ fn a_stopped_columnar_table_refuses_its_statements_and_not_the_graphs() {
     let table_tables = |db: &Database| {
         use lsm_tree::AbstractTree;
         db.engine()
-            .columnar_table_tree("Event")
+            .columnar_table_tree(&event)
             .expect("the table")
             .table_count()
     };
-    while db.engine().columnar_write_pressure("Event") != WritePressure::Stop {
-        if !slowed && db.engine().columnar_write_pressure("Event") == WritePressure::Slowdown {
+    while db.engine().columnar_write_pressure(&event) != WritePressure::Stop {
+        if !slowed && db.engine().columnar_write_pressure(&event) == WritePressure::Slowdown {
             judged_alone(&db, WritePressure::Slowdown);
             slowed = true;
         }
@@ -319,7 +322,7 @@ fn a_stopped_columnar_table_refuses_its_statements_and_not_the_graphs() {
         let settle = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             use lsm_tree::AbstractTree;
-            let tree = db.engine().columnar_table_tree("Event").expect("the table");
+            let tree = db.engine().columnar_table_tree(&event).expect("the table");
             let runs = tree.l0_run_count();
             let expected = verdict_of(runs);
             // The row outgrows the memtable threshold, so it is flushed as a
@@ -331,7 +334,7 @@ fn a_stopped_columnar_table_refuses_its_statements_and_not_the_graphs() {
             // that run.
             if (!landed || tree.table_count() > tables_before)
                 && tree.sealed_memtable_count() == 0
-                && db.engine().columnar_write_pressure("Event") == expected
+                && db.engine().columnar_write_pressure(&event) == expected
             {
                 settled_runs.push(runs);
                 break;
@@ -342,7 +345,7 @@ fn a_stopped_columnar_table_refuses_its_statements_and_not_the_graphs() {
                 tree.table_count(),
                 tree.active_memtable().size(),
                 tree.sealed_memtable_count(),
-                db.engine().columnar_write_pressure("Event")
+                db.engine().columnar_write_pressure(&event)
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -699,7 +702,7 @@ fn create_table_rejects_unknown_column_type() {
             .is_err()
     );
     // The failed CREATE left no table behind.
-    assert!(db.engine().columnar_table_tree("Bad").is_none());
+    assert!(trees_of(dir.path(), "Bad").is_empty());
 }
 
 #[test]
@@ -716,22 +719,25 @@ fn drop_table_rejects_non_table_label() {
 #[test]
 fn columnar_table_survives_database_reopen() {
     let dir = tempfile::tempdir().unwrap();
-    {
+    let tree = {
         let mut db = Database::open(dir.path()).expect("open db");
         db.execute_cypher(
             "CREATE TABLE Trade (id BIGINT PRIMARY KEY, sym STRING NOT NULL) STORAGE COLUMNAR",
         )
         .expect("create");
-        assert!(db.engine().columnar_table_tree("Trade").is_some());
-    }
+        let tree = db.engine().table_tree_id("Trade").expect("the tree's id");
+        assert!(db.engine().columnar_table_tree(&tree).is_some());
+        tree
+    };
 
     // Reopen the same directory: the columnar tree is recovered AND the schema
     // is still registered (a duplicate CREATE is rejected).
     let mut db = Database::open(dir.path()).expect("reopen db");
     assert!(
-        db.engine().columnar_table_tree("Trade").is_some(),
+        db.engine().columnar_table_tree(&tree).is_some(),
         "columnar tree must survive reopen"
     );
+    assert_eq!(trees_of(dir.path(), "Trade"), [tree], "and no other");
     assert!(
         db.execute_cypher("CREATE TABLE Trade (id BIGINT PRIMARY KEY) STORAGE COLUMNAR")
             .is_err(),
@@ -830,7 +836,7 @@ fn dropped_table_stays_dropped_after_reopen() {
 
     // After reopen the drop persists: the name is free to re-create.
     let mut db = Database::open(dir.path()).expect("reopen db");
-    assert!(db.engine().columnar_table_tree("T").is_none());
+    assert!(trees_of(dir.path(), "T").is_empty());
     db.execute_cypher("CREATE TABLE T (id BIGINT PRIMARY KEY) STORAGE COLUMNAR")
         .expect("recreate after reopen");
 }

@@ -836,9 +836,9 @@ pub(crate) fn db_error_to_status(err: DatabaseError) -> Status {
             metadata.extend(transaction.map(|id| ("transaction", id.to_string())));
             return status_with_reason(code, rendered, Reason::WriteOutcomeUnknown, metadata);
         }
-        // The retry is the whole transaction, or the statement outside one,
-        // and the message names rows that stay if there are any: ABORTED, naming the transaction when there
-        // is one.
+        // Nothing was applied, and the retry is the whole transaction, or
+        // the statement outside one: ABORTED, naming the transaction when
+        // there is one.
         DatabaseError::TransactionConflict { transaction, .. } => {
             return status_with_reason(
                 Code::Aborted,

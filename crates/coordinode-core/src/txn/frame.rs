@@ -60,6 +60,10 @@ const TAG_NAMESPACE: u8 = KIND_COMMAND | (1 << 3);
 /// command carries, then the subject and the trust scope, each as a length
 /// and its bytes.
 const TAG_ACTOR: u8 = KIND_COMMAND | (2 << 3);
+/// A [`Mutation::TableRow`]: the command kind with a third such number, then
+/// the tree id, the label id as a varint, the key coded against the node keys
+/// it is one of, and the row.
+const TAG_TABLE_ROW: u8 = KIND_COMMAND | (3 << 3);
 
 /// Bytes a decoded label identity holds.
 const LABEL_BYTES: usize = core::mem::size_of::<crate::schema::label_id::LabelId>();
@@ -232,6 +236,9 @@ pub enum FrameError {
     /// An acting principal whose parts do not decode.
     #[error("frame acting principal does not decode: {0}")]
     BadActor(&'static str),
+    /// A table's row whose table does not decode.
+    #[error("frame table row does not decode: {0}")]
+    TableRow(&'static str),
 }
 
 fn put_varint(mut value: u64, out: &mut Vec<u8>) {
@@ -459,6 +466,19 @@ impl<'a> Encoder<'a> {
                 }
                 self.expanded += principal.len();
             }
+            Mutation::TableRow {
+                tree,
+                label,
+                key,
+                value,
+            } => {
+                out.push(TAG_TABLE_ROW);
+                self.bytes(tree.as_bytes(), out);
+                put_varint(u64::from(label.get()), out);
+                self.expanded += LABEL_BYTES;
+                self.key(usize::from(partition_number(PartitionId::Node)), key, out);
+                self.bytes(value, out);
+            }
         }
         Ok(())
     }
@@ -674,6 +694,9 @@ fn check_within<'a>(
             Mutation::Operation(command) => command.size_estimate(),
             Mutation::Namespace(_) => NAMESPACE_BYTES,
             Mutation::Actor(principal) => principal.len(),
+            Mutation::TableRow {
+                tree, key, value, ..
+            } => tree.len() + LABEL_BYTES + key.len() + value.len(),
             Mutation::Effects(effects) => {
                 check_runs(&effects.runs, &unit.mutations[..at])?;
                 // The slots of each list, as the decoder counts them.
@@ -1066,6 +1089,22 @@ impl<'a> Decoder<'a> {
             let principal = crate::access::PrincipalId::new(subject, trust_scope)
                 .map_err(|_| FrameError::BadActor("an empty principal part"))?;
             return Ok(Some(Mutation::Actor(principal)));
+        }
+        if tag == TAG_TABLE_ROW {
+            // Kept by a reader of rows too: it is one.
+            let tree = core::str::from_utf8(self.slice()?)
+                .map_err(|_| FrameError::TableRow("the tree id is not UTF-8"))?;
+            let label = u32::try_from(self.reader.varint()?)
+                .ok()
+                .and_then(crate::schema::label_id::LabelId::new)
+                .ok_or(FrameError::TableRow("label id out of range"))?;
+            self.spend(LABEL_BYTES)?;
+            return Ok(Some(Mutation::TableRow {
+                tree: tree.to_owned(),
+                label,
+                key: self.key(usize::from(partition_number(PartitionId::Node)))?,
+                value: self.bytes()?,
+            }));
         }
         if kind == KIND_COMMAND {
             if tag != KIND_COMMAND {

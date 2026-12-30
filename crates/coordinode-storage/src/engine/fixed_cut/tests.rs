@@ -609,6 +609,7 @@ fn a_cut_hands_over_its_scope_and_refuses_what_it_cannot_carry() {
         table_id: "t".into(),
         key: b"k".to_vec(),
         value: b"v".to_vec(),
+        label: None,
     };
     let units = engine
         .cut_units_of(&cut, &[entry(vec![unit, outside, columnar])])

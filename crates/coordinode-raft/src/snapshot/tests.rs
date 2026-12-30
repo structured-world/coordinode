@@ -287,10 +287,13 @@ fn installing_columnar_rows_holds_no_more_than_the_limit() {
     let sender = open_engine(dir.path());
     let keys: Vec<Vec<u8>> = (0..12u8).map(|i| vec![b'k', i]).collect();
     sender
-        .replace_columnar_tables(vec![(
-            "Wide".to_owned(),
-            keys.iter().map(|k| (k.clone(), row.clone())).collect(),
-        )])
+        .replace_columnar_tables(
+            vec![(
+                "Wide".to_owned(),
+                keys.iter().map(|k| (k.clone(), row.clone())).collect(),
+            )],
+            |_| None,
+        )
         .unwrap();
     let image = build_full_snapshot(&sender).unwrap();
     drop(sender);
@@ -1572,7 +1575,7 @@ fn a_version_1_snapshot_installs_and_leaves_tables_alone() {
     let dir = tempdir().unwrap();
     let engine = open_engine(dir.path());
     engine
-        .replace_columnar_tables(vec![table("Kept", &[(b"k1", b"v1")])])
+        .replace_columnar_tables(vec![table("Kept", &[(b"k1", b"v1")])], |_| None)
         .unwrap();
     let data = version_1_snapshot(b"node:1", b"from-v1");
 
@@ -1597,10 +1600,13 @@ fn columnar_tables_travel_with_snapshots() {
     let dir = tempdir().unwrap();
     let sender = open_engine(dir.path());
     sender
-        .replace_columnar_tables(vec![
-            table("Trade", &[(b"t1", b"AAPL"), (b"t2", b"MSFT")]),
-            table("Quote", &[(b"q1", b"1.0")]),
-        ])
+        .replace_columnar_tables(
+            vec![
+                table("Trade", &[(b"t1", b"AAPL"), (b"t2", b"MSFT")]),
+                table("Quote", &[(b"q1", b"1.0")]),
+            ],
+            |_| None,
+        )
         .unwrap();
     let expected = sender.columnar_tables_at(u64::MAX).unwrap();
     assert_eq!(expected.len(), 2, "sender holds both tables");
@@ -1609,10 +1615,13 @@ fn columnar_tables_travel_with_snapshots() {
     let dir2 = tempdir().unwrap();
     let receiver = open_engine(dir2.path());
     receiver
-        .replace_columnar_tables(vec![
-            table("Trade", &[(b"old", b"stale")]),
-            table("Gone", &[(b"g", b"x")]),
-        ])
+        .replace_columnar_tables(
+            vec![
+                table("Trade", &[(b"old", b"stale")]),
+                table("Gone", &[(b"g", b"x")]),
+            ],
+            |_| None,
+        )
         .unwrap();
     install_full_snapshot(&receiver, &full).unwrap();
     assert_eq!(receiver.columnar_tables_at(u64::MAX).unwrap(), expected);
@@ -1622,6 +1631,131 @@ fn columnar_tables_travel_with_snapshots() {
     let mut cursor = std::io::Cursor::new(&full);
     install_full_snapshot_from_reader(&streamed, &mut cursor).unwrap();
     assert_eq!(streamed.columnar_tables_at(u64::MAX).unwrap(), expected);
+}
+
+/// Declare the `STORAGE COLUMNAR` table `name` as label `id` in the catalog of
+/// `engine`, and return the id of the tree it has there.
+fn declare_table(engine: &StorageEngine, id: u32, name: &str) -> String {
+    use coordinode_core::schema::definition::{
+        LabelSchema, PlacementPolicy, StorageLayout, encode_label_current_revision_key,
+        encode_label_schema_key,
+    };
+    use coordinode_core::schema::label_id::{BindingState, LabelBinding, LabelId};
+
+    let id = LabelId::new(id).unwrap();
+    let mut schema = LabelSchema::new(name, PlacementPolicy::NodeId);
+    schema.set_storage_layout(StorageLayout::Columnar);
+    let binding = LabelBinding {
+        id,
+        revision: schema.schema_revision,
+        state: BindingState::Declared,
+    };
+    let definition = encode_label_schema_key(id, schema.schema_revision);
+    let bound = encode_label_current_revision_key(name);
+    engine
+        .put(
+            Partition::Schema,
+            &definition,
+            &schema.to_msgpack().unwrap(),
+        )
+        .unwrap();
+    engine
+        .put(Partition::Schema, &bound, &binding.encode())
+        .unwrap();
+    engine.table_tree_id(name).unwrap()
+}
+
+/// `image`, of a store without a table, an inventory or a domain, holding
+/// `tables`: a writer leaves out a table its catalog does not name.
+fn with_tables(image: &[u8], tables: &[ColumnarTable]) -> Vec<u8> {
+    let tail = |tables: &[ColumnarTable]| {
+        let mut out = Vec::new();
+        put_tables(&mut out, tables).unwrap();
+        out.extend_from_slice(&[0, 0]);
+        out
+    };
+    let body = &image[..image.len() - 8];
+    let mut out = body
+        .strip_suffix(tail(&[]).as_slice())
+        .expect("an image without tables")
+        .to_vec();
+    out.extend_from_slice(&tail(tables));
+    let hash = fnv1a_64(&out);
+    out.extend_from_slice(&hash.to_le_bytes());
+    out
+}
+
+/// A restore of an image that declares a table and does not hold it is
+/// refused, naming the table and the tree, also when the image holds rows
+/// under the bare name; one that holds every declared table, an empty one
+/// included, installs. Bug prevented: the restore finished, and the table was
+/// left without its rows.
+#[test]
+fn an_image_lacking_a_declared_table_is_not_installed() {
+    let budget = QueryBudget::new(32 << 20);
+    let rows: &[(&[u8], &[u8])] = &[(b"t1", b"AAPL")];
+    for (case, trade_as, whole) in [
+        ("whole", Some("own"), true),
+        ("lacking", None, false),
+        ("under the bare name", Some("bare"), false),
+    ] {
+        let source_dir = tempdir().unwrap();
+        let source = open_engine(source_dir.path());
+        let trade = declare_table(&source, 1, "Trade");
+        let quote = declare_table(&source, 2, "Quote");
+        let mut tables = vec![table(&quote, &[])];
+        match trade_as {
+            Some("own") => tables.push(table(&trade, rows)),
+            Some(_) => tables.push(table("Trade", rows)),
+            None => {}
+        }
+        let image = with_tables(&build_full_snapshot(&source).unwrap(), &tables);
+
+        let check = check_image(&mut io::Cursor::new(&image), &budget).unwrap();
+        let target_dir = tempdir().unwrap();
+        let target = open_engine(target_dir.path());
+        let installed = install_image(&target, &mut io::Cursor::new(&image), &check, &budget);
+        if whole {
+            installed.expect(case);
+            assert_eq!(target.first_table_without_tree().unwrap(), None);
+            let held = target.columnar_tables_at(u64::MAX).unwrap();
+            assert!(held.contains(&table(&trade, rows)), "{case}: {held:?}");
+            assert!(held.contains(&table(&quote, &[])), "{case}: {held:?}");
+        } else {
+            let refused = installed.expect_err(case).to_string();
+            assert!(
+                refused.contains("table Trade") && refused.contains(&trade),
+                "{case}: {refused}"
+            );
+        }
+    }
+}
+
+/// Checking the installed catalog for tables that did not come holds one
+/// declaration at a time, by the allocator's count: a catalog of many
+/// tables, all of them there, takes no more than one of few. Bug prevented:
+/// the names of every table were gathered outside the restore's limit.
+#[test]
+fn looking_for_a_missing_table_holds_no_catalog() {
+    use coordinode_test_fixtures::alloc_peak::peak_of;
+    // A name is part of a directory's.
+    const NAME: usize = 200;
+    let peak_with = |tables: u32| {
+        let dir = tempdir().unwrap();
+        let engine = open_engine(dir.path());
+        for id in 1..=tables {
+            let tree = declare_table(&engine, id, &format!("T{id:0width$}", width = NAME - 1));
+            engine.create_columnar_table(&tree).unwrap();
+        }
+        let (missing, peak) = peak_of(|| engine.first_table_without_tree().unwrap());
+        assert_eq!(missing, None);
+        peak
+    };
+    let (few, many) = (peak_with(8), peak_with(40));
+    assert!(
+        many < few + 32 * NAME / 2,
+        "40 tables hold {many} bytes, 8 hold {few}"
+    );
 }
 
 #[test]

@@ -1024,9 +1024,9 @@ must have exactly that type: a float is not an `INTEGER`.
   `AwaitSchema` follows work left running from any connection (see
   [Embedded: declaring the schema](../guide/embedded#declaring-the-schema)
   for the semantics, which are the same).
-- A `COLUMNAR` table cannot take a constraint: its rows are written outside
-  the transaction a constraint is enforced in. A table that has a constraint
-  cannot be dropped until its constraints are.
+- A `COLUMNAR` table cannot take a constraint: constraints are enforced on
+  node records, and its rows are stored apart from them. A table that has a
+  constraint cannot be dropped until its constraints are.
 
 #### CREATE VECTOR INDEX / DROP VECTOR INDEX ✅
 

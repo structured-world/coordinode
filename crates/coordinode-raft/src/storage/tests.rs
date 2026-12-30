@@ -158,6 +158,7 @@ async fn a_dropped_append_wait_leaves_the_one_that_replaced_it() {
 // -- LogStore --
 
 mod damaged_rebuild;
+mod installed_tables;
 mod pending_apply;
 mod segment_reads;
 mod unfolded_trees;

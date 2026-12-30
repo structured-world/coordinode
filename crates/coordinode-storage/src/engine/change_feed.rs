@@ -409,6 +409,7 @@ fn changes_application_data(m: &Mutation) -> bool {
                 | PartitionId::VectorF32
                 | PartitionId::NodeHistory
         ),
+        Mutation::TableRow { .. } => true,
         Mutation::Command(_)
         | Mutation::Derive(_)
         | Mutation::Operation(_)
@@ -554,13 +555,14 @@ fn for_each_operation<'u>(
         let at = u32::try_from(at).map_err(|_| {
             ProjectionError::Malformed("the unit holds over 2^32 operations".into())
         })?;
-        let is_row = !matches!(
+        // What the positions of the runs count, as the unit's frame checks
+        // them.
+        let is_row = matches!(
             mutation,
-            Mutation::Command(_)
-                | Mutation::Derive(_)
-                | Mutation::Operation(_)
-                | Mutation::Effects(_)
-                | Mutation::Namespace(_)
+            Mutation::Put { .. }
+                | Mutation::Delete { .. }
+                | Mutation::Merge { .. }
+                | Mutation::RemoveRange { .. }
         );
         let is_run = is_row && runs.next_if_eq(&row).is_some();
         each(at, mutation, is_run)?;
@@ -664,7 +666,8 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
                 | Mutation::Merge {
                     partition: PartitionId::Node,
                     ..
-                } => nodes += 1,
+                }
+                | Mutation::TableRow { .. } => nodes += 1,
                 Mutation::Put { partition, key, .. }
                 | Mutation::Delete { partition, key }
                 | Mutation::Merge { partition, key, .. }
@@ -717,7 +720,8 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
                     partition: PartitionId::Node,
                     key,
                     ..
-                } => self.nodes.push((key, at)),
+                }
+                | Mutation::TableRow { key, .. } => self.nodes.push((key, at)),
                 Mutation::Put { partition, key, .. }
                 | Mutation::Delete { partition, key }
                 | Mutation::Merge { partition, key, .. }
@@ -802,7 +806,8 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
                     partition: PartitionId::Node,
                     value,
                     ..
-                } => Some(value.len()),
+                }
+                | Mutation::TableRow { value, .. } => Some(value.len()),
                 Mutation::Put {
                     partition,
                     key,
@@ -895,8 +900,6 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
             })
     }
 
-    /// Whether the unit writes or removes any version of the node whose
-    /// version keys start with `prefix`.
     /// Whether the unit marks a new revision of the timeline of `node` of
     /// `shard`: every commit changing what the node's history asserts does.
     fn marks_revision(&self, shard: u16, node: coordinode_core::graph::node::NodeId) -> bool {
@@ -929,6 +932,8 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
         }
     }
 
+    /// Whether the unit writes or removes any version of the node whose
+    /// version keys start with `prefix`.
     fn writes_any_version(&self, prefix: &[u8]) -> bool {
         let from = self.nodes.partition_point(|&(k, _)| k < prefix);
         self.nodes[from..]
@@ -1054,6 +1059,8 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
                     end,
                 } => self.remove_range(*partition, start, end, is_run),
                 Mutation::Effects(effects) => self.removed_with_lists(effects),
+                // A row of a table is a node, wherever the table keeps it.
+                Mutation::TableRow { key, value, .. } => self.put(PartitionId::Node, key, value),
                 Mutation::Command(_)
                 | Mutation::Derive(_)
                 | Mutation::Operation(_)

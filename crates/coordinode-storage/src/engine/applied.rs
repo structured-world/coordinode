@@ -691,6 +691,8 @@ fn entry_effect(tree: TreeId, mutations: &[Mutation]) -> EntryEffect {
             // nothing; a follower that rereads the keys staged above finds
             // them unchanged.
             Mutation::Actor(_) => {}
+            // Lands in the table's own tree, which no consumer follows.
+            Mutation::TableRow { .. } => {}
         }
     }
     EntryEffect { keys, replaced }

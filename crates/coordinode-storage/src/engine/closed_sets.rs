@@ -144,6 +144,33 @@ impl HeldSet {
         }
     }
 
+    /// This record without what it says of the trees, encoded; `None` when it
+    /// names no table. For a build that opens no table: a purge that found the
+    /// namespace open ends what was recorded of its trees alone.
+    ///
+    /// # Errors
+    ///
+    /// The encoding fails.
+    #[cfg(not(feature = "columnar"))]
+    pub(crate) fn tables_alone(self) -> StorageResult<Option<Vec<u8>>> {
+        if self.tables.is_empty() {
+            return Ok(None);
+        }
+        Self {
+            trees: None,
+            tables: self.tables,
+        }
+        .encode()
+        .map(Some)
+    }
+
+    /// Take over what `earlier`, the namespace's record until now, says of
+    /// its tables.
+    #[cfg(not(feature = "columnar"))]
+    pub(crate) fn keep_tables_of(&mut self, earlier: Self) {
+        self.tables = earlier.tables;
+    }
+
     /// Whether the namespace's `part` tree, which holds `tree`, still has
     /// every entry below `end` it had when the namespace closed. Never for
     /// one a purge found open since.

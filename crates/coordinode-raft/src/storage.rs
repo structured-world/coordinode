@@ -41,7 +41,7 @@ use coordinode_core::txn::frame::{DecodeLimits, decode_proposal, encode_proposal
 use coordinode_core::txn::proposal::{MetadataCommand, Mutation, RaftProposal};
 use coordinode_storage::engine::core::{
     ConsensusBinding, LocalSync, LocalWrite, RaftApplyFence, RaftApplyState, RaftCoverage,
-    RaftPosition, StorageEngine,
+    RaftPosition, StorageEngine, UnitTree,
 };
 use coordinode_storage::engine::footprint::Lack;
 use coordinode_storage::engine::partition::Partition;
@@ -1771,6 +1771,7 @@ impl LogStore {
                     | Mutation::Merge { partition, key, .. } => {
                         Partition::from(*partition).is_user_key(key)
                     }
+                    Mutation::TableRow { .. } => true,
                     // A namespace created here, written to or not, is a
                     // catalog of the store's own.
                     Mutation::Command(
@@ -2341,11 +2342,27 @@ struct DedupEntry {
 /// of a group: one per version move.
 pub type GroupPairs = Arc<[coordinode_core::version::RecordedPair]>;
 
-/// The trees a snapshot holds past its own position, each with its own.
-type Positions = Vec<(
-    coordinode_storage::engine::scope::TreeId,
-    coordinode_storage::engine::core::RaftPosition,
-)>;
+/// The trees a snapshot holds past its own position, each with one past the
+/// last entry it holds.
+#[derive(Default)]
+struct Positions {
+    partitions: Vec<(coordinode_storage::engine::scope::TreeId, u64)>,
+    /// The columnar tables, by namespace and tree id.
+    tables: Vec<(coordinode_core::namespace::NamespaceId, String, u64)>,
+}
+
+impl Positions {
+    fn of(received: &coordinode_storage::engine::store_transfer::ReceivedStore) -> Self {
+        let partitions = received.positions().iter();
+        let tables = received.table_positions().iter();
+        Self {
+            partitions: partitions.map(|(tree, at)| (*tree, at.next)).collect(),
+            tables: tables
+                .map(|(namespace, id, at)| (*namespace, id.clone(), at.next))
+                .collect(),
+        }
+    }
+}
 
 /// Storage-backed Raft state machine.
 ///
@@ -3080,10 +3097,10 @@ impl CoordinodeStateMachine {
                     &payload,
                     stood.as_ref(),
                 )
-                .map(|()| received.positions().to_vec()),
+                .map(|()| Positions::of(received)),
                 SnapshotData::Empty => engine
                     .reset_raft_coverage(next, &payload)
-                    .map(|()| Vec::new())
+                    .map(|()| Positions::default())
                     .map_err(|e| {
                         io::Error::other(format!("rebind raft coverage to snapshot: {e}"))
                     }),
@@ -3313,8 +3330,9 @@ impl CoordinodeStateMachine {
             .replay_skip
             .as_ref()
             .filter(|_| index < self.skip_until);
-        let held =
-            |tree| applies.skips(tree, index) || replay.is_some_and(|c| c.holds(tree, index, sub));
+        let held = |tree: UnitTree<'_>| {
+            applies.skips(tree, index) || replay.is_some_and(|c| c.holds(tree, index, sub))
+        };
 
         // Dedup check: same key + same size = already applied
         if !bound {
@@ -3540,8 +3558,9 @@ impl CoordinodeStateMachine {
             .replay_skip
             .as_ref()
             .filter(|_| index < self.skip_until);
-        let held =
-            |tree| applies.skips(tree, index) || replay.is_some_and(|c| c.holds(tree, index, sub));
+        let held = |tree: UnitTree<'_>| {
+            applies.skips(tree, index) || replay.is_some_and(|c| c.holds(tree, index, sub))
+        };
         // Records the deployment tree already holds are not written again, so
         // an entry applied again retires nothing: its removals would not land.
         let records = self
@@ -3549,9 +3568,9 @@ impl CoordinodeStateMachine {
             .closure_record(
                 closed_below,
                 index,
-                held(coordinode_storage::engine::scope::TreeId::system(
-                    Partition::Deployment,
-                )),
+                held(
+                    coordinode_storage::engine::scope::TreeId::system(Partition::Deployment).into(),
+                ),
             )
             .map_err(|e| io::Error::other(format!("plan the closed bound: {e}")))?;
         if let Some((records, at)) = records {
@@ -3858,10 +3877,13 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
         self.skip_until = 0;
         self.folded = next;
         gate.applies.reset(next);
-        // A partition the snapshot holds further along is left alone by the
-        // applies until they pass its position.
-        for (partition, position) in &positions {
-            gate.applies.raise_floor(*partition, position.next);
+        // A partition or a table the snapshot holds further along is left
+        // alone by the applies until they pass its position.
+        for (partition, holds_to) in positions.partitions {
+            gate.applies.raise_floor(partition, holds_to);
+        }
+        for (namespace, table, holds_to) in positions.tables {
+            gate.applies.raise_table_floor(namespace, table, holds_to);
         }
         gate.last = meta.last_log_id;
         gate.installing = false;

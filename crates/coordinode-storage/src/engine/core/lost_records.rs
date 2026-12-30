@@ -436,30 +436,37 @@ pub(super) fn open_in_place(
     repair_policy: lsm_tree::RepairPolicy,
     checkpoint: &Path,
 ) -> StorageResult<AnyTree> {
+    let opened = open_copy_in_place(config, repair_policy, checkpoint, TreeId::system(RECORDS));
+    of_checkpoint(opened)?.ok_or(StorageError::DeploymentRecoveryRefused(
+        RebuildRefusal::CheckpointDamaged,
+    ))
+}
+
+/// [`open_in_place`] of tree `id` of `checkpoint`, `None` for one that opens
+/// only with loss.
+///
+/// # Errors
+///
+/// The tree cannot be read; [`StorageError::is_data_damage`] tells a damaged
+/// one.
+pub(super) fn open_copy_in_place(
+    config: &StorageConfig,
+    repair_policy: lsm_tree::RepairPolicy,
+    checkpoint: &Path,
+    id: TreeId,
+) -> StorageResult<Option<AnyTree>> {
     let seqno =
         lsm_tree::SharedSequenceNumberGenerator::from(lsm_tree::SequenceNumberCounter::default());
-    let opened = rebuild::inspecting(config)
-        .tree_config_at(
-            RECORDS,
-            &checkpoint.join(TreeId::system(RECORDS).dir()),
-            seqno,
-            None,
-        )
-        .open_or_repair(repair_policy);
-    let (tree, repair) = of_checkpoint(opened.map_err(StorageError::from))?;
+    let (tree, repair) = rebuild::inspecting(config)
+        .tree_config_at(id.part, &checkpoint.join(id.dir()), seqno, None)
+        .open_or_repair(repair_policy)?;
     let whole = repair.is_none_or(|report| {
         matches!(
             report.wal_replay_scope(),
             lsm_tree::WalReplayScope::TailOnly
         )
     });
-    if whole {
-        Ok(tree)
-    } else {
-        Err(StorageError::DeploymentRecoveryRefused(
-            RebuildRefusal::CheckpointDamaged,
-        ))
-    }
+    Ok(whole.then_some(tree))
 }
 
 #[cfg(test)]

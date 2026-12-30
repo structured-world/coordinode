@@ -5011,24 +5011,18 @@ impl<'a> ExecutionContext<'a> {
         Ok(())
     }
 
-    /// Write a node record into a `STORAGE COLUMNAR` table's own tree.
+    /// Write the record of a new node into the `STORAGE COLUMNAR` table
+    /// `table`, declared as `label`. The row is staged in the statement's
+    /// transaction and commits with its other writes
+    /// ([`Transaction::put_table_row`]).
     ///
-    /// Columnar tables live outside the Partition-based transaction, so the
-    /// write goes straight to the table's columnar tree at a fresh oracle
-    /// timestamp (the engine reconstructs rows from columnar blocks on read).
-    /// Visible to whoever reads at a later snapshot, committed or not; the
-    /// transaction itself reads it back only from a table it created
-    /// ([`Transaction::private_table_tree`]). The write is journalled to
-    /// the retained oplog at its commit_ts before it touches the tree, so an
-    /// un-flushed row is replayed on the next open (crash recovery); without
-    /// a journal the statement's end flushes the table. The transaction
-    /// holds the engine's set of trees from its first such row until it
-    /// ends, so a checkpoint never takes part of the statement's rows.
-    /// `tree` is the id of the table's tree
-    /// ([`StorageEngine::columnar_write_target`]).
+    /// # Errors
+    ///
+    /// A violated constraint of the table, a storage refusal, or an
+    /// implication cycle of its label.
     pub fn columnar_put_node(
         &mut self,
-        (label, tree): (&str, &str),
+        (table, label): (&str, LabelId),
         node_id: NodeId,
         record: &NodeRecord,
     ) -> Result<(), ExecutionError> {
@@ -5037,25 +5031,10 @@ impl<'a> ExecutionContext<'a> {
         let bytes = record.to_msgpack().map_err(|e| {
             ExecutionError::Serialization(format!("columnar node {} encode: {e}", node_id.as_raw()))
         })?;
-        let seqno = self
-            .engine
-            .oracle()
-            .map(|o| o.next().as_raw())
-            .unwrap_or_else(|| self.engine.snapshot().saturating_add(1));
-        // A table created again under the name since this transaction read it
-        // is not the one the row was made for.
-        let (read_at, created_here) = self.txn.table_read(label);
-        let held = self.txn.hold_tree_set();
-        self.engine.columnar_insert_existing(
-            held,
-            read_at,
-            created_here,
-            tree,
-            key,
-            bytes,
-            seqno,
-        )?;
-        self.txn.note_rows_landed();
+        // What the change feed routes the row by: a new node had no labels.
+        self.compile_implied(label)?;
+        self.note_labels_before(node_id, &[])?;
+        self.txn.put_table_row((table, label), key, bytes)?;
         Ok(())
     }
 
@@ -9498,13 +9477,10 @@ fn scan_nodes<R: RowRevision>(
         scan_label_members(&scan, paging, cap, &mut fold, &budget, ctx)?;
     } else if let (Some(table), Some(&label)) = (columnar_label, label_ids.first()) {
         let env = NodeRowEnv::of(ctx);
-        ctx.engine.columnar_for_each(
-            (&table, label),
-            ctx.mvcc_read_ts.as_raw(),
-            ctx.txn.private_table_tree(&table, label),
-            &budget,
-            |key, value| fold.row(key, value, R::unknown(), &env),
-        )?;
+        ctx.txn
+            .table_for_each((&table, label), ctx.mvcc_read_ts, &budget, |key, value| {
+                fold.row(key, value, R::unknown(), &env)
+            })?;
     } else if let Some((resume, limit)) = paging {
         // Keyset-paged source (server-side cursor): one page held at a time.
         let mut page = LocalNodeStore::prefix_scan_paged_records::<R>(
@@ -19843,18 +19819,6 @@ fn execute_create_node(
         _ => (Vec::new(), false),
     };
     let table_label = labels.first().cloned().unwrap_or_default();
-    // A columnar table's rows land one by one as they are made, outside the
-    // commit that gates the partitions' writes: its own verdict refuses the
-    // statement before the first, so none of it lands.
-    let table_tree = if table_columnar {
-        let (tree, pressure) = ctx.engine.columnar_write_target(&table_label, stored[0])?;
-        if pressure == coordinode_storage::engine::core::WritePressure::Stop {
-            return Err(ExecutionError::Backpressure);
-        }
-        Some(tree)
-    } else {
-        None
-    };
 
     // Every name stored under an id is registered in one batch, once for all
     // rows. An undeclared property of a VALIDATED label is stored by name in
@@ -19943,10 +19907,10 @@ fn execute_create_node(
             ctx.claim_table_key(&table_label, row_key, node_id)?;
         }
 
-        if let Some(tree) = &table_tree {
+        if table_columnar {
             // COLUMNAR table row → its own columnar tree (read back by the
             // columnar scan branch of NodeScan), not the node path.
-            ctx.columnar_put_node((&table_label, tree), node_id, &record)?;
+            ctx.columnar_put_node((&table_label, stored[0]), node_id, &record)?;
         } else {
             // `valid_from_for_key` is `Some(_)` for temporal labels and
             // `None` otherwise — the typed dispatch helper picks the
@@ -19970,12 +19934,6 @@ fn execute_create_node(
         }
 
         results.push(row);
-    }
-
-    // A columnar table's rows are made durable once per statement, not per
-    // row.
-    if let Some(tree) = &table_tree {
-        ctx.engine.finish_columnar_statement(tree)?;
     }
 
     // A name that was something else in the row the node is made for is the

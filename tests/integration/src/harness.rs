@@ -91,18 +91,25 @@ impl CoordinodeProcess {
     /// [`start`](Self::start) with `yaml` as the `--config` file; every
     /// restart keeps it.
     pub async fn start_with_config(yaml: &str) -> Self {
-        use std::io::Write as _;
-        let mut file = tempfile::Builder::new()
-            .suffix(".conf")
-            .tempfile()
-            .expect("config tempfile");
-        file.write_all(yaml.as_bytes()).expect("write the config");
-        Self::start_configured(Some(file)).await
+        Self::start_configured(Some(config_file(yaml))).await
+    }
+
+    /// [`start_with_config`](Self::start_with_config) for a campaign of kills
+    /// ([`restart_unclean`](Self::restart_unclean)): this start and each after
+    /// a kill is tried once, so an open that fails after a crash fails the
+    /// test, whatever the next open would make of the files it left. On Unix
+    /// the server stays in the test's process group, where the test runner's
+    /// hard limit ends it with the test.
+    pub async fn start_for_kills(yaml: &str) -> Self {
+        let data_dir = tempfile::TempDir::new().expect("tempdir");
+        let proc = Self::spawn_standalone(data_dir, Some(config_file(yaml)), Starts::Once).await;
+        proc.wait_for_leader(Duration::from_secs(15)).await;
+        proc
     }
 
     async fn start_configured(config: Option<tempfile::NamedTempFile>) -> Self {
         let data_dir = tempfile::TempDir::new().expect("tempdir");
-        let proc = Self::spawn_standalone(data_dir, config).await;
+        let proc = Self::spawn_standalone(data_dir, config, Starts::OnFreshPorts).await;
         // A standalone server serves before it has elected itself; every
         // caller of `start` expects a node that takes writes.
         proc.wait_for_leader(Duration::from_secs(15)).await;
@@ -113,15 +120,17 @@ impl CoordinodeProcess {
     async fn spawn_standalone(
         data_dir: tempfile::TempDir,
         config: Option<tempfile::NamedTempFile>,
+        starts: Starts,
     ) -> Self {
         let path = config.as_ref().map(|f| f.path().to_path_buf());
-        let mut proc = Self::spawn_on_free_port(data_dir, |port, ops_port, rest_port, data| {
-            (
-                standalone_launch(port, ops_port, rest_port, data, path.as_deref()),
-                None,
-            )
-        })
-        .await;
+        let mut proc =
+            Self::spawn_on_free_port(data_dir, starts, |port, ops_port, rest_port, data| {
+                (
+                    standalone_launch(port, ops_port, rest_port, data, path.as_deref()),
+                    None,
+                )
+            })
+            .await;
         proc.config = config;
         proc
     }
@@ -133,16 +142,23 @@ impl CoordinodeProcess {
     /// anything outside the test allocator still can, and the server then
     /// exits at its bind. Retrying on another port turns that into a restart
     /// instead of a timeout or a test that talks to someone else's server.
+    /// [`Starts::Once`] does without: an exit alone does not say the store
+    /// was not opened yet.
     async fn spawn_on_free_port(
         data_dir: tempfile::TempDir,
+        starts: Starts,
         launch: impl Fn(u16, u16, u16, PathBuf) -> (Launch, Option<tempfile::TempDir>),
     ) -> Self {
-        const ATTEMPTS: u32 = 5;
+        let attempts = match starts {
+            Starts::OnFreshPorts => 5,
+            Starts::Once => 1,
+        };
         let mut last_exit = None;
-        for _ in 0..ATTEMPTS {
+        for _ in 0..attempts {
             let (port, ops_port, rest_port) = (free_port(), free_port(), free_port());
-            let (launch, identity) =
+            let (mut launch, identity) =
                 launch(port, ops_port, rest_port, data_dir.path().to_path_buf());
+            launch.starts = starts;
             let mut proc = Self {
                 child: launch.spawn(),
                 port,
@@ -164,7 +180,7 @@ impl CoordinodeProcess {
                 Err(status) => last_exit = Some((port, status)),
             }
         }
-        panic!("coordinode exited during startup on {ATTEMPTS} ports; last: {last_exit:?}");
+        panic!("coordinode exited during startup on {attempts} ports; last: {last_exit:?}");
     }
 
     /// Spawn a cluster member: `serve --node-id N --addr [::1]:port
@@ -555,6 +571,14 @@ impl CoordinodeProcess {
         })
     }
 
+    /// The directory the process keeps its data in.
+    pub fn data_dir(&self) -> &std::path::Path {
+        self.data_dir
+            .as_ref()
+            .expect("data_dir missing: the process was already restarted")
+            .path()
+    }
+
     /// Crash the running process with SIGKILL then re-spawn against the same
     /// data directory.
     ///
@@ -564,9 +588,14 @@ impl CoordinodeProcess {
     ///
     /// The server must be able to restart cleanly from the on-disk state even
     /// after SIGKILL — this is what crash-recovery tests verify.
+    ///
+    /// # Panics
+    ///
+    /// The process had ended by itself, or ended by anything but this kill:
+    /// what it left on disk is then not a crash's.
     pub async fn restart_unclean(mut self) -> Self {
         // SIGKILL: immediate termination, no cleanup, no Drop.
-        reap(&mut self.child).await;
+        kill_running(&mut self.child).await;
 
         // Take the TempDir out before self is dropped.
         let data_dir = self
@@ -575,7 +604,7 @@ impl CoordinodeProcess {
             .expect("data_dir missing — restart called twice?");
 
         // `self` drops at the end of this call: child already waited, data_dir is None.
-        let proc = Self::spawn_standalone(data_dir, self.config.take()).await;
+        let proc = Self::spawn_standalone(data_dir, self.config.take(), self.launch.starts).await;
         // After SIGKILL the Raft node must re-elect itself as leader.
         // wait_for_leader retries PRIMARY reads until election completes.
         proc.wait_for_leader(Duration::from_secs(10)).await;
@@ -614,7 +643,7 @@ impl CoordinodeProcess {
 
         // A NEW port: the old one may still be in TIME_WAIT. `self` drops at
         // the end of this call: child is already killed, data_dir is None.
-        Self::spawn_standalone(data_dir, self.config.take()).await
+        Self::spawn_standalone(data_dir, self.config.take(), self.launch.starts).await
     }
 
     /// Stop the process and bring the SAME data directory back up as a cluster
@@ -678,24 +707,26 @@ impl CoordinodeProcess {
             None
         };
         let settings = settings.to_owned();
-        let mut proc = Self::spawn_on_free_port(data_dir, |port, ops_port, rest_port, data| {
-            let (launch, identity) = member_launch(
-                Member {
-                    node_id,
-                    port,
-                    peer_ports,
-                    deployment: deployment.as_deref(),
-                    settings: &settings,
-                    valid_until: None,
-                },
-                ops_port,
-                rest_port,
-                data,
-                &env,
-            );
-            (launch, Some(identity))
-        })
-        .await;
+        let starts = self.launch.starts;
+        let mut proc =
+            Self::spawn_on_free_port(data_dir, starts, |port, ops_port, rest_port, data| {
+                let (launch, identity) = member_launch(
+                    Member {
+                        node_id,
+                        port,
+                        peer_ports,
+                        deployment: deployment.as_deref(),
+                        settings: &settings,
+                        valid_until: None,
+                    },
+                    ops_port,
+                    rest_port,
+                    data,
+                    &env,
+                );
+                (launch, Some(identity))
+            })
+            .await;
         proc.env = env;
         proc.deployment = deployment;
         proc.member_settings = settings;
@@ -1163,6 +1194,35 @@ impl CoordinodeProcess {
     /// the stop's grace and has to be killed: only a clean exit on request is
     /// a stop.
     pub async fn stop(mut self) {
+        self.stop_cleanly().await;
+    }
+
+    /// [`stop`](Self::stop), then start again over the same data directory
+    /// and wait until it leads: [`restart`](Self::restart) for a scenario
+    /// whose point is what a clean stop leaves.
+    ///
+    /// # Panics
+    ///
+    /// As [`stop`](Self::stop): a server that had to be killed is no clean
+    /// stop.
+    pub async fn restart_after_clean_stop(mut self) -> Self {
+        self.stop_cleanly().await;
+        let data_dir = self
+            .data_dir
+            .take()
+            .expect("data_dir missing: the process was already restarted");
+        let proc = Self::spawn_standalone(data_dir, self.config.take(), self.launch.starts).await;
+        proc.wait_for_leader(Duration::from_secs(15)).await;
+        proc
+    }
+
+    /// Give the server `yaml` as the `--config` file of its next starts; the
+    /// running one keeps what it was started with.
+    pub fn reconfigure(&mut self, yaml: &str) {
+        self.config = Some(config_file(yaml));
+    }
+
+    async fn stop_cleanly(&mut self) {
         if let Ok(Some(status)) = self.child.try_wait() {
             panic!(
                 "coordinode on port {} had exited before it was asked to stop: {status}",
@@ -1469,6 +1529,24 @@ fn force_reap(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// Kill `child`, which must be running, and check the kill is what ended it.
+async fn kill_running(child: &mut Child) {
+    if let Some(status) = child.try_wait().expect("probe the process") {
+        panic!("the process had ended before its kill: {status}");
+    }
+    child.kill().expect("kill the process");
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("reap the process") {
+            break status;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    };
+    assert!(
+        coordinode_test_fixtures::ended_by_kill(status),
+        "the process ended by itself, not by its kill: {status}"
+    );
+}
+
 /// [`force_reap`] for an async caller: the killed child's exit is polled, so
 /// the wait never blocks the runtime the test's own connections run on.
 async fn reap(child: &mut Child) {
@@ -1677,6 +1755,27 @@ struct Launch {
     program: PathBuf,
     args: Vec<std::ffi::OsString>,
     env: Vec<(String, String)>,
+    starts: Starts,
+}
+
+/// What a standalone server that exits before it is ready means to its test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Starts {
+    /// Its port was taken: it is started again on another one.
+    OnFreshPorts,
+    /// The test's failure ([`CoordinodeProcess::start_for_kills`]).
+    Once,
+}
+
+/// A `--config` file of `yaml`.
+fn config_file(yaml: &str) -> tempfile::NamedTempFile {
+    use std::io::Write as _;
+    let mut file = tempfile::Builder::new()
+        .suffix(".conf")
+        .tempfile()
+        .expect("config tempfile");
+    file.write_all(yaml.as_bytes()).expect("write the config");
+    file
 }
 
 impl Launch {
@@ -1690,6 +1789,7 @@ impl Launch {
                 "RUST_LOG".to_string(),
                 std::env::var("RUST_LOG").unwrap_or_else(|_| "error".into()),
             )],
+            starts: Starts::OnFreshPorts,
         }
     }
 
@@ -1699,7 +1799,8 @@ impl Launch {
         self.env.push((key.to_string(), value.to_string()));
     }
 
-    /// The command, in a process group of its own.
+    /// The command, in a process group of its own unless it is of a campaign
+    /// of kills ([`CoordinodeProcess::start_for_kills`]).
     ///
     /// The group keeps a Ctrl-C / SIGINT delivered to the test runner's group
     /// from reaching the server mid-flush; the harness owns the child's
@@ -1711,7 +1812,11 @@ impl Launch {
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.args)
             .envs(self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-        own_process_group(&mut cmd);
+        // On Windows a stop is an event sent to the child's group, so it
+        // needs one either way.
+        if cfg!(windows) || self.starts == Starts::OnFreshPorts {
+            own_process_group(&mut cmd);
+        }
         cmd
     }
 

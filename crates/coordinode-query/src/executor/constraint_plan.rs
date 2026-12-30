@@ -124,9 +124,8 @@ pub fn plan_constraint(
         &request.properties,
         schema,
     )?;
-    // The rows of a COLUMNAR table are written outside the transaction a
-    // schema revision binds, so nothing could hold them to the constraint
-    // while it is enabled.
+    // Constraints are held to by node records and index entries: the rows of
+    // a COLUMNAR table are neither, so no check would see them.
     if schema.is_some_and(LabelSchema::is_columnar) {
         return Err(ExecutionError::CatalogRefused(format!(
             "constraints on the COLUMNAR table '{label}' are not supported"

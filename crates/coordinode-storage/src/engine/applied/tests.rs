@@ -339,7 +339,7 @@ fn a_skipped_partition_reports_nothing() {
 
     engine
         .apply_raft_proposal(&unit([put(PartitionId::Node, b"a")]), 5, 1, 0, |tree| {
-            tree.part == Partition::Node
+            tree.partition() == Some(Partition::Node)
         })
         .expect("apply");
 

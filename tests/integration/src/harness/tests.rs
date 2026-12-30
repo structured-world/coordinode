@@ -132,8 +132,11 @@ async fn a_server_that_exits_during_startup_is_restarted_on_another_port() {
     let first_port = std::sync::atomic::AtomicU32::new(0);
     let config = super::stand_config(super::StandAccess::Trusted);
 
-    let proc =
-        CoordinodeProcess::spawn_on_free_port(data_dir, |port, ops_port, rest_port, data| {
+    let starts = super::Starts::OnFreshPorts;
+    let proc = CoordinodeProcess::spawn_on_free_port(
+        data_dir,
+        starts,
+        |port, ops_port, rest_port, data| {
             if attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
                 first_port.store(u32::from(port), std::sync::atomic::Ordering::Relaxed);
                 // A start that fails before binding: an unknown mode.
@@ -148,8 +151,9 @@ async fn a_server_that_exits_during_startup_is_restarted_on_another_port() {
                 standalone_launch(port, ops_port, rest_port, data, Some(config.path())),
                 None,
             )
-        })
-        .await;
+        },
+    )
+    .await;
 
     assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 2);
     assert_ne!(
@@ -173,6 +177,30 @@ async fn a_server_that_exits_during_startup_is_restarted_on_another_port() {
         .expect("the returned server answers");
     drop(client);
     proc.stop().await;
+}
+
+/// In a campaign of kills a server that exits before it is ready fails the
+/// test at once: a second start could pass over what the first did to the
+/// store.
+#[tokio::test]
+#[should_panic(expected = "exited during startup on 1 ports")]
+async fn a_server_of_a_kill_campaign_is_started_once() {
+    let data_dir = tempfile::TempDir::new().expect("tempdir");
+    let attempts = std::sync::atomic::AtomicU32::new(0);
+    CoordinodeProcess::spawn_on_free_port(data_dir, super::Starts::Once, |_, _, _, _| {
+        assert_eq!(
+            attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            0,
+            "started a second time"
+        );
+        let failing = Launch::new(
+            ["serve", "--mode", "no-such-mode", "--ops-addr", "[::1]:0"]
+                .map(Into::into)
+                .to_vec(),
+        );
+        (failing, None)
+    })
+    .await;
 }
 
 /// A server asked to stop exits by itself, cleanly; one that died during the

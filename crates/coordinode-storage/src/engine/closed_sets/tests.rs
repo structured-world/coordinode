@@ -141,6 +141,37 @@ fn a_record_of_open_tables_ends_at_the_bound_and_speaks_for_no_tree() {
     assert!(!record.kept_by_table("t", &trees.holding(Some(4), &[7]), 20));
 }
 
+/// A build that opens no columnar table keeps what is recorded of one, bytes
+/// for bytes, over a purge and over a close, and records nothing where there
+/// was no table.
+#[cfg(not(feature = "columnar"))]
+#[test]
+fn what_is_recorded_of_a_table_outlives_a_build_that_opens_none() {
+    let trees = Trees::new();
+    let mut recorded = record_of(&trees.holding(Some(5), &[7]));
+    let table = Held {
+        base: 3,
+        marks: vec![4, 9],
+    };
+    recorded.tables.push(("t@1".to_owned(), table));
+    let reread = |held: &HeldSet| HeldSet::decode(&held.encode().expect("encode")).expect("decode");
+
+    let purged = reread(&recorded).tables_alone().expect("encode");
+    let purged = HeldSet::decode(&purged.expect("a table is recorded")).expect("decode");
+    assert!(!purged.speaks_for_trees());
+    assert_eq!(purged.tables, recorded.tables);
+
+    let later = trees.holding(Some(12), &[]);
+    let mut closed = record_of(&later);
+    closed.keep_tables_of(purged);
+    let closed = reread(&closed);
+    assert_eq!(closed.tables, recorded.tables);
+    assert_eq!(closed.trees, record_of(&later).trees);
+
+    let without = record_of(&later).tables_alone().expect("encode");
+    assert_eq!(without, None);
+}
+
 #[test]
 fn a_key_names_its_namespace_and_no_other_key_does() {
     assert_eq!(namespace_of(&key(NAMESPACE)), Some(NAMESPACE));

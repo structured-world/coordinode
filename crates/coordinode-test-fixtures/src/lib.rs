@@ -70,7 +70,7 @@ pub mod silent_peer;
 pub mod web_pki;
 
 pub use client::{tls_client_channel, verified_tls_channel};
-pub use kill::{CHILD_KILL_SIGNAL, die_killed};
+pub use kill::{CHILD_KILL_SIGNAL, die_killed, ended_by_kill};
 pub use pki::{TestPki, serve_member_listener, serve_member_port, serve_peers_until};
 pub use silent_peer::SilentPeer;
 

@@ -53,9 +53,44 @@ fn journal_less(dir: &Path) -> Arc<Database> {
 }
 
 /// Run `query` on `db` from any thread.
-fn run(db: &Database, query: &str) -> Result<(), coordinode_embed::DatabaseError> {
+pub(super) fn run(db: &Database, query: &str) -> Result<(), coordinode_embed::DatabaseError> {
     db.execute_cypher_shared(query, None, None, None, None)
         .map(drop)
+}
+
+/// The ids of the trees tables of the name `table`, any declaration of it,
+/// have on the disk of the store at `dir`.
+pub(super) fn trees_of(dir: &Path, table: &str) -> Vec<String> {
+    use coordinode_storage::engine::scope::{STORE_NAMESPACE, Scope};
+
+    let trees = dir
+        .join(Scope::Namespace(STORE_NAMESPACE).dir())
+        .join("tables");
+    let entries = match std::fs::read_dir(&trees) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => panic!("list {trees:?}: {e}"),
+    };
+    let mut ids: Vec<String> = entries
+        .map(|entry| entry.expect("entry").file_name())
+        .map(|name| name.into_string().expect("a tree's id"))
+        .filter(|id| coordinode_storage::columnar::table_of_tree(id) == table)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// How many rows the tree of `table`, as the catalog declares it now, holds.
+fn rows_in_tree(db: &Database, table: &str) -> usize {
+    let id = db.engine().table_tree_id(table).expect("the tree's id");
+    assert!(
+        db.engine().columnar_table_tree(&id).is_some(),
+        "{table} has its tree {id}"
+    );
+    db.engine()
+        .columnar_scan(&id, u64::MAX)
+        .expect("scan")
+        .len()
 }
 
 /// The tables the catalog of the database at `dir` declares and the table
@@ -66,8 +101,8 @@ fn open_consistent(dir: &Path, table: &str) -> usize {
 }
 
 /// The ids of the rows of `table`, with the check of [`open_consistent`].
-fn rows_held(dir: &Path, table: &str) -> Vec<i64> {
-    let mut db = Database::open(dir).expect("the backup opens");
+pub(super) fn rows_held(dir: &Path, table: &str) -> Vec<i64> {
+    let mut db = Database::open(dir).expect("the store opens");
     let declared = db
         .label_schemas()
         .expect("catalog")
@@ -77,7 +112,7 @@ fn rows_held(dir: &Path, table: &str) -> Vec<i64> {
     let tree = db.engine().columnar_table_tree(&id).is_some();
     assert_eq!(
         declared, tree,
-        "the backup holds {table} declared {declared}, its tree {tree}"
+        "the store holds {table} declared {declared}, its tree {tree}"
     );
     if !declared {
         return Vec::new();
@@ -146,9 +181,9 @@ fn a_backup_waits_for_a_drop_between_its_tree_and_its_catalog() {
     open_consistent(&target, "Trade");
 }
 
-/// A backup taken while a statement writing several rows of a table is
-/// between them waits for the statement: it holds all of its rows or none.
-/// Before, it held the rows written so far.
+/// A backup taken while the commit of a statement writing several rows of a
+/// table is applying them waits for it: it holds all of its rows or none.
+/// Bug prevented: it held the rows written so far.
 #[test]
 fn a_backup_holds_a_statement_writing_rows_whole() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -186,12 +221,12 @@ fn a_backup_holds_a_statement_writing_rows_whole() {
     );
 }
 
-/// A statement that starts writing a table's rows after a backup pinned its
-/// trees is not in the backup, though its first row reached the journal
-/// before the backup copied the journal: the journal copy ends where the
-/// trees were taken. Every row the backup holds also answers by its key.
-/// Before, the copy of the journal ran on past the pins and replayed the
-/// statement's first row alone.
+/// A statement that commits rows of a table after a backup pinned its trees
+/// is not in the backup, though its entry reached the journal before the
+/// backup copied the journal: the journal copy ends where the trees were
+/// taken. Every row the backup holds also answers by its key. Bug prevented:
+/// the copy of the journal ran on past the pins and replayed some of the
+/// statement's rows.
 #[test]
 fn a_backup_journal_ends_at_its_pins() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -209,7 +244,7 @@ fn a_backup_journal_ends_at_its_pins() {
     let (finished, backup_done) = mpsc::channel::<()>();
     db.engine().set_trees_pinned_hook(Some(Box::new(move || {
         let _told = pinned.send(()).is_ok();
-        // The statement's first row lands before the backup goes on.
+        // The statement's rows land before the backup goes on.
         let _landed = first_landed.recv_timeout(PAUSE).is_ok();
     })));
     let mut first = true;
@@ -278,14 +313,7 @@ fn a_rolled_back_drop_keeps_the_table_and_its_rows() {
     run(&db, "CREATE (:Trade {id: 2, qty: 20})").expect("a row after the rollback");
     drop(db);
     let db = journal_less(dir.path());
-    assert_eq!(
-        db.engine()
-            .columnar_scan("Trade", u64::MAX)
-            .expect("scan")
-            .len(),
-        2,
-        "both rows after a reopen"
-    );
+    assert_eq!(rows_in_tree(&db, "Trade"), 2, "both rows after a reopen");
 }
 
 /// A store whose catalog declares a table that has no tree is not backed up:
@@ -302,8 +330,9 @@ fn a_backup_of_a_table_without_its_tree_is_refused() {
         "CREATE TABLE Trade (id BIGINT PRIMARY KEY, qty INT) STORAGE COLUMNAR",
     )
     .expect("create");
+    let tree = db.engine().table_tree_id("Trade").expect("the tree's id");
     db.engine()
-        .drop_columnar_table("Trade")
+        .drop_columnar_table(&tree)
         .expect("lose the tree");
 
     let refused = db
@@ -314,7 +343,7 @@ fn a_backup_of_a_table_without_its_tree_is_refused() {
             refused.storage_cause(),
             Some(StorageError::CatalogMismatch { namespace, declared_only, trees_only })
                 if *namespace == db.engine().namespace()
-                    && declared_only == &["Trade".to_owned()]
+                    && declared_only.as_slice() == std::slice::from_ref(&tree)
                     && trees_only.is_empty()
         ),
         "refused naming the namespace and its table declared without a tree: {refused:?}"
@@ -349,26 +378,25 @@ fn a_rolled_back_creation_leaves_no_tree() {
         db.execute_in_transaction(txn, statement, None)
             .expect(statement);
     }
+    assert_eq!(trees_of(dir.path(), "Trade").len(), 1, "made for it");
     db.rollback_transaction(txn).expect("rollback");
-    assert!(db.engine().columnar_table_tree("Trade").is_none());
+    assert!(trees_of(dir.path(), "Trade").is_empty());
 
     let txn = db.begin_transaction().expect("begin");
     for statement in [CREATE, "DROP TABLE Trade"] {
         db.execute_in_transaction(txn, statement, None)
             .expect(statement);
     }
-    assert!(db.engine().columnar_table_tree("Trade").is_none());
+    assert!(trees_of(dir.path(), "Trade").is_empty());
     db.commit_transaction(txn).expect("commit");
 
     let target = backups.path().join("b");
     db.physical_backup(&target).expect("backup");
     assert_eq!(open_consistent(&target, "Trade"), 0);
     run(&db, CREATE).expect("the name is free");
-    assert!(
-        db.engine()
-            .columnar_scan("Trade", u64::MAX)
-            .expect("scan")
-            .is_empty(),
+    assert_eq!(
+        rows_in_tree(&db, "Trade"),
+        0,
         "no row of the table rolled back"
     );
 }
@@ -399,14 +427,7 @@ fn a_table_being_created_is_no_one_elses() {
     // The statement's failure ended the transaction; nothing to roll back.
     let _ended = db.rollback_transaction(second).is_ok();
     db.commit_transaction(first).expect("commit");
-    assert_eq!(
-        db.engine()
-            .columnar_scan("Trade", u64::MAX)
-            .expect("scan")
-            .len(),
-        1,
-        "the first keeps its row"
-    );
+    assert_eq!(rows_in_tree(&db, "Trade"), 1, "the first keeps its row");
 }
 
 /// The ids `rows` name, sorted.
@@ -640,16 +661,16 @@ fn a_tree_left_after_a_committed_drop_is_removed_at_the_next_open() {
                     journal_less(dir.path())
                 }
             };
-            let tree = dir
-                .path()
-                .join(Scope::Namespace(STORE_NAMESPACE).dir())
-                .join("tables")
-                .join("Trade");
             let kept = copies.path().join("Trade");
 
             let db = open();
             run(&db, CREATE).expect("create");
             run(&db, "CREATE (:Trade {id: 1, qty: 10})").expect("row");
+            let tree = dir
+                .path()
+                .join(Scope::Namespace(STORE_NAMESPACE).dir())
+                .join("tables")
+                .join(db.engine().table_tree_id("Trade").expect("the tree's id"));
             drop(db);
             copy_files(&tree, &kept);
             let db = open();
@@ -691,7 +712,8 @@ fn a_committed_drop_takes_what_an_earlier_replacement_left() {
     const OTHERS: &str = "Trades@4000000000";
     let dir = tempfile::tempdir().expect("tempdir");
     let db = journal_less(dir.path());
-    let held = |id| db.engine().columnar_table_tree(id).is_some();
+    let held = |id: &str| db.engine().columnar_table_tree(id).is_some();
+    let tree_of = |table| db.engine().table_tree_id(table).expect("the tree's id");
     let create =
         |name| format!("CREATE TABLE {name} (id BIGINT PRIMARY KEY, qty INT) STORAGE COLUMNAR");
     run(&db, &create("Trade")).expect("create");
@@ -699,20 +721,22 @@ fn a_committed_drop_takes_what_an_earlier_replacement_left() {
     for id in [LEFT, OTHERS] {
         db.engine().create_columnar_table(id).expect("tree");
     }
+    let (trade, trades) = (tree_of("Trade"), tree_of("Trades"));
+    let (trade, trades) = (trade.as_str(), trades.as_str());
 
     let txn = db.begin_transaction().expect("begin");
     db.execute_in_transaction(txn, "DROP TABLE Trade", None)
         .expect("drop");
     db.rollback_transaction(txn).expect("rollback");
-    assert_eq!(["Trade", LEFT, OTHERS].map(held), [true; 3], "rolled back");
+    assert_eq!([trade, LEFT, OTHERS].map(held), [true; 3], "rolled back");
 
     run(&db, "DROP TABLE Trade").expect("drop");
-    assert_eq!(["Trade", LEFT].map(held), [false; 2], "committed");
-    assert_eq!(["Trades", OTHERS].map(held), [true; 2], "another table");
+    assert_eq!([trade, LEFT].map(held), [false; 2], "committed");
+    assert_eq!([trades, OTHERS].map(held), [true; 2], "another table");
 }
 
 /// Copy the files under `from` to `to`.
-fn copy_files(from: &Path, to: &Path) {
+pub(super) fn copy_files(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).expect("directory");
     for entry in std::fs::read_dir(from).expect("list") {
         let entry = entry.expect("entry");
@@ -765,11 +789,11 @@ fn a_transaction_never_writes_into_a_table_created_after_it_read() {
     // The statement's failure ended the transaction; nothing to roll back.
     let _ended = db.rollback_transaction(old).is_ok();
 
-    let rows = db
-        .engine()
-        .columnar_scan("Trade", u64::MAX)
-        .expect("scan the new table");
-    assert_eq!(rows.len(), 1, "the new table holds its own row only");
+    assert_eq!(
+        rows_in_tree(&db, "Trade"),
+        1,
+        "the new table holds its own row only"
+    );
     let target = backups.path().join("b");
     db.physical_backup(&target).expect("backup");
     drop(db);
@@ -849,11 +873,15 @@ fn a_transaction_writes_only_into_the_tree_its_creation_got() {
     paused
         .recv_timeout(Duration::from_secs(30))
         .expect("the creation got its tree");
+    let trees = trees_of(dir.path(), "Trade");
+    let [tree] = trees.as_slice() else {
+        panic!("one tree: {trees:?}");
+    };
     db.engine()
-        .drop_columnar_table("Trade")
+        .drop_columnar_table(tree)
         .expect("drop the tree");
     db.engine()
-        .create_columnar_table("Trade")
+        .create_columnar_table(tree)
         .expect("make the tree again");
     go.send(()).expect("resume the creation");
     creator
@@ -873,7 +901,7 @@ fn a_transaction_writes_only_into_the_tree_its_creation_got() {
     );
     assert!(
         db.engine()
-            .columnar_scan("Trade", u64::MAX)
+            .columnar_scan(tree, u64::MAX)
             .expect("scan")
             .is_empty(),
         "the new tree holds none of the transaction's rows"

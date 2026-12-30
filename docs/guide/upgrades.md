@@ -46,7 +46,11 @@ less, and updating a second one leaves neither side a majority: writes stop.
 2. **Back up** the stopped store of the member that led, with the release the
    group ran: `coordinode backup --format json --output FILE`, once per
    namespace (`--namespace NS`). A logical backup holds the data as it stands:
-   neither the history `AS OF` reads nor the contents of blobs are in it.
+   neither the history `AS OF` reads nor the contents of blobs are in it, and
+   neither are the rows of `STORAGE COLUMNAR` tables, which the backup leaves
+   out without an error: see
+   [Columnar tables of an earlier release](#columnar-tables-of-an-earlier-release)
+   before moving a group that has such tables.
 3. **Restore** every backup into one empty directory with the new release
    (`coordinode restore --format json --input FILE`, with the same
    `--namespace NS`), and start the first member on it. It forms the new group
@@ -154,14 +158,15 @@ first open records its layout as described above.
 
 When some type declares `IMPLIES`, the directory is refused, with an error
 naming the type, the label it implies and where the definition was found.
-Nothing in it is changed, and the release that wrote it still opens it. The
-retained log counts like the trees: a definition in it refuses the directory
+Nothing in it is changed. The retained log counts like the trees: a definition in it refuses the directory
 even when the type was dropped since. A snapshot or image of such a store is
 refused before the member or restore target it was meant for changes. To
 move the data, take a logical backup with the release that wrote the
 directory and restore it into a new one with this release: the restore writes
-the records along with the definitions. No conversion runs on the directory
-itself.
+the records along with the definitions. A logical backup does not hold the
+rows of `STORAGE COLUMNAR` tables: see
+[Columnar tables of an earlier release](#columnar-tables-of-an-earlier-release).
+No conversion runs on the directory itself.
 
 `coordinode-migrate`, built from the same source tree, checks the stores of a
 data directory offline, with the server stopped:
@@ -196,6 +201,32 @@ nothing. A member that cannot prove a definition's version while the leader
 can takes the leader's copy of the catalog and keeps the leader's version.
 Until then writers of that index are admitted against the definition as it
 stands, and catalog changes (`DROP`, `ALTER`, new indexes) work as usual.
+
+## Columnar tables of an earlier release
+
+This release keeps each `STORAGE COLUMNAR` table in files named after the
+table and its declaration, so that a table dropped and created again never
+answers with the rows of the one before it. Releases up to 0.21 named the
+files after the table alone. From such files nothing tells which declaration
+of the table their rows belong to, so this release does not serve them.
+
+| What the store of 0.20 or 0.21 holds | This release |
+|---|---|
+| No `STORAGE COLUMNAR` table | is not concerned by this section |
+| A table that never took a row, and a journal that shows it by holding everything since the store was created | opens it, with the table empty |
+| Any other table, whatever the journal holds: its entries name the table alone too | refuses the store, naming the table |
+| A group member's store with files of a table | refuses the store, naming the table |
+| A group member's store that has none for a table, which never took a row there | opens it; reading or writing that table is refused until it is dropped and created again |
+| A snapshot backup with a table | does not install it: the restore ends with an error naming the table, and what it left in the target is not to be used |
+
+A refused store is not changed. Keep its directory, and work on a copy.
+A logical backup (`json`, `cypher`, `binary`) does not hold the table's rows.
+Where the release that wrote the store opens the copy, their column values can
+be read there with a query
+(`MATCH (t:Trade) RETURN t.id, t.qty`) and inserted into a table created in the
+new store. That copies the values only: every row gets a new node id, and the
+relationships of the old rows are not carried over. Where the ids or the
+relationships matter, keep the store on the release that wrote it.
 
 ## A journal that no longer holds every entry
 
@@ -237,12 +268,18 @@ Being refused changes nothing in the journals or the `ENGINE_FORMAT` file. To
 move the data:
 
 1. **Keep the refused directory** as it is, and work on a copy of it.
-2. **Take a logical backup from the copy** with the last release that ran on
-   the directory, provided it still opens the copy:
+2. **Restore from a source known to hold every write**, if there is one, into
+   an empty directory: a backup of the whole store, or, for a member of a
+   group, the group's healthy members.
+3. **Without one, take a logical backup from the copy** with the last release
+   that ran on the directory, provided it still opens the copy:
    `coordinode backup --format json --output FILE`, once per namespace
-   (`--namespace NS`).
-3. **Restore** every backup into an empty directory with this release and
-   check the data before the old directory goes.
+   (`--namespace NS`). It holds what the copy still has, which may be less
+   than was written, and no row of a `STORAGE COLUMNAR` table: their column
+   values have to be read from the copy with a query. Restore every backup
+   into an empty directory with this release.
+4. **Compare the data** with what the application expects before the old
+   directory goes.
 
 Do not start an older release on a directory a newer one has already written
 to. When no release opens the copy, do not remove the journal to get past the
@@ -280,11 +317,9 @@ nor the log, nor the member's vote and other records of its own.
 
 - **The group has other healthy members:** remove this one and add it back from
   an empty directory. Keep the refused directory until it has caught up.
-- **It has none:** work on a copy, as described above: a logical backup with the
-  last release that ran on the directory, if that release opens the copy. It
-  does not check for this loss, so the backup holds what the copy still has,
-  which may be less than was written. Compare it with what the application
-  expects before the old directory goes.
+- **It has none:** restore a backup of the whole store, or work on a copy, as
+  described above, with the last release that ran on the directory, if that
+  release opens the copy. It does not check for this loss.
 
 Do not start the release that wrote the directory on the directory itself to
 get past the error: it records the empty part as whole, and the loss can no

@@ -1,7 +1,9 @@
+use coordinode_core::schema::label_id::LabelId;
 use coordinode_core::txn::proposal::{Mutation, PartitionId};
 
-use super::{mutation_to_op, mutations_to_ops};
+use super::{mutation_to_op, mutations_to_ops, op_to_mutation};
 use crate::engine::partition::Partition;
+use crate::error::StorageError;
 use crate::oplog::entry::OplogOp;
 use crate::placement::partition_wire_tag;
 
@@ -100,6 +102,43 @@ fn batch_preserves_order_and_count() {
     assert_eq!(ops.len(), 2);
     assert!(matches!(ops[0], OplogOp::Insert { .. }));
     assert!(matches!(ops[1], OplogOp::Delete { .. }));
+}
+
+/// A row of a columnar table keeps the tree and the declaration it is of on
+/// its way into the journal and back, also in a unit that has to be read whole
+/// for its DERIVED work. One that names no declaration, or label 0, is no row
+/// of a unit and is refused.
+#[test]
+fn a_tables_row_keeps_its_declaration() {
+    let row = Mutation::TableRow {
+        tree: "Trade@7".into(),
+        label: LabelId::new(7).unwrap(),
+        key: b"k".to_vec(),
+        value: b"v".to_vec(),
+    };
+    let op = mutation_to_op(&row).unwrap();
+    assert!(
+        matches!(
+            &op,
+            OplogOp::ColumnarInsert { table_id, key, value, label: Some(7) }
+                if table_id == "Trade@7" && key == b"k" && value == b"v"
+        ),
+        "{op:?}"
+    );
+    assert_eq!(op_to_mutation(&op).unwrap(), row);
+
+    for label in [None, Some(0)] {
+        let bad = OplogOp::ColumnarInsert {
+            table_id: "Trade@7".into(),
+            key: b"k".to_vec(),
+            value: b"v".to_vec(),
+            label,
+        };
+        assert!(
+            matches!(op_to_mutation(&bad), Err(StorageError::Serialization(_))),
+            "{label:?}"
+        );
+    }
 }
 
 /// The journal records what a command decided, never the command: a replay

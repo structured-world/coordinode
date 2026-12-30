@@ -102,6 +102,10 @@ pub enum OplogOp {
         key: Vec<u8>,
         #[serde(with = "serde_bytes")]
         value: Vec<u8>,
+        /// The identity the row's table is declared under, when a transaction
+        /// wrote the row; a row written past one names none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<u32>,
     },
     /// Sealed entry maintenance of a DERIVED index: the MessagePack encoding
     /// of a [`DerivedIndexWork`](coordinode_core::txn::proposal::DerivedIndexWork).
@@ -222,6 +226,8 @@ pub enum OplogOpRef<'a> {
         key: &'a [u8],
         #[serde(borrow, with = "serde_bytes")]
         value: &'a [u8],
+        #[serde(default)]
+        label: Option<u32>,
     },
     Derive {
         #[serde(borrow, with = "serde_bytes")]
@@ -317,10 +323,12 @@ impl OplogOp {
                 table_id,
                 key,
                 value,
+                label,
             } => OplogOpRef::ColumnarInsert {
                 table_id,
                 key,
                 value,
+                label: *label,
             },
             Self::Derive { work } => OplogOpRef::Derive { work },
             Self::Unit { frame } => OplogOpRef::Unit { frame },

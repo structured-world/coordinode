@@ -942,8 +942,8 @@ shares the device; elsewhere they are copies. What the database holds in
 memory is written into the backup, not flushed into the database first, so
 a backup outside the endpoint directory grows nothing under it: a database
 at its hard limit, refusing writes, still writes its backup to another
-directory. A statement that writes `STORAGE COLUMNAR` rows, or creates or
-drops such a table, lands in steps no single commit gathers; a backup
+directory. A transaction that writes `STORAGE COLUMNAR` rows, or creates or
+drops such a table, works on trees a backup copies one by one; a backup
 waits for one under way, as for a repair rebuilding a table, and holds it
 whole (after ten seconds it is refused instead and can be taken again).
 A backup is refused when the catalog and the tables disagree, naming the
@@ -998,6 +998,14 @@ the journal after the checkpoint is gone, the checkpoint holds no copy of the
 table, or the table was dropped, re-created or altered after the checkpoint.
 The report is then not clean, and the data is restored from an off-device
 backup.
+
+A declared `STORAGE COLUMNAR` table whose files are gone is noticed by the
+open itself, also when the files of an earlier table of that name are still
+there. The open rebuilds the table from the journal alone when it still holds
+everything since the table's namespace was created (since the database was, for
+the default one), or from the latest checkpoint and the journal.
+Without either it refuses the database, naming the table, rather than open it
+with the table empty.
 
 The deployment's records (the `deployment` partition under `system/`) are
 settled before anything else the open reads, since they hold where every

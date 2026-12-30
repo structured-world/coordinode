@@ -381,6 +381,16 @@ impl TreeOpener {
                 metrics: self.table_metrics.of_namespace(namespace),
             },
         )?;
+        // Before anything collects history here. A store opened to be read
+        // is not written to, and serves no view of a group's log.
+        if !self.config.read_base {
+            for id in registry.table_ids() {
+                if let Some(tree) = registry.get(&id) {
+                    let repaired = repairs.iter().any(|repair| repair.table == id);
+                    crate::engine::coverage::complete_replaced(&tree, repaired)?;
+                }
+            }
+        }
         Ok((Arc::new(registry), repairs))
     }
 }

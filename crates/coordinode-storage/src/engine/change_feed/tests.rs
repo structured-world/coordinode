@@ -232,6 +232,59 @@ fn a_put_routes_by_its_record() {
     assert_eq!(routing.delivery(|l| l == label(4)), Delivery::None);
 }
 
+/// A row of a columnar table is the put of a node, routed and carried as one
+/// stored with the others, and it shifts no position a run is named by. Bug
+/// prevented: the rows of columnar tables were missing from the feed.
+#[test]
+fn a_tables_row_is_the_put_of_a_node() {
+    let row = |id: u64| Mutation::TableRow {
+        tree: "Trade@3".into(),
+        label: label(3),
+        key: key(id),
+        value: record(&[3]),
+    };
+    let unit = vec![
+        row(1),
+        Mutation::RemoveRange {
+            partition: PartitionId::Node,
+            start: key(5),
+            end: key(6),
+        },
+        row(2),
+        context(
+            vec![basis(1, &[]), basis(2, &[]), basis(5, &[4])],
+            Vec::new(),
+            vec![0],
+        ),
+    ];
+    let events = project_unit(&unit).expect("project");
+    let (first, removed, second) = (key(1), key(5), key(2));
+    let node = |key| Target::Node(Cow::Borrowed(key));
+    assert_eq!(
+        shape(&events),
+        vec![
+            (0, Action::Put, node(first.as_slice())),
+            (1, Action::Remove, node(removed.as_slice())),
+            (2, Action::Put, node(second.as_slice())),
+        ]
+    );
+    assert_eq!(events[0].payload, Some(record(&[3]).as_slice()));
+    assert_eq!(
+        deliveries_to(&unit, 3),
+        vec![
+            (Action::Put, Delivery::Enter),
+            (Action::Remove, Delivery::None),
+            (Action::Put, Delivery::Enter),
+        ]
+    );
+
+    // It is application data: without a context the unit is not passed over.
+    assert!(matches!(
+        project_unit(&[row(1)]),
+        Err(ProjectionError::Unsupported(_))
+    ));
+}
+
 /// A removed node routes by the labels it stored before the unit, which the
 /// context carries: the old row is not read, so the removal reaches its
 /// subscribers after the row is collected.

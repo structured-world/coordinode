@@ -130,6 +130,7 @@ default-filter = '''not (
       + test(=a_crash_never_reissues_a_live_node_id)
       + test(=a_unique_constraint_survives_a_crash)
       + test(=acknowledged_writes_survive_every_kind_of_stop)
+      + test(=a_server_killed_under_load_with_no_checkpoint_keeps_every_acknowledged_write)
     ))
   + (binary_id(coordinode-vector) & (
       test(=hnsw::tests::a_build_batch_on_a_wide_pool_leaves_no_node_unreachable)
@@ -210,6 +211,16 @@ test-group = "heavy-proptest"
 [test-groups.heavy-proptest]
 max-threads = 4
 
+# The kill campaigns end at two minutes, checks included: one still running
+# then fails, and its process group is killed at once, the writer children
+# with it. The server campaign, whose server has a group of its own, gives up
+# earlier by itself and ends the server. Each runs alone, its time being its
+# own.
+[[profile.default.overrides]]
+filter = "test(=integration::kill_fuzz::a_writer_killed_at_random_moments_loses_nothing) + test(=integration::kill_fuzz::a_writer_killed_with_no_checkpoint_and_a_purged_journal_loses_nothing) + test(=a_server_killed_under_load_with_no_checkpoint_keeps_every_acknowledged_write)"
+threads-required = "num-test-threads"
+slow-timeout = { period = "60s", terminate-after = 2, grace-period = "0s" }
+
 # The multi-node cluster schemes, run explicitly:
 # `cargo nextest run -P cluster --workspace --all-features`.
 [profile.cluster]
@@ -245,6 +256,11 @@ path = "junit.xml"
 filter = "binary(raft_cluster) + binary(cluster) + binary(follower_reads) + binary(shutdown_without_quorum) + binary(derived_index) + binary(jepsen) + binary(standalone_growth) + binary(node_identity) + binary(cluster_vector_replication) + binary(restore_in_a_group) + binary(write_forwarding) + binary(session_answer_time) + binary(version_moves) + binary(disk_stall) + binary(hosted_groups) + binary(out_of_space) + binary(replicated) + binary(nearest_reads) + binary(client_access)"
 threads-required = 3
 test-group = "raft-cluster"
+
+[[profile.ci.overrides]]
+filter = "test(=integration::kill_fuzz::a_writer_killed_at_random_moments_loses_nothing) + test(=integration::kill_fuzz::a_writer_killed_with_no_checkpoint_and_a_purged_journal_loses_nothing) + test(=a_server_killed_under_load_with_no_checkpoint_keeps_every_acknowledged_write)"
+threads-required = "num-test-threads"
+slow-timeout = { period = "60s", terminate-after = 2, grace-period = "0s" }
 
 [[profile.ci.overrides]]
 filter = "test(/proptest_invariants/) + test(/coordinator_proptest/)"

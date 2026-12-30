@@ -208,6 +208,21 @@ pub enum Mutation {
     /// its first operation; a unit with none is the store's own work or a
     /// write of an explicitly trusted caller.
     Actor(crate::access::PrincipalId),
+    /// Write a row of a `STORAGE COLUMNAR` table at the proposal's commit_ts.
+    /// Such a table keeps its rows in a tree of its own, outside every
+    /// partition.
+    TableRow {
+        /// The id of the table's tree within its namespace, which the
+        /// table's creation gave it: a member cannot derive it from the name.
+        tree: String,
+        /// The identity the table is declared under. A table declared under
+        /// the same name later has another, and the row is not its.
+        label: crate::schema::label_id::LabelId,
+        /// The row's key.
+        key: Vec<u8>,
+        /// The serialized row.
+        value: Vec<u8>,
+    },
 }
 
 /// An acting principal that is not the unit's first operation, or a second
@@ -1021,12 +1036,16 @@ impl Mutation {
             Self::Effects(effects) => 1 + effects.size_estimate(),
             Self::Namespace(_) => 1 + 8,
             Self::Actor(principal) => 3 + principal.len(),
+            Self::TableRow {
+                tree, key, value, ..
+            } => 5 + tree.len() + key.len() + value.len(),
         }
     }
 
     /// Whether the operation acts on a namespace's data, and so must follow
     /// a [`Mutation::Namespace`] naming it: a row change or metadata command
-    /// of a namespace's partition, DERIVED index work and an effect context.
+    /// of a namespace's partition, a table's row, DERIVED index work and an
+    /// effect context.
     /// The deployment's own writes, operation commands and the marker itself
     /// need none.
     #[must_use]
@@ -1037,7 +1056,7 @@ impl Mutation {
             | Self::Merge { partition, .. }
             | Self::RemoveRange { partition, .. } => !partition.is_deployment(),
             Self::Command(command) => !command.partition().is_deployment(),
-            Self::Derive(_) | Self::Effects(_) => true,
+            Self::Derive(_) | Self::Effects(_) | Self::TableRow { .. } => true,
             Self::Operation(_) | Self::Namespace(_) | Self::Actor(_) => false,
         }
     }

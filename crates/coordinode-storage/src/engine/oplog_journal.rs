@@ -307,6 +307,7 @@ impl EmbeddedOplog {
                 table_id: table_id.to_owned(),
                 key: key.to_vec(),
                 value: value.to_vec(),
+                label: None,
             },
         ];
         self.append_ops(ops, commit_ts, Journal::Journal, bytes)

@@ -69,6 +69,64 @@ fn write_columnar_rows_succeeds_on_columnar_tree() {
     write_columnar_rows(&tree, &rows).unwrap();
 }
 
+/// A replacement carries its position and its record with the rows, an empty
+/// table's included, and takes the earlier rows away. The floor it left goes
+/// into the record later: once, whoever completes it, and never the floor a
+/// repair left, which is another one.
+/// Bug prevented: a process stopped between the rows and a separate write of
+/// both left a table that looked like it held only what its log covered.
+#[test]
+fn a_replacement_carries_its_position_and_its_record() {
+    use lsm_tree::AbstractTree as _;
+    let row = |key: &[u8], value: &[u8]| (key.to_vec(), value.to_vec());
+    for (rows, repaired) in [
+        (vec![row(b"k2", b"new")], false),
+        (Vec::new(), false),
+        (Vec::new(), true),
+    ] {
+        let (_dir, tree) = open_columnar_tree();
+        write_columnar_rows(
+            &tree,
+            &[ColumnarRow {
+                key: b"k1",
+                value: b"old",
+            }],
+        )
+        .unwrap();
+        coverage::complete_replaced(&tree, repaired).unwrap();
+        assert_eq!(coverage::replaced_floor(&tree).unwrap(), None, "no record");
+
+        replace_columnar_rows(&tree, &rows, Some((9, b"id-of-8"))).unwrap();
+        assert_eq!(
+            coverage::read_base(&tree, Domain::Raft).unwrap(),
+            Some((9, b"id-of-8".to_vec()))
+        );
+        assert!(
+            matches!(
+                coverage::replaced_floor(&tree),
+                Err(StorageError::Serialization(_))
+            ),
+            "the floor is not told before it is known"
+        );
+        let value = tree.get(b"k1", lsm_tree::SeqNo::MAX).unwrap();
+        assert!(value.is_none(), "the earlier rows are gone");
+        for (key, value) in &rows {
+            let held = tree.get(key, lsm_tree::SeqNo::MAX).unwrap();
+            assert_eq!(held.as_deref(), Some(value.as_slice()));
+        }
+
+        coverage::complete_replaced(&tree, repaired).unwrap();
+        let floor = if repaired { 0 } else { tree.retention_floor() };
+        assert_eq!(coverage::replaced_floor(&tree).unwrap(), Some(floor));
+        coverage::complete_replaced(&tree, !repaired).unwrap();
+        assert_eq!(
+            coverage::replaced_floor(&tree).unwrap(),
+            Some(floor),
+            "a complete record is left as it is"
+        );
+    }
+}
+
 fn new_registry(base: &std::path::Path) -> ColumnarTableRegistry {
     let fs: std::sync::Arc<dyn lsm_tree::fs::Fs> = std::sync::Arc::new(lsm_tree::fs::StdFs);
     let (registry, repairs) = ColumnarTableRegistry::open(
@@ -573,9 +631,10 @@ fn a_replacement_stands_beside_the_table_it_replaces() {
     let (old, winner) = (label(5).unwrap(), label(9).unwrap());
     let dir = tempfile::tempdir().unwrap();
     let reg = new_registry(dir.path());
-    create_for(&reg, "t", false, 1).unwrap();
-    reg.decide("t", 1);
-    let new = tree_id("t", winner, true);
+    let first = tree_id("t", old);
+    create_for(&reg, &first, false, 1).unwrap();
+    reg.decide(&first, 1);
+    let new = tree_id("t", winner);
     assert_eq!(table_of_tree(&new), "t");
     let replace = |tree: &str, declared: LabelId, stamp: u64| {
         reg.create_undecided(
@@ -593,17 +652,15 @@ fn a_replacement_stands_beside_the_table_it_replaces() {
     };
     write_columnar_rows(&reg.get(&new).unwrap(), &[row]).unwrap();
 
-    assert_eq!(reg.id_of("t", old), "t");
-    assert_eq!(reg.id_of("t", winner), new);
     // A third transaction replaces neither while the second is undecided.
-    let third = tree_id("t", label(10).unwrap(), true);
+    let third = tree_id("t", label(10).unwrap());
     assert!(matches!(
         replace(&third, old, 3),
         Err(StorageError::Conflict)
     ));
     let left = |reg: &ColumnarTableRegistry, declared| reg.left_over(|_| Ok(declared)).unwrap();
-    assert_eq!(left(&reg, Declared::Table(winner)), [("t".to_owned(), 1)]);
-    assert_eq!(left(&reg, Declared::NoTable), [("t".to_owned(), 1)]);
+    assert_eq!(left(&reg, Declared::Table(winner)), [(first.clone(), 1)]);
+    assert_eq!(left(&reg, Declared::NoTable), [(first.clone(), 1)]);
     assert!(
         left(&reg, Declared::Table(old)).is_empty(),
         "a tree a transaction holds is its own"
@@ -613,7 +670,7 @@ fn a_replacement_stands_beside_the_table_it_replaces() {
     // come: the third, which dropped the old table in its own view, comes in
     // between and then ends.
     reg.decide(&new, 2);
-    assert!(reg.get("t").is_some());
+    assert!(reg.get(&first).is_some());
     assert!(matches!(
         replace(&third, winner, 4),
         Err(StorageError::Conflict)
@@ -629,56 +686,51 @@ fn a_replacement_stands_beside_the_table_it_replaces() {
     assert_eq!(left(&reg, Declared::Table(old)), [(new.clone(), 0)]);
     assert_eq!(
         left(&reg, Declared::NoTable),
-        [(new.clone(), 0), ("t".to_owned(), 0)]
+        [(first.clone(), 0), (new.clone(), 0)]
     );
     assert!(left(&reg, Declared::Unbound).is_empty());
-    reg.drop_table("t").unwrap();
+    reg.drop_table(&first).unwrap();
     assert!(left(&reg, Declared::Table(winner)).is_empty());
-    assert_eq!(reg.id_of("t", winner), new);
-    assert!(
-        reg.get_declared("t", old).is_none(),
-        "a view of the old table does not reach the new one's tree"
-    );
 }
 
 /// The tree of a table named as another's tree id is never mistaken for it:
-/// `t` replaced under the identity 9 lives in `t@9`, the table `t@9` under
-/// the identity 12 in a tree of its own.
+/// `t` declared under the identity 9 lives in `t@9`, the table `t@9` under
+/// the identity 12 in a tree of its own, and the end of one leaves the other.
 #[test]
 fn a_table_named_as_a_tree_id_keeps_its_own_tree() {
     let of_t = LabelId::new(9).unwrap();
     let of_named = LabelId::new(12).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let reg = new_registry(dir.path());
-    let replaced = tree_id("t", of_t, true);
-    let named = tree_id("t@9", of_named, false);
-    for id in [&replaced, &named] {
+    let short = tree_id("t", of_t);
+    let named = tree_id("t@9", of_named);
+    for id in [&short, &named] {
         create_for(&reg, id, false, 1).unwrap();
+        reg.decide(id, 1);
     }
-    assert_eq!(replaced, "t@9");
-    assert_eq!(reg.id_of("t", of_t), replaced);
-    assert_eq!(reg.id_of("t@9", of_named), named);
+    assert_eq!(short, "t@9");
+    assert_eq!(reg.decided("t"), [(short.clone(), 1)]);
+    assert_eq!(reg.decided("t@9"), [(named.clone(), 1)]);
+    assert!(reg.undeclared_ids().is_empty());
     reg.drop_stamped(&named, 1).unwrap();
-    assert!(
-        reg.get_declared("t@9", of_named).is_none(),
-        "without its tree the table does not fall back to another's"
-    );
+    assert!(reg.decided("t@9").is_empty());
+    assert!(reg.get(&short).is_some());
 }
 
-/// A name that reads as an id with an identity is told apart from one: its
-/// tree always carries its own.
+/// Whatever its name holds, a table's tree id names the table and its
+/// declaration, and an id that is a bare name names none.
 #[test]
-fn a_name_that_reads_as_a_tree_id_is_qualified() {
+fn a_tree_id_names_its_table_and_its_declaration() {
     let label = LabelId::new(4).unwrap();
-    assert_eq!(tree_id("t", label, false), "t");
-    for name in ["t@9", "@9", "t@9@4294967295"] {
-        let id = tree_id(name, label, false);
-        assert_ne!(id, name);
+    for name in ["t", "t@9", "@9", "t@9@4294967295", "t@", "t@09", "a@b", ""] {
+        let id = tree_id(name, label);
+        assert_eq!(id, format!("{name}@4"));
         assert_eq!(table_of_tree(&id), name);
+        assert_eq!(undeclared_tree_id(&id), None);
     }
-    for plain in ["t@", "t@09", "t@0", "t@x", "t@4294967296", "a@b"] {
-        assert_eq!(tree_id(plain, label, false), plain);
+    for plain in ["t", "t@", "t@09", "t@0", "t@x", "t@4294967296", "a@b"] {
         assert_eq!(table_of_tree(plain), plain);
+        assert_eq!(undeclared_tree_id(plain), Some(plain));
     }
 }
 
@@ -704,6 +756,106 @@ fn a_table_being_created_is_kept_from_others() {
     ));
     reg.drop_stamped("t", 7).unwrap();
     assert_eq!(reg.stamp("t"), None);
+}
+
+/// A member of a group makes a table beside what earlier ones of the name
+/// left, which stays: its log may bring their entries again. The catalog has
+/// the last word on whether the name is free, and one creation at a time is
+/// undecided. Bug prevented: a creation removed the tree of a dropped table
+/// whose drop was not on disk yet.
+#[test]
+fn a_table_made_beside_another_leaves_it_and_follows_the_catalog() {
+    let label = |raw: u32| LabelId::new(raw).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let reg = new_registry(dir.path());
+    let beside = |id: u32, replaces: Option<u32>, declared: Option<u32>, stamp: u64| {
+        let old = replaces.map(|old| (tree_id("t", label(old)), label(old)));
+        reg.create_beside(
+            &tree_id("t", label(id)),
+            old.as_ref().map(|(tree, label)| (tree.as_str(), *label)),
+            || Ok(declared.map(label)),
+            || stamp,
+            |_| Ok(()),
+        )
+    };
+    let refused = |made: StorageResult<u64>| matches!(made, Err(StorageError::Conflict));
+
+    assert_eq!(beside(1, None, None, 10).unwrap(), 10);
+    assert!(refused(beside(2, None, None, 11)), "the first is undecided");
+    reg.decide(&tree_id("t", label(1)), 10);
+    assert!(refused(beside(2, None, Some(1), 12)), "the name is taken");
+
+    // Dropped, its tree left where it is.
+    assert_eq!(beside(2, None, None, 13).unwrap(), 13);
+    reg.decide(&tree_id("t", label(2)), 13);
+    assert!(refused(beside(3, Some(1), Some(2), 14)), "1 is replaced");
+    assert!(refused(beside(3, Some(9), Some(9), 15)), "9 has no tree");
+    assert_eq!(beside(3, Some(2), Some(2), 16).unwrap(), 16);
+    let trees = [1, 2, 3].map(|id| tree_id("t", label(id)));
+    assert_eq!(reg.table_ids(), trees, "no earlier tree is removed");
+}
+
+/// The tree an applied declaration needs is made once: applied again, the
+/// declaration finds the tree with its rows, under the stamp it had while
+/// undecided and a new one after. What a failed removal left under the id is
+/// gone first. Bug prevented: a member replaying its log emptied the table,
+/// or gave a new one the rows of a tree whose removal had failed.
+#[test]
+fn a_provided_table_is_made_once() {
+    use lsm_tree::AbstractTree as _;
+    use lsm_tree::fs::{Fault, FaultInjector, FaultOp, FaultRule};
+
+    let dir = tempfile::tempdir().unwrap();
+    let injector = Arc::new(FaultInjector::new());
+    let fs: Arc<dyn Fs> = Arc::new(lsm_tree::fs::FaultFs::with_injector(
+        lsm_tree::fs::StdFs,
+        Arc::clone(&injector),
+    ));
+    let reg = ColumnarTableRegistry::open(
+        Arc::clone(&fs),
+        settings(vec![dir.path().to_path_buf()], fs, SyncMode::Normal),
+    )
+    .unwrap()
+    .0;
+    let provide = |stamp: u64| reg.provide("t@1", || stamp, |_| Ok(())).unwrap();
+    let held = || {
+        let tree = reg.get("t@1").unwrap();
+        tree.get(b"k", u64::MAX).unwrap().is_some()
+    };
+    assert_eq!(provide(5), 5);
+    let row = ColumnarRow {
+        key: b"k",
+        value: b"v",
+    };
+    write_columnar_rows(&reg.get("t@1").unwrap(), &[row]).unwrap();
+    assert_eq!(provide(6), 5, "still undecided");
+    reg.decide("t@1", 5);
+    assert_eq!(provide(7), 7);
+    assert!(held(), "the rows stay");
+
+    // Undecided, or found under another stamp, it is nobody's to remove.
+    reg.remove_left("t@1", 7).unwrap();
+    assert!(reg.get("t@1").is_some(), "a declaration is on its way");
+    reg.decide("t@1", 7);
+    reg.remove_left("t@1", 5).unwrap();
+    assert!(reg.get("t@1").is_some(), "found before it was provided");
+
+    injector.arm(
+        FaultRule::new(
+            FaultOp::RemoveDirAll,
+            Fault::Error(lsm_tree::io::ErrorKind::PermissionDenied),
+        )
+        .once(),
+    );
+    assert!(
+        matches!(reg.remove_left("t@1", 7), Err(StorageError::Engine(_))),
+        "the armed removal fails"
+    );
+    assert_eq!(provide(8), 8);
+    assert!(!held(), "the new table has no row");
+    reg.decide("t@1", 8);
+    reg.remove_left("t@1", 8).unwrap();
+    assert!(reg.get("t@1").is_none());
 }
 
 /// A tree found under a name no table is declared by, left by a drop cut short

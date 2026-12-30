@@ -608,11 +608,11 @@ fn a_refused_drop_of_a_columnar_table_keeps_its_rows() {
         db.execute_cypher("CREATE (:Place {id: 1, title: 'p'})")
             .expect("row");
         // In the table's own tree, as many as there are, and as read.
-        let rows = |db: &Database| {
-            db.engine()
-                .columnar_scan("Place", u64::MAX)
-                .expect("scan")
-                .len()
+        let tree = db.engine().table_tree_id("Place").expect("the tree's id");
+        let rows = |db: &Database, tree: &str| {
+            assert!(db.engine().columnar_table_tree(tree).is_some(), "{tree}");
+            let rows = db.engine().columnar_scan(tree, u64::MAX);
+            rows.expect("scan").len()
         };
         let read = |db: &mut Database| -> Vec<(Option<Value>, Option<Value>)> {
             db.execute_cypher("MATCH (p:Place) RETURN p.id AS id, p.title AS title")
@@ -622,8 +622,7 @@ fn a_refused_drop_of_a_columnar_table_keeps_its_rows() {
                 .collect()
         };
         let made = vec![(Some(Value::Int(1)), Some(Value::String("p".into())))];
-        assert!(db.engine().columnar_table_tree("Place").is_some());
-        assert_eq!(rows(&db), 1, "the row is in the table's tree");
+        assert_eq!(rows(&db, &tree), 1, "the row is in the table's tree");
         assert_eq!(read(&mut db), made);
 
         let refused = if came_later {
@@ -640,23 +639,24 @@ fn a_refused_drop_of_a_columnar_table_keeps_its_rows() {
             matches!(&refused, Err(DatabaseError::CatalogRefused(why)) if why.contains("Venue")),
             "came later {came_later}: {refused:?}"
         );
-        assert_eq!(rows(&db), 1, "came later {came_later}");
+        assert_eq!(rows(&db, &tree), 1, "came later {came_later}");
         assert_eq!(read(&mut db), made, "came later {came_later}");
         assert_eq!(recorded(&db).len(), 1);
         assert_recorded_as_defined(&db, "after the refusal");
         drop(db);
 
         let mut db = Database::open(dir.path()).expect("reopen");
-        assert_eq!(rows(&db), 1, "reopened, came later {came_later}");
+        assert_eq!(rows(&db, &tree), 1, "reopened, came later {came_later}");
         assert_eq!(read(&mut db), made, "reopened, came later {came_later}");
         assert_recorded_as_defined(&db, "reopened");
 
         db.execute_cypher("ALTER NODE TYPE Venue SET IMPLIES ()")
             .expect("implies nothing");
         db.execute_cypher("DROP TABLE Place").expect("drop");
-        assert!(db.engine().columnar_table_tree("Place").is_none());
+        assert!(db.engine().columnar_table_tree(&tree).is_none());
         db.execute_cypher(create).expect("again");
-        assert_eq!(rows(&db), 0, "none of the old rows");
+        let tree = db.engine().table_tree_id("Place").expect("the tree's id");
+        assert_eq!(rows(&db, &tree), 0, "none of the old rows");
         db.engine()
             .create_checkpoint(&dir.path().join("copy"))
             .expect("the trees and the catalog agree");
@@ -670,22 +670,31 @@ fn a_refused_columnar_table_leaves_no_tree() {
     let (mut db, dir) = open();
     db.execute_cypher("CREATE NODE TYPE Venue IMPLIES (Spot) WITH (title: STRING)")
         .expect("Venue");
+    let trees = |dir: &std::path::Path| {
+        use coordinode_storage::engine::scope::{STORE_NAMESPACE, Scope};
+        let namespace = dir.join(Scope::Namespace(STORE_NAMESPACE).dir());
+        std::fs::read_dir(namespace.join("tables"))
+            .expect("list the trees")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect::<Vec<_>>()
+    };
     // The same table under a name nothing implies does get a tree.
     db.execute_cypher("CREATE TABLE Free (seat BIGINT PRIMARY KEY) STORAGE COLUMNAR")
         .expect("Free");
-    assert!(db.engine().columnar_table_tree("Free").is_some());
+    let free = db.engine().table_tree_id("Free").expect("the tree's id");
+    assert_eq!(trees(dir.path()), [free.as_str()]);
     let refused = db.execute_cypher("CREATE TABLE Spot (seat BIGINT PRIMARY KEY) STORAGE COLUMNAR");
     assert!(
         matches!(&refused, Err(DatabaseError::CatalogRefused(why)) if why.contains("seat")),
         "{refused:?}"
     );
-    assert!(db.engine().columnar_table_tree("Spot").is_none());
+    assert_eq!(trees(dir.path()), [free.as_str()], "none for the refused");
     db.engine()
         .create_checkpoint(&dir.path().join("copy"))
         .expect("the trees and the catalog agree");
     drop(db);
     let db = Database::open(dir.path()).expect("reopen");
-    assert!(db.engine().columnar_table_tree("Spot").is_none());
+    assert_eq!(trees(dir.path()), [free.as_str()], "reopened");
     assert_recorded_as_defined(&db, "reopened");
 }
 

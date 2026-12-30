@@ -355,8 +355,7 @@ impl Transaction {
     ///
     /// # Errors
     ///
-    /// - [`ClientError::Server`]: refused, nothing applied but the rows
-    ///   written to `STORAGE COLUMNAR` tables, which stay. A
+    /// - [`ClientError::Server`]: refused, nothing applied. A
     ///   [`Reason::RevisionMismatch`] names the versions of the node that
     ///   moved; a [`Reason::TransactionConflict`] asks for the whole
     ///   transaction again under a new one.

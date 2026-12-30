@@ -73,7 +73,10 @@ pub struct RaftApplyState {
     /// from a peer, or a restart with trees further along than others, and
     /// the applies catching up.
     ahead: rustc_hash::FxHashMap<TreeId, Ahead>,
-    /// The highest `through` among them.
+    /// As `ahead`, the floors of the `STORAGE COLUMNAR` tables, by the
+    /// namespace and the id of the table's tree.
+    tables: rustc_hash::FxHashMap<NamespaceId, rustc_hash::FxHashMap<String, u64>>,
+    /// The highest `through` among the trees and floor among the tables.
     furthest: u64,
 }
 
@@ -106,10 +109,9 @@ impl RaftApplyState {
     /// Record that entry `index` was applied.
     pub fn applied(&mut self, index: u64) {
         self.next = index + 1;
-        if !self.ahead.is_empty() && self.next >= self.furthest {
-            // The allocation goes too: a restart can bring back every tree.
-            self.ahead = rustc_hash::FxHashMap::default();
-            self.furthest = 0;
+        if self.furthest != 0 && self.next >= self.furthest {
+            // The allocations go too: a restart can bring back every tree.
+            self.reset(self.next);
         }
     }
 
@@ -122,8 +124,15 @@ impl RaftApplyState {
     /// Whether `tree` already holds entry `index`, because it was installed
     /// at a later position than the applies had reached.
     #[must_use]
-    pub fn skips(&self, tree: TreeId, index: u64) -> bool {
-        index < self.floor(tree)
+    pub fn skips<'t>(&self, tree: impl Into<UnitTree<'t>>, index: u64) -> bool {
+        match tree.into() {
+            UnitTree::Partition(tree) => index < self.floor(tree),
+            UnitTree::Table { namespace, id } => self
+                .tables
+                .get(&namespace)
+                .and_then(|of| of.get(id))
+                .is_some_and(|&below| index < below),
+        }
     }
 
     /// The entry below which `tree` holds everything, for a tree that stood
@@ -138,6 +147,19 @@ impl RaftApplyState {
     /// `tree` now holds every entry below `next`.
     pub fn raise_floor(&mut self, tree: TreeId, next: u64) {
         self.note_held(tree, next, next);
+    }
+
+    /// The columnar table with the tree `id` of `namespace` now holds every
+    /// entry below `next`.
+    pub fn raise_table_floor(&mut self, namespace: NamespaceId, id: String, next: u64) {
+        let below = self
+            .tables
+            .entry(namespace)
+            .or_default()
+            .entry(id)
+            .or_default();
+        *below = (*below).max(next);
+        self.furthest = self.furthest.max(next);
     }
 
     /// `tree` holds every entry below `below` and some of those up to
@@ -263,12 +285,49 @@ pub(crate) fn node_local_prefixes(partition: Partition) -> &'static [&'static [u
     }
 }
 
+/// A tree a unit writes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitTree<'a> {
+    /// A partition's.
+    Partition(TreeId),
+    /// The tree `id` of a `STORAGE COLUMNAR` table of `namespace`.
+    Table {
+        /// The table's namespace.
+        namespace: NamespaceId,
+        /// The tree's id among the namespace's tables.
+        id: &'a str,
+    },
+}
+
+impl UnitTree<'_> {
+    /// The partition whose tree it is; `None` for a table's.
+    #[must_use]
+    pub fn partition(&self) -> Option<Partition> {
+        match self {
+            Self::Partition(tree) => Some(tree.part),
+            Self::Table { .. } => None,
+        }
+    }
+}
+
+impl From<TreeId> for UnitTree<'_> {
+    fn from(tree: TreeId) -> Self {
+        Self::Partition(tree)
+    }
+}
+
+impl PartialEq<TreeId> for UnitTree<'_> {
+    fn eq(&self, other: &TreeId) -> bool {
+        matches!(self, Self::Partition(tree) if tree == other)
+    }
+}
+
 /// The tree mutation `m` writes, under the namespace marker `namespace`:
 /// a deployment partition's tree is the system set's, any other the
 /// namespace's. `None` for a marker, which writes nothing and is kept
 /// whatever is skipped, and for a namespace partition's write no marker
 /// names, which no tree skips.
-fn tree_of(m: &Mutation, namespace: Option<NamespaceId>) -> Option<TreeId> {
+fn tree_of(m: &Mutation, namespace: Option<NamespaceId>) -> Option<UnitTree<'_>> {
     let part = match m {
         Mutation::Put { partition, .. }
         | Mutation::Delete { partition, .. }
@@ -281,14 +340,90 @@ fn tree_of(m: &Mutation, namespace: Option<NamespaceId>) -> Option<TreeId> {
         Mutation::Derive(_) => Partition::Idx,
         // Writes nothing; it goes with the node rows it describes.
         Mutation::Effects(_) => Partition::Node,
+        Mutation::TableRow { tree, .. } => {
+            return namespace.map(|namespace| UnitTree::Table {
+                namespace,
+                id: tree,
+            });
+        }
         // Authorized and left out before the unit applies.
         Mutation::Namespace(_) | Mutation::Actor(_) => return None,
     };
-    if part.is_deployment() {
-        Some(TreeId::system(part))
+    let tree = if part.is_deployment() {
+        TreeId::system(part)
     } else {
-        namespace.map(|ns| TreeId::namespace(ns, part))
+        TreeId::namespace(namespace?, part)
+    };
+    Some(tree.into())
+}
+
+/// A tree of a dropped table, by the stamp it was found with.
+#[cfg(feature = "columnar")]
+struct LeftTable {
+    registry: std::sync::Arc<crate::columnar::ColumnarTableRegistry>,
+    tree: String,
+    stamp: u64,
+}
+
+/// Fold every Raft entry below `next` into the base of a table's `tree`,
+/// which one further along keeps.
+#[cfg(feature = "columnar")]
+fn fold_table(
+    tree: &lsm_tree::AnyTree,
+    next: u64,
+    payload: &[u8],
+    at: lsm_tree::SeqNo,
+) -> StorageResult<()> {
+    let held = TreeCoverage::read(tree, Domain::Raft)?;
+    if held.base().is_none_or(|(base, _)| base < next) {
+        let below = held.marked_below(next);
+        coverage::write_table_fold(tree, Domain::Raft, next, payload, below, at);
     }
+    Ok(())
+}
+
+/// Add to `coverage`, which has every partition's tree, the records of the
+/// tables `listed` names.
+#[cfg(feature = "columnar")]
+fn read_tables(
+    listed: &super::namespace_gates::JournalTargets,
+    coverage: &mut RaftCoverage,
+) -> StorageResult<()> {
+    let mut unbound = Vec::new();
+    for (&namespace, registry) in &listed.tables {
+        for id in registry.table_ids() {
+            // Dropped since it was listed.
+            let Some(tree) = registry.get(&id) else {
+                continue;
+            };
+            let held = TreeCoverage::read(&tree, Domain::Raft)?;
+            if !held.has_record() {
+                unbound.push((namespace, id.clone()));
+            }
+            coverage
+                .tables
+                .entry(namespace)
+                .or_default()
+                .insert(id, held);
+        }
+    }
+    let Some((next, payload)) = coverage
+        .resume_point()
+        .map(|(next, payload)| (next, payload.to_vec()))
+    else {
+        return Ok(());
+    };
+    for (namespace, id) in unbound {
+        let held = coverage
+            .tables
+            .get_mut(&namespace)
+            .and_then(|of| of.get_mut(&id));
+        if let Some(held) = held {
+            held.place(next, payload.clone());
+            coverage.placed_tables.push((namespace, id));
+        }
+    }
+    Ok(())
 }
 
 /// What every tree records of the Raft entries it holds, read when the
@@ -308,6 +443,15 @@ pub struct RaftCoverage {
     /// or lost. One owed a rebuild is not among them, its repair answers for
     /// it; nor is the log's own tree, whose records have a second copy.
     unproved: Vec<TreeId>,
+    /// The record of each `STORAGE COLUMNAR` table's tree. One without a base
+    /// of its own stands at the resume point of the others: a table's tree
+    /// takes its base when it is made, before a row can reach it, so it has
+    /// none only when it was cut short there, and is empty, or was made
+    /// before the store applied a group's log.
+    tables: HashMap<NamespaceId, HashMap<String, TreeCoverage>>,
+    /// The tables standing there.
+    #[cfg(feature = "columnar")]
+    placed_tables: Vec<(NamespaceId, String)>,
 }
 
 impl RaftCoverage {
@@ -321,10 +465,20 @@ impl RaftCoverage {
 
     /// Whether proposal `sub` of log entry `index` is physically in `tree`.
     #[must_use]
-    pub fn holds(&self, tree: TreeId, index: u64, sub: u32) -> bool {
-        self.trees
-            .get(&tree)
-            .is_some_and(|c| c.contains(index, sub))
+    pub fn holds<'t>(&self, tree: impl Into<UnitTree<'t>>, index: u64, sub: u32) -> bool {
+        let held = match tree.into() {
+            UnitTree::Partition(tree) => self.trees.get(&tree),
+            UnitTree::Table { namespace, id } => {
+                self.tables.get(&namespace).and_then(|of| of.get(id))
+            }
+        };
+        held.is_some_and(|c| c.contains(index, sub))
+    }
+
+    /// The records of every tree, the tables' among them.
+    fn records(&self) -> impl Iterator<Item = &TreeCoverage> {
+        let tables = self.tables.values().flat_map(HashMap::values);
+        self.trees.values().chain(tables)
     }
 
     /// The lowest base across the trees with the payload written beside it:
@@ -336,8 +490,7 @@ impl RaftCoverage {
         if self.has_record() && !self.unproved.is_empty() {
             return Some((0, &[]));
         }
-        self.trees
-            .values()
+        self.records()
             .filter_map(TreeCoverage::base)
             .min_by_key(|(next, _)| *next)
     }
@@ -377,7 +530,7 @@ impl RaftCoverage {
             .map_or(0, TreeCoverage::next_uncovered)
     }
 
-    /// Every tree the record was read from.
+    /// Every partition's tree the record was read from.
     pub fn trees(&self) -> impl Iterator<Item = TreeId> + '_ {
         self.trees.keys().copied()
     }
@@ -386,11 +539,19 @@ impl RaftCoverage {
     /// holds anything the state machine has to skip.
     #[must_use]
     pub fn skip_until(&self) -> u64 {
-        self.trees
-            .values()
+        self.records()
             .map(TreeCoverage::next_uncovered)
             .max()
             .unwrap_or(0)
+    }
+
+    /// Whether one of `tables` stands at or below entry `purged`.
+    fn any_table_behind(&self, tables: &[(NamespaceId, String)], purged: u64) -> bool {
+        tables.iter().any(|(namespace, id)| {
+            let held = self.tables.get(namespace).and_then(|of| of.get(id));
+            held.and_then(TreeCoverage::base)
+                .is_some_and(|(next, _)| next <= purged)
+        })
     }
 }
 
@@ -399,8 +560,9 @@ impl Deployment {
     /// member's log settles, once the applies stand at `next`; returns at
     /// once when none waits for that. Call with the applies paused.
     ///
-    /// A tree replaced whole (an installed snapshot, a peer's copy) refuses
-    /// every view up to the moment it was replaced, by this member's clock.
+    /// A tree replaced whole (a partition's or a columnar table's of an
+    /// installed snapshot, a peer's copy) refuses every view up to the moment
+    /// it was replaced, by this member's clock.
     /// The group's closed bound can stay below that moment for as long as
     /// nobody writes, and no view would be served until then. A tree that
     /// holds exactly the entries below `next` holds one state for every view
@@ -441,8 +603,9 @@ impl Deployment {
         self.settle_trees(next)
     }
 
-    /// Bring down the floors of the replaced trees and settle the closed
-    /// bound, or note from which position that can be done.
+    /// Bring down the floors of the replaced trees, columnar tables' among
+    /// them, and settle the closed bound, or note from which position that can
+    /// be done.
     ///
     /// Only a tree that records its replacement is touched, and only while
     /// its floor is the one the replacement left: a floor the collection of
@@ -461,22 +624,36 @@ impl Deployment {
             // Timestamps, far below the top of their domain.
             let past_last_commit = self.raft_effects_ceiling.load(Ordering::Acquire) + 1;
             let whole_at = closed.max(past_last_commit);
-            let mut ahead = None;
-            for (_, tree) in self.coordinator.trees() {
-                let Some(left) = coverage::replaced_floor(&tree)? else {
-                    continue;
+            // One past the last entry `tree` holds, for one still ahead.
+            let settle = |tree: &lsm_tree::AnyTree| -> StorageResult<Option<u64>> {
+                let Some(left) = coverage::replaced_floor(tree)? else {
+                    return Ok(None);
                 };
-                let holds_to = TreeCoverage::read(&tree, Domain::Raft)?.next_uncovered();
+                let holds_to = TreeCoverage::read(tree, Domain::Raft)?.next_uncovered();
                 if holds_to > next {
-                    ahead = ahead.max(Some(holds_to));
-                    continue;
+                    return Ok(Some(holds_to));
                 }
                 if tree.retention_floor() == left && left >= whole_at {
                     tree.lower_retention_floor(whole_at - 1)?;
                 }
                 // After the floor: a crash between the two finds the record
                 // beside another floor, and only drops it.
-                coverage::clear_replaced(&tree, self.next_seqno());
+                coverage::clear_replaced(tree, self.next_seqno());
+                Ok(None)
+            };
+            let mut ahead = None;
+            for (_, tree) in self.coordinator.trees() {
+                ahead = ahead.max(settle(&tree)?);
+            }
+            #[cfg(feature = "columnar")]
+            {
+                let mut settled = Ok(());
+                self.for_each_table(|_, _, tree| {
+                    if settled.is_ok() {
+                        settled = settle(tree).map(|holds_to| ahead = ahead.max(holds_to));
+                    }
+                });
+                settled?;
             }
             if let Some(holds_to) = ahead {
                 owed_at = holds_to;
@@ -487,11 +664,11 @@ impl Deployment {
         Ok(())
     }
 
-    /// Read the Raft coverage record of every partition tree that may hold an
-    /// entry no table does: the open ones and those being closed for being
-    /// idle. A tree without a base takes the one its namespace's history
-    /// proves; the bases of the trees beside it say
-    /// nothing of what it holds.
+    /// Read the Raft coverage record of every tree that may hold an entry no
+    /// table on disk does: the open ones and those being closed for being
+    /// idle, the `STORAGE COLUMNAR` tables' among them. A partition's tree
+    /// without a base takes the one its namespace's history proves; the bases
+    /// of the trees beside it say nothing of what it holds.
     ///
     /// # Errors
     ///
@@ -505,6 +682,9 @@ impl Deployment {
             placed: Vec::new(),
             opened: Vec::new(),
             unproved: Vec::new(),
+            tables: HashMap::new(),
+            #[cfg(feature = "columnar")]
+            placed_tables: Vec::new(),
         };
         let mut unbound = Vec::new();
         for (id, tree) in system {
@@ -516,9 +696,9 @@ impl Deployment {
         }
         let listed = {
             let _published = self.first_openings();
-            self.trees_with_closing()
+            self.journal_targets()
         };
-        for (id, tree) in &listed {
+        for (id, tree) in &listed.trees {
             if !matches!(id.scope, Scope::Namespace(_)) {
                 continue;
             }
@@ -533,6 +713,8 @@ impl Deployment {
         if !unbound.is_empty() {
             self.place_unbound(&mut coverage, unbound)?;
         }
+        #[cfg(feature = "columnar")]
+        read_tables(&listed, &mut coverage)?;
         Ok(coverage)
     }
 
@@ -604,7 +786,7 @@ impl Deployment {
     /// Whether every tree of `coverage` standing at or below entry `purged` is
     /// one its closed namespace left there whole: no tree or table lost rows
     /// in the open's repair, and none behind is the deployment's own, owed a
-    /// rebuild, or beside a table that is.
+    /// rebuild, or beside a table that is. No table behind is owed one.
     ///
     /// # Errors
     ///
@@ -616,6 +798,9 @@ impl Deployment {
             return Ok(false);
         }
         let owed = super::read_rebuild_intents(&self.data_dir)?;
+        if coverage.any_table_behind(&owed.tables, purged) {
+            return Ok(false);
+        }
         let mut behind = coverage
             .trees()
             .filter(|&tree| coverage.base_of(tree).is_some_and(|base| base <= purged));
@@ -684,6 +869,16 @@ impl Deployment {
     ///
     /// A record cannot be read, or a tree is not open.
     pub fn bind_unfolded_trees(&self, coverage: &RaftCoverage) -> StorageResult<()> {
+        #[cfg(feature = "columnar")]
+        if let Some((next, payload)) = coverage.resume_point() {
+            self.note_raft_bound(next, payload);
+            let at = self.next_seqno();
+            for (namespace, id) in &coverage.placed_tables {
+                if let Some(tree) = self.table_tree(*namespace, id) {
+                    coverage::write_table_fold(&tree, Domain::Raft, next, payload, [], at);
+                }
+            }
+        }
         let records = self.system_tree(Partition::Deployment)?;
         let mut opened = false;
         for namespace in self.coordinator.sets().namespace_ids() {
@@ -897,7 +1092,7 @@ impl Deployment {
         commit_ts: u64,
         index: u64,
         sub: u32,
-        skip: impl Fn(TreeId) -> bool,
+        skip: impl Fn(UnitTree<'_>) -> bool,
     ) -> StorageResult<()> {
         let at = coordinode_core::txn::operation::LogPosition { index, sub };
         // Empty, as an operation binding's refusal: no principal's grants
@@ -924,7 +1119,7 @@ impl Deployment {
         commit_ts: u64,
         index: u64,
         sub: u32,
-        skip: impl Fn(TreeId) -> bool,
+        skip: impl Fn(UnitTree<'_>) -> bool,
     ) -> StorageResult<usize> {
         self.apply_raft_unit(mutations, commit_ts, index, sub, skip)
             .map(|applied| applied.landed)
@@ -942,7 +1137,7 @@ impl Deployment {
         commit_ts: u64,
         index: u64,
         sub: u32,
-        skip: impl Fn(TreeId) -> bool,
+        skip: impl Fn(UnitTree<'_>) -> bool,
     ) -> StorageResult<RaftApplied> {
         let mark = Mark {
             domain: Domain::Raft,
@@ -1086,7 +1281,9 @@ impl Deployment {
     /// markers from `from` on. `payload` describes the last covered entry and
     /// comes back from [`RaftCoverage::resume_point`]. A tree `ahead` says
     /// already holds everything below `next` is left alone: its base is past
-    /// `next`, and a fold would lower it.
+    /// `next`, and a fold would lower it. A `STORAGE COLUMNAR` table is asked
+    /// itself, and one whose record cannot be read keeps its base, which
+    /// holds the log for it.
     pub fn fold_raft_coverage(
         &self,
         from: u64,
@@ -1097,13 +1294,160 @@ impl Deployment {
         // Above every marker below `next`: those proposals were applied, and
         // the oracle advanced past their commit_ts, before this call.
         let at = self.next_seqno();
+        #[cfg(feature = "columnar")]
+        self.note_raft_bound(next, payload);
         for (id, tree) in &self.coordinator.trees() {
             if !ahead(*id) {
                 coverage::write_fold(tree, Domain::Raft, from, next, payload, at);
             }
         }
+        #[cfg(feature = "columnar")]
+        self.for_each_table(|namespace, id, tree| {
+            if let Err(e) = fold_table(tree, next, payload, at) {
+                tracing::warn!(%namespace, table = %id, error = %e, "a table's log coverage is not folded");
+            }
+        });
         // A fold can land in a memtable a rotation just emptied.
         self.coordinator.flush_trigger().wrote_unmeasured();
+    }
+
+    /// Note that every tree is bound to the entries below `next`, or about to
+    /// be, with the applies at or past it.
+    #[cfg(feature = "columnar")]
+    fn note_raft_bound(&self, next: u64, payload: &[u8]) {
+        *self.raft_bound.lock() = Some(RaftPosition {
+            next,
+            payload: payload.to_vec(),
+        });
+    }
+
+    /// The table trees of the open namespaces that the catalog, as applied,
+    /// declares no table for. A tree holding entries past the last bound is
+    /// not among them: a restart is still applying the log up to them, its
+    /// table's declaration included.
+    #[cfg(feature = "columnar")]
+    fn left_tables(&self) -> StorageResult<Vec<LeftTable>> {
+        let mut left = Vec::new();
+        // Read before the catalog, which only moves on from it.
+        let Some(bound) = self.raft_bound.lock().as_ref().map(|at| at.next) else {
+            return Ok(left);
+        };
+        // A salvaged catalog may have lost a declaration.
+        if !self.pending_rebuilds()?.is_empty() {
+            return Ok(left);
+        }
+        for set in self.coordinator.sets().namespace_sets() {
+            let (Scope::Namespace(namespace), Some(registry)) = (set.scope(), set.columnar())
+            else {
+                continue;
+            };
+            if registry.table_ids().is_empty() {
+                continue;
+            }
+            let engine = self.engine(namespace)?;
+            let trees = registry
+                .left_over(|name| crate::engine::table_trees::declared_table(&engine, name))?;
+            for (tree, stamp) in trees {
+                let held = registry.with_live(&tree, |t| TreeCoverage::read(t, Domain::Raft));
+                if let Some(held) = held.transpose()?
+                    && held.next_uncovered() <= bound
+                {
+                    left.push(LeftTable {
+                        registry: std::sync::Arc::clone(registry),
+                        tree,
+                        stamp,
+                    });
+                }
+            }
+        }
+        Ok(left)
+    }
+
+    /// Remove `left`, the drop of whose tables is on disk. One that cannot be
+    /// removed is not read, and the next call takes it.
+    #[cfg(feature = "columnar")]
+    fn remove_left(&self, left: Vec<LeftTable>) {
+        if left.is_empty() {
+            return;
+        }
+        // A capture of the trees sees each whole or not at all.
+        let _held = self.hold_tree_set();
+        for LeftTable {
+            registry,
+            tree,
+            stamp,
+        } in left
+        {
+            if let Err(e) = registry.remove_left(&tree, stamp) {
+                tracing::warn!(%tree, error = %e, "the tree of a dropped table is left behind");
+            }
+        }
+    }
+
+    /// The tree `id` of the open namespace `namespace`'s tables.
+    #[cfg(feature = "columnar")]
+    fn table_tree(&self, namespace: NamespaceId, id: &str) -> Option<lsm_tree::AnyTree> {
+        let set = self.coordinator.sets().namespace(namespace)?;
+        set.columnar()?.get(id)
+    }
+
+    /// Run `work` on the tree of every open `STORAGE COLUMNAR` table.
+    #[cfg(feature = "columnar")]
+    fn for_each_table(&self, mut work: impl FnMut(NamespaceId, &str, &lsm_tree::AnyTree)) {
+        for set in self.coordinator.sets().namespace_sets() {
+            if let (Scope::Namespace(namespace), Some(registry)) = (set.scope(), set.columnar()) {
+                for id in registry.table_ids() {
+                    registry.with_live(&id, |tree| work(namespace, &id, tree));
+                }
+            }
+        }
+    }
+
+    /// Record in every open table that it holds exactly the entries below
+    /// `next`, the markers below it removed. On disk when this returns, but
+    /// for the devices' own caches.
+    #[cfg(feature = "columnar")]
+    fn bind_tables(&self, next: u64, payload: &[u8]) -> StorageResult<()> {
+        self.note_raft_bound(next, payload);
+        let at = self.next_seqno();
+        let mut bound = Ok(());
+        self.for_each_table(|_, _, tree| {
+            if bound.is_ok() {
+                bound = TreeCoverage::read(tree, Domain::Raft).and_then(|held| {
+                    let below = held.marked_below(next);
+                    coverage::write_table_fold(tree, Domain::Raft, next, payload, below, at);
+                    self.flush_memtables_in_order(tree)
+                });
+            }
+        });
+        bound
+    }
+
+    /// Whether a namespace keeps `STORAGE COLUMNAR` tables on disk, which
+    /// this build does not open.
+    #[cfg(not(feature = "columnar"))]
+    fn keeps_unopened_tables(&self) -> StorageResult<bool> {
+        for namespace in namespace_open::namespaces_on_disk(&self.endpoints)? {
+            for endpoint in &self.endpoints {
+                let dir = endpoint
+                    .path
+                    .join(Scope::Namespace(namespace).dir())
+                    .join(crate::engine::scope::TABLES_DIR);
+                let failed = |e: std::io::Error| {
+                    StorageError::Io(format!("list the tables in {}: {e}", dir.display()))
+                };
+                match std::fs::read_dir(&dir) {
+                    Ok(mut tables) => {
+                        if tables.next().transpose().map_err(failed)?.is_some() {
+                            return Ok(true);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(failed(e)),
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Make `fence` the one that pauses this node's Raft applies, replacing
@@ -1637,6 +1981,8 @@ impl Deployment {
         for (_, tree) in self.coordinator.trees() {
             coverage::write_fold(&tree, Domain::Raft, 0, next, payload, at);
         }
+        #[cfg(feature = "columnar")]
+        self.bind_tables(next, payload)?;
         self.flush_partition_trees()?;
         // A snapshot now stands in the store in place of whatever the
         // applies had built: followers of the applies read it afresh.
@@ -1646,13 +1992,31 @@ impl Deployment {
     }
 
     /// Record, durably, that the consensus log's own tree holds the entries
-    /// below `next`: the one tree a snapshot carries no rows of, bound once
-    /// every partition the snapshot replaces is installed.
+    /// below `next`. It is the one tree a snapshot carries no rows of, bound
+    /// once everything the snapshot replaces is installed and bound. The
+    /// `STORAGE COLUMNAR` tables came with their positions
+    /// ([`StorageEngine::replace_columnar_tables`]); one made meanwhile, with
+    /// the bound that stood until now, is brought to `next` before the log's
+    /// tree is.
     ///
     /// # Errors
     ///
-    /// A flush failure.
+    /// A failure to read a table's record, or to flush.
     pub fn bind_raft_log_tree(&self, next: u64, payload: &[u8]) -> StorageResult<()> {
+        #[cfg(feature = "columnar")]
+        {
+            self.note_raft_bound(next, payload);
+            let at = self.next_seqno();
+            let mut bound = Ok(());
+            self.for_each_table(|_, _, tree| {
+                if bound.is_ok() {
+                    bound = fold_table(tree, next, payload, at)
+                        .and_then(|()| self.flush_memtables_in_order(tree));
+                }
+            });
+            bound?;
+            self.sync_endpoint_devices()?;
+        }
         self.bind_raft_coverage(&[(TreeId::system(Partition::Raft), next, payload)])
     }
 
@@ -1699,10 +2063,23 @@ impl Deployment {
         // listed went to its tables whole.
         // The log holds these records until this returns: they can wait for
         // room beside what the next open needs.
-        for (_, tree) in self.trees_with_closing() {
-            self.persist_memtables_in_order(&tree, true)?;
+        let listed = self.journal_targets();
+        // Told by the catalog before it goes to disk below.
+        #[cfg(feature = "columnar")]
+        let left = self.left_tables().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "the trees of dropped tables are not looked for");
+            Vec::new()
+        });
+        for (_, tree) in &listed.trees {
+            self.persist_memtables_in_order(tree, true)?;
+        }
+        #[cfg(feature = "columnar")]
+        for registry in listed.tables.values() {
+            self.flush_tables(registry)?;
         }
         self.sync_endpoint_devices()?;
+        #[cfg(feature = "columnar")]
+        self.remove_left(left);
         // A rebuild from the latest checkpoint replays the log from what its
         // trees lack, so the log keeps that too.
         Ok(floor.min(self.raft_log_keep_from()))
@@ -1720,8 +2097,14 @@ impl Deployment {
     }
 
     /// The entry every tree records holding all before; `0` when none
-    /// carries a record.
+    /// carries a record, and in a build that does not open the `STORAGE
+    /// COLUMNAR` tables the store keeps: what they lack is told by the tables
+    /// alone, and the log may hold its only copy.
     fn lowest_raft_base(&self) -> StorageResult<u64> {
+        #[cfg(not(feature = "columnar"))]
+        if self.keeps_unopened_tables()? {
+            return Ok(0);
+        }
         Ok(self
             .raft_coverage()?
             .resume_point()
