@@ -299,6 +299,26 @@ pub enum StorageError {
         implied: String,
     },
 
+    /// The directory that would keep the store's catalog is empty while
+    /// another endpoint of the same configuration keeps one: the endpoints
+    /// were reordered, or the one that kept it was declared volatile or gave
+    /// way to a new one. No new store is made beside it, and nothing is
+    /// changed.
+    #[error(
+        "{path} is empty, but {found}, another endpoint of this configuration, holds {holds} of a \
+         store: no new store is made beside it. {remedy}"
+    )]
+    PrimaryMoved {
+        /// The empty directory of the configuration's primary endpoint.
+        path: String,
+        /// The endpoint directory that keeps a store.
+        found: String,
+        /// What was found there.
+        holds: &'static str,
+        /// How the store there is opened again.
+        remedy: &'static str,
+    },
+
     /// A restore into the data directory began and has not finished: the
     /// image there may be partial, so nothing opens it but the restore of
     /// the same image, run again. Opening it changes nothing.

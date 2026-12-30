@@ -1137,9 +1137,12 @@ to start the node again.
 
 Keep the primary endpoint the primary one. Turning it `volatile`, or putting
 another endpoint that is not volatile before it, makes another directory the
-primary: one that holds files of the store but no format marker is refused as
-an unsupported format, and an empty one is taken for a new store, with the
-data left where it was and not served.
+primary, and the start is refused with nothing changed: as an unsupported
+format when that directory holds files of the store but no format marker, and
+with an error naming the directory that keeps the store when it is empty. List
+the endpoint that kept the store first again, with the durability it had, and
+the node starts with its data. Do not empty a directory to get past the
+refusal: it is the store.
 
 Precedence: when `storage.endpoints` is set it overrides `data_dir` for storage
 placement (`data_dir` still anchors the consensus log and CDC). Passing `--data`

@@ -17,7 +17,11 @@
 //! **`Partition::Deployment`**, among the deployment's other records (leases,
 //! operation records), each under a prefix of its own:
 //! - `raft:sm:applied`: last applied log id (state machine)
-//! - `raft:sm:membership`: last applied membership config
+//! - `raft:sm:membership`: membership of the last membership entry applied,
+//!   absent from a snapshot's install to the next such entry
+//! - `raft:sm:installed_membership`: membership of the snapshot installed
+//!   last, finished or not, with the position it reaches and the membership
+//!   applied before it
 //! - `raft:snapshot:meta`: snapshot metadata
 //! - `raft:snapshot:file`: the snapshot's file name; the bytes live in the
 //!   engine's `raft-snapshot` directory, outside the store

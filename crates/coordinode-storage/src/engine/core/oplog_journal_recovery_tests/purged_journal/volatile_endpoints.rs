@@ -241,6 +241,71 @@ fn the_format_is_read_where_the_data_is_kept() {
     rig.cut(store.deployment);
 }
 
+/// The endpoint that keeps the store stops being the primary one, because it
+/// is declared volatile or because another is listed before it, and the one
+/// that takes its place is empty. The open is refused twice, naming where the
+/// store is, with no file of it changed and nothing made in the empty
+/// directory, and the store opens with its rows under the endpoints it had.
+/// The same holds for a store without a format marker, as releases wrote one
+/// whose first endpoint was volatile: it is told by the tree of its records.
+/// Bug prevented: the empty directory was taken for a new store and an empty
+/// database was served beside the data.
+#[test]
+fn no_new_store_is_made_beside_the_one_another_endpoint_keeps() {
+    for (case, durability) in [
+        ("declared volatile", Durability::Volatile),
+        ("listed second", Durability::Durable),
+    ] {
+        for marked in [true, false] {
+            let case = format!("{case}, marked {marked}");
+            let rig = PowerRig::new();
+            let mut config = config_of(&rig);
+            let root = config.endpoints[0].path.clone();
+            let endpoint = |id: &str, durability| {
+                EndpointConfig::new(id, root.join(id), Media::Hdd, durability, Tier::Warm)
+            };
+            config.endpoints = vec![endpoint("old", Durability::Durable)];
+            let store = Store::open(&config, &case);
+            let kept = store.create("kept");
+            store.write(kept, &["a"]);
+            rig.cut(store.deployment);
+            let (old, new) = (root.join("old"), root.join("new"));
+            let marker = old.join(crate::format::MARKER_FILE);
+            let written = std::fs::read(&marker).expect("the marker");
+            if !marked {
+                std::fs::remove_file(&marker).expect("a store without a marker");
+            }
+
+            let mut moved = config.clone();
+            moved.endpoints = vec![
+                endpoint("new", Durability::Durable),
+                endpoint("old", durability),
+            ];
+            let before = files_under(&old);
+            for open in 0..2 {
+                let refused = Store::try_open(&moved).err();
+                assert!(
+                    matches!(
+                        &refused,
+                        Some(StorageError::PrimaryMoved { path, found, holds, .. })
+                            if *path == new.display().to_string()
+                                && *found == old.display().to_string()
+                                && holds.starts_with("the format marker") == marked
+                    ),
+                    "{case}, open {open}: {refused:?}"
+                );
+                assert!(files_under(&old) == before, "{case}, open {open}: changed");
+                assert!(files_under(&new).is_empty(), "{case}, open {open}: made");
+            }
+
+            std::fs::write(&marker, &written).expect("the marker as it was");
+            let store = Store::open(&config, &case);
+            store.assert_holds(kept, &["a"], &case);
+            rig.cut(store.deployment);
+        }
+    }
+}
+
 /// An endpoint that holds the first levels of the trees is declared volatile
 /// while the store is stopped. The store is refused, naming the endpoint, with
 /// its journal, its marker and the tables there as they were, and opens with

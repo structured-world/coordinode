@@ -392,14 +392,16 @@ struct Examined<'d> {
 
 /// Every check an open makes before it writes, writing nothing: an
 /// unfinished restore or another set's claim refuses, the primary's marker
-/// (read once) decides the format, a tree outside the sets refuses, and a
+/// (read once) decides the format, a store on another endpoint refuses a new
+/// one, a tree outside the sets refuses, and a
 /// store of this format is read for what its marker does not record: a row
 /// of the earlier temporal layout, an implication without its record.
 ///
 /// # Errors
 ///
 /// [`StorageError::RestoreIncomplete`], [`StorageError::RestoreTarget`], a
-/// format refusal, [`StorageError::UnsupportedLayout`],
+/// format refusal, [`StorageError::PrimaryMoved`],
+/// [`StorageError::UnsupportedLayout`],
 /// [`StorageError::PreTimelineLayout`],
 /// [`StorageError::ImplicationUnrecorded`], or a directory, tree or log that
 /// cannot be read.
@@ -462,6 +464,9 @@ fn examine<'d>(
         )?,
         None => FormatDecision::Volatile,
     };
+    if let (FormatDecision::Create, Some(primary)) = (&format, primary) {
+        refuse_store_elsewhere(config, primary)?;
+    }
     for &dir in dirs {
         refuse_flat_layout(dir)?;
     }
@@ -501,7 +506,8 @@ fn examine<'d>(
 /// format and revisions, the placement of its trees, its temporal layout and
 /// the records of its implications. Reads only, writes nothing, records nothing: what a tool that
 /// reports on a stopped server's directories asks. A directory an open
-/// would create or migrate passes. It says nothing about what the open
+/// would create or migrate passes, unless another endpoint keeps a store. It
+/// says nothing about what the open
 /// finds past these checks.
 ///
 /// # Errors
@@ -512,6 +518,44 @@ pub fn check_store(config: &StorageConfig) -> StorageResult<()> {
     let dirs = durable_dirs(config);
     let resolved = canonical(&dirs)?;
     examine(config, &dirs, &resolved).map(|_| ())
+}
+
+/// Refuse to make a store in the empty directory `primary` while another
+/// endpoint of `config`, volatile or not, keeps one: its format marker, which
+/// only a primary has, or, in a store without a marker, the tree of its own
+/// records. Two names are looked up on each endpoint; no tree is opened.
+fn refuse_store_elsewhere(config: &StorageConfig, primary: &Path) -> StorageResult<()> {
+    let records =
+        crate::engine::scope::TreeId::system(crate::engine::partition::Partition::Deployment).dir();
+    let holds = |path: PathBuf| path.try_exists().map_err(|e| io_at("look for", &path, e));
+    for endpoint in &config.endpoints {
+        let dir = endpoint.path.as_path();
+        if dir == primary {
+            continue;
+        }
+        let (holds, remedy) = if holds(dir.join(MARKER_FILE))? {
+            (
+                "the format marker",
+                "Make that endpoint the first of the list that is not volatile again, with the \
+                 durability it had, and open the store",
+            )
+        } else if holds(dir.join(&records))? {
+            (
+                "the records, without a format marker,",
+                "Open it with the release and the endpoints that wrote it, or list the directory \
+                 that kept its format marker first again",
+            )
+        } else {
+            continue;
+        };
+        return Err(StorageError::PrimaryMoved {
+            path: primary.display().to_string(),
+            found: dir.display().to_string(),
+            holds,
+            remedy,
+        });
+    }
+    Ok(())
 }
 
 /// Refuse `dir` when it keeps a tree at its top level: a partition's tree

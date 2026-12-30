@@ -195,9 +195,10 @@ A store whose configuration lists a `volatile` endpoint before the first
 `durable` or `degraded` one was laid out differently by releases up to 0.21:
 they kept the catalog and the trees' manifests on that volatile endpoint, and
 wrote no `ENGINE_FORMAT` file. This release keeps them on the first endpoint
-that is not volatile. It finds that directory holding files but no
-`ENGINE_FORMAT`, and refuses it as a store of an unsupported format, changing
-nothing. Nothing moves such a store automatically. While the volatile endpoint
+that is not volatile. It refuses the store, changing nothing: as an
+unsupported format when that directory holds files but no `ENGINE_FORMAT`, and
+naming the volatile endpoint that holds the store when it is empty. Nothing
+moves such a store automatically. While the volatile endpoint
 still holds its files, take a logical backup with the release that wrote the
 store and restore it into empty directories with this one. A store whose first
 endpoint is `durable` or `degraded` is not concerned.
