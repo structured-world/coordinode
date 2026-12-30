@@ -267,6 +267,11 @@ impl LogRoom {
         self.settle(&mut state);
     }
 
+    /// The last entry the log took and has not written yet.
+    pub fn unwritten_through(&self) -> Option<u64> {
+        self.state.lock().queued.back().map(|&(index, _)| index)
+    }
+
     /// The active segment is sealed; the next entry starts another.
     pub(crate) fn sealed(&self) {
         let mut state = self.state.lock();

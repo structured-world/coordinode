@@ -30,6 +30,7 @@ pub mod admission;
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod answering_peer;
+pub(crate) mod append_boundary;
 mod append_reply;
 mod catch_up;
 mod compaction;
@@ -1404,6 +1405,7 @@ impl RaftNode {
                 ),
                 publication: compaction.publication(),
                 receiving: crate::snapshot::Receiving::default(),
+                appends: append_boundary::AppendBoundary::default(),
             },
             Arc::clone(&version),
             Arc::clone(&admission),

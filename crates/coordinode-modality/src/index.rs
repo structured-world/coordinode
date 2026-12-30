@@ -43,7 +43,7 @@ use coordinode_core::index::encoding::{
 use coordinode_core::index::identity::IdentityAllocator;
 use coordinode_core::schema::label_id::LabelId;
 use coordinode_core::txn::proposal::Mutation;
-use coordinode_storage::engine::core::{LocalSync, LocalWrite, StorageEngine};
+use coordinode_storage::engine::core::{LocalSync, LocalWrite, RecordRoom, StorageEngine};
 use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::transaction::Transaction;
 use coordinode_storage::error::StorageError;
@@ -964,7 +964,8 @@ pub trait IndexStore {
     /// A transfer replaced this member's copies: keep the evidence of
     /// `qualified`, rebound to this member's installations, mark the copies
     /// `unfit`, drop every other evidence this member kept, and clear the
-    /// transfer record, in one flush with the record removed last.
+    /// transfer record, in one flush with the record removed last. The
+    /// records may take `room`.
     ///
     /// # Errors
     ///
@@ -974,6 +975,7 @@ pub trait IndexStore {
         &self,
         qualified: &[(GenerationId, CopyQualification)],
         unfit: &[LocalCopy],
+        room: &RecordRoom,
     ) -> StoreResult<()>;
 
     /// The use guards stored here: the copies used as evidence since this
@@ -3023,6 +3025,7 @@ impl IndexStore for LocalIndexStore<'_> {
         &self,
         qualified: &[(GenerationId, CopyQualification)],
         unfit: &[LocalCopy],
+        room: &RecordRoom,
     ) -> StoreResult<()> {
         let mut writes = Vec::new();
         for (generation, _) in self.list_qualified_here()? {
@@ -3058,7 +3061,8 @@ impl IndexStore for LocalIndexStore<'_> {
             partition: Partition::Schema,
             key: coordinode_storage::engine::index_copies::INDEX_TRANSFER_KEY.to_vec(),
         });
-        self.engine.commit_local(writes, LocalSync::BeforeUse)?;
+        self.engine
+            .commit_local_taking(writes, LocalSync::BeforeUse, room)?;
         Ok(())
     }
 

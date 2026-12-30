@@ -154,9 +154,9 @@ pub struct Deployment {
     /// repaired tree is installed; a repair that fails leaves it so, with its
     /// intent on disk, until a repair of the tree finishes. A running repair
     /// is held by its [`PartitionRepair`]: a second one of the same tree is
-    /// refused while it runs. Read by a cut's page and a capture, never per
-    /// key. no-std: spin::Mutex
-    repairs: parking_lot::Mutex<RepairMarks>,
+    /// refused while it runs. Read by a cut's page, a capture and a flush,
+    /// never per key; shared with the flush workers. no-std: spin::Mutex
+    repairs: Arc<parking_lot::Mutex<RepairMarks>>,
     /// The trees [`Self::owe_rebuild`] recorded as damaged and nothing has
     /// rebuilt whole since. Their record on disk is the same file a repair
     /// of theirs records itself in, so a repair of some ranges only, which
@@ -766,6 +766,30 @@ pub enum LocalSync {
     Deferred,
 }
 
+/// What room under the endpoints' hard limits a node-local record may take.
+/// The engine alone lets a record take more than [`Self::BESIDE_PROMISES`],
+/// and lends that to the index layer for the one call it is meant for.
+#[derive(Debug)]
+pub struct RecordRoom(Room);
+
+#[derive(Debug)]
+enum Room {
+    BesidePromises,
+    WithinLimit,
+}
+
+impl RecordRoom {
+    /// What the writes already admitted leave, as every recovery record.
+    pub const BESIDE_PROMISES: Self = Self(Room::BesidePromises);
+
+    /// All there is up to the limit: for the records the install of a Raft
+    /// snapshot writes. The applies stand still until it ends, so a write
+    /// that is applied after it keeps its promised room until then, and a
+    /// record that left it that room would wait for the install writing it.
+    /// The trees the install writes are held to the limit alone too.
+    pub(crate) const WITHIN_LIMIT: Self = Self(Room::WithinLimit);
+}
+
 /// One partition tree repaired during engine open.
 ///
 /// Produced when the tree's `open` failed structurally (lost manifest
@@ -1044,11 +1068,26 @@ impl StorageEngine {
     ///
     /// As [`Deployment::commit_local`].
     pub fn commit_local(&self, writes: Vec<LocalWrite>, sync: LocalSync) -> StorageResult<()> {
+        self.commit_local_taking(writes, sync, &RecordRoom::BESIDE_PROMISES)
+    }
+
+    /// [`Self::commit_local`] of records that may take `room`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::commit_local`].
+    pub fn commit_local_taking(
+        &self,
+        writes: Vec<LocalWrite>,
+        sync: LocalSync,
+        room: &RecordRoom,
+    ) -> StorageResult<()> {
         let namespace = match self.bound() {
             Ok(bound) => Some(bound.namespace),
             Err(_) => None,
         };
-        self.deployment.commit_local_in(namespace, writes, sync)
+        self.deployment
+            .commit_local_in(namespace, writes, sync, room)
     }
 
     /// Open the store at `config` as a store of one namespace: the host's
@@ -1759,6 +1798,7 @@ impl Deployment {
         let table_landed = Arc::new(coordinode_core::txn::wake::Wake::default());
         // A consensus binding, read once the engine is built, sets it too.
         let flushes_release_journal = Arc::new(std::sync::atomic::AtomicBool::new(oplog.is_some()));
+        let repairs = Arc::default();
         let flush_manager = FlushManager::start(
             Arc::clone(&sets),
             gc_controller.watermarks(),
@@ -1777,6 +1817,7 @@ impl Deployment {
             footprints.clone(),
             Arc::clone(&table_landed),
             Arc::clone(&flushes_release_journal),
+            Arc::clone(&repairs),
         )?;
 
         // Feed the backpressure thresholds to every partition tree so the
@@ -1958,7 +1999,7 @@ impl Deployment {
                 config.max_invariant_claims,
             )),
             schema_generation: AtomicU64::new(0),
-            repairs: parking_lot::Mutex::new(RepairMarks::default()),
+            repairs,
             found_damaged: parking_lot::Mutex::new(rustc_hash::FxHashSet::default()),
             metadata_decisions: parking_lot::Mutex::new(()),
             operation_decisions: crate::engine::operations::DecisionLocks::default(),
@@ -2203,7 +2244,7 @@ impl Deployment {
         match local.compact(
             || self.trees_with_closing(),
             || self.next_seqno(),
-            |tree| {
+            |_, tree| {
                 self.flush_memtables(tree).inspect_err(|e| {
                     refused.set(matches!(e, StorageError::CapacityExhausted { .. }));
                 })
@@ -3753,7 +3794,7 @@ impl StorageEngine {
             self.next_seqno(),
             self.next_seqno(),
         )?;
-        self.flush_memtables(tree)?;
+        self.write_out(self.tree_id(Partition::Idx), tree)?;
         // Cached values were read from the old copy.
         self.write_taps.replaced(self.tree_id(Partition::Idx));
         if let Some(cache) = &self.tiered_cache {
@@ -5638,16 +5679,18 @@ impl StorageEngine {
 
     /// What a partition replaced from a copy establishes before its repair
     /// ends ([`Self::finish_rebuild_with`]'s last step): the index tree's
-    /// transferred copies qualified against `index_inventory`. (The Schema
-    /// tree's closure ledger is installed by the finish of any of its
-    /// rebuilds.) A failure leaves the partition owed its repair.
+    /// transferred copies qualified against `index_inventory`, in records that
+    /// may take `room`. (The Schema tree's closure ledger is installed by the
+    /// finish of any of its rebuilds.) A failure leaves the partition owed its
+    /// repair.
     pub(crate) fn establish_replaced(
         &self,
         partition: Partition,
         index_inventory: Option<&[u8]>,
+        room: &RecordRoom,
     ) -> StorageResult<()> {
         if partition == Partition::Idx {
-            self.index_transfer_installed(index_inventory)
+            self.index_transfer_installed_taking(index_inventory, room)
         } else {
             Ok(())
         }
@@ -7716,8 +7759,42 @@ impl Deployment {
         local.compact(
             || self.trees_with_closing(),
             || self.next_seqno(),
-            |tree| self.flush_memtables(tree),
+            |id, tree| self.write_out(id, tree),
         )
+    }
+
+    /// [`Self::compact_local_journal`] once enough entries have gathered,
+    /// behind a record already written. A tree with no room for its tables
+    /// puts it off and fails nothing: the journal keeps all it held. Only the
+    /// error of a flush refused before its table was installed is taken so;
+    /// any other stands.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::engine::local_journal::LocalJournal::compact`], but for
+    /// that refusal.
+    fn compact_due_local_journal(
+        &self,
+        local: &crate::engine::local_journal::LocalJournal,
+    ) -> StorageResult<()> {
+        let refused = core::cell::Cell::new(false);
+        let compacted = local.compact(
+            || self.trees_with_closing(),
+            || self.next_seqno(),
+            |id, tree| {
+                self.write_out(id, tree).inspect_err(|e| {
+                    refused.set(matches!(e, StorageError::CapacityExhausted { .. }));
+                })
+            },
+        );
+        match compacted {
+            Err(e) if refused.get() => {
+                tracing::warn!(error = %e, "the member-local journal is compacted later");
+                local.put_off_compaction();
+                Ok(())
+            }
+            compacted => compacted,
+        }
     }
 
     /// Whether this store's log is bound to a consensus group, and the store
@@ -7855,8 +7932,8 @@ impl Deployment {
             }
         }
         self.coordinator.flush_trigger().wrote_unmeasured();
-        for (_, tree) in targets.trees.iter().filter(|(id, _)| *id != records) {
-            self.persist_memtables_in_order(tree, true)?;
+        for (id, tree) in targets.trees.iter().filter(|(id, _)| *id != records) {
+            self.persist_memtables_in_order(Some(*id), tree, true)?;
         }
         #[cfg(feature = "columnar")]
         for registry in targets.tables.values() {
@@ -7919,7 +7996,7 @@ impl Deployment {
             coverage.note_based(id, next);
         }
         self.coordinator.flush_trigger().wrote_unmeasured();
-        self.flush_memtables(records)?;
+        self.write_out(id, records)?;
         coverage.set_purged_below(next);
         Ok(())
     }
@@ -8956,7 +9033,10 @@ impl Deployment {
         self.apply_proposal_at(&mutations, commit_ts)?;
         // No journal keeps it: the catalog's records are made durable before
         // the change is answered, as a namespace outlives any write into it.
-        self.flush_memtables(self.system_tree(Partition::Deployment)?)
+        self.write_out(
+            TreeId::system(Partition::Deployment),
+            self.system_tree(Partition::Deployment)?,
+        )
     }
 
     /// See through the catalog changes `effects`, just applied, make: the
@@ -9140,7 +9220,7 @@ impl Deployment {
     ) -> StorageResult<()> {
         let flush = || {
             set.iter()
-                .try_for_each(|(_, tree)| self.persist_memtables_in_order(tree, true))
+                .try_for_each(|(id, tree)| self.persist_memtables_in_order(Some(id), tree, true))
                 .and_then(|()| self.flush_tables_of(set))
         };
         flush()?;
@@ -9197,7 +9277,7 @@ impl Deployment {
         for table_id in registry.table_ids() {
             registry
                 .with_live(&table_id, |tree| {
-                    self.persist_memtables_in_order(tree, true)
+                    self.persist_memtables_in_order(None, tree, true)
                 })
                 .unwrap_or(Ok(()))?;
         }
@@ -10247,7 +10327,7 @@ impl Deployment {
     /// The journal cannot take or sync the entry, or a write names a
     /// partition the journal cannot carry.
     pub fn commit_local(&self, writes: Vec<LocalWrite>, sync: LocalSync) -> StorageResult<()> {
-        self.commit_local_in(None, writes, sync)
+        self.commit_local_in(None, writes, sync, &RecordRoom::BESIDE_PROMISES)
     }
 
     /// [`Self::commit_local`] of records of `namespace`'s trees beside the
@@ -10261,6 +10341,7 @@ impl Deployment {
         namespace: Option<NamespaceId>,
         writes: Vec<LocalWrite>,
         sync: LocalSync,
+        room: &RecordRoom,
     ) -> StorageResult<()> {
         if writes.is_empty() {
             return Ok(());
@@ -10281,8 +10362,10 @@ impl Deployment {
         if !consensus {
             self.space.admit_free_space_recovery()?;
         }
-        // Inside the footprint's recovery reserve, never past its limit.
-        let _admitted = if self.footprints.is_empty() || consensus {
+        // Inside the footprint's recovery reserve, never past its limit. What
+        // an unadmitted record grows is still held to the limit.
+        let unadmitted = consensus || matches!(room.0, Room::WithinLimit);
+        let _admitted = if self.footprints.is_empty() || unadmitted {
             crate::engine::footprint::Admitted::default()
         } else {
             let data = writes
@@ -10415,7 +10498,7 @@ impl Deployment {
         // Not over a lost beginning: the bound would say the Raft tree holds
         // records no one has settled yet ([`Self::bind_consensus_log`]).
         if compact && !local.beginning_lost() {
-            self.compact_local_journal(local)?;
+            self.compact_due_local_journal(local)?;
         }
         Ok(())
     }
@@ -10987,7 +11070,7 @@ impl StorageEngine {
     ///
     /// The partition does not exist or its flush fails.
     pub fn persist_partition(&self, part: Partition) -> StorageResult<()> {
-        self.flush_memtables(self.tree(part)?)
+        self.write_out(self.tree_id(part), self.tree(part)?)
     }
 }
 
@@ -11083,8 +11166,8 @@ impl Deployment {
     /// under the limit is the room the store needs to open again and the
     /// journal holds what was not flushed.
     pub fn persist(&self) -> StorageResult<()> {
-        for (_, tree) in self.coordinator.trees() {
-            self.persist_memtables_in_order(&tree, true)?;
+        for (id, tree) in self.coordinator.trees() {
+            self.persist_memtables_in_order(Some(id), &tree, true)?;
         }
         self.persist_columnar_and_devices()
     }
@@ -11100,14 +11183,20 @@ impl Deployment {
     }
 
     /// [`Self::write_memtables_in_order`], leaving the next open its room
-    /// ([`Self::leaving_room_to_open`]).
+    /// ([`Self::leaving_room_to_open`]) and, while `partition` names a tree
+    /// under repair, admitted writes theirs
+    /// ([`RepairMarks::beside_promises`]). `None` for a table's tree, whose
+    /// rebuild is not among those marks.
     fn persist_memtables_in_order<T: AbstractTree + ?Sized>(
         &self,
+        partition: Option<TreeId>,
         tree: &T,
         barrier: bool,
     ) -> StorageResult<()> {
         let _leaving = self.leaving_room_to_open();
-        self.write_memtables_in_order(tree, barrier)
+        self.write_memtables_in_order(tree, barrier, || {
+            partition.and_then(|id| RepairMarks::beside_promises(&self.repairs, id))
+        })
     }
 
     /// [`Self::persist`] for a member that stops: the same writes and the
@@ -11126,19 +11215,16 @@ impl Deployment {
     ///
     /// As [`Self::persist`]: what is refused for room stays in the journal.
     pub fn persist_at_stop(&self) -> StorageResult<()> {
-        let trees: Vec<lsm_tree::AnyTree> = self
-            .coordinator
-            .trees()
-            .into_iter()
-            .map(|(_, tree)| tree)
-            .collect();
-        for tree in &trees {
-            self.persist_memtables_in_order(tree, false)?;
+        let trees = self.coordinator.trees();
+        for (id, tree) in &trees {
+            self.persist_memtables_in_order(Some(*id), tree, false)?;
         }
-        barriers_side_by_side(&trees, TREE_BARRIER_THREADS, |tree| {
+        barriers_side_by_side(&trees, TREE_BARRIER_THREADS, |(id, tree)| {
             // On the thread that runs the barrier: its manifest write is
-            // growth the journal stands in for, as the tables' was.
+            // growth the journal stands in for, as the tables' was, beside
+            // the same promises.
             let _leaving = self.leaving_room_to_open();
+            let _beside = RepairMarks::beside_promises(&self.repairs, *id);
             tree.persist_flushes().map_err(StorageError::from)
         })?;
         self.persist_columnar_and_devices()
@@ -11216,6 +11302,16 @@ impl Deployment {
         self.sync_tree_devices(tree)
     }
 
+    /// [`Self::flush_memtables`] of tree `id` for whoever does not repair it:
+    /// while it is under repair, what is written takes only the room admitted
+    /// writes leave ([`RepairMarks::beside_promises`]).
+    fn write_out(&self, id: TreeId, tree: &lsm_tree::AnyTree) -> StorageResult<()> {
+        self.write_memtables_in_order(tree, true, || {
+            RepairMarks::beside_promises(&self.repairs, id)
+        })?;
+        self.sync_tree_devices(tree)
+    }
+
     /// Make durable what `tree` synced only in order: flush the device
     /// caches under it. Nothing to do under a full sync.
     fn sync_tree_devices<T: AbstractTree + ?Sized>(&self, tree: &T) -> StorageResult<()> {
@@ -11229,16 +11325,22 @@ impl Deployment {
     /// synced in the trees' mode, durable under a full sync, ordered under a
     /// barrier until [`Self::sync_endpoint_devices`].
     fn flush_memtables_in_order<T: AbstractTree + ?Sized>(&self, tree: &T) -> StorageResult<()> {
-        self.write_memtables_in_order(tree, true)
+        self.write_memtables_in_order(tree, true, || None)
     }
 
     /// [`Self::flush_memtables_in_order`], with its barrier under the flush
     /// lock when `barrier`, or without it for a caller that runs the
     /// barriers itself ([`Self::persist_at_stop`]).
+    ///
+    /// `beside_promises` gives the scope of a write that must leave admitted
+    /// writes their room. It is asked under the flush lock once the newest
+    /// memtable to write is chosen: a repair that begins later writes only
+    /// newer ones.
     fn write_memtables_in_order<T: AbstractTree + ?Sized>(
         &self,
         tree: &T,
         barrier: bool,
+        beside_promises: impl FnOnce() -> Option<crate::engine::footprint::MaintenanceScope>,
     ) -> StorageResult<()> {
         let lock = tree.get_flush_lock();
         // The newest memtable this persist writes, sealed before the journal
@@ -11259,6 +11361,8 @@ impl Deployment {
         if let Some(local) = &self.local_journal {
             local.sync()?;
         }
+        // After the syncs: the journals write in the room they were promised.
+        let _beside = beside_promises();
         if let Some(through) = through {
             // In portions, the oldest sealed memtables that fit the room on
             // the endpoint level 0 lands on: a set larger than that room
@@ -11486,6 +11590,15 @@ impl Deployment {
         *self.on_columnar_row.lock() = hook;
     }
 
+    /// Tell `hook` of each flush of a partition's tree a background worker
+    /// ends, landed or refused. For tests of what such a flush takes.
+    #[cfg(any(test, feature = "test-faults"))]
+    pub fn on_background_flush(&self, hook: crate::engine::flush::FlushEnded) {
+        if let Some(manager) = &self.flush_manager {
+            manager.on_ended(hook);
+        }
+    }
+
     /// Run `hook` once an install has put a snapshot's rows in a table's
     /// tree, before it writes anything more to it. For tests of a member
     /// stopped there.
@@ -11646,7 +11759,7 @@ impl StorageEngine {
     pub fn force_compaction(&self, part: Partition) -> StorageResult<()> {
         let tree = self.tree(part)?;
         // Flush memtable so compaction sees the latest data.
-        self.flush_memtables(tree)?;
+        self.write_out(self.tree_id(part), tree)?;
         // Compact/GC up to the CURRENT watermark only — never advance it here.
         // The watermark is the seqno below which no reader needs history; an
         // unpinned time-travel / AS OF read holds an older seqno the controller
@@ -14307,11 +14420,26 @@ impl Drop for PartitionRepair<'_> {
 /// of each tree have begun ([`Deployment::enter_repair`]); and the trees that
 /// have back what the open's repair of them lost.
 #[derive(Debug, Default)]
-struct RepairMarks {
+pub(crate) struct RepairMarks {
     under: rustc_hash::FxHashSet<TreeId>,
     running: rustc_hash::FxHashSet<TreeId>,
     begun: rustc_hash::FxHashMap<TreeId, u64>,
     restored: rustc_hash::FxHashSet<TreeId>,
+}
+
+impl RepairMarks {
+    /// The scope of a flush of tree `id` made by whoever does not repair it:
+    /// while the tree is under repair, a refused repair's included, its
+    /// memtables hold rows the repair put there, which take only the room
+    /// admitted writes leave, whoever writes them out. The marks are held
+    /// for the look alone.
+    pub(crate) fn beside_promises(
+        marks: &parking_lot::Mutex<Self>,
+        id: TreeId,
+    ) -> Option<crate::engine::footprint::MaintenanceScope> {
+        let under = marks.lock().under.contains(&id);
+        under.then(crate::engine::footprint::MaintenanceScope::enter)
+    }
 }
 
 /// Why one log entry of a cut's continuation was not taken.
@@ -14766,7 +14894,7 @@ impl Drop for Deployment {
         self.closing = self.leaving_room_to_open();
         for (_, tree) in self.coordinator.trees() {
             let flushed = self
-                .write_memtables_in_order(&tree, true)
+                .flush_memtables_in_order(&tree)
                 .and_then(|()| self.sync_tree_devices(&tree));
             if let Err(e) = flushed {
                 tracing::debug!(error = %e, "final memtable flush skipped");

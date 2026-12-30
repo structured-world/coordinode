@@ -1294,6 +1294,7 @@ impl coordinode_storage::engine::index_copies::IndexCopyQualifier for PeerProof 
         &self,
         _: &StorageEngine,
         _: Option<&[u8]>,
+        _: &coordinode_storage::engine::core::RecordRoom,
     ) -> coordinode_storage::error::StorageResult<()> {
         Ok(())
     }

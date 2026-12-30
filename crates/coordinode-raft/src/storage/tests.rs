@@ -1752,6 +1752,513 @@ async fn an_install_that_runs_out_of_room_partway_is_finished_later() {
     assert!(stopped_after > 0, "no install stopped inside a tree");
 }
 
+/// An entry the log took and has not written yet is written before a snapshot
+/// install grows anything, in the room it was promised; the install then
+/// waits for room of its own and completes.
+/// Bug prevented: the install took the promised room, and the write met the
+/// limit, which stops the log and the member with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_install_leaves_the_log_the_room_of_what_it_is_writing() {
+    use crate::cluster::{append_boundary::AppendBoundary, grpc_server::reserve_entries};
+
+    // The entry the snapshot ends with. The log takes about twice as much for
+    // it, its segment being charged that far ahead.
+    const WRITTEN: usize = 2 << 20;
+    // Less than the install takes.
+    const BESIDE: u64 = 3 << 19;
+    log_steps();
+    let mut member = full_member().await;
+    let engine = Arc::clone(&member.engine);
+    engine.space().set_check_interval_ms(NO_READING_MS);
+    let mut log = LogStore::open(Arc::clone(&engine)).expect("open the log");
+    member.sm = member.sm.with_log(&log.oplog_handle());
+    let first = node_key_entry(1, 1000, b"node:1:stale", b"x");
+    append_durable(&mut log, vec![first]).await;
+    let snapshot = received(&engine, &member.bytes);
+    let gate = Arc::clone(&member.sm.gate);
+
+    let footprint = engine.footprints().get("default").expect("a limit");
+    let request = openraft::raft::AppendEntriesRequest {
+        vote: Vote::new_committed(1, 0),
+        prev_log_id: Some(log_id(1, 1)),
+        entries: vec![node_key_entry(2, 2000, b"node:1:a", &noise(WRITTEN))],
+        leader_commit: None,
+    };
+    let reserved = reserve_entries(engine.space(), &AppendBoundary::default(), &request)
+        .unwrap_or_else(|e| unreachable!("room for the entry: {e}"));
+    let promised = footprint.admitted();
+    assert!(promised >= WRITTEN as u64, "{promised} for {WRITTEN}");
+    let scratch = member.dir.path().join("scratch");
+    let taken = take_all_room(&engine, &scratch);
+    taken.truncate_to(taken.bytes() - promised - BESIDE);
+
+    // The log's writer stops before its next write.
+    let (stopped, stops) = std::sync::mpsc::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn({
+        let oplog = Arc::clone(&log.oplog);
+        move || {
+            let _held = oplog.lock().expect("the log runs");
+            stopped.send(()).expect("the test waits");
+            // Ends when the sender is dropped.
+            released.recv().unwrap_or_default();
+        }
+    });
+    stops.recv().expect("held");
+    let (tx, written) = <TypeConfig as openraft::type_config::TypeConfigExt>::oneshot();
+    log.append(request.entries, IOFlushed::signal(tx))
+        .await
+        .expect("the log takes it");
+
+    let before = room_waits();
+    {
+        let mut install = core::pin::pin!(member.sm.install_snapshot(&member.meta, snapshot));
+        assert!(futures_util::poll!(install.as_mut()).is_pending());
+        // An install that began has the gate; let it take what room it can,
+        // to its end or until it waits for more.
+        let began = gate.state.try_lock().is_err();
+        if began {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while room_waits() <= before {
+                assert!(Instant::now() < deadline, "it neither waits nor ends");
+                let step = tokio::time::timeout(Duration::from_millis(10), install.as_mut());
+                if step.await.is_ok() {
+                    break;
+                }
+            }
+        }
+        drop(release);
+        holder.join().expect("the holder");
+        written
+            .await
+            .expect("answered")
+            .expect("the entry's write has the room it was promised");
+        drop(reserved);
+        assert!(!began, "the install began before the write");
+
+        until_it_waits(before, install.as_mut()).await;
+        give_room_back(&engine, &scratch, taken);
+        tokio::time::timeout(Duration::from_secs(20), install)
+            .await
+            .expect("room coming back wakes the install")
+            .expect("the snapshot installs");
+    }
+    assert_eq!(holds(&engine), (false, true), "exactly the snapshot");
+    assert!(charged(&engine) <= crate::limited_store::LIMIT);
+}
+
+/// Who writes out what a refused repair left in memory, while the room is
+/// still promised.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WrittenOutBy {
+    Nobody,
+    /// A persist of the store, which returns once it has tried.
+    Persist,
+    /// A persist of the repaired partition alone, which returns likewise.
+    PersistPartition,
+    /// A flush worker the monitor hands the sealed memtables to.
+    Worker,
+}
+
+/// A partition repaired from a checkpoint leaves the room promised to the log
+/// alone to its durable end: the checkpoint's rows fit beside the promise, the
+/// tables of the replayed tail do not, so the repair ends refused and owed,
+/// and the promised write lands. With more room the same repair gives the
+/// exact rows and their position, here and after a restart.
+/// Bug prevented: only the first half of the repair left the promised room,
+/// and the flush of the tail took it from a write the log was let in for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repair_leaves_the_log_its_room_when_the_replayed_tail_is_written() {
+    refused_repair_leaves_the_promised_room(WrittenOutBy::Nobody).await;
+}
+
+/// As above, with the store persisted while the repair is owed.
+/// Bug prevented: the persist wrote the rows the repair left in memory into
+/// the promised room, since only the repair's own thread left it alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_persist_beside_an_owed_repair_leaves_the_log_its_room() {
+    refused_repair_leaves_the_promised_room(WrittenOutBy::Persist).await;
+}
+
+/// As above, with the repaired partition alone persisted.
+/// Bug prevented: the rule held for a persist of the whole store and not for
+/// the same tree asked for by its partition.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partition_persist_beside_an_owed_repair_leaves_the_log_its_room() {
+    refused_repair_leaves_the_promised_room(WrittenOutBy::PersistPartition).await;
+}
+
+/// As above, with a flush worker taking up what the repair left in memory.
+/// Bug prevented: as with the persist, by a thread nobody asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_background_flush_beside_an_owed_repair_leaves_the_log_its_room() {
+    refused_repair_leaves_the_promised_room(WrittenOutBy::Worker).await;
+}
+
+/// The member-local journal is due a compaction by the commit points alone
+/// while the Schema tree, which holds a record of it, is owed a repair whose
+/// replayed tail has no room but that promised to an admitted write.
+/// Bug prevented: the compaction wrote the tail out into the promised room, or
+/// its refusal failed the commit point already recorded, which stopped the
+/// writer of the consensus log for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_compaction_beside_an_owed_repair_leaves_the_log_its_room() {
+    use openraft::entry::RaftEntry;
+
+    /// The entry at `index` is committed: the log's writer records it in the
+    /// member-local journal. Waited for each time, as one still queued is
+    /// replaced by the next.
+    async fn commit_point(log: &mut LogStore, index: u64) {
+        let point = Some(log_id(1, index));
+        log.save_committed(point).await.expect("queued");
+        assert_eq!(log.read_committed().await.expect("recorded"), point);
+    }
+
+    const PROMISED: u64 = 8 << 20;
+    // More than the checkpoint's rows take, less than the tail does.
+    const BESIDE: u64 = 2 << 20;
+    const TAIL: usize = 4 << 20;
+    // More records than the open and the guard write.
+    const EVERY: u64 = 16;
+    // Sixteen intervals make a deferred record compact the journal itself.
+    const OVERDUE: u64 = 16 * EVERY;
+    let schema_row = |index: u64, key: &[u8], value: Vec<u8>| {
+        Entry::new_normal(
+            log_id(1, index),
+            Request::single(RaftProposal {
+                id: coordinode_core::txn::proposal::ProposalId::from_raw(index),
+                mutations: unit![Mutation::Put {
+                    partition: PartitionId::Schema,
+                    key: key.to_vec(),
+                    value,
+                }],
+                commit_ts: Timestamp::from_raw(index * 1000),
+                start_ts: Timestamp::from_raw(index * 1000 - 1),
+                bypass_rate_limiter: false,
+            }),
+        )
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut config = limited_config(dir.path());
+    // Only the compaction under test writes tables.
+    config.flush_workers = 0;
+    config.compaction_workers = 0;
+    config.max_memtable_age_secs = 0;
+    config.endpoints[0].recovery_reserve_bytes = Some(16 << 20);
+    config.local_journal_compact_entries = EVERY;
+    let engine = Arc::new(StorageEngine::open(&config).expect("open"));
+    let mut log = LogStore::open(Arc::clone(&engine)).expect("log");
+    let mut sm = CoordinodeStateMachine::new(Arc::clone(&engine)).expect("open");
+    let membership = openraft::Membership::new(
+        vec![std::collections::BTreeSet::from([1])],
+        std::collections::BTreeMap::from([(1, MemberNode::new("http://node-1".into(), None))]),
+    )
+    .expect("a uniform configuration");
+    let first = vec![
+        Entry::new_membership(log_id(1, 0), membership),
+        schema_row(1, b"zz:b", b"b1".to_vec()),
+    ];
+    append_durable(&mut log, first.clone()).await;
+    apply_entries(&mut sm, first).await;
+    let ckpt_root = tempfile::tempdir().expect("tempdir");
+    let ckpt = ckpt_root.path().join("c");
+    checkpoint_off_runtime(&engine, &ckpt).await;
+    // The member's own guard, durable in its journal alone.
+    let flushes = engine.memtable_flushes();
+    engine.begin_index_transfer().expect("guard");
+    assert_eq!(engine.memtable_flushes(), flushes, "compacted already");
+    let tail = vec![schema_row(2, b"zz:a", noise(TAIL))];
+    append_durable(&mut log, tail.clone()).await;
+    apply_entries(&mut sm, tail).await;
+
+    let entries = log.oplog_handle();
+    let repair = || {
+        let (engine, entries, ckpt) = (Arc::clone(&engine), entries.clone(), ckpt.clone());
+        tokio::task::spawn_blocking(move || {
+            rebuild_partition_from_checkpoint(&engine, &entries, &ckpt, Partition::Schema)
+        })
+    };
+    let schema = engine.tree_id(Partition::Schema);
+    let segments = || -> std::collections::BTreeSet<std::path::PathBuf> {
+        std::fs::read_dir(dir.path().join("local-journal").join("0"))
+            .expect("the local journal")
+            .map(|entry| entry.expect("entry").path())
+            .collect()
+    };
+    let footprint = Arc::clone(engine.footprints().get("default").expect("a limit"));
+    let promised = footprint
+        .admit(PROMISED, Admit::Recovery)
+        .expect("room for the write");
+    footprint.set_limit(footprint.committed() + BESIDE, 0);
+    let refused = repair().await.expect("repair task");
+    let refused = refused.expect_err("the tail's tables fit only in the promised room");
+    assert!(
+        refused.to_string().contains("capacity exhausted"),
+        "{refused}"
+    );
+    assert_eq!(engine.pending_rebuilds().expect("intents"), [schema]);
+
+    // The journal falls overdue. How many records it held is not known here,
+    // so a whole overdue count of them is written.
+    let kept = segments();
+    let flushes = engine.memtable_flushes();
+    for _ in 0..OVERDUE {
+        commit_point(&mut log, 2).await;
+    }
+    assert!(
+        engine.memtable_flushes() > flushes,
+        "no compaction was tried"
+    );
+    // The write has what it was promised.
+    drop(promised);
+    let landed = engine
+        .footprints()
+        .file(&dir.path().join("landed"))
+        .expect("a charge");
+    landed.grow_to(PROMISED).expect("the promised room");
+    // Nor did the refusal stop the writer of the log.
+    let next = vec![schema_row(3, b"zz:c", b"c1".to_vec())];
+    append_durable(&mut log, next.clone()).await;
+    let after = segments();
+    assert!(kept.is_subset(&after), "{kept:?} purged: {after:?}");
+    // Tried again an interval later, not with each record.
+    let tried = engine.memtable_flushes();
+    commit_point(&mut log, 2).await;
+    commit_point(&mut log, 2).await;
+    assert!(
+        engine.memtable_flushes() <= tried + 1,
+        "every commit point tries the whole compaction again"
+    );
+
+    // With room again the ordinary compaction goes through by itself.
+    footprint.set_limit(crate::limited_store::LIMIT, 0);
+    repair()
+        .await
+        .expect("repair task")
+        .expect("room for the tail");
+    for _ in 0..OVERDUE {
+        commit_point(&mut log, 3).await;
+    }
+    apply_entries(&mut sm, next).await;
+    assert!(
+        kept.is_disjoint(&segments()),
+        "the journal is compacted once there is room"
+    );
+    let whole = |engine: &StorageEngine| {
+        let read = |key: &[u8]| {
+            let row = engine.get(Partition::Schema, key).expect("get");
+            row.map(|row| row.to_vec())
+        };
+        assert_eq!(read(b"zz:b").as_deref(), Some(&b"b1"[..]));
+        assert!(read(b"zz:a") == Some(noise(TAIL)), "the tail");
+        assert_eq!(read(b"zz:c").as_deref(), Some(&b"c1"[..]));
+        assert!(engine.index_transfer_pending().expect("guard"), "the guard");
+        assert!(engine.pending_rebuilds().expect("intents").is_empty());
+    };
+    whole(&engine);
+
+    drop((sm, log, entries, footprint, landed, engine));
+    let engine = Arc::new(StorageEngine::open(&config).expect("reopen"));
+    whole(&engine);
+    let mut log = LogStore::open(engine).expect("reopen the log");
+    let point = log.read_committed().await.expect("commit point");
+    assert_eq!(point, Some(log_id(1, 3)));
+}
+
+async fn refused_repair_leaves_the_promised_room(by: WrittenOutBy) {
+    use openraft::entry::RaftEntry;
+
+    const PROMISED: u64 = 8 << 20;
+    // More than the checkpoint's rows take, less than the tail does.
+    const BESIDE: u64 = 2 << 20;
+    const TAIL: usize = 4 << 20;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut config = limited_config(dir.path());
+    // The live tree writes no tables, so it gives back no room of its own:
+    // nothing is due by age, and a memtable is due by size at half the
+    // reserve, past the tail.
+    config.flush_workers = usize::from(by == WrittenOutBy::Worker);
+    config.compaction_workers = 0;
+    config.max_memtable_age_secs = 0;
+    config.endpoints[0].recovery_reserve_bytes = Some(16 << 20);
+    let engine = Arc::new(StorageEngine::open(&config).expect("open"));
+    let mut log = LogStore::open(Arc::clone(&engine)).expect("log");
+    let mut sm = CoordinodeStateMachine::new(Arc::clone(&engine)).expect("open");
+    let membership = openraft::Membership::new(
+        vec![std::collections::BTreeSet::from([1])],
+        std::collections::BTreeMap::from([(1, MemberNode::new("http://node-1".into(), None))]),
+    )
+    .expect("a uniform configuration");
+    let first = vec![
+        Entry::new_membership(log_id(1, 0), membership),
+        node_key_entry(1, 1000, b"node:1:b", b"b1"),
+    ];
+    append_durable(&mut log, first.clone()).await;
+    apply_entries(&mut sm, first).await;
+    let ckpt_root = tempfile::tempdir().expect("tempdir");
+    let ckpt = ckpt_root.path().join("c");
+    checkpoint_off_runtime(&engine, &ckpt).await;
+    let tail = vec![node_key_entry(2, 2000, b"node:1:a", &noise(TAIL))];
+    append_durable(&mut log, tail.clone()).await;
+    apply_entries(&mut sm, tail).await;
+    // Neither the checkpoint nor the log has it: gone once the tree is
+    // replaced.
+    engine
+        .put(Partition::Node, b"node:1:stale", b"x")
+        .expect("put");
+
+    let repair = || {
+        let (engine, oplog, ckpt) = (Arc::clone(&engine), log.oplog_handle(), ckpt.clone());
+        tokio::task::spawn_blocking(move || {
+            rebuild_partition_from_checkpoint(&engine, &oplog, &ckpt, Partition::Node)
+        })
+    };
+    let read = |engine: &StorageEngine, key: &[u8]| {
+        let row = engine.get(Partition::Node, key).expect("get");
+        row.map(|row| row.to_vec())
+    };
+    let node = engine.tree_id(Partition::Node);
+    let footprint = Arc::clone(engine.footprints().get("default").expect("a limit"));
+    let promised = footprint
+        .admit(PROMISED, Admit::Recovery)
+        .expect("room for the write");
+    footprint.set_limit(footprint.committed() + BESIDE, 0);
+    // How the last flush of the tail by a worker ended. One that landed less
+    // wrote a memtable sealed before the tail was in it; the monitor asks for
+    // the next one then.
+    let ended = tokio::sync::watch::Sender::new(None::<Result<u64, String>>);
+    engine.on_background_flush(Box::new({
+        let ended = ended.clone();
+        move |tree, outcome| {
+            if tree == node && !matches!(outcome, Ok(landed) if landed < TAIL as u64) {
+                ended.send_replace(Some(outcome));
+            }
+        }
+    }));
+
+    let refused = repair().await.expect("repair task");
+
+    let written_out = match by {
+        WrittenOutBy::Nobody => None,
+        WrittenOutBy::Persist => Some(engine.persist().map_err(|e| e.to_string())),
+        WrittenOutBy::PersistPartition => {
+            let persisted = engine.persist_partition(Partition::Node);
+            Some(persisted.map_err(|e| e.to_string()))
+        }
+        WrittenOutBy::Worker => {
+            // One refused while the repair ran is not the one asked for here;
+            // tables that landed then leave this one nothing to write.
+            ended.send_if_modified(|ended| {
+                let refused = matches!(ended, Some(Err(_)));
+                if refused {
+                    *ended = None;
+                }
+                refused
+            });
+            let mut outcome = ended.subscribe();
+            engine.footprints().squeeze();
+            let outcome = outcome.wait_for(Option::is_some);
+            let outcome = tokio::time::timeout(Duration::from_secs(20), outcome)
+                .await
+                .expect("no worker took up the memtables")
+                .expect("the sender is here")
+                .clone();
+            outcome.map(|outcome| outcome.map(|_landed| ()))
+        }
+    };
+
+    // Whatever the repair answered, and whoever wrote after it, the write has
+    // what it was promised.
+    drop(promised);
+    let landed = engine
+        .footprints()
+        .file(&dir.path().join("landed"))
+        .expect("a charge");
+    landed.grow_to(PROMISED).expect("the promised room");
+    let refused = refused.expect_err("the tail's tables fit only in the promised room");
+    assert!(
+        refused.to_string().contains("capacity exhausted"),
+        "{refused}"
+    );
+    if let Some(written_out) = written_out {
+        let e = written_out.expect_err("the tail fits only in the promised room");
+        // A worker's refusal comes as the endpoint gave it.
+        assert!(
+            e.contains("capacity exhausted") || e.contains("footprint limit reached"),
+            "{e}"
+        );
+    }
+    assert_eq!(
+        read(&engine, b"node:1:stale"),
+        None,
+        "refused past the replacement"
+    );
+    assert_eq!(engine.pending_rebuilds().expect("intents"), [node]);
+
+    footprint.set_limit(crate::limited_store::LIMIT, 0);
+    repair()
+        .await
+        .expect("repair task")
+        .expect("room for the tail");
+    let whole = |engine: &StorageEngine| {
+        assert_eq!(read(engine, b"node:1:b").as_deref(), Some(&b"b1"[..]));
+        assert!(read(engine, b"node:1:a") == Some(noise(TAIL)), "the tail");
+        assert_eq!(read(engine, b"node:1:stale"), None);
+        assert!(engine.pending_rebuilds().expect("intents").is_empty());
+        let base = engine.raft_coverage().expect("coverage").base_of(node);
+        assert_eq!(base, Some(3), "through entry 2");
+    };
+    whole(&engine);
+
+    drop((sm, log, footprint, landed, engine));
+    whole(&StorageEngine::open(&config).expect("reopen"));
+}
+
+/// An install behind a log that stopped with an entry it never wrote ends
+/// with that, and replaces nothing: the entry may have been acknowledged by
+/// nobody, but the log cannot say so.
+/// Bug prevented: a stopped log releases its waiters as a written one does,
+/// and the install went on.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_install_behind_a_stopped_log_replaces_nothing() {
+    use crate::cluster::{append_boundary::AppendBoundary, grpc_server::reserve_entries};
+
+    let mut member = full_member().await;
+    let engine = Arc::clone(&member.engine);
+    let mut log = LogStore::open(Arc::clone(&engine)).expect("open the log");
+    member.sm = member.sm.with_log(&log.oplog_handle());
+    let first = node_key_entry(1, 1000, b"node:1:stale", b"x");
+    append_durable(&mut log, vec![first]).await;
+    let snapshot = received(&engine, &member.bytes);
+    let request = openraft::raft::AppendEntriesRequest {
+        vote: Vote::new_committed(1, 0),
+        prev_log_id: Some(log_id(1, 1)),
+        // The entry the snapshot ends with.
+        entries: vec![node_key_entry(2, 2000, b"node:1:a", &noise(2 << 20))],
+        leader_commit: None,
+    };
+    let _reserved = reserve_entries(engine.space(), &AppendBoundary::default(), &request)
+        .unwrap_or_else(|e| unreachable!("room for the entry: {e}"));
+    log.oplog.lock().expect("oplog").fail_writes();
+    let (tx, written) = <TypeConfig as openraft::type_config::TypeConfigExt>::oneshot();
+    log.append(request.entries, IOFlushed::signal(tx))
+        .await
+        .expect("the log takes it");
+    written
+        .await
+        .expect("answered")
+        .expect_err("the write fails");
+
+    let install = member.sm.install_snapshot(&member.meta, snapshot);
+    let stopped = tokio::time::timeout(Duration::from_secs(20), install)
+        .await
+        .expect("a stopped log ends the wait")
+        .expect_err("the entry was never written");
+    assert!(stopped.to_string().contains("the log stopped"), "{stopped}");
+    assert_eq!(holds(&engine), (true, false), "what stood before");
+    assert!(!engine.deployment().install_unfinished());
+}
+
 /// An install that ran out of room at its second tree leaves the first
 /// replaced and the second as it was. A read that passed its fence before
 /// the install began and binds its view now sees neither together: the

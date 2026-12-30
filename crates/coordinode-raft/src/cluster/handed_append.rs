@@ -14,7 +14,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt as _};
+use tokio::sync::mpsc;
 
 /// The most requests of one stream handed over and unanswered.
 const MOST_UNANSWERED: usize = 64;
@@ -172,6 +173,10 @@ where
     input: Option<Pin<Box<I>>>,
     unanswered: Unanswered<F, K>,
     ends: fn(&F::Output) -> bool,
+    /// Whether others wait for what a request holds.
+    awaited: fn(&K) -> bool,
+    /// A request holding what others wait for was left unanswered.
+    others_wait: bool,
 }
 
 impl<I, F, K> AnswersInOrder<I, F, K>
@@ -182,11 +187,13 @@ where
 {
     /// The answers to the appends of `input`, each with what it holds.
     /// Called on a runtime.
-    pub(super) fn new(input: I, ends: fn(&F::Output) -> bool) -> Self {
+    fn new(input: I, ends: fn(&F::Output) -> bool, awaited: fn(&K) -> bool) -> Self {
         Self {
             input: Some(Box::pin(input)),
             unanswered: Unanswered::new(),
             ends,
+            awaited,
+            others_wait: false,
         }
     }
 
@@ -194,6 +201,7 @@ where
         if (self.ends)(&answer) {
             self.input = None;
             self.unanswered.leave();
+            self.others_wait = false;
         }
         Poll::Ready(Some(answer))
     }
@@ -242,12 +250,139 @@ where
                 Poll::Ready(Some((append, held))) => {
                     let mut request = Handed::Waiting(Box::pin(append), held);
                     request.poll(cx);
+                    if let Handed::Waiting(_, Some(held)) = &request
+                        && (this.awaited)(held)
+                    {
+                        this.others_wait = true;
+                    }
                     this.unanswered.requests.push_back(request);
                 }
                 Poll::Ready(None) => this.input = None,
                 Poll::Pending => return Poll::Pending,
             }
         }
+    }
+}
+
+impl<I, F, K> AnswersInOrder<I, F, K>
+where
+    I: Stream<Item = (F, Option<K>)> + Send + 'static,
+    F: Future<Output: Send> + Send + 'static,
+    K: Send + 'static,
+{
+    /// Give the answers to a reader that may stop reading. The requests over
+    /// by then are asked for their answers meanwhile, none is taken, and the
+    /// answers wait in place; with the reader gone this is dropped.
+    async fn give_to(mut self, reader: mpsc::Sender<F::Output>) {
+        loop {
+            let place = tokio::select! {
+                biased;
+                place = reader.reserve() => place,
+                () = std::future::poll_fn(|cx| {
+                    for request in &mut self.unanswered.requests {
+                        request.poll(cx);
+                    }
+                    Poll::<()>::Pending
+                }) => return,
+            };
+            let Ok(place) = place else {
+                return;
+            };
+            tokio::select! {
+                // First: a reader that is gone has no further request taken.
+                biased;
+                () = reader.closed() => return,
+                answer = self.next() => match answer {
+                    Some(answer) => place.send(answer),
+                    None => return,
+                },
+            }
+        }
+    }
+}
+
+/// [`AnswersInOrder`] for requests that may hold what others wait for. From
+/// the first such request left unanswered on, one task per stream asks for
+/// the answers, so it lets go when the consensus answers and not when the
+/// reader of the stream comes for the next answer: a peer that stops reading
+/// keeps nobody waiting. A stream without such requests has no task.
+pub(super) struct Answers<I, F, K>
+where
+    F: Future<Output: Send> + Send + 'static,
+    K: Send + 'static,
+{
+    from: Source<I, F, K>,
+}
+
+/// Where the answers of a stream come from.
+enum Source<I, F, K>
+where
+    F: Future<Output: Send> + Send + 'static,
+    K: Send + 'static,
+{
+    /// The requests themselves; `None` only while they are given to a task.
+    Requests(Option<AnswersInOrder<I, F, K>>),
+    /// The task that has the requests.
+    Task(mpsc::Receiver<F::Output>),
+}
+
+impl<I, F, K> Answers<I, F, K>
+where
+    I: Stream<Item = (F, Option<K>)> + Send + 'static,
+    F: Future<Output: Send> + Send + 'static,
+    K: Send + 'static,
+{
+    /// The answers to the appends of `input`, each with what it holds; the
+    /// first that `ends` them is the last. Called on a runtime.
+    pub(super) fn new(input: I, ends: fn(&F::Output) -> bool, awaited: fn(&K) -> bool) -> Self {
+        Self {
+            from: Source::Requests(Some(AnswersInOrder::new(input, ends, awaited))),
+        }
+    }
+}
+
+// Nothing in it is pinned in place.
+impl<I, F, K> Unpin for Answers<I, F, K>
+where
+    F: Future<Output: Send> + Send + 'static,
+    K: Send + 'static,
+{
+}
+
+impl<I, F, K> Stream for Answers<I, F, K>
+where
+    I: Stream<Item = (F, Option<K>)> + Send + 'static,
+    F: Future<Output: Send> + Send + 'static,
+    K: Send + 'static,
+{
+    type Item = F::Output;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<F::Output>> {
+        let this = &mut *self;
+        let requests = match &mut this.from {
+            Source::Task(answers) => return answers.poll_recv(cx),
+            Source::Requests(requests) => requests,
+        };
+        let Some(own) = requests else {
+            return Poll::Ready(None);
+        };
+        let next = Pin::new(&mut *own).poll_next(cx);
+        if !own.others_wait {
+            return next;
+        }
+        let Some(own) = requests.take() else {
+            return next;
+        };
+        let runtime = own.unanswered.runtime.clone();
+        let (reader, mut answers) = mpsc::channel(1);
+        runtime.spawn(own.give_to(reader));
+        let next = match next {
+            // The task wakes this reader from here on.
+            Poll::Pending => answers.poll_recv(cx),
+            given => given,
+        };
+        this.from = Source::Task(answers);
+        next
     }
 }
 

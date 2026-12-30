@@ -26,9 +26,10 @@ use tonic::{Extensions, Request, Response, Status, Streaming};
 use tonic_types::{ErrorDetails, StatusExt};
 
 use super::admission::{Admission, MembersReply, Operation};
+use super::append_boundary::{AppendBoundary, AppendsClosed, Passage};
 use super::append_reply::AppendReply;
-use super::compaction::Publication;
-use super::handed_append::{AnswersInOrder, answered};
+use super::compaction::{Publication, PublicationTurn};
+use super::handed_append::{Answers, answered};
 use super::version::{
     HandshakeService, VersionGate, read_handshake, refusal_status, write_handshake,
 };
@@ -58,6 +59,18 @@ pub(crate) struct SnapshotIntake {
     pub(crate) publication: Publication,
     /// Which transfer is received.
     pub(crate) receiving: Receiving,
+    /// Closed to the leader's entries while a snapshot is installed.
+    pub(crate) appends: AppendBoundary,
+}
+
+impl SnapshotIntake {
+    /// The turn to install a snapshot, with no entry of a leader on its way
+    /// to the log and none let in until what is returned is dropped.
+    async fn install_turn(&self) -> (PublicationTurn, AppendsClosed) {
+        // The turn first: entries are refused only for this install.
+        let turn = self.publication.turn().await;
+        (turn, self.appends.close().await)
+    }
 }
 
 /// This server's replica of one consensus group.
@@ -109,6 +122,7 @@ type AppendAnswer =
 async fn append_one(
     raft: &Arc<RaftInstance>,
     space: &coordinode_storage::engine::space::SpaceGuard,
+    boundary: &AppendBoundary,
     catch_up: &super::catch_up::CatchUp,
     req: openraft::raft::AppendEntriesRequest<TypeConfig>,
 ) -> Result<openraft::raft::AppendResult<TypeConfig>, Status> {
@@ -116,7 +130,7 @@ async fn append_one(
         catch_up.note(&req);
         raft.append_entries(req).await
     } else {
-        let room = reserve_entries(space, &req)?;
+        let room = reserve_entries(space, boundary, &req)?;
         catch_up.note(&req);
         let raft = Arc::clone(raft);
         answered(async move { raft.append_entries(req).await }, room).await
@@ -134,6 +148,7 @@ async fn append_one(
 fn append_each(
     raft: &Arc<RaftInstance>,
     space: Arc<coordinode_storage::engine::space::SpaceGuard>,
+    boundary: AppendBoundary,
     catch_up: super::catch_up::CatchUp,
     input: impl Stream<Item = openraft::raft::AppendEntriesRequest<TypeConfig>> + Send + 'static,
     cut: Arc<parking_lot::Mutex<Option<Status>>>,
@@ -143,7 +158,7 @@ fn append_each(
         let room = if req.entries.is_empty() {
             None
         } else {
-            match reserve_entries(&space, &req) {
+            match reserve_entries(&space, &boundary, &req) {
                 Ok(room) => Some(room),
                 Err(refused) => {
                     *cut.lock() = Some(refused);
@@ -156,13 +171,25 @@ fn append_each(
         let append = async move { raft.append_entries(req).await };
         futures_util::future::ready(Some((append, room)))
     });
-    AnswersInOrder::new(appends, |answer: &AppendAnswer| {
-        !matches!(answer, Ok(Ok(_)))
-    })
+    // An install waits for a request let through until the consensus answered
+    // it, whether or not the leader reads the answers.
+    Answers::new(
+        appends,
+        |answer: &AppendAnswer| !matches!(answer, Ok(Ok(_))),
+        |handed: &Handed| handed.passage.is_some(),
+    )
 }
 
 /// The room a request's entries hold while it is handled.
 type Reserved = Result<Rooms, Status>;
+
+/// A request's entries on their way to a log with a hard limit.
+pub(crate) struct Handed {
+    _rooms: Rooms,
+    /// Let go last: an install counts on the room being given back. `None`
+    /// for a log without a limit, whose entries reserve no room in it.
+    passage: Option<Passage>,
+}
 
 /// The admissions of one request's entries, given back when it drops.
 #[derive(Default)]
@@ -204,17 +231,28 @@ impl EntryRoom {
 /// committed yet as client writes, the group's own work and the entries
 /// already committed from the recovery reserve. On the endpoint of a log
 /// with a hard limit that is what the log grows by to hold them, so the log
-/// does not meet the limit once the consensus has taken them.
-fn reserve_entries(
+/// does not meet the limit once the consensus has taken them; and while a
+/// snapshot is installed, which grows the same endpoint, they are refused as
+/// unavailable, whether or not they take room.
+pub(crate) fn reserve_entries(
     space: &coordinode_storage::engine::space::SpaceGuard,
+    boundary: &AppendBoundary,
     req: &openraft::raft::AppendEntriesRequest<TypeConfig>,
-) -> Reserved {
+) -> Result<Handed, Status> {
     let log = space.log_room();
-    reserve_rooms(
-        space,
-        log.as_ref(),
-        &entries_footprint(req, log.as_deref())?,
-    )
+    let passage = match &log {
+        Some(_) => Some(
+            boundary
+                .pass()
+                .ok_or_else(|| Status::unavailable("a snapshot is being installed"))?,
+        ),
+        None => None,
+    };
+    let rooms = entries_footprint(req, log.as_deref())?;
+    Ok(Handed {
+        _rooms: reserve_rooms(space, log.as_ref(), &rooms)?,
+        passage,
+    })
 }
 
 /// [`reserve_entries`] for the rooms [`entries_footprint`] took apart. By
@@ -654,9 +692,9 @@ impl GroupReplica {
                         std::io::ErrorKind::Interrupted => Status::unavailable(e.to_string()),
                         _ => Status::internal(format!("room for the snapshot: {e}")),
                     })?;
-            Ok::<_, Status>((snapshots.publication.turn().await, staged))
+            Ok::<_, Status>((snapshots.install_turn().await, staged))
         };
-        let (turn, staged) = tokio::select! {
+        let ((turn, closed), staged) = tokio::select! {
             ready = to_install => ready?,
             () = transfer.superseded() => {
                 return Err(Status::aborted("a later transfer took this one's place"));
@@ -692,7 +730,7 @@ impl GroupReplica {
         // This is important: the leader uses the response vote to detect
         // if the follower has seen a higher term (split-brain prevention).
         let response = turn
-            .install(&self.raft, header.vote, snapshot, slot)
+            .install(&self.raft, header.vote, snapshot, (slot, closed))
             .await
             .map_err(|e| Status::internal(format!("install_snapshot: {e}")))?;
         tracing::info!(%group, "chunked snapshot installation complete");
@@ -835,7 +873,14 @@ impl RaftService for RaftGrpcHandler {
         let req: openraft::raft::AppendEntriesRequest<TypeConfig> = de(&data)?;
         Admission::same_member(caller, req.vote.leader_id().node_id)?;
         let reply = AppendReply::from(
-            append_one(&replica.raft, &replica.space, &replica.catch_up, req).await?,
+            append_one(
+                &replica.raft,
+                &replica.space,
+                &replica.snapshots.appends,
+                &replica.catch_up,
+                req,
+            )
+            .await?,
         );
 
         Ok(replica.answer(replica.payload(ser(&reply)?)))
@@ -926,6 +971,7 @@ impl RaftService for RaftGrpcHandler {
         let output = append_each(
             &replica.raft,
             Arc::clone(&replica.space),
+            replica.snapshots.appends.clone(),
             replica.catch_up.clone(),
             input_stream,
             Arc::clone(&cut),

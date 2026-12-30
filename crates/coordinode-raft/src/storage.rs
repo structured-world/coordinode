@@ -729,7 +729,9 @@ fn decided_by_binding(proposal: &RaftProposal) -> bool {
 /// No Raft state machine runs over `engine`, the tree holds entries the
 /// applies have not reached (a rebuild would lose them), the log no longer
 /// holds an entry the checkpoint lacks, or the checkpoint or a write fails.
-/// Nothing is changed unless the log holds every entry needed.
+/// Nothing is changed unless the log holds every entry needed. Without room
+/// beside what admitted writes are promised it fails too, the partition owed
+/// its rebuild, which can be asked for again.
 pub fn rebuild_partition_from_checkpoint(
     engine: &StorageEngine,
     log: &RaftLogHandle,
@@ -742,6 +744,10 @@ pub fn rebuild_partition_from_checkpoint(
     fence
         .with_applies_paused(&mut |applies, payload| {
             applies.admit_replacement(engine.tree_id(partition), applies.next())?;
+            // The log goes on while the applies are paused, in the room its
+            // writes were promised: the rebuild takes none of it, down to
+            // the tables that make the replayed tail durable.
+            let _beside_promises = coordinode_storage::engine::footprint::MaintenanceScope::enter();
             let (rows, held) = engine.checkpoint_raft_partition(checkpoint_dir, partition)?;
             let (from, to) = (held.base_next(), applies.next());
             let entries = if from < to {
@@ -3043,6 +3049,39 @@ impl CoordinodeStateMachine {
         self
     }
 
+    /// Wait until the log has written what it took under a reservation. The
+    /// install about to begin grows the files of the same endpoint, and taking
+    /// the room of such a write would stop the log, and the member with it.
+    /// Entries only reserved are not waited for: the log takes none while a
+    /// snapshot is installed. Durability is not waited for either: a write in
+    /// its segment needs no more room.
+    ///
+    /// # Errors
+    ///
+    /// The log stopped, or the node shuts down.
+    async fn log_written_out(&mut self, wait: &crate::snapshot::InstallWait) -> io::Result<()> {
+        let room = self.engine.arc().space().log_room();
+        let Some(through) = room.and_then(|room| room.unwritten_through()) else {
+            return Ok(());
+        };
+        let Some(written) = &mut self.log_written else {
+            return Ok(());
+        };
+        let reached = async {
+            let seen = written.wait_for(|w| w.is_some_and(|w| w >= through)).await;
+            seen.map(|w| *w)
+        };
+        tokio::select! {
+            // A log that failed or closed releases its waiters with the
+            // highest index, though it wrote nothing.
+            seen = reached => match seen {
+                Ok(Some(w)) if w != u64::MAX => Ok(()),
+                _ => Err(io::Error::other("the log stopped with entries it had not written")),
+            },
+            () = wait.closed() => Err(crate::cluster::network::shutting_down()),
+        }
+    }
+
     /// Install `snapshot`, standing below log position `next`, off the async
     /// runtime, once: it is handed back beside the outcome, which is the
     /// trees it holds past `next`, or the error with the room the attempt
@@ -3842,6 +3881,7 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
             self.engine_work.clone(),
             self.closing.clone(),
         );
+        self.log_written_out(&wait).await?;
         let mut snapshot = snapshot;
         let mut failed = 0u32;
         let (mut gate, positions) = loop {

@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use coordinode_modality::{CopyQualification, IndexStore as _, LocalCopy, LocalIndexStore};
-use coordinode_storage::engine::core::StorageEngine;
+use coordinode_storage::engine::core::{RecordRoom, StorageEngine};
 use coordinode_storage::engine::index_copies::IndexCopyQualifier;
 use coordinode_storage::error::{StorageError, StorageResult};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -142,8 +142,13 @@ impl IndexCopyQualifier for CopyQualifier {
         rmp_serde::to_vec(&entries).map_err(|e| encoding("encode", e))
     }
 
-    fn installed(&self, engine: &StorageEngine, inventory: Option<&[u8]>) -> StorageResult<()> {
-        take_inventory(engine, inventory)
+    fn installed(
+        &self,
+        engine: &StorageEngine,
+        inventory: Option<&[u8]>,
+        room: &RecordRoom,
+    ) -> StorageResult<()> {
+        take_inventory(engine, inventory, room)
     }
 
     fn copy_proof(
@@ -224,7 +229,7 @@ pub fn import_proves(proof: &[u8], def: &IndexDefinition) -> bool {
 /// says of it now: one being built may be published by entries this member
 /// has yet to apply, and one that left the catalog still answers a reader of
 /// an older snapshot. The label lookup is not marked: no finding or guard is
-/// ever kept of it.
+/// ever kept of it. The records may take `room`.
 ///
 /// # Errors
 ///
@@ -232,6 +237,7 @@ pub fn import_proves(proof: &[u8], def: &IndexDefinition) -> bool {
 pub(crate) fn take_inventory(
     engine: &StorageEngine,
     inventory: Option<&[u8]>,
+    room: &RecordRoom,
 ) -> StorageResult<()> {
     let sent: Option<FxHashMap<u64, CopyState>> =
         inventory.and_then(|bytes| match rmp_serde::from_slice::<Vec<Entry>>(bytes) {
@@ -291,7 +297,9 @@ pub(crate) fn take_inventory(
              checked here"
         );
     }
-    store.record_transfer(&qualified, &unfit).map_err(storage)
+    store
+        .record_transfer(&qualified, &unfit, room)
+        .map_err(storage)
 }
 
 /// The B-tree index definitions `engine`'s catalog holds.

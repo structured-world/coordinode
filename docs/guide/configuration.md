@@ -965,11 +965,17 @@ relied on, and is replayed at the next start. Once
 default `4096`, zero refused, restart to change) it is due a compaction: the
 tables holding its records are flushed and the segments they cover are
 dropped, so a lower value keeps the journal shorter at the cost of more table
-flushes. The compaction is done by the next record that is synced before use
-(a log purge after a Raft snapshot, a vote), never by the commit point the
-Raft log's writer records with every synced group, so a write never waits on
-it; only a journal sixteen times past due is compacted by whichever record
-comes next. It is part of the node's
+flushes. The compaction is normally done by the next record that is synced
+before use (a log purge after a Raft snapshot, a vote); the commit point the
+Raft log's writer records with every synced group leaves it to that one. Once
+the journal is sixteen times past due, the next record of either kind compacts
+it, a commit point included: the Raft log's writer, and the writes behind it,
+then wait for the flushes. A compaction that finds no room for the tables under the
+endpoint's hard limit is put off by another `local_journal_compact_entries`
+records: the record before it stands, the journal keeps every segment, and the
+node logs `the member-local journal is compacted later`. Free space on the
+endpoint or raise its limit if that repeats, since the journal grows until a
+compaction gets through. The journal is part of the node's
 state: back it up and restore it together with the rest of the data
 directory, never on its own. When the directory is later opened as an
 embedded database, its records move into the database's journal and the

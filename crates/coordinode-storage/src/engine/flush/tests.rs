@@ -71,6 +71,7 @@ fn start(
         crate::engine::footprint::Footprints::default(),
         Arc::new(Wake::default()),
         Arc::new(AtomicBool::new(false)),
+        Arc::default(),
     )
     .expect("start FlushManager");
     (mgr, wake)
@@ -126,6 +127,7 @@ fn unflushed_memtable_bytes_past_the_stop_level_stop_writes_until_flushed() {
         crate::engine::footprint::Footprints::default(),
         Arc::new(Wake::default()),
         Arc::new(AtomicBool::new(false)),
+        Arc::default(),
     )
     .expect("start FlushManager");
 
@@ -251,6 +253,7 @@ fn start_with_tables(
         crate::engine::footprint::Footprints::default(),
         Arc::new(Wake::default()),
         Arc::new(AtomicBool::new(false)),
+        Arc::default(),
     )
     .expect("start FlushManager");
     (mgr, wake)
@@ -718,6 +721,7 @@ fn a_memtable_sealed_during_the_journal_sync_waits_for_the_next_flush() {
             tree.seal_active_memtable(1);
             Ok(())
         },
+        || None,
     )
     .expect("flush");
 
@@ -799,11 +803,12 @@ fn a_flush_at_the_client_ceiling_leaves_the_room_to_compaction() {
         &crate::engine::footprint::Footprints::default(),
         false,
         || Ok(()),
+        || None,
     )
     .expect("table");
     seal_rows(&tree, 100, 4);
 
-    let left = flush_portion(&tree, 0, &footprints, false, || Ok(())).expect("flush");
+    let left = flush_portion(&tree, 0, &footprints, false, || Ok(()), || None).expect("flush");
     assert!(
         footprints.get("ep").expect("capped").charged()
             >= footprints.get("ep").expect("capped").client_ceiling(),
@@ -822,7 +827,7 @@ fn a_flush_at_the_client_ceiling_with_nothing_to_compact_still_goes() {
     let (tree, footprints, _dir) = tree_under_limit(7 << 20);
     seal_rows(&tree, 0, 4);
 
-    let flushed = flush_portion(&tree, 0, &footprints, false, || Ok(())).expect("flush");
+    let flushed = flush_portion(&tree, 0, &footprints, false, || Ok(()), || None).expect("flush");
     assert!(matches!(flushed, Portion::Flushed(_)), "{flushed:?}");
     assert_eq!(tree.sealed_memtable_count(), 0);
 }
@@ -836,7 +841,7 @@ fn a_flush_below_the_client_ceiling_is_held_to_the_remainder() {
     seal_rows(&tree, 0, 4);
     seal_rows(&tree, 100, 4);
 
-    let flushed = flush_portion(&tree, 0, &footprints, false, || Ok(())).expect("flush");
+    let flushed = flush_portion(&tree, 0, &footprints, false, || Ok(()), || None).expect("flush");
     assert!(matches!(flushed, Portion::Flushed(_)), "{flushed:?}");
     assert_eq!(tree.sealed_memtable_count(), 1, "the newer memtable waits");
 }
@@ -847,9 +852,9 @@ fn a_flush_below_the_client_ceiling_is_held_to_the_remainder() {
 fn a_flush_releasing_journal_goes_at_the_client_ceiling() {
     let (tree, footprints, _dir) = tree_under_limit(7 << 20);
     seal_rows(&tree, 0, 4);
-    flush_portion(&tree, 0, &footprints, true, || Ok(())).expect("table");
+    flush_portion(&tree, 0, &footprints, true, || Ok(()), || None).expect("table");
     seal_rows(&tree, 100, 4);
 
-    let flushed = flush_portion(&tree, 0, &footprints, true, || Ok(())).expect("flush");
+    let flushed = flush_portion(&tree, 0, &footprints, true, || Ok(()), || None).expect("flush");
     assert!(matches!(flushed, Portion::Flushed(_)), "{flushed:?}");
 }

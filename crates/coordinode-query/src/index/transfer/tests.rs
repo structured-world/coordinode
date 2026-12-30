@@ -166,7 +166,9 @@ fn findings_exclude_and_missing_proof_is_unknown() {
     // No proof kept: a copy whose evidence went is unknown, not healthy.
     let unproved = member();
     let store = LocalIndexStore::new(&unproved.env.engine);
-    store.record_transfer(&[], &[]).expect("drop every proof");
+    store
+        .record_transfer(&[], &[], &RecordRoom::BESIDE_PROMISES)
+        .expect("drop every proof");
     let (unproved_qualifier, _) = self::qualifier(&unproved);
     let engine = &unproved.env.engine;
     let sealed = unproved_qualifier
@@ -501,11 +503,12 @@ fn without_an_inventory_copies_outside_the_catalog_are_marked() {
     let gone = GenerationId::from_raw(1_000_000);
     store.bind_local_copy(gone).expect("bind");
 
-    take_inventory(engine, Some(&sealed_inventory(&member))).expect("take");
+    let room = &RecordRoom::BESIDE_PROMISES;
+    take_inventory(engine, Some(&sealed_inventory(&member)), room).expect("take");
     let (marked, _) = marked_and_proved(engine);
     assert!(marked.is_empty(), "left to the build: {marked:?}");
 
-    take_inventory(engine, None).expect("take");
+    take_inventory(engine, None, room).expect("take");
     let (marked, proved) = marked_and_proved(engine);
     let mut all = vec![
         member.email.generation.as_raw(),
@@ -532,7 +535,7 @@ fn publishing_a_marked_copy_asks_for_its_check() {
     LocalIndexStore::new(engine)
         .bind_local_copy(building.generation)
         .expect("bind");
-    take_inventory(engine, None).expect("take");
+    take_inventory(engine, None, &RecordRoom::BESIDE_PROMISES).expect("take");
     let follower = IndexRegistry::new();
     follower.load_all(engine).expect("load");
     assert!(follower.take_overflow(), "the marks read back at open");
@@ -572,4 +575,121 @@ fn an_interrupted_transfer_marks_every_copy_at_the_next_open() {
     assert!(reopened.is_suspect(sender.email.generation));
     assert!(reopened.is_suspect(sender.empty.generation));
     assert!(!receiver.engine.index_transfer_pending().expect("read"));
+}
+
+/// Bytes no codec shrinks.
+fn noise(len: usize) -> Vec<u8> {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut out = Vec::with_capacity(len + 8);
+    while out.len() < len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.extend_from_slice(&state.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+/// A snapshot install whose tables took room promised to an admitted write
+/// records the index transfer all the same, whether the index layer takes
+/// the inventory at once or later. The records an open writes of a kept
+/// inventory, after the install, leave the write its room: refused, they
+/// change nothing, and go through once the write has landed.
+/// Bugs prevented: an install that waited for the room of a write applied
+/// after it, and recovery that took such room outside an install.
+#[test]
+fn only_an_install_records_index_copies_in_promised_room() {
+    use coordinode_storage::engine::config::{
+        Durability, EndpointConfig, Media, StorageConfig, Tier,
+    };
+    use coordinode_storage::engine::footprint::Admit;
+    use coordinode_storage::engine::partition::Partition::Node;
+
+    const LIMIT: u64 = 64 << 20;
+    const PROMISED: u64 = 8 << 20;
+    // Less than the row takes, so its table reaches into the promised room.
+    const BESIDE: u64 = 2 << 20;
+    const ROW: usize = 3 << 20;
+    let sender = member();
+    let inventory = sealed_inventory(&sender);
+    sender
+        .env
+        .engine
+        .put(Node, b"row:large", &noise(ROW))
+        .expect("put");
+    let mut generations = vec![
+        sender.email.generation.as_raw(),
+        sender.empty.generation.as_raw(),
+    ];
+    generations.sort_unstable();
+
+    for at_once in [true, false] {
+        let case = format!("inventory taken at once: {at_once}");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = StorageConfig::with_endpoints(vec![
+            EndpointConfig::new(
+                "default",
+                dir.path(),
+                Media::Hdd,
+                Durability::Durable,
+                Tier::Warm,
+            )
+            .with_hard_limit_bytes(LIMIT),
+        ]);
+        // Only the install writes tables.
+        config.flush_workers = 0;
+        config.compaction_workers = 0;
+        let engine = StorageEngine::open(&config).expect("open");
+        if at_once {
+            let registry = Arc::new(IndexRegistry::new());
+            engine
+                .set_index_copy_qualifier(Arc::new(CopyQualifier::new(registry)))
+                .expect("register");
+        }
+        let footprint = Arc::clone(engine.footprints().get("default").expect("a limit"));
+        let promised = engine
+            .footprints()
+            .admit(PROMISED, Admit::Client)
+            .expect("room for the write");
+        footprint.set_limit(footprint.committed() + BESIDE, 0);
+
+        install(&engine, &sender.env.engine, Some(&inventory));
+        assert_eq!(footprint.admitted(), PROMISED, "{case}");
+        assert!(
+            footprint.committed() > footprint.enforced_limit(),
+            "{case}: the install left the write its room"
+        );
+        assert_eq!(
+            engine.index_transfer_pending().expect("read"),
+            !at_once,
+            "{case}"
+        );
+
+        if !at_once {
+            let opened = IndexRegistry::new();
+            let refused = opened
+                .recover_local_guards(&engine)
+                .expect_err("only the promised room is left");
+            assert!(
+                matches!(&refused, coordinode_modality::StoreError::Storage(e) if e.is_out_of_room()),
+                "{refused}"
+            );
+            assert_eq!(
+                engine.index_transfer_inventory().expect("read"),
+                Some(Some(inventory.clone())),
+                "the inventory is kept"
+            );
+            assert_eq!(marked_and_proved(&engine), (Vec::new(), Vec::new()));
+            // The write has landed.
+            drop(promised);
+            opened.recover_local_guards(&engine).expect("room again");
+            assert!(!engine.index_transfer_pending().expect("read"));
+        }
+        assert_eq!(
+            marked_and_proved(&engine),
+            (Vec::new(), generations.clone()),
+            "{case}"
+        );
+    }
 }

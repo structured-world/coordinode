@@ -13,7 +13,7 @@ use coordinode_core::graph::node::{NodeId, ValidSpan};
 use coordinode_core::graph::types::Value;
 use coordinode_core::index::derive::EntryOwner;
 use coordinode_modality::{IndexStore as _, LocalCopy, LocalIndexStore, StoreError};
-use coordinode_storage::engine::core::StorageEngine;
+use coordinode_storage::engine::core::{RecordRoom, StorageEngine};
 use coordinode_storage::engine::transaction::Transaction;
 use coordinode_storage::error::StorageError;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -921,7 +921,9 @@ impl IndexRegistry {
         // the inventory it kept is taken now, and with none kept no copy it
         // brought counts as proved.
         if let Some(inventory) = engine.index_transfer_inventory()? {
-            super::transfer::take_inventory(engine, inventory.as_deref())?;
+            // The install is over: a recovery record like any other.
+            let room = &RecordRoom::BESIDE_PROMISES;
+            super::transfer::take_inventory(engine, inventory.as_deref(), room)?;
             self.recovery_flushes.fetch_add(1, Ordering::Relaxed);
         }
         let store = LocalIndexStore::new(engine);

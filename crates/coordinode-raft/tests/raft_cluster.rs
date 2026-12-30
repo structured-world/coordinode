@@ -2887,6 +2887,7 @@ impl coordinode_storage::engine::index_copies::IndexCopyQualifier for InventoryR
         &self,
         engine: &StorageEngine,
         inventory: Option<&[u8]>,
+        _room: &coordinode_storage::engine::core::RecordRoom,
     ) -> coordinode_storage::error::StorageResult<()> {
         self.received
             .lock()

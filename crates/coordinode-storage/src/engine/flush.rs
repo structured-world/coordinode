@@ -28,6 +28,8 @@ use std::time::{Duration, Instant};
 use lsm_tree::AbstractTree;
 
 use crate::engine::coordinator::GcWatermarks;
+use crate::engine::core::RepairMarks;
+use crate::engine::footprint::MaintenanceScope;
 use crate::engine::open_sets::OpenSets;
 use crate::engine::oplog_journal::{EmbeddedOplog, sync_journal};
 use crate::engine::partition::Partition;
@@ -315,7 +317,8 @@ impl std::fmt::Display for FlushSource {
 struct FlushRequest {
     /// The tree to flush.
     tree: TreeRef,
-    /// Which tree it is, for trace logging only.
+    /// Which tree it is: a partition's under repair is flushed beside what
+    /// admitted writes were promised ([`RepairMarks::beside_promises`]).
     source: FlushSource,
     /// GC watermark seqno: versions with seqno ≤ this value may be evicted.
     gc_watermark: u64,
@@ -343,7 +346,15 @@ pub(crate) struct FlushManager {
     /// Test hook: see [`FlushManager::hold_monitor`].
     #[cfg(test)]
     hold: Arc<MonitorHold>,
+    /// Test hook: see [`FlushManager::on_ended`].
+    #[cfg(any(test, feature = "test-faults"))]
+    ended: Arc<parking_lot::Mutex<Option<FlushEnded>>>,
 }
+
+/// Test hook: told of a partition's tree whose background flush ended, with
+/// the bytes of the tables that landed or why none did.
+#[cfg(any(test, feature = "test-faults"))]
+pub type FlushEnded = Box<dyn FnMut(TreeId, Result<u64, String>) + Send>;
 
 /// Test hook: holds the monitor between passes ([`FlushManager::hold_monitor`]).
 #[cfg(test)]
@@ -385,6 +396,13 @@ impl FlushManager {
         }
     }
 
+    /// Tell `hook` of each flush of a partition's tree a worker ends from
+    /// here on; one that found nothing to write is not told.
+    #[cfg(any(test, feature = "test-faults"))]
+    pub(crate) fn on_ended(&self, hook: FlushEnded) {
+        *self.ended.lock() = Some(hook);
+    }
+
     /// Start the flush manager.
     ///
     /// Spawns one monitor thread, woken through `wake` (the wake the write
@@ -403,7 +421,8 @@ impl FlushManager {
     /// `tables` lists the trees created and dropped at run time, which the
     /// monitor flushes under the same triggers as the partition trees.
     /// `landed` is notified each time a flush writes a table: the journal it
-    /// covers may then go ([`crate::engine::journal_reclaim`]).
+    /// covers may then go ([`crate::engine::journal_reclaim`]). `repairs`
+    /// names the trees whose flushes leave admitted writes their room.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
         trees: Arc<OpenSets>,
@@ -419,6 +438,7 @@ impl FlushManager {
         footprints: crate::engine::footprint::Footprints,
         landed: Arc<Wake>,
         flushes_release_journal: Arc<AtomicBool>,
+        repairs: Arc<parking_lot::Mutex<RepairMarks>>,
     ) -> StorageResult<Self> {
         let shutdown = Arc::new(AtomicBool::new(false));
         footprints.set_flush_wake(Arc::clone(&wake));
@@ -429,7 +449,11 @@ impl FlushManager {
 
         // Spawn N worker threads — each holds a receiver clone (flume supports multi-consumer).
         let mut workers = Vec::with_capacity(num_workers);
+        #[cfg(any(test, feature = "test-faults"))]
+        let ended = Arc::default();
         for i in 0..num_workers {
+            #[cfg(any(test, feature = "test-faults"))]
+            let ended = Arc::clone(&ended);
             let rx = receiver.clone();
             let flushed = Arc::clone(&wake);
             let compaction = Arc::clone(&compaction_wake);
@@ -437,6 +461,7 @@ impl FlushManager {
             let footprints = footprints.clone();
             let landed = Arc::clone(&landed);
             let releases = Arc::clone(&flushes_release_journal);
+            let repairs = Arc::clone(&repairs);
             let handle = std::thread::Builder::new()
                 .name(format!("coord-flush-worker-{i}"))
                 .spawn(move || {
@@ -450,6 +475,9 @@ impl FlushManager {
                         journal.as_deref(),
                         &releases,
                         &footprints,
+                        &repairs,
+                        #[cfg(any(test, feature = "test-faults"))]
+                        &ended,
                     );
                 })
                 .map_err(|e| StorageError::InvalidConfig(format!("flush worker spawn: {e}")))?;
@@ -497,6 +525,8 @@ impl FlushManager {
             sender: Some(sender),
             #[cfg(test)]
             hold,
+            #[cfg(any(test, feature = "test-faults"))]
+            ended,
         })
     }
 }
@@ -771,12 +801,19 @@ enum Portion {
 /// With one, the flush leaves the room the store's next open needs: refused
 /// for it, the portion stays in memory and in the journal, and goes once the
 /// endpoint gives room back or its limit is raised, as any refused flush.
+///
+/// `beside_promises` gives the scope of a flush that must leave admitted
+/// writes their room ([`RepairMarks::beside_promises`]). It is asked under
+/// the flush lock once the portion's newest memtable is chosen: a repair that
+/// begins later writes only newer ones, and one whose rows are among them
+/// cannot end before this flush gives the lock back.
 fn flush_portion<T: AbstractTree + ?Sized>(
     tree: &T,
     gc_watermark: lsm_tree::SeqNo,
     footprints: &crate::engine::footprint::Footprints,
     releases_journal: bool,
     sync_journal: impl FnOnce() -> crate::error::StorageResult<()>,
+    beside_promises: impl FnOnce() -> Option<MaintenanceScope>,
 ) -> lsm_tree::Result<Portion> {
     // get_flush_lock() is not Send: it is acquired and used in this thread.
     let flush_lock = tree.get_flush_lock();
@@ -806,6 +843,8 @@ fn flush_portion<T: AbstractTree + ?Sized>(
     // Every entry a memtable up to `through` holds was journaled before it
     // was applied, so a sync now covers them all.
     sync_journal().map_err(|e| lsm_tree::Error::Io(lsm_tree::io::Error::other(e.to_string())))?;
+    // After the sync: the journal writes in the room it was promised.
+    let _beside = beside_promises();
     Ok(
         match tree.flush_oldest_within(&flush_lock, gc_watermark, max_bytes, through)? {
             Some(bytes) => Portion::Flushed(bytes),
@@ -838,6 +877,8 @@ fn flush_worker_loop(
     journal: Option<&Mutex<EmbeddedOplog>>,
     releases_journal: &AtomicBool,
     footprints: &crate::engine::footprint::Footprints,
+    repairs: &parking_lot::Mutex<RepairMarks>,
+    #[cfg(any(test, feature = "test-faults"))] ended: &parking_lot::Mutex<Option<FlushEnded>>,
 ) {
     while let Ok(FlushRequest {
         tree,
@@ -851,9 +892,17 @@ fn flush_worker_loop(
         let attempt = footprints.flush_attempt();
         let result = tree.with_live(|tree| {
             let releases = releases_journal.load(Ordering::Acquire);
-            flush_portion(tree, gc_watermark, footprints, releases, || {
-                journal.map_or(Ok(()), sync_journal)
-            })
+            flush_portion(
+                tree,
+                gc_watermark,
+                footprints,
+                releases,
+                || journal.map_or(Ok(()), sync_journal),
+                || match &source {
+                    FlushSource::Partition(id) => RepairMarks::beside_promises(repairs, *id),
+                    FlushSource::Table(..) => None,
+                },
+            )
         });
         // Before the wake below, and before a failure is registered, so the
         // pass either starts may ask again.
@@ -862,6 +911,17 @@ fn flush_worker_loop(
         let Some(result) = result else {
             continue;
         };
+        #[cfg(any(test, feature = "test-faults"))]
+        if let FlushSource::Partition(id) = &source
+            && let Some(hook) = ended.lock().as_mut()
+        {
+            match &result {
+                Ok(Portion::Flushed(bytes)) => hook(*id, Ok(*bytes)),
+                Ok(Portion::Nothing) => {}
+                Ok(Portion::LeftToCompaction) => hook(*id, Err("left to compaction".to_owned())),
+                Err(e) => hook(*id, Err(e.to_string())),
+            }
+        }
         match result {
             Ok(Portion::Flushed(bytes)) => {
                 tracing::debug!(

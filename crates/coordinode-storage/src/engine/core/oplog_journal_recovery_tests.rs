@@ -2206,7 +2206,7 @@ fn a_crash_inside_a_member_local_compaction_keeps_every_record() {
             .compact(
                 || engine.coordinator.sets().list(),
                 || engine.next_seqno(),
-                |tree| engine.flush_memtables(tree),
+                |_, tree| engine.flush_memtables(tree),
             )
             .expect("compact");
         assert!(
@@ -2933,7 +2933,7 @@ fn a_periodic_fold_keeps_what_a_compaction_recorded() {
         .compact(
             || deployment.trees_with_closing(),
             || deployment.next_seqno(),
-            |tree| deployment.flush_memtables(tree),
+            |_, tree| deployment.flush_memtables(tree),
         );
     compacted.expect("compact");
     for _ in 0..FOLD_EVERY {
@@ -3036,7 +3036,7 @@ fn a_compaction_cut_between_two_trees_excuses_neither_from_a_lost_segment() {
         .compact(
             || trees,
             || deployment.next_seqno(),
-            |tree| {
+            |_, tree| {
                 if flushed.replace(true) {
                     return Err(StorageError::Io("stopped".into()));
                 }

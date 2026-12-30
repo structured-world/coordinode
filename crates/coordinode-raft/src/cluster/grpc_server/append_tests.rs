@@ -17,7 +17,7 @@ use openraft::async_runtime::watch::WatchReceiver as _;
 use openraft::entry::RaftEntry as _;
 use tonic::Status;
 
-use super::{RaftInstance, append_each, append_one};
+use super::{AppendBoundary, RaftInstance, append_each, append_one};
 use crate::cluster::RaftNode;
 use crate::cluster::catch_up::CatchUp;
 use crate::limited_store::{LIMIT, limited_engine};
@@ -162,6 +162,9 @@ impl Member {
     }
 }
 
+/// Beside a snapshot install, which shares the member and its bounds.
+mod during_install;
+
 /// Where a stream leaves the refusal that cut it. It is the last thing of the
 /// stream's input to go, so the input is gone, with whatever it held, once
 /// nothing holds the refusal.
@@ -213,9 +216,11 @@ async fn break_off_a_call(term: u64) {
     let open = member.gate().await;
     let raft = member.node.raft();
     let catch_up = CatchUp::new(None);
+    let boundary = AppendBoundary::default();
     let mut call = Box::pin(append_one(
         raft,
         member.engine.space(),
+        &boundary,
         &catch_up,
         member.request(term, member.last),
     ));
@@ -266,6 +271,7 @@ async fn break_off_a_stream(term: u64) {
     let mut answers = Box::pin(append_each(
         member.node.raft(),
         Arc::clone(member.engine.space()),
+        AppendBoundary::default(),
         CatchUp::new(None),
         input,
         cut,
@@ -347,6 +353,7 @@ async fn the_refusal_of_a_request_leaves_the_room_of_the_next_one_held() {
     let mut answers = Box::pin(append_each(
         member.node.raft(),
         Arc::clone(member.engine.space()),
+        AppendBoundary::default(),
         CatchUp::new(None),
         input,
         cut,
@@ -395,6 +402,7 @@ async fn a_dropped_append_stream_releases_its_input() {
     let mut answers = Box::pin(append_each(
         node.raft(),
         Arc::clone(engine.space()),
+        AppendBoundary::default(),
         CatchUp::new(None),
         input,
         Arc::default(),

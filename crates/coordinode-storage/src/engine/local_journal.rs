@@ -287,6 +287,9 @@ pub(crate) struct LocalJournal {
     beginning_lost: AtomicBool,
     /// Entries appended since the last compaction.
     since_compaction: AtomicU64,
+    /// The count of [`Self::since_compaction`] a compaction put off waits for
+    /// ([`Self::put_off_compaction`]); 0 while none is.
+    put_off_until: AtomicU64,
     /// Local entries between compactions: a compaction folds the base of
     /// every tree holding local records, flushes those trees and drops the
     /// covered segments. Most local records are few (an election, an index
@@ -373,6 +376,7 @@ impl LocalJournal {
             held_below: AtomicU64::new(held_below),
             beginning_lost: AtomicBool::new(beginning_lost),
             since_compaction: AtomicU64::new(0),
+            put_off_until: AtomicU64::new(0),
             compact_every: cfg.local_journal_compact_entries,
         })
     }
@@ -557,15 +561,29 @@ impl LocalJournal {
         }
         // Counts entries, far below u64::MAX.
         let since = self.since_compaction.fetch_add(1, Ordering::Relaxed) + 1;
+        if since < self.compact_every || since < self.put_off_until.load(Ordering::Relaxed) {
+            return Ok(Compaction::NotDue);
+        }
         // An interval so large that the multiple overflows is never overdue.
         let overdue = self.compact_every.checked_mul(OVERDUE_INTERVALS);
         Ok(if overdue.is_some_and(|overdue| since >= overdue) {
             Compaction::Overdue
-        } else if since >= self.compact_every {
-            Compaction::Due
         } else {
-            Compaction::NotDue
+            Compaction::Due
         })
+    }
+
+    /// A due compaction stopped at a tree with no room for its tables. The
+    /// journal is no shorter: it keeps every segment, also of what the trees
+    /// before that one, or earlier portions of it, already hold in tables.
+    /// The next try is an interval of entries away, not with the next record:
+    /// each try syncs and writes tables, and the writer of the consensus log
+    /// would pay for it at every commit point.
+    pub(crate) fn put_off_compaction(&self) {
+        // Asked for only once an interval of entries has gathered, so both
+        // are counts of entries, far below u64::MAX.
+        let until = self.since_compaction.load(Ordering::Relaxed) + self.compact_every;
+        self.put_off_until.store(until, Ordering::Relaxed);
     }
 
     /// Fold the applied prefix, `next`, into the base of every one of `trees`
@@ -631,7 +649,7 @@ impl LocalJournal {
         &self,
         trees: impl FnOnce() -> Vec<(TreeId, AnyTree)>,
         fold_seqno: impl Fn() -> u64,
-        flush: impl Fn(&AnyTree) -> StorageResult<()>,
+        flush: impl Fn(TreeId, &AnyTree) -> StorageResult<()>,
     ) -> StorageResult<()> {
         let below = {
             let mut folded = self.coverage.lock_folded();
@@ -660,7 +678,7 @@ impl LocalJournal {
             );
             for (id, tree) in others() {
                 if self.holds_records(*id) {
-                    flush(tree)?;
+                    flush(*id, tree)?;
                 }
             }
             // Last, in one write with the recording tree's own base: from
@@ -668,7 +686,7 @@ impl LocalJournal {
             // written even when that tree took no entry.
             self.held_below.store(next, Ordering::Relaxed);
             self.write_base(RECORDING, recording, next, fold_seqno());
-            flush(recording)?;
+            flush(RECORDING, recording)?;
             self.beginning_lost.store(false, Ordering::Release);
             next
         };
@@ -680,6 +698,7 @@ impl LocalJournal {
         let removed = log.purge_before(below)?;
         drop(log);
         self.since_compaction.store(0, Ordering::Relaxed);
+        self.put_off_until.store(0, Ordering::Relaxed);
         tracing::debug!(dir = %self.dir.display(), removed, below, "local journal compacted");
         Ok(())
     }

@@ -14,7 +14,7 @@
 //! proved and how a receiver marks one belong to the index layer, which
 //! registers an [`IndexCopyQualifier`] with the engine.
 
-use crate::engine::core::StorageEngine;
+use crate::engine::core::{RecordRoom, StorageEngine};
 use crate::engine::partition::Partition;
 use crate::error::StorageResult;
 
@@ -60,13 +60,19 @@ pub trait IndexCopyQualifier: Send + Sync {
     /// inventory is `inventory` (`None`: the transfer carries none): keep the
     /// evidence of the copies it qualifies, rebound to this member's
     /// installations, take every other copy as unfit until checked, and
-    /// clear [`INDEX_TRANSFER_KEY`], durably, in that order.
+    /// clear [`INDEX_TRANSFER_KEY`], durably, in that order. The records may
+    /// take `room`.
     ///
     /// # Errors
     ///
     /// The records could not be written: the key stays, and the next open
     /// takes every copy as unknown.
-    fn installed(&self, engine: &StorageEngine, inventory: Option<&[u8]>) -> StorageResult<()>;
+    fn installed(
+        &self,
+        engine: &StorageEngine,
+        inventory: Option<&[u8]>,
+        room: &RecordRoom,
+    ) -> StorageResult<()>;
 
     /// The proof this member keeps of its copy of `generation`, in the form
     /// every member that proved the same generation encodes it alike, with
@@ -115,15 +121,21 @@ impl StorageEngine {
     ///
     /// The write or its flush failed.
     pub fn begin_index_transfer(&self) -> StorageResult<()> {
+        self.begin_index_transfer_taking(&RecordRoom::BESIDE_PROMISES)
+    }
+
+    /// [`Self::begin_index_transfer`] with a record that may take `room`.
+    pub(crate) fn begin_index_transfer_taking(&self, room: &RecordRoom) -> StorageResult<()> {
         // Durable before the transfer replaces anything: a crash midway must
         // find the record and treat every copy as unqualified.
-        self.commit_local(
+        self.commit_local_taking(
             vec![crate::engine::core::LocalWrite::Put {
                 partition: Partition::Schema,
                 key: INDEX_TRANSFER_KEY.to_vec(),
                 value: Vec::new(),
             }],
             crate::engine::core::LocalSync::BeforeUse,
+            room,
         )
     }
 
@@ -172,8 +184,17 @@ impl StorageEngine {
     ///
     /// The qualifier's errors, or the record could not be written.
     pub fn index_transfer_installed(&self, inventory: Option<&[u8]>) -> StorageResult<()> {
+        self.index_transfer_installed_taking(inventory, &RecordRoom::BESIDE_PROMISES)
+    }
+
+    /// [`Self::index_transfer_installed`] with records that may take `room`.
+    pub(crate) fn index_transfer_installed_taking(
+        &self,
+        inventory: Option<&[u8]>,
+        room: &RecordRoom,
+    ) -> StorageResult<()> {
         if let Some(qualifier) = self.index_copy_qualifier() {
-            return qualifier.installed(self, inventory);
+            return qualifier.installed(self, inventory, room);
         }
         let Some(inventory) = inventory else {
             // The record as begun says the inventory is not known.
@@ -182,13 +203,14 @@ impl StorageEngine {
         let mut record = Vec::with_capacity(inventory.len() + 1);
         record.push(KEPT_INVENTORY);
         record.extend_from_slice(inventory);
-        self.commit_local(
+        self.commit_local_taking(
             vec![crate::engine::core::LocalWrite::Put {
                 partition: Partition::Schema,
                 key: INDEX_TRANSFER_KEY.to_vec(),
                 value: record,
             }],
             crate::engine::core::LocalSync::BeforeUse,
+            room,
         )
     }
 

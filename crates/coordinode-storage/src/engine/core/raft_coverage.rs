@@ -20,7 +20,8 @@ use lsm_tree::AbstractTree;
 use super::namespace_gates::Turn;
 use super::replacement::RowsCopy;
 use super::{
-    Deployment, PartitionRepair, Rows, StorageEngine, claim_checkpoint_dir, namespace_open,
+    Deployment, PartitionRepair, RecordRoom, Rows, StorageEngine, claim_checkpoint_dir,
+    namespace_open,
 };
 use crate::engine::MAX_DERIVED_EFFECTS;
 use crate::engine::coverage::{self, Domain, Mark, Opening, TreeCoverage, none_if_owed};
@@ -944,10 +945,10 @@ impl Deployment {
     /// there first; one replaced ahead of the applies has its bound on disk
     /// already.
     fn persist_openings(&self, records: &lsm_tree::AnyTree) -> StorageResult<()> {
-        if coverage::replaced_floor(records)?.is_some() {
-            self.flush_memtables(records)?;
+        if coverage::replaced_floor(records)?.is_none() {
+            return Ok(());
         }
-        Ok(())
+        self.write_out(TreeId::system(Partition::Deployment), records)
     }
 
     /// Publish `set`, just opened in `turn`. When an entry of the group's log
@@ -1504,7 +1505,7 @@ impl StorageEngine {
     pub fn capture_partition(&self, partition: Partition, target: &Path) -> StorageResult<()> {
         claim_checkpoint_dir(target)?;
         let tree = self.tree(partition)?;
-        self.flush_memtables(tree)?;
+        self.write_out(self.tree_id(partition), tree)?;
         // The tree lies in its set's directory, made here: the tree's
         // checkpoint makes only its own.
         let tree_dir = target.join(self.tree_id(partition).dir());
@@ -1687,7 +1688,8 @@ impl StorageEngine {
                 partition.name()
             )));
         };
-        self.replace_tree(partition, RowsCopy::of_rows(rows), &mut taken)?;
+        let room = &RecordRoom::BESIDE_PROMISES;
+        self.replace_tree(partition, RowsCopy::of_rows(rows), &mut taken, room)?;
         Ok(taken.repair)
     }
 
@@ -1701,7 +1703,9 @@ impl StorageEngine {
     /// between leaves an intent, never a tree that claims entries it lost. A
     /// failure leaves owed the partitions it came to; those after them stand
     /// as they were. Returns how many rows the copy gave. Call with the
-    /// applies paused.
+    /// applies paused. What it writes, this member's records of the index
+    /// copies included, may take room promised to admitted writes
+    /// up to the limit: those are applied after it.
     ///
     /// # Errors
     ///
@@ -1723,7 +1727,7 @@ impl StorageEngine {
         let begun = started.elapsed();
         let mut rows = 0;
         for (at, &partition) in partitions.iter().enumerate() {
-            match self.replace_tree(partition, copy, &mut group[at]) {
+            match self.replace_tree(partition, copy, &mut group[at], &RecordRoom::WITHIN_LIMIT) {
                 // Rows of trees on this disk: no overflow.
                 Ok(written) => rows += written,
                 Err(e) => {
@@ -1850,7 +1854,7 @@ impl StorageEngine {
         // installed under the repair too.
         self.finish_rebuild_with(repair, || {
             check()?;
-            self.establish_replaced(partition, None)
+            self.establish_replaced(partition, None, &RecordRoom::BESIDE_PROMISES)
         })?;
         // The partition was replaced wholesale, from a peer's copy or a
         // checkpoint: followers of the applies read it afresh.
@@ -1923,6 +1927,10 @@ impl StorageEngine {
     /// it. Without Raft a whole copy replaces the partition and a range is
     /// written over it.
     ///
+    /// A whole copy takes only the room admitted writes leave, the log going
+    /// on with them meanwhile: refused for room, the partition stays owed its
+    /// rebuild, and the copy may be installed again.
+    ///
     /// Blocks; call it off the async runtime.
     ///
     /// # Errors
@@ -1938,11 +1946,14 @@ impl StorageEngine {
         copy: &PartitionCopy,
         whole: bool,
     ) -> StorageResult<()> {
+        // To the durable end of the replacement, its last tables included.
+        let _beside_promises = whole.then(crate::engine::footprint::MaintenanceScope::enter);
         let Some(fence) = self.raft_fence() else {
             if whole {
                 let repair = self.begin_partition_rebuild(partition, &copy.rows)?;
-                return self
-                    .finish_rebuild_with(repair, || self.establish_replaced(partition, None));
+                return self.finish_rebuild_with(repair, || {
+                    self.establish_replaced(partition, None, &RecordRoom::BESIDE_PROMISES)
+                });
             }
             // The rows as the peer stores them: each keeps its revision.
             for (key, value) in &copy.rows {
@@ -2096,8 +2107,8 @@ impl Deployment {
             tracing::warn!(error = %e, "the trees of dropped tables are not looked for");
             Vec::new()
         });
-        for (_, tree) in &listed.trees {
-            self.persist_memtables_in_order(tree, true)?;
+        for (id, tree) in &listed.trees {
+            self.persist_memtables_in_order(Some(*id), tree, true)?;
         }
         #[cfg(feature = "columnar")]
         for registry in listed.tables.values() {

@@ -17,8 +17,8 @@ use lsm_tree::{AbstractTree as _, AnyIngestion, AnyTree, UserKey, UserValue};
 
 use super::raft_coverage::node_local_prefixes;
 use super::{
-    Deployment, PartitionRepair, REBUILD_INTENT_DIR, RebuildTarget, Rows, STAGED_INTENT_PREFIX,
-    StorageEngine, encode_kept_rows, read_rebuild_intents,
+    Deployment, PartitionRepair, REBUILD_INTENT_DIR, RebuildTarget, RecordRoom, Rows,
+    STAGED_INTENT_PREFIX, StorageEngine, encode_kept_rows, read_rebuild_intents,
 };
 use crate::engine::coverage;
 use crate::engine::footprint::Footprints;
@@ -209,7 +209,8 @@ impl StorageEngine {
     /// this member's own records and its installations, in one step: a reader
     /// finds the content before or the content after, never a tree cleared
     /// and half filled, and a failure or a crash before the step leaves the
-    /// content as it was. Returns how many rows the copy gave.
+    /// content as it was. The record of an index transfer may take `room`.
+    /// Returns how many rows the copy gave.
     ///
     /// # Errors
     ///
@@ -219,6 +220,7 @@ impl StorageEngine {
         partition: Partition,
         copy: RowsCopy<'_>,
         taken: &mut Replacement<'_>,
+        room: &RecordRoom,
     ) -> StorageResult<u64> {
         let id = taken.repair.tree();
         // The trees of a group are replaced one after another, and replacing
@@ -242,7 +244,7 @@ impl StorageEngine {
         // The copies the index tree receives are qualified only by the
         // inventory the transfer brings, taken once they are in place.
         if partition == Partition::Idx {
-            self.begin_index_transfer()?;
+            self.begin_index_transfer_taking(room)?;
         }
 
         let tree = self.tree(partition)?;
@@ -312,9 +314,10 @@ impl StorageEngine {
         Ok(rows)
     }
 
-    /// End the repairs of `group`, every tree of which is replaced, bound to
-    /// its position and on disk: what each establishes last, then the intents
-    /// of all of them. A failure leaves the trees it did not come to owed.
+    /// End the repairs of `group`, every tree of which a Raft image replaced,
+    /// bound to its position and on disk: what each establishes last, then
+    /// the intents of all of them. A failure leaves the trees it did not come
+    /// to owed.
     ///
     /// # Errors
     ///
@@ -330,7 +333,7 @@ impl StorageEngine {
         for taken in &group {
             let id = taken.repair.tree();
             outcome = self.establish_rebuilt(id.part, || {
-                self.establish_replaced(id.part, index_inventory)
+                self.establish_replaced(id.part, index_inventory, &RecordRoom::WITHIN_LIMIT)
             });
             if outcome.is_err() {
                 break;

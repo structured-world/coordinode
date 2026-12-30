@@ -529,7 +529,12 @@ fn an_intent_holds_a_record_written_after_the_group_began() {
         .expect("put");
     let rows = Rows::new();
     engine
-        .replace_tree(Partition::Schema, RowsCopy::of_rows(&rows), &mut group[1])
+        .replace_tree(
+            Partition::Schema,
+            RowsCopy::of_rows(&rows),
+            &mut group[1],
+            &RecordRoom::WITHIN_LIMIT,
+        )
         .expect("replace");
     let kept = super::super::read_kept_rows(dir.path(), engine.tree_id(Partition::Schema))
         .expect("intent")
@@ -728,6 +733,89 @@ fn a_withdrawn_replacement_keeps_an_earlier_debt() {
     assert_eq!(owed(&engine), [node]);
     assert!(engine.is_under_repair(node));
     assert!(!engine.is_under_repair(engine.tree_id(Partition::Adj)));
+}
+
+/// Bytes no codec shrinks.
+fn noise(len: usize) -> Vec<u8> {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut out = Vec::with_capacity(len + 8);
+    while out.len() < len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.extend_from_slice(&state.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+/// A partition taken whole from a peer takes only the room admitted writes
+/// leave: without it the tree stands as it was and stays owed, the write
+/// lands in its room, and the copy is installed once there is more.
+/// Bug prevented: the copy took the room, and the log met its limit with a
+/// write it had already been promised for.
+#[test]
+fn a_whole_copy_leaves_admitted_writes_their_room() {
+    use crate::engine::config::{Durability, EndpointConfig, Media, Tier};
+    use crate::engine::footprint::Admit;
+
+    const PROMISED: u64 = 8 << 20;
+    let dir = TempDir::new().expect("dir");
+    let config = StorageConfig::with_endpoints(vec![
+        EndpointConfig::new(
+            "default",
+            dir.path(),
+            Media::Hdd,
+            Durability::Durable,
+            Tier::Warm,
+        )
+        .with_hard_limit_bytes(64 << 20),
+    ]);
+    let engine = StorageEngine::open(&config).expect("open");
+    engine
+        .put(Partition::Node, b"row:old", b"old")
+        .expect("put");
+    engine.persist().expect("persist");
+    let node = engine.tree_id(Partition::Node);
+    let new = noise(4 << 20);
+    // A copy holds the rows as the peer stores them.
+    let copy = crate::engine::core::raft_coverage::PartitionCopy {
+        rows: vec![(
+            b"row:new".to_vec(),
+            crate::engine::revision::stamp(&new, crate::engine::revision::UNKNOWN),
+        )],
+        position: None,
+    };
+    let footprint = Arc::clone(engine.footprints().get("default").expect("a limit"));
+
+    let promised = engine
+        .footprints()
+        .admit(PROMISED, Admit::Client)
+        .expect("room");
+    // Less beside the promise than the rows take, more with it.
+    footprint.set_limit(footprint.committed() + (2 << 20), 0);
+    let refused = engine
+        .install_partition(Partition::Node, &copy, true)
+        .expect_err("the rows fit only in the promised room");
+    assert!(refused.is_out_of_room(), "{refused}");
+    let held = |key: &[u8]| engine.get(Partition::Node, key).expect("get");
+    assert_eq!(held(b"row:old").as_deref(), Some(&b"old"[..]));
+    assert_eq!(held(b"row:new"), None);
+    assert_eq!(owed(&engine), [node], "the rebuild is still owed");
+
+    // The write lands in the room it was promised.
+    drop(promised);
+    let landed = dir.path().join("landed");
+    let charge = engine.footprints().file(&landed).expect("a charge");
+    charge.grow_to(PROMISED).expect("the promised room");
+
+    footprint.set_limit(64 << 20, 0);
+    engine
+        .install_partition(Partition::Node, &copy, true)
+        .expect("room for the rows");
+    assert_eq!(held(b"row:old"), None);
+    assert!(held(b"row:new").as_deref() == Some(&new[..]), "the copy");
+    assert!(owed(&engine).is_empty());
 }
 
 /// The consensus partition is never taken from a copy, whichever place it

@@ -2,6 +2,14 @@ use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, Tier
 
 use super::*;
 
+/// [`super::reserve_entries`] with no snapshot being installed.
+fn reserve_entries(
+    space: &coordinode_storage::engine::space::SpaceGuard,
+    req: &openraft::raft::AppendEntriesRequest<TypeConfig>,
+) -> Result<Handed, Status> {
+    super::reserve_entries(space, &AppendBoundary::default(), req)
+}
+
 /// A client entry of `value_bytes` at `index`, by the leader of term 1.
 fn client_entry(index: u64, value_bytes: usize) -> crate::storage::Entry {
     use coordinode_core::txn::proposal::{Mutation, PartitionId, ProposalId, RaftProposal};
