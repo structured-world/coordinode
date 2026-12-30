@@ -57,7 +57,7 @@ use std::path::PathBuf;
 
 use coordinode_core::budget::{MemoryCharge, QueryBudget};
 use coordinode_storage::engine::batch::WriteBatch;
-use coordinode_storage::engine::core::{ColumnarTable, Deployment, StorageEngine};
+use coordinode_storage::engine::core::{ColumnarTable, Deployment, RaftPosition, StorageEngine};
 use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::store_transfer::ReceivedStore;
 use coordinode_storage::format::implications::DeclaredImplications;
@@ -1602,6 +1602,17 @@ impl<'b> ImageVisit<'b> for Installing<'_, 'b> {
     }
 }
 
+/// What [`BEFORE_NAMESPACE`] runs.
+#[cfg(test)]
+type NamespaceHook =
+    Box<dyn FnMut(coordinode_core::namespace::NamespaceId) -> io::Result<()> + Send>;
+
+/// Run before an install comes to each namespace's trees; an error ends it
+/// there, as a crash would.
+#[cfg(test)]
+pub(crate) static BEFORE_NAMESPACE: parking_lot::Mutex<Option<NamespaceHook>> =
+    parking_lot::Mutex::new(None);
+
 /// Install `received`, a Raft snapshot standing at log position `next`
 /// (`payload` is the log id of entry `next - 1`), as the store's complete
 /// data generation: the deployment's records and every namespace the
@@ -1632,12 +1643,14 @@ pub fn install_received(
     next: u64,
     payload: &[u8],
 ) -> io::Result<()> {
-    replace_with_received(engine, received, next, payload, Deployment::finish_install)
+    let finish = Deployment::finish_install;
+    replace_with_received(engine, received, next, payload, None, finish)
 }
 
 /// [`install_received`] with new views still held below the install when it
 /// succeeds: for a caller with more to publish before a view may show the
-/// snapshot, who then calls [`Deployment::publish_install`].
+/// snapshot, who then calls [`Deployment::publish_install`]. `stood` is where
+/// that caller holds the applies, `None` before the first.
 ///
 /// # Errors
 ///
@@ -1647,18 +1660,26 @@ pub(crate) fn install_received_unpublished(
     received: &ReceivedStore,
     next: u64,
     payload: &[u8],
+    stood: Option<&RaftPosition>,
 ) -> io::Result<()> {
     let finish = Deployment::finish_install_unpublished;
-    replace_with_received(engine, received, next, payload, finish)
+    replace_with_received(engine, received, next, payload, stood, finish)
 }
 
 /// Replace the store's contents with `received` and, once every tree holds
-/// it, `finish` the install before another one can begin.
+/// it, `finish` the install before another one can begin. The applies stand
+/// at `stood`, if anything says where.
+///
+/// The groups are bound one after another, the consensus log's tree last, so
+/// a crash between two leaves the later ones at their own records, below the
+/// snapshot: the member starts there, shows no view until the applies reach
+/// the snapshot, and takes the log's entries or the snapshot again.
 pub(crate) fn replace_with_received(
     engine: &StorageEngine,
     received: &ReceivedStore,
     next: u64,
     payload: &[u8],
+    stood: Option<&RaftPosition>,
     finish: impl FnOnce(&Deployment),
 ) -> io::Result<()> {
     let storage = |what: &str, e: coordinode_storage::error::StorageError| install_error(what, &e);
@@ -1767,6 +1788,15 @@ pub(crate) fn replace_with_received(
             let target = deployment
                 .engine(source.id())
                 .map_err(|e| storage("open a namespace of the install", e))?;
+            #[cfg(test)]
+            if let Some(hook) = BEFORE_NAMESPACE.lock().as_mut() {
+                hook(source.id())?;
+            }
+            if let Some(stood) = stood {
+                target
+                    .bind_idle_trees(stood)
+                    .map_err(|e| storage("bind a closed namespace's trees", e))?;
+            }
             // The sender's inventory names the copies of the index of the
             // namespace this member serves; another namespace's copies stay
             // unknown here, so each is checked before it serves.

@@ -145,6 +145,98 @@ pub(crate) fn clear_replaced(tree: &AnyTree, seqno: SeqNo) {
     tree.remove(REPLACED_KEY, seqno);
 }
 
+/// What the deployment's records tree says of the trees of a namespace
+/// created through the group's log. A namespace's trees are made when it is
+/// first used, so one without a base is either of a namespace not used yet or
+/// lost, and only this record tells the two apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Opening {
+    /// Its trees were never opened: no entry the records tree covers wrote
+    /// to them. Written in the batch that creates the namespace.
+    Never,
+    /// Its trees were first opened when every entry below `next` had been
+    /// applied: none of those wrote to them, any later one may have.
+    /// `payload` describes entry `next - 1`, as in a base.
+    At { next: u64, payload: Vec<u8> },
+}
+
+/// What every [`Opening`] record's key starts with, beside the Raft base and
+/// past its markers' range; the namespace's id follows.
+const OPENING_PREFIX: [u8; 4] = [0x00, b'c', b'r', b'o'];
+
+/// The row that says, in the rebuild intent of the records tree, where that
+/// tree stood when its rebuild began: a base. No entry below it wrote to a
+/// namespace recorded as [`Opening::Never`], then or later. Only the intent's
+/// is ever read, and it is never put into the tree.
+pub(crate) const REBUILD_BOUND_KEY: [u8; 4] = [0x00, b'c', b'r', b'u'];
+
+/// The namespace whose [`Opening`] record is stored at `key`; `None` for any
+/// other key.
+pub(crate) fn opening_of(key: &[u8]) -> Option<NamespaceId> {
+    let id = key.strip_prefix(&OPENING_PREFIX)?;
+    Some(NamespaceId::from_raw(u64::from_be_bytes(
+        id.try_into().ok()?,
+    )))
+}
+
+/// The base stored at [`REBUILD_BOUND_KEY`] among the rows an intent keeps.
+pub(crate) fn rebuild_bound(kept: &[(Vec<u8>, Vec<u8>)]) -> StorageResult<Option<(u64, Vec<u8>)>> {
+    let Some((_, value)) = kept.iter().find(|(key, _)| *key == REBUILD_BOUND_KEY) else {
+        return Ok(None);
+    };
+    let (next, payload) = decode_base(value)?;
+    Ok(Some((next, payload.to_vec())))
+}
+
+/// The key of `namespace`'s [`Opening`] record in the records tree.
+pub(crate) fn opening_key(namespace: NamespaceId) -> [u8; 12] {
+    let mut key = [0u8; 12];
+    key[..4].copy_from_slice(&OPENING_PREFIX);
+    key[4..].copy_from_slice(&namespace.as_raw().to_be_bytes());
+    key
+}
+
+impl Opening {
+    /// The record's value: empty for [`Self::Never`], a base otherwise.
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::Never => Vec::new(),
+            Self::At { next, payload } => encode_base(*next, payload),
+        }
+    }
+
+    /// `namespace`'s record in `records`, the deployment's records tree;
+    /// `None` when it holds none.
+    pub(crate) fn read(records: &AnyTree, namespace: NamespaceId) -> StorageResult<Option<Self>> {
+        let Some(value) = records.get(opening_key(namespace), SeqNo::MAX)? else {
+            return Ok(None);
+        };
+        if value.is_empty() {
+            return Ok(Some(Self::Never));
+        }
+        let (next, payload) = decode_base(&value)?;
+        Ok(Some(Self::At {
+            next,
+            payload: payload.to_vec(),
+        }))
+    }
+
+    pub(crate) fn write(&self, records: &AnyTree, namespace: NamespaceId, seqno: SeqNo) {
+        records.insert(opening_key(namespace), self.encode(), seqno);
+    }
+}
+
+/// Every [`Opening`] record of `records` as stored, in key order.
+pub(crate) fn openings(records: &AnyTree) -> StorageResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    records
+        .prefix(OPENING_PREFIX, SeqNo::MAX, None)
+        .map(|guard| {
+            let (key, value) = guard.into_inner()?;
+            Ok((key.to_vec(), value.to_vec()))
+        })
+        .collect()
+}
+
 /// The coverage marker one apply writes into every tree it touches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Mark {
@@ -187,6 +279,15 @@ fn decode_base(value: &[u8]) -> StorageResult<(u64, &[u8])> {
         ))
     })?;
     Ok((u64::from_be_bytes(*next), payload))
+}
+
+/// `tree`'s own base in `domain`, with its payload.
+pub(crate) fn read_base(tree: &AnyTree, domain: Domain) -> StorageResult<Option<(u64, Vec<u8>)>> {
+    let Some(value) = tree.get(domain.base_key(), SeqNo::MAX)? else {
+        return Ok(None);
+    };
+    let (next, payload) = decode_base(&value)?;
+    Ok(Some((next, payload.to_vec())))
 }
 
 /// Whether `key` belongs to the engine-reserved namespace.
@@ -235,13 +336,8 @@ pub(crate) struct TreeCoverage {
 impl TreeCoverage {
     /// Read the base and the markers above it, at the latest version.
     pub(crate) fn read(tree: &AnyTree, domain: Domain) -> StorageResult<Self> {
-        let (base, base_payload) = match tree.get(domain.base_key(), SeqNo::MAX)? {
-            Some(value) => {
-                let (next, payload) = decode_base(&value)?;
-                (Some(next), payload.to_vec())
-            }
-            None => (None, Vec::new()),
-        };
+        let (base, base_payload) = read_base(tree, domain)?
+            .map_or((None, Vec::new()), |(next, payload)| (Some(next), payload));
         let from = domain.marker_key(base.unwrap_or(0), 0);
         let end = domain.marker_end();
         let mut sparse = BTreeSet::new();
@@ -270,6 +366,13 @@ impl TreeCoverage {
     /// Whether the tree carries a coverage record (a base).
     pub(crate) fn has_record(&self) -> bool {
         self.base.is_some()
+    }
+
+    /// Take `next` for the base of a tree without one of its own.
+    pub(crate) fn place(&mut self, next: u64, payload: Vec<u8>) {
+        debug_assert!(self.base.is_none(), "a tree's own base stands");
+        self.base = Some(next);
+        self.base_payload = payload;
     }
 
     /// The indices this tree holds markers for above its base.
@@ -344,6 +447,10 @@ pub(crate) struct Coverage {
     folded: parking_lot::Mutex<u64>,
     /// Lock-free copy of `folded` for the commit path's "is a fold due" test.
     folded_hint: AtomicU64,
+    /// The bound of the last purge, as the records tree's base carries it
+    /// ([`crate::engine::closed_sets`]): whatever writes that base again
+    /// keeps it. Changed under the fold lock only.
+    purged_below: AtomicU64,
     /// Per `STORAGE COLUMNAR` table of a namespace, the indices marked in its
     /// tree and not folded yet: a table fold removes them by name.
     #[cfg(feature = "columnar")]
@@ -384,8 +491,8 @@ pub(crate) enum FoldScope {
     /// The trees an entry of the folded range reached: the routine fold that
     /// keeps markers from piling up.
     Touched,
-    /// Every tree: before a purge, whose bound must hold in every tree, and
-    /// before a checkpoint, whose replay floor is the lowest base.
+    /// Every open tree: before a checkpoint, whose replay floor is the lowest
+    /// base.
     All,
 }
 
@@ -399,10 +506,32 @@ impl Coverage {
             // first fold removes markers from index 0.
             folded: parking_lot::Mutex::new(0),
             folded_hint: AtomicU64::new(0),
+            purged_below: AtomicU64::new(0),
             #[cfg(feature = "columnar")]
             table_markers: parking_lot::Mutex::new(HashMap::new()),
             system: TreeCounters::default(),
             namespaces: parking_lot::RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// The bound of the last purge the records tree's base carries.
+    pub(crate) fn purged_below(&self) -> u64 {
+        self.purged_below.load(Ordering::Acquire)
+    }
+
+    /// Take `below` for the bound of the last purge, which the records tree
+    /// carries durably.
+    pub(crate) fn set_purged_below(&self, below: u64) {
+        self.purged_below.store(below, Ordering::Release);
+    }
+
+    /// The payload of a journal base of tree `id`: the bound of the last
+    /// purge in the deployment's records tree, nothing in any other.
+    pub(crate) fn journal_payload(&self, id: TreeId) -> Vec<u8> {
+        if id == TreeId::system(Partition::Deployment) {
+            self.purged_below().to_be_bytes().to_vec()
+        } else {
+            Vec::new()
         }
     }
 

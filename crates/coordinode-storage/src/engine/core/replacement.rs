@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use coordinode_core::namespace::{NamespaceRecord, NamespaceState, decode_namespace_record_key};
 use lsm_tree::fs::{Fs, FsFile, FsOpenOptions, StdFs, SyncMode, SyncTarget, WriteOrigin};
 use lsm_tree::{AbstractTree as _, AnyIngestion, UserKey, UserValue};
 
@@ -23,7 +24,7 @@ use crate::engine::coverage;
 use crate::engine::footprint::Footprints;
 use crate::engine::installation::Addressing;
 use crate::engine::partition::Partition;
-use crate::engine::scope::TreeId;
+use crate::engine::scope::{NamespaceId, TreeId};
 use crate::error::{StorageError, StorageResult};
 
 /// The rows a tree is replaced with.
@@ -51,6 +52,31 @@ impl<'a> RowsCopy<'a> {
     pub(crate) fn of_rows(rows: &'a Rows) -> Self {
         Self(Source::Rows(rows))
     }
+
+    /// The namespaces the copy's catalog names, with the state of each.
+    fn namespace_states(self) -> StorageResult<Vec<(NamespaceId, NamespaceState)>> {
+        let rows = match self.0 {
+            Source::Store(store) => {
+                let named = crate::engine::metadata::namespaces(store)?;
+                return Ok(named.into_iter().map(|(id, r)| (id, r.state)).collect());
+            }
+            Source::Rows(rows) => rows,
+        };
+        let mut named = Vec::new();
+        for (key, value) in rows {
+            let Some(id) = decode_namespace_record_key(key) else {
+                continue;
+            };
+            let record = NamespaceRecord::decode(crate::engine::revision::payload_of(value)?)
+                .ok_or_else(|| {
+                    StorageError::Serialization(format!(
+                        "the copied catalog record of {id} does not decode"
+                    ))
+                })?;
+            named.push((id, record.state));
+        }
+        Ok(named)
+    }
 }
 
 /// A tree taken for a replacement, its intent on disk.
@@ -58,6 +84,10 @@ pub(super) struct Replacement<'e> {
     pub(super) repair: PartitionRepair<'e>,
     /// This member's own records in the tree, as its intent holds them.
     kept: Rows,
+    /// Where the deployment's records stood when this began, for its intent
+    /// ([`coverage::REBUILD_BOUND_KEY`]); `None` for another tree, and when
+    /// nothing says.
+    bound: Option<Vec<u8>>,
     /// Whether the tree was owed a rebuild before this replacement.
     owed_before: bool,
 }
@@ -83,6 +113,12 @@ impl StorageEngine {
             ));
         }
         let pending = read_rebuild_intents(&self.data_dir)?.trees;
+        // Read before any intent of this group is written.
+        let bound = if partitions.contains(&Partition::Deployment) {
+            self.unused_bound(&self.owed_trees()?)?
+        } else {
+            None
+        };
         let mut group = Vec::with_capacity(partitions.len());
         let begun = (|| {
             let mut intents = Vec::with_capacity(partitions.len());
@@ -94,10 +130,16 @@ impl StorageEngine {
                 group.push(Replacement {
                     repair: self.enter_repair(id)?,
                     kept: Rows::new(),
+                    bound: bound
+                        .as_ref()
+                        .filter(|_| partition == Partition::Deployment)
+                        .map(|(next, payload)| coverage::encode_base(*next, payload)),
                     owed_before,
                 });
                 let kept = self.own_records(partition)?;
-                intents.push((RebuildTarget::Tree(id), encode_intent(partition, &kept)?));
+                let bound = group.last().and_then(|taken| taken.bound.as_deref());
+                let intent = encode_replacement_intent(partition, &kept, bound)?;
+                intents.push((RebuildTarget::Tree(id), intent));
                 if let Some(taken) = group.last_mut() {
                     taken.kept = kept;
                 }
@@ -151,6 +193,12 @@ impl StorageEngine {
         for prefix in node_local_prefixes(partition) {
             kept.extend(self.snapshot_prefix_scan_stored(&now, partition, prefix)?);
         }
+        if partition == Partition::Deployment {
+            // A copy of the catalog does not tell what this member opened,
+            // and the trees of its namespaces are replaced, if at all, after
+            // the catalog: a crash in between finds them as they were.
+            kept.extend(coverage::openings(self.tree(partition)?)?);
+        }
         Ok(kept)
     }
 
@@ -174,9 +222,14 @@ impl StorageEngine {
         // one can write this member's record in another (the transfer of the
         // index tree is recorded in the Schema tree): what is put back is
         // what the tree holds now, and the intent never holds less.
+        //
+        // No namespace is opened first between the reading of what is
+        // recorded of them and the replacement.
+        let _none_opens = (partition == Partition::Deployment).then(|| self.first_openings());
         let kept = self.own_records(partition)?;
         if kept != taken.kept {
-            let intent = (RebuildTarget::Tree(id), encode_intent(partition, &kept)?);
+            let intent = encode_replacement_intent(partition, &kept, taken.bound.as_deref())?;
+            let intent = (RebuildTarget::Tree(id), intent);
             write_intents(&StdFs, &self.data_dir, &[intent], &self.footprints)?;
             taken.kept = kept;
         }
@@ -208,7 +261,17 @@ impl StorageEngine {
         };
         // Read after every binding the rows needed.
         let mut own = installations.map_or_else(Vec::new, |i| i.stored());
-        own.extend(taken.kept.iter().cloned());
+        let (unopened, dropped) = if partition == Partition::Deployment {
+            self.openings_changed_by(&copy.namespace_states()?)?
+        } else {
+            Default::default()
+        };
+        let kept = taken.kept.iter();
+        own.extend(
+            kept.filter(|(key, _)| !dropped.iter().any(|gone| key == gone))
+                .cloned(),
+        );
+        own.extend(unopened);
         own.sort_by(|a, b| a.0.cmp(&b.0));
 
         let expected = match copy.0 {
@@ -357,6 +420,21 @@ pub(super) fn encode_intent(partition: Partition, kept: &Rows) -> StorageResult<
     } else {
         Ok(Vec::new())
     }
+}
+
+/// [`encode_intent`] of a tree being replaced from a copy, with the `bound`
+/// its content stood at before.
+fn encode_replacement_intent(
+    partition: Partition,
+    kept: &Rows,
+    bound: Option<&[u8]>,
+) -> StorageResult<Vec<u8>> {
+    let Some(bound) = bound else {
+        return encode_intent(partition, kept);
+    };
+    let mut kept = kept.clone();
+    kept.push((coverage::REBUILD_BOUND_KEY.to_vec(), bound.to_vec()));
+    encode_intent(partition, &kept)
 }
 
 /// Write the rebuild intent of each tree with what it holds, all durable when

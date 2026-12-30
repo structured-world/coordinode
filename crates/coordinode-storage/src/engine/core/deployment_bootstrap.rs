@@ -14,17 +14,23 @@
 //! Up to there nothing of the store is written. The rebuild is recorded as
 //! owed next, and the tree is rebuilt before the journal is replayed.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use coordinode_core::group::DeploymentId;
+use coordinode_core::namespace::{NamespaceId, NamespaceRecord, NamespaceState};
+use lsm_tree::fs::Fs;
 use lsm_tree::{AbstractTree as _, AnyTree, Guard as _, ScanSinceEvent};
 
+use super::namespace_open::catalog_at;
 use super::{
     OpenRepair, RebuildIntents, RebuildTarget, Rows, encode_kept_rows, read_kept_rows,
-    read_rebuild_intents, remove_rebuild_intent, write_rebuild_intent_with,
+    read_rebuild_intents, remove_rebuild_intent, sealed_replay_floor, write_rebuild_intent_with,
 };
+use crate::engine::closed_sets::{self, PurgeProof};
 use crate::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
-use crate::engine::coverage::{self, Domain, TreeCoverage};
+use crate::engine::coverage::{self, Domain, Opening, TreeCoverage};
 use crate::engine::footprint::Footprints;
 use crate::engine::oplog_journal::{apply_oplog_ops_at, op_partition};
 use crate::engine::partition::Partition;
@@ -70,6 +76,9 @@ pub(super) struct Settled {
     pub(super) rebuild: Option<DeploymentRebuild>,
     /// The intent the tree is owed and does not have on disk, encoded.
     pub(super) owed: Option<OwedIntent>,
+    /// Whether the tree lost nothing, as far as this open knows: what it says
+    /// of the closed namespaces' trees may be taken as it stands.
+    pub(super) whole: bool,
 }
 
 /// The intent of a rebuild of the deployment tree, with the records it
@@ -161,16 +170,13 @@ impl Bootstrap<'_> {
                 verified,
                 rebuild: None,
                 owed: None,
+                whole: true,
             });
         }
 
         let kept = self.kept_records(data_dir, pending, lossy)?;
         if pending {
-            // The clear took them; read as the tree's from here on.
-            let at = self.seqno.next();
-            for (key, value) in &kept {
-                self.records.insert(key.as_slice(), value.as_slice(), at);
-            }
+            self.put_back(&kept)?;
         }
         // Owed from here until a rebuild has it on disk, with the records it
         // keeps: the journal replay leaves the tree to the rebuild. A tree
@@ -189,7 +195,40 @@ impl Bootstrap<'_> {
             verified: None,
             rebuild: checkpoint.map(|checkpoint| DeploymentRebuild { checkpoint, kept }),
             owed,
+            whole: false,
         })
+    }
+
+    /// Put the records the intent `kept` back into the tree, whose clear may
+    /// have taken them; read as the tree's from here on. What is recorded of
+    /// a namespace's trees goes by the catalog the tree holds now, the one
+    /// before the rebuild or the one it brought: a namespace that catalog
+    /// shows dropped has no such record any more, and one it does not name
+    /// keeps it, for the log brings the namespace again. That it was never
+    /// opened is said only where the tree says nothing later.
+    fn put_back(&self, kept: &Rows) -> StorageResult<()> {
+        let mut dropped = BTreeSet::new();
+        if kept
+            .iter()
+            .any(|(key, _)| coverage::opening_of(key).is_some())
+        {
+            for (id, record) in catalog_at(self.records, lsm_tree::SeqNo::MAX)? {
+                if record.state == NamespaceState::Dropping {
+                    dropped.insert(id);
+                }
+            }
+        }
+        let at = self.seqno.next();
+        for (key, value) in kept {
+            if let Some(namespace) = coverage::opening_of(key)
+                && (dropped.contains(&namespace)
+                    || (value.is_empty() && Opening::read(self.records, namespace)?.is_some()))
+            {
+                continue;
+            }
+            self.records.insert(key.as_slice(), value.as_slice(), at);
+        }
+        Ok(())
     }
 
     /// This member's own records in the tree, from what proves them: the
@@ -232,64 +271,141 @@ pub(super) struct DeploymentRebuild {
 }
 
 impl DeploymentRebuild {
-    /// Prove that the checkpoint and `entries`, every entry the journal
-    /// holds, bring the tree to `next`, one past the last entry applied. The
-    /// checkpoint's tree is read from a copy, which the proved rebuild keeps;
-    /// a refusal removes the copy and leaves the store as it was.
+    /// Open a copy of the checkpoint's tree and read what it proves of the
+    /// journal's purged beginning. The copy is removed when what is returned,
+    /// or the rebuild proved from it, drops.
     ///
     /// # Errors
     ///
     /// [`StorageError::DeploymentRecoveryRefused`] when the checkpoint's copy
-    /// is damaged, is another deployment's, or an applied entry is in neither
-    /// it nor the journal. Otherwise a read or write failure of the copy.
-    pub(super) fn prove(
+    /// is damaged or is another deployment's. Otherwise a read or write
+    /// failure of the copy.
+    pub(super) fn stage(
         self,
         config: &StorageConfig,
         footprints: &Footprints,
         repair_policy: lsm_tree::RepairPolicy,
-        entries: &[OplogEntry],
-        next: u64,
-    ) -> StorageResult<ProvedRebuild> {
+    ) -> StorageResult<StagedRebuild> {
         let staged = Staging {
             dir: config.data_dir().join(SOURCE_DIR),
-            footprints: footprints.clone(),
+            fs: config.fs.clone().unwrap_or_else(super::default_filesystem),
         };
         // A copy a crash left behind is of no use.
         staged.clear()?;
-        let source = open_source(
-            config,
-            footprints,
-            repair_policy,
-            &self.checkpoint,
-            &staged.dir,
-        )?;
+        let source = open_source(config, footprints, repair_policy, &self.checkpoint, &staged)?;
         let held = TreeCoverage::read(&source, Domain::Journal)?;
-        if let Some(refusal) = self
-            .other_deployment(&source)?
-            .or_else(|| uncovered_entry(&held, entries, (next, &[])))
-        {
+        if let Some(refusal) = self.other_deployment(&source)? {
             // `source` closes before `staged` removes the copy.
             return Err(StorageError::DeploymentRecoveryRefused(refusal));
         }
-        Ok(ProvedRebuild {
+        let mut proof = PurgeProof::read(&source, &held)?;
+        // The checkpoint folded every entry below its floor into the trees
+        // it captured, and no namespace closed over that floor without its
+        // own trees or a record here saying so. A purge since stays below the
+        // floor or proves by itself.
+        proof.below = proof.below.max(self.replay_floor()?);
+        Ok(StagedRebuild {
             source,
             staged,
             held,
-            next,
+            proof,
             rebuild: self,
         })
+    }
+
+    /// The floor the checkpoint was sealed with; 0, which proves nothing,
+    /// where it cannot be read or names another binding than the kept records
+    /// do.
+    fn replay_floor(&self) -> StorageResult<u64> {
+        use coordinode_core::group::DEPLOYMENT_KEY;
+        use coordinode_core::group::ENROLLED_DEPLOYMENT_KEY;
+        let kept = |name: &[u8]| {
+            self.kept
+                .iter()
+                .find(|(key, _)| key.as_slice() == name)
+                .map(|(_, value)| crate::engine::revision::payload_of(value))
+                .transpose()
+        };
+        let recorded = kept(DEPLOYMENT_KEY)?
+            .map(|id| {
+                DeploymentId::from_slice(id).ok_or_else(|| {
+                    StorageError::Serialization("the deployment record does not decode".into())
+                })
+            })
+            .transpose()?;
+        let bound = crate::engine::metadata::binding_of(recorded, kept(ENROLLED_DEPLOYMENT_KEY)?)?;
+        match sealed_replay_floor(&self.checkpoint, bound) {
+            Ok(floor) => Ok(floor),
+            Err(e) => {
+                tracing::warn!(
+                    checkpoint = %self.checkpoint.display(),
+                    error = %e,
+                    "the checkpoint's replay floor proves nothing of the purged journal"
+                );
+                Ok(0)
+            }
+        }
+    }
+}
+
+/// A rebuild of the deployment tree with its source at hand and not proved
+/// yet. The fields drop in order: the copy is closed before its directory is
+/// removed.
+pub(super) struct StagedRebuild {
+    /// The checkpoint's tree, open from the staged copy.
+    source: AnyTree,
+    staged: Staging,
+    /// The journal entries the copy holds.
+    held: TreeCoverage,
+    proof: PurgeProof,
+    rebuild: DeploymentRebuild,
+}
+
+impl StagedRebuild {
+    /// What the checkpoint proves of the entries the journal no longer
+    /// holds. The live tree's own word for it is not taken: what it lost may
+    /// be the removal of a record it still shows.
+    pub(super) fn proof(&self) -> &PurgeProof {
+        &self.proof
+    }
+
+    /// The namespaces the checkpoint's catalog holds, live and dropping.
+    ///
+    /// # Errors
+    ///
+    /// The catalog cannot be read.
+    pub(super) fn catalog(&self) -> StorageResult<Vec<(NamespaceId, NamespaceRecord)>> {
+        catalog_at(&self.source, lsm_tree::SeqNo::MAX)
+    }
+
+    /// Prove that the checkpoint and `entries`, every entry the journal
+    /// holds, bring the tree to `next`, one past the last entry applied. The
+    /// proved rebuild keeps the copy; a refusal removes it and leaves the
+    /// store as it was.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::DeploymentRecoveryRefused`] when an applied entry is
+    /// in neither the copy nor the journal.
+    pub(super) fn prove(self, entries: &[OplogEntry], next: u64) -> StorageResult<ProvedRebuild> {
+        match uncovered_entry(&self.held, entries, (next, &[])) {
+            Some(refusal) => Err(StorageError::DeploymentRecoveryRefused(refusal)),
+            None => Ok(ProvedRebuild { staged: self, next }),
+        }
     }
 }
 
 /// The staged copy of the checkpoint's tree, removed when dropped.
 struct Staging {
     dir: PathBuf,
-    footprints: Footprints,
+    /// The store's file system, which the copy is made, opened and removed
+    /// through.
+    fs: Arc<dyn Fs>,
 }
 
 impl Staging {
     fn clear(&self) -> StorageResult<()> {
-        remove_staging(&self.dir, &self.footprints)
+        super::remove_dir_with(&*self.fs, &self.dir)
     }
 }
 
@@ -305,17 +421,11 @@ impl Drop for Staging {
     }
 }
 
-/// A rebuild of the deployment tree with its source proved. The fields drop
-/// in order: the copy is closed before its directory is removed.
+/// A rebuild of the deployment tree with its source proved.
 pub(super) struct ProvedRebuild {
-    /// The checkpoint's tree, open from the staged copy.
-    source: AnyTree,
-    staged: Staging,
-    /// The journal entries the copy holds.
-    held: TreeCoverage,
+    staged: StagedRebuild,
     /// One past the last entry applied.
     next: u64,
-    rebuild: DeploymentRebuild,
 }
 
 /// What a [`ProvedRebuild`] runs against.
@@ -340,13 +450,14 @@ impl ProvedRebuild {
     ///
     /// A read or write failure, which leaves the rebuild owed.
     pub(super) fn run(self, inputs: RebuildInputs<'_>) -> StorageResult<()> {
-        let Self {
+        let Self { staged, next } = self;
+        let StagedRebuild {
             source,
             staged,
             held,
-            next,
+            proof,
             rebuild,
-        } = self;
+        } = staged;
         let RebuildInputs {
             config,
             records,
@@ -364,10 +475,17 @@ impl ProvedRebuild {
         drop(staged);
         let versions = reinstalled?;
 
-        // This member's own records, over the checkpoint's history.
+        // This member's own records, over the checkpoint's history. What the
+        // closed namespaces held is the checkpoint's to say, as the open was
+        // let through on.
         let at = seqno.next();
         for (key, value) in &rebuild.kept {
-            records.insert(key.as_slice(), value.as_slice(), at);
+            if closed_sets::namespace_of(key).is_none() {
+                records.insert(key.as_slice(), value.as_slice(), at);
+            }
+        }
+        for (&namespace, held) in &proof.sets {
+            records.insert(closed_sets::key(namespace), held.encode()?, at);
         }
 
         // The entries the copy lacks, each at its own timestamp with its
@@ -398,7 +516,8 @@ impl ProvedRebuild {
         }
         records.insert(
             Domain::Journal.base_key(),
-            coverage::encode_base(next, &[]),
+            // The bound a base carries never lies past it.
+            coverage::encode_base(next, &proof.below.min(next).to_be_bytes()),
             seqno.next(),
         );
 
@@ -475,27 +594,28 @@ impl DeploymentRebuild {
     }
 }
 
-/// The checkpoint's deployment tree, from a copy staged at `staging`. The
+/// The checkpoint's deployment tree, from a copy staged at `staged`. The
 /// caller removes the copy, whole or cut short, whatever this returns.
 fn open_source(
     config: &StorageConfig,
     footprints: &Footprints,
     repair_policy: lsm_tree::RepairPolicy,
     checkpoint: &Path,
-    staging: &Path,
+    staged: &Staging,
 ) -> StorageResult<AnyTree> {
     let tree = TreeId::system(Partition::Deployment);
     let tree_dir = tree.dir();
     // Charged file by file before it is written.
     copy_dir(
+        &*staged.fs,
         &checkpoint.join(&tree_dir),
-        &staging.join(&tree_dir),
+        &staged.dir.join(&tree_dir),
         footprints,
     )?;
     let mut config = config.clone();
     config.endpoints = vec![EndpointConfig::new(
         "source",
-        staging,
+        &staged.dir,
         Media::Hdd,
         Durability::Durable,
         Tier::Warm,
@@ -625,44 +745,36 @@ fn reinstall(records: &AnyTree, event: ScanSinceEvent) -> StorageResult<bool> {
     Ok(true)
 }
 
-/// Copy the directory `from` to `to`, file by file, each charged to
-/// `footprints` before it is written.
-fn copy_dir(from: &Path, to: &Path, footprints: &Footprints) -> StorageResult<()> {
-    let io = |what: &str, path: &Path, e: std::io::Error| {
+/// Copy the directory `from` to `to` through `fs`, file by file, each
+/// charged to `footprints` whole before it is made: a clone where the file
+/// system offers one.
+fn copy_dir(fs: &dyn Fs, from: &Path, to: &Path, footprints: &Footprints) -> StorageResult<()> {
+    let io = |what: &str, path: &Path, e: lsm_tree::io::Error| {
         StorageError::Io(format!("{what} {path:?}: {e}"))
     };
-    // no-std: StoragePort trait, caller-injected
-    std::fs::create_dir_all(to).map_err(|e| io("create", to, e))?;
+    fs.create_dir_all(to).map_err(|e| io("create", to, e))?;
     let mut stack: Vec<(PathBuf, PathBuf)> = vec![(from.to_path_buf(), to.to_path_buf())];
     while let Some((from, to)) = stack.pop() {
-        for entry in std::fs::read_dir(&from).map_err(|e| io("read", &from, e))? {
-            let entry = entry.map_err(|e| io("read", &from, e))?;
-            let (source, target) = (entry.path(), to.join(entry.file_name()));
-            if entry
-                .file_type()
-                .map_err(|e| io("inspect", &source, e))?
-                .is_dir()
-            {
-                std::fs::create_dir_all(&target).map_err(|e| io("create", &target, e))?;
+        for entry in fs.read_dir(&from).map_err(|e| io("read", &from, e))? {
+            let (source, target) = (entry.path, to.join(&entry.file_name));
+            if entry.is_dir {
+                fs.create_dir_all(&target)
+                    .map_err(|e| io("create", &target, e))?;
                 stack.push((source, target));
-            } else {
-                super::copy_new(&source, &target, footprints)?;
+                continue;
             }
+            // Charged here for the typed refusal: the file system's own
+            // charge of the same bytes then changes nothing.
+            if let Some(charge) = footprints.file(&target) {
+                let len = fs
+                    .metadata(&source)
+                    .map_err(|e| io("inspect", &source, e))?
+                    .len;
+                charge.charge_to(len)?;
+            }
+            fs.reflink_file(&source, &target)
+                .map_err(|e| io("copy to", &target, e))?;
         }
     }
-    Ok(())
-}
-
-/// Remove the staged copy at `staging`, if there is one, and once it is
-/// gone what the footprint was charged for it. A removal that fails keeps
-/// the charge of whatever is left.
-fn remove_staging(staging: &Path, footprints: &Footprints) -> StorageResult<()> {
-    // no-std: StoragePort trait, caller-injected
-    match std::fs::remove_dir_all(staging) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(StorageError::Io(format!("remove {staging:?}: {e}"))),
-    }
-    footprints.removed_tree(staging);
     Ok(())
 }

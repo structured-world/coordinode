@@ -857,8 +857,9 @@ fn a_records_copy_that_does_not_open_is_removed() {
     store.cut_a_records_rebuild_short();
     let checkpoint = tree_files(&store.checkpoint);
 
-    // The copy is not made through the trees' file system, so the rule meets
-    // only the tree opened from it, once the copy is whole.
+    // The copy is asked of the file system file by file and writes nothing
+    // through a handle, so the rule meets only the tree opened from it, once
+    // the copy is whole.
     let faults = Arc::new(FaultInjector::new());
     faults.arm(
         FaultRule::new(

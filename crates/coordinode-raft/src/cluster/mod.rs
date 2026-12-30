@@ -4556,5 +4556,8 @@ async fn publish_existing_state_as_group_base(
 #[allow(clippy::expect_used)]
 mod group_base_tests;
 #[cfg(test)]
+#[allow(clippy::expect_used)]
+mod interrupted_install_tests;
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests;

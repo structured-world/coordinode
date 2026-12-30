@@ -250,6 +250,46 @@ error: that hides the loss and does not bring the entries back. A member of a
 group whose other members are healthy can be added back from an empty
 directory instead; keep the refused one until it has caught up.
 
+### The replicated log of a group member
+
+A member removes the beginning of its replicated log once its data files hold
+those entries. Each part of the store records up to which entry it holds the
+log, and this release also records, for each namespace, whether anything of it
+was ever stored. Releases 0.20 and 0.21 record nothing of a namespace whose
+files are empty.
+
+At a start a member therefore looks for parts that record no position. When
+the log still holds its first entry, everything is applied again and nothing
+is missing. When entries were removed, and nothing shows that such a part
+holds them, the member does not start. The error names the part
+(`ns/<id>/<name>` for one of a namespace) and the range of entries it may
+lack. The folder being there, or empty, proves nothing: a part whose files
+were lost is made again, empty, by the open itself.
+
+| What the member finds | This release |
+|---|---|
+| Every part records its position | starts it |
+| A part records none, and the log holds every entry from the first | starts it, and applies the entries again |
+| A part of a namespace this release saw created records none, and the log holds every entry since the namespace was first used | starts it |
+| A part records none, and entries it may lack were removed | refuses to start it, even when nothing was lost |
+
+The last row can meet a directory of 0.20 or 0.21 that lost nothing, when the
+server was killed after a namespace was created or first used and before its
+next regular write to the data files. The refusal changes neither the data,
+nor the log, nor the member's vote and other records of its own.
+
+- **The group has other healthy members:** remove this one and add it back from
+  an empty directory. Keep the refused directory until it has caught up.
+- **It has none:** work on a copy, as described above: a logical backup with the
+  last release that ran on the directory, if that release opens the copy. It
+  does not check for this loss, so the backup holds what the copy still has,
+  which may be less than was written. Compare it with what the application
+  expects before the old directory goes.
+
+Do not start the release that wrote the directory on the directory itself to
+get past the error: it records the empty part as whole, and the loss can no
+longer be seen.
+
 ## Watching a move
 
 `GET /version` on the operational port (`7084` by default) returns the

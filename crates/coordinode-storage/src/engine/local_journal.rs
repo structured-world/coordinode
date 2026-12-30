@@ -143,15 +143,16 @@ pub(crate) fn copied_bound(next: u64, seqno: lsm_tree::SeqNo) -> Option<CopiedBo
     })
 }
 
-/// The index below which every tree holds in its tables each local entry it
-/// took, from `base`, the recording tree's local base and its payload: what
-/// the last compaction recorded before it dropped a segment. 0, which proves
-/// nothing, where none recorded one.
+/// The index below which every tree holds in its tables each entry it took,
+/// from `base`, the recording tree's own base and its payload: what the last
+/// purge recorded before it dropped a segment. 0, which proves nothing, where
+/// none recorded one. The store's own journal keeps its bound the same way,
+/// in the deployment's records tree ([`crate::engine::closed_sets`]).
 ///
 /// # Errors
 ///
 /// The payload is not a bound, or one past the base it lies in.
-fn recorded_bound(base: Option<(u64, &[u8])>) -> StorageResult<u64> {
+pub(crate) fn recorded_bound(base: Option<(u64, &[u8])>) -> StorageResult<u64> {
     let Some((base, payload)) = base.filter(|(_, payload)| !payload.is_empty()) else {
         return Ok(0);
     };
@@ -159,13 +160,13 @@ fn recorded_bound(base: Option<(u64, &[u8])>) -> StorageResult<u64> {
         .map(u64::from_be_bytes)
         .map_err(|_| {
             StorageError::Serialization(format!(
-                "the bound every tree holds local entries below is {} bytes, expected 8",
+                "the bound every tree holds the entries below is {} bytes, expected 8",
                 payload.len()
             ))
         })?;
     if bound > base {
         return Err(StorageError::Serialization(format!(
-            "every tree is said to hold the local entries below {bound}, past the base \
+            "every tree is said to hold the entries below {bound}, past the base \
              {base} it is recorded in"
         )));
     }

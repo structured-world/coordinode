@@ -41,7 +41,7 @@ use coordinode_core::txn::frame::{DecodeLimits, decode_proposal, encode_proposal
 use coordinode_core::txn::proposal::{MetadataCommand, Mutation, RaftProposal};
 use coordinode_storage::engine::core::{
     ConsensusBinding, LocalSync, LocalWrite, RaftApplyFence, RaftApplyState, RaftCoverage,
-    StorageEngine,
+    RaftPosition, StorageEngine,
 };
 use coordinode_storage::engine::footprint::Lack;
 use coordinode_storage::engine::partition::Partition;
@@ -378,24 +378,28 @@ fn later_record(
     Ok(tree.max(copy.flatten()))
 }
 
-/// This member's records, read from both copies and made whole before the
-/// consensus engine sees them: the greater vote of the copies that hold one,
-/// by the engine's own vote order, the later purge point and loss, each
-/// written back to the copy that lags, and the store's consensus log bound
-/// to its incarnation. `history` says whether the store already keeps a
+/// This member's records as both copies together prove them, nothing written.
+struct ProvedPromises {
+    incarnation: Incarnation,
+    promises: Promises,
+    /// What the Raft tree lags in.
+    owed_to_tree: Vec<LocalWrite>,
+}
+
+/// This member's records, read from both copies: the greater vote of the
+/// copies that hold one, by the engine's own vote order, and the later purge
+/// point and loss. `history` says whether the store already keeps a
 /// group's history (log, commit point, applied membership): with no copy
 /// holding a vote, only a store without one, and never bound under an
-/// incarnation, is a new member.
+/// incarnation, is a new member. Changes nothing: the store may yet be
+/// refused for what its trees hold.
 ///
 /// # Errors
 ///
-/// A copy cannot be read or written; the copies hold votes the vote order
-/// cannot rank; a purge point or loss is damaged in the tree with no second
-/// copy; an existing member's vote cannot be proved ([`PromiseUnqualified`]).
-fn settle_promises(
-    engine: &StorageEngine,
-    history: bool,
-) -> Result<(Incarnation, Promises), io::Error> {
+/// A copy cannot be read; the copies hold votes the vote order cannot rank; a
+/// purge point or loss is damaged in the tree with no second copy; an
+/// existing member's vote cannot be proved ([`PromiseUnqualified`]).
+fn prove_promises(engine: &StorageEngine, history: bool) -> Result<ProvedPromises, io::Error> {
     let storage = |e: StorageError| io::Error::other(e.to_string());
     let binding = engine.consensus_binding().map_err(storage)?;
     let copy = engine.read_promise_copy().map_err(storage)?;
@@ -483,7 +487,6 @@ fn settle_promises(
         catch_up,
     };
 
-    // The tree takes back what it lags, in one synced append.
     let mut writes = Vec::new();
     let mut restore = |key: &[u8], bytes: Vec<u8>| {
         writes.push(LocalWrite::Put {
@@ -505,9 +508,33 @@ fn settle_promises(
     if let Some(m) = member.filter(|m| !matches!(tree_member, Read::Holds(t) if t == *m)) {
         restore(KEY_MEMBER, rmp_serde::to_vec(&m).map_err(encoded)?);
     }
-    if !writes.is_empty() {
+    Ok(ProvedPromises {
+        incarnation,
+        promises,
+        owed_to_tree: writes,
+    })
+}
+
+/// Make this member's records whole before the consensus engine sees them:
+/// each copy takes back what it lags, and the store's consensus log is bound
+/// to its incarnation.
+///
+/// # Errors
+///
+/// A copy cannot be written, or the binding cannot.
+fn restore_promises(
+    engine: &StorageEngine,
+    proved: ProvedPromises,
+) -> Result<(Incarnation, Promises), io::Error> {
+    let ProvedPromises {
+        incarnation,
+        promises,
+        owed_to_tree,
+    } = proved;
+    if !owed_to_tree.is_empty() {
+        // One synced append.
         engine
-            .commit_local(writes, LocalSync::BeforeUse)
+            .commit_local(owed_to_tree, LocalSync::BeforeUse)
             .map_err(|e| io::Error::other(format!("restore the member's records: {e}")))?;
         tracing::warn!(
             ?promises,
@@ -521,7 +548,9 @@ fn settle_promises(
     engine
         .write_promise_copy(&incarnation, &bytes)
         .map_err(|e| io::Error::other(format!("write the second copy: {e}")))?;
-    engine.bind_consensus_log(&incarnation).map_err(storage)?;
+    engine
+        .bind_consensus_log(&incarnation)
+        .map_err(|e| io::Error::other(e.to_string()))?;
     Ok((incarnation, promises))
 }
 
@@ -551,36 +580,53 @@ fn holds_segments(dirs: &[std::path::PathBuf]) -> Result<bool, io::Error> {
 ///
 /// # Errors
 ///
-/// The coverage records or the purge point cannot be read or decoded.
+/// The coverage records or the purge point cannot be read or decoded; a tree
+/// may lack entries the log was purged of ([`resume_after`]).
 pub(crate) fn applied_point(engine: &StorageEngine) -> Result<Option<LogId>, io::Error> {
     let coverage = engine
         .raft_coverage()
         .map_err(|e| io::Error::other(format!("read raft coverage: {e}")))?;
-    resume_after(engine, &coverage)
+    let purged = load_stored(engine, Partition::Raft, KEY_PURGED)?;
+    resume_after(engine, &coverage, purged)
 }
 
-/// The entry the applies resume after over trees recorded as `coverage`: the
-/// one before the lowest base, or the purge point when only namespaces closed
-/// for being idle stand below it.
+/// The entry the applies resume after over trees recorded as `coverage` and a
+/// log purged through `purged`: the one before the lowest base, or the purge
+/// point when only namespaces closed for being idle stand below it.
 ///
 /// A closed namespace's trees keep the base they closed with while the log is
 /// purged past it for the others: the purge waits until every entry it drops
 /// is in tables, theirs included. A tree of the deployment's own set never
 /// closes, so one below the purge point keeps the lowest base, and the start
-/// is refused as behind the log. So does any tree or table that lost rows or
-/// whose rebuild did not finish, whatever its base: a rebuild takes the base
-/// away until it ends, and a base missing for that reason proves nothing.
+/// is refused as behind the log. So does a namespace's tree below it whose
+/// rebuild did not finish, or beside a table whose rebuild did not, and any
+/// tree or table that lost rows, whatever its base. A rebuild of a tree not
+/// below the purge point changes nothing for the closed ones: it stays owed,
+/// as it does with no namespace closed.
+///
+/// A tree without a base of its own that nothing shows to be whole may lack
+/// entries the log no longer holds: the bases beside it say nothing of it, so
+/// the start is refused and the store left as it is.
 ///
 /// # Errors
 ///
-/// The purge point, a base's log id or the record of the owed rebuilds cannot
-/// be read or decoded.
+/// Such a tree, named with the entries it may lack; a base's log id or the
+/// record of the owed rebuilds cannot be read or decoded.
 fn resume_after(
     engine: &StorageEngine,
-    coverage: &coordinode_storage::engine::core::RaftCoverage,
+    coverage: &RaftCoverage,
+    purged: Option<LogId>,
 ) -> Result<Option<LogId>, io::Error> {
-    use coordinode_storage::engine::scope::Scope;
-
+    if let Some(purged) = purged
+        && let Some((tree, from)) = coverage.lacking(purged.index)
+    {
+        return Err(io::Error::other(format!(
+            "nothing shows that the tree {} holds the log entries {from} through {}, and the \
+             log no longer holds them: the tree may have lost them",
+            tree.name(),
+            purged.index
+        )));
+    }
     let Some((next, payload)) = coverage.resume_point() else {
         return Ok(None);
     };
@@ -591,31 +637,20 @@ fn resume_after(
             .map(Some)
             .map_err(|e| io::Error::other(format!("raft coverage base log id: {e}")))?
     };
-    let purged: Option<LogId> = load_stored(engine, Partition::Raft, KEY_PURGED)?;
     let Some(purged) = purged.filter(|purged| purged.index >= next) else {
         return Ok(lowest);
     };
-    let owes_a_rebuild = !engine
-        .pending_rebuilds()
-        .map_err(|e| io::Error::other(format!("read the owed rebuilds: {e}")))?
-        .is_empty()
-        || !engine
-            .pending_table_rebuilds()
-            .map_err(|e| io::Error::other(format!("read the owed table rebuilds: {e}")))?
-            .is_empty()
-        || engine.open_repairs().iter().any(|repair| repair.is_lossy())
-        || !engine.lossy_tables().is_empty();
-    let system_behind = coverage.trees().any(|tree| {
-        !matches!(tree.scope, Scope::Namespace(_))
-            && coverage
-                .base_of(tree)
-                .is_some_and(|base| base <= purged.index)
-    });
-    Ok(if owes_a_rebuild || system_behind {
-        lowest
-    } else {
-        Some(purged)
-    })
+    let whole = engine
+        .stands_whole_behind(coverage, purged.index)
+        .map_err(|e| io::Error::other(format!("read the owed rebuilds: {e}")))?;
+    Ok(if whole { Some(purged) } else { lowest })
+}
+
+/// [`StorageEngine::owes_a_rebuild`], as the log's open reports a failure.
+fn owes_a_rebuild(engine: &StorageEngine) -> Result<bool, io::Error> {
+    engine
+        .owes_a_rebuild()
+        .map_err(|e| io::Error::other(format!("read the owed rebuilds: {e}")))
 }
 
 /// What opening the log does when the disk lost entries already committed.
@@ -1328,21 +1363,33 @@ impl LogStore {
         } = raft_oplog_dirs(&engine, shard_id)?;
         let settings = engine.oplog_config();
         let committed: Option<LogId> = load_stored(&engine, Partition::Raft, KEY_COMMITTED)?;
-        // The member's records are made whole, and the store bound to its
-        // group, before the log opens on them and before the consensus engine
-        // reads them.
         let history = committed.is_some()
             || load_stored::<StoredMembership>(&engine, Partition::Deployment, KEY_SM_MEMBERSHIP)?
                 .is_some()
             || holds_segments(&recovery_dirs)?;
-        let (incarnation, promises) = settle_promises(&engine, history)?;
+        let proved = prove_promises(&engine, history)?;
+        let coverage = engine
+            .raft_coverage()
+            .map_err(|e| io::Error::other(format!("read raft coverage: {e}")))?;
+        // A store whose trees may lack what the log was purged of is refused
+        // here, before anything in it changes.
+        let applied = resume_after(&engine, &coverage, proved.promises.purged)?;
+        // The member's records are made whole, and the store bound to its
+        // group, before the log opens on them and before the consensus engine
+        // reads them.
+        let (incarnation, promises) = restore_promises(&engine, proved)?;
         // Entries the data already holds are needed from the log by nothing a
-        // member alone does: a loss of their log copies loses nothing. A
+        // member alone does: a loss of their log copies loses nothing. A tree
+        // owed a rebuild may lack any of them, whatever the others hold. A
         // member with peers still needs them, as its vote is judged by its log
         // and a vote cast on the shorter log could elect a leader without them.
-        let applied = applied_point(&engine)?;
-        let alone = lost == LostCommitted::Refuse;
-        let in_data = |id: LogId| alone && applied.is_some_and(|a| a.index >= id.index);
+        let held = match applied {
+            Some(applied) if lost == LostCommitted::Refuse && !owes_a_rebuild(&engine)? => {
+                Some(applied)
+            }
+            _ => None,
+        };
+        let in_data = |id: LogId| held.is_some_and(|a| a.index >= id.index);
         let recorded = match promises.catch_up {
             Some(stale) if in_data(stale) => {
                 engine
@@ -2786,7 +2833,8 @@ impl CoordinodeStateMachine {
     ///
     /// A store that applied Raft entries under a release without coverage
     /// records is refused: nothing in it proves which entries each tree
-    /// holds. A failed coverage read, an unreadable applied membership or the
+    /// holds. So is one with a tree that may lack entries the log was purged
+    /// of. A failed coverage read, an unreadable applied membership or the
     /// first record's flush also fails the open.
     pub fn with_oracle(
         engine: Arc<StorageEngine>,
@@ -2795,8 +2843,15 @@ impl CoordinodeStateMachine {
         let coverage = engine
             .raft_coverage()
             .map_err(|e| io::Error::other(format!("read raft coverage: {e}")))?;
+        let purged = load_stored(&engine, Partition::Raft, KEY_PURGED)?;
+        let resumed = resume_after(&engine, &coverage, purged)?;
         let (last_applied, replay_skip) = match coverage.resume_point() {
-            Some(_) => (resume_after(&engine, &coverage)?, Some(coverage)),
+            Some(_) => {
+                engine
+                    .bind_unfolded_trees(&coverage)
+                    .map_err(|e| io::Error::other(format!("bind the unfolded trees: {e}")))?;
+                (resumed, Some(coverage))
+            }
             None if Self::load_log_id(&engine, KEY_SM_APPLIED)?.is_some() => {
                 return Err(io::Error::other(
                     "this store applied Raft entries without an apply-coverage record, so \
@@ -2989,6 +3044,20 @@ impl CoordinodeStateMachine {
     ) -> io::Result<(SnapshotData, Result<Positions, (io::Error, Option<Lack>)>)> {
         let engine = self.engine.share("snapshot install");
         let work = self.engine_work.start();
+        // Where the applies stand: the caller holds them.
+        let stood = self
+            .last_applied
+            .lock()
+            .map_err(|e| io::Error::other(format!("mutex poisoned: {e}")))?
+            .map(|last| {
+                rmp_serde::to_vec(&last)
+                    .map(|payload| RaftPosition {
+                        next: last.index + 1,
+                        payload,
+                    })
+                    .map_err(|e| io::Error::other(e.to_string()))
+            })
+            .transpose()?;
         #[cfg(test)]
         let before_install = self.before_install.clone();
         tokio::task::spawn_blocking(move || {
@@ -3004,10 +3073,14 @@ impl CoordinodeStateMachine {
             // what a failure leaves of them.
             let probe = engine.footprints().probe_lack();
             let installed = match &snapshot {
-                SnapshotData::Received(received) => {
-                    crate::snapshot::install_received_unpublished(&engine, received, next, &payload)
-                        .map(|()| received.positions().to_vec())
-                }
+                SnapshotData::Received(received) => crate::snapshot::install_received_unpublished(
+                    &engine,
+                    received,
+                    next,
+                    &payload,
+                    stood.as_ref(),
+                )
+                .map(|()| received.positions().to_vec()),
                 SnapshotData::Empty => engine
                     .reset_raft_coverage(next, &payload)
                     .map(|()| Vec::new())

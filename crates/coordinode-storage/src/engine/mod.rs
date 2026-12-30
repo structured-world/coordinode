@@ -16,6 +16,7 @@ pub mod cardinality;
 pub mod catalog_trace;
 pub mod change_feed;
 pub mod claims;
+pub(crate) mod closed_sets;
 pub(crate) mod closure_ledger;
 pub(crate) mod compaction;
 pub mod config;

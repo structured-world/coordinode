@@ -14,6 +14,8 @@ use openraft::entry::EntryPayload;
 use openraft::storage::{IOFlushed, RaftLogStorage};
 use openraft::type_config::TypeConfigExt;
 
+mod trees_without_a_bound;
+
 /// A write no store under [`LIMIT`] has room for.
 fn refuse_a_write(engine: &StorageEngine) {
     assert!(matches!(

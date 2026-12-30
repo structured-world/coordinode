@@ -13,21 +13,38 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use coordinode_core::namespace::NamespaceState;
 use coordinode_core::txn::proposal::Mutation;
 use lsm_tree::AbstractTree;
 
+use super::namespace_gates::Turn;
 use super::replacement::RowsCopy;
-use super::{Deployment, PartitionRepair, Rows, StorageEngine, claim_checkpoint_dir};
+use super::{
+    Deployment, PartitionRepair, Rows, StorageEngine, claim_checkpoint_dir, namespace_open,
+};
 use crate::engine::MAX_DERIVED_EFFECTS;
-use crate::engine::coverage::{self, Domain, Mark, TreeCoverage};
+use crate::engine::coverage::{self, Domain, Mark, Opening, TreeCoverage};
+use crate::engine::open_sets::SetTrees;
 use crate::engine::partition::Partition;
-use crate::engine::scope::{NamespaceId, TreeId};
+use crate::engine::scope::{NamespaceId, Scope, TreeId};
 use crate::error::{StorageError, StorageResult};
 
 /// Directory under the data dir where partitions are captured for a copy to
 /// another node. Nothing under it outlives the copy; the engine clears what
 /// a crash left behind when it opens.
 pub(super) const PARTITION_CAPTURE_DIR: &str = "partition-capture";
+
+/// What [`BEFORE_FIRST_PUBLISH`] runs.
+#[cfg(test)]
+type FirstPublishHook = Box<dyn FnOnce()>;
+
+#[cfg(test)]
+std::thread_local! {
+    /// Runs once on this thread between the bounds a namespace opened for the
+    /// first time takes and the publication of its trees.
+    static BEFORE_FIRST_PUBLISH: core::cell::RefCell<Option<FirstPublishHook>> =
+        const { core::cell::RefCell::new(None) };
+}
 
 /// What applying one proposal of a Raft entry did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,7 +295,19 @@ fn tree_of(m: &Mutation, namespace: Option<NamespaceId>) -> Option<TreeId> {
 /// state machine opens.
 #[derive(Debug)]
 pub struct RaftCoverage {
+    /// Each tree's record; one without a base of its own stands at the bound
+    /// something else proves for it, if anything does.
     trees: HashMap<TreeId, TreeCoverage>,
+    /// The trees standing at such a bound.
+    placed: Vec<TreeId>,
+    /// Those of them whose namespace was, or may have been, opened at the
+    /// bound: they are whole only while the log still holds every entry from
+    /// there on.
+    opened: Vec<TreeId>,
+    /// The trees without a base nothing proves a bound for: never written,
+    /// or lost. One owed a rebuild is not among them, its repair answers for
+    /// it; nor is the log's own tree, whose records have a second copy.
+    unproved: Vec<TreeId>,
 }
 
 impl RaftCoverage {
@@ -300,13 +329,34 @@ impl RaftCoverage {
 
     /// The lowest base across the trees with the payload written beside it:
     /// every entry below it is in every tree, so the state machine resumes
-    /// there. `None` when no tree carries a record.
+    /// there. The start of the log while a tree has no bound anything proves:
+    /// it may lack any entry. `None` when no tree carries a record.
     #[must_use]
     pub fn resume_point(&self) -> Option<(u64, &[u8])> {
+        if self.has_record() && !self.unproved.is_empty() {
+            return Some((0, &[]));
+        }
         self.trees
             .values()
             .filter_map(TreeCoverage::base)
             .min_by_key(|(next, _)| *next)
+    }
+
+    /// A tree nothing shows to hold what a log purged through entry `purged`
+    /// no longer does, with the first entry it may lack. `None` when every
+    /// tree is shown to, or is owed a rebuild.
+    #[must_use]
+    pub fn lacking(&self, purged: u64) -> Option<(TreeId, u64)> {
+        let opened = self
+            .opened
+            .iter()
+            .filter_map(|&tree| Some((tree, self.base_of(tree)?)))
+            .filter(|(_, next)| *next <= purged);
+        self.unproved
+            .iter()
+            .map(|&tree| (tree, 0))
+            .chain(opened)
+            .min()
     }
 
     /// One past the entries `tree` holds all of, `None` when it records no
@@ -439,18 +489,399 @@ impl Deployment {
 
     /// Read the Raft coverage record of every partition tree that may hold an
     /// entry no table does: the open ones and those being closed for being
-    /// idle.
+    /// idle. A tree without a base takes the one its namespace's history
+    /// proves ([`coverage::Opening`]); the bases of the trees beside it say
+    /// nothing of what it holds.
     ///
     /// # Errors
     ///
     /// A tree read failure, or a malformed record.
     pub fn raft_coverage(&self) -> StorageResult<RaftCoverage> {
-        let listed = self.trees_with_closing();
-        let mut trees = HashMap::with_capacity(listed.len());
-        for (id, tree) in &listed {
-            trees.insert(*id, TreeCoverage::read(tree, Domain::Raft)?);
+        // The deployment's trees are read before the namespaces are listed: a
+        // set not listed takes its bound after that, so at or past theirs.
+        let system: Vec<_> = self.coordinator.sets().system().iter().collect();
+        let mut coverage = RaftCoverage {
+            trees: HashMap::with_capacity(system.len()),
+            placed: Vec::new(),
+            opened: Vec::new(),
+            unproved: Vec::new(),
+        };
+        let mut unbound = Vec::new();
+        for (id, tree) in system {
+            let held = TreeCoverage::read(tree, Domain::Raft)?;
+            if !held.has_record() && id.part != Partition::Raft {
+                unbound.push(id);
+            }
+            coverage.trees.insert(id, held);
         }
-        Ok(RaftCoverage { trees })
+        let listed = {
+            let _published = self.first_openings();
+            self.trees_with_closing()
+        };
+        for (id, tree) in &listed {
+            if !matches!(id.scope, Scope::Namespace(_)) {
+                continue;
+            }
+            let held = TreeCoverage::read(tree, Domain::Raft)?;
+            if !held.has_record() && id.part != Partition::Raft {
+                unbound.push(*id);
+            }
+            coverage.trees.insert(*id, held);
+        }
+        // Every tree is bound but one whose store stopped before a flush
+        // took its base, or one lost.
+        if !unbound.is_empty() {
+            self.place_unbound(&mut coverage, unbound)?;
+        }
+        Ok(coverage)
+    }
+
+    /// Give each tree of `unbound` the bound its namespace's history proves.
+    fn place_unbound(
+        &self,
+        coverage: &mut RaftCoverage,
+        unbound: Vec<TreeId>,
+    ) -> StorageResult<()> {
+        let records = self.system_tree(Partition::Deployment)?;
+        let owed = self.owed_trees()?;
+        let unused = self.unused_bound(&owed)?;
+        let replacing = owed.contains(&TreeId::system(Partition::Deployment));
+        for id in unbound {
+            if owed.contains(&id) {
+                continue;
+            }
+            let bound = match id.scope {
+                Scope::Namespace(namespace) => match Opening::read(records, namespace)? {
+                    Some(Opening::Never) => {
+                        // The bound the replacement kept is as old as its
+                        // start: a namespace may have been opened since, its
+                        // record not on disk.
+                        if replacing && unused.is_some() {
+                            coverage.opened.push(id);
+                        }
+                        unused.clone()
+                    }
+                    // Written once and never changed after, so an older
+                    // catalog cannot show another; the entries from there on
+                    // have to be in the log for it to prove anything.
+                    Some(Opening::At { next, payload }) => {
+                        coverage.opened.push(id);
+                        Some((next, payload))
+                    }
+                    // Made by an entry past what the catalog holds, which
+                    // the log still does.
+                    None if !replacing && !namespace_open::known_at(records, namespace)? => {
+                        unused.clone()
+                    }
+                    None => None,
+                },
+                _ => None,
+            };
+            match (bound, coverage.trees.get_mut(&id)) {
+                (Some((next, payload)), Some(held)) => {
+                    held.place(next, payload);
+                    coverage.placed.push(id);
+                }
+                _ => coverage.unproved.push(id),
+            }
+        }
+        Ok(())
+    }
+
+    /// The trees that may lack rows: those owed a rebuild and those the
+    /// store's open repaired with a loss.
+    pub(super) fn owed_trees(&self) -> StorageResult<Vec<TreeId>> {
+        let mut owed = super::read_rebuild_intents(&self.data_dir)?.trees;
+        owed.extend(
+            self.open_repairs
+                .iter()
+                .filter(|repair| repair.is_lossy())
+                .map(|repair| repair.tree),
+        );
+        Ok(owed)
+    }
+
+    /// Whether every tree of `coverage` standing at or below entry `purged` is
+    /// one its closed namespace left there whole: no tree or table lost rows
+    /// in the open's repair, and none behind is the deployment's own, owed a
+    /// rebuild, or beside a table that is.
+    ///
+    /// # Errors
+    ///
+    /// The record of the owed rebuilds cannot be read.
+    pub fn stands_whole_behind(&self, coverage: &RaftCoverage, purged: u64) -> StorageResult<bool> {
+        if self.open_repairs.iter().any(super::OpenRepair::is_lossy)
+            || !self.lossy_tables().is_empty()
+        {
+            return Ok(false);
+        }
+        let owed = super::read_rebuild_intents(&self.data_dir)?;
+        let mut behind = coverage
+            .trees()
+            .filter(|&tree| coverage.base_of(tree).is_some_and(|base| base <= purged));
+        Ok(!behind.any(|tree| match tree.scope {
+            Scope::Namespace(namespace) => {
+                owed.trees.contains(&tree) || owed.tables.iter().any(|(of, _)| *of == namespace)
+            }
+            _ => true,
+        }))
+    }
+
+    /// The bound of trees the catalog shows no entry has written to yet, with
+    /// its payload: the lowest base of the deployment's own trees. The applies
+    /// stand at or past it, also while a tree installed from a peer is ahead
+    /// of them. While the catalog is being replaced it is the one its intent
+    /// kept from before, when the catalog was whole. `None` when the catalog
+    /// itself may lack rows, by `owed` or for want of a base: it then shows
+    /// nothing of any other tree.
+    pub(super) fn unused_bound(&self, owed: &[TreeId]) -> StorageResult<Option<(u64, Vec<u8>)>> {
+        let id = TreeId::system(Partition::Deployment);
+        if owed.contains(&id) {
+            // What a salvage lost can be the record of a first opening: the
+            // one before it, still there, says nothing.
+            if self
+                .open_repairs
+                .iter()
+                .any(|repair| repair.tree == id && repair.is_lossy())
+            {
+                return Ok(None);
+            }
+            let intent = super::read_intent_rows(&self.data_dir, id)?.unwrap_or_default();
+            return coverage::rebuild_bound(&intent);
+        }
+        let records = self.system_tree(Partition::Deployment)?;
+        if coverage::read_base(records, Domain::Raft)?.is_none() {
+            return Ok(None);
+        }
+        // A catalog replaced ahead of the applies stands past entries the
+        // namespaces' trees lack; where the applies stood is then known from
+        // the log's own tree alone, which an install binds last.
+        let log = self.system_tree(Partition::Raft)?;
+        if coverage::replaced_floor(records)?.is_some()
+            && coverage::read_base(log, Domain::Raft)?.is_none()
+        {
+            return Ok(None);
+        }
+        let mut lowest: Option<(u64, Vec<u8>)> = None;
+        for (_, tree) in self.coordinator.sets().system().iter() {
+            if let Some(base) = coverage::read_base(tree, Domain::Raft)?
+                && lowest.as_ref().is_none_or(|(next, _)| base.0 < *next)
+            {
+                lowest = Some(base);
+            }
+        }
+        Ok(lowest)
+    }
+
+    /// Record in the trees themselves the bounds `coverage` found for those
+    /// without a base, and in the catalog that the namespaces open now are:
+    /// the entries applied from here on may write to any of them. Each
+    /// namespace is recorded at the lowest bound of its own trees, the start
+    /// of the log when one of them has none. Call as the applies resume,
+    /// before the first one.
+    ///
+    /// # Errors
+    ///
+    /// A record cannot be read, or a tree is not open.
+    pub fn bind_unfolded_trees(&self, coverage: &RaftCoverage) -> StorageResult<()> {
+        let records = self.system_tree(Partition::Deployment)?;
+        let mut opened = false;
+        for namespace in self.coordinator.sets().namespace_ids() {
+            if Opening::read(records, namespace)? == Some(Opening::Never) {
+                opened = true;
+                let (next, payload) = Partition::all()
+                    .iter()
+                    .filter(|part| !part.is_deployment())
+                    .map(|&part| {
+                        let held = coverage.trees.get(&TreeId::namespace(namespace, part));
+                        held.and_then(TreeCoverage::base).unwrap_or((0, &[]))
+                    })
+                    .min_by_key(|(next, _)| *next)
+                    .unwrap_or((0, &[]));
+                let payload = payload.to_vec();
+                Opening::At { next, payload }.write(records, namespace, self.next_seqno());
+            }
+        }
+        for &id in coverage.placed.iter().chain(&coverage.unproved) {
+            let (next, payload) = coverage
+                .trees
+                .get(&id)
+                .and_then(TreeCoverage::base)
+                .unwrap_or((0, &[]));
+            let tree = self.tree_of(id)?;
+            coverage::write_fold(&tree, Domain::Raft, next, next, payload, self.next_seqno());
+        }
+        if opened {
+            self.persist_openings(records)?;
+        }
+        Ok(())
+    }
+
+    /// Put the record of a first opening on disk when nothing else will
+    /// before the log is purged. A purge waits for every tree's bound to be on
+    /// disk, and `records` takes its bound after the record, so the record is
+    /// there first; one replaced ahead of the applies has its bound on disk
+    /// already.
+    fn persist_openings(&self, records: &lsm_tree::AnyTree) -> StorageResult<()> {
+        if coverage::replaced_floor(records)?.is_some() {
+            self.flush_memtables(records)?;
+        }
+        Ok(())
+    }
+
+    /// Publish `set`, just opened in `turn`. When an entry of the group's log
+    /// created its namespace and nothing opened it since, its trees are bound
+    /// first: being empty, they hold every entry the applies stand past. With
+    /// a catalog that may lack rows nothing shows they are, and they are bound
+    /// to the start of the log until a fold binds them.
+    pub(super) fn publish_opened(
+        &self,
+        namespace: NamespaceId,
+        set: SetTrees,
+        turn: &mut Turn<'_>,
+    ) -> StorageResult<Arc<SetTrees>> {
+        let records = self.system_tree(Partition::Deployment)?;
+        if Opening::read(records, namespace)? != Some(Opening::Never) {
+            return turn.publish(Arc::new(set));
+        }
+        let _unlisted = self.first_openings();
+        let (next, payload) = self.unused_bound(&self.owed_trees()?)?.unwrap_or_default();
+        let at = self.next_seqno();
+        for (_, tree) in set.iter() {
+            coverage::write_fold(tree, Domain::Raft, next, next, &payload, at);
+        }
+        Opening::At { next, payload }.write(records, namespace, at);
+        self.coordinator.flush_trigger().wrote_unmeasured();
+        let recorded = self.persist_openings(records);
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_FIRST_PUBLISH.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
+        let published = recorded.and_then(|()| turn.publish(Arc::new(set)));
+        // Nothing wrote to its trees. A namespace dropped meanwhile has no
+        // record any more; a drop this turn did not see yet removes the one
+        // put back when the turn ends.
+        if published
+            .as_ref()
+            .is_err_and(|e| !matches!(e, StorageError::UnknownNamespace { .. }))
+        {
+            Opening::Never.write(records, namespace, self.next_seqno());
+        }
+        published
+    }
+
+    /// Remove what is recorded of the trees of namespace `namespace`, dropped:
+    /// an open overtaken by the drop may have written it again after the unit
+    /// that dropped the namespace removed it. Call once no open of the
+    /// namespace can follow.
+    pub(super) fn forget_opening(&self, namespace: NamespaceId) {
+        let forgotten = self.system_tree(Partition::Deployment).and_then(|records| {
+            if Opening::read(records, namespace)?.is_some() {
+                records.remove(coverage::opening_key(namespace), self.next_seqno());
+                self.coordinator.flush_trigger().wrote_unmeasured();
+            }
+            Ok(())
+        });
+        if let Err(e) = forgotten {
+            // Its trees are never opened again: nothing reads the record.
+            tracing::warn!(%namespace, error = %e, "the record of a dropped namespace's trees stays");
+        }
+    }
+
+    /// What a replacement of the catalog by one that names `named` changes in
+    /// the record of opened namespaces, in a member whose state machine runs:
+    /// a record for each live namespace only it holds, and the keys of the
+    /// records of those it shows dropped. A namespace whose trees this store
+    /// does not have was never opened here, for the store's open opens every
+    /// namespace of its catalog; without a record it could not be told from
+    /// one lost. One it does not name keeps its record: a copy older than its
+    /// creation lacks it, and the log brings it again.
+    pub(super) fn openings_changed_by(
+        &self,
+        named: &[(NamespaceId, NamespaceState)],
+    ) -> StorageResult<(Rows, Vec<[u8; 12]>)> {
+        let (mut unopened, mut dropped) = (Rows::new(), Vec::new());
+        if self.raft_fence().is_none() {
+            return Ok((unopened, dropped));
+        }
+        let records = self.system_tree(Partition::Deployment)?;
+        for &(namespace, state) in named {
+            if state == NamespaceState::Dropping {
+                dropped.push(coverage::opening_key(namespace));
+            } else if !self.holds_trees_of(namespace)
+                && Opening::read(records, namespace)?.is_none()
+            {
+                unopened.push((
+                    coverage::opening_key(namespace).to_vec(),
+                    Opening::Never.encode(),
+                ));
+            }
+        }
+        Ok((unopened, dropped))
+    }
+
+    /// What a unit deciding to `effects` records of the trees of a namespace
+    /// it creates or drops, for the batch that writes the effects: recorded
+    /// apart, a crash could keep the namespace and lose the record.
+    pub(super) fn opening_effects(&self, effects: &[Mutation]) -> StorageResult<Option<Mutation>> {
+        use coordinode_core::namespace::{
+            NAMESPACE_ALLOCATOR_KEY, NamespaceRecord, decode_namespace_record_key,
+        };
+        use coordinode_core::txn::proposal::PartitionId;
+
+        let puts = || {
+            effects.iter().filter_map(|effect| match effect {
+                Mutation::Put {
+                    partition: PartitionId::Deployment,
+                    key,
+                    value,
+                } => Some((key.as_slice(), value.as_slice())),
+                _ => None,
+            })
+        };
+        // One command decides per unit, so at most one namespace is named.
+        let Some((namespace, value)) = puts().find_map(|(key, value)| {
+            Some((
+                decode_namespace_record_key(key)?,
+                NamespaceRecord::decode(value)?,
+            ))
+        }) else {
+            return Ok(None);
+        };
+        if value.state == NamespaceState::Dropping {
+            return Ok(Some(Mutation::Delete {
+                partition: PartitionId::Deployment,
+                key: coverage::opening_key(namespace).to_vec(),
+            }));
+        }
+        // A creation hands an id out; a change of a namespace's settings
+        // writes the same record and proves nothing of its trees.
+        if !puts().any(|(key, _)| key == NAMESPACE_ALLOCATOR_KEY) {
+            return Ok(None);
+        }
+        let records = self.system_tree(Partition::Deployment)?;
+        // Decided again over a catalog rebuilt from a copy older than the
+        // namespace: what is recorded of its trees since stands.
+        if Opening::read(records, namespace)?.is_some() {
+            return Ok(None);
+        }
+        let opening = if !self.holds_trees_of(namespace) {
+            Opening::Never
+        } else if coverage::read_base(records, Domain::Raft)?.is_some() {
+            // The entry creating it is replayed over trees it left before a
+            // crash: at or past the bound of the catalog that lacks it.
+            let (next, payload) = self.unused_bound(&self.owed_trees()?)?.unwrap_or_default();
+            Opening::At { next, payload }
+        } else {
+            // The catalog is being rebuilt under trees in use, and no bound
+            // is known they were empty at.
+            return Ok(None);
+        };
+        Ok(Some(Mutation::Put {
+            partition: PartitionId::Deployment,
+            key: coverage::opening_key(namespace).to_vec(),
+            value: opening.encode(),
+        }))
     }
 
     /// Apply proposal `sub` of log entry `index` as a repeat of a proposal
@@ -851,8 +1282,9 @@ impl StorageEngine {
             checkpoint.engine(self.namespace())?
         };
         let rows = ckpt.replicated_rows(partition)?;
-        let held = RaftHeld(TreeCoverage::read(ckpt.tree(partition)?, Domain::Raft)?);
-        Ok((rows, held))
+        let mut coverage = checkpoint.raft_coverage()?;
+        let held = coverage.trees.remove(&ckpt.tree_id(partition));
+        Ok((rows, RaftHeld(held.unwrap_or_default())))
     }
 
     /// Replace `partition`'s replicated rows with `rows`, keeping its
@@ -966,6 +1398,42 @@ impl StorageEngine {
             "installed a Raft image"
         );
         Ok(rows)
+    }
+
+    /// Before a snapshot replaces this namespace's trees, record in those a
+    /// namespace closed for being idle left at an old bound that they hold
+    /// every entry the applies stand past, `stood`: durable on return. While
+    /// the log was purged past that bound the closed trees answered for it
+    /// with their last flush; taken for a replacement, a tree has only its own
+    /// record to show that a crash found it whole. A tree at the log's own
+    /// bound or past it is left alone, as is one without a bound and one owed
+    /// a rebuild. Call with the applies paused.
+    ///
+    /// # Errors
+    ///
+    /// A record cannot be read, or a flush fails.
+    pub fn bind_idle_trees(&self, stood: &RaftPosition) -> StorageResult<()> {
+        let log = self.system_tree(Partition::Raft)?;
+        let Some((log_next, _)) = coverage::read_base(log, Domain::Raft)? else {
+            return Ok(());
+        };
+        let owed = self.owed_trees()?;
+        let mut behind = Vec::new();
+        for &partition in Partition::all() {
+            if partition.is_deployment() {
+                continue;
+            }
+            let id = self.tree_id(partition);
+            let base = coverage::read_base(self.tree(partition)?, Domain::Raft)?;
+            if base.is_some_and(|(next, _)| next < log_next.min(stood.next)) && !owed.contains(&id)
+            {
+                behind.push((id, stood.next, stood.payload.as_slice()));
+            }
+        }
+        if behind.is_empty() {
+            return Ok(());
+        }
+        self.bind_raft_coverage(&behind)
     }
 
     /// Record that the partition `repair` rebuilt holds every entry below
@@ -1253,19 +1721,13 @@ impl Deployment {
     }
 
     /// The lowest Raft log index some tree of the checkpoint at
-    /// `checkpoint_dir` may lack: the lowest of its trees' bases.
+    /// `checkpoint_dir` may lack: the lowest of its trees' bounds.
     ///
     /// # Errors
     ///
     /// The checkpoint cannot be opened or read.
     pub fn checkpoint_raft_floor(checkpoint_dir: &Path) -> StorageResult<u64> {
-        let ckpt = Self::open_checkpoint(checkpoint_dir)?;
-        let mut floor = u64::MAX;
-        for (_, tree) in ckpt.coordinator.trees() {
-            let held = TreeCoverage::read(&tree, Domain::Raft)?;
-            floor = floor.min(held.base().map_or(0, |(next, _)| next));
-        }
-        Ok(if floor == u64::MAX { 0 } else { floor })
+        Self::open_checkpoint(checkpoint_dir)?.lowest_raft_base()
     }
 }
 

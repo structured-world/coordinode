@@ -19,6 +19,7 @@ use super::{MAX_DERIVED_EFFECTS, SeekableStorageIter, StorageIter};
 use crate::cache::access::AccessTracker;
 use crate::cache::tiered::TieredCache;
 use crate::engine::batch::WriteBatch;
+use crate::engine::closed_sets;
 use crate::engine::compaction::CompactionScheduler;
 use crate::engine::config::EndpointConfig;
 use crate::engine::config::{FlushPolicy, StorageConfig};
@@ -404,6 +405,10 @@ pub struct Deployment {
     /// before the next tree is pinned.
     #[cfg(test)]
     pub(crate) on_tree_pinned: parking_lot::Mutex<Option<TreePinnedHook>>,
+    /// Test hook: run once, when a partition's rebuild from a checkpoint has
+    /// read and recorded the rows it keeps, before it clears the live tree.
+    #[cfg(test)]
+    pub(crate) on_rows_kept: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Test hook: run once a table's rebuild from a checkpoint has cleared
     /// the live tree, before its history goes back in.
     #[cfg(any(test, feature = "test-faults"))]
@@ -1454,6 +1459,7 @@ impl Deployment {
         }
         .settle()?;
         let deployment_verified = settled.verified;
+        let records_whole = settled.whole;
         let closed_below = Self::restore_closed_bound(
             &deployment_tree,
             seqno.get(),
@@ -1466,9 +1472,10 @@ impl Deployment {
         let durable_intents = config.data_dir().is_dir();
         // Pass 2: the deployment's other trees, and every partition's routing.
         let flush_landing = opener.open_routed(&deployment_tree, &mut trees, &mut open_repairs)?;
+        let fs: Arc<dyn lsm_tree::fs::Fs> = config.fs.clone().unwrap_or_else(default_filesystem);
         let reaper = Arc::new(crate::engine::namespace_reaper::Reaper::start(
             config.endpoints.clone(),
-            footprints.clone(),
+            Arc::clone(&fs),
         )?);
         let mut namespace_sets =
             opener.open_known_namespaces(&deployment_tree, &reaper, &mut open_repairs)?;
@@ -1601,6 +1608,12 @@ impl Deployment {
         let (oplog, journal_flusher, coverage) = match oplog {
             Some(journal) => {
                 let coverage = Coverage::new(journal.next_index());
+                coverage.set_purged_below(settle_closed_sets(
+                    &deployment_tree,
+                    &seqno,
+                    &namespace_sets,
+                    records_whole || deployment_rebuilt,
+                )?);
                 let journal = Arc::new(Mutex::new(journal));
                 let flusher = crate::engine::oplog_journal::JournalFlusher::start(
                     &journal,
@@ -1805,12 +1818,8 @@ impl Deployment {
             columnar_replay,
         )?;
 
-        let fs: Arc<dyn lsm_tree::fs::Fs> = config
-            .fs
-            .clone()
-            .unwrap_or_else(|| Arc::new(lsm_tree::fs::StdFs));
         // A capture a crash left behind belongs to no copy.
-        remove_capture_with(
+        remove_dir_with(
             &*fs,
             &config.data_dir().join(raft_coverage::PARTITION_CAPTURE_DIR),
         )?;
@@ -1926,6 +1935,8 @@ impl Deployment {
             on_cut_bound: parking_lot::Mutex::new(None),
             #[cfg(test)]
             on_tree_pinned: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            on_rows_kept: parking_lot::Mutex::new(None),
             #[cfg(any(test, feature = "test-faults"))]
             on_rebuild_cleared: parking_lot::Mutex::new(None),
             #[cfg(any(test, feature = "test-faults"))]
@@ -3253,7 +3264,7 @@ impl Deployment {
                 }
                 Ok(set)
             })
-            .and_then(|set| turn.publish(Arc::new(set)));
+            .and_then(|set| self.publish_opened(namespace, set, &mut turn));
         let set = match opened {
             Ok(set) => set,
             // Dropped meanwhile: the set it opened removes the files.
@@ -3295,7 +3306,13 @@ impl StorageEngine {
         &self,
         part: Partition,
     ) -> Option<&crate::engine::installation::Installations> {
-        self.set().ok()?.installations_of(part)
+        // Asked of any other tree, it opens no namespace to say there is
+        // none: a member joining a group replaces its catalog before it
+        // serves one, with first openings held off.
+        if part != Partition::Idx {
+            return None;
+        }
+        self.set().ok()?.installations()
     }
 
     /// The namespace's index tree installation catalog.
@@ -3803,12 +3820,8 @@ impl Deployment {
     /// its links would keep tables a compaction replaced and its journal copy
     /// its bytes. What the removal leaves on disk stays charged.
     fn discard_checkpoint(&self, target: &Path) {
-        match std::fs::remove_dir_all(target) {
-            Ok(()) => self.footprints.removed_tree(target),
-            Err(e) => {
-                tracing::warn!(?target, error = %e, "removing a failed checkpoint");
-                self.footprints.removed_partly(target);
-            }
+        if let Err(e) = remove_dir_with(&*self.fs, target) {
+            tracing::warn!(?target, error = %e, "removing a failed checkpoint");
         }
     }
 
@@ -4091,6 +4104,11 @@ impl StorageEngine {
     /// partition's state: the engine keeps a journal, and every applied
     /// journal entry is in the checkpoint's copy or in `oplog_since`.
     ///
+    /// The deployment's records take no command while they are rebuilt: one
+    /// issued meanwhile (a namespace created or dropped, a grant, a client
+    /// operation's outcome) waits, and one acknowledged after `oplog_since`
+    /// was read is replayed from the journal too.
+    ///
     /// Same-disk checkpoints only protect against localized corruption;
     /// whole-device loss requires an off-device backup (PITR).
     ///
@@ -4122,8 +4140,32 @@ impl StorageEngine {
         }
         let source = ckpt.tree(partition)?.clone();
         let held = TreeCoverage::read(&source, Domain::Journal)?;
+        let alone = self.rebuild_alone()?;
+        // Every unit that writes the deployment's records is decided over
+        // them, under one of these locks, held until it is applied: none is
+        // decided over the half rebuilt tree, or applied to it and then
+        // cleared away. After the set of trees, whose holders commit.
+        let records = partition == Partition::Deployment;
+        let _decisions = records.then(|| {
+            (
+                self.operation_decisions.lock_all(),
+                self.metadata_exclusive(),
+            )
+        });
+        // What is recorded of the closed namespaces, and the bound of the
+        // last purge, change under the fold lock, at a close and at a purge:
+        // neither comes between the reads below and what is written of them.
+        let _folded = records.then(|| coverage.lock_folded());
         // Read once: the coverage written in step 4 is exactly what was proved.
         let (next, above) = coverage.applied_snapshot();
+        // After the snapshot: whatever it counts as applied was journalled
+        // before, so it is in the caller's part of the journal or in this one.
+        let extended = if records {
+            self.journal_through_now(checkpoint_dir, oplog_since)?
+        } else {
+            None
+        };
+        let oplog_since = extended.as_deref().unwrap_or(oplog_since);
         if let Some(refusal) = rebuild::uncovered_entry(&held, oplog_since, (next, &above)) {
             return Ok(Rebuild::Refused(refusal));
         }
@@ -4140,10 +4182,13 @@ impl StorageEngine {
         // this node vote twice in one term, so none is reinstated. A rebuild
         // a crash cut short after its clear kept them in its intent, which
         // is read in place of the cleared tree.
-        let local = match read_kept_rows(&self.data_dir, self.tree_id(partition))
-            .transpose()
-            .unwrap_or_else(|| self.node_local_rows(partition))
-        {
+        let kept = match read_kept_rows(&self.data_dir, self.tree_id(partition)).transpose() {
+            Some(kept) => {
+                kept.and_then(|kept| self.with_closed_sets_now(coverage, partition, kept))
+            }
+            None => self.node_local_rows(partition),
+        };
+        let local = match kept {
             Ok(local) => local,
             Err(e) if partition == Partition::Raft => {
                 tracing::warn!(
@@ -4169,7 +4214,11 @@ impl StorageEngine {
         //    that re-reads the corrupt block we are repairing and aborts with a
         //    ChecksumMismatch. The clear is on disk at once while the rebuilt
         //    data is not, so the intent goes first, with the records kept.
-        let repair = self.begin_rebuild_keeping(self.tree_id(partition), &local)?;
+        let repair = self.begin_rebuild_keeping(self.tree_id(partition), &local, alone)?;
+        #[cfg(test)]
+        if let Some(hook) = self.on_rows_kept.lock().take() {
+            hook();
+        }
         self.clear_partition_tree(partition, self.tree(partition)?)?;
         let mut versions = 0;
         for event in rebuild::tree_history(&source)? {
@@ -4179,8 +4228,18 @@ impl StorageEngine {
         }
         drop(source);
         drop(ckpt);
-        for (key, value) in &local {
-            self.put_stored(partition, key, value)?;
+        // Those of the closed namespaces wait for the catalog the replay
+        // brings: one dropped since has none.
+        let closed = |key: &[u8]| {
+            (partition == Partition::Deployment)
+                .then(|| closed_sets::namespace_of(key))
+                .flatten()
+        };
+        // Not admitted, as nothing the rebuild writes is: the clear gave their
+        // room back, and a refusal would have the journal reclaimed from
+        // here, which waits for the fold lock this holds.
+        for (key, value) in local.iter().filter(|(key, _)| closed(key).is_none()) {
+            self.put_admitted(partition, key, value)?;
         }
 
         // 3. Replay the journal entries the copy lacks for this partition at
@@ -4213,6 +4272,13 @@ impl StorageEngine {
             )?;
             replayed += 1;
         }
+        for (key, value) in &local {
+            if let Some(namespace) = closed(key)
+                && namespace_open::live_at(tree, namespace, lsm_tree::SeqNo::MAX)?
+            {
+                self.put_admitted(partition, key, value)?;
+            }
+        }
         self.coordinator.flush_trigger().wrote_unmeasured();
         self.rebind_coverage(partition, next, &above)?;
         // 4. With the history on disk and the intent still in place, serve
@@ -4224,6 +4290,23 @@ impl StorageEngine {
         // lost is restored.
         self.acknowledge_open_repair(self.tree_id(partition))?;
         Ok(Rebuild::Rebuilt { versions, replayed })
+    }
+
+    /// `read`, the journal from the replay floor of the checkpoint at
+    /// `checkpoint_dir`, with every entry journalled since it was read; `None`
+    /// when there is none.
+    fn journal_through_now(
+        &self,
+        checkpoint_dir: &Path,
+        read: &[OplogEntry],
+    ) -> StorageResult<Option<Vec<OplogEntry>>> {
+        let from = match read.last() {
+            // An index the journal gave: below the end of its range.
+            Some(last) => last.index + 1,
+            None => self.checkpoint_replay_floor(checkpoint_dir)?,
+        };
+        let since = self.oplog_read_since(from)?.unwrap_or_default();
+        Ok((!since.is_empty()).then(|| read.iter().cloned().chain(since).collect()))
     }
 
     /// Lower the retention floor of `tree`, rebuilt as `partition`'s and
@@ -4551,6 +4634,49 @@ impl StorageEngine {
                 rows.push((key.to_vec(), value.to_vec()));
             }
         }
+        // No scan yields a reserved key; what the closed namespaces held is
+        // this node's own as well.
+        if partition == Partition::Deployment {
+            rows.extend(closed_sets::rows(self.tree(partition)?)?);
+        }
+        Ok(rows)
+    }
+
+    /// `kept`, the records the intent of a `partition` rebuild cut short
+    /// holds, with what is recorded of closed namespaces as it is now. A
+    /// close since then wrote its record to the tree, which stands. One the
+    /// tree lacks went with the clear and is taken from the intent, unless it
+    /// speaks for trees a purge has found open since: they carry the purge's
+    /// bound, and the record would speak of an earlier close. The caller
+    /// holds the fold lock.
+    fn with_closed_sets_now(
+        &self,
+        coverage: &Coverage,
+        partition: Partition,
+        kept: Rows,
+    ) -> StorageResult<Rows> {
+        if partition != Partition::Deployment {
+            return Ok(kept);
+        }
+        let now = closed_sets::rows(self.tree(partition)?)?;
+        let below = coverage.purged_below();
+        let mut rows = Rows::with_capacity(kept.len() + now.len());
+        for (key, value) in kept {
+            if let Some(namespace) = closed_sets::namespace_of(&key) {
+                let purged_open = || {
+                    Scope::Namespace(namespace)
+                        .partitions()
+                        .all(|part| coverage.based(TreeId::namespace(namespace, part)) >= below)
+                };
+                if now.iter().any(|(current, _)| *current == key)
+                    || (closed_sets::HeldSet::decode(&value)?.speaks_for_trees() && purged_open())
+                {
+                    continue;
+                }
+            }
+            rows.push((key, value));
+        }
+        rows.extend(now);
         Ok(rows)
     }
 
@@ -4564,7 +4690,12 @@ impl StorageEngine {
         // data it covers is persisted.
         let at = self.next_seqno();
         let domain = Domain::Journal;
-        tree.insert(domain.base_key(), coverage::encode_base(next, &[]), at);
+        let payload = self
+            .coverage
+            .as_ref()
+            .map(|coverage| coverage.journal_payload(self.tree_id(partition)))
+            .unwrap_or_default();
+        tree.insert(domain.base_key(), coverage::encode_base(next, &payload), at);
         for &index in above {
             tree.insert(domain.marker_key(index, 0).as_slice(), &[][..], at);
         }
@@ -4612,6 +4743,21 @@ impl Deployment {
         Ok(read_rebuild_intents(&self.data_dir)?.tables)
     }
 
+    /// Whether a tree or a table of this store is owed a rebuild: one that
+    /// did not finish, or what an open salvaged with a loss. What its record
+    /// says of the entries it holds proves nothing until then.
+    ///
+    /// # Errors
+    ///
+    /// The intent directory cannot be read.
+    pub fn owes_a_rebuild(&self) -> StorageResult<bool> {
+        if self.open_repairs.iter().any(OpenRepair::is_lossy) || !self.lossy_tables().is_empty() {
+            return Ok(true);
+        }
+        let pending = read_rebuild_intents(&self.data_dir)?;
+        Ok(!pending.trees.is_empty() || !pending.tables.is_empty())
+    }
+
     /// Record, durably, that tree `id` is about to be rebuilt. Written
     /// before the tree is cleared and removed by [`StorageEngine::finish_rebuild`]
     /// once the rebuilt tree is on disk.
@@ -4645,8 +4791,12 @@ impl Deployment {
     /// [`Self::begin_rebuild`] for a rebuild that puts `kept`, the tree's own
     /// records read before its clear, back after it: the intent holds them,
     /// so an open after a crash in between still has them.
-    fn begin_rebuild_keeping(&self, id: TreeId, kept: &Rows) -> StorageResult<PartitionRepair<'_>> {
-        let alone = self.rebuild_alone()?;
+    fn begin_rebuild_keeping<'e>(
+        &'e self,
+        id: TreeId,
+        kept: &Rows,
+        alone: crate::engine::tree_set::TreeSetExclusive<'e>,
+    ) -> StorageResult<PartitionRepair<'e>> {
         let mut active = self.enter_repair(id)?;
         active._alone = Some(alone);
         self.record_kept(id, kept)?;
@@ -5067,20 +5217,10 @@ impl Deployment {
     ///
     /// [`oplog_read_since`]: Self::oplog_read_since
     pub fn checkpoint_replay_floor(&self, checkpoint_dir: &Path) -> StorageResult<u64> {
-        let path = checkpoint_dir.join(REPLAY_FLOOR_FILE);
-        // no-std: StoragePort trait, caller-injected
-        let bytes =
-            std::fs::read(&path).map_err(|e| StorageError::Io(format!("read {path:?}: {e}")))?;
-        let not_ours =
-            |why: &str| StorageError::Io(format!("{path:?} is not a replay floor: {why}"));
-        let payload = open_record(REPLAY_FLOOR_MAGIC, &bytes).map_err(not_ours)?;
-        let (floor, deployment) = payload
-            .split_first_chunk::<8>()
-            .ok_or_else(|| not_ours("too short"))?;
-        if deployment != deployment_tag(crate::engine::metadata::bound_deployment(self)?) {
-            return Err(not_ours("sealed by a store of another deployment"));
-        }
-        Ok(u64::from_be_bytes(*floor))
+        sealed_replay_floor(
+            checkpoint_dir,
+            crate::engine::metadata::bound_deployment(self)?,
+        )
     }
 
     /// Purge journal segments outside the retention window. No-op when no
@@ -6896,25 +7036,138 @@ impl Deployment {
         )
     }
 
-    /// Fold the journal's applied prefix into every tree, including the ones
-    /// no entry reached, and persist them: every index below the returned
-    /// bound is covered durably in every tree, so journal entries below it
-    /// can go without leaving a hole a later open cannot account for. 0 on a
-    /// store without a journal.
+    /// Fold the journal's applied prefix into every tree that may hold an
+    /// entry no table does, the ones no entry reached and those of a set
+    /// being closed included, and persist them: every index below the
+    /// returned bound is covered durably, so journal entries below it can go
+    /// without leaving a hole a later open cannot account for. The trees of a
+    /// closed namespace stay closed: what they hold is recorded
+    /// ([`crate::engine::closed_sets`]), and the bound, recorded last, says
+    /// nothing below it is missing from them. 0 on a store without a journal.
     ///
     /// # Errors
     ///
-    /// The flush fails.
+    /// The flush fails; the bound recorded before stands.
     pub(crate) fn persist_coverage_base(&self) -> StorageResult<u64> {
         let Some(coverage) = &self.coverage else {
             return Ok(0);
         };
         let mut folded = coverage.lock_folded();
-        let next = self.fold_coverage(coverage, &mut folded, coverage::FoldScope::All);
-        // The flush persists every memtable sealed so far, and with it the
-        // base just written.
-        self.persist()?;
+        // Before the trees are listed: whatever holds an entry below it in
+        // memory is open or closing then.
+        let next = coverage.applied_prefix();
+        let targets = self.journal_targets();
+        // Above every marker below `next`: each of those entries drew its
+        // commit_ts from this generator before it was applied.
+        let at = self.next_seqno();
+        let records = TreeId::system(Partition::Deployment);
+        for (id, tree) in targets.trees.iter().filter(|(id, _)| *id != records) {
+            let based = coverage.based(*id);
+            if based < next {
+                coverage::write_fold(tree, Domain::Journal, based, next, &[], at);
+                coverage.note_based(*id, next);
+            }
+        }
+        #[cfg(feature = "columnar")]
+        for ((namespace, table_id), markers) in coverage.take_table_markers_below(next) {
+            // A dropped table, or a dropped namespace, took its markers with
+            // it.
+            if let Some(tree) = targets
+                .tables
+                .get(&namespace)
+                .and_then(|registry| registry.get(&table_id))
+            {
+                coverage::write_table_fold(&tree, Domain::Journal, next, &markers, at);
+            }
+        }
+        self.coordinator.flush_trigger().wrote_unmeasured();
+        for (_, tree) in targets.trees.iter().filter(|(id, _)| *id != records) {
+            self.persist_memtables_in_order(tree, true)?;
+        }
+        #[cfg(feature = "columnar")]
+        for registry in targets.tables.values() {
+            self.flush_tables(registry)?;
+        }
+        // Every device: the records below say what these tables hold, and
+        // may lie on another one.
+        self.sync_endpoint_devices()?;
+        self.record_purge_bound(coverage, next, &targets)?;
+        folded.set_folded(next);
         Ok(next)
+    }
+
+    /// Record, durably, that every entry below `next` is in the tables of
+    /// every tree it wrote to. The records of the namespaces `targets` lists
+    /// end: their trees now carry `next` themselves, and what the records say
+    /// of an earlier close would pass for them no longer. What is left for
+    /// one with columnar tables is what each of those holds. None of the
+    /// namespaces has closed since: a close records what it holds under the
+    /// fold lock, which the caller holds.
+    fn record_purge_bound(
+        &self,
+        coverage: &Coverage,
+        next: u64,
+        targets: &namespace_gates::JournalTargets,
+    ) -> StorageResult<()> {
+        let id = TreeId::system(Partition::Deployment);
+        let records = self.system_tree(Partition::Deployment)?;
+        // Ahead of the bound: a crash between the two leaves a record out,
+        // never one the new bound would be read with.
+        for namespace in targets.namespaces() {
+            let key = closed_sets::key(namespace);
+            let recorded = records.get(key, lsm_tree::SeqNo::MAX)?;
+            match self.tables_held(targets, namespace, next)? {
+                Some(held) if recorded.as_deref() != Some(held.as_slice()) => {
+                    // A set being closed may be a dropped namespace's.
+                    if namespace_open::live_at(records, namespace, lsm_tree::SeqNo::MAX)? {
+                        records.insert(key, held, self.next_seqno());
+                    }
+                }
+                None if recorded.is_some() => {
+                    records.remove(key, self.next_seqno());
+                }
+                _ => {}
+            }
+        }
+        let based = coverage.based(id);
+        if based < next || coverage.purged_below() < next {
+            let at = self.next_seqno();
+            let payload = next.to_be_bytes();
+            coverage::write_fold(records, Domain::Journal, based, next, &payload, at);
+            coverage.note_based(id, next);
+        }
+        self.coordinator.flush_trigger().wrote_unmeasured();
+        self.flush_memtables(records)?;
+        coverage.set_purged_below(next);
+        Ok(())
+    }
+
+    /// The record of what the columnar tables of `namespace`, one `targets`
+    /// lists, hold below `next`, all of it written to table files by now;
+    /// `None` for a namespace without tables.
+    fn tables_held(
+        &self,
+        targets: &namespace_gates::JournalTargets,
+        namespace: NamespaceId,
+        next: u64,
+    ) -> StorageResult<Option<Vec<u8>>> {
+        #[cfg(feature = "columnar")]
+        if let Some(registry) = targets.tables.get(&namespace) {
+            let table_ids = registry.table_ids();
+            if !table_ids.is_empty() {
+                let mut held = closed_sets::HeldSet::of_open_tables();
+                for table_id in table_ids {
+                    if let Some(tree) = registry.get(&table_id) {
+                        let table = TreeCoverage::read(&tree, Domain::Journal)?;
+                        held.add_table(table_id, &table, next);
+                    }
+                }
+                return held.encode().map(Some);
+            }
+        }
+        #[cfg(not(feature = "columnar"))]
+        let _ = (targets, namespace, next);
+        Ok(None)
     }
 
     /// Resolve the oplog target endpoint for a given shard (the
@@ -7892,10 +8145,31 @@ impl Deployment {
             match NamespaceRecord::decode(value) {
                 Some(record) if record.state == NamespaceState::Dropping => {
                     self.retire_namespace(id);
+                    // After it: a close still running records nothing now.
+                    self.forget_closed_set(id);
                 }
                 Some(record) => self.apply_namespace_storage(id, record.storage),
                 None => {}
             }
+        }
+    }
+
+    /// Remove what is recorded of the trees of namespace `id`, dropped, in a
+    /// store with a journal of its own.
+    fn forget_closed_set(&self, id: NamespaceId) {
+        if self.coverage.is_none() {
+            return;
+        }
+        let forgotten = self.system_tree(Partition::Deployment).and_then(|records| {
+            if closed_sets::recorded(records, id)? {
+                records.remove(closed_sets::key(id), self.next_seqno());
+                self.coordinator.flush_trigger().wrote_unmeasured();
+            }
+            Ok(())
+        });
+        if let Err(e) = forgotten {
+            // Its trees are never opened again: nothing reads the record.
+            tracing::warn!(%id, error = %e, "the record of a dropped namespace's trees stays");
         }
     }
 
@@ -8004,16 +8278,10 @@ impl Deployment {
             };
             // The trees hold what reached them in memtables only: written
             // to tables before they close, or the next open would lose it.
-            let flushed = set
-                .iter()
-                .try_for_each(|(_, tree)| self.persist_memtables_in_order(tree, true))
-                .and_then(|()| self.flush_tables_of(&set))
-                .and_then(|()| self.sync_endpoint_devices());
-            if let Err(e) = flushed {
+            if let Err(e) = self.write_out_closing(&set, &turn) {
                 turn.put_back(Arc::new(set));
                 return Err(e);
             }
-            turn.written();
             turn.put_closing(set.close());
             tracing::debug!(%namespace, "idle namespace closed");
             closed += 1;
@@ -8021,20 +8289,73 @@ impl Deployment {
         Ok(closed)
     }
 
+    /// Write to tables, durably, what `set`, taken out of the engine under
+    /// `turn` to be closed, holds in memory, and record in a store with a
+    /// journal of its own what its trees then hold of that journal.
+    ///
+    /// # Errors
+    ///
+    /// A flush or a read failure; nothing is recorded and the set stays
+    /// listed for a purge.
+    fn write_out_closing(
+        &self,
+        set: &SetTrees,
+        turn: &namespace_gates::Turn<'_>,
+    ) -> StorageResult<()> {
+        let flush = || {
+            set.iter()
+                .try_for_each(|(_, tree)| self.persist_memtables_in_order(tree, true))
+                .and_then(|()| self.flush_tables_of(set))
+        };
+        flush()?;
+        let Some(coverage) = &self.coverage else {
+            self.sync_endpoint_devices()?;
+            return turn.written(None);
+        };
+        // No fold writes to the trees from here on. One that listed them
+        // before they left the engine may have since the flush: what is
+        // recorded is what the tables hold.
+        let _folded = coverage.lock_folded();
+        flush()?;
+        self.sync_endpoint_devices()?;
+        let mut held = closed_sets::HeldSet::of_closed();
+        for (id, tree) in set.iter() {
+            held.add_tree(id.part, &TreeCoverage::read(tree, Domain::Journal)?);
+        }
+        #[cfg(feature = "columnar")]
+        if let Some(registry) = set.columnar() {
+            for table_id in registry.table_ids() {
+                if let Some(tree) = registry.get(&table_id) {
+                    let table = TreeCoverage::read(&tree, Domain::Journal)?;
+                    held.add_table(table_id, &table, u64::MAX);
+                }
+            }
+        }
+        turn.written(Some(held.encode()?))
+    }
+
     /// Flush the memtables of every table of `set`'s namespace.
     fn flush_tables_of(&self, set: &SetTrees) -> StorageResult<()> {
         #[cfg(feature = "columnar")]
         if let Some(registry) = set.columnar() {
-            for table_id in registry.table_ids() {
-                registry
-                    .with_live(&table_id, |tree| {
-                        self.persist_memtables_in_order(tree, true)
-                    })
-                    .unwrap_or(Ok(()))?;
-            }
+            self.flush_tables(registry)?;
         }
         #[cfg(not(feature = "columnar"))]
         let _ = set;
+        Ok(())
+    }
+
+    /// Write what the tables of `registry` hold in memory to table files. A
+    /// table dropped or closed meanwhile has nothing left to write.
+    #[cfg(feature = "columnar")]
+    fn flush_tables(&self, registry: &crate::columnar::ColumnarTableRegistry) -> StorageResult<()> {
+        for table_id in registry.table_ids() {
+            registry
+                .with_live(&table_id, |tree| {
+                    self.persist_memtables_in_order(tree, true)
+                })
+                .unwrap_or(Ok(()))?;
+        }
         Ok(())
     }
 
@@ -8057,6 +8378,15 @@ impl Deployment {
         for namespace in self.held_namespaces() {
             if !live.contains(&namespace) {
                 self.retire_namespace(namespace);
+            }
+        }
+        // The catalog is ahead of what this store held, so a namespace it
+        // does not name is dropped, open here or not.
+        for (key, _) in coverage::openings(self.system_tree(Partition::Deployment)?)? {
+            if let Some(namespace) = coverage::opening_of(&key)
+                && !live.contains(&namespace)
+            {
+                self.forget_opening(namespace);
             }
         }
         Ok(())
@@ -8439,6 +8769,11 @@ impl StorageEngine {
             [part],
             crate::engine::footprint::footprint_of((key.len() + stored.len()) as u64, 1),
         )?;
+        self.put_admitted(part, key, stored)
+    }
+
+    /// [`Self::put_stored`] of a row whose room is already accounted for.
+    fn put_admitted(&self, part: Partition, key: &[u8], stored: &[u8]) -> StorageResult<()> {
         let mut addressing = self.addressing(part)?;
         let mut batch = lsm_tree::WriteBatch::with_capacity(3);
         batch.insert(addressing.point(key)?, stored);
@@ -8968,12 +9303,40 @@ impl Deployment {
             if effects.iter().all(|m| matches!(m, Mutation::Namespace(_))) {
                 return self.sync_for(level);
             }
+            self.record_created_unused(&effects)?;
             self.journal_and_apply(&effects, commit_ts, level)?;
             self.note_dictionary(dictionary);
             self.note_catalog(&effects);
             return Ok(());
         }
         self.journal_and_apply(mutations, commit_ts, level)
+    }
+
+    /// Record that the namespace a unit deciding to `effects` creates was not
+    /// used yet, ahead of the unit: its creation is then never in a table
+    /// without the record, whatever a crash or a purge takes. A unit that
+    /// fails after it created nothing, and its id goes to the next creation,
+    /// of which the record is as true.
+    fn record_created_unused(&self, effects: &[Mutation]) -> StorageResult<()> {
+        if self.coverage.is_none() {
+            return Ok(());
+        }
+        let puts = effects.iter().filter_map(|effect| match effect {
+            Mutation::Put {
+                partition: coordinode_core::txn::proposal::PartitionId::Deployment,
+                key,
+                value,
+            } => Some((key.as_slice(), value.as_slice())),
+            _ => None,
+        });
+        if let Some(created) = closed_sets::created_by(puts) {
+            self.system_tree(Partition::Deployment)?.insert(
+                closed_sets::key(created),
+                closed_sets::HeldSet::of_closed().encode()?,
+                self.next_seqno(),
+            );
+        }
+        Ok(())
     }
 
     /// The hold on grant changes a unit takes for its check and apply: the
@@ -9344,7 +9707,8 @@ impl Deployment {
             if !due || based >= next {
                 continue;
             }
-            coverage::write_fold(tree, Domain::Journal, based, next, &[], at);
+            let payload = coverage.journal_payload(id);
+            coverage::write_fold(tree, Domain::Journal, based, next, &payload, at);
             coverage.note_based(id, next);
         }
         // A fold can land in a memtable a rotation just emptied.
@@ -9390,7 +9754,8 @@ impl Deployment {
         let mutations = mutations.as_ref();
         if mutations.iter().any(|m| matches!(m, Mutation::Command(_))) {
             let _decisions = self.metadata_exclusive();
-            let (effects, dictionary) = match self.decide_commands(mutations, commit_ts, actor) {
+            let (mut effects, dictionary) = match self.decide_commands(mutations, commit_ts, actor)
+            {
                 Ok(decided) => decided,
                 Err(
                     e
@@ -9422,6 +9787,9 @@ impl Deployment {
                 }
                 Err(e) => return Err(e),
             };
+            if cover.is_some_and(|m| m.domain == coverage::Domain::Raft) {
+                effects.extend(self.opening_effects(&effects)?);
+            }
             self.apply_effects_covered(&effects, commit_ts, cover)?;
             self.note_dictionary(dictionary);
             self.note_catalog(&effects);
@@ -9911,16 +10279,7 @@ impl Deployment {
         // A table dropped meanwhile has nothing left to persist.
         #[cfg(feature = "columnar")]
         for set in self.coordinator.sets().namespace_sets() {
-            let Some(registry) = set.columnar() else {
-                continue;
-            };
-            for table_id in registry.table_ids() {
-                registry
-                    .with_live(&table_id, |tree| {
-                        self.persist_memtables_in_order(tree, true)
-                    })
-                    .unwrap_or(Ok(()))?;
-            }
+            self.flush_tables_of(&set)?;
         }
         // Once per device, not once per tree: every tree lies under the
         // endpoints.
@@ -12339,22 +12698,14 @@ pub(crate) fn namespace_dirs(endpoints: &[EndpointConfig], id: NamespaceId) -> V
         .collect()
 }
 
-/// Remove `dirs`, a dropped namespace's directories, uncharging what they
-/// held. A directory that cannot be removed now (a file still open on a
-/// platform that keeps it) is left for the next open, which removes what a
-/// dropping namespace left.
-pub(crate) fn remove_namespace_dirs(
-    dirs: &[PathBuf],
-    footprints: &crate::engine::footprint::Footprints,
-) {
+/// Remove `dirs`, a dropped namespace's directories, through `fs`, the file
+/// system its trees wrote them on. A directory that cannot be removed now (a
+/// file still open on a platform that keeps it) is left for the next open,
+/// which removes what a dropping namespace left.
+pub(crate) fn remove_namespace_dirs(fs: &dyn lsm_tree::fs::Fs, dirs: &[PathBuf]) {
     for dir in dirs {
-        match std::fs::remove_dir_all(dir) {
-            Ok(()) => footprints.removed_tree(dir),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                tracing::warn!(?dir, error = %e, "a dropped namespace's directory stays until the next open");
-                footprints.removed_partly(dir);
-            }
+        if let Err(e) = remove_dir_with(fs, dir) {
+            tracing::warn!(?dir, error = %e, "a dropped namespace's directory stays until the next open");
         }
     }
 }
@@ -12536,6 +12887,55 @@ fn settle_namespaces(
         }
     }
     Ok(())
+}
+
+/// Bring what `records` says of closed namespaces' trees in line with the
+/// store as it opened, its journal replayed, and return the bound of the last
+/// purge `records` carries. Every namespace with trees is among
+/// `namespace_sets` now, and each of them accounted for the purged entries.
+///
+/// A namespace of the catalog without trees is one the replay created and no
+/// entry wrote to: the record of that comes ahead of a purge taking its
+/// creation. A dropped namespace needs none. Where `records` are not
+/// `trusted`, as a salvage left them and nothing rebuilt them, a record in it
+/// may be one removed since: all go, and no bound is taken from it.
+///
+/// # Errors
+///
+/// The records cannot be read, or the bound does not decode.
+fn settle_closed_sets(
+    records: &lsm_tree::AnyTree,
+    seqno: &lsm_tree::SharedSequenceNumberGenerator,
+    namespace_sets: &std::collections::BTreeMap<NamespaceId, SetTrees>,
+    trusted: bool,
+) -> StorageResult<u64> {
+    if !trusted {
+        for (key, _) in closed_sets::rows(records)? {
+            records.remove(key, seqno.next());
+        }
+    }
+    for (id, record) in namespace_open::catalog_at(records, lsm_tree::SeqNo::MAX)? {
+        let recorded = closed_sets::recorded(records, id)?;
+        if record.state != coordinode_core::namespace::NamespaceState::Live {
+            if recorded {
+                records.remove(closed_sets::key(id), seqno.next());
+            }
+        } else if !recorded && !namespace_sets.contains_key(&id) {
+            records.insert(
+                closed_sets::key(id),
+                closed_sets::HeldSet::of_closed().encode()?,
+                seqno.next(),
+            );
+        }
+    }
+    if !trusted {
+        return Ok(0);
+    }
+    let base = coverage::read_base(records, Domain::Journal)?;
+    crate::engine::local_journal::recorded_bound(
+        base.as_ref()
+            .map(|(next, payload)| (*next, payload.as_slice())),
+    )
 }
 
 /// Open the tiered cache `cache` configures. A layer under a capped endpoint
@@ -13876,10 +14276,10 @@ fn unresolved_unit() -> StorageError {
     StorageError::InvalidConfig("a journal entry replayed without its unit resolved".into())
 }
 
-/// The partitions with a rebuild intent under `data_dir`.
-/// Remove `dir` and everything under it through `fs`; nothing to remove is
+/// Remove `dir` and everything under it through `fs`, the store's, which
+/// takes what is gone off the endpoint's footprint; nothing to remove is
 /// fine.
-fn remove_capture_with(fs: &dyn lsm_tree::fs::Fs, dir: &Path) -> StorageResult<()> {
+fn remove_dir_with(fs: &dyn lsm_tree::fs::Fs, dir: &Path) -> StorageResult<()> {
     match fs.remove_dir_all(dir) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == lsm_tree::io::ErrorKind::NotFound => Ok(()),
@@ -14078,6 +14478,31 @@ const REPLAY_FLOOR_FILE: &str = "replay-floor";
 /// The kind of a checkpoint's replay floor record.
 const REPLAY_FLOOR_MAGIC: &[u8; 8] = b"CNFLOOR1";
 
+/// The replay floor the checkpoint in `checkpoint_dir` was sealed with, by a
+/// store bound to `deployment`.
+///
+/// # Errors
+///
+/// The checkpoint holds no such record, or it cannot be read.
+fn sealed_replay_floor(
+    checkpoint_dir: &Path,
+    deployment: Option<coordinode_core::group::DeploymentId>,
+) -> StorageResult<u64> {
+    let path = checkpoint_dir.join(REPLAY_FLOOR_FILE);
+    // no-std: StoragePort trait, caller-injected
+    let bytes =
+        std::fs::read(&path).map_err(|e| StorageError::Io(format!("read {path:?}: {e}")))?;
+    let not_ours = |why: &str| StorageError::Io(format!("{path:?} is not a replay floor: {why}"));
+    let payload = open_record(REPLAY_FLOOR_MAGIC, &bytes).map_err(not_ours)?;
+    let (floor, sealed_by) = payload
+        .split_first_chunk::<8>()
+        .ok_or_else(|| not_ours("too short"))?;
+    if sealed_by != deployment_tag(deployment) {
+        return Err(not_ours("sealed by a store of another deployment"));
+    }
+    Ok(u64::from_be_bytes(*floor))
+}
+
 /// The kind of the records a Schema rebuild keeps in its intent.
 const KEPT_ROWS_MAGIC: &[u8; 8] = b"CNKEPT01";
 
@@ -14209,6 +14634,17 @@ fn write_rebuild_intent_with(
 /// ([`write_rebuild_intent_with`]): `None` when no rebuild of it is pending,
 /// or its intent holds none to prove them by.
 fn read_kept_rows(data_dir: &Path, id: TreeId) -> StorageResult<Option<Rows>> {
+    let mut rows = read_intent_rows(data_dir, id)?;
+    if let Some(rows) = &mut rows {
+        rows.retain(|(key, _)| *key != coverage::REBUILD_BOUND_KEY);
+    }
+    Ok(rows)
+}
+
+/// Every row the rebuild intent of tree `id` holds: the records of this
+/// member it keeps for the tree, and the bound the rebuild itself goes by
+/// ([`coverage::REBUILD_BOUND_KEY`]). `None` as [`read_kept_rows`] says.
+fn read_intent_rows(data_dir: &Path, id: TreeId) -> StorageResult<Option<Rows>> {
     let path = data_dir
         .join(REBUILD_INTENT_DIR)
         .join(RebuildTarget::Tree(id).file_name());

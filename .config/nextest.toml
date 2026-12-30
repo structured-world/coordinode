@@ -73,6 +73,9 @@ default-filter = '''not (
       + test(=storage::tests::a_saved_vote_survives_a_crash)
       + test(=storage::tests::an_entry_one_tree_flushed_is_replayed_only_into_the_other)
       + test(=storage::tests::the_log_reopens_at_its_durable_end_after_a_crash)
+      + test(=storage::tests::unfolded_trees::a_namespace_the_fold_did_not_reach_is_applied_from_the_log)
+      + test(=storage::tests::unfolded_trees::a_purge_before_the_replay_keeps_what_an_unfolded_namespace_lacks)
+      + test(=cluster::interrupted_install_tests::a_member_stopped_between_two_namespaces_shows_neither_and_catches_up)
     ))
   + (binary_id(coordinode-query) & (
       test(=index::registry::tests::a_failed_sync_leaves_the_mark_of_unknown_durability)

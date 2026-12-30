@@ -939,6 +939,20 @@ async fn acknowledged_writes_survive_every_kind_of_stop() {
 /// a segment left incomplete.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_index_first_used_after_a_journal_compaction_leaves_the_store_openable() {
+    reopen_after_a_journal_compaction(true).await;
+}
+
+/// The same store stopped cleanly every time: each start finds the last
+/// segment sealed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_first_used_after_a_journal_compaction_outlives_a_clean_stop() {
+    reopen_after_a_journal_compaction(false).await;
+}
+
+/// Compact the member-local journal under one namespace's index, use another
+/// namespace's first index after it, and read everything acknowledged after
+/// each of two stops: kills when `unclean`, clean stops otherwise.
+async fn reopen_after_a_journal_compaction(unclean: bool) {
     use coordinode_client::CoordinodeClient;
 
     async fn connect(proc: &CoordinodeProcess, namespace: &str) -> CoordinodeClient {
@@ -1018,10 +1032,17 @@ async fn an_index_first_used_after_a_journal_compaction_leaves_the_store_openabl
     drop(first);
     drop(second);
 
-    for kill in 1..=2 {
-        proc = proc.restart_unclean().await;
+    for stop in 1..=2 {
+        proc = if unclean {
+            proc.restart_unclean().await
+        } else {
+            let proc = proc.restart().await;
+            proc.wait_for_leader(std::time::Duration::from_secs(15))
+                .await;
+            proc
+        };
         for (name, count) in [("first", FIRST), ("second", SECOND)] {
-            let when = format!("in namespace {name} after kill {kill}");
+            let when = format!("in namespace {name} after stop {stop}, unclean {unclean}");
             let mut client = connect(&proc, name).await;
             assert_all(&mut client, count, &when).await;
             assert_found(&mut client, count - 1, &when).await;

@@ -22,7 +22,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use lsm_tree::AnyTree;
 
 use crate::engine::config::EndpointConfig;
-use crate::engine::footprint::Footprints;
 use crate::engine::scope::NamespaceId;
 use crate::error::{StorageError, StorageResult};
 
@@ -115,15 +114,14 @@ pub(crate) struct Reaper {
 
 impl Reaper {
     /// Start both threads; a dropped namespace's directories are found under
-    /// `endpoints`, and what they held is released from `footprints` once
-    /// they are gone.
+    /// `endpoints` and removed through `fs`, the store's.
     ///
     /// # Errors
     ///
     /// A thread cannot be started.
     pub(crate) fn start(
         endpoints: Vec<EndpointConfig>,
-        footprints: Footprints,
+        fs: Arc<dyn lsm_tree::fs::Fs>,
     ) -> StorageResult<Self> {
         // Unbounded: a drop never waits for room. Each entry is a set
         // already out of the engine; how many sets are open at once is the
@@ -204,8 +202,8 @@ impl Reaper {
                                 break;
                             };
                             crate::engine::core::remove_namespace_dirs(
+                                &*fs,
                                 &crate::engine::core::namespace_dirs(&endpoints, id),
-                                &footprints,
                             );
                         }
                     }

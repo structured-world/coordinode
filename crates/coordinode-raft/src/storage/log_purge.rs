@@ -143,8 +143,8 @@ impl LogPurge {
         // or none: stopping short would leave the log no recorded start past
         // the gap. The tables must hold every entry given up. No rebuild from
         // a checkpoint can replay across the gap, so what a checkpoint needs
-        // holds nothing back. Read before the flush below, which puts it on
-        // disk.
+        // holds nothing back. A tree nothing shows to be whole counts as
+        // holding none. Read before the flush below, which puts it on disk.
         if !held {
             let coverage = engine
                 .raft_coverage()

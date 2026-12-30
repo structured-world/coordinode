@@ -8,16 +8,21 @@ use tempfile::TempDir;
 use super::*;
 use crate::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
 
-fn open(dir: &TempDir) -> (StorageEngine, Arc<TimestampOracle>) {
-    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+mod openings;
+
+fn config(dir: &TempDir) -> StorageConfig {
+    StorageConfig::with_endpoints(vec![EndpointConfig::new(
         "default",
         dir.path(),
         Media::Hdd,
         Durability::Durable,
         Tier::Warm,
-    )]);
+    )])
+}
+
+fn open(dir: &TempDir) -> (StorageEngine, Arc<TimestampOracle>) {
     let oracle = Arc::new(TimestampOracle::new());
-    let engine = StorageEngine::open_with_oracle(&config, Arc::clone(&oracle)).expect("open");
+    let engine = StorageEngine::open_with_oracle(&config(dir), Arc::clone(&oracle)).expect("open");
     (engine, oracle)
 }
 

@@ -488,7 +488,8 @@ fn a_members_own_records_stand_over_the_copys() {
     engine
         .put(Partition::Schema, b"meta:mine", b"kept")
         .expect("put");
-    let own = engine.own_records(Partition::Schema).expect("own");
+    let own_records = || engine.own_records(Partition::Schema).expect("own");
+    let own = own_records();
     let stored = |value: &[u8]| crate::engine::revision::stamp(value, 5);
     let rows: Rows = vec![
         (b"schema:z".to_vec(), stored(b"first")),
@@ -501,7 +502,7 @@ fn a_members_own_records_stand_over_the_copys() {
         .begin_partition_rebuild(Partition::Schema, &rows)
         .expect("replace");
     drop(repair);
-    assert_eq!(engine.own_records(Partition::Schema).expect("own"), own);
+    assert_eq!(own_records(), own);
     let get = |key: &[u8]| {
         engine
             .get(Partition::Schema, key)

@@ -159,6 +159,7 @@ async fn a_dropped_append_wait_leaves_the_one_that_replaced_it() {
 
 mod pending_apply;
 mod segment_reads;
+mod unfolded_trees;
 
 #[tokio::test]
 async fn log_store_save_and_read_vote() {
@@ -1910,7 +1911,8 @@ async fn an_install_never_releases_the_views_another_one_holds() {
 
         // The first is the state machine's: whole, its position to publish.
         tokio::task::block_in_place(|| {
-            crate::snapshot::install_received_unpublished(&engine, &first, last.index + 1, &payload)
+            let next = last.index + 1;
+            crate::snapshot::install_received_unpublished(&engine, &first, next, &payload, None)
         })
         .expect("the first installs");
         let held = engine.snapshot();
@@ -1971,7 +1973,7 @@ async fn a_direct_install_is_over_before_the_next_one_begins() {
     let taken = tokio::task::block_in_place(|| {
         std::thread::scope(|scope| {
             let mut started = None;
-            crate::snapshot::replace_with_received(&engine, &first, next, &payload, |deployment| {
+            let finish = |deployment: &coordinode_storage::engine::core::Deployment| {
                 let taken = take_all_room(&engine, &scratch);
                 // Less than the snapshot's 2 MiB row.
                 taken.truncate_to(taken.bytes() - (1 << 20));
@@ -1979,8 +1981,9 @@ async fn a_direct_install_is_over_before_the_next_one_begins() {
                     .spawn(|| crate::snapshot::install_received(&engine, &second, next, &payload));
                 started = Some((other, taken));
                 deployment.finish_install();
-            })
-            .expect("the first installs");
+            };
+            crate::snapshot::replace_with_received(&engine, &first, next, &payload, None, finish)
+                .expect("the first installs");
             let (other, taken) = started.expect("the first install finished");
             let refused = other.join().expect("join").expect_err("no room");
             assert_eq!(refused.kind(), io::ErrorKind::StorageFull, "{refused}");
@@ -4917,10 +4920,18 @@ fn check_raft_campaign(engine: &StorageEngine, applied: &[u64], label: &str) {
     assert_eq!(edges, present, "{label}: the edges are the present entries");
 }
 
-/// Reopen after the cut the way openraft does: resume at the state
-/// machine's applied position and re-deliver every log entry after it.
+/// Reopen after the cut the way openraft does.
 async fn recover_raft(rig: &coordinode_test_fixtures::PowerRig) -> Arc<StorageEngine> {
     let (engine, oracle) = open_rig_engine(rig);
+    replay_log(engine, oracle).await
+}
+
+/// What openraft does over a reopened store: resume at the state machine's
+/// applied position and re-deliver every log entry after it.
+async fn replay_log(
+    engine: Arc<StorageEngine>,
+    oracle: Arc<coordinode_core::txn::timestamp::TimestampOracle>,
+) -> Arc<StorageEngine> {
     let mut log = LogStore::open(Arc::clone(&engine)).expect("reopen log");
     let mut sm = CoordinodeStateMachine::with_oracle(Arc::clone(&engine), Some(oracle))
         .expect("reopen state machine");

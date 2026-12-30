@@ -7,11 +7,13 @@
 use std::sync::Arc;
 
 use coordinode_core::namespace::{NamespaceId, NamespaceStorage};
-use lsm_tree::AnyTree;
+use lsm_tree::{AbstractTree as _, AnyTree};
 
 use super::Deployment;
+use crate::engine::closed_sets;
 use crate::engine::open_sets::SetTrees;
-use crate::engine::scope::TreeId;
+use crate::engine::partition::Partition;
+use crate::engine::scope::{Scope, TreeId};
 use crate::error::{StorageError, StorageResult};
 
 /// One namespace's opens and closes in flight.
@@ -40,13 +42,57 @@ struct Gate {
     /// the set's removal and return, so the open sets and this list never
     /// both miss them.
     unwritten: Vec<(TreeId, AnyTree)>,
+    /// That set's columnar tables, set and cleared with `unwritten`.
+    #[cfg(feature = "columnar")]
+    unwritten_tables: Option<Arc<crate::columnar::ColumnarTableRegistry>>,
+}
+
+/// Everything that may hold an entry of the store's own journal no table on
+/// disk does, listed at one moment: see [`Deployment::journal_targets`].
+pub(super) struct JournalTargets {
+    pub(super) trees: Vec<(TreeId, AnyTree)>,
+    /// The columnar tables of each namespace listed that has any.
+    #[cfg(feature = "columnar")]
+    pub(super) tables:
+        std::collections::BTreeMap<NamespaceId, Arc<crate::columnar::ColumnarTableRegistry>>,
+}
+
+impl JournalTargets {
+    /// The namespaces listed.
+    pub(super) fn namespaces(&self) -> std::collections::BTreeSet<NamespaceId> {
+        self.trees
+            .iter()
+            .filter_map(|(id, _)| match id.scope {
+                Scope::Namespace(namespace) => Some(namespace),
+                Scope::System => None,
+            })
+            .collect()
+    }
 }
 
 impl Gate {
+    /// Let go of the trees and tables of a set that is closed or open again.
+    /// Returned, so the caller drops them outside the table where they may be
+    /// the last handles.
+    fn take_unwritten(&mut self) -> Unwritten {
+        Unwritten {
+            _trees: std::mem::take(&mut self.unwritten),
+            #[cfg(feature = "columnar")]
+            _tables: self.unwritten_tables.take(),
+        }
+    }
+
     /// Whether the entry holds nothing a later open, close or drop needs.
     fn idle(&self) -> bool {
         self.closing.is_empty() && !self.left_files && self.unwritten.is_empty()
     }
+}
+
+/// Handles a [`Gate`] kept, held only to be dropped.
+struct Unwritten {
+    _trees: Vec<(TreeId, AnyTree)>,
+    #[cfg(feature = "columnar")]
+    _tables: Option<Arc<crate::columnar::ColumnarTableRegistry>>,
 }
 
 /// What [`AFTER_TAKEN`] runs.
@@ -80,6 +126,12 @@ pub(super) struct NamespaceGates {
     /// Orders the scan read-ahead changes among themselves, so the last
     /// limit set is the one every tree keeps. no-std: spin::Mutex
     scan_change: parking_lot::Mutex<()>,
+    /// Held from where the trees of a namespace opened for the first time
+    /// take their bound in the group's log until the set is published, and
+    /// while the trees are listed for what the log may drop: the list then
+    /// misses only sets that take their bound after it. Taken before the
+    /// table; never on a namespace's later opens. no-std: spin::Mutex
+    first_openings: parking_lot::Mutex<()>,
 }
 
 /// A namespace's turn at opening or closing its set: until it drops, no
@@ -182,6 +234,21 @@ impl Deployment {
         held
     }
 
+    /// Whether this store has trees or files of namespace `id`: its set is
+    /// open, or its entry among the turns tells of trees closed, being closed
+    /// or left by an open that failed. A turn that opened nothing yet does not
+    /// count.
+    pub(super) fn holds_trees_of(&self, id: NamespaceId) -> bool {
+        let table = self.namespace_gates.table.lock();
+        table.by_namespace.get(&id).is_some_and(|gate| !gate.idle())
+            || self.coordinator.sets().namespace(id).is_some()
+    }
+
+    /// See [`NamespaceGates::first_openings`].
+    pub(super) fn first_openings(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.namespace_gates.first_openings.lock()
+    }
+
     /// Every tree that may hold an entry no table does: the open ones and
     /// those of a set out of the engine to be closed and not yet written to
     /// tables. What drops a log's entries flushes these; a tree not listed
@@ -196,6 +263,37 @@ impl Deployment {
         trees
     }
 
+    /// [`Self::trees_with_closing`] and the columnar tables beside them, open
+    /// or of a set being closed: what a purge of the store's own journal
+    /// writes out before it removes an entry.
+    pub(super) fn journal_targets(&self) -> JournalTargets {
+        // Under the table, where a closing set leaves and returns.
+        let table = self.namespace_gates.table.lock();
+        let sets = self.coordinator.sets();
+        let mut targets = JournalTargets {
+            trees: sets.list(),
+            #[cfg(feature = "columnar")]
+            tables: sets
+                .namespace_sets()
+                .iter()
+                .filter_map(|set| match (set.scope(), set.columnar()) {
+                    (Scope::Namespace(id), Some(tables)) => Some((id, Arc::clone(tables))),
+                    _ => None,
+                })
+                .collect(),
+        };
+        for gate in table.by_namespace.values() {
+            targets.trees.extend(gate.unwritten.iter().cloned());
+        }
+        #[cfg(feature = "columnar")]
+        for (&id, gate) in &table.by_namespace {
+            if let Some(tables) = &gate.unwritten_tables {
+                targets.tables.insert(id, Arc::clone(tables));
+            }
+        }
+        targets
+    }
+
     /// Take namespace `id`'s set out of the engine and have its directories
     /// removed once nothing works in them, without waiting for it: a turn in
     /// flight takes the removal over. Its tables' series go now.
@@ -208,6 +306,7 @@ impl Deployment {
             self.table_metrics.drop_namespace(id);
             if let Some(set) = self.coordinator.sets().remove(id) {
                 drop(table);
+                self.forget_opening(id);
                 set.retire_on_drop(&self.reaper);
                 return;
             }
@@ -240,11 +339,12 @@ impl Turn<'_> {
         let taken = {
             let mut table = self.deployment.namespace_gates.table.lock();
             let taken = self.deployment.coordinator.sets().remove(self.namespace)?;
-            table
-                .by_namespace
-                .entry(self.namespace)
-                .or_default()
-                .unwritten = taken.iter().map(|(id, tree)| (id, tree.clone())).collect();
+            let gate = table.by_namespace.entry(self.namespace).or_default();
+            gate.unwritten = taken.iter().map(|(id, tree)| (id, tree.clone())).collect();
+            #[cfg(feature = "columnar")]
+            {
+                gate.unwritten_tables = taken.columnar().cloned();
+            }
             taken
         };
         #[cfg(test)]
@@ -255,14 +355,37 @@ impl Turn<'_> {
     }
 
     /// The set taken by [`Self::take_unwritten`] is whole in its tables.
-    pub(super) fn written(&self) {
+    /// `held` is the record of what they hold of the store's own journal
+    /// ([`crate::engine::closed_sets`]), for a store that keeps one: it is
+    /// written before a purge stops listing the set, and not for a namespace
+    /// dropped meanwhile, whose drop removes the record.
+    ///
+    /// # Errors
+    ///
+    /// The store has no records tree; the set stays listed.
+    pub(super) fn written(&self, held: Option<Vec<u8>>) -> StorageResult<()> {
+        let deployment = self.deployment;
+        let records = deployment.system_tree(Partition::Deployment)?;
         let written = {
-            let mut table = self.deployment.namespace_gates.table.lock();
+            let mut table = deployment.namespace_gates.table.lock();
             let gate = table.by_namespace.get_mut(&self.namespace);
-            gate.map(|gate| std::mem::take(&mut gate.unwritten))
+            gate.map(|gate| {
+                if let Some(held) = held
+                    && !gate.dropped
+                {
+                    records.insert(
+                        closed_sets::key(self.namespace),
+                        held,
+                        deployment.next_seqno(),
+                    );
+                    deployment.coordinator.flush_trigger().wrote_unmeasured();
+                }
+                gate.take_unwritten()
+            })
         };
         // Let go outside the table: other namespaces' turns go through it.
         drop(written);
+        Ok(())
     }
 
     /// Put `set`, taken by [`Self::take_unwritten`] and not closed, back into
@@ -349,10 +472,11 @@ impl Turn<'_> {
                     gate.left_files = false;
                     // Nothing of a dropped namespace is needed again. `set`
                     // holds the trees, so none closes under the table.
-                    gate.unwritten = Vec::new();
+                    drop(gate.take_unwritten());
                     drop(table);
                     // This open may have taken the series after the drop.
                     deployment.table_metrics.drop_namespace(self.namespace);
+                    deployment.forget_opening(self.namespace);
                     set.retire_on_drop(&deployment.reaper);
                     return Err(StorageError::UnknownNamespace {
                         namespace: self.namespace,
@@ -362,8 +486,8 @@ impl Turn<'_> {
                 if storage.is_none() && scan_epoch == self.scan_epoch {
                     // The open set holds the files from here on.
                     gate.left_files = false;
-                    // The open sets show its trees again.
-                    gate.unwritten = Vec::new();
+                    // The open sets show its trees again, which `set` holds.
+                    drop(gate.take_unwritten());
                     deployment.coordinator.sets().insert(Arc::clone(&set));
                     return Ok(set);
                 }
@@ -410,6 +534,7 @@ impl Drop for Turn<'_> {
         if let Some(closing) = removal {
             // An open that failed may have taken the series after the drop.
             self.deployment.table_metrics.drop_namespace(self.namespace);
+            self.deployment.forget_opening(self.namespace);
             self.deployment
                 .reaper
                 .remove_once_closed(self.namespace, closing);

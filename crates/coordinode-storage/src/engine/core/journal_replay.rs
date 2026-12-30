@@ -20,11 +20,14 @@ use std::sync::Arc;
 use lsm_tree::AbstractTree as _;
 use lsm_tree::AnyTree;
 
-use super::deployment_bootstrap::{RebuildInputs, Settled};
+use coordinode_core::namespace::NamespaceState;
+
+use super::deployment_bootstrap::{RebuildInputs, Settled, StagedRebuild};
 use super::namespace_open::{self, TreeOpener};
 use super::{
     OpenRepair, RebuildTarget, group_history_evidence, read_rebuild_intents, write_rebuild_intent,
 };
+use crate::engine::closed_sets::{Lifetimes, PurgeProof};
 use crate::engine::config::StorageConfig;
 #[cfg(feature = "columnar")]
 use crate::engine::coverage::Coverage;
@@ -49,6 +52,9 @@ pub(super) struct ColumnarReplay {
     rows: Vec<ColumnarRow>,
     /// What each table says it holds of the journal.
     covered: HashMap<(NamespaceId, String), TreeCoverage>,
+    /// The tables owed a rebuild, a crash having cut it short or the open
+    /// having repaired them with loss: they need not hold what they did.
+    rebuilding: Vec<(NamespaceId, String)>,
 }
 
 #[cfg(feature = "columnar")]
@@ -64,7 +70,51 @@ impl ColumnarReplay {
                 self.covered.insert((namespace, table_id), held);
             }
         }
+        let repairs = set.table_repairs().lock();
+        self.rebuilding.extend(
+            repairs
+                .iter()
+                .map(|repair| (namespace, repair.table.clone())),
+        );
         Ok(())
+    }
+
+    /// Refuse a table that lacks an entry below `purged`, where the journal
+    /// `found` begins now, which `proof` says it held at the last purge that
+    /// found its namespace open or at a close since: it is an earlier copy of
+    /// itself, or of a dropped table of its name. A table made again under
+    /// that name begins past every entry of the dropped one. A table that is
+    /// gone is taken for a dropped one, as its drop leaves nothing in the
+    /// journal.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::CoverageUnprovable`].
+    fn refuse_lost(
+        &self,
+        found: &FoundLog,
+        purged: u64,
+        proof: &PurgeProof,
+        lifetimes: &Lifetimes,
+    ) -> StorageResult<()> {
+        let lost = self.covered.iter().find(|(id, held)| {
+            let (namespace, table) = id;
+            !lifetimes.dropped.contains(namespace)
+                && !self.rebuilding.contains(id)
+                && proof
+                    .sets
+                    .get(namespace)
+                    .is_some_and(|closed| !closed.kept_by_table(table, held, purged))
+        });
+        match lost {
+            None => Ok(()),
+            Some(((namespace, table), _)) => Err(StorageError::CoverageUnprovable {
+                path: found.dir().display().to_string(),
+                tree: format!("{table} columnar table of {namespace}"),
+                from: 0,
+                to: purged,
+            }),
+        }
     }
 }
 
@@ -178,26 +228,16 @@ impl<'a> JournalReplay<'a> {
         // one keeps its files as they are.
         let found = FoundLog::read(&dir, 0)?;
         let damaged = self.read_coverage(settled.owed.is_some())?;
+        let rebuild = settled
+            .rebuild
+            .map(|rebuild| rebuild.stage(self.config, self.footprints, self.opener.repair_policy))
+            .transpose()?;
         // One past the last entry applied, as the journal and every other
         // tree say. An index a tree records as covered, or that a segment
         // past a loss held, is never handed out again.
-        let next = crate::engine::local_journal::refuse_uncovered(
-            &found,
-            &self.covered,
-            self.tables_next(),
-            |id, _| self.rebuilding.contains(&id),
-        )?;
-        let rebuild = settled
-            .rebuild
-            .map(|rebuild| {
-                rebuild.prove(
-                    self.config,
-                    self.footprints,
-                    self.opener.repair_policy,
-                    found.entries(),
-                    next,
-                )
-            })
+        let next = self.prove_whole(&found, settled.whole, rebuild.as_ref())?;
+        let rebuild = rebuild
+            .map(|rebuild| rebuild.prove(found.entries(), next))
             .transpose()?;
         // No missing history is refused from here on. The rebuilds owed are
         // on disk before the journal is repaired and before a tree is
@@ -230,12 +270,206 @@ impl<'a> JournalReplay<'a> {
             })?;
         }
         self.replay(&entries)?;
+        #[cfg(feature = "columnar")]
+        self.refuse_missing_tables(&dir, next, settled.whole || deployment_rebuilt)?;
         Ok(Replayed {
             journal: Some(journal),
             deployment_rebuilt,
             #[cfg(feature = "columnar")]
             columnar: self.columnar,
         })
+    }
+
+    /// Refuse the store when a tree lacks an entry `found`, its journal, no
+    /// longer holds; otherwise return one past the last entry applied. A tree
+    /// covers the purged beginning by its own record. One of a namespace that
+    /// was closed over a purge may instead still hold all it held when it
+    /// closed, as the deployment's records say (`trusted`), or, where those
+    /// are to be rebuilt, as the checkpoint of `rebuild` does. A namespace
+    /// the journal itself shows created after the purged entries, or dropped,
+    /// has nothing of them to account for.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::CoverageUnprovable`], or the records or an entry
+    /// cannot be read.
+    fn prove_whole(
+        &mut self,
+        found: &FoundLog,
+        trusted: bool,
+        rebuild: Option<&StagedRebuild>,
+    ) -> StorageResult<u64> {
+        let own;
+        let nothing = PurgeProof::default();
+        let mut lifetimes = Lifetimes::default();
+        let proof = if let Some(rebuild) = rebuild {
+            for (id, record) in rebuild.catalog()? {
+                if record.state == NamespaceState::Dropping {
+                    lifetimes.dropped.insert(id);
+                } else if !self.namespace_sets.contains_key(&id) {
+                    // Nothing of it is on disk: it was never used, or it is
+                    // lost whole.
+                    for part in Scope::Namespace(id).partitions() {
+                        self.covered
+                            .insert(TreeId::namespace(id, part), TreeCoverage::default());
+                    }
+                }
+            }
+            rebuild.proof()
+        } else if let Some(held) = self
+            .covered
+            .get(&TreeId::system(Partition::Deployment))
+            .filter(|_| trusted)
+        {
+            own = PurgeProof::read(self.records, held)?;
+            &own
+        } else {
+            &nothing
+        };
+        let next = match self.judge(found, proof, &lifetimes) {
+            // Only now are the entries read for it: most opens need none.
+            Err(StorageError::CoverageUnprovable { .. }) => {
+                lifetimes.note(found.entries())?;
+                self.judge(found, proof, &lifetimes)?
+            }
+            judged => judged?,
+        };
+        Ok(next)
+    }
+
+    /// [`Self::prove_whole`] by `proof` and `lifetimes`.
+    fn judge(
+        &self,
+        found: &FoundLog,
+        proof: &PurgeProof,
+        lifetimes: &Lifetimes,
+    ) -> StorageResult<u64> {
+        let excused = |id: TreeId, hole: &std::ops::Range<u64>| {
+            if self.rebuilding.contains(&id) {
+                return true;
+            }
+            let Scope::Namespace(namespace) = id.scope else {
+                return false;
+            };
+            // Only the journal's beginning is ever purged.
+            hole.start == 0
+                && (lifetimes.dropped.contains(&namespace)
+                    || lifetimes
+                        .created
+                        .get(&namespace)
+                        .is_some_and(|&created| hole.end <= created)
+                    || (hole.end <= proof.below
+                        && self
+                            .covered
+                            .get(&id)
+                            .zip(proof.sets.get(&namespace))
+                            .is_some_and(|(tree, held)| held.kept_by(id.part, tree, hole.end))))
+        };
+        let next = crate::engine::local_journal::refuse_uncovered(
+            found,
+            &self.covered,
+            self.tables_next(),
+            excused,
+        )?;
+        #[cfg(feature = "columnar")]
+        self.columnar.refuse_lost(
+            found,
+            found.entries().first().map_or(next, |first| first.index),
+            proof,
+            lifetimes,
+        )?;
+        Ok(next)
+    }
+
+    /// Refuse the store when a declared table has lost its tree: one the
+    /// journal still holds rows for, or that was there at the last close of
+    /// its namespace or purge (read where the deployment's records are
+    /// `trusted`). An open would read that table as empty, or read the rows
+    /// of the table it replaced where a drop cut short left those.
+    ///
+    /// Judged after the replay, which brings the catalog up to the journal's
+    /// end: a tree is removed behind its drop's entry, so a table still
+    /// declared by then was not dropped. Nothing the open does before this
+    /// removes a tree. The catalog is read only for a table that is gone.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::CoverageUnprovable`], or a record cannot be read.
+    #[cfg(feature = "columnar")]
+    fn refuse_missing_tables(
+        &self,
+        dir: &std::path::Path,
+        next: u64,
+        trusted: bool,
+    ) -> StorageResult<()> {
+        use crate::columnar::{table_of_tree, tree_id};
+        use crate::engine::closed_sets::HeldSet;
+
+        let mut known: std::collections::BTreeSet<(NamespaceId, &str)> = self
+            .columnar
+            .rows
+            .iter()
+            .map(|row| (row.namespace, row.table_id.as_str()))
+            .collect();
+        let recorded = if trusted {
+            crate::engine::closed_sets::rows(self.records)?
+        } else {
+            Vec::new()
+        };
+        let recorded = recorded
+            .iter()
+            .filter_map(|(key, value)| {
+                let namespace = crate::engine::closed_sets::namespace_of(key)?;
+                Some(HeldSet::decode(value).map(|held| (namespace, held)))
+            })
+            .collect::<StorageResult<Vec<_>>>()?;
+        for (namespace, held) in &recorded {
+            known.extend(held.table_ids().map(|id| (*namespace, id)));
+        }
+        for (namespace, id) in known {
+            let Some(set) = self.namespace_sets.get(&namespace) else {
+                continue;
+            };
+            let schema_id = TreeId::namespace(namespace, Partition::Schema);
+            let (Some(registry), Some(schema)) = (set.columnar(), set.get(Partition::Schema))
+            else {
+                continue;
+            };
+            // A catalog that lost something may have lost the drop, and a
+            // rebuild cut short may have taken the tree.
+            let undecided = self.rebuilding.contains(&schema_id)
+                || self
+                    .open_repairs
+                    .iter()
+                    .any(|repair| repair.tree == schema_id && repair.is_lossy())
+                || self
+                    .columnar
+                    .rebuilding
+                    .iter()
+                    .any(|(of, table)| *of == namespace && table == id);
+            if registry.get(id).is_some()
+                || undecided
+                || !namespace_open::live_at(self.records, namespace, lsm_tree::SeqNo::MAX)?
+            {
+                continue;
+            }
+            let table = table_of_tree(id);
+            let Some(label) = crate::engine::table_trees::declared_table_in(schema, table)? else {
+                continue;
+            };
+            // The table in force has another tree: this one was replaced, or
+            // is of a replacement that did not commit.
+            if id != tree_id(table, label, true) && registry.id_of(table, label) != id {
+                continue;
+            }
+            return Err(StorageError::CoverageUnprovable {
+                path: dir.display().to_string(),
+                tree: format!("{id} columnar table of {namespace}"),
+                from: 0,
+                to: next,
+            });
+        }
+        Ok(())
     }
 
     /// One past the last entry some columnar table records, 0 when none does.
@@ -280,7 +514,10 @@ impl<'a> JournalReplay<'a> {
         let data_dir = self.config.data_dir();
         // A rebuild owed already keeps its intent as it is: the Schema
         // tree's holds the records the rebuild puts back.
-        self.owed = read_rebuild_intents(data_dir)?.trees;
+        let intents = read_rebuild_intents(data_dir)?;
+        self.owed = intents.trees;
+        #[cfg(feature = "columnar")]
+        self.columnar.rebuilding.extend(intents.tables);
         if records_owed {
             self.owed.push(TreeId::system(Partition::Deployment));
         }
@@ -522,7 +759,7 @@ pub(super) fn replay_columnar_rows(
     // that is gone was dropped: its rows are not brought back, and a table
     // created later under the same name starts its record past every entry
     // journalled before it (`open_columnar_table`).
-    let ColumnarReplay { rows, covered } = columnar;
+    let ColumnarReplay { rows, covered, .. } = columnar;
     for ((namespace, table_id), held) in &covered {
         // A namespace found dropped since took its tables with it.
         if registries.contains_key(namespace) {

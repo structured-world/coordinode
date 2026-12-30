@@ -474,6 +474,18 @@ pub(crate) fn storage_at(
     }
 }
 
+/// Whether the catalog in `records` holds a record of namespace `id` now,
+/// live or dropping.
+///
+/// # Errors
+///
+/// The read fails.
+pub(crate) fn known_at(records: &lsm_tree::AnyTree, id: NamespaceId) -> StorageResult<bool> {
+    use lsm_tree::AbstractTree as _;
+    let key = coordinode_core::namespace::namespace_record_key(id);
+    Ok(records.contains_key(&key, lsm_tree::SeqNo::MAX)?)
+}
+
 /// Whether the catalog in `records` holds namespace `id` live at `seqno`.
 ///
 /// # Errors

@@ -46,11 +46,28 @@ impl Default for DecisionLocks {
 impl DecisionLocks {
     /// The lock of `issuer`'s stripe.
     pub(crate) fn lock(&self, issuer: &IssuerId) -> parking_lot::MutexGuard<'_, ()> {
+        self.stripe(issuer).lock()
+    }
+
+    fn stripe(&self, issuer: &IssuerId) -> &parking_lot::Mutex<()> {
         let mut head = [0u8; 8];
         head.copy_from_slice(&issuer.0[..8]);
         // The remainder is below DECISION_STRIPES, so it indexes the slice.
         let stripe = (u64::from_le_bytes(head) % DECISION_STRIPES as u64) as usize;
-        self.0[stripe].lock()
+        &self.0[stripe]
+    }
+
+    /// Whether `issuer`'s stripe is held now.
+    #[cfg(test)]
+    pub(crate) fn is_locked(&self, issuer: &IssuerId) -> bool {
+        self.stripe(issuer).is_locked()
+    }
+
+    /// Every issuer's lock: no operation is decided, or being applied, while
+    /// they are held. A decision holds one stripe and waits for no other, so
+    /// taking them all waits only for the decisions under way.
+    pub(crate) fn lock_all(&self) -> Vec<parking_lot::MutexGuard<'_, ()>> {
+        self.0.iter().map(parking_lot::Mutex::lock).collect()
     }
 }
 

@@ -73,19 +73,9 @@ pub(crate) fn declared_table(engine: &StorageEngine, name: &str) -> StorageResul
 pub(crate) fn declared_tables_in(
     schema: &lsm_tree::AnyTree,
 ) -> StorageResult<Vec<(String, LabelId)>> {
-    use coordinode_core::schema::definition::{
-        LABEL_CURRENT_REVISION_KEY_PREFIX, LabelSchema, encode_label_schema_key,
-    };
-    use coordinode_core::schema::label_id::LabelBinding;
+    use coordinode_core::schema::definition::LABEL_CURRENT_REVISION_KEY_PREFIX;
     use lsm_tree::{AbstractTree as _, Guard as _};
 
-    let undecodable = |key: &[u8], why: &dyn std::fmt::Display| {
-        StorageError::Serialization(format!(
-            "the schema record {}: {why}",
-            String::from_utf8_lossy(key)
-        ))
-    };
-    let payload = crate::engine::revision::payload_of;
     let mut tables = Vec::new();
     for guard in schema.prefix(
         LABEL_CURRENT_REVISION_KEY_PREFIX,
@@ -93,25 +83,68 @@ pub(crate) fn declared_tables_in(
         None,
     ) {
         let (key, value) = guard.into_inner()?;
-        let binding = LabelBinding::decode(payload(&value)?)
-            .ok_or_else(|| undecodable(&key, &"not a name binding"))?;
-        let revision = binding.declared_revision();
-        if revision == 0 {
-            continue;
-        }
-        let definition = encode_label_schema_key(binding.id, revision);
-        let Some(body) = schema.get(&definition, lsm_tree::SeqNo::MAX)? else {
-            continue;
-        };
-        let declared =
-            LabelSchema::from_msgpack(payload(&body)?).map_err(|e| undecodable(&definition, &e))?;
-        if declared.is_columnar() {
+        if let Some(label) = table_bound_by(schema, &key, &value)? {
             let name = std::str::from_utf8(&key[LABEL_CURRENT_REVISION_KEY_PREFIX.len()..])
                 .map_err(|e| undecodable(&key, &e))?;
-            tables.push((name.to_owned(), binding.id));
+            tables.push((name.to_owned(), label));
         }
     }
     Ok(tables)
+}
+
+/// The identity of the table the catalog in `schema`, a namespace's Schema
+/// tree, declares now under `name`; `None` when it declares none. As
+/// [`declared_tables_in`].
+///
+/// # Errors
+///
+/// As [`declared_tables_in`].
+pub(crate) fn declared_table_in(
+    schema: &lsm_tree::AnyTree,
+    name: &str,
+) -> StorageResult<Option<LabelId>> {
+    use lsm_tree::AbstractTree as _;
+
+    let key = coordinode_core::schema::definition::encode_label_current_revision_key(name);
+    match schema.get(&key, lsm_tree::SeqNo::MAX)? {
+        Some(value) => table_bound_by(schema, &key, &value),
+        None => Ok(None),
+    }
+}
+
+/// The identity of the table the name binding `value`, stored at `key` of
+/// `schema`, declares; `None` when what it declares is no `STORAGE COLUMNAR`
+/// table, or its definition has no body.
+fn table_bound_by(
+    schema: &lsm_tree::AnyTree,
+    key: &[u8],
+    value: &[u8],
+) -> StorageResult<Option<LabelId>> {
+    use coordinode_core::schema::definition::{LabelSchema, encode_label_schema_key};
+    use coordinode_core::schema::label_id::LabelBinding;
+    use lsm_tree::AbstractTree as _;
+
+    let payload = crate::engine::revision::payload_of;
+    let binding = LabelBinding::decode(payload(value)?)
+        .ok_or_else(|| undecodable(key, &"not a name binding"))?;
+    let revision = binding.declared_revision();
+    if revision == 0 {
+        return Ok(None);
+    }
+    let definition = encode_label_schema_key(binding.id, revision);
+    let Some(body) = schema.get(&definition, lsm_tree::SeqNo::MAX)? else {
+        return Ok(None);
+    };
+    let declared =
+        LabelSchema::from_msgpack(payload(&body)?).map_err(|e| undecodable(&definition, &e))?;
+    Ok(declared.is_columnar().then_some(binding.id))
+}
+
+fn undecodable(key: &[u8], why: &dyn std::fmt::Display) -> StorageError {
+    StorageError::Serialization(format!(
+        "the schema record {}: {why}",
+        String::from_utf8_lossy(key)
+    ))
 }
 
 /// A tree a transaction created, for `table` as it declares it.

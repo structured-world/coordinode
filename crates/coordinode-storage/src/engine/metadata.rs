@@ -447,7 +447,7 @@ pub fn bound_deployment_at(
 }
 
 /// The binding a deployment record and an enrollment record give together.
-fn binding_of(
+pub(crate) fn binding_of(
     recorded: Option<DeploymentId>,
     enrolled: Option<impl AsRef<[u8]>>,
 ) -> StorageResult<Option<DeploymentId>> {

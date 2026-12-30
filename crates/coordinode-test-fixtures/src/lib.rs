@@ -318,6 +318,19 @@ impl PowerRig {
             .arm(FaultRule::new(op, Fault::Error(lsm_tree::io::ErrorKind::Other)).skip(skip));
     }
 
+    /// [`Self::fail_from`] for the files of `dir`, a directory of the store
+    /// named from its root, alone.
+    pub fn fail_from_in(&self, dir: &std::path::Path, op: lsm_tree::fs::FaultOp, skip: u64) {
+        use lsm_tree::fs::{Fault, FaultRule};
+        let mut under = dir.display().to_string();
+        under.push(std::path::MAIN_SEPARATOR);
+        self.faults.arm(
+            FaultRule::new(op, Fault::Error(lsm_tree::io::ErrorKind::Other))
+                .on_path(under)
+                .skip(skip),
+        );
+    }
+
     /// Make the next `times` operations of `op` fail, then let them through
     /// again: a transient disk error. The spent rule keeps owning `op`, so a
     /// later [`Self::fail_from`] on the same `op` does not fire.
