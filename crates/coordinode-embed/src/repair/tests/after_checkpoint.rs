@@ -309,6 +309,10 @@ fn blobs(lost: Lost, found: Found) -> (Damaged, Option<Vec<u8>>) {
     assert_eq!(at_checkpoint.len() as u64, OLD_BLOBS, "the payloads");
     let checkpointed = files(dir.path(), part, found);
     db.checkpoint(1).expect("checkpoint");
+    // The checkpoint left the tree's coverage record in memory: on disk before
+    // the uploads, it is not in the table of the first one, whose loss is then
+    // of a payload alone.
+    db.persist().expect("persist");
 
     let before = files(dir.path(), part, found);
     publish(OLD_BLOBS);

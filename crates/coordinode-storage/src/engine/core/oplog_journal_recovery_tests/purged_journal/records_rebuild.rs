@@ -649,6 +649,64 @@ fn a_records_rebuild_leaves_the_room_promised_to_writes() {
     rig.cut(store.deployment);
 }
 
+/// The rows a content tree found damaged is replaced with take no room
+/// promised to a write already let in: with all of it promised, the repair is
+/// refused, the tree reads as it did and its rebuild stays owed; it runs once
+/// the room is back, and nothing is owed any more. Bug prevented: the new files grew into the promised room, and a
+/// write let in before the repair found none for its journal entry.
+#[test]
+fn a_content_replacement_leaves_the_room_promised_to_writes() {
+    const KEY: &[u8] = b"blob:aa";
+    let rig = PowerRig::new();
+    let (config, store, busy, _) = limited(&rig);
+    let engine = store.deployment.engine(busy).expect("bind");
+    let held = vec![7u8; 64 * 1024];
+    engine.put(Partition::Blob, KEY, &held).expect("put");
+    let replace = || {
+        engine.repair_content(Partition::Blob, None, true, |writer| {
+            writer.write(KEY, &held, None)?;
+            Ok(None)
+        })
+    };
+    let read = || {
+        let value = engine.get(Partition::Blob, KEY).expect("read");
+        value.map(|value| value.to_vec())
+    };
+
+    // As a check that finds the damage does, before any repair.
+    let id = engine.tree_id(Partition::Blob);
+    store.deployment.owe_rebuild(id).expect("owe the rebuild");
+    let owed = || store.deployment.pending_rebuilds().expect("intents");
+
+    let promised = promise_all_room(&store.deployment);
+    let refused = replace();
+    match &refused {
+        Err(e) if e.is_out_of_room() => {}
+        other => panic!("not refused for the room: {other:?}"),
+    }
+    assert_eq!(read().as_ref(), Some(&held), "after the refusal");
+    assert_eq!(owed(), [id], "what is owed after the refusal");
+
+    drop(promised);
+    let replaced = replace().expect("replace with the room back");
+    assert!(matches!(replaced, Rebuild::Rebuilt { .. }), "{replaced:?}");
+    assert_eq!(read().as_ref(), Some(&held), "after the replacement");
+    assert_eq!(owed(), [], "what is owed after the replacement");
+    drop(engine);
+    store.write(busy, &["b"]);
+    rig.cut(store.deployment);
+
+    let store = Store::open(&config, "reopen");
+    store.assert_holds(busy, &["a", "b"], "reopen");
+    let owed = store.deployment.pending_rebuilds().expect("intents");
+    assert_eq!(owed, [], "what is owed after the reopen");
+    let engine = store.deployment.engine(busy).expect("bind");
+    let value = engine.get(Partition::Blob, KEY).expect("read");
+    assert_eq!(value.as_deref(), Some(held.as_slice()), "reopen");
+    drop(engine);
+    rig.cut(store.deployment);
+}
+
 /// The new files of a rebuild take no room promised to a write already let
 /// in: with all of it promised once the intent is written, the rebuild gets
 /// none and ends refused, the records as they were and the rebuild owed,

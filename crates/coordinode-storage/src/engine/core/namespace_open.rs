@@ -386,8 +386,19 @@ impl TreeOpener {
         if !self.config.read_base {
             for id in registry.table_ids() {
                 if let Some(tree) = registry.get(&id) {
-                    let repaired = repairs.iter().any(|repair| repair.table == id);
-                    crate::engine::coverage::complete_replaced(&tree, repaired)?;
+                    let repair = repairs.iter().find(|repair| repair.table == id);
+                    // Nothing is completed in a damaged table a rebuild
+                    // replaces whole. Any other is refused here: its records
+                    // of the log can read well beside this one.
+                    let completed =
+                        crate::engine::coverage::complete_replaced(&tree, repair.is_some());
+                    crate::engine::coverage::none_if_owed(completed, || {
+                        let owed = super::read_rebuild_intents(self.config.data_dir())?.tables;
+                        Ok(repair.is_some_and(|repair| repair.is_lossy())
+                            || owed
+                                .iter()
+                                .any(|(of, table)| *of == namespace && *table == id))
+                    })?;
                 }
             }
         }

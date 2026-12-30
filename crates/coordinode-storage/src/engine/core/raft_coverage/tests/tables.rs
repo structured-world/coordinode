@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::columnar::{ColumnarTableRegistry, tree_id};
+use crate::engine::core::{RebuildTarget, write_rebuild_intent};
 use coordinode_core::schema::definition::{
     LabelSchema, PlacementPolicy, StorageLayout, encode_label_current_revision_key,
     encode_label_schema_key,
@@ -593,6 +594,165 @@ fn a_table_without_a_record_is_bound_with_the_others() {
     engine.bind_unfolded_trees(&coverage).expect("bind");
     let bound = TreeCoverage::read(&held, Domain::Raft).expect("read");
     assert_eq!(bound.base(), Some((5, b"id-of-4".as_slice())));
+}
+
+/// The files of the tree of `Trade` declared as 1 that hold anything.
+fn files(dir: &TempDir) -> std::collections::BTreeSet<std::path::PathBuf> {
+    let store = crate::engine::scope::store_tree(Partition::Node).scope;
+    let tables = store.dir().join(crate::engine::scope::TABLES_DIR);
+    std::fs::read_dir(dir.path().join(tables).join(trade(1)).join("tables"))
+        .expect("the table's files")
+        .map(|entry| entry.expect("entry"))
+        // An empty file is made ahead for one to come.
+        .filter(|entry| entry.metadata().expect("metadata").len() > 0)
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// Flip a byte in the middle of the data of each of `files`.
+fn damage<'p>(files: impl IntoIterator<Item = &'p std::path::PathBuf>) {
+    let mut damaged = 0;
+    for path in files {
+        let mut bytes = std::fs::read(path).expect("read");
+        let archive =
+            lsm_tree::sfa::Reader::from_reader(&mut std::io::Cursor::new(&bytes)).expect("layout");
+        let data = archive.toc().section(b"data").expect("data section");
+        let at = usize::try_from(data.pos() + data.len() / 2).expect("offset");
+        bytes[at] ^= 0xFF;
+        std::fs::write(path, &bytes).expect("write");
+        damaged += 1;
+    }
+    assert!(damaged > 0, "nothing was damaged");
+}
+
+/// Open the store of `dir` with no compaction behind it: what a test writes
+/// into a file of its own stays apart from the others.
+fn open_uncompacted(dir: &TempDir) -> StorageResult<(StorageEngine, Arc<TimestampOracle>)> {
+    let mut config = config(dir);
+    config.compaction_workers = 0;
+    let oracle = Arc::new(TimestampOracle::new());
+    let engine = StorageEngine::open_with_oracle(&config, Arc::clone(&oracle))?;
+    Ok((engine, oracle))
+}
+
+/// A member whose trees and table, on disk, hold the entries below 8, with a
+/// closed bound. Returns the namespace of the table.
+fn member_on_disk(dir: &TempDir) -> (StorageEngine, NamespaceId) {
+    let (engine, oracle) = open_uncompacted(dir).expect("open");
+    engine
+        .reset_raft_coverage(5, b"id-of-4")
+        .expect("establish");
+    apply(&engine, &oracle, 5, &create(1));
+    apply(&engine, &oracle, 6, &row(1, b"k", b"v"));
+    let ts = oracle.next().as_raw();
+    apply_put(&engine, 7, ts, b"n", ts + 1);
+    engine.fold_raft_coverage(5, 8, b"id-of-7", |_| false);
+    assert_eq!(engine.raft_durable_floor().expect("floor"), 8);
+    let namespace = engine.namespace();
+    (engine, namespace)
+}
+
+fn assert_damage<T: core::fmt::Debug>(refused: StorageResult<T>) {
+    assert!(
+        matches!(&refused, Err(e) if e.is_data_damage()),
+        "{refused:?}"
+    );
+}
+
+/// A table whose records are damaged refuses the member's start, unless a
+/// rebuild of it is owed. Then it starts, and the table is given no bound of the
+/// trees beside it, which say nothing of the rows it lacks; installed whole,
+/// it has its rows and its own position. Bug prevented: a table owed a
+/// rebuild kept the store from opening, or was taken to hold every entry its
+/// neighbours do.
+#[test]
+fn a_damaged_table_owed_a_rebuild_takes_no_bound_of_its_neighbours() {
+    let dir = TempDir::new().expect("dir");
+    let (engine, namespace) = member_on_disk(&dir);
+    let healthy = engine.raft_coverage().expect("read");
+    assert!(engine.stands_whole_behind(&healthy, 7).expect("judge"));
+    drop(engine);
+    damage(&files(&dir));
+    // The table was never replaced, so its open reads nothing of it; what a
+    // member takes its position from does.
+    let (engine, _) = open_uncompacted(&dir).expect("open");
+    assert_damage(engine.raft_coverage().map(drop));
+    drop(engine);
+
+    let id = trade(1);
+    write_rebuild_intent(dir.path(), RebuildTarget::Table(namespace, &id)).expect("owe");
+    let (engine, _) = open_uncompacted(&dir).expect("open");
+    let coverage = engine.raft_coverage().expect("read");
+    assert_eq!(coverage.resume_point(), Some((8, b"id-of-7".as_slice())));
+    assert!(!coverage.holds(table(&engine, 1), 6, 0), "not proved");
+    assert!(coverage.placed_tables.is_empty(), "no bound of others");
+    assert!(
+        !engine.stands_whole_behind(&coverage, 7).expect("judge"),
+        "the table may stand below"
+    );
+    engine.bind_unfolded_trees(&coverage).expect("bind");
+    engine.reload_closure_frontier().expect("closed bound");
+    assert_ne!(engine.closure_frontier(), 0);
+    engine.serve_reopened_trees(8).expect("serve the others");
+    let tree = engine.columnar_table_tree(&id).expect("tree");
+    let read = TreeCoverage::read(&tree, Domain::Raft);
+    assert!(
+        matches!(&read, Err(e) if e.is_data_damage()),
+        "nothing was written over the damage: {read:?}"
+    );
+    assert_eq!(
+        engine.pending_table_rebuilds().expect("intents"),
+        [(namespace, id.clone())]
+    );
+
+    let whole = vec![pair(b"k", b"v")];
+    engine
+        .replace_columnar_tables(vec![(id, whole.clone())], |_| {
+            Some((8, b"id-of-7".as_slice()))
+        })
+        .expect("install");
+    assert_eq!(rows(&engine, 1), whole);
+    let held = TreeCoverage::read(&tree, Domain::Raft).expect("read");
+    assert_eq!(held.base(), Some((8, b"id-of-7".as_slice())));
+}
+
+/// The record of a replacement can be damaged where the base and the markers
+/// of the same tree read well: that alone refuses the store, unless a rebuild
+/// of the table is owed. Bug prevented: the damage passed unnoticed, for
+/// nothing reads that record again before the table is served.
+#[test]
+fn a_damaged_replacement_record_is_not_passed_over() {
+    let dir = TempDir::new().expect("dir");
+    let (engine, namespace) = member_on_disk(&dir);
+    let before = files(&dir);
+    let tree = engine.columnar_table_tree(&trade(1)).expect("tree");
+    // In a file of its own.
+    coverage::write_replaced(&tree, engine.next_seqno());
+    engine.flush_memtables_in_order(&tree).expect("flush");
+    drop(tree);
+    drop(engine);
+    let after = files(&dir);
+    assert!(before.is_subset(&after), "{before:?} are gone: {after:?}");
+    damage(after.difference(&before));
+    assert_damage(open_uncompacted(&dir).map(drop));
+
+    let id = trade(1);
+    write_rebuild_intent(dir.path(), RebuildTarget::Table(namespace, &id)).expect("owe");
+    let (engine, _) = open_uncompacted(&dir).expect("open");
+    let tree = engine.columnar_table_tree(&id).expect("tree");
+    let held = TreeCoverage::read(&tree, Domain::Raft).expect("the base reads well");
+    assert_eq!(held.base(), Some((8, b"id-of-7".as_slice())));
+    let record = coverage::replaced_floor(&tree);
+    assert!(
+        matches!(&record, Err(e) if e.is_data_damage()),
+        "{record:?}"
+    );
+    engine.reload_closure_frontier().expect("closed bound");
+    engine.serve_reopened_trees(8).expect("serve the others");
+    assert_eq!(
+        engine.pending_table_rebuilds().expect("intents"),
+        [(namespace, id)]
+    );
 }
 
 /// The rows a table took and the record of them are on disk once the log may

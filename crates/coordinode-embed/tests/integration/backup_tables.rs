@@ -779,10 +779,11 @@ fn a_transaction_never_writes_into_a_table_created_after_it_read() {
     let stale = db
         .execute_in_transaction(old, "CREATE (:Trade {id: 1, qty: 10})", None)
         .expect_err("the old transaction's row is refused");
+    // Its row is of the table it read, whose tree went with the drop.
     assert!(
         matches!(
             stale.storage_cause(),
-            Some(StorageError::TableCreatedSinceRead { table }) if table == "Trade"
+            Some(StorageError::TableTreeMissing { table }) if table == "Trade"
         ),
         "{stale:?}"
     );

@@ -1710,11 +1710,15 @@ fn a_checkpoint_never_takes_a_table_half_rebuilt() {
 
 /// A table created again under its name and then rebuilt from a checkpoint
 /// keeps the stamp of its creation: a transaction that read the table before
-/// that creation is still refused a row in it. Before, the rebuilt tree was
-/// stamped as one the store held at its open, and the row went in.
+/// that creation is still refused a row, whether of the table it read, gone
+/// with its drop, or of the new one. Before, the rebuilt tree was stamped as
+/// one the store held at its open, and the row went in.
 #[test]
 fn a_rebuilt_table_keeps_refusing_a_transaction_older_than_it() {
     use crate::Database;
+    use coordinode_core::schema::label_id::LabelId;
+    use coordinode_core::txn::timestamp::Timestamp;
+    use coordinode_storage::engine::transaction::Transaction;
     use coordinode_storage::error::StorageError;
 
     let dir = TempDir::new().expect("tempdir");
@@ -1728,6 +1732,7 @@ fn a_rebuilt_table_keeps_refusing_a_transaction_older_than_it() {
     let old = db.begin_transaction().expect("begin");
     db.execute_in_transaction(old, "MATCH (t:Trade) RETURN t.id AS id", None)
         .expect("the old transaction reads the table");
+    let before = db.engine().snapshot();
     run("DROP TABLE Trade").expect("drop");
     run("CREATE TABLE Trade (id BIGINT PRIMARY KEY, qty INT) STORAGE COLUMNAR")
         .expect("create again");
@@ -1753,10 +1758,23 @@ fn a_rebuilt_table_keeps_refusing_a_transaction_older_than_it() {
     assert!(
         matches!(
             stale.storage_cause(),
-            Some(StorageError::TableCreatedSinceRead { table }) if table == "Trade"
+            Some(StorageError::TableTreeMissing { table }) if table == "Trade"
         ),
         "{stale:?}"
     );
+    let (_, label) = tree
+        .rsplit_once('@')
+        .expect("the tree names its declaration");
+    let label = LabelId::new(label.parse().expect("a number")).expect("a label id");
+    let mut stale = Transaction::new(engine, None, Timestamp::from_raw(before), Some(before));
+    let refused = stale
+        .put_table_row(("Trade", label), b"k".to_vec(), b"v".to_vec())
+        .expect_err("the table was created after the view");
+    assert!(
+        matches!(&refused, StorageError::TableCreatedSinceRead { table } if table == "Trade"),
+        "{refused:?}"
+    );
+    drop(stale);
     assert_eq!(
         engine.columnar_scan(&tree, u64::MAX).expect("scan").len(),
         1,
@@ -1917,7 +1935,10 @@ fn a_loss_of_vectors_is_judged_by_whole_records_and_keeps_the_survivors() {
     let names = || -> std::collections::BTreeSet<std::path::PathBuf> {
         std::fs::read_dir(&tables)
             .expect("tables")
-            .map(|entry| entry.expect("entry").path())
+            .map(|entry| entry.expect("entry"))
+            // An empty file is made ahead for a table to come.
+            .filter(|entry| entry.metadata().expect("metadata").len() > 0)
+            .map(|entry| entry.path())
             .collect()
     };
     let surviving = {

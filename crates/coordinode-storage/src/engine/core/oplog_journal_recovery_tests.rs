@@ -2879,7 +2879,12 @@ fn a_base_without_a_bound_excuses_no_tree_from_a_lost_segment() {
     drop(tree);
     rig.cut(deployment);
     lose_first_local_segment(&config);
+    let before = recovery_files(&config);
     assert_beginning_unproven(&config, 2, "under a base without a bound");
+    assert!(
+        recovery_files(&config) == before,
+        "a refused open changed the journals, the marker or the rebuilds owed"
+    );
 }
 
 /// What a compaction recorded reaches no further than what it dropped: a

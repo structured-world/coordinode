@@ -90,26 +90,38 @@ impl ColumnarReplay {
         }
     }
 
-    /// Read what each table of `set` says it holds of the journal.
+    /// Read what each table of `set` says it holds of the journal. The record
+    /// of one owed a rebuild tells nothing when it is damaged: like a table
+    /// cut short of its rows, it is left to the rebuild.
+    ///
+    /// # Errors
+    ///
+    /// A table's record cannot be read, or is damaged with no rebuild owed.
     fn read_tables(&mut self, set: &SetTrees) -> StorageResult<()> {
         let (Scope::Namespace(namespace), Some(registry)) = (set.scope(), set.columnar()) else {
             return Ok(());
         };
-        for table_id in registry.table_ids() {
-            if let Some(tree) = registry.get(&table_id) {
-                let held = TreeCoverage::read(&tree, Domain::Journal)?;
-                self.covered.insert((namespace, table_id), held);
-            }
-        }
         // A repair that lost nothing but a tail the journal gives back is
         // followed by no rebuild: the table must hold what it did.
-        let repairs = set.table_repairs().lock();
         self.rebuilding.extend(
-            repairs
+            set.table_repairs()
+                .lock()
                 .iter()
                 .filter(|repair| repair.is_lossy())
                 .map(|repair| (namespace, repair.table.clone())),
         );
+        for table_id in registry.table_ids() {
+            if let Some(tree) = registry.get(&table_id) {
+                let table = (namespace, table_id);
+                use crate::engine::coverage::none_if_owed;
+
+                let owed = || Ok(self.rebuilding.contains(&table));
+                let read = TreeCoverage::read(&tree, Domain::Journal);
+                if let Some(held) = none_if_owed(read.map(Some), owed)? {
+                    self.covered.insert(table, held);
+                }
+            }
+        }
         Ok(())
     }
 

@@ -23,7 +23,7 @@ use super::{
     Deployment, PartitionRepair, Rows, StorageEngine, claim_checkpoint_dir, namespace_open,
 };
 use crate::engine::MAX_DERIVED_EFFECTS;
-use crate::engine::coverage::{self, Domain, Mark, Opening, TreeCoverage};
+use crate::engine::coverage::{self, Domain, Mark, Opening, TreeCoverage, none_if_owed};
 use crate::engine::open_sets::SetTrees;
 use crate::engine::partition::Partition;
 use crate::engine::scope::{NamespaceId, Scope, TreeId};
@@ -383,9 +383,10 @@ fn fold_table(
 }
 
 /// Add to `coverage`, which has every partition's tree, the records of the
-/// tables `listed` names.
+/// tables of `deployment` that `listed` names.
 #[cfg(feature = "columnar")]
 fn read_tables(
+    deployment: &Deployment,
     listed: &super::namespace_gates::JournalTargets,
     coverage: &mut RaftCoverage,
 ) -> StorageResult<()> {
@@ -396,8 +397,12 @@ fn read_tables(
             let Some(tree) = registry.get(&id) else {
                 continue;
             };
-            let held = TreeCoverage::read(&tree, Domain::Raft)?;
-            if !held.has_record() {
+            let held = none_if_owed(TreeCoverage::read(&tree, Domain::Raft), || {
+                deployment.owes_table(namespace, &id)
+            })?;
+            // One owed a rebuild stays unbound: the others say nothing of the
+            // rows it may lack.
+            if !held.has_record() && !deployment.owes_table(namespace, &id)? {
                 unbound.push((namespace, id.clone()));
             }
             coverage
@@ -545,12 +550,12 @@ impl RaftCoverage {
             .unwrap_or(0)
     }
 
-    /// Whether one of `tables` stands at or below entry `purged`.
+    /// Whether one of `tables` stands at or below entry `purged`, or does not
+    /// tell where it stands.
     fn any_table_behind(&self, tables: &[(NamespaceId, String)], purged: u64) -> bool {
         tables.iter().any(|(namespace, id)| {
             let held = self.tables.get(namespace).and_then(|of| of.get(id));
-            held.and_then(TreeCoverage::base)
-                .is_some_and(|(next, _)| next <= purged)
+            held.is_some_and(|held| held.base().is_none_or(|(next, _)| next <= purged))
         })
     }
 }
@@ -642,15 +647,20 @@ impl Deployment {
                 Ok(None)
             };
             let mut ahead = None;
-            for (_, tree) in self.coordinator.trees() {
-                ahead = ahead.max(settle(&tree)?);
+            // One that cannot be read and is owed a rebuild stays as it is:
+            // the rebuild installs it anew and serves it then.
+            for (id, tree) in self.coordinator.trees() {
+                let holds_to =
+                    none_if_owed(settle(&tree), || Ok(self.owed_trees()?.contains(&id)))?;
+                ahead = ahead.max(holds_to);
             }
             #[cfg(feature = "columnar")]
             {
                 let mut settled = Ok(());
-                self.for_each_table(|_, _, tree| {
+                self.for_each_table(|namespace, id, tree| {
                     if settled.is_ok() {
-                        settled = settle(tree).map(|holds_to| ahead = ahead.max(holds_to));
+                        settled = none_if_owed(settle(tree), || self.owes_table(namespace, id))
+                            .map(|holds_to| ahead = ahead.max(holds_to));
                     }
                 });
                 settled?;
@@ -672,7 +682,8 @@ impl Deployment {
     ///
     /// # Errors
     ///
-    /// A tree read failure, or a malformed record.
+    /// A tree read failure, a malformed record, or a damaged one of a tree no
+    /// rebuild is owed.
     pub fn raft_coverage(&self) -> StorageResult<RaftCoverage> {
         // The deployment's trees are read before the namespaces are listed: a
         // set not listed takes its bound after that, so at or past theirs.
@@ -688,7 +699,9 @@ impl Deployment {
         };
         let mut unbound = Vec::new();
         for (id, tree) in system {
-            let held = TreeCoverage::read(tree, Domain::Raft)?;
+            let held = none_if_owed(TreeCoverage::read(tree, Domain::Raft), || {
+                Ok(self.owed_trees()?.contains(&id))
+            })?;
             if !held.has_record() && id.part != Partition::Raft {
                 unbound.push(id);
             }
@@ -702,7 +715,9 @@ impl Deployment {
             if !matches!(id.scope, Scope::Namespace(_)) {
                 continue;
             }
-            let held = TreeCoverage::read(tree, Domain::Raft)?;
+            let held = none_if_owed(TreeCoverage::read(tree, Domain::Raft), || {
+                Ok(self.owed_trees()?.contains(id))
+            })?;
             if !held.has_record() && id.part != Partition::Raft {
                 unbound.push(*id);
             }
@@ -714,7 +729,7 @@ impl Deployment {
             self.place_unbound(&mut coverage, unbound)?;
         }
         #[cfg(feature = "columnar")]
-        read_tables(&listed, &mut coverage)?;
+        read_tables(self, &listed, &mut coverage)?;
         Ok(coverage)
     }
 
@@ -781,6 +796,17 @@ impl Deployment {
                 .map(|repair| repair.tree),
         );
         Ok(owed)
+    }
+
+    /// Whether the table whose tree is `id` in `namespace` may lack rows: it is
+    /// owed a rebuild, or the store's open repaired it with a loss.
+    #[cfg(feature = "columnar")]
+    fn owes_table(&self, namespace: NamespaceId, id: &str) -> StorageResult<bool> {
+        let mut owed = super::read_rebuild_intents(&self.data_dir)?.tables;
+        owed.extend(self.lossy_tables());
+        Ok(owed
+            .iter()
+            .any(|(of, table)| *of == namespace && table == id))
     }
 
     /// Whether every tree of `coverage` standing at or below entry `purged` is

@@ -13,6 +13,7 @@ use std::path::Path;
 use lsm_tree::AnyIngestion;
 
 use super::{KeyRange, RebuildTarget, StorageEngine, write_rebuild_intent};
+use crate::engine::footprint::MaintenanceScope;
 use crate::engine::partition::Partition;
 use crate::engine::rebuild::{Rebuild, RebuildExtent, RebuildRefusal, names_damage};
 use crate::engine::revision;
@@ -82,7 +83,13 @@ impl<'t> ContentWriter<'t> {
         let revision = revision.unwrap_or(revision::UNKNOWN);
         let stored = revision::stored(self.partition, key, value, revision);
         match &mut self.replacing {
-            Some(content) => content.write(key, stored.as_ref())?,
+            Some(content) => {
+                // Beside the old tree the new files take only what admitted
+                // writes leave. For the write alone: what else runs while the
+                // rows are given commits as usual.
+                let _maintenance = MaintenanceScope::enter();
+                content.write(key, stored.as_ref())?;
+            }
             None => self.engine.put_stored(self.partition, key, &stored)?,
         }
         self.written += 1;
@@ -98,8 +105,9 @@ impl StorageEngine {
     /// kept is removed or written again. A `damaged` one, holding files that
     /// do not read, is replaced in one step by the rows given, written beside
     /// it first: until that step it stands as it was, and a refusal or a
-    /// failure before it changes nothing. So is one owed a rebuild by the time
-    /// the repair has it, whatever the caller knew.
+    /// failure before it changes nothing. From the start of that step the
+    /// rebuild is owed until it is done, whatever stops it. So is one owed a
+    /// rebuild by the time the repair has it, whatever the caller knew.
     ///
     /// `lost` is where the caller knows the loss to lie. `give` asks the
     /// writer for it ([`ContentWriter::ranges`]), which answers for the repair
@@ -142,10 +150,14 @@ impl StorageEngine {
         let held = HeldFiles::of(tree);
 
         let given = (|| {
+            let beside = || {
+                let _maintenance = MaintenanceScope::enter();
+                tree.replacing_ingestion()
+            };
             let mut writer = ContentWriter {
                 engine: self,
                 partition,
-                replacing: damaged.then(|| tree.replacing_ingestion()).transpose()?,
+                replacing: damaged.then(beside).transpose()?,
                 lost,
                 written: 0,
             };
@@ -169,7 +181,10 @@ impl StorageEngine {
         }
         if let Some(content) = content {
             write_rebuild_intent(&self.data_dir, RebuildTarget::Tree(id))?;
-            content.finish()?;
+            {
+                let _maintenance = MaintenanceScope::enter();
+                content.finish()?;
+            }
             self.partition_tree_replaced(partition, tree)?;
         }
         {

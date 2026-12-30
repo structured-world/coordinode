@@ -117,6 +117,26 @@ pub(crate) const MARKER_LEN: usize = 16;
 /// replacement left. Beside the Raft base, outside its markers' range.
 const REPLACED_KEY: [u8; 4] = [0x00, b'c', b'r', b'f'];
 
+/// `read`, a record of a tree's own. A damaged one is no record when the tree
+/// is `owed` a rebuild, which does not trust it; any other tree's is an
+/// error, for nothing would make the tree whole again.
+///
+/// # Errors
+///
+/// The error of `read`, or `owed` cannot be told.
+pub(crate) fn none_if_owed<T: Default>(
+    read: StorageResult<T>,
+    owed: impl FnOnce() -> StorageResult<bool>,
+) -> StorageResult<T> {
+    match read {
+        Err(e) if e.is_data_damage() && owed()? => {
+            tracing::warn!(error = %e, "a record of a tree owed a rebuild is damaged");
+            Ok(T::default())
+        }
+        read => read,
+    }
+}
+
 /// Record that `tree`'s content was just replaced and that its floor stands
 /// where the replacement put it. Written under the replacement's rebuild
 /// intent and before the base that ends it, so it is on disk by the time the

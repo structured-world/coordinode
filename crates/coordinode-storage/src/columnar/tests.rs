@@ -639,7 +639,7 @@ fn a_replacement_stands_beside_the_table_it_replaces() {
     let replace = |tree: &str, declared: LabelId, stamp: u64| {
         reg.create_undecided(
             tree,
-            Some(("t", old)),
+            Some((first.as_str(), old)),
             || Ok(Some(declared)),
             || stamp,
             |_| Ok(()),
@@ -658,7 +658,12 @@ fn a_replacement_stands_beside_the_table_it_replaces() {
         replace(&third, old, 3),
         Err(StorageError::Conflict)
     ));
-    let left = |reg: &ColumnarTableRegistry, declared| reg.left_over(|_| Ok(declared)).unwrap();
+    // In no order of their own.
+    let left = |reg: &ColumnarTableRegistry, declared| {
+        let mut left = reg.left_over(|_| Ok(declared)).unwrap();
+        left.sort();
+        left
+    };
     assert_eq!(left(&reg, Declared::Table(winner)), [(first.clone(), 1)]);
     assert_eq!(left(&reg, Declared::NoTable), [(first.clone(), 1)]);
     assert!(
