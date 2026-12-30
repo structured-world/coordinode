@@ -146,7 +146,8 @@ fn multi_endpoint_opens_data_pinned_to_first() {
 }
 
 /// Three-endpoint config with explicit tier diversity (cache + hot + cold).
-/// All three open; data_dir reports the first endpoint.
+/// All three open; data_dir reports the first endpoint that keeps its data,
+/// not the cache listed before it.
 #[test]
 fn three_endpoint_opens_with_mixed_tiers() {
     let cache = TempDir::new().expect("cache tempdir");
@@ -181,7 +182,7 @@ fn three_endpoint_opens_with_mixed_tiers() {
     engine
         .put(Partition::Node, b"k", b"v")
         .expect("write succeeds");
-    assert_eq!(engine.data_dir(), cache.path(), "first endpoint is cache");
+    assert_eq!(engine.data_dir(), hot.path(), "the first durable endpoint");
 }
 
 /// `with_endpoints` validation triggers at config-construction time,

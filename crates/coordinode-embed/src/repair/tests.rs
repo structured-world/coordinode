@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use coordinode_core::schema::label_id::{BindingState, LabelBinding, LabelId};
 use coordinode_core::txn::proposal::{Mutation, PartitionId};
 use coordinode_core::txn::timestamp::TimestampOracle;
 use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
@@ -1138,8 +1139,9 @@ fn database_open_refuses_a_table_rebuild_it_cannot_finish() {
 }
 
 /// A store with no checkpoint whose table `Trade`, declared by a statement,
-/// holds the rows 1 to 3 on disk, beside a table `Other` with row 9.
-fn with_a_declared_table() -> TempDir {
+/// holds the rows 1 to 3 on disk, beside a table `Other` with row 9. With it,
+/// the name of the tree of `Trade`, which tells the declaration it is of.
+fn with_a_declared_table() -> (TempDir, String) {
     let dir = TempDir::new().expect("tempdir");
     let mut db = crate::Database::open(dir.path()).expect("create");
     for statement in [
@@ -1151,7 +1153,9 @@ fn with_a_declared_table() -> TempDir {
         db.execute_cypher(statement).expect(statement);
     }
     db.engine().persist().expect("persist");
-    dir
+    let tree = db.engine().table_tree_id("Trade").expect("the catalog");
+    drop(db);
+    (dir, tree)
 }
 
 /// The rows of `table`, by id.
@@ -1178,8 +1182,8 @@ fn declared_rows(db: &mut crate::Database, table: &str) -> Vec<(i64, i64)> {
 /// table beside it keeps its rows, and the next open owes nothing.
 #[test]
 fn database_open_rebuilds_a_declared_table_from_the_journal_alone() {
-    let dir = with_a_declared_table();
-    let trade = table_dir(dir.path(), "Trade");
+    let (dir, tree) = with_a_declared_table();
+    let trade = table_dir(dir.path(), &tree);
     let root = checkpoint_root(dir.path());
     assert!(corrupt_post_checkpoint_tables(&trade.join("tables"), &root) > 0);
     lose_manifest(&trade);
@@ -1204,7 +1208,7 @@ fn database_open_rebuilds_a_declared_table_from_the_journal_alone() {
 /// rows, and each open is refused with the rebuild still owed.
 #[test]
 fn database_open_refuses_a_declared_table_behind_a_purged_journal() {
-    let dir = with_a_declared_table();
+    let (dir, trade) = with_a_declared_table();
     {
         // The close finished the segment that holds the rows.
         let db = crate::Database::open(dir.path()).expect("open");
@@ -1216,7 +1220,7 @@ fn database_open_refuses_a_declared_table_behind_a_purged_journal() {
     }
     let namespace = coordinode_storage::engine::scope::STORE_NAMESPACE;
     let intents = dir.path().join("rebuild");
-    let intent = intents.join(format!("table.{}.Trade", namespace.dir_name()));
+    let intent = intents.join(format!("table.{}.{trade}", namespace.dir_name()));
     std::fs::create_dir_all(&intents).expect("intent dir");
     std::fs::write(&intent, b"").expect("intent");
 
@@ -1427,10 +1431,10 @@ fn a_table_rebuild_from_a_damaged_checkpoint_copy_is_refused() {
     assert!(!report.is_clean(), "{report:?}");
 }
 
-/// A table the checkpoint holds no copy of is not rebuilt as an empty table:
-/// a table created after the checkpoint and one whose section went missing
-/// cannot be told apart, so the rebuild refuses and changes nothing, and the
-/// loss stays reported.
+/// A table the checkpoint holds no copy of is not rebuilt as an empty table.
+/// No declaration tells when this one was made, so one created after the
+/// checkpoint and one whose section went missing look the same: the rebuild
+/// refuses and changes nothing, and the loss stays reported.
 #[test]
 fn a_table_missing_from_the_checkpoint_is_refused() {
     let dir = TempDir::new().expect("tempdir");
@@ -1466,7 +1470,7 @@ fn a_table_missing_from_the_checkpoint_is_refused() {
         report.refused_tables,
         vec![(
             (engine.namespace(), "late".to_string()),
-            RebuildRefusal::MissingFromCheckpoint
+            RebuildRefusal::TableUndeclared
         )],
         "{report:?}"
     );
@@ -1495,6 +1499,11 @@ fn a_table_rebuild_across_a_catalog_change_is_refused() {
             .expect("open_embedded")
     };
     let pointer = encode_label_current_revision_key("trades");
+    let bound = LabelBinding {
+        id: LabelId::new(1).expect("an identity"),
+        revision: 0,
+        state: BindingState::Implicit,
+    };
     {
         let engine = open();
         put(
@@ -1502,7 +1511,7 @@ fn a_table_rebuild_across_a_catalog_change_is_refused() {
             oracle.next().as_raw(),
             PartitionId::Schema,
             &pointer,
-            &1u64.to_be_bytes(),
+            &bound.encode(),
         );
         for i in 0..20u32 {
             engine
@@ -1515,15 +1524,19 @@ fn a_table_rebuild_across_a_catalog_change_is_refused() {
                 .expect("columnar insert");
         }
         create_checkpoint(&engine, &root).expect("checkpoint");
-        // The table is dropped and created again under its name.
+        // The table is dropped, its catalog entry with it, and rows are
+        // written under its name again. No entry is bound for them: one that
+        // says the name is no table's would make the tree a left-over.
         engine.drop_columnar_table("trades").expect("drop");
-        put(
-            &engine,
-            oracle.next().as_raw(),
-            PartitionId::Schema,
-            &pointer,
-            &2u64.to_be_bytes(),
-        );
+        engine
+            .commit_journaled(
+                &coordinode_storage::engine::scope::store_unit([Mutation::Delete {
+                    partition: PartitionId::Schema,
+                    key: pointer.clone(),
+                }]),
+                oracle.next().as_raw(),
+            )
+            .expect("drop the catalog entry");
         for i in 0..40u32 {
             engine
                 .columnar_insert(

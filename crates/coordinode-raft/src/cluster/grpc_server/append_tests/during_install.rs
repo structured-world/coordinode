@@ -11,8 +11,8 @@ use coordinode_test_fixtures::{TestPki, alloc_port, member_engine, member_engine
 use openraft::storage::RaftStateMachine as _;
 
 use super::*;
-use crate::cluster::Enrollment;
 use crate::cluster::grpc_server::{SnapshotIntake, reserve_entries};
+use crate::cluster::{ElectionTiming, Enrollment, NodeOptions};
 use crate::limited_store::{give_room_back, limited_config, take_all_room};
 use crate::proto::replication::raft_service_server::RaftServiceServer;
 use crate::snapshot::{BEFORE_NAMESPACE, InstallWait, Receiving, SnapshotData};
@@ -532,12 +532,19 @@ async fn an_install_does_not_wait_for_a_write_applied_after_it() {
     config.oplog_segment_max_entries = u32::MAX;
     let engine = Arc::new(StorageEngine::open(&config).unwrap());
     let (pki, port) = (TestPki::new(), alloc_port());
-    let node = RaftNode::open_cluster(
+    // Nobody stands here, and the leader has to keep its lease however slow
+    // the host is: past the rack's 600 ms it takes no write.
+    let options = NodeOptions {
+        timing: ElectionTiming::default().at_least(HANGS, 2 * HANGS),
+        connections: Some(pki.connections(1)),
+        ..NodeOptions::default()
+    };
+    let node = RaftNode::open_cluster_with_options(
         1,
         Arc::clone(&engine),
         format!("127.0.0.1:{port}").parse().unwrap(),
         format!("http://127.0.0.1:{port}"),
-        pki.connections(1),
+        options,
     )
     .await
     .unwrap();

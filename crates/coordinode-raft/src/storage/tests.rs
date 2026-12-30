@@ -6705,11 +6705,12 @@ async fn a_system_tree_behind_the_purge_keeps_its_bound() {
 }
 
 /// A tree under a rebuild has no bound until the rebuild ends, so it is not
-/// among those below the purge point. While it is owed, the closed trees
-/// beside it do not raise the position, here or after a restart; the rebuild
-/// done, they do. Bug prevented: the missing bound passed for a whole tree.
+/// among those below the purge point and does not hold the member back from
+/// it: below the purge the member could not start, and no leader could send it
+/// the snapshot that ends the rebuild. What the tree lacks is told by the
+/// rebuild, which stays owed over a restart until it is done.
 #[tokio::test]
-async fn an_unfinished_rebuild_keeps_the_position_below_the_purge() {
+async fn an_unfinished_rebuild_stays_owed_past_the_purge() {
     let in_namespace = |_: &StorageEngine, tree: TreeId| matches!(tree.scope, Scope::Namespace(_));
     let (_dir, config, engine) = purged_past_some_trees(in_namespace);
     drop(
@@ -6720,13 +6721,15 @@ async fn an_unfinished_rebuild_keeps_the_position_below_the_purge() {
     let node = engine.tree_id(Partition::Node);
     let base = engine.raft_coverage().expect("coverage").base_of(node);
     assert_eq!(base, None, "the tree under the rebuild has no bound");
-    let bound = Some(log_id(BEHIND.0, BEHIND.1));
-    assert_eq!(resumed_after(&engine).await, bound);
+    let purge = Some(log_id(PURGED.0, PURGED.1));
+    assert_eq!(resumed_after(&engine).await, purge);
+    assert!(engine.owes_a_rebuild().expect("owed"));
     drop(engine);
 
     let engine = Arc::new(StorageEngine::open(&config).expect("reopen"));
     assert_eq!(engine.pending_rebuilds().expect("owed"), [node]);
-    assert_eq!(resumed_after(&engine).await, bound, "after a restart");
+    assert_eq!(resumed_after(&engine).await, purge, "after a restart");
+    assert!(engine.owes_a_rebuild().expect("owed"), "after a restart");
 
     let repair = engine
         .begin_partition_rebuild(Partition::Node, &Vec::new())
@@ -6737,6 +6740,7 @@ async fn an_unfinished_rebuild_keeps_the_position_below_the_purge() {
         .finish_raft_rebuild(repair, PURGED.1 + 1, &encoded)
         .expect("finish");
     assert_eq!(resumed_after(&engine).await, Some(through), "rebuilt");
+    assert!(!engine.owes_a_rebuild().expect("owed"), "rebuilt");
 }
 
 /// A tree the open repaired without some of its rows holds less than the
