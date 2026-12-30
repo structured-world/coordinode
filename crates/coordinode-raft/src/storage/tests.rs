@@ -1710,8 +1710,8 @@ async fn until_it_waits<T: core::fmt::Debug>(
 }
 
 /// Drive `install`, which waits for room, to its end. Room coming back has it
-/// begin again within a bound, which `begins` counts past `tried`; how long
-/// the install then takes is the disk's.
+/// begin again soon, which `begins` counts past `tried`; the install then
+/// writes a whole snapshot, and its bound only tells a hang from a slow disk.
 async fn until_installed(
     tried: u32,
     begins: &mut tokio::sync::watch::Receiver<u32>,
@@ -1728,7 +1728,9 @@ async fn until_installed(
     });
     let installed = match again.await.expect("room coming back ends the wait") {
         Some(installed) => installed,
-        None => install.await,
+        None => tokio::time::timeout(Duration::from_secs(120), install)
+            .await
+            .expect("the install begun again ends"),
     };
     installed.expect("the snapshot installs");
 }
