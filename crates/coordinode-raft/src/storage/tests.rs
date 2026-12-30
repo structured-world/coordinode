@@ -3810,6 +3810,108 @@ async fn a_recorded_loss_survives_the_loss_of_the_raft_tree() {
     );
 }
 
+/// The Raft tree and the first segment of the member-local journal are gone,
+/// and what is left of the journal names a vote. That vote ends a history
+/// whose beginning is unknown, so without the second copy the member is
+/// refused, on every open; with it the member opens on the vote it gave, and
+/// the next open finds nothing lost. No checkpoint is taken before that, not
+/// by the store before its log opens nor by a holder of it after the refusal:
+/// the copy records that its trees hold every local record, and would open
+/// with that vote as if nothing had been lost.
+#[tokio::test]
+async fn a_vote_left_of_a_lost_history_needs_the_second_copy() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let checkpoints = tempfile::tempdir().expect("tempdir");
+    let refused_checkpoint = |engine: &StorageEngine, when: &str| {
+        let target = checkpoints.path().join("refused");
+        let taken = engine.create_checkpoint(&target);
+        assert!(
+            matches!(taken, Err(StorageError::CutNotReady { .. })),
+            "{when}: {taken:?}"
+        );
+        assert!(!target.exists(), "{when}: no copy is left");
+    };
+    let checkpoint_with = |engine: &StorageEngine, vote: Vote, name: &str| {
+        let target = checkpoints.path().join(name);
+        engine.create_checkpoint(&target).expect(name);
+        let copy = StorageEngine::open_checkpoint(&target).expect("open the checkpoint");
+        let held: Option<Vote> = load_stored(&copy, Partition::Raft, KEY_VOTE).expect("read");
+        assert_eq!(held, Some(vote), "{name}");
+    };
+    let mut config = compacting_config(dir.path());
+    config.local_journal_compact_entries = 1_000;
+    config.oplog_segment_max_entries = 1;
+    let last = Vote::new(4, 1);
+    {
+        let engine = Arc::new(StorageEngine::open(&config).expect("open"));
+        let mut log = LogStore::open(Arc::clone(&engine)).expect("open log");
+        for term in 1..=4 {
+            log.save_vote(&Vote::new(term, 1)).await.expect("vote");
+        }
+    }
+    std::fs::remove_dir_all(raft_tree(dir.path())).expect("lose the tree");
+    let first = walk_files(&dir.path().join("local-journal"))
+        .into_iter()
+        .min()
+        .expect("a segment");
+    std::fs::remove_file(first).expect("lose the first segment");
+    let copy: Vec<_> = copy_slots(dir.path())
+        .into_iter()
+        .map(|slot| (std::fs::read(&slot).expect("read a slot"), slot))
+        .collect();
+    lose_the_copy(dir.path());
+    for open in 0..2 {
+        let engine = Arc::new(StorageEngine::open(&config).expect("reopen"));
+        assert!(
+            engine
+                .get(Partition::Raft, KEY_VOTE)
+                .expect("read")
+                .is_some(),
+            "open {open}: a vote is left"
+        );
+        refused_checkpoint(&engine, "before the log opens");
+        let err = LogStore::open(Arc::clone(&engine))
+            .err()
+            .expect("a vote left of a lost history proves nothing");
+        assert!(PromiseUnqualified::of(&err).is_some(), "typed: {err}");
+        assert!(!copy_exists(dir.path()), "open {open}: no copy was made");
+        refused_checkpoint(&engine, "after the refusal");
+    }
+    for (bytes, slot) in copy {
+        std::fs::write(slot, bytes).expect("the copy back");
+    }
+    {
+        let engine = Arc::new(StorageEngine::open(&config).expect("reopen"));
+        assert!(engine.member_records_lost());
+        let mut log = LogStore::open(Arc::clone(&engine)).expect("open on the copy");
+        assert_eq!(log.read_vote().await.expect("vote"), Some(last));
+        assert!(!engine.member_records_lost(), "settled");
+        checkpoint_with(&engine, last, "settled");
+    }
+    let engine = Arc::new(StorageEngine::open(&config).expect("reopen"));
+    assert!(!engine.member_records_lost(), "nothing is lost any more");
+    checkpoint_with(&engine, last, "reopened");
+    let mut log = LogStore::open(engine).expect("reopen log");
+    assert_eq!(log.read_vote().await.expect("vote"), Some(last));
+}
+
+/// Every file under `dir`.
+fn walk_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("list") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
 /// The second copy's payload for a member that holds `vote` and has neither
 /// purged its log nor lost committed entries.
 fn promises_of(vote: Option<Vote>) -> Vec<u8> {

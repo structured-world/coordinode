@@ -363,6 +363,11 @@ impl Bindings {
         self.installed.get(&generation).copied()
     }
 
+    /// Every generation with a published installation, ascending.
+    pub(crate) fn generations(&self) -> impl Iterator<Item = u64> + '_ {
+        self.generations.iter().copied()
+    }
+
     /// The replacement being prepared for `generation`.
     #[inline]
     pub(crate) fn staging(&self, generation: u64) -> Option<u64> {

@@ -1191,8 +1191,41 @@ impl IndexRegistry {
         let Some((def, version)) = stored else {
             return Ok(());
         };
+        self.admit_published(&indexes, core::iter::once(&def));
         indexes.insert(self.registered(def, Some(version)));
         Ok(())
+    }
+
+    /// Have the maintenance admit the check of each of `defs` that serves
+    /// from now on, `before` not having served from its generation, and whose
+    /// copy was marked unfit here while it was being built: no check of it
+    /// could run then.
+    fn admit_published<'d>(
+        &self,
+        before: &Catalog,
+        defs: impl Iterator<Item = &'d IndexDefinition>,
+    ) {
+        if !self.any_suspect.load(Ordering::Acquire) {
+            return;
+        }
+        let serves = |d: &IndexDefinition| {
+            d.index_type == IndexType::BTree && d.state == coordinode_modality::IndexState::Ready
+        };
+        let mut view = self.integrity.lock();
+        for def in defs {
+            if serves(def)
+                && view.local.contains_key(&def.generation)
+                && !before
+                    .by_id
+                    .get(&def.id)
+                    .is_some_and(|r| r.def.generation == def.generation && serves(&r.def))
+            {
+                view.overflowed = true;
+            }
+        }
+        if view.overflowed {
+            self.reported.notify_all();
+        }
     }
 
     /// Have the writers of index `id` take its stored definition instead of
@@ -1205,8 +1238,9 @@ impl IndexRegistry {
     }
 
     fn insert(&self, def: IndexDefinition, version: Option<u64>) {
-        let registered = self.registered(def, version);
-        self.indexes.write().insert(registered);
+        let mut indexes = self.indexes.write();
+        self.admit_published(&indexes, core::iter::once(&def));
+        indexes.insert(self.registered(def, version));
     }
 
     /// `def` as registered, armed when its generation's copy is.
@@ -1262,6 +1296,7 @@ impl IndexRegistry {
         }
         let mut indexes = self.indexes.write();
         loaded.folding = indexes.folding;
+        self.admit_published(&indexes, loaded.by_id.values().map(|r| &*r.def));
         *indexes = loaded;
         Ok(())
     }

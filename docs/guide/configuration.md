@@ -1611,6 +1611,7 @@ copies are written and synced before the vote is answered.
 | What was lost | What the member does at start |
 |---------------|-------------------------------|
 | One copy (a lost log store, a lost or damaged `consensus-vote.N`) | Opens normally from the other copy and writes the lost one again before it takes part |
+| The consensus log store together with the start of the member's own journal (`local-journal`) | Opens from the second copy. The journal also held which index copies this member had found damaged, so each index copy is checked against the records before it is used again; until then lookups through it read the records, which is slower and answers the same |
 | Every copy | Does not start. The process exits naming the cause: `this member's vote cannot be proved (...); it takes no part in its group until it is replaced under a new identity through the group's membership`. Its data stays in its directory: nothing is erased, and nothing after the refusal writes there |
 | Every copy, on the only voter of its group | Does not start either: a group whose only voter forgot its vote is not started again under the same identity |
 

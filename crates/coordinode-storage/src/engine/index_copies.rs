@@ -20,7 +20,9 @@ use crate::error::StorageResult;
 
 /// Set while a transfer replaces the index partition, until the receiver
 /// has taken its inventory. Node-local (under `meta:`): a crash in between
-/// leaves it, and the next open takes every copy as unknown.
+/// leaves it, and the next open takes every copy as unknown. An open that
+/// finds this member's own records lost sets it too, in every namespace:
+/// what they said of the copies is unknown the same way.
 pub const INDEX_TRANSFER_KEY: &[u8] = b"meta:idxtransfer";
 
 /// The first byte of an [`INDEX_TRANSFER_KEY`] record that keeps the

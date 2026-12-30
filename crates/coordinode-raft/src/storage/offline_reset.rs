@@ -189,7 +189,13 @@ pub fn survey(engine: &StorageEngine) -> Result<Survey, io::Error> {
             .map(|m| m.membership().voter_ids().collect())
             .unwrap_or_default(),
         membership_at: membership.as_ref().and_then(|m| *m.log_id()),
-        vote: load_stored(engine, Partition::Raft, KEY_VOTE)?,
+        // A vote left of a history whose beginning is lost may not be the
+        // last one given: it names no term to go on from.
+        vote: if engine.member_records_lost() {
+            None
+        } else {
+            load_stored(engine, Partition::Raft, KEY_VOTE)?
+        },
         committed: raft(KEY_COMMITTED)?,
         purged: raft(KEY_PURGED)?,
         catch_up: raft(KEY_CATCH_UP)?,

@@ -15,7 +15,7 @@ use coordinode_modality::{CopyQualification, IndexStore as _, LocalCopy, LocalIn
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::index_copies::IndexCopyQualifier;
 use coordinode_storage::error::{StorageError, StorageResult};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 use super::definition::{GenerationId, IndexDefinition, IndexState, IndexType};
@@ -213,12 +213,18 @@ pub fn import_proves(proof: &[u8], def: &IndexDefinition) -> bool {
         .is_ok_and(|p| p.layout == def.layout && p.maintenance == def.maintenance)
 }
 
-/// A transfer replaced `engine`'s index copies, carrying `inventory`
-/// (`None`: none, or one this build cannot read): keep the proof of every
-/// copy it qualifies under the interpretation installed here, rebound to
-/// this member's installation, and mark every other built copy unfit, in
-/// one flush that also clears the transfer record. A generation still being
-/// built is left to its build.
+/// A transfer replaced `engine`'s index copies, carrying `inventory`: keep
+/// the proof of every copy it qualifies under the interpretation installed
+/// here, rebound to this member's installation, and mark every other built
+/// copy unfit, in one flush that also clears the transfer record. A
+/// generation still being built is left to its build.
+///
+/// With no inventory, or one this build cannot read, nothing is known of any
+/// copy here, so every installed generation is marked, whatever the catalog
+/// says of it now: one being built may be published by entries this member
+/// has yet to apply, and one that left the catalog still answers a reader of
+/// an older snapshot. The label lookup is not marked: no finding or guard is
+/// ever kept of it.
 ///
 /// # Errors
 ///
@@ -227,29 +233,39 @@ pub(crate) fn take_inventory(
     engine: &StorageEngine,
     inventory: Option<&[u8]>,
 ) -> StorageResult<()> {
-    let sent: FxHashMap<u64, CopyState> = match inventory {
-        Some(bytes) => match rmp_serde::from_slice::<Vec<Entry>>(bytes) {
-            Ok(entries) => entries
-                .into_iter()
-                .map(|e| (e.generation, e.state))
-                .collect(),
+    let sent: Option<FxHashMap<u64, CopyState>> =
+        inventory.and_then(|bytes| match rmp_serde::from_slice::<Vec<Entry>>(bytes) {
+            Ok(entries) => Some(
+                entries
+                    .into_iter()
+                    .map(|e| (e.generation, e.state))
+                    .collect(),
+            ),
             Err(e) => {
                 tracing::warn!(error = %e, "an index inventory this build cannot read; \
                     every copy it came with is checked here");
-                FxHashMap::default()
+                None
             }
-        },
-        None => FxHashMap::default(),
-    };
+        });
     let store = LocalIndexStore::new(engine);
     let mut qualified = Vec::new();
     let mut unfit: Vec<LocalCopy> = Vec::new();
-    for def in btree_generations(engine)? {
+    // Generations not left for the pass over the installed ones below.
+    let mut decided: FxHashSet<GenerationId> = FxHashSet::default();
+    for def in super::ops::list_index_definitions(engine)? {
+        if def.index_type != IndexType::BTree {
+            decided.insert(def.generation);
+            continue;
+        }
         if def.state != IndexState::Ready {
             continue;
         }
+        decided.insert(def.generation);
         let copy = store.bind_local_copy(def.generation).map_err(storage)?;
-        match sent.get(&def.generation.as_raw()) {
+        match sent
+            .as_ref()
+            .and_then(|sent| sent.get(&def.generation.as_raw()))
+        {
             Some(CopyState::Qualified(proof)) if proof.interprets(&def) => qualified.push((
                 def.generation,
                 CopyQualification {
@@ -258,6 +274,13 @@ pub(crate) fn take_inventory(
                 },
             )),
             _ => unfit.push(copy),
+        }
+    }
+    if sent.is_none() {
+        for generation in engine.installed_generations() {
+            if !decided.contains(&generation) {
+                unfit.push(store.bind_local_copy(generation).map_err(storage)?);
+            }
         }
     }
     if !unfit.is_empty() {

@@ -174,6 +174,94 @@ async fn group_limited(
     (members, ports)
 }
 
+/// A member's copy of a unique index was proved when it was built, then lost
+/// an entry, and the record of that went with the Raft tree and the
+/// member-local journal. The old proof is not believed: after an open cut
+/// short before the consensus log started, and after a full one, the value is
+/// found and is not taken twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_proved_before_the_members_records_were_lost_is_not_believed() {
+    use coordinode_core::index::encoding::{encode_tuple, entry_value_prefix};
+    use coordinode_modality::{IndexStore as _, LocalIndexStore};
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let port = alloc_port();
+        let form = || Founding::Form { deployment: None };
+        let ordinary = ElectionPreference::Ordinary;
+        let member = open(1, dir.path(), port, form(), ordinary).await.unwrap();
+        for statement in [
+            "CREATE UNIQUE INDEX u_email ON :U(email)",
+            "CREATE (:U {email: 'a@x'})",
+        ] {
+            member
+                .database()
+                .write()
+                .execute_cypher(statement)
+                .expect(statement);
+        }
+        {
+            let engine = member.member().engine();
+            let store = LocalIndexStore::new(engine);
+            let id = store.resolve_name("u_email").unwrap().expect("the index");
+            let index = store.load_definition(id).unwrap().expect("its definition");
+            assert!(
+                store
+                    .list_qualified_here()
+                    .unwrap()
+                    .iter()
+                    .any(|(generation, _)| *generation == index.generation),
+                "the build proved the copy"
+            );
+            let tuple = encode_tuple(&[Value::String("a@x".into())]).unwrap();
+            let keys: Vec<Vec<u8>> = engine
+                .prefix_scan(
+                    Partition::Idx,
+                    &entry_value_prefix(index.generation, &tuple),
+                )
+                .unwrap()
+                .map(|guard| guard.into_inner().unwrap().0.to_vec())
+                .collect();
+            assert_eq!(keys.len(), 1, "the value's entry");
+            for key in keys {
+                engine.delete(Partition::Idx, &key).unwrap();
+            }
+        }
+        member.shutdown().await.unwrap();
+        std::fs::remove_dir_all(dir.path().join(store_tree(Partition::Raft).dir())).unwrap();
+        std::fs::remove_dir_all(dir.path().join("local-journal")).unwrap();
+
+        // The first open after the loss ends before the consensus log starts.
+        let cut = coordinode_storage::engine::core::StorageEngine::open(&storage(dir.path()));
+        assert!(cut.expect("open over the loss").member_records_lost());
+
+        let member = open(1, dir.path(), port, form(), ordinary).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !member.is_leader().await {
+            assert!(Instant::now() < deadline, "the sole voter leads");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let lookup = "MATCH (u:U {email: 'a@x'}) RETURN u.email AS email";
+        let rows = member
+            .database()
+            .write()
+            .execute_cypher(lookup)
+            .expect("lookup");
+        assert_eq!(rows.len(), 1, "the value is found");
+        let taken = member
+            .database()
+            .write()
+            .execute_cypher("CREATE (:U {email: 'a@x'})");
+        assert!(
+            matches!(&taken, Err(DatabaseError::UniqueViolation { index, .. }) if index == "u_email"),
+            "the value is held: {taken:?}"
+        );
+        assert_eq!(count(&member, "U"), 1);
+        member.shutdown().await.unwrap();
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
 /// Text of `len` bytes no codec shrinks, distinct per `seed`.
 fn incompressible_text(seed: u64, len: usize) -> String {
     use std::fmt::Write;

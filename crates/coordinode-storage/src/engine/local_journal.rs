@@ -13,21 +13,23 @@
 use core::ops::Range;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use coordinode_core::namespace::NamespaceId;
 use coordinode_core::txn::write_concern::Journal;
-use lsm_tree::AnyTree;
+use lsm_tree::{AbstractTree as _, AnyTree};
 
 use crate::engine::core::{LocalSync, LocalWrite};
 use crate::engine::coverage::{self, Coverage, Domain, TreeCoverage};
+use crate::engine::index_copies::INDEX_TRANSFER_KEY;
 use crate::engine::installation::Installations;
 use crate::engine::open_sets::SetTrees;
 use crate::engine::oplog_journal::{
     EmbeddedOplog, OplogJournalConfig, apply_oplog_ops_at, op_partition, sync_journal,
 };
 use crate::engine::partition::Partition;
+use crate::engine::revision;
 use crate::engine::scope::{Scope, TreeId};
 use crate::error::{StorageError, StorageResult};
 use crate::oplog::entry::{OplogEntry, OplogOp};
@@ -178,18 +180,73 @@ pub(crate) struct Proven {
     held_below: u64,
     /// One past the last index the journal or a tree records.
     next: u64,
+    /// [`lost_with_own_tree`], in a store bound to a group.
+    beginning_lost: bool,
+}
+
+/// Whether the beginning of the journal `found` is gone together with the
+/// member's own tree ([`RECORDING`]), the one record of what a purge dropped:
+/// that tree accounts for no entry before the first one left, although a
+/// member's first records are its own. With no entry left and none recorded
+/// by any tree, the member's tree must hold no record at all. An entry the
+/// journal's own files name as lost is no beginning: that loss stands.
+fn lost_with_own_tree(
+    targets: Targets<'_>,
+    found: &FoundLog,
+    covered: &HashMap<TreeId, TreeCoverage>,
+) -> StorageResult<bool> {
+    let Some(own) = covered.get(&RECORDING) else {
+        return Ok(false);
+    };
+    let lost_below = match found.entries().first() {
+        Some(first) if first.index == 0 => return Ok(false),
+        Some(first) => first.index,
+        None if found.end() > 0 => return Ok(false),
+        None => covered
+            .values()
+            .map(TreeCoverage::next_uncovered)
+            .fold(0, u64::max),
+    };
+    if own.has_record() || own.marked_indices().any(|index| index < lost_below) {
+        return Ok(false);
+    }
+    if lost_below > 0 {
+        return Ok(true);
+    }
+    let (tree, _) = targets.tree(RECORDING)?;
+    Ok(tree
+        .range(coverage::USER_KEYSPACE_START.., lsm_tree::SeqNo::MAX, None)
+        .next()
+        .is_none())
+}
+
+/// Whether what tree `id` may have lost with the beginning of the journal is
+/// made good without the lost entries: the consensus records by their second
+/// copy, the index marks of a namespace's Schema tree by checking every copy
+/// again ([`LocalJournal::exclude_index_copies`]). Any other tree is let
+/// through only while nothing says it ever took a local record.
+fn made_good(id: TreeId, covered: Option<&TreeCoverage>) -> bool {
+    id == RECORDING
+        || (id.part == Partition::Schema && matches!(id.scope, Scope::Namespace(_)))
+        || covered.is_none_or(|c| c.next_uncovered() == 0)
 }
 
 impl Proven {
     /// Prove by the coverage records of `targets` that they hold every entry
-    /// the journal `found` no longer does. Changes nothing.
+    /// the journal `found` no longer does, or, in a store `bound` says
+    /// belongs to a group, that what they lack was lost with the member's
+    /// own tree and is made good without it. Changes nothing.
     ///
     /// # Errors
     ///
     /// A tree lacks an index the journal no longer holds
-    /// ([`StorageError::CoverageUnprovable`]), or a coverage record cannot be
-    /// read.
-    pub(crate) fn by(targets: Targets<'_>, found: &FoundLog) -> StorageResult<Self> {
+    /// ([`StorageError::CoverageUnprovable`]), or a coverage record or the
+    /// binding cannot be read.
+    pub(crate) fn by(
+        targets: Targets<'_>,
+        found: &FoundLog,
+        bound: impl FnOnce() -> StorageResult<bool>,
+    ) -> StorageResult<Self> {
         let mut covered: HashMap<TreeId, TreeCoverage> = HashMap::new();
         for (id, tree) in targets.iter() {
             covered.insert(id, TreeCoverage::read(tree, Domain::Local)?);
@@ -199,15 +256,19 @@ impl Proven {
         // loss, which each tree must cover by its own record. The recording
         // tree always covers its own.
         let held_below = recorded_bound(covered.get(&RECORDING).and_then(TreeCoverage::base))?;
-        let purged = |id: TreeId, hole: &Range<u64>| {
-            id != RECORDING && hole.start == 0 && hole.end <= held_below
+        let beginning_lost = lost_with_own_tree(targets, found, &covered)? && bound()?;
+        let excused = |id: TreeId, hole: &Range<u64>| {
+            hole.start == 0
+                && ((id != RECORDING && hole.end <= held_below)
+                    || (beginning_lost && made_good(id, covered.get(&id))))
         };
         // No columnar table takes a member's own record.
-        let next = refuse_uncovered(found, &covered, 0, purged)?;
+        let next = refuse_uncovered(found, &covered, 0, excused)?;
         Ok(Self {
             covered,
             held_below,
             next,
+            beginning_lost,
         })
     }
 }
@@ -220,6 +281,9 @@ pub(crate) struct LocalJournal {
     /// The bound the recording tree's base carries ([`recorded_bound`]); read
     /// and changed under the fold lock only.
     held_below: AtomicU64,
+    /// Set by an open that found the journal's beginning lost with the
+    /// member's own tree, until a compaction records a bound again.
+    beginning_lost: AtomicBool,
     /// Entries appended since the last compaction.
     since_compaction: AtomicU64,
     /// Local entries between compactions: a compaction folds the base of
@@ -241,7 +305,9 @@ impl LocalJournal {
     /// Open the journal `found` was read from and replay into `targets` (the
     /// system set and every namespace's) every entry they do not cover. A
     /// history they do not prove whole is refused before a file of the
-    /// journal changes.
+    /// journal changes. `bound` is as for [`Proven::by`]; after an open that
+    /// needed it ([`Self::beginning_lost`]) the caller makes good what was
+    /// lost before anything reads the trees.
     ///
     /// # Errors
     ///
@@ -253,12 +319,14 @@ impl LocalJournal {
         cfg: &OplogJournalConfig,
         targets: Targets<'_>,
         footprints: crate::engine::footprint::Footprints,
+        bound: impl FnOnce() -> StorageResult<bool>,
     ) -> StorageResult<Self> {
         let Proven {
             covered,
             held_below,
             next,
-        } = Proven::by(targets, &found)?;
+            beginning_lost,
+        } = Proven::by(targets, &found, bound)?;
         let dir = found.dir().to_path_buf();
         // No durable ceiling: local records do not bound a read view.
         let (mut log, entries) = EmbeddedOplog::open_found(found, cfg, None, footprints)?;
@@ -302,9 +370,66 @@ impl LocalJournal {
             coverage,
             dir,
             held_below: AtomicU64::new(held_below),
+            beginning_lost: AtomicBool::new(beginning_lost),
             since_compaction: AtomicU64::new(0),
             compact_every: cfg.local_journal_compact_entries,
         })
+    }
+
+    /// Whether this member's own records were lost with the beginning of the
+    /// journal and no compaction has recorded a bound since: until one does,
+    /// every open finds the loss again and makes it good again.
+    pub(crate) fn beginning_lost(&self) -> bool {
+        self.beginning_lost.load(Ordering::Acquire)
+    }
+
+    /// Take every index copy of every namespace of `into` as unknown: the
+    /// lost beginning may have held a finding against one, or the guard of
+    /// one in use, that no tree has. The marker is the one a transfer of the
+    /// index partition leaves when its inventory is not known, so the index
+    /// layer checks each copy before using it. One synced entry covers every
+    /// namespace and follows the replay: an interruption leaves either all
+    /// of them marked or the loss to be found again, and no entry left of the
+    /// lost journal takes a mark back. A namespace the replay left with that
+    /// very marker takes no other, so a member refused at every start writes
+    /// it once; a marker that names an inventory is replaced.
+    ///
+    /// # Errors
+    ///
+    /// A marker cannot be read, the append or its sync fails, or a tree
+    /// refuses the record.
+    pub(crate) fn exclude_index_copies(
+        &self,
+        into: Targets<'_>,
+        seqno: impl Fn() -> u64,
+    ) -> StorageResult<()> {
+        let mut ops = Vec::new();
+        for set in into.sets {
+            let Scope::Namespace(id) = set.scope() else {
+                continue;
+            };
+            let schema =
+                set.get(Partition::Schema)
+                    .ok_or_else(|| StorageError::PartitionNotFound {
+                        name: TreeId::namespace(id, Partition::Schema).name(),
+                    })?;
+            let stored = schema.get(INDEX_TRANSFER_KEY, lsm_tree::SeqNo::MAX)?;
+            let marker = revision::user_bytes(Partition::Schema, INDEX_TRANSFER_KEY, stored)?;
+            if marker.is_some_and(|inventory| inventory.is_empty()) {
+                continue;
+            }
+            ops.push(OplogOp::Namespace { id: id.as_raw() });
+            ops.push(OplogOp::Insert {
+                partition: partition_wire_tag(Partition::Schema),
+                key: INDEX_TRANSFER_KEY.to_vec(),
+                value: Vec::new(),
+            });
+        }
+        if ops.is_empty() {
+            return Ok(());
+        }
+        self.commit_ops(into, ops, LocalSync::BeforeUse, &seqno, &seqno)?;
+        Ok(())
     }
 
     /// The journal itself: the flushes that must sync it first, and its
@@ -322,12 +447,21 @@ impl LocalJournal {
     ///
     /// # Errors
     ///
-    /// [`StorageError::CutNotReady`] when an entry has not applied in time.
+    /// [`StorageError::CutNotReady`] when an entry has not applied in time,
+    /// or while the beginning lost with the member's own tree is not made
+    /// good: the trees then lack entries below the index.
     pub(crate) fn at_cut<R>(
         &self,
         limit: core::time::Duration,
         cut: impl FnOnce(u64) -> R,
     ) -> StorageResult<R> {
+        if self.beginning_lost() {
+            return Err(StorageError::CutNotReady {
+                reason: "this member's own records were lost and its consensus log has not \
+                         restored them yet"
+                    .into(),
+            });
+        }
         let log = self
             .log
             .lock()
@@ -362,7 +496,18 @@ impl LocalJournal {
         seqno: impl FnOnce() -> u64,
         fold_seqno: impl Fn() -> u64,
     ) -> StorageResult<Compaction> {
-        let ops = entry_ops(namespace, writes)?;
+        self.commit_ops(into, entry_ops(namespace, writes)?, sync, seqno, fold_seqno)
+    }
+
+    /// [`Self::commit`] for the ops of one entry.
+    fn commit_ops(
+        &self,
+        into: Targets<'_>,
+        ops: Vec<OplogOp>,
+        sync: LocalSync,
+        seqno: impl FnOnce() -> u64,
+        fold_seqno: impl Fn() -> u64,
+    ) -> StorageResult<Compaction> {
         let bytes = ops.iter().map(op_bytes).sum();
         let level = match sync {
             LocalSync::BeforeUse => Journal::Journal,
@@ -424,7 +569,9 @@ impl LocalJournal {
 
     /// Fold the applied prefix, `next`, into the base of every one of `trees`
     /// that holds local records. `at` exceeds the seqno of every marker below
-    /// it. What the recording tree's base says of the purges stays as it is.
+    /// it. What the recording tree's base says of the purges stays as it is;
+    /// after a lost beginning that tree takes no base here, which would claim
+    /// the entries it lost, only the one of a compaction.
     fn fold<'t>(
         &self,
         trees: impl IntoIterator<Item = (TreeId, &'t AnyTree)>,
@@ -432,7 +579,11 @@ impl LocalJournal {
         folded: &mut coverage::FoldGuard<'_>,
         at: u64,
     ) {
+        let beginning_lost = self.beginning_lost();
         for (id, tree) in trees {
+            if beginning_lost && id == RECORDING {
+                continue;
+            }
             if self.holds_records(id) && self.coverage.based(id) < next {
                 self.write_base(id, tree, next, at);
             }
@@ -517,6 +668,7 @@ impl LocalJournal {
             self.held_below.store(next, Ordering::Relaxed);
             self.write_base(RECORDING, recording, next, fold_seqno());
             flush(recording)?;
+            self.beginning_lost.store(false, Ordering::Release);
             next
         };
         let mut log = self

@@ -484,6 +484,75 @@ fn a_receivers_own_proof_travels_with_its_next_transfer() {
     );
 }
 
+/// With nothing known of the copies here, one still being built and one the
+/// catalog no longer names are marked too: entries this member has yet to
+/// apply may publish the first, and a reader of an older snapshot may reach
+/// the second. An inventory that arrived leaves the first to its build.
+#[test]
+fn without_an_inventory_copies_outside_the_catalog_are_marked() {
+    let member = member();
+    let engine = &member.env.engine;
+    let store = LocalIndexStore::new(engine);
+    let building = admit(
+        &member.env,
+        IndexDescriptor::btree("user_name", "User", "email"),
+    );
+    store.bind_local_copy(building.generation).expect("bind");
+    let gone = GenerationId::from_raw(1_000_000);
+    store.bind_local_copy(gone).expect("bind");
+
+    take_inventory(engine, Some(&sealed_inventory(&member))).expect("take");
+    let (marked, _) = marked_and_proved(engine);
+    assert!(marked.is_empty(), "left to the build: {marked:?}");
+
+    take_inventory(engine, None).expect("take");
+    let (marked, proved) = marked_and_proved(engine);
+    let mut all = vec![
+        member.email.generation.as_raw(),
+        member.empty.generation.as_raw(),
+        building.generation.as_raw(),
+        gone.as_raw(),
+    ];
+    all.sort_unstable();
+    assert_eq!(marked, all);
+    assert!(proved.is_empty(), "{proved:?}");
+}
+
+/// A copy marked while it was being built is not checked then, so its
+/// publication asks for the check, once: a refresh of the catalog that
+/// publishes nothing asks for none.
+#[test]
+fn publishing_a_marked_copy_asks_for_its_check() {
+    let member = member();
+    let engine = &member.env.engine;
+    let building = admit(
+        &member.env,
+        IndexDescriptor::btree("user_name", "User", "email"),
+    );
+    LocalIndexStore::new(engine)
+        .bind_local_copy(building.generation)
+        .expect("bind");
+    take_inventory(engine, None).expect("take");
+    let follower = IndexRegistry::new();
+    follower.load_all(engine).expect("load");
+    assert!(follower.take_overflow(), "the marks read back at open");
+    follower.load_all(engine).expect("refresh");
+    assert!(!follower.take_overflow(), "still building");
+
+    let builds = member.env.service(1);
+    builds.submit(building.generation).expect("submit");
+    assert!(matches!(
+        builds.wait_here(building.generation),
+        Some(IndexBuildOutcome::Published { .. })
+    ));
+    builds.shutdown();
+    follower.load_all(engine).expect("the publication applied");
+    assert!(follower.is_suspect(building.generation));
+    assert!(follower.take_overflow(), "published: checked now");
+    follower.load_all(engine).expect("refresh");
+    assert!(!follower.take_overflow(), "asked for once");
+}
+
 /// An install interrupted before its inventory was taken leaves the
 /// transfer pending: the next open marks every copy, and a copy the
 /// receiver had a stale proof of is not taken as proved by it.

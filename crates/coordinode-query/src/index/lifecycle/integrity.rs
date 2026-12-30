@@ -398,6 +398,11 @@ impl IndexBuildService {
                 // to check.
                 continue;
             };
+            if !registry.look_at(index, |d| d.is_some_and(|d| d.state == IndexState::Ready)) {
+                // Still being built: nothing reads it, and its publication
+                // admits the check.
+                continue;
+            }
             match self.record(index, generation, &mut []) {
                 Ok(ReportFate::Recorded) => {
                     if let Err(e) = self.submit_check(generation) {

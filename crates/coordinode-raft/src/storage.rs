@@ -416,6 +416,17 @@ fn settle_promises(
         Read::Holds(promises) => Some(*promises),
         Read::Absent | Read::Damaged(_) => None,
     };
+    // What is left of the tree's own history may end with an earlier vote
+    // than the last one given, so alone it proves none.
+    if engine.member_records_lost() && held_copy.is_none() {
+        return Err(io::Error::other(PromiseUnqualified {
+            reason: format!(
+                "the Raft tree lost its records with the beginning of their journal; the second \
+                 copy {}",
+                second.describe()
+            ),
+        }));
+    }
 
     let mut vote: Option<Option<Vote>> = None;
     let tree_held = match &tree_vote {

@@ -1503,8 +1503,10 @@ impl Deployment {
         if journal_config.is_some()
             && let Some(found) = &found_local
         {
+            // A store with a journal of its own is no group's member: nothing
+            // else keeps what its trees lack.
             over_every_set(&trees, &namespace_sets, |targets| {
-                crate::engine::local_journal::Proven::by(targets, found).map(drop)
+                crate::engine::local_journal::Proven::by(targets, found, || Ok(false)).map(drop)
             })?;
         }
 
@@ -1543,6 +1545,7 @@ impl Deployment {
 
         // ── Member-local journal: open + crash recovery ─────────────────────
         // Over the sets open now: the replay may have opened a namespace.
+        let journaled = oplog.is_some();
         let local_journal = found_local
             .map(|found| {
                 over_every_set(&trees, &namespace_sets, |targets| {
@@ -1551,6 +1554,7 @@ impl Deployment {
                         &OplogJournalConfig::from(config),
                         targets,
                         footprints.clone(),
+                        || Ok(!journaled && bound_to_a_group(config)?),
                     )
                 })
             })
@@ -1573,6 +1577,22 @@ impl Deployment {
             &table_metrics,
             &reaper,
         )?;
+        // Before anything reads a tree or flushes one: what the lost records
+        // said of the index copies is replaced by a check of each. The
+        // consensus records are the member's log to restore from their second
+        // copy, or to refuse.
+        if let Some(local) = local_journal
+            .as_ref()
+            .filter(|local| local.beginning_lost())
+        {
+            tracing::warn!(
+                "the member's own tree and the beginning of its journal are lost; every index \
+                 copy is checked before it is used"
+            );
+            over_every_set(&trees, &namespace_sets, |targets| {
+                local.exclude_index_copies(targets, || seqno.next())
+            })?;
+        }
 
         // No coverage base is written at open, and nothing is flushed for one:
         // a tree with no record is replayed exactly from a journal that holds
@@ -3319,6 +3339,21 @@ impl StorageEngine {
             generation.as_raw(),
             self.next_seqno(),
         )
+    }
+
+    /// Every generation this member holds a published installation of,
+    /// whether or not the catalog still names it or names it already.
+    /// Empty for an engine bound to no namespace.
+    pub fn installed_generations(&self) -> Vec<coordinode_core::index::identity::GenerationId> {
+        self.set()
+            .ok()
+            .and_then(|set| Some(set.installations()?.current()))
+            .map_or_else(Vec::new, |bindings| {
+                bindings
+                    .generations()
+                    .map(coordinode_core::index::identity::GenerationId::from_raw)
+                    .collect()
+            })
     }
 
     /// The installation being prepared to replace this member's copy of
@@ -6749,7 +6784,27 @@ impl Deployment {
         // Bound, whether by this call or before it: the log's tables release it.
         self.flushes_release_journal
             .store(true, std::sync::atomic::Ordering::Release);
-        Ok(())
+        // The caller has settled the member's records, and the open replaced
+        // what else was lost with them: the bound is recorded now, so the
+        // next open neither finds the loss again nor checks every copy again.
+        match &self.local_journal {
+            Some(local) if local.beginning_lost() => self.compact_local_journal(local),
+            _ => Ok(()),
+        }
+    }
+
+    /// Fold and flush every open tree of every namespace and drop what they
+    /// then hold from the member-local journal: an entry goes only once each
+    /// tree it reached covers it.
+    fn compact_local_journal(
+        &self,
+        local: &crate::engine::local_journal::LocalJournal,
+    ) -> StorageResult<()> {
+        local.compact(
+            || self.trees_with_closing(),
+            || self.next_seqno(),
+            |tree| self.flush_memtables(tree),
+        )
     }
 
     /// Whether this store's log is bound to a consensus group, and the store
@@ -6760,19 +6815,18 @@ impl Deployment {
     /// No endpoint can hold the log, or the marker cannot be read or names
     /// no incarnation.
     pub fn consensus_binding(&self) -> StorageResult<ConsensusBinding> {
-        let marker = self
-            .select_oplog_endpoint(0)?
-            .path
-            .join(CONSENSUS_LOG_MARKER);
-        let Some(bytes) = crate::engine::promise::read_file(&*self.fs, &marker)? else {
-            return Ok(ConsensusBinding::Unbound);
-        };
-        Ok(
-            match crate::engine::promise::parse_incarnation(&String::from_utf8_lossy(&bytes))? {
-                Some(incarnation) => ConsensusBinding::Bound(incarnation),
-                None => ConsensusBinding::Unnamed,
-            },
-        )
+        binding_at(&*self.fs, &self.select_oplog_endpoint(0)?.path)
+    }
+
+    /// Whether this member's own consensus records were found lost, with the
+    /// beginning of the journal that kept them: what the Raft tree holds is
+    /// then the rest of a history whose start is unknown, and proves a vote
+    /// only together with the second copy. Until the settled records are bound
+    /// ([`Self::bind_consensus_log`]).
+    pub fn member_records_lost(&self) -> bool {
+        self.local_journal
+            .as_ref()
+            .is_some_and(crate::engine::local_journal::LocalJournal::beginning_lost)
     }
 
     /// The second copy of this member's consensus promise, kept beside the
@@ -9147,14 +9201,10 @@ impl Deployment {
             (Compaction::Overdue, _) | (Compaction::Due, LocalSync::BeforeUse) => true,
             (Compaction::Due, LocalSync::Deferred) | (Compaction::NotDue, _) => false,
         };
-        if compact {
-            // Every tree open now, of every namespace: the journal drops an
-            // entry only once each tree it reached covers it.
-            local.compact(
-                || self.trees_with_closing(),
-                || self.next_seqno(),
-                |tree| self.flush_memtables(tree),
-            )?;
+        // Not over a lost beginning: the bound would say the Raft tree holds
+        // records no one has settled yet ([`Self::bind_consensus_log`]).
+        if compact && !local.beginning_lost() {
+            self.compact_local_journal(local)?;
         }
         Ok(())
     }
@@ -13901,6 +13951,43 @@ pub enum ConsensusBinding {
     Unnamed,
     /// Bound, by the store incarnation the marker names.
     Bound(crate::engine::promise::Incarnation),
+}
+
+/// Which group's log, if any, the marker at `endpoint` binds the store to.
+///
+/// # Errors
+///
+/// The marker cannot be read or does not name an incarnation as one is
+/// written.
+fn binding_at(fs: &dyn lsm_tree::fs::Fs, endpoint: &Path) -> StorageResult<ConsensusBinding> {
+    let marker = endpoint.join(CONSENSUS_LOG_MARKER);
+    let Some(bytes) = crate::engine::promise::read_file(fs, &marker)? else {
+        return Ok(ConsensusBinding::Unbound);
+    };
+    Ok(
+        match crate::engine::promise::parse_incarnation(&String::from_utf8_lossy(&bytes))? {
+            Some(incarnation) => ConsensusBinding::Bound(incarnation),
+            None => ConsensusBinding::Unnamed,
+        },
+    )
+}
+
+/// Whether `config`'s store is a group member's: its marker names the
+/// incarnation the second copy of the member's records is kept under.
+///
+/// # Errors
+///
+/// As [`binding_at`].
+fn bound_to_a_group(config: &StorageConfig) -> StorageResult<bool> {
+    let Ok(endpoint) = config.select_oplog_endpoint(0) else {
+        return Ok(false);
+    };
+    let endpoint = &endpoint.path;
+    let binding = match &config.fs {
+        Some(fs) => binding_at(&**fs, endpoint)?,
+        None => binding_at(&lsm_tree::fs::StdFs, endpoint)?,
+    };
+    Ok(matches!(binding, ConsensusBinding::Bound(_)))
 }
 
 /// What shows that the store at `endpoint`, with `trees`, keeps a replicated
