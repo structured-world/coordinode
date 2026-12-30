@@ -1320,6 +1320,7 @@ impl Deployment {
         let crate::format::Prepared {
             format,
             locks: directory_locks,
+            left_by_published,
         } = match claim {
             Some(claim) => crate::format::prepare_restoring(config, claim)?,
             None => crate::format::prepare(config)?,
@@ -1448,7 +1449,6 @@ impl Deployment {
             repair: deployment_repair.as_ref(),
             seqno: &seqno,
             journaled: journal_config.is_some() && config.select_oplog_endpoint(0).is_ok(),
-            footprints: &footprints,
             maintenance: &maintenance,
         }
         .settle()?;
@@ -1495,6 +1495,18 @@ impl Deployment {
             gc_controller.set_external_floor(0);
         }
 
+        // The member-local journal is read first and changes nothing: a store
+        // whose trees do not account for all of it is refused before either
+        // journal is repaired.
+        let found_local = find_local_journal(config, journal_config.is_some())?;
+        if journal_config.is_some()
+            && let Some(found) = &found_local
+        {
+            over_every_set(&trees, &namespace_sets, |targets| {
+                crate::engine::local_journal::Proven::by(targets, found).map(drop)
+            })?;
+        }
+
         // ── Embedded oplog journal: open + crash recovery ────────────────────
         // Before the seqno restore below, so the restored watermark covers the
         // replayed entries.
@@ -1510,7 +1522,7 @@ impl Deployment {
             .run(
                 journal_config,
                 &pending_commits,
-                settled.rebuild,
+                settled,
                 deployment_repair.as_ref(),
             )?,
             None => journal_replay::Replayed::default(),
@@ -1529,13 +1541,19 @@ impl Deployment {
         }
 
         // ── Member-local journal: open + crash recovery ─────────────────────
-        let local_journal = open_local_journal(
-            config,
-            oplog.is_some(),
-            &trees,
-            &namespace_sets,
-            &footprints,
-        )?;
+        // Over the sets open now: the replay may have opened a namespace.
+        let local_journal = found_local
+            .map(|found| {
+                over_every_set(&trees, &namespace_sets, |targets| {
+                    crate::engine::local_journal::LocalJournal::open(
+                        found,
+                        &OplogJournalConfig::from(config),
+                        targets,
+                        footprints.clone(),
+                    )
+                })
+            })
+            .transpose()?;
         // Restore the seqno counter so reads see all data written in a
         // previous session.
         raise_seqno_past(
@@ -1803,10 +1821,12 @@ impl Deployment {
         );
         // Brought up to the clock the open moved, the window held all along.
         coordinator.advance_gc_watermark();
-        // The open succeeded: a migrated directory now records its format.
-        // An open refused above leaves the old marker, so the store it
-        // refused stays as its writer left it.
+        // The open succeeded: the directory now records its format and
+        // layout, and a restore published into it is over. An open refused
+        // above leaves the old marker and claims, so the store it refused
+        // stays as its writer left it.
         crate::format::settle(&format, &footprints)?;
+        crate::format::clear_published(&left_by_published)?;
         let mut engine = Self {
             flush_manager: Some(flush_manager),
             compaction_scheduler: Some(compaction_scheduler),
@@ -2033,15 +2053,14 @@ impl Deployment {
         // The trees' flushes sync only the store's journal: the local one is
         // synced first, so no table takes an entry it could still lose.
         local.sync()?;
-        let at = self.next_seqno();
         let attempt = self.footprints.flush_attempt();
         // Set only by a table the limit refused before it was installed,
         // which is the one failure known to have changed nothing: any other,
         // an install of unknown outcome above all, fails the open.
         let refused = std::cell::Cell::new(false);
         match local.compact(
-            || self.coordinator.sets().list(),
-            at,
+            || self.trees_unless_closing(),
+            || self.next_seqno(),
             |tree| {
                 self.flush_memtables(tree).inspect_err(|e| {
                     refused.set(matches!(e, StorageError::CapacityExhausted { .. }));
@@ -2050,10 +2069,13 @@ impl Deployment {
         ) {
             // Every tree now covers it durably, so a later open has nothing
             // to replay and no journal to drain again.
-            Ok(()) => {
+            Ok(true) => {
                 drop(attempt);
                 local.retire(&self.footprints)
             }
+            // Nothing closes a namespace before the open returns; were one
+            // closing, the journal would stay for the next open to drain.
+            Ok(false) => Ok(()),
             // Its records are replayed and synced: the journal stays as it
             // is, no longer written, until an open finds room to drain it.
             // Replayed again beside newer records of the store's journal,
@@ -7904,7 +7926,7 @@ impl Deployment {
             // Out of the map first: from here no use reaches the set but
             // through the open, which waits for this turn. Gone already:
             // dropped meanwhile.
-            let Some(taken) = self.coordinator.sets().remove(namespace) else {
+            let Some(taken) = turn.take_unwritten() else {
                 continue;
             };
             drop(set);
@@ -7912,7 +7934,7 @@ impl Deployment {
                 Ok(set) => set,
                 // A handle taken between the look and the removal.
                 Err(shared) => {
-                    republish(&mut turn, shared);
+                    turn.put_back(shared);
                     continue;
                 }
             };
@@ -7924,9 +7946,10 @@ impl Deployment {
                 .and_then(|()| self.flush_tables_of(&set))
                 .and_then(|()| self.sync_endpoint_devices());
             if let Err(e) = flushed {
-                republish(&mut turn, Arc::new(set));
+                turn.put_back(Arc::new(set));
                 return Err(e);
             }
+            turn.written();
             turn.put_closing(set.close());
             tracing::debug!(%namespace, "idle namespace closed");
             closed += 1;
@@ -9109,9 +9132,10 @@ impl Deployment {
         if compact {
             // Every tree open now, of every namespace: the journal drops an
             // entry only once each tree it reached covers it.
+            // One put off leaves the journal due: the next record compacts.
             local.compact(
-                || self.coordinator.sets().list(),
-                self.next_seqno(),
+                || self.trees_unless_closing(),
+                || self.next_seqno(),
                 |tree| self.flush_memtables(tree),
             )?;
         }
@@ -12299,17 +12323,6 @@ fn retune_scan_read_ahead(set: &SetTrees, bytes: u32) -> StorageResult<()> {
     Ok(())
 }
 
-/// Put `set`, which an idle pass took out and could not close, back into
-/// the engine under `turn`.
-fn republish(turn: &mut namespace_gates::Turn<'_>, set: Arc<SetTrees>) {
-    match turn.publish(set) {
-        // Dropped meanwhile: the set removes the directories as it goes.
-        Ok(_) | Err(StorageError::UnknownNamespace { .. }) => {}
-        // The set is gone with the error; the next use opens it again.
-        Err(e) => tracing::warn!(error = %e, "an idle namespace's set was not put back"),
-    }
-}
-
 /// The filesystem a store opens its trees on when none is configured: one
 /// io_uring ring for all of them in a Linux build with the `io-uring`
 /// feature, where the running kernel offers it (it does not before 5.6, or
@@ -12378,34 +12391,39 @@ fn raise_seqno_past<'t>(
     }
 }
 
-/// Open and replay the member-local journal of a store at `config`, whose
-/// own journal is open when `journaled`; `None` for a store that has none.
+/// Read, changing nothing, the member-local journal of a store at `config`,
+/// which keeps a journal of its own when `journaled`; `None` for a store that
+/// has none.
 ///
 /// A store whose log is a consensus log keeps this member's own records in a
-/// journal of their own, replayed here, before anything reads them. A store
+/// journal of their own, replayed before anything reads them. A store
 /// with its own journal records them there instead; what an open without a
 /// journal left (an offline tool, never a member: those are refused when the
 /// store's own journal opens) is replayed too, and folded into the trees once
 /// the store is open (`drain_local_journal`).
-fn open_local_journal(
+fn find_local_journal(
     config: &StorageConfig,
     journaled: bool,
-    trees: &HashMap<Partition, lsm_tree::AnyTree>,
-    namespace_sets: &std::collections::BTreeMap<NamespaceId, SetTrees>,
-    footprints: &crate::engine::footprint::Footprints,
-) -> StorageResult<Option<crate::engine::local_journal::LocalJournal>> {
-    use crate::engine::local_journal::{LocalJournal, Targets};
+) -> StorageResult<Option<crate::oplog::manager::FoundLog>> {
     // A store kept in memory has nothing to recover its records from; they
     // live in its trees alone.
     let Ok(endpoint) = config.select_oplog_endpoint(0) else {
         return Ok(None);
     };
-    let dir = LocalJournal::dir(&endpoint.path);
+    let dir = crate::engine::local_journal::LocalJournal::dir(&endpoint.path);
     if journaled && !dir.exists() {
         return Ok(None);
     }
-    // The local records' trees: the deployment's and every namespace's, each
-    // addressed by its own set.
+    crate::oplog::manager::FoundLog::read(&dir, 0).map(Some)
+}
+
+/// Run `with` on the trees local records live in: the deployment's `trees`
+/// and every namespace's, each addressed by its own set.
+fn over_every_set<R>(
+    trees: &HashMap<Partition, lsm_tree::AnyTree>,
+    namespace_sets: &std::collections::BTreeMap<NamespaceId, SetTrees>,
+    with: impl FnOnce(crate::engine::local_journal::Targets<'_>) -> R,
+) -> R {
     let mut system = SetTrees::new(Scope::System);
     for (&part, tree) in trees {
         system.insert(part, tree.clone());
@@ -12413,13 +12431,7 @@ fn open_local_journal(
     let sets: Vec<&SetTrees> = std::iter::once(&system)
         .chain(namespace_sets.values())
         .collect();
-    LocalJournal::open(
-        &dir,
-        &OplogJournalConfig::from(config),
-        Targets::new(&sets),
-        footprints.clone(),
-    )
-    .map(Some)
+    with(crate::engine::local_journal::Targets::new(&sets))
 }
 
 /// Settle the namespaces open once every journal is replayed and `seqno` is

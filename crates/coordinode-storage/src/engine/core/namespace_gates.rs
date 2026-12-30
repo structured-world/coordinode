@@ -33,13 +33,29 @@ struct Gate {
     /// An open of the set failed part way and may have left files: a drop
     /// has them removed although no set of the namespace is open or closed.
     left_files: bool,
+    /// The set is out of the engine to be closed and its memtables may hold
+    /// what no table does. Set and cleared together with the set's removal
+    /// and return, so the open sets and this flag never both miss it.
+    unwritten: bool,
 }
 
 impl Gate {
     /// Whether the entry holds nothing a later open, close or drop needs.
     fn idle(&self) -> bool {
-        self.closing.is_empty() && !self.left_files
+        self.closing.is_empty() && !self.left_files && !self.unwritten
     }
+}
+
+/// What [`AFTER_TAKEN`] runs.
+#[cfg(test)]
+type TakenHook = Box<dyn FnOnce()>;
+
+#[cfg(test)]
+std::thread_local! {
+    /// Runs once on this thread right after a close took a namespace's set
+    /// out of the engine, before it writes the set's memtables to tables.
+    pub(super) static AFTER_TAKEN: core::cell::RefCell<Option<TakenHook>> =
+        const { core::cell::RefCell::new(None) };
 }
 
 #[derive(Default)]
@@ -163,6 +179,20 @@ impl Deployment {
         held
     }
 
+    /// Every open tree; `None` while a namespace's set is out of the engine
+    /// to be closed with entries that may be in no table, which no list of
+    /// the open trees shows.
+    pub(super) fn trees_unless_closing(
+        &self,
+    ) -> Option<Vec<(crate::engine::scope::TreeId, lsm_tree::AnyTree)>> {
+        // Under the table, where such a set leaves and returns.
+        let table = self.namespace_gates.table.lock();
+        if table.by_namespace.values().any(|gate| gate.unwritten) {
+            return None;
+        }
+        Some(self.coordinator.sets().list())
+    }
+
     /// Take namespace `id`'s set out of the engine and have its directories
     /// removed once nothing works in them, without waiting for it: a turn in
     /// flight takes the removal over. Its tables' series go now.
@@ -200,6 +230,52 @@ impl Deployment {
 }
 
 impl Turn<'_> {
+    /// Take the namespace's set out of the engine to close it; `None` when it
+    /// is not open. Until [`Self::written`] or [`Self::put_back`], it counts
+    /// as holding entries no table does.
+    pub(super) fn take_unwritten(&self) -> Option<Arc<SetTrees>> {
+        let taken = {
+            let mut table = self.deployment.namespace_gates.table.lock();
+            let taken = self.deployment.coordinator.sets().remove(self.namespace)?;
+            table
+                .by_namespace
+                .entry(self.namespace)
+                .or_default()
+                .unwritten = true;
+            taken
+        };
+        #[cfg(test)]
+        if let Some(hook) = AFTER_TAKEN.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
+        Some(taken)
+    }
+
+    /// The set taken by [`Self::take_unwritten`] is whole in its tables.
+    pub(super) fn written(&self) {
+        let mut table = self.deployment.namespace_gates.table.lock();
+        if let Some(gate) = table.by_namespace.get_mut(&self.namespace) {
+            gate.unwritten = false;
+        }
+    }
+
+    /// Put `set`, taken by [`Self::take_unwritten`] and not closed, back into
+    /// the engine, unless the namespace was dropped meanwhile: the set then
+    /// removes the directories as it goes. A tree that refuses the scan limit
+    /// changed meanwhile keeps its own: the set holds entries no table does,
+    /// so it is not let go for that.
+    pub(super) fn put_back(&mut self, set: Arc<SetTrees>) {
+        let returned = self.publish_with(set, |set, bytes| {
+            if let Err(e) = super::retune_scan_read_ahead(set, bytes) {
+                tracing::warn!(error = %e, "an idle namespace keeps its earlier scan limit");
+            }
+            Ok(())
+        });
+        if let Err(e) = returned {
+            tracing::debug!(error = %e, "an idle namespace's set was not put back");
+        }
+    }
+
     /// The closing signals of the trees last closed for being idle, which an
     /// open waits for before it opens them again.
     pub(super) fn take_closing(&self) -> Vec<lsm_tree::TreeClose> {
@@ -244,6 +320,15 @@ impl Turn<'_> {
     /// meanwhile; its directories go once the set does. A tree refuses the
     /// scan limit.
     pub(super) fn publish(&mut self, set: Arc<SetTrees>) -> StorageResult<Arc<SetTrees>> {
+        self.publish_with(set, super::retune_scan_read_ahead)
+    }
+
+    /// [`Self::publish`], a scan limit changed meanwhile applied by `retune`.
+    fn publish_with(
+        &mut self,
+        set: Arc<SetTrees>,
+        retune: impl Fn(&SetTrees, u32) -> StorageResult<()>,
+    ) -> StorageResult<Arc<SetTrees>> {
         let deployment = self.deployment;
         loop {
             let (storage, scan_epoch) = {
@@ -256,6 +341,8 @@ impl Turn<'_> {
                     // with them what an earlier failed open left.
                     gate.dropped = false;
                     gate.left_files = false;
+                    // Nothing of a dropped namespace is needed again.
+                    gate.unwritten = false;
                     drop(table);
                     // This open may have taken the series after the drop.
                     deployment.table_metrics.drop_namespace(self.namespace);
@@ -268,6 +355,8 @@ impl Turn<'_> {
                 if storage.is_none() && scan_epoch == self.scan_epoch {
                     // The open set holds the files from here on.
                     gate.left_files = false;
+                    // A list of the open trees shows it again.
+                    gate.unwritten = false;
                     deployment.coordinator.sets().insert(Arc::clone(&set));
                     return Ok(set);
                 }
@@ -277,7 +366,7 @@ impl Turn<'_> {
                 deployment.apply_storage_to(self.namespace, &set, storage);
             }
             if scan_epoch != self.scan_epoch {
-                super::retune_scan_read_ahead(&set, deployment.opener.tuning.scan_read_ahead())?;
+                retune(&set, deployment.opener.tuning.scan_read_ahead())?;
                 self.scan_epoch = scan_epoch;
             }
         }

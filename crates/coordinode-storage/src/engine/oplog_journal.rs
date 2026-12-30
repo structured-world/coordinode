@@ -48,7 +48,7 @@ use crate::engine::coverage;
 use crate::engine::partition::Partition;
 use crate::error::{StorageError, StorageResult};
 use crate::oplog::entry::{OplogEntry, OplogOp, ShardId};
-use crate::oplog::manager::{OplogManager, RetainedFloor};
+use crate::oplog::manager::{FoundLog, OplogManager, RetainedFloor};
 use crate::placement::partition_from_wire_tag;
 
 /// Tuning for the embedded oplog journal.
@@ -211,30 +211,29 @@ pub(crate) struct EmbeddedOplog {
 }
 
 impl EmbeddedOplog {
-    /// Open (or create) the journal directory and recover the next index.
-    /// `durable_ceiling` is the table it publishes its unsynced tail's lowest
-    /// commit timestamp to, if views are chosen against it.
-    pub(crate) fn open(
-        dir: &Path,
-        shard: ShardId,
+    /// Open the journal `found` was read from, creating its directory if it
+    /// has none, and return it with the entries read: the first change made
+    /// to its files, so whatever may refuse the store is decided on `found`
+    /// before. `durable_ceiling` is the table it publishes its unsynced
+    /// tail's lowest commit timestamp to, if views are chosen against it.
+    pub(crate) fn open_found(
+        found: FoundLog,
         cfg: &OplogJournalConfig,
         durable_ceiling: Option<Arc<crate::engine::pending::PendingCommits>>,
         footprints: crate::engine::footprint::Footprints,
-    ) -> StorageResult<Self> {
-        let manager = OplogManager::open(
-            dir,
-            shard,
+    ) -> StorageResult<(Self, Vec<OplogEntry>)> {
+        let shard = found.shard_id();
+        let (manager, entries) = OplogManager::open_found(
+            found,
             cfg.max_segment_bytes,
             cfg.max_segment_entries,
             cfg.retention_secs,
-        )?
-        .with_sync_method(cfg.sync_method)
-        .with_footprints(footprints)?;
-        let next_index = manager
-            .recover_last_entry()?
-            .map(|e| e.index + 1)
-            .unwrap_or(0);
-        Ok(Self {
+        )?;
+        let manager = manager
+            .with_sync_method(cfg.sync_method)
+            .with_footprints(footprints)?;
+        let next_index = entries.last().map_or(0, |e| e.index + 1);
+        let journal = Self {
             manager,
             shard,
             next_index,
@@ -249,7 +248,8 @@ impl EmbeddedOplog {
             unsynced: std::collections::VecDeque::new(),
             unsynced_bytes: 0,
             flush_bytes: cfg.volatile_flush_bytes,
-        })
+        };
+        Ok((journal, entries))
     }
 
     /// Append one proposal's mutations as a single oplog entry stamped at
@@ -555,11 +555,6 @@ impl EmbeddedOplog {
     #[cfg(any(test, feature = "test-faults"))]
     pub(crate) fn kill_point(&self) -> Option<(std::path::PathBuf, u64)> {
         self.manager.kill_point()
-    }
-
-    /// All retained entries, ascending by index — for crash-recovery replay.
-    pub(crate) fn read_all(&mut self) -> StorageResult<Vec<OplogEntry>> {
-        self.manager.read_range(0, u64::MAX)
     }
 
     /// Entries with `index >= from_index` — for WAL-replay-repair, replaying

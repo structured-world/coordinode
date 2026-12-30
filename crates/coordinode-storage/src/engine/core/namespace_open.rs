@@ -199,24 +199,25 @@ impl TreeOpener {
     ///
     /// # Errors
     ///
-    /// The catalog cannot be read, or a namespace's trees cannot be opened
-    /// or repaired.
+    /// The namespace directories cannot all be listed: a namespace whose
+    /// creation only the journal holds would be left out of the proof. The
+    /// catalog cannot be read, or a namespace's trees cannot be opened or
+    /// repaired.
     pub(super) fn open_known_namespaces(
         &self,
         records: &lsm_tree::AnyTree,
         reaper: &crate::engine::namespace_reaper::Reaper,
         repairs: &mut Vec<OpenRepair>,
     ) -> StorageResult<std::collections::BTreeMap<NamespaceId, SetTrees>> {
-        let (mut to_open, listed_all) = namespaces_on_disk(&self.config.endpoints);
+        let mut to_open = namespaces_on_disk(&self.config.endpoints)?;
         for (id, record) in catalog_at(records, self.seqno.get())? {
             if record.state == NamespaceState::Live {
                 to_open.insert(id);
-            } else if to_open.remove(&id) || !listed_all {
+            } else if to_open.remove(&id) {
                 // What a dropped namespace's removal left, a crash or an open
                 // file in its way, is never opened and goes behind the open:
                 // nothing reads it again. A drop whose files are already gone
-                // leaves nothing to hand over, unless the listing could not
-                // tell.
+                // leaves nothing to hand over.
                 reaper.remove_once_closed(id, Vec::new());
             }
         }
@@ -388,46 +389,43 @@ impl TreeOpener {
 /// directory is made only when its set opens, which only a namespace its
 /// catalog created does: the directories name the namespaces whose trees the
 /// store holds even while the catalog that says so is owed a rebuild. A
-/// store kept in memory lists none. Also whether the listing is complete:
-/// an endpoint or an entry that could not be read leaves it partial, and a
+/// store kept in memory lists none.
+///
+/// # Errors
+///
+/// An endpoint's namespace directory or an entry of it cannot be read: a
 /// namespace missing from a partial listing may still have a directory.
 pub(crate) fn namespaces_on_disk(
     endpoints: &[crate::engine::config::EndpointConfig],
-) -> (std::collections::BTreeSet<NamespaceId>, bool) {
+) -> StorageResult<std::collections::BTreeSet<NamespaceId>> {
     let mut found = std::collections::BTreeSet::new();
-    let mut complete = true;
     for endpoint in endpoints {
-        let entries =
-            match std::fs::read_dir(endpoint.path.join(crate::engine::scope::NAMESPACES_DIR)) {
-                Ok(entries) => entries,
-                // No namespace directory made on this endpoint yet.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => {
-                    complete = false;
-                    continue;
-                }
-            };
+        let dir = endpoint.path.join(crate::engine::scope::NAMESPACES_DIR);
+        let failed = |e: std::io::Error| {
+            StorageError::Io(format!(
+                "list the namespace directories in {}: {e}",
+                dir.display()
+            ))
+        };
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            // No namespace directory made on this endpoint yet.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(failed(e)),
+        };
         for entry in entries {
-            let Ok(entry) = entry else {
-                complete = false;
-                continue;
-            };
-            match entry.file_type() {
-                Ok(kind) if kind.is_dir() => {
-                    if let Some(id) = entry
-                        .file_name()
-                        .to_str()
-                        .and_then(NamespaceId::from_dir_name)
-                    {
-                        found.insert(id);
-                    }
-                }
-                Ok(_) => {}
-                Err(_) => complete = false,
+            let entry = entry.map_err(failed)?;
+            if entry.file_type().map_err(failed)?.is_dir()
+                && let Some(id) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(NamespaceId::from_dir_name)
+            {
+                found.insert(id);
             }
         }
     }
-    (found, complete)
+    Ok(found)
 }
 
 /// The namespaces the catalog in `records`, the deployment's records tree,

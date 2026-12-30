@@ -930,6 +930,106 @@ async fn acknowledged_writes_survive_every_kind_of_stop() {
     }
 }
 
+/// An index first used in a namespace after the server compacted its
+/// member-local journal does not keep the store from opening again. The
+/// journal's beginning went once the first namespace's index was read; the
+/// records of the second one's index came after it, and the open took the
+/// missing beginning for entries that namespace had lost: the server refused
+/// to start over data it held whole. Killed every time, so each start seals
+/// a segment left incomplete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_first_used_after_a_journal_compaction_leaves_the_store_openable() {
+    use coordinode_client::CoordinodeClient;
+
+    async fn connect(proc: &CoordinodeProcess, namespace: &str) -> CoordinodeClient {
+        CoordinodeClient::builder(proc.endpoint())
+            .namespace(namespace)
+            .build()
+            .await
+            .expect("connect")
+    }
+    async fn write(client: &mut CoordinodeClient, seqs: std::ops::Range<i64>) {
+        for seq in seqs {
+            client
+                .execute_cypher(format!("CREATE (:Acked {{seq: {seq}}})"))
+                .await
+                .unwrap_or_else(|e| panic!("write {seq}: {e}"));
+        }
+    }
+    async fn index(client: &mut CoordinodeClient) {
+        client
+            .execute_cypher("CREATE INDEX acked_seq ON :Acked(seq)")
+            .await
+            .expect("create the index");
+    }
+    /// Node `seq` read by the index.
+    async fn assert_found(client: &mut CoordinodeClient, seq: i64, when: &str) {
+        let rows = client
+            .execute_cypher(format!(
+                "MATCH (n:Acked {{seq: {seq}}}) RETURN n.seq AS seq"
+            ))
+            .await
+            .expect("read by the sequence number");
+        assert_eq!(rows.len(), 1, "one node {when}: {rows:?}");
+        assert_eq!(rows[0]["seq"], Value::Int(seq), "{when}");
+    }
+    /// Every node of `0..count`, by a label scan.
+    async fn assert_all(client: &mut CoordinodeClient, count: i64, when: &str) {
+        let rows = client
+            .execute_cypher("MATCH (n:Acked) RETURN n.seq AS seq")
+            .await
+            .expect("read every node");
+        let mut stored: Vec<i64> = rows
+            .iter()
+            .map(|row| match row["seq"] {
+                Value::Int(seq) => seq,
+                ref other => panic!("unexpected seq {other:?}"),
+            })
+            .collect();
+        stored.sort_unstable();
+        assert_eq!(stored, (0..count).collect::<Vec<_>>(), "{when}");
+    }
+
+    // The writes of the first namespace make a compaction due, which its
+    // first read by the index runs; what follows is too little for another.
+    const FIRST: i64 = 64;
+    const SECOND: i64 = 3;
+    let mut proc = CoordinodeProcess::start_with_config(
+        "client_access: trusted\n\
+         storage:\n  endpoints: []\n  oplog:\n    local_journal_compact_entries: 32\n",
+    )
+    .await;
+    let mut admin = proc.application().await;
+    for name in ["first", "second"] {
+        admin
+            .execute_cypher(format!("CREATE NAMESPACE {name}"))
+            .await
+            .expect("create the namespace");
+    }
+    drop(admin);
+    let mut first = connect(&proc, "first").await;
+    index(&mut first).await;
+    write(&mut first, 0..FIRST).await;
+    assert_found(&mut first, FIRST - 1, "in the first namespace").await;
+    let mut second = connect(&proc, "second").await;
+    index(&mut second).await;
+    write(&mut second, 0..SECOND).await;
+    assert_found(&mut second, SECOND - 1, "in the second namespace").await;
+    drop(first);
+    drop(second);
+
+    for kill in 1..=2 {
+        proc = proc.restart_unclean().await;
+        for (name, count) in [("first", FIRST), ("second", SECOND)] {
+            let when = format!("in namespace {name} after kill {kill}");
+            let mut client = connect(&proc, name).await;
+            assert_all(&mut client, count, &when).await;
+            assert_found(&mut client, count - 1, &when).await;
+        }
+    }
+    proc.stop().await;
+}
+
 // ── Durable change-stream consumers across a restart ─────────────────────────
 
 use coordinode_integration::proto::replication::{

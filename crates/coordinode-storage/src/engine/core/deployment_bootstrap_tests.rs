@@ -85,7 +85,7 @@ fn records_table_ids(engine: &StorageEngine) -> HashSet<u64> {
 /// Flip a byte of the data section of each deployment table under
 /// `endpoint` named in `victims`, writing a new file in its place, so a
 /// checkpoint sharing the old one by a hard link keeps it whole.
-fn damage_records_tables(endpoint: &Path, victims: &HashSet<u64>) -> usize {
+pub(super) fn damage_records_tables(endpoint: &Path, victims: &HashSet<u64>) -> usize {
     let dir = endpoint.join(records_dir()).join("tables");
     let mut damaged = 0;
     for id in victims {
@@ -102,6 +102,31 @@ fn damage_records_tables(endpoint: &Path, victims: &HashSet<u64>) -> usize {
         damaged += 1;
     }
     damaged
+}
+
+/// Put the deployment tree's journal coverage record in a table that holds
+/// nothing else and return the table's id: damaged, it takes the record and
+/// leaves the store's own records readable.
+pub(super) fn coverage_record_table(engine: &StorageEngine) -> HashSet<u64> {
+    use crate::engine::coverage::{Domain, encode_base};
+    engine
+        .persist_partition(Partition::Deployment)
+        .expect("flush the records");
+    let others = records_table_ids(engine);
+    engine
+        .tree(Partition::Deployment)
+        .expect("the deployment tree")
+        .insert(
+            Domain::Journal.base_key(),
+            encode_base(0, &[]),
+            engine.next_seqno(),
+        );
+    engine
+        .persist_partition(Partition::Deployment)
+        .expect("flush the coverage record");
+    let own = &records_table_ids(engine) - &others;
+    assert_eq!(own.len(), 1, "the record is in a table of its own");
+    own
 }
 
 /// Remove the deployment tree's manifest snapshots and edit logs under
@@ -540,6 +565,53 @@ fn a_rebuild_the_journal_cannot_cover_is_refused() {
         ),
         "the routes are no longer kept"
     );
+    assert_eq!(tree_files(&store.checkpoint), checkpoint);
+}
+
+/// The open finds the records tree's coverage record damaged and the journal
+/// without entries the checkpoint lacks: it is refused before it records the
+/// rebuild or repairs the journal, whose files stay as they were, and leaves
+/// no copy of the checkpoint's tree. Before, the refusal left the rebuild
+/// recorded and the journal repaired.
+#[test]
+fn a_rebuild_refused_at_its_proof_changes_nothing() {
+    let store = Checkpointed::new(true);
+    let coverage = {
+        let engine = open_journaled(&store.config).expect("open");
+        coverage_record_table(&engine)
+    };
+    assert_eq!(damage_records_tables(&store.primary(), &coverage), 1);
+    let journal = store.primary().join("oplog").join("0");
+    let mut segments: Vec<PathBuf> = tree_files(&journal).into_keys().collect();
+    assert!(segments.len() >= 2, "{segments:?}");
+    // The newest holds the entries past the checkpoint; the one left ends
+    // inside an entry, which an open that goes on cuts off.
+    std::fs::remove_file(segments.pop().expect("a segment")).expect("lose a segment");
+    let left = segments.pop().expect("a segment left");
+    let mut bytes = std::fs::read(&left).expect("read");
+    bytes.extend_from_slice(&[0xFF; 5]);
+    std::fs::write(&left, bytes).expect("tear the tail");
+    let before = tree_files(&journal);
+    let checkpoint = tree_files(&store.checkpoint);
+
+    for open in 0..2 {
+        match open_journaled(&store.config) {
+            Err(StorageError::DeploymentRecoveryRefused(RebuildRefusal::UncoveredEntry {
+                ..
+            })) => {}
+            Err(e) => panic!("open {open} refused for another reason: {e}"),
+            Ok(_) => panic!("open {open}: opened without entries the records lack"),
+        }
+        assert!(
+            read_rebuild_intents(&store.primary())
+                .expect("intents")
+                .trees
+                .is_empty(),
+            "open {open} recorded a rebuild"
+        );
+        assert_eq!(tree_files(&journal), before, "open {open}: the journal");
+        assert!(!store.primary().join("deployment-source").exists());
+    }
     assert_eq!(tree_files(&store.checkpoint), checkpoint);
 }
 

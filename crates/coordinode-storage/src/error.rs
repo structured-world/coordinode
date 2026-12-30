@@ -78,16 +78,29 @@ pub enum StorageError {
     )]
     SnapshotOutsideRetention { snapshot: u64, watermark: u64 },
 
-    /// The store has journal entries but no record of which of them its
-    /// partition trees physically hold, so replaying them could lose an
-    /// acknowledged write or apply a merge twice. Written by a release that
-    /// predates apply coverage; the store is left untouched.
+    /// The journal no longer holds entries a tree does not record as its own:
+    /// the tree may have lost them, and replaying the rest would leave an
+    /// acknowledged write out. A journal segment, a tree or a tree's coverage
+    /// record is gone, or a release that did not record what every tree holds
+    /// removed the entries. The journal's files and the store's marker are
+    /// left as they were.
     #[error(
-        "store at {path} holds {entries} journal entries with no apply-coverage \
-         record; refusing to guess which of them are on disk. It was written by \
-         an earlier release, which this one does not open"
+        "the journal at {path} no longer holds entries {from} to {to} (the last one not \
+         included), and the tree {tree} does not record having taken them: refusing to open over \
+         a write that may be lost. The journal is unchanged. Keep this directory as it is; to \
+         move the data, take a logical backup from a copy of it with the last release that opens \
+         the copy, and restore that into an empty directory"
     )]
-    CoverageUnprovable { path: String, entries: usize },
+    CoverageUnprovable {
+        /// The journal's directory.
+        path: String,
+        /// The tree that cannot account for the missing entries.
+        tree: String,
+        /// The first missing entry.
+        from: u64,
+        /// One past the last missing entry.
+        to: u64,
+    },
 
     /// The store keeps a replicated group's history, and was opened with a
     /// journal of its own, as a store outside any group is: it would write

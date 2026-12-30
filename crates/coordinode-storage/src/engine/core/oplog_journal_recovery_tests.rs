@@ -20,7 +20,7 @@ use tempfile::TempDir;
 use super::{CrashKind, Deployment, LocalSync, LocalWrite, StorageEngine};
 use crate::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
 use crate::engine::partition::Partition;
-use crate::engine::scope::NamespaceId;
+use crate::engine::scope::{NamespaceId, TreeId};
 use crate::error::{StorageError, StorageResult};
 use coordinode_core::txn::write_concern::Journal;
 
@@ -2199,8 +2199,8 @@ fn a_crash_inside_a_member_local_compaction_keeps_every_record() {
             .as_ref()
             .expect("a member-local journal")
             .compact(
-                || engine.coordinator.sets().list(),
-                engine.next_seqno(),
+                || Some(engine.coordinator.sets().list()),
+                || engine.next_seqno(),
                 |tree| engine.flush_memtables(tree),
             )
             .expect("compact");
@@ -2364,6 +2364,822 @@ fn a_member_journal_compaction_keeps_another_namespaces_record() {
         Some(b"of-b".as_slice())
     );
     rig.cut(deployment);
+}
+
+/// A tree that takes its first member record after a compaction dropped the
+/// beginning of the journal took none of what was dropped: the store opens
+/// again, with that record, whether or not a table held it by then, and goes
+/// on through a further compaction and stop.
+#[test]
+fn a_tree_first_written_after_a_member_journal_compaction_reopens() {
+    for flushed in [true, false] {
+        let rig = PowerRig::new();
+        let mut config = rig.config();
+        config.oplog_segment_max_entries = 2;
+        config.local_journal_compact_entries = 4;
+        let deployment = open_group_deployment(&config).expect("open");
+        let first = deployment.create_namespace("first").expect("first");
+        let later = deployment.create_namespace("later").expect("later");
+        let write = |deployment: &Arc<Deployment>, id, key: &[u8]| {
+            deployment
+                .engine(id)
+                .expect("bind")
+                .commit_local(vec![schema_put(key, b"x")], LocalSync::BeforeUse)
+                .expect("commit");
+        };
+        for i in 0..4u8 {
+            write(&deployment, first, &[b'k', i]);
+        }
+        let local = deployment.local_journal.as_ref().expect("a local journal");
+        assert!(
+            local.log().lock().expect("journal lock").first_index() > 0,
+            "the compaction dropped nothing"
+        );
+        write(&deployment, later, b"late");
+        if flushed {
+            let engine = deployment.engine(later).expect("bind");
+            engine.persist_partition(Partition::Schema).expect("flush");
+        }
+        rig.cut(deployment);
+
+        let holds = |deployment: &Arc<Deployment>, id, key: &[u8]| {
+            deployment
+                .engine(id)
+                .expect("bind")
+                .get(Partition::Schema, key)
+                .expect("get")
+                .is_some()
+        };
+        let deployment = open_group_deployment(&config)
+            .unwrap_or_else(|e| panic!("reopen, flushed {flushed}: {e}"));
+        assert!(holds(&deployment, later, b"late"), "flushed {flushed}");
+        for i in 0..4u8 {
+            assert!(holds(&deployment, first, &[b'k', i]), "flushed {flushed}");
+            write(&deployment, first, &[b'n', i]);
+        }
+        rig.cut(deployment);
+
+        let deployment = open_group_deployment(&config)
+            .unwrap_or_else(|e| panic!("reopen again, flushed {flushed}: {e}"));
+        assert!(holds(&deployment, later, b"late"), "flushed {flushed}");
+        assert!(holds(&deployment, first, b"n\x03"), "flushed {flushed}");
+        rig.cut(deployment);
+    }
+}
+
+/// The journal's first segment gone with no purge behind it is a loss, not a
+/// purge: no tree's base reaches it, and the open refuses even though no
+/// tree marks an entry of it.
+#[test]
+fn a_member_journal_that_lost_its_first_segment_is_refused() {
+    let rig = PowerRig::new();
+    let mut config = rig.config();
+    config.oplog_segment_max_entries = 2;
+    let engine = rig.open_group(&config).expect("open");
+    for i in 0..6u8 {
+        engine
+            .commit_local(vec![member_put(&[b'k', i], b"x")], LocalSync::BeforeUse)
+            .expect("commit");
+    }
+    rig.cut(engine);
+    let first = std::fs::read_dir(local_journal_dir(&config))
+        .expect("journal dir")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .min()
+        .expect("a segment");
+    std::fs::remove_file(&first).expect("remove the first segment");
+    let refused = rig.open_group(&config);
+    assert!(
+        matches!(
+            refused,
+            Err(StorageError::CoverageUnprovable { from: 0, to: 2, .. })
+        ),
+        "a lost first segment must be refused, got {:?}",
+        refused.err()
+    );
+}
+
+/// Remove the first segment of the member-local journal under `config`.
+fn lose_first_local_segment(config: &StorageConfig) {
+    let first = std::fs::read_dir(local_journal_dir(config))
+        .expect("journal dir")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .min()
+        .expect("a segment");
+    std::fs::remove_file(&first).expect("remove the first segment");
+}
+
+/// Assert that `config`'s store is refused, on every open, for the lost
+/// entries below `to` of its member-local journal. Which of the trees that
+/// may lack them the refusal names is not said.
+fn assert_beginning_unproven(config: &StorageConfig, to: u64, what: &str) {
+    for open in 0..2 {
+        let refused = open_group_deployment(config);
+        assert!(
+            matches!(
+                &refused,
+                Err(StorageError::CoverageUnprovable { from: 0, to: end, .. }) if *end == to
+            ),
+            "{what}, open {open}: the entries below {to} are lost, got {:?}",
+            refused.err()
+        );
+    }
+}
+
+/// The segments of the journal in `dir`, oldest first.
+fn segments_of(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut segments: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .expect("journal dir")
+        .map(|entry| entry.expect("entry").path())
+        .collect();
+    segments.sort();
+    segments
+}
+
+/// Every file of the store's journals and of the rebuilds its trees are owed,
+/// and its format marker, by path and contents.
+fn recovery_files(config: &StorageConfig) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let root = &config.endpoints[0].path;
+    let marker = root.join(crate::format::MARKER_FILE);
+    let mut files = vec![(marker.clone(), std::fs::read(&marker).expect("marker"))];
+    let mut dirs = vec![
+        root.join("oplog"),
+        root.join("local-journal"),
+        root.join(super::REBUILD_INTENT_DIR),
+    ];
+    while let Some(dir) = dirs.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => panic!("list {dir:?}: {e}"),
+        };
+        for entry in entries {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let bytes = std::fs::read(&path).expect("read");
+                files.push((path, bytes));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// A store with five entries in the journal it keeps for itself (`member`
+/// false) or for its own records as a group's member, two to a segment, cut
+/// with none of them in a table; the newest segment ends inside an entry and
+/// the marker does not record the whole layout. Returns the journal's
+/// directory.
+fn a_cut_store_to_recover(
+    rig: &PowerRig,
+    config: &StorageConfig,
+    member: bool,
+) -> std::path::PathBuf {
+    let root = &config.endpoints[0].path;
+    let dir = if member {
+        let engine = rig.open_group(config).expect("open");
+        for i in 0..5u8 {
+            engine
+                .commit_local(vec![member_put(&[b'k', i], b"x")], LocalSync::BeforeUse)
+                .expect("commit");
+        }
+        rig.cut(engine);
+        local_journal_dir(config)
+    } else {
+        let (engine, oracle) = rig.open_with(config);
+        for i in 0..5u64 {
+            let unit = two_tree_commit(&format!("k{i}"), i);
+            commit_at(&engine, &oracle, &unit, Journal::Journal);
+        }
+        rig.cut(engine);
+        root.join("oplog").join("0")
+    };
+    let newest = segments_of(&dir).pop().expect("a segment");
+    let mut bytes = std::fs::read(&newest).expect("read");
+    // The start of an entry's length and nothing after it.
+    bytes.extend_from_slice(&[0xFF; 5]);
+    std::fs::write(&newest, bytes).expect("tear the tail");
+    crate::format::write_marker(
+        root,
+        coordinode_core::version::engine_format_version(),
+        crate::format::MarkerLayout::Timeline,
+        &crate::engine::footprint::Footprints::default(),
+    )
+    .expect("marker");
+    dir
+}
+
+/// A store refused for entries its journal lost is left as it was found:
+/// every journal file keeps its name and bytes, the torn tail and what
+/// follows the loss included, and the marker is not brought up to date. What
+/// is left is what a copy of the store can still be recovered from.
+#[test]
+fn an_open_refused_for_a_lost_entry_changes_no_journal_and_no_marker() {
+    for member in [true, false] {
+        for torn in [true, false] {
+            let case = format!("member {member}, torn {torn}");
+            let rig = PowerRig::new();
+            let mut config = rig.config();
+            config.oplog_segment_max_entries = 2;
+            let dir = a_cut_store_to_recover(&rig, &config, member);
+            let segments = segments_of(&dir);
+            assert!(segments.len() >= 3, "{case}: {segments:?}");
+            let middle = &segments[1];
+            if torn {
+                // The footer and part of the last entry read as zeros, as
+                // after a sync the disk refused.
+                let mut bytes = std::fs::read(middle).expect("read");
+                let footer = usize::try_from(crate::oplog::segment::FOOTER_SIZE).expect("small");
+                let at = bytes.len() - footer - 8;
+                bytes[at..].fill(0);
+                std::fs::write(middle, bytes).expect("zero");
+            } else {
+                std::fs::remove_file(middle).expect("remove");
+            }
+            let before = recovery_files(&config);
+            for open in 0..2 {
+                let refused = if member {
+                    rig.open_group(&config).err()
+                } else {
+                    StorageEngine::open_embedded(&config, Arc::new(TimestampOracle::new())).err()
+                };
+                assert!(
+                    matches!(refused, Some(StorageError::CoverageUnprovable { .. })),
+                    "{case}, open {open}: {refused:?}"
+                );
+                assert!(
+                    recovery_files(&config) == before,
+                    "{case}, open {open}: the refused store changed"
+                );
+            }
+        }
+    }
+}
+
+/// The deployment's records tree cannot say what it holds of the journal and
+/// is owed a rebuild, while another tree lacks an entry the journal lost: the
+/// open is refused and records no rebuild, so the next open does not take the
+/// tree for one whose rebuild was cut short. With the entry back the store
+/// opens and the rebuild is on disk with the records it keeps; a refusal
+/// after that leaves it as it is.
+#[test]
+fn a_refused_open_records_no_rebuild_of_the_deployments_records() {
+    use super::deployment_bootstrap_tests::{coverage_record_table, damage_records_tables};
+    let records = TreeId::system(Partition::Deployment);
+    let rig = PowerRig::new();
+    let mut config = rig.config();
+    config.oplog_segment_max_entries = 2;
+    // No background rewrite of the table damaged below.
+    config.compaction_workers = 0;
+    let root = config.endpoints[0].path.clone();
+    let (engine, oracle) = rig.open_with(&config);
+    for i in 0..5u64 {
+        let unit = two_tree_commit(&format!("k{i}"), i);
+        commit_at(&engine, &oracle, &unit, Journal::Journal);
+    }
+    let coverage = coverage_record_table(&engine);
+    rig.cut(engine);
+    assert_eq!(damage_records_tables(&root, &coverage), 1);
+
+    let middle = segments_of(&root.join("oplog").join("0")).swap_remove(1);
+    let aside = root.join("lost-segment");
+    let assert_refused_unchanged = |what: &str| {
+        std::fs::rename(&middle, &aside).expect("lose a segment");
+        let before = recovery_files(&config);
+        for open in 0..2 {
+            let refused =
+                StorageEngine::open_embedded(&config, Arc::new(TimestampOracle::new())).err();
+            assert!(
+                matches!(
+                    &refused,
+                    Some(StorageError::CoverageUnprovable { tree, .. })
+                        if *tree != records.to_string()
+                ),
+                "{what}, open {open}: {refused:?}"
+            );
+            assert!(
+                recovery_files(&config) == before,
+                "{what}, open {open}: the refused store changed"
+            );
+        }
+        std::fs::rename(&aside, &middle).expect("bring the segment back");
+    };
+
+    assert_refused_unchanged("no rebuild on disk");
+    assert!(
+        super::read_kept_rows(&root, records)
+            .expect("read the intent")
+            .is_none(),
+        "a refused open recorded a rebuild"
+    );
+
+    let (engine, _) = rig.open_with(&config);
+    assert_eq!(engine.pending_rebuilds().expect("intents"), [records]);
+    let kept = super::read_kept_rows(&root, records)
+        .expect("read the intent")
+        .expect("the intent keeps the store's own records");
+    assert!(
+        kept.iter().any(|(key, _)| key == b"meta:routing:node"),
+        "the routes are not kept"
+    );
+    for i in 0..5 {
+        let held = engine
+            .get(Partition::Node, format!("node:00:k{i}").as_bytes())
+            .expect("get");
+        assert!(held.is_some(), "entry {i} is gone");
+    }
+    rig.cut(engine);
+
+    assert_refused_unchanged("a rebuild on disk");
+}
+
+/// The same store with nothing lost opens: the torn tail is cut off, every
+/// whole entry is there, and the marker records the layout the open read.
+#[test]
+fn an_open_that_succeeds_recovers_the_tail_and_records_the_layout() {
+    for member in [true, false] {
+        let rig = PowerRig::new();
+        let mut config = rig.config();
+        config.oplog_segment_max_entries = 2;
+        a_cut_store_to_recover(&rig, &config, member);
+        let engine = if member {
+            rig.open_group(&config).expect("open")
+        } else {
+            rig.open_with(&config).0
+        };
+        for i in 0..5u8 {
+            let name = format!("k{i}");
+            let (part, key, value) = if member {
+                (Partition::Raft, vec![b'k', i], b"x".to_vec())
+            } else {
+                let key = format!("node:00:{name}").into_bytes();
+                (Partition::Node, key, name.clone().into_bytes())
+            };
+            assert_eq!(
+                engine.get(part, &key).expect("get").as_deref(),
+                Some(value.as_slice()),
+                "member {member}: entry {i}"
+            );
+            if !member {
+                assert_eq!(two_tree_state(&engine, &name), (true, vec![0, 1, 2, 3, 4]));
+            }
+        }
+        assert_eq!(
+            crate::format::marker_layout(&config.endpoints[0].path).expect("marker"),
+            Some(crate::format::MarkerLayout::TimelineAndImplications),
+            "member {member}"
+        );
+        rig.cut(engine);
+    }
+}
+
+/// A namespace whose creation only the journal holds is known to the open by
+/// its directory alone. While the directories cannot be listed its trees are
+/// not taken for absent: the open is refused with the cause, before anything
+/// it would repair or record, and with the listing back the store opens with
+/// the namespace's record. Before, the open went on without those trees.
+#[test]
+fn an_open_that_cannot_list_the_namespaces_is_refused() {
+    let rig = PowerRig::new();
+    let config = rig.config();
+    let root = config.endpoints[0].path.clone();
+    let oracle = Arc::new(TimestampOracle::new());
+    let deployment = Deployment::open_embedded(&config, Arc::clone(&oracle)).expect("open");
+    let before_creation = deployment.next_seqno();
+    let id = deployment.create_namespace("made").expect("made");
+    let unit = coordinode_core::txn::proposal::in_namespace(
+        id,
+        [Mutation::Put {
+            partition: PartitionId::Node,
+            key: b"k".to_vec(),
+            value: b"kept".to_vec(),
+        }],
+    );
+    let engine = deployment.engine(id).expect("bind");
+    commit_at(&engine, &oracle, &unit, Journal::Journal);
+    drop(engine);
+    let persisted = deployment
+        .tree_of(TreeId::system(Partition::Deployment))
+        .expect("the records tree")
+        .get_highest_persisted_seqno();
+    assert!(
+        persisted.is_none_or(|seqno| seqno < before_creation),
+        "the creation is in a table already"
+    );
+    rig.kill(deployment);
+    assert_eq!(
+        crate::format::marker_layout(&root).expect("marker"),
+        Some(crate::format::MarkerLayout::TimelineAndImplications)
+    );
+
+    let dir = root.join(crate::engine::scope::NAMESPACES_DIR);
+    let before = recovery_files(&config);
+    // Listing a file as a directory fails for every user, unlike a
+    // permission, and is not the absence of the directory.
+    let aside = root.join("namespaces-aside");
+    std::fs::rename(&dir, &aside).expect("take the directory away");
+    std::fs::write(&dir, b"").expect("put a file in its place");
+    let refused: Vec<_> = (0..2)
+        .map(|_| Deployment::open_embedded(&config, Arc::new(TimestampOracle::new())).err())
+        .collect();
+    std::fs::remove_file(&dir).expect("remove the file");
+    std::fs::rename(&aside, &dir).expect("bring the directory back");
+    let cause = format!("list the namespace directories in {}: ", dir.display());
+    for refused in refused {
+        assert!(
+            matches!(&refused, Some(StorageError::Io(message)) if message.starts_with(&cause)),
+            "{refused:?}"
+        );
+    }
+    assert!(
+        recovery_files(&config) == before,
+        "the refused store changed"
+    );
+
+    let deployment = Deployment::open_embedded(&config, Arc::new(TimestampOracle::new()))
+        .expect("open with the listing back");
+    let engine = deployment.engine(id).expect("bind");
+    assert_eq!(
+        engine.get(Partition::Node, b"k").expect("get").as_deref(),
+        Some(b"kept".as_slice())
+    );
+}
+
+/// The periodic fold of one namespace's tree past a journal segment proves
+/// nothing about another namespace whose record in that segment is in no
+/// table: with the segment lost, the store is refused instead of opening
+/// without the record.
+#[test]
+fn a_fold_of_one_tree_does_not_excuse_another_from_a_lost_segment() {
+    let rig = PowerRig::new();
+    let mut config = rig.config();
+    config.oplog_segment_max_entries = 1024;
+    // Only the periodic fold runs, no compaction.
+    config.local_journal_compact_entries = u64::MAX;
+    let deployment = open_group_deployment(&config).expect("open");
+    let folded = deployment.create_namespace("folded").expect("folded");
+    let unproven = deployment.create_namespace("unproven").expect("unproven");
+    deployment
+        .engine(unproven)
+        .expect("bind")
+        .commit_local(vec![schema_put(b"guard", b"x")], LocalSync::BeforeUse)
+        .expect("commit");
+    let engine = deployment.engine(folded).expect("bind");
+    for _ in 0..crate::engine::coverage::FOLD_EVERY {
+        engine
+            .commit_local(vec![schema_put(b"k", b"x")], LocalSync::Deferred)
+            .expect("commit");
+    }
+    engine.persist_partition(Partition::Schema).expect("flush");
+    drop(engine);
+    rig.cut(deployment);
+    lose_first_local_segment(&config);
+    assert_beginning_unproven(&config, 1024, "after a periodic fold");
+}
+
+/// A base of the member's consensus tree that says nothing of the other
+/// trees, as an earlier release's periodic fold left one, proves nothing for
+/// them. The only record of a namespace was in the lost segment and in
+/// memory, so its tree shows no trace of it: the store is refused, not taken
+/// for one whose namespace never wrote.
+#[test]
+fn a_base_without_a_bound_excuses_no_tree_from_a_lost_segment() {
+    use crate::engine::coverage::{Domain, write_fold};
+    let rig = PowerRig::new();
+    let mut config = rig.config();
+    config.oplog_segment_max_entries = 2;
+    config.local_journal_compact_entries = u64::MAX;
+    let deployment = open_group_deployment(&config).expect("open");
+    let engine = deployment
+        .engine(deployment.create_namespace("unproven").expect("unproven"))
+        .expect("bind");
+    engine
+        .commit_local(vec![schema_put(b"guard", b"x")], LocalSync::BeforeUse)
+        .expect("commit");
+    for i in 0..4u8 {
+        engine
+            .commit_local(vec![member_put(&[b'k', i], b"x")], LocalSync::BeforeUse)
+            .expect("commit");
+    }
+    drop(engine);
+    let tree = deployment
+        .tree_of(TreeId::system(Partition::Raft))
+        .expect("the consensus tree");
+    write_fold(&tree, Domain::Local, 0, 5, &[], deployment.next_seqno());
+    deployment.flush_memtables(&tree).expect("flush");
+    drop(tree);
+    rig.cut(deployment);
+    lose_first_local_segment(&config);
+    assert_beginning_unproven(&config, 2, "under a base without a bound");
+}
+
+/// What a compaction recorded reaches no further than what it dropped: a
+/// segment lost above it is a loss, though the hole starts where the purge's
+/// does.
+#[test]
+fn a_segment_lost_above_what_a_compaction_recorded_is_refused() {
+    let rig = PowerRig::new();
+    let mut config = rig.config();
+    config.oplog_segment_max_entries = 2;
+    config.local_journal_compact_entries = 4;
+    let engine = rig.open_group(&config).expect("open");
+    // The fourth compacts all four; the next three stay in two segments.
+    for i in 0..7u8 {
+        engine
+            .commit_local(vec![member_put(&[b'k', i], b"x")], LocalSync::BeforeUse)
+            .expect("commit");
+    }
+    rig.cut(engine);
+    lose_first_local_segment(&config);
+    assert_beginning_unproven(&config, 6, "above a compaction");
+}
+
+/// A periodic fold after a compaction moves the consensus tree's own base
+/// and keeps what the compaction recorded of every tree: neither forgotten,
+/// which would refuse the store, nor raised, which would excuse a loss.
+#[test]
+fn a_periodic_fold_keeps_what_a_compaction_recorded() {
+    use crate::engine::coverage::{Domain, FOLD_EVERY, TreeCoverage};
+    let rig = PowerRig::new();
+    let mut config = rig.config();
+    config.oplog_segment_max_entries = 1024;
+    config.local_journal_compact_entries = u64::MAX;
+    let deployment = open_group_deployment(&config).expect("open");
+    let written = deployment.create_namespace("written").expect("written");
+    let engine = deployment.engine(written).expect("bind");
+    for i in 0..3u8 {
+        engine
+            .commit_local(vec![schema_put(&[b'k', i], b"x")], LocalSync::BeforeUse)
+            .expect("commit");
+    }
+    let compacted = deployment
+        .local_journal
+        .as_ref()
+        .expect("a local journal")
+        .compact(
+            || deployment.trees_unless_closing(),
+            || deployment.next_seqno(),
+            |tree| deployment.flush_memtables(tree),
+        );
+    assert!(compacted.expect("compact"), "put off with nothing closing");
+    for _ in 0..FOLD_EVERY {
+        engine
+            .commit_local(vec![member_put(b"m", b"x")], LocalSync::Deferred)
+            .expect("commit");
+    }
+    let tree = deployment
+        .tree_of(TreeId::system(Partition::Raft))
+        .expect("the consensus tree");
+    deployment.flush_memtables(&tree).expect("flush");
+    let coverage = TreeCoverage::read(&tree, Domain::Local).expect("coverage");
+    let (base, payload) = coverage.base().expect("a base");
+    assert!(base >= FOLD_EVERY, "no fold after the compaction: {base}");
+    assert_eq!(payload, 3u64.to_be_bytes());
+    drop((engine, tree));
+    rig.cut(deployment);
+    let deployment = open_group_deployment(&config).expect("reopen");
+    let engine = deployment.engine(written).expect("bind");
+    for i in 0..3u8 {
+        let held = engine.get(Partition::Schema, &[b'k', i]).expect("get");
+        assert_eq!(held.as_deref(), Some(b"x".as_slice()), "record {i}");
+    }
+    drop(engine);
+    rig.cut(deployment);
+}
+
+/// A member's store that ran on its own for a while drained its local
+/// journal into the trees and removed it. Back in a group it numbers its
+/// records on from there, and opens again after them.
+#[test]
+fn a_member_journal_begun_again_after_a_drain_reopens() {
+    let rig = PowerRig::new();
+    let mut config = rig.config();
+    config.oplog_segment_max_entries = 2;
+    let deployment = open_group_deployment(&config).expect("open");
+    let id = deployment.create_namespace("kept").expect("kept");
+    let write = |deployment: &Arc<Deployment>, key: &[u8]| {
+        deployment
+            .engine(id)
+            .expect("bind")
+            .commit_local(vec![schema_put(key, b"x")], LocalSync::BeforeUse)
+            .expect("commit");
+    };
+    for i in 0..3u8 {
+        write(&deployment, &[b'k', i]);
+    }
+    rig.cut(deployment);
+    let (engine, _) = rig.open_with(&config);
+    assert!(
+        !local_journal_dir(&config).exists(),
+        "the journal is drained"
+    );
+    rig.cut(engine);
+    Deployment::retire_embedded_journal(&config).expect("retire the store's own journal");
+    let deployment = open_group_deployment(&config).expect("open in a group again");
+    write(&deployment, b"again");
+    rig.cut(deployment);
+    let deployment = open_group_deployment(&config).expect("reopen after the new record");
+    let engine = deployment.engine(id).expect("bind");
+    for key in [b"k\x00".as_slice(), b"k\x02", b"again"] {
+        let held = engine.get(Partition::Schema, key).expect("get");
+        assert_eq!(held.as_deref(), Some(b"x".as_slice()), "{key:?}");
+    }
+    drop(engine);
+    rig.cut(deployment);
+}
+
+/// A compaction that stops after it wrote one tree to tables and before the
+/// next recorded and dropped nothing: a segment lost afterwards is a loss,
+/// and the store is refused.
+#[test]
+fn a_compaction_cut_between_two_trees_excuses_neither_from_a_lost_segment() {
+    let rig = PowerRig::new();
+    let mut config = rig.config();
+    config.oplog_segment_max_entries = 2;
+    let deployment = open_group_deployment(&config).expect("open");
+    let reached = deployment.create_namespace("reached").expect("reached");
+    let unreached = deployment.create_namespace("unreached").expect("unreached");
+    for i in 0..4u8 {
+        for id in [reached, unreached] {
+            deployment
+                .engine(id)
+                .expect("bind")
+                .commit_local(vec![schema_put(&[b'k', i], b"x")], LocalSync::BeforeUse)
+                .expect("commit");
+        }
+    }
+    let trees = [reached, unreached]
+        .into_iter()
+        .map(|id| TreeId::namespace(id, Partition::Schema))
+        .chain([TreeId::system(Partition::Raft)])
+        .map(|id| (id, deployment.tree_of(id).expect("tree")))
+        .collect();
+    let flushed = std::cell::Cell::new(false);
+    let stopped = deployment
+        .local_journal
+        .as_ref()
+        .expect("a local journal")
+        .compact(
+            || Some(trees),
+            || deployment.next_seqno(),
+            |tree| {
+                if flushed.replace(true) {
+                    return Err(StorageError::Io("stopped".into()));
+                }
+                deployment.flush_memtables(tree)
+            },
+        );
+    assert!(
+        matches!(&stopped, Err(StorageError::Io(message)) if message == "stopped"),
+        "{stopped:?}"
+    );
+    rig.cut(deployment);
+    lose_first_local_segment(&config);
+    assert_beginning_unproven(&config, 2, "after a cut compaction");
+}
+
+/// A namespace closed for being idle wrote its records to tables, and a
+/// compaction of the member-local journal meanwhile gives it no base: the
+/// store opens again and the namespace has every record, whether it closed
+/// with markers alone or with markers above an older base.
+#[test]
+fn a_namespace_closed_over_a_member_journal_compaction_reopens() {
+    // Every fourth record compacts: two leave markers, six a base below two.
+    for records in [2u8, 6] {
+        let rig = PowerRig::new();
+        let mut config = rig.config();
+        config.oplog_segment_max_entries = 2;
+        config.local_journal_compact_entries = 4;
+        let deployment = open_group_deployment(&config).expect("open");
+        let idle = deployment.create_namespace("idle").expect("idle");
+        let busy = deployment
+            .engine(deployment.create_namespace("busy").expect("busy"))
+            .expect("bind busy");
+        for i in 0..records {
+            deployment
+                .engine(idle)
+                .expect("bind idle")
+                .commit_local(vec![schema_put(&[b'k', i], b"x")], LocalSync::BeforeUse)
+                .expect("commit");
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while deployment.coordinator.sets().namespace(idle).is_some() {
+            assert!(std::time::Instant::now() < deadline, "never closed");
+            deployment.close_idle_namespaces().expect("pass");
+        }
+        // The second compacts past the closed namespace's records; the third
+        // stays in the journal.
+        for i in 0..3u8 {
+            busy.commit_local(vec![schema_put(&[b'b', i], b"x")], LocalSync::BeforeUse)
+                .expect("commit");
+        }
+        drop(busy);
+        {
+            let local = deployment.local_journal.as_ref().expect("a local journal");
+            let log = local.log().lock().expect("journal lock");
+            assert_eq!(log.first_index(), u64::from(records) + 2);
+            assert_eq!(log.next_index(), u64::from(records) + 3);
+        }
+        rig.cut(deployment);
+        let deployment = open_group_deployment(&config)
+            .unwrap_or_else(|e| panic!("reopen after {records} records: {e}"));
+        let engine = deployment.engine(idle).expect("bind idle");
+        for i in 0..records {
+            assert_eq!(
+                engine
+                    .get(Partition::Schema, &[b'k', i])
+                    .expect("get")
+                    .as_deref(),
+                Some(b"x".as_slice()),
+                "record {i} of {records}"
+            );
+        }
+        drop(engine);
+        rig.cut(deployment);
+    }
+}
+
+/// A namespace being closed for idleness is out of the open sets before its
+/// trees are written to tables. A compaction of the member-local journal due
+/// in that moment does not see them, so it drops nothing: when the close then
+/// fails to write them and a power cut follows, their record is still there.
+/// Once the set is closed whole or back in the engine, the journal compacts
+/// again and the record stays.
+#[test]
+fn a_compaction_during_an_idle_close_keeps_the_closing_namespaces_record() {
+    use super::namespace_gates::AFTER_TAKEN;
+    use lsm_tree::fs::{Fault, FaultOp, FaultRule};
+    for (close_fails, compacts_after) in [(true, false), (true, true), (false, true)] {
+        let case = format!("close fails {close_fails}, compacts after {compacts_after}");
+        let rig = PowerRig::new();
+        let mut config = rig.config();
+        config.oplog_segment_max_entries = 2;
+        config.local_journal_compact_entries = 4;
+        let deployment = open_group_deployment(&config).expect("open");
+        let idle = deployment.create_namespace("idle").expect("idle");
+        let busy = deployment.create_namespace("busy").expect("busy");
+        deployment
+            .engine(idle)
+            .expect("bind idle")
+            .commit_local(vec![schema_put(b"kept", b"x")], LocalSync::BeforeUse)
+            .expect("commit");
+        let writer = deployment.engine(busy).expect("bind busy");
+        let faults = Arc::clone(&rig.faults);
+        AFTER_TAKEN.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                // Two compactions' worth.
+                for i in 0..8u8 {
+                    writer
+                        .commit_local(vec![schema_put(&[b'b', i], b"x")], LocalSync::BeforeUse)
+                        .expect("commit while closing");
+                }
+                if close_fails {
+                    for op in [FaultOp::Open, FaultOp::Write, FaultOp::SyncAll] {
+                        let refuse = Fault::Error(lsm_tree::io::ErrorKind::Other);
+                        faults.arm(FaultRule::new(op, refuse));
+                    }
+                }
+            }));
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let closed = loop {
+            let closed = deployment.close_idle_namespaces();
+            if AFTER_TAKEN.with(|hook| hook.borrow().is_none()) {
+                break closed;
+            }
+            closed.expect("a pass that closed nothing");
+            assert!(std::time::Instant::now() < deadline, "{case}: never taken");
+        };
+        rig.faults.clear();
+        assert_eq!(closed.is_err(), close_fails, "{case}: {closed:?}");
+        let first_index = || {
+            let local = deployment.local_journal.as_ref().expect("a local journal");
+            local.log().lock().expect("journal lock").first_index()
+        };
+        assert_eq!(first_index(), 0, "{case}: dropped under a closing set");
+        if compacts_after {
+            // Due since the one put off: the next record compacts.
+            deployment
+                .engine(busy)
+                .expect("bind busy")
+                .commit_local(vec![schema_put(b"after", b"x")], LocalSync::BeforeUse)
+                .expect("commit");
+            assert_eq!(first_index(), 10, "{case}: not compacted");
+        }
+        rig.cut(deployment);
+        let deployment =
+            open_group_deployment(&config).unwrap_or_else(|e| panic!("{case}: reopen: {e}"));
+        for (id, key) in [(idle, b"kept".as_slice()), (busy, b"b\x07")] {
+            let engine = deployment.engine(id).expect("bind");
+            let held = engine.get(Partition::Schema, key).expect("get");
+            assert_eq!(held.as_deref(), Some(b"x".as_slice()), "{case}: {key:?}");
+        }
+        rig.cut(deployment);
+    }
 }
 
 /// Append to `deployment`'s member-local journal, durably, a record of a

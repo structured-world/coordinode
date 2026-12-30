@@ -165,15 +165,7 @@ pub(super) fn namespaces(
     records: &lsm_tree::AnyTree,
 ) -> StorageResult<std::collections::BTreeSet<NamespaceId>> {
     use crate::engine::core::namespace_open::{catalog_at, namespaces_on_disk};
-    let (mut open, complete) = namespaces_on_disk(&config.endpoints);
-    // A namespace missing from a partial listing may hold trees: the store
-    // is not read whole, so nothing is recorded of it.
-    if !complete {
-        return Err(StorageError::Io(format!(
-            "the namespace directories under {} could not all be listed",
-            config.data_dir().display()
-        )));
-    }
+    let mut open = namespaces_on_disk(&config.endpoints)?;
     for (id, record) in catalog_at(records, lsm_tree::SeqNo::MAX)? {
         if record.state == coordinode_core::namespace::NamespaceState::Live {
             open.insert(id);

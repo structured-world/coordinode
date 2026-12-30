@@ -253,9 +253,15 @@ fn a_restore_ending_part_way_keeps_its_secondary_bound() {
         "the secondary opened under another primary"
     );
     // The primary's claim went first: the store is published. It opens under
-    // its own configuration, which clears the secondary's leftover claim,
-    // and a restore over it is refused as over any store.
+    // its own configuration, which clears the secondary's leftover claim
+    // once it has succeeded, and a restore over it is refused as over any
+    // store.
     let opened = prepare(&config).expect("the published store opens");
+    assert!(
+        read_claim(&b).expect("read").is_some(),
+        "an open that may still refuse the store left it as it was"
+    );
+    clear_published(&opened.left_by_published).expect("the open succeeds");
     assert!(
         read_claim(&b).expect("read").is_none(),
         "the leftover claim is cleared"

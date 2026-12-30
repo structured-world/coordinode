@@ -7,6 +7,7 @@
 //! - Purge segments whose HLC timestamps fall outside the retention window
 //! - Verify checksums of all sealed segments
 
+use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use crate::error::{StorageError, StorageResult};
 use crate::oplog::entry::{OplogEntry, ShardId};
 use crate::oplog::planned_read::{Part, PlannedRead};
 use crate::oplog::segment::{
-    SegmentFooter, SegmentReader, SegmentWriter, TailState, is_sealed, sealed_footer,
+    SegmentFooter, SegmentReader, SegmentWriter, TailState, sealed_footer,
 };
 
 // ── Filename helpers ──────────────────────────────────────────────────────────
@@ -67,23 +68,16 @@ enum Repair {
 ///
 /// Everything is decided before any file changes, so a refusal leaves the
 /// segments as they were.
-///
-/// # Errors
-///
-/// I/O failures, a segment header of another format or shard, and a log that
-/// would end at or below `must_hold`.
-fn recover_segments(
-    paths: Vec<(u64, PathBuf)>,
-    shard_id: ShardId,
-    must_hold: Option<u64>,
-) -> StorageResult<Vec<(u64, PathBuf)>> {
-    let plan = plan_recovery(paths, shard_id, must_hold)?;
-    apply_repairs(plan.repairs, plan.lost_from)?;
-    Ok(plan
-        .kept
-        .into_iter()
-        .map(|(first, path, _)| (first, path))
-        .collect())
+struct RecoveryPlan {
+    /// The segments the log keeps, sorted by first index.
+    kept: Vec<(u64, PathBuf, KeptAs)>,
+    /// The changes to make.
+    repairs: Vec<Repair>,
+    /// What the log no longer holds, once a segment skips it: from the first
+    /// index lost to the end of the segments past it, which are set aside.
+    /// Every entry below one of those was in a segment synced whole before
+    /// the later one was begun.
+    lost: Option<Range<u64>>,
 }
 
 /// How a segment the log keeps after recovery holds its entries.
@@ -95,17 +89,12 @@ enum KeptAs {
     Unsealed { end: u64 },
 }
 
-/// What [`recover_segments`] decides before it changes any file.
-struct RecoveryPlan {
-    /// The segments the log keeps, sorted by first index.
-    kept: Vec<(u64, PathBuf, KeptAs)>,
-    /// The changes to make.
-    repairs: Vec<Repair>,
-    /// The first index the log no longer holds, once a segment skips it.
-    lost_from: Option<u64>,
-}
-
-/// The decisions of [`recover_segments`], made without changing a file.
+/// The [`RecoveryPlan`] of the segments `paths`, made without changing a file.
+///
+/// # Errors
+///
+/// I/O failures, a segment header of another format or shard, and a log that
+/// would end at or below `must_hold`.
 fn plan_recovery(
     paths: Vec<(u64, PathBuf)>,
     shard_id: ShardId,
@@ -115,20 +104,31 @@ fn plan_recovery(
     let mut repairs = Vec::new();
     // Where the next segment must start, known after a recovered one.
     let mut next: Option<u64> = None;
-    // The first index the log no longer holds, once a segment skips it.
-    let mut lost_from: Option<u64> = None;
+    let mut lost: Option<Range<u64>> = None;
     for (first, path) in paths {
-        if lost_from.is_none() && next.is_some_and(|next| next != first) {
-            lost_from = next;
+        if lost.is_none()
+            && let Some(next) = next
+            && next != first
+        {
+            lost = Some(next..next);
         }
-        if lost_from.is_some() {
-            let empty = !is_sealed(&path)?
-                && SegmentWriter::inspect_tail(&path, shard_id)? == TailState::Empty;
-            repairs.push(if empty {
-                Repair::Remove(path)
-            } else {
-                Repair::SetAside(path)
-            });
+        if let Some(lost) = &mut lost {
+            // Named after its first entry, so one without entries still shows
+            // that the log had got that far.
+            let (repair, end) = match sealed_footer(&path)? {
+                Some(footer) => (
+                    Repair::SetAside(path),
+                    first + u64::from(footer.entry_count),
+                ),
+                None => match SegmentWriter::inspect_tail(&path, shard_id)? {
+                    TailState::Unsealed { last_index, .. } => {
+                        (Repair::SetAside(path), last_index + 1)
+                    }
+                    TailState::Sealed | TailState::Empty => (Repair::Remove(path), first),
+                },
+            };
+            lost.end = lost.end.max(end);
+            repairs.push(repair);
             continue;
         }
         let tail = match sealed_footer(&path)? {
@@ -179,8 +179,9 @@ fn plan_recovery(
     }
 
     // The log now ends below `next` when its last segment was recovered, and
-    // below `lost_from` when a segment past the end was set aside.
-    if let (Some(ends_before), Some(must_hold)) = (lost_from.or(next), must_hold)
+    // below `lost` when a segment past the end was set aside.
+    let ends_before = lost.as_ref().map(|lost| lost.start).or(next);
+    if let (Some(ends_before), Some(must_hold)) = (ends_before, must_hold)
         && ends_before <= must_hold
     {
         return Err(StorageError::Io(format!(
@@ -191,12 +192,79 @@ fn plan_recovery(
     Ok(RecoveryPlan {
         kept,
         repairs,
-        lost_from,
+        lost,
     })
 }
 
+/// A shard's log as its files hold it, read and not repaired: what an open
+/// decides on before it changes any of them.
+pub(crate) struct FoundLog {
+    dir: PathBuf,
+    shard_id: ShardId,
+    plan: RecoveryPlan,
+    entries: Vec<OplogEntry>,
+}
+
+impl FoundLog {
+    /// Read the log of shard `shard_id` in `dir`, which need not exist: the
+    /// entries an open recovers, each file read as it is.
+    ///
+    /// # Errors
+    ///
+    /// The directory or a segment cannot be read, or two segments share a
+    /// first index.
+    pub(crate) fn read(dir: &Path, shard_id: ShardId) -> StorageResult<Self> {
+        let paths = list_shard_segments(&[dir.to_path_buf()])?;
+        let plan = plan_recovery(paths, shard_id, None)?;
+        let mut entries = Vec::new();
+        for (_, path, kept) in &plan.kept {
+            entries.extend(kept_entries(path, *kept)?);
+        }
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            shard_id,
+            plan,
+            entries,
+        })
+    }
+
+    /// The directory read.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The shard whose log it is.
+    pub(crate) fn shard_id(&self) -> ShardId {
+        self.shard_id
+    }
+
+    /// The entries the log keeps, ascending by index.
+    pub(crate) fn entries(&self) -> &[OplogEntry] {
+        &self.entries
+    }
+
+    /// One past the last entry the files show the log to have held: the last
+    /// one kept, or the end of the segments past a loss.
+    pub(crate) fn end(&self) -> u64 {
+        // Indices are far below u64::MAX: one per commit.
+        let kept = self.entries.last().map_or(0, |entry| entry.index + 1);
+        self.plan
+            .lost
+            .as_ref()
+            .map_or(kept, |lost| kept.max(lost.end))
+    }
+}
+
+/// The entries of the segment at `path`, which a plan keeps as `kept`.
+fn kept_entries(path: &Path, kept: KeptAs) -> StorageResult<Vec<OplogEntry>> {
+    match kept {
+        KeptAs::Sealed => Ok(SegmentReader::open(path)?.into_entries()),
+        KeptAs::Unsealed { end } => SegmentReader::complete_prefix(path, end),
+    }
+}
+
 /// Make the changes [`plan_recovery`] decided.
-fn apply_repairs(repairs: Vec<Repair>, lost_from: Option<u64>) -> StorageResult<()> {
+fn apply_repairs(repairs: Vec<Repair>, lost: Option<Range<u64>>) -> StorageResult<()> {
     for repair in repairs {
         match repair {
             Repair::Seal {
@@ -230,7 +298,7 @@ fn apply_repairs(repairs: Vec<Repair>, lost_from: Option<u64>) -> StorageResult<
                     .map_err(|e| StorageError::Io(format!("set aside segment {:?}: {e}", path)))?;
                 tracing::error!(
                     segment = %aside.display(),
-                    log_ends_before = lost_from,
+                    log_ends_before = lost.as_ref().map(|lost| lost.start),
                     "oplog: a segment continues the log past entries the disk lost; \
                      it is set aside and not applied"
                 );
@@ -292,11 +360,7 @@ pub(crate) fn visit_retained_entries(
 ) -> StorageResult<()> {
     let plan = plan_recovery(list_shard_segments(dirs)?, shard_id, None)?;
     for (_, path, kept) in plan.kept {
-        let entries = match kept {
-            KeptAs::Sealed => SegmentReader::open(&path)?.into_entries(),
-            KeptAs::Unsealed { end } => SegmentReader::complete_prefix(&path, end)?,
-        };
-        for entry in &entries {
+        for entry in &kept_entries(&path, kept)? {
             if !visit(entry)? {
                 return Ok(());
             }
@@ -535,8 +599,58 @@ impl OplogManager {
             )));
         }
 
-        let paths = recover_segments(paths, shard_id, must_hold)?;
+        let plan = plan_recovery(paths, shard_id, must_hold)?;
+        Self::recovered(
+            active_dir,
+            shard_id,
+            max_bytes,
+            max_entries,
+            retention_secs,
+            plan,
+        )
+    }
 
+    /// Open the log `found` was read from, repairing what its reading decided
+    /// to, and hand back the entries read. The caller holds the directory
+    /// against every other writer since the reading.
+    ///
+    /// # Errors
+    ///
+    /// The directory cannot be created or a segment cannot be repaired.
+    pub(crate) fn open_found(
+        found: FoundLog,
+        max_bytes: u64,
+        max_entries: u32,
+        retention_secs: u64,
+    ) -> StorageResult<(Self, Vec<OplogEntry>)> {
+        let FoundLog {
+            dir,
+            shard_id,
+            plan,
+            entries,
+        } = found;
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| StorageError::Io(format!("create oplog dir {dir:?}: {e}")))?;
+        let manager =
+            Self::recovered(&dir, shard_id, max_bytes, max_entries, retention_secs, plan)?;
+        Ok((manager, entries))
+    }
+
+    /// Carry out `plan` and open the log it leaves.
+    fn recovered(
+        active_dir: &Path,
+        shard_id: ShardId,
+        max_bytes: u64,
+        max_entries: u32,
+        retention_secs: u64,
+        plan: RecoveryPlan,
+    ) -> StorageResult<Self> {
+        apply_repairs(plan.repairs, plan.lost)?;
+        let paths: Vec<(u64, PathBuf)> = plan
+            .kept
+            .into_iter()
+            .map(|(first, path, _)| (first, path))
+            .collect();
         Ok(Self {
             dir: active_dir.to_path_buf(),
             shard_id,

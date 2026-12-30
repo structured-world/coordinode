@@ -74,6 +74,16 @@ pub enum FormatOpen {
         /// it.
         layout: MarkerLayout,
     },
+    /// Already in the current format, with a marker that does not record all
+    /// of the layout: this open read the store for the rest, which
+    /// [`settle`] records after the open succeeds.
+    Examined {
+        /// The directory read.
+        dir: PathBuf,
+        /// Whether the store is one a crash may lose whole, whose marker
+        /// needs no sync.
+        disposable: bool,
+    },
     /// Migrated from the named format to the current one; the marker moves
     /// when [`settle`] is called after the open succeeds.
     Migrated {
@@ -109,9 +119,13 @@ pub enum MarkerLayout {
     Unverified,
 }
 
-/// Record the format a migration reached, once the open that ran it has
-/// succeeded, charging the marker to `footprints`. Nothing to do for any
-/// other outcome.
+/// Record what an open established of its directory, once it has succeeded:
+/// the format a migration reached, or the layout the open read. The marker is
+/// charged to `footprints`. Nothing to do for any other outcome.
+///
+/// # Errors
+///
+/// The marker cannot be written.
 pub fn settle(
     opened: &FormatOpen,
     footprints: &crate::engine::footprint::Footprints,
@@ -120,8 +134,27 @@ pub fn settle(
         FormatOpen::Migrated {
             dir, to, layout, ..
         } => write_marker(dir, *to, *layout, footprints),
-        _ => Ok(()),
+        FormatOpen::Examined { dir, disposable } => {
+            let layout = MarkerLayout::TimelineAndImplications;
+            if *disposable {
+                return write_disposable_marker(dir, layout);
+            }
+            let runs = coordinode_core::version::engine_format_version();
+            write_marker(dir, runs, layout, footprints)
+        }
+        FormatOpen::Volatile | FormatOpen::Created | FormatOpen::Current { .. } => Ok(()),
     }
+}
+
+/// Remove the claims a published restore left in `dirs`
+/// ([`Prepared::left_by_published`]), once the open that found them has
+/// succeeded.
+///
+/// # Errors
+///
+/// A claim cannot be removed.
+pub fn clear_published(dirs: &[PathBuf]) -> StorageResult<()> {
+    dirs.iter().try_for_each(|dir| remove_claim(dir))
 }
 
 /// Name of the file in each durable endpoint directory that whoever owns
@@ -142,6 +175,9 @@ pub struct Prepared {
     pub format: FormatOpen,
     /// The holds on every durable endpoint directory.
     pub locks: DirectoryLocks,
+    /// The secondary directories a published restore left its claim in,
+    /// which [`clear_published`] removes after the open succeeds.
+    pub left_by_published: Vec<PathBuf>,
 }
 
 /// Bring the configured directories to an open: take every durable
@@ -183,7 +219,11 @@ pub fn prepare(config: &StorageConfig) -> StorageResult<Prepared> {
         }
     }
     match prepare_held(config, &dirs, &resolved) {
-        Ok(format) => Ok(Prepared { format, locks }),
+        Ok((format, left_by_published)) => Ok(Prepared {
+            format,
+            locks,
+            left_by_published,
+        }),
         Err(e) => Err(release_created(locks, &created, e)),
     }
 }
@@ -205,41 +245,37 @@ fn release_created(
 }
 
 /// The checks [`prepare`] makes holding every directory ([`examine`]), then
-/// what they decided: a new primary marked, the previous format migrated, a
-/// store whose layout was read recorded, and a published restore's
-/// secondary claims removed, all only once every check has passed.
+/// what they decided: a new primary marked, the previous format migrated. A
+/// store whose layout was read and the claims a published restore left are
+/// returned as found: the open may still refuse the store, which then stays
+/// as it is.
 fn prepare_held(
     config: &StorageConfig,
     dirs: &[&Path],
     resolved: &[PathBuf],
-) -> StorageResult<FormatOpen> {
+) -> StorageResult<(FormatOpen, Vec<PathBuf>)> {
     let examined = examine(config, dirs, resolved)?;
     let runs = coordinode_core::version::engine_format_version();
     let format = match (examined.format, dirs.first()) {
         (FormatDecision::Volatile, _) | (_, None) => FormatOpen::Volatile,
-        // What the marker did not record was read by the examination:
-        // recorded, so no later open reads it again.
+        // What the marker did not record was read by the examination.
         (
             FormatDecision::Current {
                 layout: MarkerLayout::Unverified | MarkerLayout::Timeline,
             },
             Some(&primary),
-        ) => {
-            let layout = MarkerLayout::TimelineAndImplications;
-            if config.disposable {
-                write_disposable_marker(primary, layout)?;
-            } else {
-                let none = crate::engine::footprint::Footprints::default();
-                write_marker(primary, runs, layout, &none)?;
-            }
-            FormatOpen::Current { layout }
-        }
+        ) => FormatOpen::Examined {
+            dir: primary.to_path_buf(),
+            disposable: config.disposable,
+        },
         (decision, Some(&primary)) => carry_out(primary, runs, decision)?,
     };
-    for dir in examined.left_by_published {
-        remove_claim(dir)?;
-    }
-    Ok(format)
+    let left_by_published = examined
+        .left_by_published
+        .into_iter()
+        .map(Path::to_path_buf)
+        .collect();
+    Ok((format, left_by_published))
 }
 
 /// What reading a directory's marker decides of its format, before
@@ -533,6 +569,7 @@ pub fn prepare_restoring(config: &StorageConfig, claim: RestoreClaim) -> Storage
     Ok(Prepared {
         format: prepare_primary(config)?,
         locks: claim.locks,
+        left_by_published: Vec::new(),
     })
 }
 

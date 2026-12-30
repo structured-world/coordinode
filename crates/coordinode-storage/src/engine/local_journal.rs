@@ -10,6 +10,7 @@
 //! whole entries from the end of the journal and never leaves a tree covering
 //! an index the journal no longer has unless that index is behind a purge.
 
+use core::ops::Range;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,6 +31,7 @@ use crate::engine::partition::Partition;
 use crate::engine::scope::{Scope, TreeId};
 use crate::error::{StorageError, StorageResult};
 use crate::oplog::entry::{OplogEntry, OplogOp};
+use crate::oplog::manager::FoundLog;
 use crate::placement::partition_wire_tag;
 
 /// What [`AFTER_LISTING`] runs.
@@ -72,11 +74,85 @@ pub(crate) enum Compaction {
     Overdue,
 }
 
+/// The tree whose local base records what every tree holds: the member's own
+/// consensus tree, which no other member's copy ever replaces.
+const RECORDING: TreeId = TreeId::system(Partition::Raft);
+
+/// The index below which every tree holds in its tables each local entry it
+/// took, from `base`, the recording tree's local base and its payload: what
+/// the last compaction recorded before it dropped a segment. 0, which proves
+/// nothing, where none recorded one.
+///
+/// # Errors
+///
+/// The payload is not a bound, or one past the base it lies in.
+fn recorded_bound(base: Option<(u64, &[u8])>) -> StorageResult<u64> {
+    let Some((base, payload)) = base.filter(|(_, payload)| !payload.is_empty()) else {
+        return Ok(0);
+    };
+    let bound = <[u8; 8]>::try_from(payload)
+        .map(u64::from_be_bytes)
+        .map_err(|_| {
+            StorageError::Serialization(format!(
+                "the bound every tree holds local entries below is {} bytes, expected 8",
+                payload.len()
+            ))
+        })?;
+    if bound > base {
+        return Err(StorageError::Serialization(format!(
+            "every tree is said to hold the local entries below {bound}, past the base \
+             {base} it is recorded in"
+        )));
+    }
+    Ok(bound)
+}
+
+/// What a store's trees say of its member-local journal, once they prove
+/// that no entry it lost is missing from any of them.
+pub(crate) struct Proven {
+    covered: HashMap<TreeId, TreeCoverage>,
+    /// The bound the recording tree's base carries ([`recorded_bound`]).
+    held_below: u64,
+}
+
+impl Proven {
+    /// Prove by the coverage records of `targets` that they hold every entry
+    /// the journal `found` no longer does. Changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// A tree lacks an index the journal no longer holds
+    /// ([`StorageError::CoverageUnprovable`]), or a coverage record cannot be
+    /// read.
+    pub(crate) fn by(targets: Targets<'_>, found: &FoundLog) -> StorageResult<Self> {
+        let mut covered: HashMap<TreeId, TreeCoverage> = HashMap::new();
+        for (id, tree) in targets.iter() {
+            covered.insert(id, TreeCoverage::read(tree, Domain::Local)?);
+        }
+        // A hole from index 0 is a purge's only as far as a compaction
+        // recorded that every tree held what it dropped; any other hole is a
+        // loss, which each tree must cover by its own record. The recording
+        // tree always covers its own.
+        let held_below = recorded_bound(covered.get(&RECORDING).and_then(TreeCoverage::base))?;
+        let purged = |id: TreeId, hole: &Range<u64>| {
+            id != RECORDING && hole.start == 0 && hole.end <= held_below
+        };
+        refuse_uncovered(found, &covered, purged)?;
+        Ok(Self {
+            covered,
+            held_below,
+        })
+    }
+}
+
 /// See the module docs.
 pub(crate) struct LocalJournal {
     log: Arc<Mutex<EmbeddedOplog>>,
     coverage: Coverage,
     dir: PathBuf,
+    /// The bound the recording tree's base carries ([`recorded_bound`]); read
+    /// and changed under the fold lock only.
+    held_below: AtomicU64,
     /// Entries appended since the last compaction.
     since_compaction: AtomicU64,
     /// Local entries between compactions: a compaction folds the base of
@@ -95,42 +171,29 @@ impl LocalJournal {
         endpoint.join("local-journal").join("0")
     }
 
-    /// Open the journal in `dir` and replay into `targets` (the system set
-    /// and every namespace's) every entry they do not cover.
+    /// Open the journal `found` was read from and replay into `targets` (the
+    /// system set and every namespace's) every entry they do not cover. A
+    /// history they do not prove whole is refused before a file of the
+    /// journal changes.
     ///
     /// # Errors
     ///
-    /// The journal cannot be read, a tree that holds local records lacks an
-    /// index the journal no longer holds ([`StorageError::CoverageUnprovable`]),
-    /// an entry records a namespace's tree without naming its namespace, or a
-    /// replay write fails.
+    /// As [`Proven::by`]; the journal cannot be opened, an entry records a
+    /// namespace's tree without naming its namespace, or a replay write
+    /// fails.
     pub(crate) fn open(
-        dir: &Path,
+        found: FoundLog,
         cfg: &OplogJournalConfig,
         targets: Targets<'_>,
         footprints: crate::engine::footprint::Footprints,
     ) -> StorageResult<Self> {
+        let Proven {
+            covered,
+            held_below,
+        } = Proven::by(targets, &found)?;
+        let dir = found.dir().to_path_buf();
         // No durable ceiling: local records do not bound a read view.
-        let mut log = EmbeddedOplog::open(dir, 0, cfg, None, footprints)?;
-        let entries = log.read_all()?;
-        let mut covered: HashMap<TreeId, TreeCoverage> = HashMap::new();
-        for (id, tree) in targets.iter() {
-            covered.insert(id, TreeCoverage::read(tree, Domain::Local)?);
-        }
-        // A purge first gives every tree that took an entry a durable base
-        // (see `compact`), so a tree with no local record took none of the
-        // purged prefix (the hole from index 0) and has nothing to prove
-        // there. A hole above it is a loss, not a purge: every tree must
-        // cover it.
-        let excused = |id: TreeId, hole_start: u64| {
-            hole_start == 0 && covered.get(&id).is_none_or(|c| !holds_local_records(c))
-        };
-        if !holes_covered(&entries, log.next_index(), &covered, excused) {
-            return Err(StorageError::CoverageUnprovable {
-                path: dir.display().to_string(),
-                entries: entries.len(),
-            });
-        }
+        let (mut log, entries) = EmbeddedOplog::open_found(found, cfg, None, footprints)?;
         // An index a tree covers is never handed out again, even when the
         // entry that held it was purged.
         log.advance_next_index(
@@ -175,7 +238,8 @@ impl LocalJournal {
         Ok(Self {
             log: Arc::new(Mutex::new(log)),
             coverage,
-            dir: dir.to_path_buf(),
+            dir,
+            held_below: AtomicU64::new(held_below),
             since_compaction: AtomicU64::new(0),
             compact_every: cfg.local_journal_compact_entries,
         })
@@ -257,26 +321,38 @@ impl LocalJournal {
         })
     }
 
-    /// Fold the applied prefix into the base of every tree that holds local
-    /// records; returns the base now written to all of them. `at` exceeds the
-    /// seqno of every marker below it.
+    /// Fold the applied prefix, `next`, into the base of every one of `trees`
+    /// that holds local records. `at` exceeds the seqno of every marker below
+    /// it. What the recording tree's base says of the purges stays as it is.
     fn fold<'t>(
         &self,
         trees: impl IntoIterator<Item = (TreeId, &'t AnyTree)>,
         next: u64,
         folded: &mut coverage::FoldGuard<'_>,
         at: u64,
-    ) -> u64 {
+    ) {
         for (id, tree) in trees {
-            let based = self.coverage.based(id);
-            if !self.holds_records(id) || based >= next {
-                continue;
+            if self.holds_records(id) && self.coverage.based(id) < next {
+                self.write_base(id, tree, next, at);
             }
-            coverage::write_fold(tree, Domain::Local, based, next, &[], at);
-            self.coverage.note_based(id, next);
         }
         folded.set_folded(next);
-        next
+    }
+
+    /// Write `next` as the base of tree `id`, the recording tree's with the
+    /// bound recorded so far. Under the fold lock.
+    fn write_base(&self, id: TreeId, tree: &AnyTree, next: u64, at: u64) {
+        let bound = self.held_below.load(Ordering::Relaxed).to_be_bytes();
+        let payload: &[u8] = if id == RECORDING { &bound } else { &[] };
+        coverage::write_fold(
+            tree,
+            Domain::Local,
+            self.coverage.based(id),
+            next,
+            payload,
+            at,
+        );
+        self.coverage.note_based(id, next);
     }
 
     /// Whether tree `id` took a local entry, now or before this open.
@@ -285,20 +361,28 @@ impl LocalJournal {
     }
 
     /// Fold the base of every tree that holds local records, flush those
-    /// trees through `flush`, and drop the segments they now cover durably.
+    /// trees through `flush`, record in the recording tree that every tree
+    /// holds what lies below, and only then drop the segments below.
     /// `trees` lists every tree open now, of every namespace: an entry is
-    /// dropped only once each tree it reached covers it, and a tree no
-    /// longer open is a dropped namespace's, whose entries nothing needs.
+    /// dropped only once each tree it reached covers it. A tree not listed is
+    /// a dropped namespace's, whose entries nothing needs, or one closed for
+    /// being idle, whose tables hold what it took. It returns `None` while a
+    /// set of trees is out of reach with entries in no table: nothing is
+    /// dropped then, and the next record written tries again.
+    /// `fold_seqno` hands out a seqno above every one applied so far.
+    ///
+    /// Returns whether the journal was compacted.
     ///
     /// # Errors
     ///
-    /// A flush, the seal of the active segment or a removal fails.
+    /// A flush, the seal of the active segment or a removal fails, or
+    /// `trees` lacks the recording tree.
     pub(crate) fn compact(
         &self,
-        trees: impl FnOnce() -> Vec<(TreeId, AnyTree)>,
-        at: u64,
+        trees: impl FnOnce() -> Option<Vec<(TreeId, AnyTree)>>,
+        fold_seqno: impl Fn() -> u64,
         flush: impl Fn(&AnyTree) -> StorageResult<()>,
-    ) -> StorageResult<()> {
+    ) -> StorageResult<bool> {
         let below = {
             let mut folded = self.coverage.lock_folded();
             // The bound is taken before the trees are listed: an entry below
@@ -306,20 +390,38 @@ impl LocalJournal {
             // so the list holds it. A namespace opened after the listing
             // takes only entries at or above the bound, which stay.
             let next = self.coverage.applied_prefix();
-            let trees = trees();
+            // Drawn under the fold lock: a fold that ran before it wrote an
+            // older base at a lower seqno, which must not hide this one.
+            let at = fold_seqno();
+            let Some(trees) = trees() else {
+                tracing::debug!(dir = %self.dir.display(), "local journal compaction put off");
+                return Ok(false);
+            };
             #[cfg(test)]
             run_after_listing();
+            let Some((_, recording)) = trees.iter().find(|(id, _)| *id == RECORDING) else {
+                return Err(StorageError::PartitionNotFound {
+                    name: RECORDING.name(),
+                });
+            };
+            let others = || trees.iter().filter(|(id, _)| *id != RECORDING);
             self.fold(
-                trees.iter().map(|(id, tree)| (*id, tree)),
+                others().map(|(id, tree)| (*id, tree)),
                 next,
                 &mut folded,
                 at,
             );
-            for (id, tree) in &trees {
+            for (id, tree) in others() {
                 if self.holds_records(*id) {
                     flush(tree)?;
                 }
             }
+            // Last, in one write with the recording tree's own base: from
+            // here on every tree holds what lies below in its tables. It is
+            // written even when that tree took no entry.
+            self.held_below.store(next, Ordering::Relaxed);
+            self.write_base(RECORDING, recording, next, fold_seqno());
+            flush(recording)?;
             next
         };
         let mut log = self
@@ -331,7 +433,7 @@ impl LocalJournal {
         drop(log);
         self.since_compaction.store(0, Ordering::Relaxed);
         tracing::debug!(dir = %self.dir.display(), removed, below, "local journal compacted");
-        Ok(())
+        Ok(true)
     }
 
     /// Remove the journal's directory once [`Self::compact`] left every
@@ -362,11 +464,6 @@ impl LocalJournal {
     pub(crate) fn sync(&self) -> StorageResult<()> {
         sync_journal(&self.log)
     }
-}
-
-/// Whether a tree carries any local coverage: a base or a marker.
-fn holds_local_records(coverage: &TreeCoverage) -> bool {
-    coverage.has_record() || coverage.marked_indices().next().is_some()
 }
 
 /// The ops of an entry recording `writes`: the deployment's records first,
@@ -536,33 +633,60 @@ fn op_bytes(op: &OplogOp) -> u64 {
     }
 }
 
-/// Whether every index below `next` that `entries` lack (a purged prefix, a
-/// segment lost from the middle) is covered by each tree in `covered`, except
-/// where `skip(tree, hole_start)` excuses the tree from that hole. A tree
-/// without coverage for such an index would never be replayed the entry it
-/// may have missed.
-pub(crate) fn holes_covered<K: Copy + Eq + std::hash::Hash>(
+/// Refuse the journal `found` when it lost an entry some tree of `covered`
+/// does not account for, naming the first such run of indices and one such
+/// tree. `excused` is as for [`first_uncovered`].
+///
+/// # Errors
+///
+/// [`StorageError::CoverageUnprovable`].
+pub(crate) fn refuse_uncovered(
+    found: &FoundLog,
+    covered: &HashMap<TreeId, TreeCoverage>,
+    excused: impl Fn(TreeId, &Range<u64>) -> bool,
+) -> StorageResult<()> {
+    match first_uncovered(found.entries(), found.end(), covered, excused) {
+        None => Ok(()),
+        Some((tree, missing)) => Err(StorageError::CoverageUnprovable {
+            path: found.dir().display().to_string(),
+            tree: tree.to_string(),
+            from: missing.start,
+            to: missing.end,
+        }),
+    }
+}
+
+/// The first hole of the journal some tree of `covered` does not cover, with
+/// one such tree: a run of indices below `next` that `entries` lack (a purged
+/// prefix, a segment lost from the middle or the end). Such a tree would
+/// never be replayed an entry it may have missed. `excused(tree, hole)` tells
+/// that the tree has nothing of the hole to account for.
+fn first_uncovered(
     entries: &[OplogEntry],
     next: u64,
-    covered: &HashMap<K, TreeCoverage>,
-    skip: impl Fn(K, u64) -> bool,
-) -> bool {
-    let mut holes: Vec<(u64, u64)> = Vec::new();
+    covered: &HashMap<TreeId, TreeCoverage>,
+    excused: impl Fn(TreeId, &Range<u64>) -> bool,
+) -> Option<(TreeId, Range<u64>)> {
+    let mut holes: Vec<Range<u64>> = Vec::new();
     let mut expected = 0u64;
     for entry in entries {
         if entry.index > expected {
-            holes.push((expected, entry.index));
+            holes.push(expected..entry.index);
         }
         // Indices are far below u64::MAX: one per commit.
         expected = expected.max(entry.index + 1);
     }
     if next > expected {
-        holes.push((expected, next));
+        holes.push(expected..next);
     }
-    covered.iter().all(|(&part, c)| {
-        let base = c.base().map_or(0, |(base, _)| base);
-        holes.iter().all(|&(start, end)| {
-            skip(part, start) || (start.max(base)..end).all(|i| c.contains(i, 0))
-        })
+    holes.into_iter().find_map(|hole| {
+        let (&tree, _) = covered.iter().find(|&(&tree, c)| {
+            let base = c.base().map_or(0, |(base, _)| base);
+            !excused(tree, &hole) && !(hole.start.max(base)..hole.end).all(|i| c.contains(i, 0))
+        })?;
+        Some((tree, hole))
     })
 }
+
+#[cfg(test)]
+mod tests;

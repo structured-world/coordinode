@@ -144,10 +144,13 @@ directory: it would change definitions without keeping those records.
 
 ## Moving a directory from the previous release
 
-What decides is the `ENGINE_FORMAT` file. A directory whose file has the line
-`record-revisions` alone was written by a release that keeps no records of
-implications. When no node type in it declares `IMPLIES`, it opens as it is,
-and its first open records its layout as described above.
+Two things decide: the `ENGINE_FORMAT` file, and whether the directory can
+prove its journals whole (see
+[A journal that no longer holds every entry](#a-journal-that-no-longer-holds-every-entry)).
+A directory whose file has the line `record-revisions` alone was written by a
+release that keeps no records of implications. When no node type in it
+declares `IMPLIES` and its journals are whole, it opens as it is, and its
+first open records its layout as described above.
 
 When some type declares `IMPLIES`, the directory is refused, with an error
 naming the type, the label it implies and where the definition was found.
@@ -193,6 +196,45 @@ nothing. A member that cannot prove a definition's version while the leader
 can takes the leader's copy of the catalog and keeps the leader's version.
 Until then writers of that index are admitted against the definition as it
 stands, and catalog changes (`DROP`, `ALTER`, new indexes) work as usual.
+
+## A journal that no longer holds every entry
+
+A server keeps its own recovery records (its vote, the state of its indexes)
+in a journal of its own, `local-journal`, beside the replicated log. Once
+that journal has gathered enough entries, 4096 by default
+(`local_journal_compact_entries`), the server writes what they hold to the
+data files and removes them. This release records, with each removal, that
+every part of the store holds what was removed. Releases 0.20 and 0.21 did
+not.
+
+An open that finds entries missing therefore asks every part of the store
+whether it holds them. When one cannot show it, the open is refused with an
+error naming the journal, the first missing entry and the one after the last,
+and the part that cannot account for them. The same error reports real
+damage: a lost journal file, a lost part of the store.
+
+| Directory written by 0.20 or 0.21 | This release |
+|---|---|
+| Its journal still starts at its first entry | opens it |
+| Entries were removed, and every part of the store shows it holds them | opens it |
+| Entries were removed, and some part of the store cannot show it | refuses it, even when nothing was lost: the directory does not tell the two apart |
+
+Being refused changes nothing in the journals or the `ENGINE_FORMAT` file. To
+move the data:
+
+1. **Keep the refused directory** as it is, and work on a copy of it.
+2. **Take a logical backup from the copy** with the last release that ran on
+   the directory, provided it still opens the copy:
+   `coordinode backup --format json --output FILE`, once per namespace
+   (`--namespace NS`).
+3. **Restore** every backup into an empty directory with this release and
+   check the data before the old directory goes.
+
+Do not start an older release on a directory a newer one has already written
+to. When no release opens the copy, do not remove the journal to get past the
+error: that hides the loss and does not bring the entries back. A member of a
+group whose other members are healthy can be added back from an empty
+directory instead; keep the refused one until it has caught up.
 
 ## Watching a move
 

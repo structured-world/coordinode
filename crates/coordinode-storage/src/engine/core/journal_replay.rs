@@ -19,7 +19,7 @@ use std::sync::Arc;
 use lsm_tree::AbstractTree as _;
 use lsm_tree::AnyTree;
 
-use super::deployment_bootstrap::{DeploymentRebuild, RebuildInputs};
+use super::deployment_bootstrap::{RebuildInputs, Settled};
 use super::namespace_open::{self, TreeOpener};
 use super::{
     OpenRepair, RebuildTarget, group_history_evidence, read_rebuild_intents, write_rebuild_intent,
@@ -38,6 +38,7 @@ use crate::engine::pending::PendingCommits;
 use crate::engine::scope::{NamespaceId, Scope, TreeId};
 use crate::error::{StorageError, StorageResult};
 use crate::oplog::entry::{OplogEntry, OplogOp};
+use crate::oplog::manager::FoundLog;
 
 /// One journalled `STORAGE COLUMNAR` row, kept for the second pass.
 #[cfg(feature = "columnar")]
@@ -109,8 +110,9 @@ impl<'a> JournalReplay<'a> {
     }
 
     /// Open the journal and replay it into every tree that lacks an entry
-    /// of it, running `rebuild`, the one the deployment's records are owed,
-    /// before the replay; `repair` is the repair it answers.
+    /// of it, running the rebuild `settled` says the deployment's records are
+    /// owed before the replay; `repair` is the repair it answers. A refusal
+    /// comes before the first change to the store.
     ///
     /// # Errors
     ///
@@ -122,7 +124,7 @@ impl<'a> JournalReplay<'a> {
         mut self,
         mut journal_config: OplogJournalConfig,
         pending_commits: &Arc<PendingCommits>,
-        rebuild: Option<DeploymentRebuild>,
+        settled: Settled,
         repair: Option<&OpenRepair>,
     ) -> StorageResult<Replayed> {
         // No oplog-eligible (Durable/Degraded) endpoint: an in-memory /
@@ -144,39 +146,52 @@ impl<'a> JournalReplay<'a> {
             });
         }
         let dir = endpoint.path.join("oplog").join("0");
-        let mut journal = EmbeddedOplog::open(
-            &dir,
-            0,
+        // Read and judged before anything of the store changes: a refused
+        // one keeps its files as they are.
+        let found = FoundLog::read(&dir, 0)?;
+        let damaged = self.read_coverage(settled.owed.is_some())?;
+        crate::engine::local_journal::refuse_uncovered(&found, &self.covered, |id, _| {
+            self.rebuilding.contains(&id)
+        })?;
+        // One past the last entry applied, as the journal and every other
+        // tree say. An index a tree records as covered, or that a segment
+        // past a loss held, is never handed out again.
+        let next = self
+            .covered
+            .values()
+            .map(TreeCoverage::next_uncovered)
+            .fold(found.end(), u64::max);
+        let rebuild = settled
+            .rebuild
+            .map(|rebuild| {
+                rebuild.prove(
+                    self.config,
+                    self.footprints,
+                    self.opener.repair_policy,
+                    found.entries(),
+                    next,
+                )
+            })
+            .transpose()?;
+        // No missing history is refused from here on. The rebuilds owed are
+        // on disk before the journal is repaired and before a tree is
+        // cleared.
+        if let Some(owed) = settled.owed {
+            owed.write(self.config.data_dir(), self.footprints)?;
+        }
+        for id in damaged {
+            write_rebuild_intent(self.config.data_dir(), RebuildTarget::Tree(id))?;
+        }
+        let (mut journal, entries) = EmbeddedOplog::open_found(
+            found,
             &journal_config,
             Some(Arc::clone(pending_commits)),
             self.footprints.clone(),
         )?;
-        let entries = journal.read_all()?;
-        self.read_coverage()?;
-        if !crate::engine::local_journal::holes_covered(
-            &entries,
-            journal.next_index(),
-            &self.covered,
-            |id: TreeId, _| self.rebuilding.contains(&id),
-        ) {
-            return Err(StorageError::CoverageUnprovable {
-                path: dir.display().to_string(),
-                entries: entries.len(),
-            });
-        }
-        // An index a tree records as covered is never handed out again, even
-        // when the segments that held it are gone.
-        journal.advance_next_index(
-            self.covered
-                .values()
-                .map(TreeCoverage::next_uncovered)
-                .max()
-                .unwrap_or(0),
-        );
-        // The deployment records' rebuild, before the replay: every entry
-        // below this index is applied, as the journal and every other tree
-        // say, and the rebuilt tree holds them all. The replay below leaves
-        // the tree to it.
+        journal.advance_next_index(next);
+        // The deployment records' rebuild, before the replay: the rebuilt
+        // tree holds every entry below `next`, and the replay leaves the tree
+        // to it.
         let deployment_rebuilt = rebuild.is_some();
         if let Some(rebuild) = rebuild {
             rebuild.run(RebuildInputs {
@@ -185,9 +200,7 @@ impl<'a> JournalReplay<'a> {
                 repair,
                 seqno: &self.opener.seqno,
                 footprints: self.footprints,
-                repair_policy: self.opener.repair_policy,
                 entries: &entries,
-                next: journal.next_index(),
             })?;
         }
         self.replay(&entries)?;
@@ -216,22 +229,32 @@ impl<'a> JournalReplay<'a> {
     ///
     /// A tree whose rebuild was cut short is left alone: its record no longer
     /// says what it holds, and the repair that follows rebuilds it from the
-    /// checkpoint and this journal.
-    fn read_coverage(&mut self) -> StorageResult<()> {
+    /// checkpoint and this journal. So is one whose record is damaged: those
+    /// are returned, for the caller to owe them their rebuild once the store
+    /// is not refused. `records_owed` says the deployment's records are owed
+    /// one whose intent is not on disk yet.
+    fn read_coverage(&mut self, records_owed: bool) -> StorageResult<Vec<TreeId>> {
         let data_dir = self.config.data_dir();
         // A rebuild owed already keeps its intent as it is: the Schema
         // tree's holds the records the rebuild puts back.
         self.owed = read_rebuild_intents(data_dir)?.trees;
+        if records_owed {
+            self.owed.push(TreeId::system(Partition::Deployment));
+        }
         let system = self
             .trees
             .iter()
             .map(|(&part, tree)| (TreeId::system(part), tree));
         let namespaces = self.namespace_sets.values().flat_map(SetTrees::iter);
+        let mut damaged = Vec::new();
         for (id, tree) in system.chain(namespaces) {
-            note_coverage(id, tree, &self.owed, self.config, &mut self.covered)?;
+            let readable = note_coverage(id, tree, &mut self.covered)?;
+            if !readable && !self.owed.contains(&id) {
+                damaged.push(id);
+            }
         }
-        self.rebuilding = read_rebuild_intents(data_dir)?.trees;
-        Ok(())
+        self.rebuilding = self.owed.iter().chain(&damaged).copied().collect();
+        Ok(damaged)
     }
 
     /// Apply each of `entries` to the trees that lack it, in journal order.
@@ -344,7 +367,10 @@ impl<'a> JournalReplay<'a> {
         let (set, repairs) = self.opener.open_namespace(id, self.records)?;
         self.open_repairs.extend(repairs);
         for (tree_id, tree) in set.iter() {
-            note_coverage(tree_id, tree, &self.owed, self.config, &mut self.covered)?;
+            let readable = note_coverage(tree_id, tree, &mut self.covered)?;
+            if !readable && !self.owed.contains(&tree_id) {
+                write_rebuild_intent(self.config.data_dir(), RebuildTarget::Tree(tree_id))?;
+            }
         }
         self.namespace_sets.insert(id, set);
         Ok(Some(id))
@@ -375,26 +401,24 @@ impl<'a> JournalReplay<'a> {
     }
 }
 
-/// Record in `covered` what tree `id` says it holds of the journal. A tree
-/// whose record is damaged no longer says what it holds: like a rebuild cut
-/// short, it is left out (and so out of the replay) and owed a rebuild from
-/// the latest checkpoint, under an intent written unless `owed` holds one.
+/// Record in `covered` what tree `id` says it holds of the journal, and
+/// return whether its record is readable. A tree whose record is damaged no
+/// longer says what it holds: like a rebuild cut short, it is left out (and
+/// so out of the replay), and the caller owes it a rebuild from the latest
+/// checkpoint.
 ///
 /// # Errors
 ///
-/// The record cannot be read for another reason, or the intent cannot be
-/// written.
+/// The record cannot be read for another reason.
 fn note_coverage(
     id: TreeId,
     tree: &AnyTree,
-    owed: &[TreeId],
-    config: &StorageConfig,
     covered: &mut HashMap<TreeId, TreeCoverage>,
-) -> StorageResult<()> {
+) -> StorageResult<bool> {
     match TreeCoverage::read(tree, Domain::Journal) {
         Ok(record) => {
             covered.insert(id, record);
-            Ok(())
+            Ok(true)
         }
         Err(e) if e.is_data_damage() => {
             tracing::warn!(
@@ -403,10 +427,7 @@ fn note_coverage(
                 "a tree's journal coverage record is damaged; the tree is rebuilt from the \
                  latest checkpoint"
             );
-            if !owed.contains(&id) {
-                write_rebuild_intent(config.data_dir(), RebuildTarget::Tree(id))?;
-            }
-            Ok(())
+            Ok(false)
         }
         Err(e) => Err(e),
     }
