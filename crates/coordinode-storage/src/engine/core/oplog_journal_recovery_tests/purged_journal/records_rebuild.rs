@@ -11,14 +11,15 @@ use coordinode_core::txn::operation::{
 };
 use coordinode_core::txn::proposal::{Mutation, PartitionId, in_namespace};
 use coordinode_core::txn::write_concern::Journal;
+use lsm_tree::fs::{Fault, FaultOp, FaultRule};
 
 use super::super::PowerRig;
 use super::{PURGES, Purge, Store, config_of};
 use crate::engine::footprint::Admit;
 use crate::engine::operations::operation_outcome;
 use crate::engine::partition::Partition;
-use crate::engine::rebuild::{CHECKPOINT_PREFIX, Rebuild, checkpoint_root};
-use crate::engine::scope::NamespaceId;
+use crate::engine::rebuild::{CHECKPOINT_PREFIX, Rebuild, RebuildRefusal, checkpoint_root};
+use crate::engine::scope::{NamespaceId, TreeId};
 use crate::error::StorageError;
 
 const ISSUER: IssuerId = IssuerId([0x5a; ISSUER_ID_LEN]);
@@ -270,6 +271,220 @@ fn an_operation_committed_before_the_clear_of_a_records_rebuild_counts_once() {
     for purge in PURGES {
         a_change_outlives_the_rebuild(Change::Operation, When::BeforeTheClear, purge);
     }
+}
+
+/// What a reader without a lock finds of the catalog: the namespace of a name,
+/// and how many the catalog lists.
+fn read_catalog(deployment: &crate::engine::core::Deployment) -> (Option<NamespaceId>, usize) {
+    let named = crate::engine::metadata::namespace_by_name(deployment, "busy").expect("by name");
+    let listed = deployment
+        .system_prefix_scan(
+            Partition::Deployment,
+            coordinode_core::namespace::NAMESPACE_RECORD_PREFIX,
+        )
+        .expect("scan");
+    let listed = listed.map(|row| row.into_inner().expect("a record"));
+    (named, listed.count())
+}
+
+/// The catalog is read without a lock, so a namespace that exists is found at
+/// every step of the rebuild: once its rows are kept, and once the tree is
+/// changed. A drop of it that met the gap was answered as if it was done.
+#[test]
+fn a_records_rebuild_never_shows_a_namespace_missing() {
+    let rig = PowerRig::new();
+    let config = config_of(&rig);
+    let root = config.endpoints[0].path.clone();
+    let store = Store::open(&config, "open");
+    let (busy, _other) = (store.create("busy"), store.create("other"));
+    let before = read_catalog(&store.deployment);
+    assert_eq!(before.0, Some(busy));
+    let base = checkpoint(&store, &root, 0);
+
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let look = |step: &'static str| {
+        let (deployment, seen) = (Arc::clone(&store.deployment), Arc::clone(&seen));
+        Box::new(move || seen.lock().push((step, read_catalog(&deployment))))
+    };
+    *store.deployment.on_rows_kept.lock() = Some(look("rows kept"));
+    store
+        .deployment
+        .set_rebuild_cleared_hook(Some(look("tree changed")));
+    let engine = store.deployment.engine(busy).expect("bind");
+    let rebuilt = engine
+        .repair_partition_from_checkpoint(&base, &[], Partition::Deployment)
+        .expect("rebuild");
+    // The hook holds the store.
+    store.deployment.set_rebuild_cleared_hook(None);
+    assert!(matches!(rebuilt, Rebuild::Rebuilt { .. }), "{rebuilt:?}");
+    assert_eq!(
+        *seen.lock(),
+        [("rows kept", before), ("tree changed", before)]
+    );
+    assert_eq!(read_catalog(&store.deployment), before, "after it");
+    drop(engine);
+    rig.cut(store.deployment);
+
+    let store = Store::open(&config, "reopen");
+    assert_eq!(read_catalog(&store.deployment), before, "reopened");
+    rig.cut(store.deployment);
+}
+
+/// A read that took its moment before the records were replaced and reached
+/// the tree after is answered from the new ones; one asked for that very
+/// moment is refused, not told the namespace does not exist.
+#[test]
+fn a_read_begun_before_the_records_were_replaced_is_answered() {
+    let rig = PowerRig::new();
+    let config = config_of(&rig);
+    let root = config.endpoints[0].path.clone();
+    let store = Store::open(&config, "open");
+    let busy = store.create("busy");
+    let base = checkpoint(&store, &root, 0);
+    let engine = store.deployment.engine(busy).expect("bind");
+    let taken = store.deployment.current_seqno();
+    let rebuilt = engine
+        .repair_partition_from_checkpoint(&base, &[], Partition::Deployment)
+        .expect("rebuild");
+    assert!(matches!(rebuilt, Rebuild::Rebuilt { .. }), "{rebuilt:?}");
+
+    let name = coordinode_core::namespace::namespace_name_key("busy");
+    let asked = std::cell::RefCell::new(Vec::new());
+    // The first moment asked for is the one taken before the rebuild.
+    let read = store
+        .deployment
+        .read_system_from(Partition::Deployment, taken, |tree, now| {
+            use lsm_tree::AbstractTree as _;
+            asked.borrow_mut().push(now);
+            match tree.get(&name, now) {
+                Err(lsm_tree::Error::SnapshotBelowRetention { .. }) => Ok(None),
+                read => Ok(Some(read?)),
+            }
+        })
+        .expect("read");
+    assert!(read.is_some(), "the namespace's name is gone");
+    let asked = asked.into_inner();
+    assert!(
+        matches!(asked.as_slice(), [first, second] if *first == taken && *second > taken),
+        "asked at {asked:?}, taken {taken}"
+    );
+    let at_it = store
+        .deployment
+        .system_snapshot_get(&taken, Partition::Deployment, &name);
+    assert!(
+        matches!(
+            at_it,
+            Err(StorageError::Engine(
+                lsm_tree::Error::SnapshotBelowRetention { .. }
+            ))
+        ),
+        "{at_it:?}"
+    );
+    drop(engine);
+    rig.cut(store.deployment);
+}
+
+/// A rebuild that fails while the new records are written leaves the old ones
+/// serving, and stays owed: the next open finishes it.
+#[test]
+fn a_records_rebuild_cut_before_the_replacement_changes_nothing() {
+    let rig = PowerRig::new();
+    let config = config_of(&rig);
+    let root = config.endpoints[0].path.clone();
+    let store = Store::open(&config, "open");
+    let busy = store.create("busy");
+    store.write(busy, &["a"]);
+    let base = checkpoint(&store, &root, 0);
+    let late = store.create("late");
+    let before = read_catalog(&store.deployment);
+    let records = TreeId::system(Partition::Deployment);
+    let tables = config.endpoints[0].path.join(records.dir());
+
+    let faults = Arc::clone(&rig.faults);
+    let under = tables.display().to_string();
+    *store.deployment.on_rows_kept.lock() = Some(Box::new(move || {
+        faults.arm(
+            FaultRule::new(FaultOp::Open, Fault::Error(lsm_tree::io::ErrorKind::Other))
+                .on_path(under),
+        );
+    }));
+    let engine = store.deployment.engine(busy).expect("bind");
+    let since = engine
+        .oplog_read_since(engine.checkpoint_replay_floor(&base).expect("floor"))
+        .expect("read the journal")
+        .expect("a journal");
+    let failed = engine.repair_partition_from_checkpoint(&base, &since, Partition::Deployment);
+    rig.faults.clear();
+    assert!(failed.is_err(), "{failed:?}");
+    assert_eq!(read_catalog(&store.deployment), before, "after the failure");
+    assert_eq!(store.deployment.namespace_id("late").expect("late"), late);
+    assert!(
+        store
+            .deployment
+            .pending_rebuilds()
+            .expect("intents")
+            .contains(&records),
+        "the rebuild is owed no more"
+    );
+    drop(engine);
+    rig.cut(store.deployment);
+
+    let store = Store::open(&config, "reopen");
+    assert_eq!(read_catalog(&store.deployment), before, "reopened");
+    store.assert_holds(busy, &["a"], "reopened");
+    rig.cut(store.deployment);
+}
+
+/// A checkpoint whose copy of the records is damaged is refused as a source:
+/// the records stand as they were, no rebuild is owed, and nothing of the copy
+/// stays in the store.
+#[test]
+fn a_records_rebuild_from_a_damaged_checkpoint_is_refused() {
+    let rig = PowerRig::new();
+    let config = config_of(&rig);
+    let root = config.endpoints[0].path.clone();
+    let store = Store::open(&config, "open");
+    let busy = store.create("busy");
+    let base = checkpoint(&store, &root, 0);
+    let before = read_catalog(&store.deployment);
+    let records = TreeId::system(Partition::Deployment);
+
+    let tables = base.join(records.dir()).join("tables");
+    let mut damaged = 0;
+    for entry in std::fs::read_dir(&tables).expect("list the copy") {
+        let path = entry.expect("entry").path();
+        let mut bytes = std::fs::read(&path).expect("read a table");
+        // Files made ahead of their tables are empty.
+        if bytes.is_empty() {
+            continue;
+        }
+        let len = bytes.len();
+        for at in [len / 8, len / 4, len / 2] {
+            bytes[at] ^= 0xff;
+        }
+        // Under a new inode: the checkpoint may share it with the live tree.
+        std::fs::remove_file(&path).expect("unlink");
+        std::fs::write(&path, &bytes).expect("write the damage");
+        damaged += 1;
+    }
+    assert!(damaged > 0, "the copy holds no table");
+
+    let engine = store.deployment.engine(busy).expect("bind");
+    let refused = engine
+        .repair_partition_from_checkpoint(&base, &[], Partition::Deployment)
+        .expect("a refusal");
+    assert!(
+        matches!(refused, Rebuild::Refused(RebuildRefusal::CheckpointDamaged)),
+        "{refused:?}"
+    );
+    assert_eq!(read_catalog(&store.deployment), before);
+    let owed = store.deployment.pending_rebuilds().expect("intents");
+    assert!(!owed.contains(&records), "{owed:?}");
+    assert!(!root.join("deployment-source").exists(), "the copy stays");
+    // Nothing holds a later command off.
+    store.create("late");
+    drop(engine);
+    rig.cut(store.deployment);
 }
 
 /// With no room left to admit a write, the rebuild puts back the rows it kept

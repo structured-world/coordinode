@@ -544,6 +544,101 @@ fn a_cut_replacement_of_the_vectors_is_run_again() {
     assert_a_cut_replacement_is_run_again(&vectors(Found::ByAFullCheck));
 }
 
+/// A type is being changed to imply the indexed label and the index has been
+/// prepared for it, so the tree holds the vectors of that type's nodes as
+/// well. Replaced now, it still does; those of a type the change does not name
+/// are nobody's. Bug prevented: only the nodes carrying the label by the facts
+/// in force were read, and the index, which has the others in its graph, does
+/// not store them again when the change comes into force.
+#[test]
+fn a_full_repair_keeps_the_vectors_of_a_change_being_certified() {
+    use coordinode_query::index::{lifecycle::AFTER_PREPARED, vector_repair::repair_vectors};
+    use coordinode_storage::engine::vector_keys::{decode_vector_key, encode_f32_value};
+    use std::sync::mpsc::channel;
+    const SOON: Duration = Duration::from_secs(30);
+
+    let dir = TempDir::new().expect("tempdir");
+    let mut db = Database::open_with_config(durable_cfg(&dir)).expect("open");
+    // Of each label's node, its identity and its vector as the tree holds it.
+    let mut nodes = Vec::new();
+    for (label, vector) in [
+        ("Item", [0.1_f32, 1.0, -2.5]),
+        ("Task", [0.2, 2.0, -3.5]),
+        ("Other", [0.3, 3.0, -4.5]),
+    ] {
+        for ddl in [
+            format!("CREATE NODE TYPE {label} WITH (title: STRING)"),
+            format!("ALTER LABEL {label} SET SCHEMA FLEXIBLE"),
+        ] {
+            db.execute_cypher(&ddl).expect("declare");
+        }
+        let created = db
+            .execute_cypher_with_params(
+                &format!("CREATE (n:{label} {{embedding: $vector}}) RETURN id(n) AS id"),
+                HashMap::from([("vector".to_owned(), Value::Vector(vector.to_vec()))]),
+            )
+            .expect("create");
+        let Some(Value::Int(id)) = created[0].get("id") else {
+            unreachable!("no identity: {created:?}")
+        };
+        nodes.push((*id as u64, encode_f32_value(&vector)));
+    }
+    db.create_vector_index(
+        "item_embedding",
+        "Item",
+        "embedding",
+        VectorIndexConfig {
+            dimensions: 3,
+            metric: VectorMetric::L2,
+            ..VectorIndexConfig::default()
+        },
+    )
+    .expect("create index");
+    let engine = db.engine_shared();
+    let stored = || -> BTreeMap<u64, Vec<u8>> {
+        rows(&engine, Partition::VectorF32)
+            .into_iter()
+            .map(|(key, value)| (decode_vector_key(&key).expect("a vector's key").2, value))
+            .collect()
+    };
+    let of = |count: usize| -> BTreeMap<u64, Vec<u8>> { nodes[..count].iter().cloned().collect() };
+    assert_eq!(stored(), of(1), "by the facts in force");
+
+    // The change is held once the index is prepared for it, undecided.
+    let (prepared, prepares) = channel();
+    let (decide, deciding) = channel::<()>();
+    *AFTER_PREPARED.lock() = Some(Box::new(move || {
+        prepared.send(()).unwrap_or_default();
+        deciding.recv_timeout(SOON).unwrap_or_default();
+    }));
+    std::thread::scope(|scope| {
+        let altering = scope.spawn(|| {
+            db.execute_cypher_shared_with(
+                "ALTER NODE TYPE Task SET IMPLIES (Item)",
+                None,
+                None,
+                &crate::db::StatementOptions::default(),
+            )
+        });
+        prepares.recv_timeout(SOON).expect("the index is prepared");
+        assert_eq!(stored(), of(2), "prepared for the change");
+        let repaired =
+            repair_vectors(&engine, crate::repair::NODE_SHARD, None, true).expect("repair");
+        assert!(matches!(repaired, Rebuild::Rebuilt { .. }), "{repaired:?}");
+        assert_eq!(stored(), of(2), "repaired");
+        decide.send(()).expect("the change is held");
+        altering
+            .join()
+            .expect("the ALTER thread")
+            .expect("the change comes into force");
+    });
+    let implied = db
+        .execute_cypher("MATCH (n:Item) RETURN id(n) AS id")
+        .expect("the nodes of the label");
+    assert_eq!(implied.len(), 2, "in force: {implied:?}");
+    assert_eq!(stored(), of(2), "in force");
+}
+
 /// Every payload but the `lost` one reads as before, and that one is an
 /// error, never an absence.
 fn assert_the_rest_reads(engine: &StorageEngine, damaged: &Damaged, lost: &[u8], when: &str) {

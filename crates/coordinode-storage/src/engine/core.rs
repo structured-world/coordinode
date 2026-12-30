@@ -4219,7 +4219,9 @@ impl StorageEngine {
     /// The deployment's records take no command while they are rebuilt: one
     /// issued meanwhile (a namespace created or dropped, a grant, a client
     /// operation's outcome) waits, and one acknowledged after `oplog_since`
-    /// was read is replayed from the journal too.
+    /// was read is replayed from the journal too. They are read all the
+    /// while, so they are replaced in one step, by their newest versions: a
+    /// read at a snapshot from before the rebuild is refused afterwards.
     ///
     /// Same-disk checkpoints only protect against localized corruption;
     /// whole-device loss requires an off-device backup (PITR).
@@ -4239,6 +4241,9 @@ impl StorageEngine {
         };
         if rebuild::written_past_journal(partition) {
             return Ok(Rebuild::Refused(RebuildRefusal::NotJournalled));
+        }
+        if partition == Partition::Deployment {
+            return self.rebuild_records(coverage, checkpoint_dir, oplog_since);
         }
 
         // 1. Prove the state before touching the live partition, against the
@@ -4261,32 +4266,9 @@ impl StorageEngine {
         }
         let held = TreeCoverage::read(&source, Domain::Journal)?;
         let alone = self.rebuild_alone()?;
-        // Every unit that writes the deployment's records is decided over
-        // them, under one of these locks, held until it is applied: none is
-        // decided over the half rebuilt tree, or applied to it and then
-        // cleared away. After the set of trees, whose holders commit.
-        let records = partition == Partition::Deployment;
-        let _decisions = records.then(|| {
-            (
-                self.operation_decisions.lock_all(),
-                self.metadata_exclusive(),
-            )
-        });
-        // What is recorded of the closed namespaces, and the bound of the
-        // last purge, change under the fold lock, at a close and at a purge:
-        // neither comes between the reads below and what is written of them.
-        let _folded = records.then(|| coverage.lock_folded());
         // Read once: the coverage written in step 4 is exactly what was proved.
         let (next, above) = coverage.applied_snapshot();
-        // After the snapshot: whatever it counts as applied was journalled
-        // before, so it is in the caller's part of the journal or in this one.
-        let journalled_since = if records {
-            self.journal_past(checkpoint_dir, oplog_since)?
-        } else {
-            Vec::new()
-        };
-        let oplog_since = || oplog_since.iter().chain(&journalled_since);
-        if let Some(refusal) = rebuild::uncovered_entry(&held, oplog_since(), (next, &above)) {
+        if let Some(refusal) = rebuild::uncovered_entry(&held, oplog_since, (next, &above)) {
             return Ok(Rebuild::Refused(refusal));
         }
         let source_floor = source.retention_floor();
@@ -4294,38 +4276,9 @@ impl StorageEngine {
         let source_bindings = ckpt.installations_of(partition).map(|i| i.current());
 
         // The clear below removes this node's own records with the rest of
-        // the tree, so they are read first and put back after the base. A
-        // checkpoint's copy of them is no proof of what they are now (a route
-        // or a member record changed since), so a live tree that cannot give
-        // them leaves the rebuild refused. The consensus state (vote, log) is
-        // not taken back from an older copy either: an older vote would let
-        // this node vote twice in one term, so none is reinstated. A rebuild
-        // a crash cut short after its clear kept them in its intent, which
-        // is read in place of the cleared tree.
-        let kept = match read_kept_rows(&self.data_dir, self.tree_id(partition)).transpose() {
-            Some(kept) => {
-                kept.and_then(|kept| self.with_closed_sets_now(coverage, partition, kept))
-            }
-            None => self.node_local_rows(partition),
-        };
-        let local = match kept {
-            Ok(local) => local,
-            Err(e) if partition == Partition::Raft => {
-                tracing::warn!(
-                    partition = partition.name(),
-                    error = %e,
-                    "this node's consensus records could not be read from the damaged tree"
-                );
-                Rows::new()
-            }
-            Err(e) => {
-                tracing::error!(
-                    partition = partition.name(),
-                    error = %e,
-                    "this node's own records could not be read from the damaged tree"
-                );
-                return Ok(Rebuild::Refused(RebuildRefusal::LocalStateLost));
-            }
+        // the tree, so they are read first and put back after the base.
+        let Some(local) = self.kept_of_damaged(coverage, partition)? else {
+            return Ok(Rebuild::Refused(RebuildRefusal::LocalStateLost));
         };
 
         // 2. Physically clear the live (corrupt) tables, reinstall the base.
@@ -4335,10 +4288,6 @@ impl StorageEngine {
         //    ChecksumMismatch. The clear is on disk at once while the rebuilt
         //    data is not, so the intent goes first, with the records kept.
         let repair = self.begin_rebuild_keeping(self.tree_id(partition), &local, alone)?;
-        #[cfg(test)]
-        if let Some(hook) = self.on_rows_kept.lock().take() {
-            hook();
-        }
         self.clear_partition_tree(partition, self.tree(partition)?)?;
         let mut versions = 0;
         for event in rebuild::tree_history(&source)? {
@@ -4348,17 +4297,9 @@ impl StorageEngine {
         }
         drop(source);
         drop(ckpt);
-        // Those of the closed namespaces wait for the catalog the replay
-        // brings: one dropped since has none.
-        let closed = |key: &[u8]| {
-            (partition == Partition::Deployment)
-                .then(|| closed_sets::namespace_of(key))
-                .flatten()
-        };
         // Not admitted, as nothing the rebuild writes is: the clear gave their
-        // room back, and a refusal would have the journal reclaimed from
-        // here, which waits for the fold lock this holds.
-        for (key, value) in local.iter().filter(|(key, _)| closed(key).is_none()) {
+        // room back.
+        for (key, value) in &local {
             self.put_admitted(partition, key, value)?;
         }
 
@@ -4368,14 +4309,7 @@ impl StorageEngine {
         //    its own record, not a journal position: a commit landing while
         //    the checkpoint was taken can be in it or not.
         let tree = self.tree(partition)?;
-        let replayed = self.replay_into_rebuilt(partition, &held, oplog_since())?;
-        for (key, value) in &local {
-            if let Some(namespace) = closed(key)
-                && namespace_open::live_at(tree, namespace, lsm_tree::SeqNo::MAX)?
-            {
-                self.put_admitted(partition, key, value)?;
-            }
-        }
+        let replayed = self.replay_into_rebuilt(partition, &held, oplog_since)?;
         self.coordinator.flush_trigger().wrote_unmeasured();
         self.rebind_coverage(partition, next, &above)?;
         // 4. With the history written out and the intent still in place, serve
@@ -4387,6 +4321,46 @@ impl StorageEngine {
         // lost is restored.
         self.acknowledge_open_repair(self.tree_id(partition))?;
         Ok(Rebuild::Rebuilt { versions, replayed })
+    }
+
+    /// This node's own records in the damaged tree of `partition`, for the
+    /// rebuilt one, or `None` when the tree cannot give them. A checkpoint's
+    /// copy of them is no proof of what they are now: a route or a member
+    /// record changed since. The consensus state (vote, log) is not taken
+    /// back from an older copy either: an older vote would let this node vote
+    /// twice in one term, so one that cannot be read is given as none. A
+    /// rebuild cut short kept the records in its intent, which is read in
+    /// place of the tree.
+    fn kept_of_damaged(
+        &self,
+        coverage: &Coverage,
+        partition: Partition,
+    ) -> StorageResult<Option<Rows>> {
+        let kept = match read_kept_rows(&self.data_dir, self.tree_id(partition)).transpose() {
+            Some(kept) => {
+                kept.and_then(|kept| self.with_closed_sets_now(coverage, partition, kept))
+            }
+            None => self.node_local_rows(partition),
+        };
+        match kept {
+            Ok(kept) => Ok(Some(kept)),
+            Err(e) if partition == Partition::Raft => {
+                tracing::warn!(
+                    partition = partition.name(),
+                    error = %e,
+                    "this node's consensus records could not be read from the damaged tree"
+                );
+                Ok(Some(Rows::new()))
+            }
+            Err(e) => {
+                tracing::error!(
+                    partition = partition.name(),
+                    error = %e,
+                    "this node's own records could not be read from the damaged tree"
+                );
+                Ok(None)
+            }
+        }
     }
 
     /// Whether `copy`, a checkpoint's copy of tree `id`, holds a damaged
@@ -5526,6 +5500,11 @@ impl StorageEngine {
         };
         if rebuild::written_past_journal(partition) {
             return Ok(Rebuild::Refused(RebuildRefusal::NotJournalled));
+        }
+        // Read without a lock all the while: no range of them is taken out
+        // and put back.
+        if partition == Partition::Deployment {
+            return self.rebuild_records(coverage, checkpoint_dir, oplog_since);
         }
         let ranges = self.addressed_ranges(partition, ranges)?;
         // 1. Open the checkpoint read-only and export the base rows inside
@@ -8295,10 +8274,59 @@ impl Deployment {
     ///
     /// `part` has no tree in the system set, or the read fails.
     pub fn system_get(&self, part: Partition, key: &[u8]) -> StorageResult<Option<bytes::Bytes>> {
-        let value = self
-            .system_tree(part)?
-            .get(key, self.coordinator.current_seqno())?;
+        let value = self.read_system_now(part, |tree, now| match tree.get(key, now) {
+            Err(lsm_tree::Error::SnapshotBelowRetention { .. }) => Ok(None),
+            read => Ok(Some(read?)),
+        })?;
         Ok(crate::engine::revision::user_bytes(part, key, value)?)
+    }
+
+    /// Read the system set's `part` as it is now with `read`, which answers
+    /// `None` when the tree no longer serves the moment it was given: the
+    /// tree was replaced after the moment was taken, and is read again at a
+    /// later one.
+    fn read_system_now<T>(
+        &self,
+        part: Partition,
+        read: impl Fn(&lsm_tree::AnyTree, lsm_tree::SeqNo) -> StorageResult<Option<T>>,
+    ) -> StorageResult<T> {
+        self.read_system_from(part, self.coordinator.current_seqno(), read)
+    }
+
+    /// [`Self::read_system_now`], the moment first tried being `now`.
+    fn read_system_from<T>(
+        &self,
+        part: Partition,
+        mut now: lsm_tree::SeqNo,
+        read: impl Fn(&lsm_tree::AnyTree, lsm_tree::SeqNo) -> StorageResult<Option<T>>,
+    ) -> StorageResult<T> {
+        let tree = self.system_tree(part)?;
+        loop {
+            if let Some(read) = read(tree, now)? {
+                return Ok(read);
+            }
+            // A replacement takes its own moment before it is seen.
+            let later = self.coordinator.current_seqno();
+            if later <= now {
+                return Err(StorageError::SnapshotOutsideRetention {
+                    snapshot: now,
+                    watermark: first_readable_in(tree),
+                });
+            }
+            now = later;
+        }
+    }
+
+    /// The records of the system set's `part` under `prefix` now. The view
+    /// is the iterator's from its creation on: a later replacement of the
+    /// tree does not show in it.
+    fn scan_system_now(&self, part: Partition, prefix: &[u8]) -> StorageResult<StorageIter> {
+        self.read_system_now(part, |tree, now| {
+            let rows = coverage::user_prefix(part, tree, prefix, now);
+            // After the view is taken: one refused holds only the refusal.
+            let served = now == 0 || tree.retention_floor() < now;
+            Ok(served.then_some(rows))
+        })
     }
 
     /// Write `key` of the system set's `part` directly, at the next seqno,
@@ -8948,12 +8976,7 @@ impl Deployment {
     ///
     /// `part` has no tree in the system set.
     pub fn system_prefix_scan(&self, part: Partition, prefix: &[u8]) -> StorageResult<StorageIter> {
-        Ok(coverage::user_prefix(
-            part,
-            self.system_tree(part)?,
-            prefix,
-            self.coordinator.current_seqno(),
-        ))
+        self.scan_system_now(part, prefix)
     }
 
     /// [`Self::system_prefix_scan`] newest key first.
@@ -8966,15 +8989,7 @@ impl Deployment {
         part: Partition,
         prefix: &[u8],
     ) -> StorageResult<StorageIter> {
-        Ok(Box::new(
-            coverage::user_prefix(
-                part,
-                self.system_tree(part)?,
-                prefix,
-                self.coordinator.current_seqno(),
-            )
-            .rev(),
-        ))
+        Ok(Box::new(self.scan_system_now(part, prefix)?.rev()))
     }
 }
 
@@ -11095,8 +11110,9 @@ impl Deployment {
     }
 
     /// Run `hook` once a table's rebuild from a checkpoint has cleared the
-    /// live tree, before its history goes back in. For tests of what a
-    /// capture sees of a rebuild under way.
+    /// live tree, before its history goes back in, or once a rebuild of the
+    /// deployment's records has replaced them. For tests of what is seen of a
+    /// rebuild under way.
     #[cfg(any(test, feature = "test-faults"))]
     pub fn set_rebuild_cleared_hook(&self, hook: Option<Box<dyn FnMut() + Send>>) {
         *self.on_rebuild_cleared.lock() = hook;
@@ -15398,6 +15414,7 @@ pub(crate) mod namespace_open;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod namespace_tests;
 mod raft_coverage;
+mod records_repair;
 mod replacement;
 pub(crate) use content_repair::ContentRow;
 pub use content_repair::ContentWriter;

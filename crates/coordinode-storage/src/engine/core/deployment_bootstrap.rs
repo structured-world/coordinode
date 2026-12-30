@@ -315,27 +315,19 @@ impl DeploymentRebuild {
         footprints: &Footprints,
         repair_policy: lsm_tree::RepairPolicy,
     ) -> StorageResult<StagedRebuild> {
-        let staged = Staging {
-            dir: config.data_dir().join(SOURCE_DIR),
-            fs: config.fs.clone().unwrap_or_else(super::default_filesystem),
-        };
-        // A copy a crash left behind is of no use.
-        staged.clear()?;
-        let source = open_source(config, footprints, repair_policy, &self.checkpoint, &staged)?;
-        let held = TreeCoverage::read(&source, Domain::Journal)?;
-        if let Some(refusal) = self.other_deployment(&source)? {
-            // `source` closes before `staged` removes the copy.
+        let copy = StagedCopy::open(config, footprints, repair_policy, &self.checkpoint)?;
+        let held = TreeCoverage::read(copy.records(), Domain::Journal)?;
+        if let Some(refusal) = self.other_deployment(copy.records())? {
             return Err(StorageError::DeploymentRecoveryRefused(refusal));
         }
-        let mut proof = PurgeProof::read(&source, &held)?;
+        let mut proof = PurgeProof::read(copy.records(), &held)?;
         // The checkpoint folded every entry below its floor into the trees
         // it captured, and no namespace closed over that floor without its
         // own trees or a record here saying so. A purge since stays below the
         // floor or proves by itself.
         proof.below = proof.below.max(self.replay_floor()?);
         Ok(StagedRebuild {
-            source,
-            staged,
+            copy,
             held,
             proof,
             rebuild: self,
@@ -378,12 +370,9 @@ impl DeploymentRebuild {
 }
 
 /// A rebuild of the deployment tree with its source at hand and not proved
-/// yet. The fields drop in order: the copy is closed before its directory is
-/// removed.
+/// yet.
 pub(super) struct StagedRebuild {
-    /// The checkpoint's tree, open from the staged copy.
-    source: AnyTree,
-    staged: Staging,
+    copy: StagedCopy,
     /// The journal entries the copy holds.
     held: TreeCoverage,
     proof: PurgeProof,
@@ -404,7 +393,7 @@ impl StagedRebuild {
     ///
     /// The catalog cannot be read.
     pub(super) fn catalog(&self) -> StorageResult<Vec<(NamespaceId, NamespaceRecord)>> {
-        catalog_at(&self.source, lsm_tree::SeqNo::MAX)
+        catalog_at(self.copy.records(), lsm_tree::SeqNo::MAX)
     }
 
     /// Prove that the checkpoint and `entries`, every entry the journal
@@ -424,7 +413,47 @@ impl StagedRebuild {
     }
 }
 
-/// The staged copy of the checkpoint's tree, removed when dropped.
+/// A checkpoint's deployment tree, open from a copy under the data directory:
+/// the checkpoint stays as it was, whatever is written into the copy. Closed
+/// and removed when dropped, in that order: the fields drop as declared.
+pub(super) struct StagedCopy {
+    records: AnyTree,
+    _staged: Staging,
+}
+
+impl StagedCopy {
+    /// Copy and open the deployment tree of `checkpoint`.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::DeploymentRecoveryRefused`] when the tree is damaged.
+    /// Otherwise a read or write failure of the copy.
+    pub(super) fn open(
+        config: &StorageConfig,
+        footprints: &Footprints,
+        repair_policy: lsm_tree::RepairPolicy,
+        checkpoint: &Path,
+    ) -> StorageResult<Self> {
+        let staged = Staging {
+            dir: config.data_dir().join(SOURCE_DIR),
+            fs: config.fs.clone().unwrap_or_else(super::default_filesystem),
+        };
+        // A copy a crash left behind is of no use.
+        staged.clear()?;
+        let records = open_source(config, footprints, repair_policy, checkpoint, &staged)?;
+        Ok(Self {
+            records,
+            _staged: staged,
+        })
+    }
+
+    /// The copied tree.
+    pub(super) fn records(&self) -> &AnyTree {
+        &self.records
+    }
+}
+
+/// The directory of a staged copy, removed when dropped.
 struct Staging {
     dir: PathBuf,
     /// The store's file system, which the copy is made, opened and removed
@@ -481,8 +510,7 @@ impl ProvedRebuild {
     pub(super) fn run(self, inputs: RebuildInputs<'_>) -> StorageResult<()> {
         let Self { staged, next } = self;
         let StagedRebuild {
-            source,
-            staged,
+            copy,
             held,
             proof,
             rebuild,
@@ -496,12 +524,11 @@ impl ProvedRebuild {
             entries,
         } = inputs;
         let data_dir = config.data_dir();
-        let source_floor = source.retention_floor();
-        let reinstalled = reinstall_history(records, &source, seqno);
+        let source_floor = copy.records().retention_floor();
+        let reinstalled = reinstall_history(records, copy.records(), seqno);
         // Read to its end or not, the copy is closed and of no more use:
         // the replay and the flush below have its room.
-        drop(source);
-        drop(staged);
+        drop(copy);
         let versions = reinstalled?;
 
         // This member's own records, over the checkpoint's history. What the
@@ -519,30 +546,7 @@ impl ProvedRebuild {
 
         // The entries the copy lacks, each at its own timestamp with its
         // marker, then the record of every entry applied.
-        let mut replayed = 0usize;
-        for entry in entries {
-            if held.contains(entry.index, 0) {
-                continue;
-            }
-            let ops = crate::oplog::convert::resolve_entry_ops(&entry.ops)?;
-            let ops: Vec<&OplogOp> = ops
-                .iter()
-                .filter(|op| op_partition(op) == Some(Partition::Deployment))
-                .collect();
-            if ops.is_empty() {
-                continue;
-            }
-            apply_oplog_ops_at(
-                Partition::Deployment,
-                records,
-                None,
-                &ops,
-                entry.ts,
-                entry.index,
-                Domain::Journal,
-            )?;
-            replayed += 1;
-        }
+        let replayed = replay_lacking(records, &held, entries)?;
         records.insert(
             Domain::Journal.base_key(),
             // The bound a base carries never lies past it.
@@ -567,6 +571,41 @@ impl ProvedRebuild {
         );
         Ok(())
     }
+}
+
+/// Write into the deployment tree `records` what each of `entries` that
+/// `held` lacks did to it, at the entry's own timestamp with its marker.
+/// Returns how many of them wrote to it.
+pub(super) fn replay_lacking(
+    records: &AnyTree,
+    held: &TreeCoverage,
+    entries: &[OplogEntry],
+) -> StorageResult<usize> {
+    let mut replayed = 0;
+    for entry in entries {
+        if held.contains(entry.index, 0) {
+            continue;
+        }
+        let ops = crate::oplog::convert::resolve_entry_ops(&entry.ops)?;
+        let ops: Vec<&OplogOp> = ops
+            .iter()
+            .filter(|op| op_partition(op) == Some(Partition::Deployment))
+            .collect();
+        if ops.is_empty() {
+            continue;
+        }
+        apply_oplog_ops_at(
+            Partition::Deployment,
+            records,
+            None,
+            &ops,
+            entry.ts,
+            entry.index,
+            Domain::Journal,
+        )?;
+        replayed += 1;
+    }
+    Ok(replayed)
 }
 
 /// Clear `records` and write into it the history of `source` at its own

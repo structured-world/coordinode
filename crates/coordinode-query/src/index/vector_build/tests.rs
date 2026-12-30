@@ -569,13 +569,13 @@ fn a_scan_stores_nothing_older_than_a_repair_of_the_truth_tier() {
         backend.rewrites.fetch_add(1, Ordering::SeqCst);
     });
 
-    assert_eq!(outcome, Ok(BuildOutcome::Complete { scanned: 1 }));
     let stored = backend.stored.lock().expect("stored").clone();
     assert!(!stored.is_empty(), "the build stores what it reads");
     assert!(
         stored.iter().all(|put| *put == (1, new.to_vec())),
         "{stored:?}"
     );
+    assert_eq!(outcome, Ok(BuildOutcome::Complete { scanned: 1 }));
     assert!(fx.indexed(new, 1));
     assert_eq!(fx.graph_len(), 1);
 }

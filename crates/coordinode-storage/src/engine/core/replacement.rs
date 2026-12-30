@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use coordinode_core::namespace::{NamespaceRecord, NamespaceState, decode_namespace_record_key};
 use lsm_tree::fs::{Fs, FsFile, FsOpenOptions, StdFs, SyncMode, SyncTarget, WriteOrigin};
-use lsm_tree::{AbstractTree as _, AnyIngestion, UserKey, UserValue};
+use lsm_tree::{AbstractTree as _, AnyIngestion, AnyTree, UserKey, UserValue};
 
 use super::raft_coverage::node_local_prefixes;
 use super::{
@@ -278,13 +278,7 @@ impl StorageEngine {
             Source::Rows(_) => listed.len(),
             Source::Store(store) => store.tree(partition)?.approximate_len(),
         };
-        let mut content = Content {
-            ingestion: tree
-                .replacing_ingestion()?
-                .expected_entries((expected + own.len()) as u64),
-            own: own.iter().peekable(),
-            rows: 0,
-        };
+        let mut content = Content::of(tree, &own, expected)?;
         match copy.0 {
             Source::Rows(_) => {
                 for (key, value) in listed.drain(..) {
@@ -383,15 +377,27 @@ fn stored_rows<'r>(
 /// The content of a tree being replaced: the rows of a copy, given in key
 /// order, with the tree's own records merged in. An own record stands over a
 /// row at its key.
-struct Content<'t, 'o> {
+pub(super) struct Content<'t, 'o> {
     ingestion: AnyIngestion<'t>,
     own: std::iter::Peekable<std::slice::Iter<'o, (Vec<u8>, Vec<u8>)>>,
     /// How many rows the copy gave.
     rows: u64,
 }
 
-impl Content<'_, '_> {
-    fn write(&mut self, key: UserKey, value: UserValue) -> StorageResult<()> {
+impl<'t, 'o> Content<'t, 'o> {
+    /// New content for `tree`, about `expected` rows of a copy with the
+    /// records `own`, in key order.
+    pub(super) fn of(tree: &'t AnyTree, own: &'o Rows, expected: usize) -> StorageResult<Self> {
+        Ok(Self {
+            ingestion: tree
+                .replacing_ingestion()?
+                .expected_entries((expected + own.len()) as u64),
+            own: own.iter().peekable(),
+            rows: 0,
+        })
+    }
+
+    pub(super) fn write(&mut self, key: UserKey, value: UserValue) -> StorageResult<()> {
         self.rows += 1;
         while let Some((own, record)) = self.own.next_if(|(own, _)| own.as_slice() <= &*key) {
             self.ingestion.write(own.as_slice(), record.as_slice())?;
@@ -402,7 +408,7 @@ impl Content<'_, '_> {
         Ok(self.ingestion.write(key, value)?)
     }
 
-    fn finish(mut self) -> StorageResult<u64> {
+    pub(super) fn finish(mut self) -> StorageResult<u64> {
         for (own, record) in self.own {
             self.ingestion.write(own.as_slice(), record.as_slice())?;
         }

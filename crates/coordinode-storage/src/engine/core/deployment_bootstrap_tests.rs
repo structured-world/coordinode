@@ -797,13 +797,16 @@ fn records_the_open_cannot_check_are_not_replaced() {
     let faults = Arc::new(FaultInjector::new());
     let fs = FaultFs::with_injector(StdFs, Arc::clone(&faults));
     let config = store.config.clone().with_fs(Arc::new(fs));
-    // Refused from the check on: the tree itself opened before it.
+    // Refused once, to the check: a rebuild it wrongly led to would find
+    // every file readable and go through.
     *super::deployment_bootstrap::BEFORE_RECORDS_CHECK.lock() = Some(Box::new({
         let (faults, tables) = (Arc::clone(&faults), tables.display().to_string());
         move || {
-            for op in [FaultOp::Open, FaultOp::Read, FaultOp::ReadAt] {
-                faults.arm(FaultRule::new(op, Fault::Error(refused)).on_path(tables.as_str()));
-            }
+            faults.arm(
+                FaultRule::new(FaultOp::Open, Fault::Error(refused))
+                    .on_path(tables.as_str())
+                    .times(1),
+            );
         }
     }));
 
