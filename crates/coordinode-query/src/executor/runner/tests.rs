@@ -264,6 +264,7 @@ fn a_blocked_reader_is_served_once_the_build_hands_over() {
                         &engine, "Doc",
                     ))),
                     field_id: field,
+                    tier: None,
                 }],
             }
             .run()

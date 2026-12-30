@@ -36,13 +36,17 @@ impl VectorTierStorage for InMemoryVectorTier {
             .map_err(|e| format!("poisoned: {e}"))?;
         Ok(ids.iter().map(|&n| g.get(&(l, p, n)).cloned()).collect())
     }
+
+    fn rewrites(&self) -> u64 {
+        0
+    }
 }
 
 #[test]
 fn handle_routes_to_backend() {
     let backend = Arc::new(InMemoryVectorTier::new());
     let h = VectorTierHandle::new(backend.clone(), 7, 13);
-    h.put_f32(99, &[1.0, 2.0, 3.0]).unwrap();
+    assert!(h.store([(99, &[1.0, 2.0, 3.0][..])]).unwrap());
 
     let got_f32 = h.multi_get_f32(&[99, 100]).unwrap();
     assert_eq!(got_f32[0].as_deref(), Some(&[1.0, 2.0, 3.0][..]));
@@ -56,9 +60,9 @@ fn distinct_label_property_pairs_dont_collide() {
     let h2 = VectorTierHandle::new(backend.clone(), 1, 2);
     let h3 = VectorTierHandle::new(backend.clone(), 2, 1);
 
-    h1.put_f32(42, &[1.0]).unwrap();
-    h2.put_f32(42, &[2.0]).unwrap();
-    h3.put_f32(42, &[3.0]).unwrap();
+    for (h, x) in [(&h1, 1.0), (&h2, 2.0), (&h3, 3.0)] {
+        assert!(h.store([(42, &[x][..])]).unwrap());
+    }
 
     assert_eq!(
         h1.multi_get_f32(&[42]).unwrap()[0].as_deref(),
@@ -71,5 +75,24 @@ fn distinct_label_property_pairs_dont_collide() {
     assert_eq!(
         h3.multi_get_f32(&[42]).unwrap()[0].as_deref(),
         Some(&[3.0][..])
+    );
+}
+
+/// An index replaced under the same keys: what still fills the old one, by
+/// any clone of its handle, is told so and writes nothing over the new one's.
+#[test]
+fn a_handle_let_go_of_stores_nothing() {
+    let backend = Arc::new(InMemoryVectorTier::new());
+    let old = VectorTierHandle::new(backend.clone(), 1, 1);
+    let filling = old.clone();
+    assert!(filling.store([(42, &[1.0][..])]).unwrap());
+
+    old.let_go();
+    let new = VectorTierHandle::new(backend, 1, 1);
+    assert!(new.store([(42, &[2.0][..])]).unwrap());
+    assert!(!filling.store([(42, &[3.0][..])]).unwrap());
+    assert_eq!(
+        new.multi_get_f32(&[42]).unwrap()[0].as_deref(),
+        Some(&[2.0][..])
     );
 }

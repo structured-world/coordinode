@@ -27308,7 +27308,7 @@ fn execute_create_vector_index(
 
     // The live HNSW handle, `Arc<RwLock<HnswIndex>>`: cheap to clone and
     // valid for the lifetime of the registry entry the build fills.
-    let hnsw = registry.get(label, property).ok_or_else(|| {
+    let (hnsw, health, tier) = registry.graph_to_fill(label, property).ok_or_else(|| {
         ExecutionError::Unsupported(format!(
             "vector index '{name}' was not registered: its definition carries no vector config"
         ))
@@ -27337,11 +27337,6 @@ fn execute_create_vector_index(
         // the registry: the signal is atomic and `Arc`-shared, so the
         // thread needs neither a borrow of the registry nor a lock on
         // the search path to report where it is.
-        let health = registry.health_handle(label, property).ok_or_else(|| {
-            ExecutionError::Unsupported(format!(
-                "vector index '{name}' has no health signal to publish build progress on"
-            ))
-        })?;
         let unbuilt = Arc::clone(&health);
         let carriers = view_carriers(ctx, label)?;
         // The graph is filled with these carriers' members, the
@@ -27362,6 +27357,7 @@ fn execute_create_vector_index(
                             label: &label_owned,
                             carriers: carriers.as_ref(),
                             field_id: property_id,
+                            tier: tier.as_ref(),
                         }],
                     }
                     .run()

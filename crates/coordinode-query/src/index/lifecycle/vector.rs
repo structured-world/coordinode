@@ -641,10 +641,7 @@ impl Shared {
         survey: Option<(&Survey<'_>, Option<&LabelCarriers>)>,
     ) {
         let (label, property) = (def.label.as_str(), def.property());
-        let (Some(hnsw), Some(health)) = (
-            registry.get(label, property),
-            registry.health_handle(label, property),
-        ) else {
+        let Some((hnsw, health, tier)) = registry.graph_to_fill(label, property) else {
             return;
         };
         let filled = catch_unwind(AssertUnwindSafe(|| -> Result<BuildOutcome, String> {
@@ -673,6 +670,7 @@ impl Shared {
                     label,
                     carriers: carriers.as_ref(),
                     field_id,
+                    tier: tier.as_ref(),
                 }],
             };
             match survey {

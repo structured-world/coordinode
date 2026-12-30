@@ -2,9 +2,9 @@
 //!
 //! HNSW unit tests exercise RaBitQ without a tier (in-RAM only); LSM
 //! tier tests exercise put/get without HNSW. This suite proves the two
-//! work together: the same HnswIndex configured with
-//! `QuantizationCodec::RaBitQ` and a `VectorTierHandle` both calibrates
-//! RaBitQ and persists every original f32 vector through the tier.
+//! work together: vectors stored through a `VectorTierHandle` and then
+//! inserted, as an index's writer does, calibrate RaBitQ and leave every
+//! original f32 vector in the tier.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -79,10 +79,11 @@ fn rabitq_inserts_persist_originals_through_tier() {
         max_elements: N as u32,
         retired_bytes_budget: coordinode_vector::hnsw::DEFAULT_RETIRED_BYTES_BUDGET,
     });
-    index.set_vector_tier(Some(tier_handle));
 
     for id in 0..N {
-        index.insert(id, synth_vec(id)).unwrap();
+        let vector = synth_vec(id);
+        assert!(tier_handle.store([(id, &vector[..])]).unwrap());
+        index.insert(id, vector).unwrap();
     }
 
     // RaBitQ side: codec must be active and calibrated.

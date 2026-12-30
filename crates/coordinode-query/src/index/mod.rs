@@ -17,6 +17,7 @@ pub mod ttl_reaper;
 
 pub mod vector_build;
 pub mod vector_registry;
+pub mod vector_repair;
 
 pub mod coverage;
 #[cfg(test)]
@@ -103,4 +104,4 @@ pub use registry::{
 };
 pub use text_registry::TextIndexRegistry;
 pub use vector_build::{BuildOutcome, BuildTarget, VectorBuild};
-pub use vector_registry::{BuildClaim, BuildToken, VectorIndexRegistry};
+pub use vector_registry::{BuildClaim, BuildToken, TierState, VectorIndexRegistry};

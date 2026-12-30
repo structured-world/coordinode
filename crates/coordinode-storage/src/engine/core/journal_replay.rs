@@ -27,6 +27,8 @@ use super::namespace_open::{self, TreeOpener};
 use super::{
     OpenRepair, RebuildTarget, group_history_evidence, read_rebuild_intents, write_rebuild_intent,
 };
+#[cfg(feature = "columnar")]
+use crate::engine::closed_sets::HeldSet;
 use crate::engine::closed_sets::{Lifetimes, PurgeProof};
 use crate::engine::config::StorageConfig;
 #[cfg(feature = "columnar")]
@@ -55,10 +57,29 @@ pub(super) struct ColumnarReplay {
     /// The tables owed a rebuild, a crash having cut it short or the open
     /// having repaired them with loss: they need not hold what they did.
     rebuilding: Vec<(NamespaceId, String)>,
+    /// The tables there at the last purge that found their namespace open, or
+    /// at a close since, whose trees are gone: dropped since, or lost.
+    gone: Vec<(NamespaceId, String)>,
 }
 
 #[cfg(feature = "columnar")]
 impl ColumnarReplay {
+    /// Note the tables of `recorded`, by namespace, that `open` holds no tree
+    /// of.
+    fn note_gone(
+        &mut self,
+        recorded: &BTreeMap<NamespaceId, HeldSet>,
+        open: &BTreeMap<NamespaceId, SetTrees>,
+    ) {
+        for (&namespace, held) in recorded {
+            let Some(registry) = open.get(&namespace).and_then(SetTrees::columnar) else {
+                continue;
+            };
+            let gone = held.table_ids().filter(|id| registry.get(id).is_none());
+            self.gone.extend(gone.map(|id| (namespace, id.to_owned())));
+        }
+    }
+
     /// Read what each table of `set` says it holds of the journal.
     fn read_tables(&mut self, set: &SetTrees) -> StorageResult<()> {
         let (Scope::Namespace(namespace), Some(registry)) = (set.scope(), set.columnar()) else {
@@ -70,10 +91,13 @@ impl ColumnarReplay {
                 self.covered.insert((namespace, table_id), held);
             }
         }
+        // A repair that lost nothing but a tail the journal gives back is
+        // followed by no rebuild: the table must hold what it did.
         let repairs = set.table_repairs().lock();
         self.rebuilding.extend(
             repairs
                 .iter()
+                .filter(|repair| repair.is_lossy())
                 .map(|repair| (namespace, repair.table.clone())),
         );
         Ok(())
@@ -239,9 +263,18 @@ impl<'a> JournalReplay<'a> {
         let rebuild = rebuild
             .map(|rebuild| rebuild.prove(found.entries(), next))
             .transpose()?;
-        // No missing history is refused from here on. The rebuilds owed are
-        // on disk before the journal is repaired and before a tree is
-        // cleared.
+        // The replay writes to memory alone, so what only the catalog at the
+        // journal's end tells is judged, too, before the store changes. The
+        // deployment's records say which namespaces are live: a rebuild they
+        // are owed comes first, and with it the journal's repair.
+        let replayed = rebuild.is_none();
+        if replayed {
+            self.replay(found.entries())?;
+            #[cfg(feature = "columnar")]
+            self.refuse_missing_tables(&dir, next)?;
+        }
+        // The rebuilds owed are on disk before the journal is repaired and
+        // before a tree is cleared.
         if let Some(owed) = settled.owed {
             owed.write(self.config.data_dir(), self.footprints)?;
         }
@@ -269,9 +302,11 @@ impl<'a> JournalReplay<'a> {
                 entries: &entries,
             })?;
         }
-        self.replay(&entries)?;
-        #[cfg(feature = "columnar")]
-        self.refuse_missing_tables(&dir, next, settled.whole || deployment_rebuilt)?;
+        if !replayed {
+            self.replay(&entries)?;
+            #[cfg(feature = "columnar")]
+            self.refuse_missing_tables(&dir, next)?;
+        }
         Ok(Replayed {
             journal: Some(journal),
             deployment_rebuilt,
@@ -334,6 +369,8 @@ impl<'a> JournalReplay<'a> {
             }
             judged => judged?,
         };
+        #[cfg(feature = "columnar")]
+        self.columnar.note_gone(&proof.sets, self.namespace_sets);
         Ok(next)
     }
 
@@ -383,49 +420,31 @@ impl<'a> JournalReplay<'a> {
 
     /// Refuse the store when a declared table has lost its tree: one the
     /// journal still holds rows for, or that was there at the last close of
-    /// its namespace or purge (read where the deployment's records are
-    /// `trusted`). An open would read that table as empty, or read the rows
-    /// of the table it replaced where a drop cut short left those.
+    /// its namespace or purge. An open would read that table as empty, or read
+    /// the rows of the table it replaced where a drop cut short left those.
     ///
     /// Judged after the replay, which brings the catalog up to the journal's
     /// end: a tree is removed behind its drop's entry, so a table still
     /// declared by then was not dropped. Nothing the open does before this
     /// removes a tree. The catalog is read only for a table that is gone.
     ///
+    /// A table made again beside the tree of the one it replaces cannot lose
+    /// its own to a crash: the new tree, its directory entry and its first
+    /// coverage record are durable before the transaction that declares it
+    /// commits, and the old tree is removed only behind that commit.
+    ///
     /// # Errors
     ///
     /// [`StorageError::CoverageUnprovable`], or a record cannot be read.
     #[cfg(feature = "columnar")]
-    fn refuse_missing_tables(
-        &self,
-        dir: &std::path::Path,
-        next: u64,
-        trusted: bool,
-    ) -> StorageResult<()> {
+    fn refuse_missing_tables(&self, dir: &std::path::Path, next: u64) -> StorageResult<()> {
         use crate::columnar::{table_of_tree, tree_id};
-        use crate::engine::closed_sets::HeldSet;
 
-        let mut known: std::collections::BTreeSet<(NamespaceId, &str)> = self
-            .columnar
-            .rows
-            .iter()
+        let written = self.columnar.rows.iter();
+        let known: std::collections::BTreeSet<(NamespaceId, &str)> = written
             .map(|row| (row.namespace, row.table_id.as_str()))
+            .chain(self.columnar.gone.iter().map(|(of, id)| (*of, id.as_str())))
             .collect();
-        let recorded = if trusted {
-            crate::engine::closed_sets::rows(self.records)?
-        } else {
-            Vec::new()
-        };
-        let recorded = recorded
-            .iter()
-            .filter_map(|(key, value)| {
-                let namespace = crate::engine::closed_sets::namespace_of(key)?;
-                Some(HeldSet::decode(value).map(|held| (namespace, held)))
-            })
-            .collect::<StorageResult<Vec<_>>>()?;
-        for (namespace, held) in &recorded {
-            known.extend(held.table_ids().map(|id| (*namespace, id)));
-        }
         for (namespace, id) in known {
             let Some(set) = self.namespace_sets.get(&namespace) else {
                 continue;

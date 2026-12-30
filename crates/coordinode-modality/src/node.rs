@@ -38,7 +38,7 @@ use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::scope::TreeId;
 use coordinode_storage::engine::transaction::{PagedScan, Transaction};
-use coordinode_storage::engine::{KeepRevision, UNKNOWN_REVISION};
+use coordinode_storage::engine::{KeepRevision, StorageIter, UNKNOWN_REVISION};
 
 use crate::error::{StoreError, StoreResult};
 use coordinode_core::graph::node_history::{HistoryLayout, is_node_copy};
@@ -768,7 +768,63 @@ fn no_records<T>(len: usize) -> Vec<Option<T>> {
         .into_vec()
 }
 
+/// Visit the node records among `rows` of the Node tree, in their order,
+/// until `visit` breaks. Broken off when `stopped` came first.
+fn visit_records(
+    rows: StorageIter,
+    stopped: &dyn Fn() -> bool,
+    visit: &mut ShardVisitor<'_>,
+) -> StoreResult<core::ops::ControlFlow<()>> {
+    use core::ops::ControlFlow;
+    /// Rows read between two asks of `stopped`.
+    const ROWS_BETWEEN_ASKS: usize = 1000;
+
+    for (read, row) in rows.enumerate() {
+        if read.is_multiple_of(ROWS_BETWEEN_ASKS) && stopped() {
+            return Ok(ControlFlow::Break(()));
+        }
+        // The key of one version of a temporal node decodes to no node
+        // key, and its value is not read.
+        let (key, value) = row.into_inner_if(|key| decode_node_key(key).is_some())?;
+        let (Some((_, node_id)), Some(value)) = (decode_node_key(&key), value) else {
+            continue;
+        };
+        // A copy of a temporal node's state is no node record.
+        if is_node_copy(&value) {
+            continue;
+        }
+        let record = NodeRecord::from_msgpack(&value).map_err(|e| StoreError::Decode {
+            kind: "node record",
+            message: format!("node {}: {e}", node_id.as_raw()),
+        })?;
+        if visit(node_id, &key, &record)?.is_break() {
+            break;
+        }
+    }
+    Ok(ControlFlow::Continue(()))
+}
+
 impl LocalNodeStore {
+    /// Visit the latest record of every node of the shard from `first` to
+    /// `last`, both included, in the order of their ids: as
+    /// [`NodeStore::for_each_in_shard_at_snapshot`] does for all of them,
+    /// reading no node outside.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, a record that does not decode, or one of `visit`.
+    pub fn for_each_between(
+        engine: &StorageEngine,
+        shard_id: u16,
+        (first, last): (NodeId, NodeId),
+        visit: &mut ShardVisitor<'_>,
+    ) -> StoreResult<()> {
+        let first = encode_node_key(shard_id, first);
+        let last = encode_node_key(shard_id, last);
+        let rows = engine.range_scan(Partition::Node, &first, &last)?;
+        visit_records(rows, &|| false, visit).map(drop)
+    }
+
     fn decode_record(bytes: &[u8]) -> StoreResult<NodeRecord> {
         NodeRecord::from_msgpack(bytes).map_err(|e| StoreError::Decode {
             kind: "node record",
@@ -1961,38 +2017,12 @@ impl NodeStore for LocalNodeStore {
         stopped: &dyn Fn() -> bool,
         visit: &mut ShardVisitor<'_>,
     ) -> StoreResult<core::ops::ControlFlow<()>> {
-        use core::ops::ControlFlow;
-        /// Rows read between two asks of `stopped`.
-        const ROWS_BETWEEN_ASKS: usize = 1000;
-
         let prefix = self.shard_scan_prefix(shard_id);
         let rows = match snapshot {
             Some(snap) => engine.snapshot_prefix_iter(&snap, Partition::Node, &prefix)?,
             None => engine.prefix_scan(Partition::Node, &prefix)?,
         };
-        for (read, row) in rows.enumerate() {
-            if read.is_multiple_of(ROWS_BETWEEN_ASKS) && stopped() {
-                return Ok(ControlFlow::Break(()));
-            }
-            // The key of one version of a temporal node decodes to no node
-            // key, and its value is not read.
-            let (key, value) = row.into_inner_if(|key| decode_node_key(key).is_some())?;
-            let (Some((_, node_id)), Some(value)) = (decode_node_key(&key), value) else {
-                continue;
-            };
-            // A copy of a temporal node's state is no node record.
-            if is_node_copy(&value) {
-                continue;
-            }
-            let record = NodeRecord::from_msgpack(&value).map_err(|e| StoreError::Decode {
-                kind: "node record",
-                message: format!("node {}: {e}", node_id.as_raw()),
-            })?;
-            if visit(node_id, &key, &record)?.is_break() {
-                break;
-            }
-        }
-        Ok(ControlFlow::Continue(()))
+        visit_records(rows, stopped, visit)
     }
 
     fn approximate_count(&self, engine: &StorageEngine) -> StoreResult<usize> {

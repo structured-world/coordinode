@@ -212,6 +212,19 @@ pub(crate) fn recorded(records: &AnyTree, namespace: NamespaceId) -> StorageResu
     Ok(records.contains_key(key(namespace), SeqNo::MAX)?)
 }
 
+/// Whether `records`, the deployment's records tree, says that no entry has
+/// reached `namespace`: its trees and tables hold nothing.
+///
+/// # Errors
+///
+/// The read fails, or the record does not decode.
+pub(crate) fn never_used(records: &AnyTree, namespace: NamespaceId) -> StorageResult<bool> {
+    let Some(value) = records.get(key(namespace), SeqNo::MAX)? else {
+        return Ok(false);
+    };
+    Ok(HeldSet::decode(&value)? == HeldSet::of_closed())
+}
+
 /// Every record in `records`, the deployment's records tree, as stored.
 ///
 /// # Errors

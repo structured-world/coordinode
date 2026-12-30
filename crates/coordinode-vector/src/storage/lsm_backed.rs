@@ -76,6 +76,11 @@ impl VectorTierStorage for LsmVectorTier {
             .map(|opt| opt.and_then(|bytes| decode_f32_value(bytes.as_ref())))
             .collect())
     }
+
+    fn rewrites(&self) -> u64 {
+        self.engine
+            .repairs_begun(self.engine.tree_id(Partition::VectorF32))
+    }
 }
 
 #[cfg(test)]

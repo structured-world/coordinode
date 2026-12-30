@@ -7,6 +7,8 @@ use coordinode_core::txn::proposal::{Mutation, PartitionId};
 use coordinode_query::index::{GenerationId, IndexDescriptor, IndexId, VectorIndexConfig};
 use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
 use coordinode_storage::engine::partition::Partition;
+use coordinode_vector::storage::lsm_backed::LsmVectorTier;
+use coordinode_vector::storage::{VectorTierError, VectorTierHandle, VectorTierStorage};
 
 const SHARD: u16 = 1;
 
@@ -393,6 +395,7 @@ fn every_entry_applied_across_a_build_reaches_the_index() {
                     label: "Item",
                     carriers: Some(&carriers),
                     field_id: fx.field,
+                    tier: None,
                 }],
             }
             .run()
@@ -1159,6 +1162,7 @@ fn build_held_at(
                     label: "Item",
                     carriers: carriers.as_ref(),
                     field_id: fx.field,
+                    tier: None,
                 }],
             }
             .run()
@@ -1355,6 +1359,7 @@ fn a_claim_a_build_could_not_check_is_published_without_a_write() {
             label: "Item",
             carriers: carriers.as_ref(),
             field_id: fx.field,
+            tier: None,
         }],
     }
     .run()
@@ -1660,6 +1665,218 @@ fn a_reader_does_not_repeat_a_scan_the_index_refused() {
         }),
         "the index does not claim to hold the change"
     );
+}
+
+/// The engine's truth tier, counting what is stored.
+struct CountedTier {
+    inner: LsmVectorTier,
+    property: u32,
+    puts: std::sync::atomic::AtomicUsize,
+}
+
+impl CountedTier {
+    /// The vector it has of node `id`.
+    fn of(&self, id: u64) -> Option<Vec<f32>> {
+        self.multi_get_f32(1, self.property, &[id])
+            .unwrap()
+            .remove(0)
+    }
+
+    fn puts(&self) -> usize {
+        self.puts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl VectorTierStorage for CountedTier {
+    fn put_f32(&self, l: u32, p: u32, n: u64, v: &[f32]) -> Result<(), VectorTierError> {
+        self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.put_f32(l, p, n, v)
+    }
+
+    fn multi_get_f32(
+        &self,
+        l: u32,
+        p: u32,
+        ids: &[u64],
+    ) -> Result<Vec<Option<Vec<f32>>>, VectorTierError> {
+        self.inner.multi_get_f32(l, p, ids)
+    }
+
+    fn rewrites(&self) -> u64 {
+        self.inner.rewrites()
+    }
+}
+
+/// An index over the truth tier of a store with a journal of its own, which a
+/// repair of the tier needs.
+fn fixture_over_a_tier() -> (
+    Fixture,
+    Arc<coordinode_core::txn::timestamp::TimestampOracle>,
+    Arc<CountedTier>,
+) {
+    let base = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path(),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    config.compaction_workers = 0;
+    let oracle = Arc::new(coordinode_core::txn::timestamp::TimestampOracle::new());
+    let engine = Arc::new(StorageEngine::open_embedded(&config, Arc::clone(&oracle)).unwrap());
+    let tier = Arc::new(CountedTier {
+        inner: LsmVectorTier::new(Arc::clone(&engine)),
+        property: base.field,
+        puts: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let registry = Arc::new(VectorIndexRegistry::new());
+    registry.register_with_tier(
+        base.registry.get_definition("Item", "embedding").unwrap(),
+        Some(VectorTierHandle::new(tier.clone(), 1, base.field)),
+    );
+    let item = coordinode_modality::LocalSchemaStore::new(&engine)
+        .bind_label("Item")
+        .unwrap();
+    let fx = Fixture {
+        engine,
+        registry,
+        item,
+        _dir: dir,
+        ..base
+    };
+    (fx, oracle, tier)
+}
+
+/// A rebuild of the tree is no reason to write every vector again for good.
+/// After one, the changes staged by its end are stored whatever the graph
+/// holds; past them, a commit of another property of a node writes no vector,
+/// as before it. Bug prevented: one repair, even a refused one, had every
+/// later change of a node write its whole vector until the index was
+/// registered again.
+#[test]
+fn a_change_of_another_property_stores_no_vector_once_a_repair_is_caught_up_with() {
+    let (fx, oracle, tier) = fixture_over_a_tier();
+    let in_force = coordinode_query::index::membership::label_carriers(&fx.engine, "Item").unwrap();
+    fx.registry.record_built("Item", "embedding", in_force);
+    let worker = fx.spawn(1024);
+    let write = |note: i64| {
+        let mut record = NodeRecord::new(fx.item);
+        let vector = Value::Vector(vec![1.0, 0.0, 0.0, 0.0]);
+        record.props.insert(fx.field, vector);
+        record.props.insert(fx.field + 1, Value::Int(note));
+        let ts = oracle.next().as_raw();
+        fx.apply_at(
+            ts,
+            vec![Mutation::Put {
+                partition: PartitionId::Node,
+                key: encode_node_key(SHARD, NodeId::from_raw(1)),
+                value: record.to_msgpack().unwrap(),
+            }],
+        );
+        assert!(fx.await_watermark(ts) >= ts, "change {note} is not folded");
+        tier.puts()
+    };
+    assert_eq!(write(1), 1);
+    assert_eq!(write(2), 1, "the graph has the vector, and so the tier");
+
+    empty_by_a_repair(&fx);
+    assert_eq!(tier.of(1), None);
+    assert_eq!(write(3), 2, "the tier may have another than the graph");
+    assert_eq!(tier.of(1), Some(vec![1.0, 0.0, 0.0, 0.0]));
+    assert_eq!(write(4), 2, "caught up with");
+    worker.shutdown();
+}
+
+/// The graph is believed again only once every event staged when a repair was
+/// noticed is folded, and not after the first round of them; another repair
+/// starts it over.
+#[test]
+fn a_repair_is_caught_up_with_only_past_the_events_staged_by_its_end() {
+    let mut trust = TierTrust::default();
+    assert_eq!(trust.look(0, || unreachable!()), TierState::MatchesGraph);
+    assert_eq!(trust.look(1, || 9), TierState::RepairedSince);
+    trust.covered(8);
+    assert_eq!(trust.look(1, || unreachable!()), TierState::RepairedSince);
+    trust.covered(9);
+    assert_eq!(trust.look(1, || unreachable!()), TierState::MatchesGraph);
+
+    assert_eq!(trust.look(2, || 12), TierState::RepairedSince);
+    assert_eq!(trust.look(3, || 20), TierState::RepairedSince);
+    trust.covered(12);
+    assert_eq!(trust.look(3, || unreachable!()), TierState::RepairedSince);
+    trust.covered(25);
+    assert_eq!(trust.look(3, || unreachable!()), TierState::MatchesGraph);
+}
+
+/// Repair the whole tree of exact vectors. The catalog here names no index,
+/// so it ends empty: whatever is in it later was stored after.
+fn empty_by_a_repair(fx: &Fixture) {
+    use coordinode_storage::engine::rebuild::Rebuild;
+    let repaired =
+        coordinode_query::index::vector_repair::repair_vectors(&fx.engine, SHARD, None, true)
+            .unwrap();
+    assert!(matches!(repaired, Rebuild::Rebuilt { .. }), "{repaired:?}");
+}
+
+/// The tree of exact vectors is repaired while the pass preparing a change
+/// goes from reading a node to storing its vector, and the node has changed
+/// since the read. The pass stores nothing it read before the repair: the
+/// change of the node is still unfolded, and a worker stopped there would
+/// leave the older vector for good. The pass is taken again, and ends with the
+/// newest one stored. Bug prevented: it went over what the repair took.
+#[test]
+fn a_change_prepared_during_a_repair_stores_nothing_read_before_it() {
+    let (fx, oracle, tier) = fixture_over_a_tier();
+    let (task, (before, after)) = declare_task(&fx);
+    fx.registry.record_built("Item", "embedding", before);
+    // The vector of a node is its id in the first coordinate.
+    let of = |x: f32| Some(vec![x, 0.0, 0.0, 0.0]);
+    let stored = || tier.of(3);
+    fx.apply_at(oracle.next().as_raw(), vec![put_task(&fx, task, 3)]);
+
+    let (says, read) = std::sync::mpsc::channel();
+    let (go_on, may_store) = std::sync::mpsc::channel::<()>();
+    *BEFORE_GAINED_STORED.lock() = Some(Box::new(move || {
+        says.send(()).expect("the test waits for it");
+        assert!(may_store.recv().is_err());
+    }));
+    propose_task_as_item(&fx);
+    let (worker, nudge, _coverage) = spawn_watched(&fx, 1024);
+    nudge.nudge();
+    read.recv_timeout(Duration::from_secs(60))
+        .expect("the pass read the node");
+
+    let mut changed = NodeRecord::new(task);
+    let newest = Value::Vector(vec![30.0, 0.0, 0.0, 0.0]);
+    changed.props.insert(fx.field, newest);
+    fx.apply_at(
+        oracle.next().as_raw(),
+        vec![Mutation::Put {
+            partition: PartitionId::Node,
+            key: encode_node_key(SHARD, NodeId::from_raw(3)),
+            value: changed.to_msgpack().unwrap(),
+        }],
+    );
+    empty_by_a_repair(&fx);
+    assert_eq!(stored(), None);
+
+    // The change of the node is folded only after what the pass did is seen.
+    let round = HeldRound::next();
+    drop(go_on);
+    round.reached("the round with the change of the node");
+    let after_the_pass = stored();
+    drop(round);
+    eventually("the newest vector is stored", || stored() == of(30.0));
+    eventually("the change is followed", || {
+        fx.registry
+            .held("Item", "embedding")
+            .is_some_and(|held| held.candidate == Some((after.clone(), true)))
+    });
+    worker.shutdown();
+    assert_ne!(after_the_pass, of(3.0), "read before the repair");
+    assert_eq!(stored(), of(30.0));
 }
 
 /// An index that cannot take a stored vector stays offline: its readers are

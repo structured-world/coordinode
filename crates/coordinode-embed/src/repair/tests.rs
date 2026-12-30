@@ -12,6 +12,11 @@ use tempfile::TempDir;
 
 use super::*;
 
+mod after_checkpoint;
+mod checked_damage;
+mod damaged_result;
+mod ranges;
+
 /// The directory of `part`'s tree under the endpoint or checkpoint `root`.
 fn tree_dir(root: &Path, part: Partition) -> std::path::PathBuf {
     root.join(coordinode_storage::engine::scope::store_tree(part).dir())
@@ -552,63 +557,6 @@ fn repair_rebuilds_corrupt_partition_from_checkpoint_plus_oplog() {
     );
 }
 
-/// A partition keeping its large values in blob files is rebuilt when one of
-/// them rots, as a table-only partition is: the scrub reads the blob files,
-/// and the rebuild restores both the checkpoint base and the journal tail.
-#[test]
-fn repair_rebuilds_a_partition_with_a_corrupt_blob_file() {
-    let dir = TempDir::new().expect("tempdir");
-    let engine = open(&dir);
-    let root = checkpoint_root(dir.path());
-    let big = |tag: u8| vec![tag; 16 * 1024];
-
-    for i in 0..8u64 {
-        put(
-            &engine,
-            i + 1,
-            PartitionId::Blob,
-            format!("blob:base:{i}").as_bytes(),
-            &big(0xA1),
-        );
-    }
-    engine.persist().expect("persist base");
-    create_checkpoint(&engine, &root).expect("checkpoint");
-    for i in 0..8u64 {
-        put(
-            &engine,
-            100 + i,
-            PartitionId::Blob,
-            format!("blob:tail:{i}").as_bytes(),
-            &big(0xB2),
-        );
-    }
-    engine.persist().expect("persist tail");
-
-    let corrupted =
-        corrupt_post_checkpoint_tables(&tree_dir(dir.path(), Partition::Blob).join("blobs"), &root);
-    assert!(
-        corrupted > 0,
-        "test must corrupt a post-checkpoint blob file"
-    );
-
-    let report = verify_and_repair(&engine, &root).expect("verify_and_repair");
-    assert!(
-        report.repaired.contains(&engine.tree_id(Partition::Blob)),
-        "the blob partition must be rebuilt: {report:?}"
-    );
-    assert!(report.is_clean(), "re-scrub after repair: {report:?}");
-    for (key, value) in [("blob:base:3", big(0xA1)), ("blob:tail:5", big(0xB2))] {
-        assert_eq!(
-            engine
-                .get(Partition::Blob, key.as_bytes())
-                .expect("read after repair")
-                .as_deref(),
-            Some(value.as_slice()),
-            "{key} after the repair"
-        );
-    }
-}
-
 #[test]
 fn database_open_auto_repairs_corrupt_partition() {
     use crate::Database;
@@ -1134,39 +1082,24 @@ fn database_open_finishes_an_interrupted_table_rebuild() {
     );
 }
 
-/// A table rebuild cut short with no checkpoint to finish it from is reported
-/// by the database open, not passed over: the open names the table in its
-/// error, and the intent stays for the operator's restore.
-#[test]
-fn database_open_reports_a_table_rebuild_it_cannot_finish() {
-    use tracing_subscriber::layer::SubscriberExt as _;
-
-    /// Every error event's fields, rendered.
-    struct Errors(Arc<parking_lot::Mutex<Vec<String>>>);
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Errors {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            struct Fields(String);
-            impl tracing::field::Visit for Fields {
-                fn record_debug(
-                    &mut self,
-                    field: &tracing::field::Field,
-                    value: &dyn std::fmt::Debug,
-                ) {
-                    self.0.push_str(&format!("{}={value:?} ", field.name()));
-                }
-            }
-            if *event.metadata().level() == tracing::Level::ERROR {
-                let mut fields = Fields(String::new());
-                event.record(&mut fields);
-                self.0.lock().push(fields.0);
-            }
-        }
+/// What the database open of the store at `dir`, which must refuse it, says it
+/// cannot rebuild, and why.
+fn refused_open(dir: &Path) -> (String, RebuildRefusal) {
+    let Err(error) = crate::Database::open(dir) else {
+        unreachable!("the open served a store it cannot prove whole");
+    };
+    match error.storage_cause() {
+        Some(StorageError::TreeUnrecoverable { tree, reason, .. }) => (tree.clone(), *reason),
+        _ => unreachable!("refused for another reason: {error}"),
     }
+}
 
+/// A table rebuild cut short with nothing to finish it from refuses the
+/// database open, which names the table: its tree may hold any part of the
+/// rows. Rows whose table no journalled declaration names are not guessed to
+/// be the table's. The intent stays, so the next open refuses too.
+#[test]
+fn database_open_refuses_a_table_rebuild_it_cannot_finish() {
     let dir = TempDir::new().expect("tempdir");
     let oracle = Arc::new(TimestampOracle::new());
     let data_dir = {
@@ -1191,19 +1124,13 @@ fn database_open_reports_a_table_rebuild_it_cannot_finish() {
     )
     .expect("intent");
 
-    let errors = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let subscriber = tracing_subscriber::registry().with(Errors(Arc::clone(&errors)));
-    let db = tracing::subscriber::with_default(subscriber, || crate::Database::open(&data_dir))
-        .expect("the open serves what it has");
-    let errors = errors.lock();
-    assert!(
-        errors
-            .iter()
-            .any(|e| e.contains("corrupt_tables=") && e.contains("\"trades\"")),
-        "the open did not report the table: {errors:?}"
-    );
+    for nth in 0..2 {
+        let (tree, reason) = refused_open(&data_dir);
+        assert!(tree.contains("trades"), "open {nth}: {tree}");
+        assert_eq!(reason, RebuildRefusal::TableUndeclared, "open {nth}");
+    }
     assert_eq!(
-        db.engine().pending_table_rebuilds().expect("intents"),
+        open(&dir).pending_table_rebuilds().expect("intents"),
         vec![(namespace, "trades".to_string())],
         "the intent is kept until a restore finishes it"
     );
@@ -1804,11 +1731,11 @@ fn a_checkpoint_after_a_rebuild_cut_short_is_refused() {
     assert!(!target.exists(), "the refused checkpoint left nothing");
 }
 
-/// The reported dead end: a lossy open repair with NO checkpoint to rebuild
-/// from. The loss must be REPORTED (partition listed, not clean), never
-/// silently absorbed, and nothing may claim a repair happened.
+/// A lossy open repair with no checkpoint: the journal still holds every
+/// entry since the namespace was created, so every value the salvage dropped
+/// comes back from it, and the restored loss is not reported again.
 #[test]
-fn lossy_open_repair_without_checkpoint_reports_not_clean() {
+fn a_lossy_open_repair_without_a_checkpoint_is_restored_from_a_whole_journal() {
     let dir = TempDir::new().expect("tempdir");
     let root = checkpoint_root(dir.path());
 
@@ -1825,7 +1752,7 @@ fn lossy_open_repair_without_checkpoint_reports_not_clean() {
                 u64::from(i) + 1,
                 PartitionId::Node,
                 key.as_bytes(),
-                b"unbacked",
+                format!("value-{i}").as_bytes(),
             );
         }
         engine.persist().expect("persist");
@@ -1846,26 +1773,131 @@ fn lossy_open_repair_without_checkpoint_reports_not_clean() {
             .contains(&engine.tree_id(Partition::Node)),
         "the loss must be reported: {report:?}"
     );
-    assert!(
-        report.repaired.is_empty(),
-        "nothing can be rebuilt without a checkpoint: {report:?}"
+    assert_eq!(
+        report.repaired,
+        vec![engine.tree_id(Partition::Node)],
+        "{report:?}"
     );
-    assert!(
-        !report.is_clean(),
-        "a lossy repair without a rebuild source must not read clean: {report:?}"
-    );
+    assert!(report.is_clean(), "{report:?}");
     assert!(report.checkpoint_used.is_none());
+    let assert_whole = |engine: &StorageEngine, when: &str| {
+        for i in 0..64u32 {
+            let key = format!("node:0:{i:08}");
+            let value = engine.get(Partition::Node, key.as_bytes()).expect("get");
+            assert_eq!(
+                value.as_deref(),
+                Some(format!("value-{i}").as_bytes()),
+                "{when}: {key}"
+            );
+        }
+    };
+    assert_whole(&engine, "after the rebuild");
+    // A later pass does not take the restored loss for one still owed.
+    let again = verify_and_repair(&engine, &root).expect("verify_and_repair");
+    assert!(again.corrupt_trees.is_empty(), "{again:?}");
 
-    // Nothing restored the loss, so it is not forgotten across a restart:
-    // the next open reports the same repair, lossy as before.
     drop(engine);
     let engine = open(&dir);
-    let again = engine
-        .open_repairs()
-        .iter()
-        .find(|r| r.tree == engine.tree_id(Partition::Node))
-        .expect("the unrestored loss is reported again");
-    assert!(again.is_lossy(), "{:?}", again.replay_scope);
+    assert!(
+        engine.open_repairs().is_empty(),
+        "{:?}",
+        engine.open_repairs()
+    );
+    assert_whole(&engine, "after a reopen");
+}
+
+/// The records of the nodes and the indexes say which exact vectors the store
+/// must hold. While those records are refused themselves, a loss among the
+/// vectors is neither made good nor forgiven; once they are whole and name
+/// none of the lost ones, nothing is missing. Either way the vectors that
+/// survived the damage stay, exact.
+#[test]
+fn a_loss_of_vectors_is_judged_by_whole_records_and_keeps_the_survivors() {
+    let key = |i: u32| format!("vec:1:1:{i:08}").into_bytes();
+    let coordinates = |i: u32| -> Vec<u8> {
+        (0..8u32)
+            .flat_map(|d| (i as f32 + d as f32 / 7.0).to_le_bytes())
+            .collect()
+    };
+    let dir = TempDir::new().expect("tempdir");
+    let tables = tree_dir(dir.path(), Partition::VectorF32).join("tables");
+    let names = || -> std::collections::BTreeSet<std::path::PathBuf> {
+        std::fs::read_dir(&tables)
+            .expect("tables")
+            .map(|entry| entry.expect("entry").path())
+            .collect()
+    };
+    let surviving = {
+        let engine = open(&dir);
+        for i in 0..16 {
+            engine
+                .put(Partition::VectorF32, &key(i), &coordinates(i))
+                .expect("put");
+        }
+        engine.persist().expect("persist");
+        let surviving = names();
+        for i in 16..32 {
+            engine
+                .put(Partition::VectorF32, &key(i), &coordinates(i))
+                .expect("put");
+        }
+        engine.persist().expect("persist");
+        surviving
+    };
+    let mut damaged = 0;
+    for path in names().difference(&surviving) {
+        let mut bytes = std::fs::read(path).expect("read table");
+        if bytes.is_empty() {
+            continue;
+        }
+        let archive =
+            lsm_tree::sfa::Reader::from_reader(&mut std::io::Cursor::new(&bytes)).expect("layout");
+        let data = archive.toc().section(b"data").expect("data section");
+        let at = usize::try_from(data.pos()).expect("offset");
+        bytes[at] ^= 0xFF;
+        std::fs::write(path, &bytes).expect("damage the table");
+        damaged += 1;
+    }
+    assert!(damaged > 0, "no table of the later vectors");
+    lose_manifest(&tree_dir(dir.path(), Partition::VectorF32));
+
+    let assert_survivors = |engine: &StorageEngine, when: &str| {
+        for i in 0..16 {
+            let value = engine.get(Partition::VectorF32, &key(i)).expect("get");
+            assert_eq!(
+                value.as_deref(),
+                Some(coordinates(i).as_slice()),
+                "vector {i} {when}"
+            );
+        }
+    };
+    {
+        let engine = open(&dir);
+        let job = TreeJob {
+            tree: engine.tree_id(Partition::VectorF32),
+            ranges: None,
+            damaged: false,
+        };
+        let mut sources =
+            Sources::find(&engine, &checkpoint_root(dir.path())).expect("the sources");
+        for records in [Partition::Node, Partition::Schema] {
+            let refused = [(engine.tree_id(records), RebuildRefusal::BeginningLost)];
+            let source = sources
+                .rebuild_tree(&engine, &job, &refused)
+                .expect("a refusal is no failure");
+            assert!(
+                matches!(source, Source::Neither(RebuildRefusal::RecordsLost)),
+                "judged by the lost {} records",
+                records.name()
+            );
+        }
+        assert!(engine.owes_a_rebuild().expect("owed"), "still owed");
+        assert_survivors(&engine, "after the refusal");
+    }
+    drop(crate::Database::open(dir.path()).expect("no index names a lost vector"));
+    let engine = open(&dir);
+    assert!(!engine.owes_a_rebuild().expect("owed"), "settled");
+    assert_survivors(&engine, "after the open");
 }
 
 /// The repair floor: sealed, durable, time-expired oplog segments that lie at

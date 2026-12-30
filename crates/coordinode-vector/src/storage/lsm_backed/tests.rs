@@ -34,7 +34,7 @@ fn handle_wires_through_to_lsm() {
     let (engine, _dir) = open_engine();
     let tier: Arc<dyn VectorTierStorage> = Arc::new(LsmVectorTier::new(engine));
     let h = VectorTierHandle::new(tier, 5, 9);
-    h.put_f32(123, &[7.0, 8.0]).unwrap();
+    assert!(h.store([(123, &[7.0, 8.0][..])]).unwrap());
     assert_eq!(
         h.multi_get_f32(&[123]).unwrap()[0].as_deref(),
         Some(&[7.0_f32, 8.0][..])

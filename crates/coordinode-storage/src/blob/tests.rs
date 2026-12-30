@@ -12,6 +12,8 @@ use tempfile::TempDir;
 use super::*;
 use crate::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
 
+mod repair;
+
 fn plain_config(dir: &TempDir) -> StorageConfig {
     StorageConfig::with_endpoints(vec![EndpointConfig::new(
         "default",

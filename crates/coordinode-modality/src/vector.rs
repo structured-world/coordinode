@@ -28,6 +28,8 @@
 //! tombstoned results via MVCC visibility. Periodic rebuild when
 //! tombstone ratio exceeds threshold is tracked separately.
 
+pub mod exact;
+
 use std::sync::{Arc, RwLock};
 
 use coordinode_vector::hnsw::{HnswConfig, HnswIndex, SearchMode, SearchResult, VectorLoader};

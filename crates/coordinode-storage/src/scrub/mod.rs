@@ -19,12 +19,16 @@
 //! }
 //! ```
 
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lsm_tree::AbstractTree;
 use lsm_tree::rate_limiter::RateLimiter;
-use lsm_tree::verify::VerifyOptions;
+use lsm_tree::verify::{BlockVerifyError, IntegrityError, VerifyOptions};
+use rustc_hash::FxHashSet;
+use xxhash_rust::xxh3::Xxh3;
 
 use crate::engine::core::{Deployment, StorageEngine};
 use crate::engine::partition::Partition;
@@ -84,6 +88,15 @@ pub struct VerifyError {
     /// set or of a namespace's.
     pub tree: TreeId,
 
+    /// The damaged table or blob file, which alone a repair has to bring
+    /// back. `None` for damage the engine names no file for.
+    pub file: Option<PathBuf>,
+
+    /// Whether the file is shown to be corrupt or missing. `false` when it
+    /// could not be read for a reason that may pass, so the same check may
+    /// find it whole later.
+    pub corrupt: bool,
+
     /// Human-readable description from the block scrubber (table id, file path,
     /// offset, expected vs. got checksum).
     pub message: String,
@@ -134,27 +147,105 @@ pub fn scrub_partition(
     config: &ScrubConfig,
 ) -> StorageResult<(u64, u64, Vec<VerifyError>)> {
     Ok(scrub_tree(
-        engine,
+        engine.maintenance_budget(),
         engine.tree_id(part),
         engine.tree(part)?,
         config,
     ))
 }
 
-/// Verify every on-disk block of `tree`, tree `id` of `deployment`.
+/// The first damage in what `tree`, tree `id`, has on disk: every block of
+/// its tables is read, and every file it keeps values in. For a rebuild, which
+/// checks what it is made from and what it made, and nothing else.
+pub(crate) fn damage_in(
+    budget: &Arc<RateLimiter>,
+    id: TreeId,
+    tree: &lsm_tree::AnyTree,
+) -> Option<String> {
+    let (_, _, errors) = scrub_tree(budget, id, tree, &ScrubConfig::default());
+    errors.into_iter().next().map(|error| error.message)
+}
+
+/// The files a tree keeps its data in at one moment, by number.
+pub(crate) struct HeldFiles {
+    tables: FxHashSet<lsm_tree::TableId>,
+    blob_files: FxHashSet<u64>,
+}
+
+impl HeldFiles {
+    /// Those `tree` has now.
+    pub(crate) fn of(tree: &lsm_tree::AnyTree) -> Self {
+        let version = tree.current_version();
+        Self {
+            tables: version.iter_tables().map(lsm_tree::Table::id).collect(),
+            blob_files: version.blob_files.iter().map(|file| file.id()).collect(),
+        }
+    }
+
+    /// The first damage in the files `tree` has now and did not have then:
+    /// each is read whole and compared with the digest its manifest records.
+    /// For a rebuild of part of a tree, which leaves the rest unread.
+    pub(crate) fn damage_since(
+        &self,
+        budget: &RateLimiter,
+        tree: &lsm_tree::AnyTree,
+    ) -> Option<String> {
+        // Held to the end, so no file listed is deleted before it is read.
+        let version = tree.current_version();
+        let tables = version
+            .iter_tables()
+            .filter(|table| !self.tables.contains(&table.id()))
+            .map(|table| (table.path.as_path(), table.checksum()));
+        let blob_files = version
+            .blob_files
+            .iter()
+            .filter(|file| !self.blob_files.contains(&file.id()))
+            .map(|file| (file.path(), file.checksum()));
+        tables
+            .chain(blob_files)
+            .find_map(|(path, recorded)| match digest(budget, path) {
+                Ok(found) if found == recorded.into_u128() => None,
+                Ok(_) => Some(format!("{} does not match its digest", path.display())),
+                Err(err) => Some(format!("{} cannot be read: {err}", path.display())),
+            })
+    }
+}
+
+/// The digest of the whole file at `path`, as a manifest records it, its
+/// reads charged to the maintenance `budget`.
+fn digest(budget: &RateLimiter, path: &Path) -> std::io::Result<u128> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Xxh3::new();
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        let read = match file.read(&mut chunk) {
+            Ok(0) => return Ok(hasher.digest128()),
+            Ok(read) => read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        budget.request_interruptible(read as u64, || false);
+        hasher.update(&chunk[..read]);
+    }
+}
+
+/// Verify every on-disk block of `tree`, tree `id`, the reads charged to the
+/// maintenance `budget`.
 fn scrub_tree(
-    deployment: &Deployment,
+    budget: &Arc<RateLimiter>,
     id: TreeId,
     tree: &lsm_tree::AnyTree,
     config: &ScrubConfig,
 ) -> (u64, u64, Vec<VerifyError>) {
-    let report = tree.verify_checksum_with(&config.verify_options(deployment.maintenance_budget()));
+    let report = tree.verify_checksum_with(&config.verify_options(budget));
 
     let mut errors: Vec<VerifyError> = report
         .errors
         .iter()
         .map(|e| VerifyError {
             tree: id,
+            file: damaged_table(e),
+            corrupt: is_corruption(e),
             message: e.to_string(),
         })
         .collect();
@@ -169,6 +260,11 @@ fn scrub_tree(
                 .iter()
                 .map(|e| VerifyError {
                     tree: id,
+                    file: damaged_file(e),
+                    corrupt: match e {
+                        IntegrityError::IoError { error, .. } => shows_damage(error),
+                        _ => true,
+                    },
                     message: e.to_string(),
                 }),
         );
@@ -179,6 +275,50 @@ fn scrub_tree(
         report.sst_files_scanned as u64,
         errors,
     )
+}
+
+/// Whether `error` of a block scan shows its table to be corrupt or missing,
+/// and not merely one the system would not read now.
+pub(crate) fn is_corruption(error: &BlockVerifyError) -> bool {
+    match error {
+        BlockVerifyError::SstFileUnreadable { error, .. }
+        | BlockVerifyError::DataReadError { error, .. } => shows_damage(error),
+        _ => true,
+    }
+}
+
+/// Whether a read that failed with `error` shows the file itself to be at
+/// fault: it is gone, short, or does not decode. A refusal of the system to
+/// read it (its permissions, too many files open) says nothing of the bytes.
+fn shows_damage(error: &lsm_tree::io::Error) -> bool {
+    use lsm_tree::io::ErrorKind;
+    matches!(
+        error.kind(),
+        ErrorKind::InvalidData | ErrorKind::UnexpectedEof | ErrorKind::NotFound
+    )
+}
+
+/// The table a block scan found damaged.
+fn damaged_table(error: &BlockVerifyError) -> Option<PathBuf> {
+    match error {
+        BlockVerifyError::SstFileUnreadable { path, .. }
+        | BlockVerifyError::HeaderCorrupted { path, .. }
+        | BlockVerifyError::DataCorrupted { path, .. }
+        | BlockVerifyError::DataReadError { path, .. }
+        | BlockVerifyError::EccParityMismatch { path, .. }
+        | BlockVerifyError::TocCorrupted { path, .. } => Some(path.clone()),
+        _ => None,
+    }
+}
+
+/// The table or blob file whose bytes do not match the manifest's digest.
+fn damaged_file(error: &IntegrityError) -> Option<PathBuf> {
+    match error {
+        IntegrityError::SstFileCorrupted { path, .. }
+        | IntegrityError::BlobFileCorrupted { path, .. }
+        | IntegrityError::IoError { path, .. } => Some(path.clone()),
+        _ => None,
+    }
 }
 
 /// Scrub every tree of the deployment, the system set's and each open
@@ -219,7 +359,8 @@ pub fn scrub_all_except(
             tree_counts.push((*id, 0));
             continue;
         }
-        let (blocks, ssts, mut errors) = scrub_tree(deployment, *id, tree, config);
+        let (blocks, ssts, mut errors) =
+            scrub_tree(deployment.maintenance_budget(), *id, tree, config);
         blocks_checked += blocks;
         sst_files_checked += ssts;
         tree_counts.push((*id, blocks));

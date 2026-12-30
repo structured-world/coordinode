@@ -721,6 +721,119 @@ fn a_corrupt_records_tree_is_rebuilt_and_a_clean_one_is_not_read_in_full() {
     );
 }
 
+/// Record that the deployment tree is known to be damaged, as a full check
+/// does: nothing of the tree is touched, so the record keeps no rows.
+fn owe_the_records(store: &Checkpointed) {
+    let engine = open_journaled(&store.config).expect("open");
+    let records = TreeId::system(Partition::Deployment);
+    engine
+        .deployment()
+        .owe_rebuild(records)
+        .expect("record the damage");
+    assert_eq!(engine.pending_rebuilds().expect("intents"), [records]);
+}
+
+/// A deployment tree a full check found damaged is rebuilt by the next open,
+/// and the records only the tree holds are taken from it, not from a rebuild
+/// that never began. Bug prevented: the open took the check's record for a
+/// rebuild cut short, found no records kept with it, and refused the store
+/// for good.
+#[test]
+fn a_records_tree_found_damaged_by_a_check_is_rebuilt_by_the_next_open() {
+    let store = Checkpointed::new(true);
+    owe_the_records(&store);
+    let engine = open_journaled(&store.config).expect("reopen");
+    store.assert_whole(&engine);
+}
+
+/// With no checkpoint the open has nothing to rebuild from: it serves the
+/// records it can read and leaves the rebuild owed, however often it is
+/// opened, to the repair that follows.
+#[test]
+fn a_records_tree_found_damaged_stays_owed_without_a_checkpoint() {
+    let store = Checkpointed::new(true);
+    owe_the_records(&store);
+    std::fs::remove_dir_all(&store.checkpoint).expect("lose the checkpoint");
+    for open in 0..2 {
+        let engine = open_journaled(&store.config).expect("reopen");
+        for &(part, key, value) in &store.rows {
+            assert_eq!(
+                read(&engine, part, key).as_deref(),
+                Some(value),
+                "open {open}: {}",
+                key.escape_ascii()
+            );
+        }
+        assert_eq!(
+            engine.pending_rebuilds().expect("intents"),
+            [TreeId::system(Partition::Deployment)],
+            "open {open}"
+        );
+    }
+}
+
+/// The open goes on to finish a rebuild of another tree, so it checks the
+/// deployment's records, and the system refuses to read their files just then.
+/// Nothing is known of the records: the open fails with that, replaces
+/// nothing and leaves what was owed as it was, and the next one, the files
+/// read again, opens the store. Bug prevented: every finding of the check was
+/// taken for damage, and the tree replaced from the checkpoint.
+#[test]
+fn records_the_open_cannot_check_are_not_replaced() {
+    use lsm_tree::fs::{Fault, FaultFs, FaultInjector, FaultOp, FaultRule, StdFs};
+
+    let other = crate::engine::scope::store_tree(Partition::Node);
+    let refused = lsm_tree::io::ErrorKind::PermissionDenied;
+    let store = Checkpointed::new(true);
+    {
+        let engine = open_journaled(&store.config).expect("open");
+        engine
+            .deployment()
+            .owe_rebuild(other)
+            .expect("owe another tree");
+    }
+    let tables = store.primary().join(records_dir()).join("tables");
+    let before = tree_files(&tables);
+    let faults = Arc::new(FaultInjector::new());
+    let fs = FaultFs::with_injector(StdFs, Arc::clone(&faults));
+    let config = store.config.clone().with_fs(Arc::new(fs));
+    // Refused from the check on: the tree itself opened before it.
+    *super::deployment_bootstrap::BEFORE_RECORDS_CHECK.lock() = Some(Box::new({
+        let (faults, tables) = (Arc::clone(&faults), tables.display().to_string());
+        move || {
+            for op in [FaultOp::Open, FaultOp::Read, FaultOp::ReadAt] {
+                faults.arm(FaultRule::new(op, Fault::Error(refused)).on_path(tables.as_str()));
+            }
+        }
+    }));
+
+    let outcome = open_journaled(&config).map(|_| "opened");
+    faults.clear();
+    // What it left behind, before what it said.
+    assert!(
+        tree_files(&tables) == before,
+        "the records' tables: {outcome:?}"
+    );
+    assert!(!store.primary().join("deployment-source").exists());
+    let intents = read_rebuild_intents(&store.primary()).expect("intents");
+    assert_eq!(Vec::from_iter(intents.trees), [other], "{outcome:?}");
+    match outcome {
+        Err(StorageError::Io(why)) if why.contains("could not be checked in full") => {}
+        other => panic!("not told that the check could not read: {other:?}"),
+    }
+
+    let engine = open_journaled(&config).expect("the files read again");
+    assert_eq!(engine.pending_rebuilds().expect("intents"), [other]);
+    for &(part, key, value) in &store.rows {
+        assert_eq!(
+            read(&engine, part, key).as_deref(),
+            Some(value),
+            "{}",
+            key.escape_ascii()
+        );
+    }
+}
+
 /// Bytes the files under `dir` hold, each name counted.
 fn dir_len(dir: &Path) -> u64 {
     if !dir.exists() {

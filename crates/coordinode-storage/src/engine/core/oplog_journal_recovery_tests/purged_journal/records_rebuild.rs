@@ -225,32 +225,50 @@ fn a_change_outlives_the_rebuild(change: Change, when: When, purge: Purge) {
     rig.cut(store.deployment);
 }
 
+// The two moments are separate tests: a change made since the read can be
+// refused before the rebuild starts, one made before the clear is lost by it.
+
 #[test]
-fn a_namespace_created_beside_a_records_rebuild_stays() {
+fn a_namespace_created_since_the_read_of_a_records_rebuild_stays() {
     for purge in PURGES {
-        for when in [When::SinceTheRead, When::BeforeTheClear] {
-            a_change_outlives_the_rebuild(Change::Create, when, purge);
-        }
+        a_change_outlives_the_rebuild(Change::Create, When::SinceTheRead, purge);
     }
 }
 
 #[test]
-fn a_namespace_dropped_beside_a_records_rebuild_stays_dropped() {
+fn a_namespace_created_before_the_clear_of_a_records_rebuild_stays() {
     for purge in PURGES {
-        for when in [When::SinceTheRead, When::BeforeTheClear] {
-            a_change_outlives_the_rebuild(Change::Drop, when, purge);
-        }
+        a_change_outlives_the_rebuild(Change::Create, When::BeforeTheClear, purge);
+    }
+}
+
+#[test]
+fn a_namespace_dropped_since_the_read_of_a_records_rebuild_stays_dropped() {
+    for purge in PURGES {
+        a_change_outlives_the_rebuild(Change::Drop, When::SinceTheRead, purge);
+    }
+}
+
+#[test]
+fn a_namespace_dropped_before_the_clear_of_a_records_rebuild_stays_dropped() {
+    for purge in PURGES {
+        a_change_outlives_the_rebuild(Change::Drop, When::BeforeTheClear, purge);
     }
 }
 
 /// Without its record the operation would read as unknown, and the client's
 /// retry of it would apply a second time.
 #[test]
-fn an_operation_committed_beside_a_records_rebuild_counts_once() {
+fn an_operation_committed_since_the_read_of_a_records_rebuild_counts_once() {
     for purge in PURGES {
-        for when in [When::SinceTheRead, When::BeforeTheClear] {
-            a_change_outlives_the_rebuild(Change::Operation, when, purge);
-        }
+        a_change_outlives_the_rebuild(Change::Operation, When::SinceTheRead, purge);
+    }
+}
+
+#[test]
+fn an_operation_committed_before_the_clear_of_a_records_rebuild_counts_once() {
+    for purge in PURGES {
+        a_change_outlives_the_rebuild(Change::Operation, When::BeforeTheClear, purge);
     }
 }
 

@@ -71,6 +71,8 @@ pub(crate) fn admin_open_for_reading(
         }
         opened => opened?,
     };
+    // No rebuild runs here: a tree that lost rows is not read as whole.
+    deployment.refuse_owed_rebuild()?;
     Ok(match namespace {
         Some(name) => deployment.engine_named(name)?,
         None => deployment.single_store()?,

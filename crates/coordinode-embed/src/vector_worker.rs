@@ -26,7 +26,7 @@ use coordinode_modality::{GenerationId, LocalNodeStore, NodeStore as _};
 use coordinode_query::index::membership::LabelCarriers;
 use coordinode_query::index::selection::{BothCarriers, FollowError, Held, read_again_if_unread};
 use coordinode_query::index::{
-    BuildOutcome, BuildTarget, BuildToken, IndexCoverage, IndexDefinition, VectorBuild,
+    BuildOutcome, BuildTarget, BuildToken, IndexCoverage, IndexDefinition, TierState, VectorBuild,
     VectorIndexRegistry,
 };
 use coordinode_search::tantivy::Scope;
@@ -185,6 +185,43 @@ struct Round {
     last_commit: u64,
 }
 
+/// Whether a vector an index's graph holds is known to be the one the tree of
+/// exact vectors has. A repair of that tree takes the nodes as they are then,
+/// so it may leave the vector of a change the worker has not folded yet, which
+/// a later one put back to what the graph holds. Every such change was staged
+/// before the repair read it: once the events staged by its end are folded,
+/// each storing its node's vector whatever the graph holds, the two agree
+/// again.
+#[derive(Default)]
+struct TierTrust {
+    /// The repairs of the tree seen so far.
+    repairs: u64,
+    /// The last event staged when the latest of them was noticed, until the
+    /// rounds cover it.
+    doubted_through: Option<u64>,
+}
+
+impl TierTrust {
+    /// What the graph says of the tree, `repairs` of which have begun.
+    /// Called holding the set of trees, so each has ended; `staged` is the
+    /// last event staged.
+    fn look(&mut self, repairs: u64, staged: impl FnOnce() -> u64) -> TierState {
+        if self.repairs != repairs {
+            self.repairs = repairs;
+            self.doubted_through = Some(staged());
+        }
+        match self.doubted_through {
+            Some(_) => TierState::RepairedSince,
+            None => TierState::MatchesGraph,
+        }
+    }
+
+    /// Every event up to `seq` is in the indexes.
+    fn covered(&mut self, seq: u64) {
+        self.doubted_through = self.doubted_through.filter(|through| *through > seq);
+    }
+}
+
 struct Worker {
     engine: Arc<StorageEngine>,
     applied: AppliedSubscription,
@@ -226,6 +263,7 @@ impl Worker {
         // The catalog the last look brought the indexes in line with; `None`
         // from a look that failed until one succeeds.
         let mut followed: Option<Followed> = None;
+        let mut tier = TierTrust::default();
         while !self.stop.is_cancelled() {
             // Writes that keep coming never leave the queue empty, which is
             // when a wait looks at the nudge: one is taken here, between two
@@ -302,7 +340,7 @@ impl Worker {
             let last_commit = round.last_commit;
             #[cfg(any(test, feature = "test-hooks"))]
             before_fold();
-            let covered = self.fold_round(round, behind).or_else(|| {
+            let covered = self.fold_round(round, behind, &mut tier).or_else(|| {
                 // A rebuild fills the indexes for the facts in force then,
                 // and one that fails may have refilled some of them.
                 unfollowed = true;
@@ -323,6 +361,7 @@ impl Worker {
                 continue;
             };
             behind = false;
+            tier.covered(seq);
             // The watermark reaches the cut only when this round covered
             // every event staged when the cut was taken; otherwise a later
             // round does.
@@ -439,11 +478,11 @@ impl Worker {
     /// Fold a round into the indexes: the last event they now cover, or
     /// `None` when only a rebuild covers it, because it replaced the store,
     /// an earlier round fell `behind`, or the fold failed.
-    fn fold_round(&self, round: Round, behind: bool) -> Option<u64> {
+    fn fold_round(&self, round: Round, behind: bool, tier: &mut TierTrust) -> Option<u64> {
         if round.replaced || behind {
             return None;
         }
-        match self.fold(round.keys) {
+        match self.fold(round.keys, tier) {
             Ok(()) => Some(round.last_seq),
             Err(e) => {
                 // The entries are applied and stay in the store; reading them
@@ -558,7 +597,7 @@ impl Worker {
     }
 
     /// Bring the nodes behind `keys` into every index that covers them.
-    fn fold(&self, keys: FxHashSet<Vec<u8>>) -> Result<(), String> {
+    fn fold(&self, keys: FxHashSet<Vec<u8>>, tier: &mut TierTrust) -> Result<(), String> {
         // A store without vector indexes pays no read for its commits.
         let definitions = self.registry.all_definitions();
         if definitions.is_empty() {
@@ -577,6 +616,13 @@ impl Worker {
         // builds (and the quantizer it calibrates) is then the same on every
         // member and every run, not the order a hash set happened to yield.
         ids.sort_unstable();
+        // From before the nodes are read until their vectors are in the truth
+        // tier: a repair of it, which has the set alone, reads the nodes
+        // before this or finds the vectors stored. Let go before a graph is
+        // written, whose locks never wait for a repair.
+        let held = self.engine.hold_tree_set();
+        let tree = self.engine.tree_id(Partition::VectorF32);
+        let tier_state = tier.look(self.engine.repairs_begun(tree), || self.position.staged());
         let read = Transaction::new(&self.engine, None, Timestamp::ZERO, None);
         let records = LocalNodeStore
             .get_many(&read, self.shard_id, &ids)
@@ -593,6 +639,7 @@ impl Worker {
         // again, so acting on the committed record never leaves an index
         // behind the data. The upserts of one index go in as one batch, which
         // a bulk load fills with every node of a statement.
+        let mut batches = Vec::with_capacity(definitions.len());
         for def in &definitions {
             let property = def.property();
             // Judged by the interpretations the index holds as it is written,
@@ -662,6 +709,21 @@ impl Worker {
                     _ => {}
                 }
             }
+            for vectors in [&mut upserts, &mut gained] {
+                let stored = self
+                    .registry
+                    .store_vectors((&def.label, property), vectors, tier_state)
+                    .map_err(|e| format!("store the vectors of index {def}: {e}"))?;
+                if !stored {
+                    vectors.clear();
+                }
+            }
+            batches.push((def, revision, upserts, gained));
+        }
+        drop(held);
+        drop(records);
+        for (def, revision, upserts, gained) in batches {
+            let property = def.property();
             // The first vector of an index declared without a dimension landed
             // with the record of the one it took, which this member may not
             // have met yet. Known once taken, so no later batch reads it.
@@ -724,9 +786,8 @@ impl Worker {
         };
         let mut members = Vec::with_capacity(definitions.len());
         for def in &definitions {
-            let (Some(hnsw), Some(health), Some(field_id)) = (
-                self.registry.get(&def.label, def.property()),
-                self.registry.health_handle(&def.label, def.property()),
+            let (Some((hnsw, health, tier)), Some(field_id)) = (
+                self.registry.graph_to_fill(&def.label, def.property()),
                 interner.lookup(def.property()),
             ) else {
                 continue;
@@ -744,7 +805,7 @@ impl Worker {
                     )));
                 }
             };
-            members.push((def, hnsw, health, field_id, carriers));
+            members.push((def, (hnsw, tier), health, field_id, carriers));
         }
         drop(interner);
         if members.is_empty() {
@@ -784,13 +845,16 @@ impl Worker {
         }
         let targets: Vec<BuildTarget<'_>> = members
             .iter()
-            .map(|(def, hnsw, health, field_id, carriers)| BuildTarget {
-                hnsw: hnsw.as_ref(),
-                health: health.as_ref(),
-                label: &def.label,
-                carriers: carriers.as_ref(),
-                field_id: *field_id,
-            })
+            .map(
+                |(def, (hnsw, tier), health, field_id, carriers)| BuildTarget {
+                    hnsw: hnsw.as_ref(),
+                    health: health.as_ref(),
+                    label: &def.label,
+                    carriers: carriers.as_ref(),
+                    field_id: *field_id,
+                    tier: tier.as_ref(),
+                },
+            )
             .collect();
         tracing::info!(
             indexes = targets.len(),
@@ -818,6 +882,14 @@ impl Worker {
             }
         }
     }
+}
+
+/// Why a group of vectors is not in an index.
+enum Unwritten {
+    /// One the index cannot take.
+    Refused(AdmissionError),
+    /// The store failed to keep them.
+    NotStored(String),
 }
 
 /// How rebuilding the indexes ended.
@@ -1159,18 +1231,61 @@ impl Worker {
         if hook_fails(&SCAN_FAILS) {
             return Err(FollowError::Unread("the nodes are unavailable".into()));
         }
+        // A repair of the truth tier under way is waited for: what it takes
+        // from the nodes is then no later than what the pass reads.
+        let tier = self
+            .registry
+            .graph_to_fill(&def.label, property)
+            .and_then(|(_, _, tier)| tier)
+            .map(|tier| {
+                let _held = self.engine.hold_tree_set();
+                let rewrites = tier.rewrites();
+                (tier, rewrites)
+            });
         let read = Transaction::new(&self.engine, None, Timestamp::ZERO, None);
         let mut gained: Vec<(NodeId, Vec<f32>)> = Vec::new();
         // What an index without a dimension takes if the change comes into
         // force: the graph holds the others to the first.
         let mut dimension = None;
-        let insert = |gained: &mut Vec<(NodeId, Vec<f32>)>| {
-            self.registry
-                .on_vectors_written(&def.label, property, std::mem::take(gained))
+        let insert = |gained: &mut Vec<(NodeId, Vec<f32>)>| -> Result<(), Unwritten> {
+            let gained = std::mem::take(gained);
+            #[cfg(any(test, feature = "test-hooks"))]
+            if !gained.is_empty() {
+                before_gained_stored();
+            }
+            // What changed of a node since the pass read it is folded after,
+            // if the worker is not stopped first: a repair since took the
+            // nodes as they are now, and nothing older goes over its vectors.
+            // The next look at the catalog begins the pass again.
+            let stored = {
+                let _held = self.engine.hold_tree_set();
+                if tier
+                    .as_ref()
+                    .is_some_and(|(tier, before)| tier.rewrites() != *before)
+                {
+                    return Err(Unwritten::NotStored(
+                        "the stored vectors were repaired while the nodes were read".to_string(),
+                    ));
+                }
+                // Where a repair before the pass left another vector than the
+                // graph has, the fold of the node's change is still to come,
+                // and stores it.
+                self.registry.store_vectors(
+                    (&def.label, property),
+                    &gained,
+                    TierState::MatchesGraph,
+                )
+            };
+            if stored.map_err(|e| Unwritten::NotStored(e.to_string()))? {
+                self.registry
+                    .on_vectors_written(&def.label, property, gained)
+                    .map_err(Unwritten::Refused)?;
+            }
+            Ok(())
         };
         // What the index did not take, kept apart from what the visit it
         // ends fails with.
-        let mut refused: Option<AdmissionError> = None;
+        let mut unwritten: Option<Unwritten> = None;
         // Set when the pass stops early, the worker stopping or the record
         // moving on: what it marked and inserted stays under a revision no
         // search answers the candidate with until a later pass finishes.
@@ -1206,8 +1321,10 @@ impl Worker {
                     if gained.len() >= BATCH
                         && let Err(e) = insert(&mut gained)
                     {
-                        refused = Some(e);
-                        return Err(coordinode_modality::StoreError::Invariant(e.to_string()));
+                        unwritten = Some(e);
+                        return Err(coordinode_modality::StoreError::Invariant(
+                            "a vector was not written".to_string(),
+                        ));
                     }
                 }
                 Ok(())
@@ -1216,14 +1333,21 @@ impl Worker {
         if interrupted {
             return Ok(Prepared::Ended);
         }
-        if refused.is_none() {
+        if unwritten.is_none() {
             scanned.map_err(|e| {
                 FollowError::of_store(&format!("scan the nodes of :{}", def.label), &e)
             })?;
-            refused = insert(&mut gained).err();
+            unwritten = insert(&mut gained).err();
         }
-        if let Some(refused) = refused {
-            return Ok(Prepared::Refused(guard, refused));
+        match unwritten {
+            Some(Unwritten::Refused(refused)) => return Ok(Prepared::Refused(guard, refused)),
+            Some(Unwritten::NotStored(reason)) => {
+                return Err(FollowError::Unread(format!(
+                    "store the vectors of :{}({property}): {reason}",
+                    def.label
+                )));
+            }
+            None => {}
         }
         // Writes applied while the pass ran are folded under both
         // interpretations by this worker after it, and searches read them
@@ -1248,6 +1372,20 @@ pub static BEFORE_FOLD: parking_lot::Mutex<Option<FoldHook>> = parking_lot::Mute
 fn before_fold() {
     // Taken out first: the step may block until the test lets it go.
     let hook = BEFORE_FOLD.lock().take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// A step a test runs in the worker between its reading a group of the nodes
+/// a change brings to an index and its storing their vectors, once.
+#[cfg(any(test, feature = "test-hooks"))]
+pub static BEFORE_GAINED_STORED: parking_lot::Mutex<Option<FoldHook>> =
+    parking_lot::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn before_gained_stored() {
+    let hook = BEFORE_GAINED_STORED.lock().take();
     if let Some(hook) = hook {
         hook();
     }

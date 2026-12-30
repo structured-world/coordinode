@@ -21,7 +21,7 @@ use coordinode_vector::hnsw::{
     SearchError, SearchResult, VectorDomainError,
 };
 use coordinode_vector::storage::lsm_backed::LsmVectorTier;
-use coordinode_vector::storage::{VectorTierHandle, VectorTierStorage};
+use coordinode_vector::storage::{VectorTierError, VectorTierHandle, VectorTierStorage};
 
 use super::coverage::{IndexCoverage, IndexDelta};
 use super::definition::{GenerationId, IndexDefinition, IndexId, OnlineDuringBuild};
@@ -718,6 +718,9 @@ pub struct VectorIndexRegistry {
     /// caller (executor, Database) so we never re-enter the same
     /// `parking_lot` RwLock from inside an active write transaction.
     tier_backend: Option<Arc<dyn VectorTierStorage>>,
+    /// The truth tier each index was registered with, let go of when another
+    /// takes its place: the two share their keys.
+    tiers: RwLock<HashMap<VectorIndexKey, VectorTierHandle>>,
     /// The build that owns each generation's index right now, from the moment
     /// the index is registered for it until the build ends.
     ///
@@ -751,6 +754,16 @@ pub struct VectorIndexRegistry {
     /// since reaches the one in its place, nor of the survey of an earlier
     /// generation a later one.
     dimensions: RwLock<HashMap<IndexId, (GenerationId, CatalogDimension)>>,
+}
+
+/// What a vector an index's graph holds says of the one the truth tier has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TierState {
+    /// The tier has the same: it was stored before the graph took it.
+    MatchesGraph,
+    /// The tier may have another: a repair took the nodes since, and the
+    /// changes it met are not all in the graph yet.
+    RepairedSince,
 }
 
 /// The build owning one generation's index.
@@ -916,6 +929,7 @@ impl VectorIndexRegistry {
             definitions: RwLock::new(HashMap::new()),
             health: RwLock::new(HashMap::new()),
             tier_backend: None,
+            tiers: RwLock::new(HashMap::new()),
             builds: Arc::new(Mutex::new(HashMap::new())),
             retired_bytes_budget: AtomicUsize::new(DEFAULT_RETIRED_BYTES_BUDGET),
             coverage: RwLock::new(None),
@@ -926,12 +940,12 @@ impl VectorIndexRegistry {
         }
     }
 
-    /// Create a registry that persists vector data to the
-    /// `Partition::VectorF32` truth tier on every insert.
+    /// Create a registry whose indexes keep their vectors in the
+    /// `Partition::VectorF32` truth tier too: whoever writes an index stores
+    /// them there first ([`Self::store_vectors`]).
     ///
     /// The `engine` is shared with the rest of the embed / query
-    /// stack so registered HNSW indexes route their truth-tier
-    /// writes to the same LSM. Label / property interning is the
+    /// stack, so the truth tier is in the same LSM. Label / property interning is the
     /// caller's job — pass resolved ids through [`Self::tier_handle`]
     /// at register time so the insert path never touches a shared
     /// interner lock.
@@ -943,6 +957,7 @@ impl VectorIndexRegistry {
             definitions: RwLock::new(HashMap::new()),
             health: RwLock::new(HashMap::new()),
             tier_backend: Some(backend),
+            tiers: RwLock::new(HashMap::new()),
             builds: Arc::new(Mutex::new(HashMap::new())),
             retired_bytes_budget: AtomicUsize::new(DEFAULT_RETIRED_BYTES_BUDGET),
             coverage: RwLock::new(None),
@@ -1086,18 +1101,16 @@ impl VectorIndexRegistry {
     }
 
     /// Register a new vector index with an empty HNSW graph and a
-    /// caller-provided tier handle. When `tier` is `Some`, every
-    /// insert into the resulting HNSW also writes the f32 original
-    /// to the LSM truth tier under
-    /// `vec:<label_id><property_id><node_id>`.
+    /// caller-provided tier handle, `None` for an index of no truth tier.
     ///
     /// The caller is responsible for populating the index with
     /// existing vectors (see `bulk_insert`).
     ///
     /// Uses interior mutability — safe to call via `&self`.
     pub fn register_with_tier(&self, def: IndexDefinition, tier: Option<VectorTierHandle>) {
-        if let Some(hnsw) = self.new_graph(&def, tier) {
-            self.register_layout(def, Layout::Whole(hnsw), HealthSignal::new_ready());
+        if let Some(hnsw) = self.new_graph(&def) {
+            let layout = Layout::Whole(hnsw);
+            self.register_layout(def, (layout, tier), HealthSignal::new_ready());
         }
     }
 
@@ -1131,14 +1144,15 @@ impl VectorIndexRegistry {
         {
             return None;
         }
-        let hnsw = self.new_graph(&def, tier)?;
+        let hnsw = self.new_graph(&def)?;
         // A build of this generation outliving its unregistered index fills
-        // the graph that went with it, not the one registered here: stopped,
-        // it is not waited for under the definitions lock, which the build it
-        // waits for may need.
+        // the graph that went with it, not the one registered here, and no
+        // truth tier, let go of with that index: stopped, it is not waited
+        // for under the definitions lock, which the build it waits for may
+        // need.
         let claim = self.claim_entries(&[&def], None, |_| {});
         let health = HealthSignal::new_rebuilding();
-        self.publish(&mut definitions, def, Layout::Whole(hnsw), health);
+        self.publish(&mut definitions, def, (Layout::Whole(hnsw), tier), health);
         Some(claim)
     }
 
@@ -1153,11 +1167,12 @@ impl VectorIndexRegistry {
         &self,
         definitions: &mut HashMap<VectorIndexKey, IndexDefinition>,
         def: IndexDefinition,
-        layout: Layout,
+        (layout, tier): (Layout, Option<VectorTierHandle>),
         health: Arc<HealthSignal>,
     ) {
         let key = (def.label.clone(), def.property().to_string());
         self.forget_selection(&key);
+        self.take_tier(&key, tier);
         if let Some((_, CatalogDimension::Bound(dimension))) = self.dimension_followed(&def) {
             layout.hold_to(dimension, &[], &health);
         }
@@ -1203,7 +1218,12 @@ impl VectorIndexRegistry {
     }
 
     /// [`Self::publish`] for a caller holding no lock.
-    fn register_layout(&self, def: IndexDefinition, layout: Layout, health: Arc<HealthSignal>) {
+    fn register_layout(
+        &self,
+        def: IndexDefinition,
+        layout: (Layout, Option<VectorTierHandle>),
+        health: Arc<HealthSignal>,
+    ) {
         let mut definitions = self
             .definitions
             .write()
@@ -1277,28 +1297,66 @@ impl VectorIndexRegistry {
         }
     }
 
-    /// An empty graph for `def` bound to `tier`, or `None` when `def` is not
-    /// a vector index.
-    fn new_graph(
+    /// Let go of the truth tier of the index under `key`, which another takes
+    /// the place of with `tier`, or none.
+    fn take_tier(&self, key: &VectorIndexKey, tier: Option<VectorTierHandle>) {
+        let mut tiers = self.tiers.write().unwrap_or_else(PoisonError::into_inner);
+        let before = match tier {
+            Some(tier) => tiers.insert(key.clone(), tier),
+            None => tiers.remove(key),
+        };
+        drop(tiers);
+        if let Some(before) = before {
+            before.let_go();
+        }
+    }
+
+    /// What whoever fills the index of `(label, property)` writes, all of one
+    /// registration: its graph, its health signal and its truth tier.
+    pub fn graph_to_fill(
         &self,
-        def: &IndexDefinition,
-        tier: Option<VectorTierHandle>,
-    ) -> Option<HnswHandle> {
+        label: &str,
+        property: &str,
+    ) -> Option<(HnswHandle, Arc<HealthSignal>, Option<VectorTierHandle>)> {
+        let key = (label.to_string(), property.to_string());
+        // Held until all of it is taken (see `publish`).
+        let _definitions = self
+            .definitions
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let graph = self
+            .indexes
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned()?;
+        let health = self
+            .health
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned()?;
+        let tier = self
+            .tiers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned();
+        Some((graph, health, tier))
+    }
+
+    /// An empty graph for `def`, or `None` when `def` is not a vector index.
+    fn new_graph(&self, def: &IndexDefinition) -> Option<HnswHandle> {
         let Some(config) = def.vector_config.as_ref() else {
             tracing::error!("register called with non-vector IndexDefinition: {def}");
             return None;
         };
         // A build inserts into the graph itself: over stored vectors of
         // another dimension it must be refused, not take the first one's.
-        let mut hnsw = HnswIndex::new_of_dimension(
+        let hnsw = HnswIndex::new_of_dimension(
             self.hnsw_config_from(config, def.property()),
             declared_dimension(config),
         );
-        // Bind the caller-resolved tier handle BEFORE the index is
-        // moved into the registry so subsequent inserts persist f32
-        // to disk. `None` keeps the index pure in-RAM
-        // (test path, ad-hoc analytics).
-        hnsw.set_vector_tier(tier);
         Some(Arc::new(RwLock::new(hnsw)))
     }
 
@@ -1367,7 +1425,7 @@ impl VectorIndexRegistry {
             declared: declared.is_some(),
             dimension: AtomicUsize::new(declared.unwrap_or(0)),
         }));
-        self.register_layout(def, layout, HealthSignal::new_ready());
+        self.register_layout(def, (layout, None), HealthSignal::new_ready());
     }
 
     /// Whether `(label, property)` is a similarity-partitioned (sharded) index.
@@ -1502,7 +1560,7 @@ impl VectorIndexRegistry {
         hnsw.declare_dimension(def.vector_config.as_ref().and_then(declared_dimension))?;
         hnsw.set_retired_bytes_budget(self.retired_bytes_budget());
         let layout = Layout::Whole(Arc::new(RwLock::new(hnsw)));
-        self.register_layout(def, layout, HealthSignal::new_ready());
+        self.register_layout(def, (layout, None), HealthSignal::new_ready());
         Ok(())
     }
 
@@ -1575,6 +1633,7 @@ impl VectorIndexRegistry {
         key: &VectorIndexKey,
     ) -> bool {
         self.forget_selection(key);
+        self.take_tier(key, None);
         self.indexes
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -2287,6 +2346,53 @@ impl VectorIndexRegistry {
         self.held_changes.changed();
     }
 
+    /// Store `items`, each vector as its node was just read, in the truth
+    /// tier of the index of `(label, property)`, before
+    /// [`Self::on_vectors_written`] takes them into its graph. `false`, and
+    /// they are not to be inserted either, while a build owns the index or
+    /// once another took its place: that build reads the nodes itself.
+    ///
+    /// Called holding the set of trees since before the nodes were read
+    /// ([`VectorTierHandle::store`]). A vector the graph holds already was
+    /// stored when it was taken in, and is not written again unless `tier_state`
+    /// says the tier may have another.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure; the graph has none of `items` then.
+    pub fn store_vectors(
+        &self,
+        (label, property): (&str, &str),
+        items: &[(NodeId, Vec<f32>)],
+        tier_state: TierState,
+    ) -> Result<bool, VectorTierError> {
+        if items.is_empty() {
+            return Ok(true);
+        }
+        // Taken before the owner is looked at: of an index registered in
+        // between, this is the tier of the one before, let go of.
+        let filled = self.graph_to_fill(label, property);
+        if self.build_owns_writes(label, property) {
+            return Ok(false);
+        }
+        let Some((graph, _, Some(tier))) = filled else {
+            return Ok(true);
+        };
+        let repaired = tier_state == TierState::RepairedSince;
+        let changed: Vec<(u64, &[f32])> = {
+            // Taken even when it is not asked: a build's last fold reads its
+            // nodes and stores them under this lock, so one that read them
+            // before `items` were read has stored them by now.
+            let graph = graph.read().unwrap_or_else(PoisonError::into_inner);
+            items
+                .iter()
+                .map(|(id, vector)| (id.as_raw(), vector.as_slice()))
+                .filter(|(id, vector)| repaired || !graph.holds_vector(*id, vector))
+                .collect()
+        };
+        tier.store(changed)
+    }
+
     /// Insert a vector into all applicable HNSW indexes for a node.
     ///
     /// Called on node creation or vector property update. For bulk
@@ -2314,7 +2420,9 @@ impl VectorIndexRegistry {
     /// the rest via rayon, concurrently with searches.
     ///
     /// Caller is responsible for grouping by (label, property): one call
-    /// per index keeps the rayon fan-out per batch rather than per row.
+    /// per index keeps the rayon fan-out per batch rather than per row. The
+    /// graph alone is written: of an index with a truth tier the caller has
+    /// stored the vectors there ([`Self::store_vectors`]).
     ///
     /// `items` is consumed: each `(NodeId, Vec<f32>)` is forwarded
     /// to the HNSW insert path without further copies.

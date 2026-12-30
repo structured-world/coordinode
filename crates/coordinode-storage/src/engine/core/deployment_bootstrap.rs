@@ -25,8 +25,9 @@ use lsm_tree::{AbstractTree as _, AnyTree, Guard as _, ScanSinceEvent};
 
 use super::namespace_open::catalog_at;
 use super::{
-    OpenRepair, RebuildIntents, RebuildTarget, Rows, encode_kept_rows, read_kept_rows,
-    read_rebuild_intents, remove_rebuild_intent, sealed_replay_floor, write_rebuild_intent_with,
+    OpenRepair, RebuildIntents, RebuildTarget, Rows, encode_kept_rows, keeps_no_rows,
+    read_kept_rows, read_rebuild_intents, remove_rebuild_intent, sealed_replay_floor,
+    write_rebuild_intent_with,
 };
 use crate::engine::closed_sets::{self, PurgeProof};
 use crate::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
@@ -64,6 +65,12 @@ pub(super) const CLOSURE_RANGE: (&[u8], &[u8]) = (b"\x00cl", b"\x00cm");
 #[cfg(any(test, feature = "test-faults"))]
 pub static CUT_AFTER_CLEAR: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// A step a test runs once, right before the open checks every block of the
+/// deployment tree.
+#[cfg(test)]
+pub(super) static BEFORE_RECORDS_CHECK: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    parking_lot::Mutex::new(None);
 
 /// What settling the deployment tree left for the rest of the open.
 #[derive(Default)]
@@ -119,7 +126,8 @@ impl Bootstrap<'_> {
     /// # Errors
     ///
     /// [`StorageError::DeploymentRecoveryRefused`] when the tree's own
-    /// records cannot be proved. Otherwise a read failure.
+    /// records cannot be proved. Otherwise a read failure, that of the check
+    /// of the tree's blocks included.
     pub(super) fn settle(self) -> StorageResult<Settled> {
         let data_dir = self.config.data_dir();
         let on_disk = data_dir.is_dir();
@@ -128,7 +136,12 @@ impl Bootstrap<'_> {
         } else {
             RebuildIntents::default()
         };
-        let pending = intents.trees.contains(&RECORDS_TREE);
+        // A tree known to be damaged and not touched since holds its own
+        // records itself, or does not read them: it is settled as one this
+        // open finds corrupt.
+        let known_damaged =
+            intents.trees.contains(&RECORDS_TREE) && keeps_no_rows(data_dir, RECORDS_TREE)?;
+        let pending = intents.trees.contains(&RECORDS_TREE) && !known_damaged;
         let lossy = self.repair.filter(|repair| repair.is_lossy());
         let checkpoint = if self.journaled && on_disk {
             latest_checkpoint(&checkpoint_root(data_dir))?
@@ -143,12 +156,28 @@ impl Bootstrap<'_> {
         // pass is the scrub's, which is off unless asked for.
         let verifies = self.journaled && (!intents.trees.is_empty() || !intents.tables.is_empty());
         let mut verified = None;
-        let mut corrupt = false;
-        if verifies && !pending && lossy.is_none() {
+        let mut corrupt = known_damaged;
+        if verifies && !pending && !known_damaged && lossy.is_none() {
+            #[cfg(test)]
+            if let Some(hook) = BEFORE_RECORDS_CHECK.lock().take() {
+                hook();
+            }
             let report = self.records.verify_checksum_with(
                 &lsm_tree::verify::VerifyOptions::default()
                     .rate_limiter(Arc::clone(self.maintenance)),
             );
+            // A file the system would not read now may be whole: replacing the
+            // tree over it would answer a passing refusal with a rebuild. The
+            // open fails with nothing changed, and the next one looks again.
+            if let Some(unread) = report
+                .errors
+                .iter()
+                .find(|error| !crate::scrub::is_corruption(error))
+            {
+                return Err(StorageError::Io(format!(
+                    "the deployment's records could not be checked in full: {unread}"
+                )));
+            }
             if report.errors.is_empty() {
                 verified = Some(self.records.current_version().id());
             } else {

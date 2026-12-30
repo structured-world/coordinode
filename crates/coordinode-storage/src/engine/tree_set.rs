@@ -53,6 +53,10 @@ struct Gate {
     /// Shared holds ever granted, for tests that count them.
     #[cfg(any(test, feature = "test-faults"))]
     granted: u64,
+    /// Operations waiting to hold the set shared, for tests that need one
+    /// to have met a repair.
+    #[cfg(any(test, feature = "test-faults"))]
+    kept_waiting: usize,
     /// Told each time a capture or repair has to wait for the set.
     #[cfg(any(test, feature = "test-faults"))]
     on_wait: Option<std::sync::mpsc::Sender<()>>,
@@ -71,7 +75,15 @@ impl TreeSetGate {
     pub fn hold(self: &Arc<Self>) -> TreeSetHold {
         let mut gate = self.state.lock();
         while gate.exclusive || gate.waiting > 0 {
+            #[cfg(any(test, feature = "test-faults"))]
+            {
+                gate.kept_waiting += 1;
+            }
             self.changed.wait(&mut gate);
+            #[cfg(any(test, feature = "test-faults"))]
+            {
+                gate.kept_waiting -= 1;
+            }
         }
         // Bounded by the operations running at once.
         gate.held += 1;
@@ -122,6 +134,13 @@ impl TreeSetGate {
     #[must_use]
     pub fn holds_granted(&self) -> u64 {
         self.state.lock().granted
+    }
+
+    /// Operations a capture or repair keeps waiting for a shared hold now.
+    #[cfg(any(test, feature = "test-faults"))]
+    #[must_use]
+    pub fn holds_kept_waiting(&self) -> usize {
+        self.state.lock().kept_waiting
     }
 
     /// Tell `told` each time a capture or repair has to wait for the set.

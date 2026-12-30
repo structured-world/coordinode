@@ -31,7 +31,7 @@ use crate::engine::oplog_journal::{
     EmbeddedOplog, OplogJournalConfig, apply_oplog_ops_at, op_partition,
 };
 use crate::engine::partition::Partition;
-use crate::engine::rebuild::{self, Rebuild, RebuildRefusal};
+use crate::engine::rebuild::{self, Rebuild, RebuildRefusal, RetainedJournal};
 use crate::engine::routing::PartitionRouting;
 use crate::engine::scope::{NamespaceId, Scope, TreeId};
 use crate::error::{StorageError, StorageResult};
@@ -413,6 +413,14 @@ pub struct Deployment {
     /// the live tree, before its history goes back in.
     #[cfg(any(test, feature = "test-faults"))]
     on_rebuild_cleared: parking_lot::Mutex<Option<Box<dyn FnMut() + Send>>>,
+    /// Test hook: run once a rebuilt tree or table is on disk, before it is
+    /// read back.
+    #[cfg(any(test, feature = "test-faults"))]
+    on_rebuilt: parking_lot::Mutex<Option<Box<dyn FnMut() + Send>>>,
+    /// Test hook: run once a content repair has read and given every row,
+    /// before the new tree takes the old one's place.
+    #[cfg(any(test, feature = "test-faults"))]
+    on_content_given: parking_lot::Mutex<Option<Box<dyn FnMut() + Send>>>,
     /// Test hook: run once a drop within an operation has removed a table's
     /// tree, before the operation goes on to its catalog change.
     #[cfg(any(test, feature = "test-faults"))]
@@ -1837,10 +1845,28 @@ impl Deployment {
         // A rebuild of the deployment's records still owed after the open (a
         // transfer from a peer cut short) leaves the tree without the ledger
         // it is to install.
-        let schema_owed = durable_intents
-            && read_rebuild_intents(config.data_dir())?
-                .trees
-                .contains(&TreeId::system(Partition::Deployment));
+        let intents = if durable_intents {
+            read_rebuild_intents(config.data_dir())?
+        } else {
+            RebuildIntents::default()
+        };
+        let schema_owed = intents
+            .trees
+            .contains(&TreeId::system(Partition::Deployment));
+        // A rebuild owed may need every entry the journal still holds: none
+        // is removed until whoever runs it says how much is needed after it
+        // ([`Self::set_journal_keep_from`]).
+        let journal_owed = oplog.is_some()
+            && (!intents.trees.is_empty()
+                || !intents.tables.is_empty()
+                || open_repairs.iter().any(OpenRepair::is_lossy));
+        #[cfg(feature = "columnar")]
+        let journal_owed = journal_owed
+            || (oplog.is_some()
+                && sets.namespace_sets().iter().any(|set| {
+                    let repairs = set.table_repairs().lock();
+                    repairs.iter().any(|repair| repair.is_lossy())
+                }));
         let coordinator = LocalMultiModalCoordinator::new(
             sets,
             Arc::clone(&seqno),
@@ -1940,6 +1966,10 @@ impl Deployment {
             #[cfg(any(test, feature = "test-faults"))]
             on_rebuild_cleared: parking_lot::Mutex::new(None),
             #[cfg(any(test, feature = "test-faults"))]
+            on_rebuilt: parking_lot::Mutex::new(None),
+            #[cfg(any(test, feature = "test-faults"))]
+            on_content_given: parking_lot::Mutex::new(None),
+            #[cfg(any(test, feature = "test-faults"))]
             on_table_dropped: parking_lot::Mutex::new(None),
             #[cfg(any(test, feature = "test-faults"))]
             catalog_trace: crate::engine::catalog_trace::CatalogTrace::default(),
@@ -1957,7 +1987,7 @@ impl Deployment {
             on_journalled: parking_lot::Mutex::new(None),
             #[cfg(test)]
             on_segment_found: parking_lot::Mutex::new(None),
-            journal_keep_from: AtomicU64::new(u64::MAX),
+            journal_keep_from: AtomicU64::new(if journal_owed { 0 } else { u64::MAX }),
             consumer_journal_floor: AtomicU64::new(if protections_pending { 0 } else { u64::MAX }),
             protections_pending: std::sync::atomic::AtomicBool::new(protections_pending),
             journal_holds: Default::default(),
@@ -2065,9 +2095,11 @@ impl Deployment {
         let Some(repair) = self.open_repairs.iter().find(|r| r.tree == id) else {
             return Ok(false);
         };
-        Ok(self
+        let acknowledged = self
             .tree_of(id)?
-            .acknowledge_repair_report(repair.report.id)?)
+            .acknowledge_repair_report(repair.report.id)?;
+        self.repairs.lock().restored.insert(id);
+        Ok(acknowledged)
     }
 
     /// On a store with its own journal, fold what a member-local journal
@@ -2364,6 +2396,50 @@ impl Deployment {
     #[must_use]
     pub fn open_repairs(&self) -> &[OpenRepair] {
         &self.open_repairs
+    }
+
+    /// Those of [`Self::open_repairs`] that lost something no rebuild has
+    /// restored since.
+    pub fn owed_open_repairs(&self) -> Vec<&OpenRepair> {
+        let marks = self.repairs.lock();
+        self.open_repairs
+            .iter()
+            .filter(|repair| repair.is_lossy() && !marks.restored.contains(&repair.tree))
+            .collect()
+    }
+
+    /// Whether a read of tree `id` can still be asked for: a namespace
+    /// dropped since the damage was found owes nothing, though its files, or
+    /// the intent to rebuild one, may still be there.
+    ///
+    /// # Errors
+    ///
+    /// The deployment's records cannot be read.
+    pub fn serves_tree(&self, id: TreeId) -> StorageResult<bool> {
+        match id.scope {
+            Scope::System => Ok(true),
+            Scope::Namespace(namespace) => namespace_open::live_at(
+                self.system_tree(Partition::Deployment)?,
+                namespace,
+                lsm_tree::SeqNo::MAX,
+            ),
+        }
+    }
+
+    /// Refuse a store owed a rebuild to a caller that runs none
+    /// ([`Self::owes_a_rebuild`]): what its trees answer may lack rows they
+    /// lost, with nothing in the answer to tell.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::RebuildOwed`], or what is owed cannot be read.
+    pub fn refuse_owed_rebuild(&self) -> StorageResult<()> {
+        if self.owes_a_rebuild()? {
+            return Err(StorageError::RebuildOwed {
+                path: self.data_dir.display().to_string(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -3248,15 +3324,7 @@ impl Deployment {
             .opener
             .open_namespace(namespace, records)
             .and_then(|(set, repairs)| {
-                for repair in repairs {
-                    // A namespace that opens after the store is one created
-                    // since: a repair of its trees has nothing earlier to lose.
-                    tracing::warn!(
-                        tree = %repair.tree,
-                        lossy = repair.is_lossy(),
-                        "a namespace's tree opened after the store was repaired"
-                    );
-                }
+                self.refuse_lossy_reopen(namespace, records, &set, &repairs)?;
                 if let (Some(idx), Some(installations)) =
                     (set.get(Partition::Idx), set.installations())
                 {
@@ -3279,6 +3347,50 @@ impl Deployment {
         // along, as the store's own open does.
         self.coordinator.advance_gc_watermark();
         Ok(set)
+    }
+
+    /// Refuse the trees of `namespace`, opened after the store, when their
+    /// open lost something: `repairs`, and those of the tables of `set`. The
+    /// trees keep the report of it, so the store's next open restores what
+    /// they lost or refuses. One never written to had nothing to lose:
+    /// `records` tell.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::RebuildOwed`], or a record cannot be read.
+    fn refuse_lossy_reopen(
+        &self,
+        namespace: NamespaceId,
+        records: &lsm_tree::AnyTree,
+        set: &SetTrees,
+        repairs: &[OpenRepair],
+    ) -> StorageResult<()> {
+        for repair in repairs {
+            tracing::warn!(
+                tree = %repair.tree,
+                lossy = repair.is_lossy(),
+                "a namespace's tree opened after the store was repaired"
+            );
+        }
+        let lossy = repairs.iter().any(OpenRepair::is_lossy);
+        #[cfg(feature = "columnar")]
+        let lossy = lossy
+            || set
+                .table_repairs()
+                .lock()
+                .iter()
+                .any(|repair| repair.is_lossy());
+        #[cfg(not(feature = "columnar"))]
+        let _ = set;
+        if !lossy
+            || closed_sets::never_used(records, namespace)?
+            || coverage::Opening::read(records, namespace)? == Some(coverage::Opening::Never)
+        {
+            return Ok(());
+        }
+        Err(StorageError::RebuildOwed {
+            path: self.data_dir.display().to_string(),
+        })
     }
 }
 
@@ -4125,6 +4237,9 @@ impl StorageEngine {
         let Some(coverage) = self.coverage.as_ref().filter(|_| self.oplog.is_some()) else {
             return Ok(Rebuild::Refused(RebuildRefusal::NoJournal));
         };
+        if rebuild::written_past_journal(partition) {
+            return Ok(Rebuild::Refused(RebuildRefusal::NotJournalled));
+        }
 
         // 1. Prove the state before touching the live partition, against the
         //    checkpoint's copy of this namespace's tree.
@@ -4139,6 +4254,11 @@ impl StorageEngine {
             return Ok(Rebuild::Refused(RebuildRefusal::CheckpointDamaged));
         }
         let source = ckpt.tree(partition)?.clone();
+        // Before the live tree is touched: what survived in it may be all
+        // there is, once the copy turns out not to read.
+        if self.copy_is_damaged(self.tree_id(partition), &source) {
+            return Ok(Rebuild::Refused(RebuildRefusal::CheckpointDamaged));
+        }
         let held = TreeCoverage::read(&source, Domain::Journal)?;
         let alone = self.rebuild_alone()?;
         // Every unit that writes the deployment's records is decided over
@@ -4160,13 +4280,13 @@ impl StorageEngine {
         let (next, above) = coverage.applied_snapshot();
         // After the snapshot: whatever it counts as applied was journalled
         // before, so it is in the caller's part of the journal or in this one.
-        let extended = if records {
-            self.journal_through_now(checkpoint_dir, oplog_since)?
+        let journalled_since = if records {
+            self.journal_past(checkpoint_dir, oplog_since)?
         } else {
-            None
+            Vec::new()
         };
-        let oplog_since = extended.as_deref().unwrap_or(oplog_since);
-        if let Some(refusal) = rebuild::uncovered_entry(&held, oplog_since, (next, &above)) {
+        let oplog_since = || oplog_since.iter().chain(&journalled_since);
+        if let Some(refusal) = rebuild::uncovered_entry(&held, oplog_since(), (next, &above)) {
             return Ok(Rebuild::Refused(refusal));
         }
         let source_floor = source.retention_floor();
@@ -4248,9 +4368,50 @@ impl StorageEngine {
         //    its own record, not a journal position: a commit landing while
         //    the checkpoint was taken can be in it or not.
         let tree = self.tree(partition)?;
+        let replayed = self.replay_into_rebuilt(partition, &held, oplog_since())?;
+        for (key, value) in &local {
+            if let Some(namespace) = closed(key)
+                && namespace_open::live_at(tree, namespace, lsm_tree::SeqNo::MAX)?
+            {
+                self.put_admitted(partition, key, value)?;
+            }
+        }
+        self.coordinator.flush_trigger().wrote_unmeasured();
+        self.rebind_coverage(partition, next, &above)?;
+        // 4. With the history written out and the intent still in place, serve
+        //    it.
+        self.flush_memtables_in_order(tree)?;
+        self.restore_retention_floor(tree, partition, source_floor)?;
+        self.finish_rebuild(repair)?;
+        // The rebuilt tree is on disk: whatever an open-time repair of it
+        // lost is restored.
+        self.acknowledge_open_repair(self.tree_id(partition))?;
+        Ok(Rebuild::Rebuilt { versions, replayed })
+    }
+
+    /// Whether `copy`, a checkpoint's copy of tree `id`, holds a damaged
+    /// block, which the log then names.
+    fn copy_is_damaged(&self, id: TreeId, copy: &lsm_tree::AnyTree) -> bool {
+        let damage = crate::scrub::damage_in(&self.maintenance, id, copy);
+        if let Some(damage) = &damage {
+            tracing::error!(tree = %id, %damage, "the checkpoint's copy of a tree is damaged");
+        }
+        damage.is_some()
+    }
+
+    /// Write what each of `entries` that `held` lacks did to `partition` into
+    /// its tree, cleared by a rebuild, at the entry's own commit timestamp
+    /// and with its marker. Returns how many of them wrote to it.
+    fn replay_into_rebuilt<'j>(
+        &self,
+        partition: Partition,
+        held: &TreeCoverage,
+        entries: impl IntoIterator<Item = &'j OplogEntry>,
+    ) -> StorageResult<usize> {
+        let tree = self.tree(partition)?;
         let installations = self.installations_of(partition);
         let mut replayed = 0;
-        for entry in oplog_since {
+        for entry in entries {
             if held.contains(entry.index, 0) {
                 continue;
             }
@@ -4270,43 +4431,99 @@ impl StorageEngine {
                 entry.index,
                 Domain::Journal,
             )?;
+            // The whole history may be many memtables long.
+            self.coordinator.flush_trigger().wrote_unmeasured();
             replayed += 1;
         }
-        for (key, value) in &local {
-            if let Some(namespace) = closed(key)
-                && namespace_open::live_at(tree, namespace, lsm_tree::SeqNo::MAX)?
-            {
-                self.put_admitted(partition, key, value)?;
-            }
-        }
-        self.coordinator.flush_trigger().wrote_unmeasured();
-        self.rebind_coverage(partition, next, &above)?;
-        // 4. With the history on disk and the intent still in place, serve
-        //    it.
-        self.flush_memtables(tree)?;
-        self.restore_retention_floor(tree, partition, source_floor)?;
-        self.finish_rebuild(repair)?;
-        // The rebuilt tree is on disk: whatever an open-time repair of it
-        // lost is restored.
-        self.acknowledge_open_repair(self.tree_id(partition))?;
-        Ok(Rebuild::Rebuilt { versions, replayed })
+        Ok(replayed)
     }
 
-    /// `read`, the journal from the replay floor of the checkpoint at
-    /// `checkpoint_dir`, with every entry journalled since it was read; `None`
-    /// when there is none.
-    fn journal_through_now(
+    /// Rebuild `partition` of this namespace from the journal alone, without
+    /// a checkpoint: its tree is cleared and every entry since the namespace
+    /// was created is replayed into it, each at its own commit timestamp.
+    ///
+    /// Refused, changing nothing, unless `journal` holds the whole history of
+    /// the tree: the entry that created the namespace and every entry applied
+    /// since, those included that only other trees still tell of. What the
+    /// damaged tree says it holds proves nothing.
+    ///
+    /// Precondition, as for [`Self::repair_partition_from_checkpoint`]: no
+    /// write to the partition is in flight.
+    ///
+    /// # Errors
+    ///
+    /// An entry does not decode, or the partition cannot be cleared or
+    /// written.
+    pub fn repair_partition_from_journal(
+        &self,
+        journal: &RetainedJournal,
+        partition: Partition,
+    ) -> StorageResult<Rebuild> {
+        let Some(coverage) = self.coverage.as_ref().filter(|_| self.oplog.is_some()) else {
+            return Ok(Rebuild::Refused(RebuildRefusal::NoJournal));
+        };
+        if !rebuild::journalled_whole(partition) {
+            return Ok(Rebuild::Refused(RebuildRefusal::NotJournalled));
+        }
+        let alone = self.rebuild_alone()?;
+        let (next, above) = coverage.applied_snapshot();
+        let history = match self.whole_history(journal, (next, &above)) {
+            Ok(history) => history,
+            Err(refusal) => return Ok(Rebuild::Refused(refusal)),
+        };
+
+        let id = self.tree_id(partition);
+        let mut repair = self.enter_repair(id)?;
+        repair._alone = Some(alone);
+        write_rebuild_intent(&self.data_dir, RebuildTarget::Tree(id))?;
+        let tree = self.tree(partition)?;
+        self.clear_partition_tree(partition, tree)?;
+        let replayed = self.replay_into_rebuilt(partition, &TreeCoverage::default(), history)?;
+        self.rebind_coverage(partition, next, &above)?;
+        self.flush_memtables_in_order(tree)?;
+        // Nothing was written before the history begins.
+        self.restore_retention_floor(tree, partition, 0)?;
+        self.finish_rebuild(repair)?;
+        self.acknowledge_open_repair(id)?;
+        Ok(Rebuild::Rebuilt {
+            versions: 0,
+            replayed,
+        })
+    }
+
+    /// Every entry applied since this namespace was created, as `journal`
+    /// holds them, with `applied` the applied set.
+    fn whole_history<'j>(
+        &self,
+        journal: &'j RetainedJournal,
+        applied: (u64, &[u64]),
+    ) -> Result<&'j [OplogEntry], RebuildRefusal> {
+        let history = self
+            .bound()
+            .ok()
+            .and_then(|bound| journal.since_creation(bound.namespace));
+        let Some((history, first)) = history.and_then(|all| Some((all, all.first()?))) else {
+            return Err(RebuildRefusal::BeginningLost);
+        };
+        match rebuild::uncovered_from(first.index, &TreeCoverage::default(), history, applied) {
+            Some(refusal) => Err(refusal),
+            None => Ok(history),
+        }
+    }
+
+    /// Every entry journalled past `read`, the journal from the replay floor
+    /// of the checkpoint at `checkpoint_dir` as it was read earlier.
+    fn journal_past(
         &self,
         checkpoint_dir: &Path,
         read: &[OplogEntry],
-    ) -> StorageResult<Option<Vec<OplogEntry>>> {
+    ) -> StorageResult<Vec<OplogEntry>> {
         let from = match read.last() {
             // An index the journal gave: below the end of its range.
             Some(last) => last.index + 1,
             None => self.checkpoint_replay_floor(checkpoint_dir)?,
         };
-        let since = self.oplog_read_since(from)?.unwrap_or_default();
-        Ok((!since.is_empty()).then(|| read.iter().cloned().chain(since).collect()))
+        Ok(self.oplog_read_since(from)?.unwrap_or_default())
     }
 
     /// Lower the retention floor of `tree`, rebuilt as `partition`'s and
@@ -4316,9 +4533,10 @@ impl StorageEngine {
     /// higher, since a flush may have collected history below that
     /// watermark. A floor already at or below it is left alone.
     ///
-    /// Precondition: the reinstalled history is on disk, and the rebuild's
-    /// intent is still in place, so a crash before this call leaves the clear's
-    /// floor and a rebuild still owed.
+    /// Precondition: the reinstalled history is written out, and the
+    /// rebuild's intent stays in place until the tree's devices are synced
+    /// after this call: a crash before that leaves the rebuild owed, whichever
+    /// floor the tree comes back with.
     fn restore_retention_floor(
         &self,
         tree: &lsm_tree::AnyTree,
@@ -4513,7 +4731,9 @@ impl StorageEngine {
         let Some(source) = ckpt.columnar_table_tree(table_id) else {
             return Ok(Rebuild::Refused(RebuildRefusal::MissingFromCheckpoint));
         };
-        if ckpt.lossy_table_repairs().iter().any(|t| t == table_id) {
+        if ckpt.lossy_table_repairs().iter().any(|t| t == table_id)
+            || self.copy_is_damaged(self.tree_id(Partition::Node), &source)
+        {
             return Ok(Rebuild::Refused(RebuildRefusal::CheckpointDamaged));
         }
         let held = TreeCoverage::read(&source, Domain::Journal)?;
@@ -4525,7 +4745,87 @@ impl StorageEngine {
         {
             return Ok(Rebuild::Refused(refusal));
         }
-        let source_floor = source.retention_floor();
+        // The checkpoint stays open, and so in place, until its copy is read.
+        let rebuilt = self.rebuild_table(table_id, Some(source), &held, oplog_since, (next, above));
+        drop(ckpt);
+        rebuilt
+    }
+
+    /// Rebuild `STORAGE COLUMNAR` table `table_id` from the journal alone, as
+    /// [`Self::repair_partition_from_journal`] rebuilds a partition: from the
+    /// entry that declared the table in force under its name.
+    ///
+    /// Refused, changing nothing, unless `journal` holds everything since the
+    /// namespace was created and shows the tree to be that table's.
+    ///
+    /// Precondition, as for a partition: no write to the table is in flight.
+    ///
+    /// # Errors
+    ///
+    /// An entry does not decode, or the table's tree cannot be replaced or
+    /// written.
+    #[cfg(feature = "columnar")]
+    pub fn repair_table_from_journal(
+        &self,
+        journal: &RetainedJournal,
+        table_id: &str,
+    ) -> StorageResult<Rebuild> {
+        let Some(coverage) = self.coverage.as_ref().filter(|_| self.oplog.is_some()) else {
+            return Ok(Rebuild::Refused(RebuildRefusal::NoJournal));
+        };
+        let (next, above) = coverage.applied_snapshot();
+        let history = match self.whole_history(journal, (next, &above)) {
+            Ok(history) => history,
+            Err(refusal) => return Ok(Rebuild::Refused(refusal)),
+        };
+        match rebuild::table_history(history, self.namespace(), table_id)? {
+            Err(refusal) => Ok(Rebuild::Refused(refusal)),
+            Ok(rows) => {
+                let held = TreeCoverage::default();
+                self.rebuild_table(table_id, None, &held, rows, (next, above))
+            }
+        }
+    }
+
+    /// Whether tree `table_id` is one a drop or a replacement of its table
+    /// left behind: no table the catalog declares reads it. What it lost is
+    /// owed to nobody, and the intent to rebuild it goes.
+    ///
+    /// # Errors
+    ///
+    /// The catalog cannot be read, or the intent cannot be removed.
+    #[cfg(feature = "columnar")]
+    pub fn forget_left_table(&self, table_id: &str) -> StorageResult<bool> {
+        let registry = self.columnar()?;
+        let left =
+            registry.left_over(|name| crate::engine::table_trees::declared_table(self, name))?;
+        if !left.iter().any(|(id, _)| id == table_id) {
+            return Ok(false);
+        }
+        self.set()?
+            .table_repairs()
+            .lock()
+            .retain(|repair| repair.table != table_id);
+        let target = RebuildTarget::Table(self.namespace(), table_id);
+        remove_rebuild_intent(&self.data_dir, target, &self.footprints)?;
+        Ok(true)
+    }
+
+    /// Install a proven rebuild of table `table_id`: the history of `source`,
+    /// a checkpoint's copy of it that holds the entries of `held`, if there is
+    /// one, then its rows in `oplog_since` that `held` lacks. `(next, above)`
+    /// is the applied set both were proved to hold.
+    #[cfg(feature = "columnar")]
+    fn rebuild_table(
+        &self,
+        table_id: &str,
+        source: Option<lsm_tree::AnyTree>,
+        held: &TreeCoverage,
+        oplog_since: &[OplogEntry],
+        (next, above): (u64, Vec<u64>),
+    ) -> StorageResult<Rebuild> {
+        // Without a copy nothing was written before the entries begin.
+        let source_floor = source.as_ref().map_or(0, |tree| tree.retention_floor());
 
         // 2. Replace the live tree with the checkpoint's copy, version by
         //    version. The drop is on disk at once while the rebuilt tree is
@@ -4553,15 +4853,15 @@ impl StorageEngine {
             hook();
         }
         let mut versions = 0;
-        for event in rebuild::tree_history(&source)? {
-            let (added, memtable) = rebuild::replay_event(&tree, event)?;
-            self.coordinator
-                .flush_trigger()
-                .wrote(&tree, Partition::Node, added, memtable);
-            versions += 1;
+        if let Some(source) = source {
+            for event in rebuild::tree_history(&source)? {
+                let (added, memtable) = rebuild::replay_event(&tree, event)?;
+                self.coordinator
+                    .flush_trigger()
+                    .wrote(&tree, Partition::Node, added, memtable);
+                versions += 1;
+            }
         }
-        drop(source);
-        drop(ckpt);
 
         // 3. Replay the table's rows the copy lacks, each at its entry's ts
         //    with its marker, rolling the table forward to the journal's end.
@@ -4611,8 +4911,13 @@ impl StorageEngine {
         for index in above {
             tree.insert(domain.marker_key(index, 0).as_slice(), &[][..], at);
         }
-        self.flush_memtables(&tree)?;
+        self.flush_memtables_in_order(&tree)?;
         self.restore_retention_floor(&tree, Partition::Node, source_floor)?;
+        self.sync_tree_devices(&tree)?;
+        // A table keeps its rows as the node partition's tree does.
+        self.verify_rebuilt(self.tree_id(Partition::Node), &tree, || {
+            format!("the {table_id} columnar table of {}", self.namespace())
+        })?;
         remove_rebuild_intent(&self.data_dir, target, &self.footprints)?;
         // What an open-time salvage of the table lost is restored.
         self.acknowledge_table_repair(table_id)?;
@@ -4717,6 +5022,19 @@ impl Deployment {
         Ok(read_rebuild_intents(&self.data_dir)?.trees)
     }
 
+    /// Record, durably, that tree `id` is known to be damaged, until a
+    /// rebuild of it is done: an open reads no tree in full, so it would
+    /// serve this one as whole. It finds the record as it does that of a
+    /// rebuild cut short ([`Self::pending_rebuilds`]), which one that stands
+    /// already stays.
+    ///
+    /// # Errors
+    ///
+    /// The record cannot be written.
+    pub fn owe_rebuild(&self, id: TreeId) -> StorageResult<()> {
+        write_rebuild_intent(&self.data_dir, RebuildTarget::Tree(id))
+    }
+
     /// Whether the open verified every block of `partition`'s tree, before
     /// it read it, at the version the tree still has: a verification now
     /// would read the same blocks for the same answer. Only the deployment's
@@ -4751,11 +5069,19 @@ impl Deployment {
     ///
     /// The intent directory cannot be read.
     pub fn owes_a_rebuild(&self) -> StorageResult<bool> {
-        if self.open_repairs.iter().any(OpenRepair::is_lossy) || !self.lossy_tables().is_empty() {
-            return Ok(true);
-        }
         let pending = read_rebuild_intents(&self.data_dir)?;
-        Ok(!pending.trees.is_empty() || !pending.tables.is_empty())
+        let trees = self.owed_open_repairs();
+        for id in trees.iter().map(|repair| repair.tree).chain(pending.trees) {
+            if self.serves_tree(id)? {
+                return Ok(true);
+            }
+        }
+        for (namespace, _) in self.lossy_tables().into_iter().chain(pending.tables) {
+            if self.serves_tree(TreeId::namespace(namespace, Partition::Schema))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Record, durably, that tree `id` is about to be rebuilt. Written
@@ -4857,6 +5183,13 @@ impl Deployment {
         self.repairs.lock().under.contains(&id)
     }
 
+    /// How many repairs of tree `id` began since the open: what was known of
+    /// its content before one of them may not hold after it. A repair that
+    /// has the set of trees alone does not begin while the set is held.
+    pub fn repairs_begun(&self, id: TreeId) -> u64 {
+        self.repairs.lock().begun.get(&id).copied().unwrap_or(0)
+    }
+
     /// Whether a tree of `scope` is under repair, and how many repairs of its
     /// trees have begun since the store opened: every replacement of a tree's
     /// content is made under one.
@@ -4924,16 +5257,93 @@ impl Deployment {
 }
 
 impl StorageEngine {
-    /// Persist the tree `repair` rebuilt, then drop its intent and end the
-    /// repair. Only the repair's holder can finish it.
+    /// Sync the tree `repair` rebuilt, read it back, then drop its intent and
+    /// end the repair. Only the repair's holder can finish it.
+    ///
+    /// A tree that does not read back whole stays owed its rebuild, the
+    /// intent and what it was rebuilt from in place.
+    ///
+    /// Precondition: the tree's memtables are written out
+    /// ([`Self::flush_memtables_in_order`]).
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::RebuildDamaged`] when the rebuilt tree holds a damaged
+    /// block. `repair` was taken on another store; the sync or the intent
+    /// removal failed, leaving the partition owed a repair.
     fn finish_rebuild(&self, repair: PartitionRepair<'_>) -> StorageResult<()> {
-        self.finish_rebuild_with(repair, || Ok(()))
+        self.check_repair(&repair)?;
+        let id = repair.tree;
+        let tree = self.tree_of(id)?;
+        self.sync_tree_devices(&tree)?;
+        self.verify_rebuilt(id, &tree, || format!("the {id} tree"))?;
+        self.discharge_rebuild(repair, || Ok(()))
     }
 
-    /// [`Self::finish_rebuild`] running `last` (the repair's own finishing
-    /// effects, such as qualifying a transferred index) once the tree is
-    /// persisted and while the repair still holds the partition: nothing
-    /// else repairs it, and it is not ready, until `last` is done.
+    /// [`Self::finish_rebuild`] of a repair that rebuilt part of its tree,
+    /// which held the files `held` before: those written since are read back,
+    /// and no other, so the check costs what the repair wrote.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::finish_rebuild`].
+    fn finish_range_rebuild(
+        &self,
+        repair: PartitionRepair<'_>,
+        held: &crate::scrub::HeldFiles,
+    ) -> StorageResult<()> {
+        self.check_repair(&repair)?;
+        let id = repair.tree;
+        let tree = self.tree_of(id)?;
+        self.sync_tree_devices(&tree)?;
+        self.read_back(
+            || held.damage_since(&self.maintenance, &tree),
+            || format!("the {id} tree"),
+        )?;
+        self.discharge_rebuild(repair, || Ok(()))
+    }
+
+    /// Read back what a rebuild, of the tree or table `name` names, has put on
+    /// disk in `tree`, before anything says the rebuild is done. `id` is the
+    /// partition's tree, or for a table one that keeps its rows as tables do.
+    fn verify_rebuilt(
+        &self,
+        id: TreeId,
+        tree: &lsm_tree::AnyTree,
+        name: impl FnOnce() -> String,
+    ) -> StorageResult<()> {
+        self.read_back(
+            || crate::scrub::damage_in(&self.maintenance, id, tree),
+            name,
+        )
+    }
+
+    /// Refuse the result of a rebuild, of the tree or table `name` names, in
+    /// which `damage` finds some.
+    fn read_back(
+        &self,
+        damage: impl FnOnce() -> Option<String>,
+        name: impl FnOnce() -> String,
+    ) -> StorageResult<()> {
+        #[cfg(any(test, feature = "test-faults"))]
+        if let Some(hook) = self.on_rebuilt.lock().as_mut() {
+            hook();
+        }
+        match damage() {
+            None => Ok(()),
+            Some(damage) => Err(StorageError::RebuildDamaged {
+                path: self.data_dir.display().to_string(),
+                tree: name(),
+                damage,
+            }),
+        }
+    }
+
+    /// Persist the tree `repair` replaced from a copy, run `last` (the
+    /// repair's own finishing effects, such as qualifying a transferred
+    /// index) while the repair still holds the partition, then drop the
+    /// intent and end the repair: nothing else repairs the partition, and it
+    /// is not ready, until `last` is done.
     ///
     /// # Errors
     ///
@@ -4946,8 +5356,18 @@ impl StorageEngine {
         last: impl FnOnce() -> StorageResult<()>,
     ) -> StorageResult<()> {
         self.check_repair(&repair)?;
+        self.flush_memtables(&self.tree_of(repair.tree)?)?;
+        self.discharge_rebuild(repair, last)
+    }
+
+    /// End `repair`, whose tree is persisted: what it establishes, `last`
+    /// among it, then its intent.
+    fn discharge_rebuild(
+        &self,
+        repair: PartitionRepair<'_>,
+        last: impl FnOnce() -> StorageResult<()>,
+    ) -> StorageResult<()> {
         let id = repair.tree;
-        self.flush_memtables(&self.tree_of(id)?)?;
         self.establish_rebuilt(id.part, last)?;
         remove_rebuild_intent(&self.data_dir, RebuildTarget::Tree(id), &self.footprints)?;
         self.end_rebuild(id);
@@ -5001,15 +5421,25 @@ impl StorageEngine {
         }
     }
 
-    /// Apply one journal op during a checkpoint rebuild (shared by the full
-    /// and range-scoped repair paths). Ops that target no partition (Noop,
-    /// Raft bookkeeping, columnar rows) are no-ops here; the callers filter
-    /// them out by partition before calling.
-    fn apply_repair_op(&self, partition: Partition, op: &OplogOp) -> StorageResult<()> {
+    /// Apply one journal op of the commit at `revision` again, at the next
+    /// seqno: what it writes keeps the revision it was committed with. Ops
+    /// that target no partition (Noop, Raft bookkeeping, columnar rows) are
+    /// no-ops here; the callers filter them out by partition before calling.
+    fn apply_repair_op(
+        &self,
+        partition: Partition,
+        op: &OplogOp,
+        revision: u64,
+    ) -> StorageResult<()> {
         match op {
-            OplogOp::Insert { key, value, .. } => self.put(partition, key, value),
+            OplogOp::Insert { key, value, .. } => {
+                let stored = crate::engine::revision::stored(partition, key, value, revision);
+                self.put_stored(partition, key, &stored)
+            }
             OplogOp::Delete { key, .. } => self.delete(partition, key),
-            OplogOp::Merge { key, operand, .. } => self.merge(partition, key, operand),
+            OplogOp::Merge { key, operand, .. } => {
+                self.merge_committed_at(partition, key, operand, Some(revision))
+            }
             OplogOp::RemoveRange { start, end, .. } => self.remove_range(partition, start, end),
             OplogOp::Noop
             | OplogOp::RaftEntry { .. }
@@ -5027,6 +5457,7 @@ impl StorageEngine {
         &self,
         partition: Partition,
         op: &OplogOp,
+        revision: u64,
         ranges: &[(Vec<u8>, Vec<u8>)],
     ) -> StorageResult<()> {
         match op {
@@ -5034,7 +5465,7 @@ impl StorageEngine {
             | OplogOp::Delete { key, .. }
             | OplogOp::Merge { key, .. } => {
                 if ranges.iter().any(|(start, end)| key >= start && key < end) {
-                    self.apply_repair_op(partition, op)?;
+                    self.apply_repair_op(partition, op, revision)?;
                 }
                 Ok(())
             }
@@ -5074,7 +5505,7 @@ impl StorageEngine {
     /// seqno would erase writes that originally landed after it.
     ///
     /// The restored rows are written above the clearing range tombstone, so
-    /// at fresh seqnos. Refused, changing nothing, as a full rebuild is when
+    /// at fresh seqnos, each with the revision it was committed with. Refused, changing nothing, as a full rebuild is when
     /// the checkpoint and the journal cannot prove the partition's state.
     ///
     /// # Errors
@@ -5093,27 +5524,10 @@ impl StorageEngine {
         let Some(coverage) = self.coverage.as_ref().filter(|_| self.oplog.is_some()) else {
             return Ok(Rebuild::Refused(RebuildRefusal::NoJournal));
         };
-        // The lost ranges are ranges of the tree as stored; everything below
-        // works in the keys the application addresses, `[start, end)`. In the
-        // index tree a stored range maps to one logical range per installation
-        // it crosses.
-        let ranges: Vec<(Vec<u8>, Vec<u8>)> = match partition {
-            Partition::Idx => {
-                let bindings = self.installations()?.current();
-                ranges
-                    .iter()
-                    .flat_map(|(min, max)| bindings.logical_ranges(min, max))
-                    .collect()
-            }
-            _ => ranges
-                .iter()
-                .map(|(min, max)| {
-                    let mut end = max.to_vec();
-                    end.push(0);
-                    (min.to_vec(), end)
-                })
-                .collect(),
-        };
+        if rebuild::written_past_journal(partition) {
+            return Ok(Rebuild::Refused(RebuildRefusal::NotJournalled));
+        }
+        let ranges = self.addressed_ranges(partition, ranges)?;
         // 1. Open the checkpoint read-only and export the base rows inside
         //    each lost range, with the record of which journal entries the
         //    base holds. The checkpoint engine is dropped before the live
@@ -5137,51 +5551,142 @@ impl StorageEngine {
                     Bound::Excluded(end),
                     ckpt.snapshot(),
                 )? {
-                    let (k, v) = guard.into_owned()?;
-                    rows.push((k, v.to_vec()));
+                    // As stored: the row keeps the revision it carries.
+                    match guard.into_stored() {
+                        Ok((k, v)) => rows.push((k.to_vec(), v.to_vec())),
+                        // Its bytes are damaged: another source may be whole.
+                        Err(err) if rebuild::names_damage(&err) => {
+                            tracing::error!(
+                                tree = %ckpt.tree_id(partition),
+                                %err,
+                                "the checkpoint's copy of a lost range is damaged"
+                            );
+                            return Ok(Rebuild::Refused(RebuildRefusal::CheckpointDamaged));
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
                 }
             }
-            (
-                rows,
-                TreeCoverage::read(ckpt.tree(partition)?, Domain::Journal)?,
-            )
+            match TreeCoverage::read(ckpt.tree(partition)?, Domain::Journal) {
+                Ok(held) => (rows, held),
+                // What the copy holds cannot be told: as damaged as its rows.
+                Err(StorageError::Engine(err)) if rebuild::names_damage(&err) => {
+                    tracing::error!(
+                        tree = %ckpt.tree_id(partition),
+                        %err,
+                        "the checkpoint's record of what it covers is damaged"
+                    );
+                    return Ok(Rebuild::Refused(RebuildRefusal::CheckpointDamaged));
+                }
+                Err(err) => return Err(err),
+            }
         };
         let (next, above) = coverage.applied_snapshot();
         if let Some(refusal) = rebuild::uncovered_entry(&held, oplog_since, (next, &above)) {
             return Ok(Rebuild::Refused(refusal));
         }
+        self.rebuild_ranges(partition, &ranges, &base, &held, oplog_since)
+    }
 
-        // 2. Clear the lost ranges on the live tree, reinstall the base. A
-        //    crash part way leaves the ranges' state unknown while the
-        //    coverage record still claims the entries, so the intent turns
-        //    the next open's repair into a full rebuild.
-        let repair = self.begin_rebuild(self.tree_id(partition))?;
-        for (start, end) in &ranges {
+    /// [`Self::repair_partition_ranges_from_checkpoint`] without a checkpoint:
+    /// the lost `ranges` are rebuilt from the journal alone, which must hold
+    /// everything since the namespace was created. The rest of the tree is
+    /// neither read nor written.
+    ///
+    /// # Errors
+    ///
+    /// An entry does not decode, or the partition cannot be written.
+    pub fn repair_partition_ranges_from_journal(
+        &self,
+        journal: &RetainedJournal,
+        partition: Partition,
+        ranges: &[KeyRange],
+    ) -> StorageResult<Rebuild> {
+        let Some(coverage) = self.coverage.as_ref().filter(|_| self.oplog.is_some()) else {
+            return Ok(Rebuild::Refused(RebuildRefusal::NoJournal));
+        };
+        if !rebuild::journalled_whole(partition) {
+            return Ok(Rebuild::Refused(RebuildRefusal::NotJournalled));
+        }
+        let ranges = self.addressed_ranges(partition, ranges)?;
+        let (next, above) = coverage.applied_snapshot();
+        let history = match self.whole_history(journal, (next, &above)) {
+            Ok(history) => history,
+            Err(refusal) => return Ok(Rebuild::Refused(refusal)),
+        };
+        self.rebuild_ranges(partition, &ranges, &[], &TreeCoverage::default(), history)
+    }
+
+    /// The inclusive `ranges` of `partition`'s tree as stored, in the keys the
+    /// application addresses, each `[start, end)`. In the index tree a stored
+    /// range is one logical range per installation it crosses.
+    fn addressed_ranges(
+        &self,
+        partition: Partition,
+        ranges: &[KeyRange],
+    ) -> StorageResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        if partition == Partition::Idx {
+            let bindings = self.installations()?.current();
+            return Ok(ranges
+                .iter()
+                .flat_map(|(min, max)| bindings.logical_ranges(min, max))
+                .collect());
+        }
+        Ok(ranges
+            .iter()
+            .map(|(min, max)| {
+                let mut end = max.to_vec();
+                end.push(0);
+                (min.to_vec(), end)
+            })
+            .collect())
+    }
+
+    /// Put `base`, rows as stored, and what `entries` do past `held`, the
+    /// record of what `base` holds, in place of the contents of `ranges`, each
+    /// `[start, end)`. Every record keeps the revision it was committed with,
+    /// whatever seqno it lands at.
+    fn rebuild_ranges(
+        &self,
+        partition: Partition,
+        ranges: &[(Vec<u8>, Vec<u8>)],
+        base: &[(Vec<u8>, Vec<u8>)],
+        held: &TreeCoverage,
+        entries: &[OplogEntry],
+    ) -> StorageResult<Rebuild> {
+        // A crash part way leaves the ranges' state unknown while the coverage
+        // record still claims the entries, so the intent turns the next open's
+        // repair into a full rebuild.
+        let id = self.tree_id(partition);
+        let repair = self.begin_rebuild(id)?;
+        let tree = self.tree(partition)?;
+        let files = crate::scrub::HeldFiles::of(tree);
+        for (start, end) in ranges {
             self.remove_range(partition, start, end)?;
         }
-        let base_len = base.len();
-        for (key, value) in &base {
-            self.put(partition, key, value)?;
+        for (key, stored) in base {
+            self.put_stored(partition, key, stored)?;
         }
 
-        // 3. Replay the ops the base lacks that intersect the lost ranges, in
-        //    journal order, DERIVED work derived from the whole entry first.
+        // The ops the base lacks that intersect the lost ranges, in journal
+        // order, DERIVED work derived from the whole entry first.
         let mut replayed = 0;
-        for entry in oplog_since {
+        for entry in entries {
             if held.contains(entry.index, 0) {
                 continue;
             }
             replayed += 1;
             let ops = crate::oplog::convert::resolve_entry_ops(&entry.ops)?;
             for op in ops_of_tree(&ops, self.namespace(), partition) {
-                self.apply_repair_op_within(partition, op, &ranges)?;
+                self.apply_repair_op_within(partition, op, entry.ts, ranges)?;
             }
         }
-        self.finish_rebuild(repair)?;
+        self.flush_memtables_in_order(tree)?;
+        self.finish_range_rebuild(repair, &files)?;
         // The lost ranges are restored and on disk.
-        self.acknowledge_open_repair(self.tree_id(partition))?;
+        self.acknowledge_open_repair(id)?;
         Ok(Rebuild::Rebuilt {
-            versions: base_len,
+            versions: base.len(),
             replayed,
         })
     }
@@ -5201,6 +5706,28 @@ impl Deployment {
                 Ok(Some(guard.read_since(from_index)?))
             }
         }
+    }
+
+    /// All the store's own journal holds, for rebuilds without a checkpoint,
+    /// kept from every purge until the value is dropped; `None` when the
+    /// store keeps no journal.
+    ///
+    /// # Errors
+    ///
+    /// The journal cannot be read, or an entry does not decode.
+    pub fn retained_journal(&self) -> StorageResult<Option<RetainedJournal>> {
+        let Some(oplog) = &self.oplog else {
+            return Ok(None);
+        };
+        let (hold, entries) = {
+            let mut journal = oplog
+                .lock()
+                .map_err(|_| StorageError::Io("oplog journal mutex poisoned".into()))?;
+            let first = journal.first_index();
+            let hold = crate::engine::oplog_journal::JournalHold::take(&self.journal_holds, first);
+            (hold, journal.read_since(first)?)
+        };
+        RetainedJournal::new(entries, hold).map(Some)
     }
 
     /// The journal index a rebuild from `checkpoint_dir` replays from: every
@@ -7409,6 +7936,13 @@ impl Deployment {
         self.tree_set.holds_granted()
     }
 
+    /// Operations a capture or repair keeps waiting for the set of trees now,
+    /// for tests that need one to have met it.
+    #[cfg(any(test, feature = "test-faults"))]
+    pub fn tree_set_holds_kept_waiting(&self) -> usize {
+        self.tree_set.holds_kept_waiting()
+    }
+
     /// Tell `told` each time a capture or repair finds the set of trees held
     /// and has to wait for it, for tests that need the two to overlap.
     #[cfg(any(test, feature = "test-faults"))]
@@ -8953,6 +9487,18 @@ impl StorageEngine {
     ///
     /// Invalidates any cached entry for this key (stale after merge).
     pub fn merge(&self, part: Partition, key: &[u8], operand: &[u8]) -> StorageResult<()> {
+        self.merge_committed_at(part, key, operand, None)
+    }
+
+    /// [`Self::merge`] of an operand committed at `revision` already, which
+    /// the record keeps; at `None` the merge is a commit of its own.
+    fn merge_committed_at(
+        &self,
+        part: Partition,
+        key: &[u8],
+        operand: &[u8],
+        revision: Option<u64>,
+    ) -> StorageResult<()> {
         let _admitted = self.admit_partition_write(
             [part],
             crate::engine::footprint::footprint_of((key.len() + operand.len()) as u64, 1),
@@ -8961,7 +9507,8 @@ impl StorageEngine {
         let point = addressing.point(key)?.to_vec();
         let staging = addressing.staging_point(key).map(<[u8]>::to_vec);
         self.apply_single(part, |seqno| {
-            let operand = crate::engine::revision::stored(part, key, operand, seqno);
+            let revision = revision.unwrap_or(seqno);
+            let operand = crate::engine::revision::stored(part, key, operand, revision);
             let mut batch = lsm_tree::WriteBatch::with_capacity(3);
             batch.merge(point.as_slice(), operand.as_ref());
             if let Some(staging) = &staging {
@@ -9994,6 +10541,7 @@ impl StorageEngine {
         for (key, value) in &kept {
             self.put_stored(part, key, value)?;
         }
+        self.flush_memtables_in_order(tree)?;
         self.finish_rebuild(repair)
     }
 
@@ -10552,6 +11100,21 @@ impl Deployment {
     #[cfg(any(test, feature = "test-faults"))]
     pub fn set_rebuild_cleared_hook(&self, hook: Option<Box<dyn FnMut() + Send>>) {
         *self.on_rebuild_cleared.lock() = hook;
+    }
+
+    /// Run `hook` each time a rebuilt tree or table is on disk, before it is
+    /// read back and put in use. For tests that damage the result.
+    #[cfg(any(test, feature = "test-faults"))]
+    pub fn set_rebuilt_hook(&self, hook: Option<Box<dyn FnMut() + Send>>) {
+        *self.on_rebuilt.lock() = hook;
+    }
+
+    /// Run `hook` each time a repair of payloads or exact vectors has read
+    /// what they are made from and given every row, before the new tree takes
+    /// the old one's place. For tests of the writes that go on meanwhile.
+    #[cfg(any(test, feature = "test-faults"))]
+    pub fn set_content_given_hook(&self, hook: Option<Box<dyn FnMut() + Send>>) {
+        *self.on_content_given.lock() = hook;
     }
 
     /// Record the catalog work every thread does from now on, forgetting what
@@ -13399,12 +13962,14 @@ impl Drop for PartitionRepair<'_> {
 }
 
 /// The trees under repair, those whose repair runs now, and how many repairs
-/// of each tree have begun ([`Deployment::enter_repair`]).
+/// of each tree have begun ([`Deployment::enter_repair`]); and the trees that
+/// have back what the open's repair of them lost.
 #[derive(Debug, Default)]
 struct RepairMarks {
     under: rustc_hash::FxHashSet<TreeId>,
     running: rustc_hash::FxHashSet<TreeId>,
     begun: rustc_hash::FxHashMap<TreeId, u64>,
+    restored: rustc_hash::FxHashSet<TreeId>,
 }
 
 /// Why one log entry of a cut's continuation was not taken.
@@ -14667,6 +15232,21 @@ fn read_intent_rows(data_dir: &Path, id: TreeId) -> StorageResult<Option<Rows>> 
         .map_err(|e| StorageError::Io(format!("decode the records kept in {path:?}: {e}")))
 }
 
+/// Whether the pending rebuild of the deployment's tree `id` has cleared
+/// nothing of it: its intent is written without records
+/// ([`write_rebuild_intent`]), and the clear is always preceded by one that
+/// has them, an empty set included ([`write_rebuild_intent_with`]).
+fn keeps_no_rows(data_dir: &Path, id: TreeId) -> StorageResult<bool> {
+    let path = data_dir
+        .join(REBUILD_INTENT_DIR)
+        .join(RebuildTarget::Tree(id).file_name());
+    // no-std: StoragePort trait, caller-injected
+    match std::fs::metadata(&path) {
+        Ok(intent) => Ok(intent.len() == 0),
+        Err(e) => Err(StorageError::Io(format!("read {path:?}: {e}"))),
+    }
+}
+
 /// `kept` as a rebuild intent holds them.
 fn encode_kept_rows(kept: &Rows) -> StorageResult<Vec<u8>> {
     let payload = rmp_serde::to_vec(kept)
@@ -14809,6 +15389,7 @@ fn apply_columnar_row(
     Ok(tree.apply_batch(batch, seqno)?)
 }
 
+mod content_repair;
 mod deployment_bootstrap;
 mod journal_replay;
 mod namespace_gates;
@@ -14818,6 +15399,8 @@ pub(crate) mod namespace_open;
 mod namespace_tests;
 mod raft_coverage;
 mod replacement;
+pub(crate) use content_repair::ContentRow;
+pub use content_repair::ContentWriter;
 #[cfg(any(test, feature = "test-faults"))]
 pub use deployment_bootstrap::CUT_AFTER_CLEAR as DEPLOYMENT_REBUILD_CUT_AFTER_CLEAR;
 pub use raft_coverage::{

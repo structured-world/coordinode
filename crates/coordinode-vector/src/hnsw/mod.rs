@@ -420,13 +420,6 @@ pub struct HnswIndex {
     /// Tests: batch waves run blind, every insert planned before any links.
     #[cfg(test)]
     blind_waves: std::sync::atomic::AtomicBool,
-    /// Optional persistent vector tier backing (truth tier
-    /// f32 + quantized rerank tier). `None` for in-memory-only indexes
-    /// (tests, ad-hoc analytics); `Some` when the caller has wired up
-    /// LSM-backed storage. Writes through this handle log f32 on insert
-    /// and quantized bytes on (re)calibration; reads through it power
-    /// cross-shard rerank and application-side custom rerank.
-    vector_tier: Option<crate::storage::VectorTierHandle>,
     /// The dimension every vector must have, the first included; `None`
     /// leaves it to the first one (see [`HnswIndex::new_of_dimension`]).
     /// Never another than the node store's once there is one.
@@ -985,7 +978,6 @@ impl HnswIndex {
             rng_state: std::sync::atomic::AtomicU64::new(0xdeadbeef_cafebabe),
             #[cfg(test)]
             blind_waves: std::sync::atomic::AtomicBool::new(false),
-            vector_tier: None,
             declared_dimension: None,
             rabitq_block: std::sync::OnceLock::new(),
             data_level0: std::sync::OnceLock::new(),
@@ -1013,18 +1005,6 @@ impl HnswIndex {
         }
     }
 
-    /// Wire a persistent vector tier backend (truth f32 + quantized
-    /// rerank). After this call every successful insert writes the
-    /// f32 bytes to the truth tier, and every (re)calibration writes
-    /// quantized codes to the rerank tier. Failures during tier writes
-    /// are logged through `tracing::warn` but do NOT roll back the
-    /// in-RAM insert — the in-RAM graph is authoritative; the tier is
-    /// rebuilt from data on recovery.
-    /// Pass `None` to disable (default state for in-memory tests).
-    pub fn set_vector_tier(&mut self, tier: Option<crate::storage::VectorTierHandle>) {
-        self.vector_tier = tier;
-    }
-
     /// [`Self::new`], taking only vectors of `dimension`, the first one
     /// included; `None` leaves it to the first vector indexed to fix the
     /// dimension of the ones after it.
@@ -1049,9 +1029,7 @@ impl HnswIndex {
         {
             if self.is_empty() {
                 // Its slots are cut for `left`: none of them can be reused.
-                let tier = self.vector_tier.take();
                 *self = Self::new_of_dimension(self.config.clone(), dimension);
-                self.vector_tier = tier;
                 return Ok(());
             }
             if let Some(right) = dimension {
@@ -1062,11 +1040,17 @@ impl HnswIndex {
         Ok(())
     }
 
-    /// Whether persistent vector tier is wired. Used by tests + by the
-    /// upper layers to decide whether to skip the legacy Node-partition
-    /// vector-property write.
-    pub fn has_vector_tier(&self) -> bool {
-        self.vector_tier.is_some()
+    /// Whether `id` is in the index at exactly `vector`, bit for bit.
+    pub fn holds_vector(&self, id: u64, vector: &[f32]) -> bool {
+        let _op = self.begin_operation();
+        self.id_to_idx
+            .get(id)
+            .and_then(|idx| self.read_node_f32(idx))
+            .is_some_and(|held| {
+                held.iter()
+                    .map(|x| x.to_bits())
+                    .eq(vector.iter().map(|x| x.to_bits()))
+            })
     }
 
     /// Encode a vector to the active RaBitQ variant per
@@ -1976,17 +1960,6 @@ impl HnswIndex {
             .rabitq_params
             .as_ref()
             .and_then(|p| self.encode_rabitq(p, vector));
-
-        // Persist the f32 truth tier. Quantized codes (SQ8 / RaBitQ /
-        // PolarQuant / PQ) stay in RAM only; cross-shard rerank reads
-        // f32 directly from the truth tier. Tier writes never roll back
-        // the in-RAM insert: the in-RAM graph is authoritative, and the
-        // truth tier regenerates from data on recovery.
-        if let Some(tier) = self.vector_tier.as_ref()
-            && let Err(e) = tier.put_f32(id, vector)
-        {
-            warn!(node_id = id, error = %e, "vector_tier put_f32 failed");
-        }
 
         self.ensure_rabitq_block(idx, vector.len());
         // SAFETY: `place_vector` grew the store to cover idx; the slot is

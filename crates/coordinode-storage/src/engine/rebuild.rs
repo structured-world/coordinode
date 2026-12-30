@@ -12,11 +12,13 @@ use std::path::{Path, PathBuf};
 use lsm_tree::AbstractTree as _;
 use lsm_tree::{AnyTree, ScanSinceEvent};
 
+use crate::engine::closed_sets::Lifetimes;
 use crate::engine::coverage::TreeCoverage;
+use crate::engine::oplog_journal::JournalHold;
 #[cfg(feature = "columnar")]
 use crate::engine::oplog_journal::op_partition;
-#[cfg(feature = "columnar")]
 use crate::engine::partition::Partition;
+use crate::engine::scope::NamespaceId;
 use crate::error::{StorageError, StorageResult};
 use crate::oplog::entry::OplogEntry;
 #[cfg(feature = "columnar")]
@@ -103,7 +105,7 @@ pub enum RebuildRefusal {
     /// cannot be replayed.
     NoJournal,
     /// The checkpoint's copy of the tree opened only by a repair that dropped
-    /// data: what survived of it is not the copy.
+    /// data, or holds a damaged block: what survived of it is not the copy.
     CheckpointDamaged,
     /// Journal entry `index` is applied, but neither the checkpoint's copy of
     /// the tree nor the journal suffix holds it.
@@ -125,6 +127,21 @@ pub enum RebuildRefusal {
     /// The checkpoint belongs to a store of another deployment than the
     /// records this member keeps name.
     OtherDeployment,
+    /// The journal does not hold the entry the tree's history begins at (the
+    /// creation of its namespace), so what it holds may be a part of it.
+    BeginningLost,
+    /// The tree holds content that is written past the journal, or records of
+    /// the whole deployment, whose history has no beginning in it.
+    NotJournalled,
+    /// The journal does not say which table the rows under this name are of:
+    /// it holds no readable declaration in force that the tree belongs to.
+    TableUndeclared,
+    /// A row the store's records name is whole neither in the tree nor in
+    /// the checkpoint, and it was written past the journal.
+    ContentLost,
+    /// The records that say what the tree must hold are not whole
+    /// themselves: their own tree was refused.
+    RecordsLost,
 }
 
 impl core::fmt::Display for RebuildRefusal {
@@ -132,9 +149,7 @@ impl core::fmt::Display for RebuildRefusal {
         match self {
             Self::MissingFromCheckpoint => f.write_str("the checkpoint holds no copy of the table"),
             Self::NoJournal => f.write_str("no journal to replay the entries after the checkpoint"),
-            Self::CheckpointDamaged => {
-                f.write_str("the checkpoint's copy opened only by a repair that dropped data")
-            }
+            Self::CheckpointDamaged => f.write_str("the checkpoint's copy is damaged"),
             Self::UncoveredEntry { index } => write!(
                 f,
                 "journal entry {index} is applied but neither the checkpoint nor the journal holds it"
@@ -150,23 +165,119 @@ impl core::fmt::Display for RebuildRefusal {
                 "the member's own records in the tree cannot be shown intact and nothing else \
                  holds them",
             ),
+            Self::BeginningLost => {
+                f.write_str("the journal no longer holds the beginning of the tree's history")
+            }
+            Self::NotJournalled => {
+                f.write_str("the journal does not hold all that is written to the tree")
+            }
+            Self::TableUndeclared => {
+                f.write_str("the journal does not say which table the rows of this name are of")
+            }
+            Self::ContentLost => f.write_str(
+                "content written past the journal is whole neither in the tree nor in the \
+                 checkpoint",
+            ),
+            Self::RecordsLost => {
+                f.write_str("the records that say what the tree must hold were not recovered")
+            }
         }
     }
+}
+
+/// All a store's own journal holds, read once for every tree rebuilt from it
+/// alone. No purge removes any of it while this lives.
+pub struct RetainedJournal {
+    /// In the order of their indices.
+    entries: Vec<OplogEntry>,
+    lifetimes: Lifetimes,
+    _hold: JournalHold,
+}
+
+impl RetainedJournal {
+    /// Over `entries`, every one the journal holds, kept there by `hold`.
+    ///
+    /// # Errors
+    ///
+    /// An entry does not decode.
+    pub(crate) fn new(entries: Vec<OplogEntry>, hold: JournalHold) -> StorageResult<Self> {
+        let mut lifetimes = Lifetimes::default();
+        lifetimes.note(&entries)?;
+        Ok(Self {
+            entries,
+            lifetimes,
+            _hold: hold,
+        })
+    }
+
+    /// The entries from the one that created `namespace`, before which nothing
+    /// was written to its trees; `None` when the journal does not hold it.
+    /// Whether they are all there is another question
+    /// ([`uncovered_from`]).
+    pub(crate) fn since_creation(&self, namespace: NamespaceId) -> Option<&[OplogEntry]> {
+        let created = *self.lifetimes.created.get(&namespace)?;
+        let at = self
+            .entries
+            .binary_search_by_key(&created, |entry| entry.index)
+            .ok()?;
+        Some(&self.entries[at..])
+    }
+}
+
+/// Whether every write to a tree of `partition` in a store with a journal of
+/// its own goes through that journal, from the creation of its namespace on.
+/// The payloads of blobs and the retained vectors are written to their trees
+/// alone; the deployment's trees belong to no namespace.
+pub(crate) fn journalled_whole(partition: Partition) -> bool {
+    !partition.is_deployment() && !written_past_journal(partition)
+}
+
+/// Whether the rows of `partition` are written to its tree alone: no journal
+/// entry names them, so no count of entries tells which of them a copy lacks.
+pub(crate) fn written_past_journal(partition: Partition) -> bool {
+    matches!(partition, Partition::Blob | Partition::VectorF32)
+}
+
+/// Whether `err` says the bytes read are damaged, rather than that they could
+/// not be read now.
+pub(crate) fn names_damage(err: &lsm_tree::Error) -> bool {
+    use lsm_tree::Error;
+    matches!(
+        err,
+        Error::ChecksumMismatch { .. }
+            | Error::HeaderCrcMismatch { .. }
+            | Error::PageEccUnrecoverable { .. }
+            | Error::Decompress(_)
+            | Error::InvalidTag(_)
+            | Error::InvalidTrailer
+            | Error::InvalidHeader(_)
+    )
 }
 
 /// The first applied journal entry that neither the checkpoint's copy of a
 /// tree (coverage `held`) nor the journal `suffix` holds. `applied` is the
 /// engine's applied set: its contiguous prefix and the indices above it. A
 /// purged or unread stretch of the journal is lost data, not an empty one.
-pub(crate) fn uncovered_entry(
+pub(crate) fn uncovered_entry<'j>(
     held: &TreeCoverage,
-    suffix: &[OplogEntry],
+    suffix: impl IntoIterator<Item = &'j OplogEntry>,
     applied: (u64, &[u64]),
 ) -> Option<RebuildRefusal> {
-    let mut in_suffix: Vec<u64> = suffix.iter().map(|e| e.index).collect();
+    let from = held.base().map_or(0, |(base, _)| base);
+    uncovered_from(from, held, suffix, applied)
+}
+
+/// [`uncovered_entry`] among the entries from `from` on, where the tree's
+/// history begins, or below which `held` needs no proof.
+pub(crate) fn uncovered_from<'j>(
+    from: u64,
+    held: &TreeCoverage,
+    suffix: impl IntoIterator<Item = &'j OplogEntry>,
+    applied: (u64, &[u64]),
+) -> Option<RebuildRefusal> {
+    let mut in_suffix: Vec<u64> = suffix.into_iter().map(|e| e.index).collect();
     in_suffix.sort_unstable();
     let (next, above) = applied;
-    let from = held.base().map_or(0, |(base, _)| base);
     let covered = |index: u64| held.contains(index, 0) || in_suffix.binary_search(&index).is_ok();
     (from..next)
         .chain(above.iter().copied())
@@ -209,6 +320,90 @@ pub(crate) fn catalog_change(
         }
     }
     Ok(None)
+}
+
+/// The entries of `history`, all that was written to `namespace` since its
+/// creation, from the one that declared the table in force the tree `id` is
+/// of. A table dropped before it under the same name wrote rows under the same
+/// id: they are not this one's. Refused when the journal does not show that
+/// the tree is the table's: the name is not bound now, or not readably, or is
+/// bound to another table than `id` names, or the table wrote rows under
+/// another id.
+///
+/// # Errors
+///
+/// An entry does not decode.
+#[cfg(feature = "columnar")]
+pub(crate) fn table_history<'j>(
+    history: &'j [OplogEntry],
+    namespace: NamespaceId,
+    id: &str,
+) -> StorageResult<Result<&'j [OplogEntry], RebuildRefusal>> {
+    use coordinode_core::schema::definition::encode_label_current_revision_key;
+    use coordinode_core::schema::label_id::LabelBinding;
+
+    use crate::columnar::{table_of_tree, tree_id};
+
+    let name = table_of_tree(id);
+    let pointer = encode_label_current_revision_key(name);
+    // The table in force, where its declaration stands in `history`, and the
+    // first entry with rows of the name under another id since.
+    let mut declared = None;
+    let mut elsewhere = None;
+    for (at, entry) in history.iter().enumerate() {
+        let ops = crate::oplog::convert::resolve_entry_ops(&entry.ops)?;
+        let mut current = None;
+        for op in ops.iter() {
+            if let OplogOp::Namespace { id } = op {
+                current = Some(*id);
+                continue;
+            }
+            if current != Some(namespace.as_raw()) {
+                continue;
+            }
+            let schema = op_partition(op) == Some(Partition::Schema);
+            let bound = match op {
+                OplogOp::ColumnarInsert { table_id, .. } => {
+                    if table_id != id && table_of_tree(table_id) == name {
+                        elsewhere = elsewhere.or(Some(entry.index));
+                    }
+                    continue;
+                }
+                OplogOp::Insert { key, value, .. } if schema && *key == pointer => {
+                    LabelBinding::decode(value).and_then(|binding| binding.live_id())
+                }
+                OplogOp::Delete { key, .. } | OplogOp::Merge { key, .. }
+                    if schema && *key == pointer =>
+                {
+                    None
+                }
+                OplogOp::RemoveRange { start, end, .. }
+                    if schema && *start <= pointer && pointer < *end =>
+                {
+                    None
+                }
+                _ => continue,
+            };
+            declared = match (bound, declared) {
+                (Some(label), Some((of, since))) if label == of => Some((of, since)),
+                (Some(label), _) => {
+                    elsewhere = None;
+                    Some((label, at))
+                }
+                (None, _) => None,
+            };
+        }
+    }
+    let Some((label, since)) = declared else {
+        return Ok(Err(RebuildRefusal::TableUndeclared));
+    };
+    if id != name && id != tree_id(name, label, true) {
+        return Ok(Err(RebuildRefusal::TableUndeclared));
+    }
+    if let Some(index) = elsewhere {
+        return Ok(Err(RebuildRefusal::CatalogChanged { index }));
+    }
+    Ok(Ok(&history[since..]))
 }
 
 /// Every version, merge operand and deletion `tree` still holds, oldest seqno

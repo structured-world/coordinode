@@ -74,6 +74,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             Arc::clone(&oracle),
         )?,
     );
+    // The gateway rebuilds nothing: an object a damaged tree lost would read
+    // as one never stored.
+    engine.deployment().refuse_owed_rebuild()?;
     // The gateway's own store collects its own orphans: a deleted or
     // replaced object's bytes return once nothing else holds them.
     let collector = coordinode_storage::blob::gc::BlobCollector::new(

@@ -1437,17 +1437,35 @@ impl StorageEngine {
     }
 
     /// Record that the partition `repair` rebuilt holds every entry below
-    /// `next`, persist it, drop the rebuild intent and end the repair.
-    /// `payload` is the log id of entry `next - 1`.
+    /// `next`, persist it, read it back, drop the rebuild intent and end the
+    /// repair. `payload` is the log id of entry `next - 1`.
     ///
     /// # Errors
     ///
-    /// A flush or intent removal failure.
+    /// [`StorageError::RebuildDamaged`] when the rebuilt tree does not read
+    /// back whole; a flush or intent removal failure. The partition stays owed
+    /// its rebuild either way.
     pub fn finish_raft_rebuild(
         &self,
         repair: PartitionRepair<'_>,
         next: u64,
         payload: &[u8],
+    ) -> StorageResult<()> {
+        let id = repair.tree;
+        self.finish_replaced(repair, next, payload, || {
+            self.verify_rebuilt(id, &self.tree_of(id)?, || format!("the {id} tree"))
+        })
+    }
+
+    /// Record that the partition `repair` replaced holds every entry below
+    /// `next` (`payload` the log id of the last one), persist it, `check` what
+    /// is then on disk, drop the rebuild intent and end the repair.
+    fn finish_replaced(
+        &self,
+        repair: PartitionRepair<'_>,
+        next: u64,
+        payload: &[u8],
+        check: impl FnOnce() -> StorageResult<()>,
     ) -> StorageResult<()> {
         // Another store's repair is refused before anything changes here.
         self.check_repair(&repair)?;
@@ -1460,7 +1478,10 @@ impl StorageEngine {
         // unknown until checked here, under the repair, so no next repair's
         // transfer is taken for this one's. The Schema tree's ledger is
         // installed under the repair too.
-        self.finish_rebuild_with(repair, || self.establish_replaced(partition, None))?;
+        self.finish_rebuild_with(repair, || {
+            check()?;
+            self.establish_replaced(partition, None)
+        })?;
         // The partition was replaced wholesale, from a peer's copy or a
         // checkpoint: followers of the applies read it afresh.
         self.applied_feed.replaced(Some(self.tree_id(partition)));
@@ -1591,7 +1612,9 @@ impl StorageEngine {
         payload: &[u8],
     ) -> StorageResult<()> {
         let repair = self.begin_partition_rebuild(partition, rows)?;
-        self.finish_raft_rebuild(repair, next, payload)
+        // A copy's rows were checked as they arrived: taking one in is no
+        // repair of damage, and reads nothing back.
+        self.finish_replaced(repair, next, payload, || Ok(()))
     }
 }
 

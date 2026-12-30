@@ -159,6 +159,171 @@ fn register_and_lookup() {
     assert_eq!(reg.len(), 1);
 }
 
+/// A truth tier in memory that counts what it is given and can refuse it.
+#[derive(Default)]
+struct CountingTier {
+    vectors: std::sync::Mutex<HashMap<u64, Vec<f32>>>,
+    puts: AtomicUsize,
+    refuses: AtomicBool,
+}
+
+impl VectorTierStorage for CountingTier {
+    fn put_f32(&self, _: u32, _: u32, id: u64, vector: &[f32]) -> Result<(), VectorTierError> {
+        if self.refuses.load(Ordering::Relaxed) {
+            return Err("the device is full".into());
+        }
+        self.puts.fetch_add(1, Ordering::Relaxed);
+        self.vectors
+            .lock()
+            .expect("vectors")
+            .insert(id, vector.to_vec());
+        Ok(())
+    }
+
+    fn multi_get_f32(
+        &self,
+        _: u32,
+        _: u32,
+        ids: &[u64],
+    ) -> Result<Vec<Option<Vec<f32>>>, VectorTierError> {
+        let vectors = self.vectors.lock().expect("vectors");
+        Ok(ids.iter().map(|id| vectors.get(id).cloned()).collect())
+    }
+
+    fn rewrites(&self) -> u64 {
+        0
+    }
+}
+
+/// A registry over a counting tier, with an L2 index `Doc.embedding` serving
+/// from generation 1.
+fn over_a_tier() -> (VectorIndexRegistry, Arc<CountingTier>) {
+    let tier = Arc::new(CountingTier::default());
+    let mut reg = VectorIndexRegistry::new();
+    reg.tier_backend = Some(tier.clone());
+    reg.register_with_tier(over_a_tier_def(1), reg.tier_handle(1, 1));
+    (reg, tier)
+}
+
+fn over_a_tier_def(raw: u64) -> IndexDefinition {
+    let mut def = hnsw(raw, "emb", "Doc", "embedding");
+    let config = def.vector_config.as_mut().expect("a vector index");
+    config.metric = VectorMetric::L2;
+    def
+}
+
+fn item(id: u64, vector: [f32; 3]) -> (NodeId, Vec<f32>) {
+    (NodeId::from_raw(id), vector.to_vec())
+}
+
+/// A commit that changed another property of the node leaves its vector as
+/// the index has it: nothing is written for it again.
+#[test]
+fn a_vector_the_index_holds_is_not_stored_again() {
+    let (reg, tier) = over_a_tier();
+    let items = vec![item(7, [1.0, 0.0, 0.0]), item(8, [0.0, 1.0, 0.0])];
+    let store = |items: &[(NodeId, Vec<f32>)]| {
+        reg.store_vectors(("Doc", "embedding"), items, TierState::MatchesGraph)
+            .expect("the tier takes them")
+    };
+    assert!(store(&items));
+    reg.on_vectors_written("Doc", "embedding", items.clone())
+        .expect("an admitted vector");
+    assert_eq!(tier.puts.load(Ordering::Relaxed), 2);
+
+    let changed = [item(7, [1.0, 0.0, 0.0]), item(8, [0.0, 0.0, 1.0])];
+    assert!(store(&changed));
+    assert_eq!(
+        tier.puts.load(Ordering::Relaxed),
+        3,
+        "the changed one alone"
+    );
+    let held = tier.multi_get_f32(1, 1, &[7, 8]).expect("read");
+    assert_eq!(held, [Some(vec![1.0, 0.0, 0.0]), Some(vec![0.0, 0.0, 1.0])]);
+}
+
+/// A repair of the tier may have read the node at a vector written between two
+/// equal ones, which the graph never took: that the graph holds a vector says
+/// nothing of the tier then, and it is stored; once the caller knows the two
+/// to agree again, nothing is. Bug prevented: the one the repair left stayed
+/// in the tier for good.
+#[test]
+fn a_vector_the_index_holds_is_stored_again_after_a_repair_of_the_tier() {
+    let (reg, tier) = over_a_tier();
+    let items = [item(7, [1.0, 0.0, 0.0])];
+    let store = |state| {
+        let stored = reg.store_vectors(("Doc", "embedding"), &items, state);
+        assert!(stored.expect("the tier takes it"));
+        tier.multi_get_f32(1, 1, &[7]).expect("read").remove(0)
+    };
+    store(TierState::MatchesGraph);
+    reg.on_vectors_written("Doc", "embedding", items.to_vec())
+        .expect("an admitted vector");
+
+    tier.put_f32(1, 1, 7, &[0.0, 1.0, 0.0]).expect("repaired");
+    assert_eq!(store(TierState::RepairedSince), Some(vec![1.0, 0.0, 0.0]));
+    let puts = tier.puts.load(Ordering::Relaxed);
+    store(TierState::MatchesGraph);
+    assert_eq!(tier.puts.load(Ordering::Relaxed), puts);
+}
+
+/// While a build owns the index it stores what it reads itself: whoever
+/// follows the commits is told to leave the vectors to it.
+#[test]
+fn vectors_of_an_index_being_built_are_left_to_the_build() {
+    let (reg, tier) = over_a_tier();
+    let claim = reg
+        .register_for_build(over_a_tier_def(2), reg.tier_handle(1, 1))
+        .expect("a newer generation");
+    let items = [item(7, [1.0, 0.0, 0.0])];
+    // Of a tier repaired as well: the build itself makes up for that.
+    for state in [TierState::MatchesGraph, TierState::RepairedSince] {
+        let stored = reg.store_vectors(("Doc", "embedding"), &items, state);
+        assert!(!stored.expect("no failure"));
+    }
+    assert_eq!(tier.puts.load(Ordering::Relaxed), 0);
+    drop(claim);
+}
+
+/// A replaced or removed index's tier is let go of with it, so that what
+/// still fills its graph writes nothing under the keys of the one after it;
+/// the one registered now goes on.
+#[test]
+fn an_index_replaced_or_removed_lets_its_tier_go() {
+    let (reg, tier) = over_a_tier();
+    let taken = |reg: &VectorIndexRegistry| {
+        let (_, _, tier) = reg.graph_to_fill("Doc", "embedding").expect("registered");
+        tier.expect("over a tier")
+    };
+    let vector: &[f32] = &[1.0, 0.0, 0.0];
+    let first = taken(&reg);
+    assert!(first.store([(7, vector)]).expect("store"));
+
+    reg.register_with_tier(over_a_tier_def(2), reg.tier_handle(1, 1));
+    let second = taken(&reg);
+    assert!(!first.store([(8, vector)]).expect("no failure"));
+    assert!(second.store([(9, vector)]).expect("store"));
+
+    reg.unregister("Doc", "embedding");
+    assert!(!second.store([(10, vector)]).expect("no failure"));
+    let held = tier.multi_get_f32(1, 1, &[7, 8, 9, 10]).expect("read");
+    let held: Vec<bool> = held.iter().map(Option::is_some).collect();
+    assert_eq!(held, [true, false, true, false]);
+}
+
+/// What the tier refuses is an error to the caller, who then does not take
+/// the vector into the graph.
+#[test]
+fn a_vector_the_tier_refuses_is_reported() {
+    let (reg, tier) = over_a_tier();
+    tier.refuses.store(true, Ordering::Relaxed);
+    let items = [item(7, [1.0, 0.0, 0.0])];
+    let refused = reg
+        .store_vectors(("Doc", "embedding"), &items, TierState::MatchesGraph)
+        .expect_err("the tier refuses");
+    assert_eq!(refused.to_string(), "the device is full");
+}
+
 /// A graph under the test configuration, holding `vector` as node `id`.
 fn graph_holding(id: u64, vector: Vec<f32>) -> HnswIndex {
     let mut graph = HnswIndex::new(HnswConfig {

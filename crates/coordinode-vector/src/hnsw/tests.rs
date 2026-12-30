@@ -1387,77 +1387,23 @@ fn extended_rabitq_recall_sanity_cosine_2bit() {
 }
 
 #[test]
-fn vector_tier_persists_f32_on_insert() {
-    use crate::storage::{VectorTierHandle, VectorTierStorage};
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-
-    // Inline mock tier (same surface as the storage-crate impl).
-    struct Mock {
-        f32_store: Mutex<HashMap<(u32, u32, u64), Vec<f32>>>,
-    }
-    impl VectorTierStorage for Mock {
-        fn put_f32(
-            &self,
-            l: u32,
-            p: u32,
-            n: u64,
-            v: &[f32],
-        ) -> Result<(), crate::storage::VectorTierError> {
-            self.f32_store.lock().unwrap().insert((l, p, n), v.to_vec());
-            Ok(())
-        }
-        fn multi_get_f32(
-            &self,
-            l: u32,
-            p: u32,
-            ids: &[u64],
-        ) -> Result<Vec<Option<Vec<f32>>>, crate::storage::VectorTierError> {
-            let g = self.f32_store.lock().unwrap();
-            Ok(ids.iter().map(|&n| g.get(&(l, p, n)).cloned()).collect())
-        }
-    }
-
-    let mock = std::sync::Arc::new(Mock {
-        f32_store: Mutex::new(HashMap::new()),
-    });
-
+fn a_held_vector_is_told_from_any_other_bit_for_bit() {
     let mut index = HnswIndex::new(HnswConfig {
-        m: 4,
-        m_max0: 8,
-        ef_construction: 16,
-        ef_search: 16,
         metric: VectorMetric::L2,
-        max_dimensions: 8,
-        quantization: QuantizationCodec::Sq8,
-        calibration_threshold: 4,
-        offload_vectors: false,
+        max_dimensions: 2,
         ..Default::default()
     });
-    index.set_vector_tier(Some(VectorTierHandle::new(mock.clone(), 7, 13)));
+    index.insert(1, vec![0.0, 1.0]);
 
-    let vectors: Vec<Vec<f32>> = (0..4)
-        .map(|i| (0..8).map(|d| ((i * 7 + d) as f32 * 0.1).sin()).collect())
-        .collect();
-    for (id, v) in vectors.iter().enumerate() {
-        index.insert(id as u64, v.clone());
-    }
-
-    // Truth tier: every insert persisted byte-exact (f32 only;
-    // SQ8 / RaBitQ codes stay in RAM).
-    let got_f32 = mock.multi_get_f32(7, 13, &[0, 1, 2, 3]).unwrap();
-    for (i, slot) in got_f32.iter().enumerate() {
-        assert_eq!(
-            slot.as_deref(),
-            Some(vectors[i].as_slice()),
-            "f32 mismatch at {i}"
-        );
-    }
-
-    // Distinct (label, property) handles don't alias — a different
-    // handle into the same backend sees nothing.
-    let empty = mock.multi_get_f32(99, 99, &[0]).unwrap();
-    assert!(empty[0].is_none());
+    assert!(index.holds_vector(1, &[0.0, 1.0]));
+    assert!(!index.holds_vector(1, &[-0.0, 1.0]), "equal, other bits");
+    assert!(!index.holds_vector(1, &[0.0]), "a prefix of it");
+    assert!(!index.holds_vector(2, &[0.0, 1.0]), "another node");
+    index.insert(1, vec![0.0, 2.0]);
+    assert!(!index.holds_vector(1, &[0.0, 1.0]), "changed since");
+    assert!(index.holds_vector(1, &[0.0, 2.0]));
+    index.remove(1);
+    assert!(!index.holds_vector(1, &[0.0, 2.0]), "removed");
 }
 
 #[test]

@@ -173,13 +173,18 @@ fn scrub_reports_disk_corruption_without_aborting() {
         report.has_errors(),
         "corrupted block must be reported, got a clean report"
     );
-    assert!(
-        report
-            .errors
-            .iter()
-            .any(|e| e.tree == engine.tree_id(Partition::Node)),
-        "the corrupt block is in the Node partition"
-    );
+    for error in &report.errors {
+        assert_eq!(
+            error.tree,
+            engine.tree_id(Partition::Node),
+            "the corrupt block is in the Node partition"
+        );
+        assert_eq!(
+            error.file.as_deref(),
+            Some(victim.as_path()),
+            "only the damaged table is named: {error:?}"
+        );
+    }
 }
 
 /// A partition keeping large values in blob files has them checked too: bit
@@ -214,6 +219,78 @@ fn scrub_reports_a_corrupt_blob_file() {
         "a corrupt blob file at {} scrubbed clean",
         victim.display()
     );
+    for error in &errors {
+        assert_eq!(
+            error.file.as_deref(),
+            Some(victim.as_path()),
+            "only the damaged blob file is named: {error:?}"
+        );
+        assert!(error.corrupt, "{error:?}");
+    }
+}
+
+/// A table the system refuses to read is reported, but not as corrupt: the
+/// bytes were never seen, and the same check finds them whole once the refusal
+/// is gone. The same table with a rotten byte, and gone altogether, is corrupt.
+#[test]
+fn scrub_tells_an_unreadable_table_from_a_corrupt_one() {
+    use lsm_tree::fs::{Fault, FaultFs, FaultInjector, FaultOp, FaultRule, StdFs};
+    let dir = TempDir::new().expect("tempdir");
+    let faults = std::sync::Arc::new(FaultInjector::new());
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path(),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )])
+    .with_fs(std::sync::Arc::new(FaultFs::with_injector(
+        StdFs,
+        std::sync::Arc::clone(&faults),
+    )));
+    let engine = StorageEngine::open(&config).expect("open");
+    for i in 0..300u32 {
+        engine
+            .put(Partition::Node, &i.to_be_bytes(), b"payload-bytes-padding")
+            .expect("put");
+    }
+    engine.persist().expect("persist");
+    let tables = dir
+        .path()
+        .join(engine.tree_id(Partition::Node).dir())
+        .join("tables");
+    let corrupt = || -> Vec<bool> {
+        let (_, _, errors) = scrub_partition(&engine, Partition::Node, &ScrubConfig::default())
+            .expect("scrub must not abort");
+        errors.iter().map(|error| error.corrupt).collect()
+    };
+    let (damaged, unread) = (
+        |found: &[bool]| found.contains(&true),
+        |found: &[bool]| !found.is_empty() && !found.contains(&true),
+    );
+
+    for op in [FaultOp::Open, FaultOp::Read, FaultOp::ReadAt] {
+        let refused = Fault::Error(lsm_tree::io::ErrorKind::PermissionDenied);
+        faults.arm(FaultRule::new(op, refused).on_path(tables.display().to_string()));
+    }
+    let found = corrupt();
+    assert!(unread(&found), "refused to be read: {found:?}");
+    faults.clear();
+    assert!(corrupt().is_empty(), "read again, it is whole");
+
+    let victim = largest_file(&tables);
+    let mut bytes = std::fs::read(&victim).expect("read sst");
+    let n = bytes.len();
+    for at in [n / 8, n / 4, n / 2] {
+        bytes[at] ^= 0xFF;
+    }
+    std::fs::write(&victim, &bytes).expect("write corrupted sst");
+    let found = corrupt();
+    assert!(damaged(&found), "rotten: {found:?}");
+
+    std::fs::remove_file(&victim).expect("remove");
+    let found = corrupt();
+    assert!(damaged(&found), "gone: {found:?}");
 }
 
 #[test]
@@ -224,6 +301,8 @@ fn scrub_report_error_flag() {
         tree_counts: vec![],
         errors: vec![VerifyError {
             tree: crate::engine::scope::TreeId::system(Partition::Deployment),
+            file: None,
+            corrupt: true,
             message: "checksum mismatch".to_string(),
         }],
         duration: Duration::from_millis(50),

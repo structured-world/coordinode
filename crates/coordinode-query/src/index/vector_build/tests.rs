@@ -14,7 +14,7 @@ use coordinode_vector::health::HealthSignal;
 use coordinode_modality::{LocalNodeStore, NodeStore as _};
 use coordinode_storage::engine::tap::Tapped;
 
-use super::{BuildOutcome, BuildTarget, VectorBuild};
+use super::{BuildOutcome, BuildTarget, ScanStart, VectorBuild};
 use crate::index::membership::LabelCarriers;
 use crate::index::{VectorIndexConfig, VectorIndexRegistry};
 use coordinode_core::schema::label_id::LabelId;
@@ -171,6 +171,7 @@ impl Fixture {
                 label: "Doc",
                 carriers: Some(&doc),
                 field_id: self.field,
+                tier: None,
             }],
         }
         .run()
@@ -255,6 +256,15 @@ impl Fixture {
     /// Run a build of the `Doc.embedding` index held between its snapshot
     /// and the start of its scan, run `during` there, then let it go.
     fn build_doc_with_snapshot_held(&self, during: impl FnOnce()) -> Result<BuildOutcome, String> {
+        self.build_doc_storing_with_snapshot_held(None, during)
+    }
+
+    /// The same, over the truth tier `tier`.
+    fn build_doc_storing_with_snapshot_held(
+        &self,
+        tier: Option<&coordinode_vector::storage::VectorTierHandle>,
+        during: impl FnOnce(),
+    ) -> Result<BuildOutcome, String> {
         let hnsw = self.registry.get("Doc", "embedding").expect("hnsw");
         let health = self.health();
         let doc = self.carriers("Doc");
@@ -278,6 +288,7 @@ impl Fixture {
                             label: "Doc",
                             carriers: Some(&doc),
                             field_id: self.field,
+                            tier,
                         }],
                     }
                     .run()
@@ -305,6 +316,7 @@ impl Fixture {
                 label: "Doc",
                 carriers: Some(&doc),
                 field_id: self.field,
+                tier: None,
             }],
             during,
         )
@@ -430,6 +442,195 @@ fn a_write_landing_below_every_build_snapshot_reaches_the_index() {
     assert!(fx.indexed([1.0, 0.0, 0.0], 7), "the late write is indexed");
 }
 
+/// The scan has stored a node's vector as its snapshot has it when the node
+/// changes: the build ends with the vector of the change in the truth tier,
+/// as in the graph. The change is folded after the scan, so the last vector
+/// stored is the newest.
+#[test]
+fn a_build_leaves_the_newest_vector_in_the_truth_tier() {
+    let fx = fixture();
+    fx.apply_doc_at(1, [0.0, 1.0, 0.0], fx.oracle.next().as_raw());
+    let registry = VectorIndexRegistry::with_vector_tier(Arc::clone(&fx.engine));
+    let tier = registry.tier_handle(3, fx.field).expect("a tier");
+    let stored = || tier.multi_get_f32(&[1]).expect("read the tier").remove(0);
+    let hnsw = fx.registry.get("Doc", "embedding").expect("hnsw");
+    let (health, doc) = (fx.health(), fx.carriers("Doc"));
+
+    let outcome = fx.build_with_scan_held(
+        &hnsw,
+        &[BuildTarget {
+            hnsw: &hnsw,
+            health: &health,
+            label: "Doc",
+            carriers: Some(&doc),
+            field_id: fx.field,
+            tier: Some(&tier),
+        }],
+        || {
+            // The scan stores its group and then waits for the graph.
+            let until = Instant::now() + Duration::from_secs(30);
+            while stored().is_none() {
+                assert!(Instant::now() < until, "the scan stored nothing");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(stored(), Some(vec![0.0, 1.0, 0.0]), "of the snapshot");
+            fx.apply_doc_at(1, [1.0, 0.0, 0.0], fx.oracle.next().as_raw());
+        },
+    );
+
+    assert_eq!(outcome, Ok(BuildOutcome::Complete { scanned: 1 }));
+    assert_eq!(stored(), Some(vec![1.0, 0.0, 0.0]), "of the change");
+    assert!(fx.indexed([1.0, 0.0, 0.0], 1));
+}
+
+/// A build whose index was replaced goes on unstopped for a while, reading
+/// what its old snapshot has: it stores none of it over what the new index
+/// stored under the same keys.
+#[test]
+fn a_build_of_a_replaced_index_stores_nothing() {
+    let fx = fixture();
+    fx.apply_doc_at(1, [0.0, 1.0, 0.0], fx.oracle.next().as_raw());
+    let registry = VectorIndexRegistry::with_vector_tier(Arc::clone(&fx.engine));
+    let old = registry.tier_handle(3, fx.field).expect("a tier");
+    let new = registry.tier_handle(3, fx.field).expect("a tier");
+    old.let_go();
+    assert!(new.store([(1, &[1.0, 0.0, 0.0][..])]).expect("store"));
+
+    let hnsw = fx.registry.get("Doc", "embedding").expect("hnsw");
+    let (health, doc) = (fx.health(), fx.carriers("Doc"));
+    let token = fx.registry.new_build_token();
+    VectorBuild {
+        engine: &fx.engine,
+        token: &token,
+        shard_id: 0,
+        targets: &[BuildTarget {
+            hnsw: &hnsw,
+            health: &health,
+            label: "Doc",
+            carriers: Some(&doc),
+            field_id: fx.field,
+            tier: Some(&old),
+        }],
+    }
+    .run()
+    .expect("build");
+    let stored = new.multi_get_f32(&[1]).expect("read the tier");
+    assert_eq!(stored, [Some(vec![1.0, 0.0, 0.0])]);
+}
+
+/// The truth tier is repaired after the build took its snapshot, from a node
+/// changed since: the vector of the snapshot is never stored over the one the
+/// repair took, not even until the build folds the change, for a build
+/// stopped before that leaves it there. Bug prevented: the scan stored what
+/// its old snapshot had.
+#[test]
+fn a_scan_stores_nothing_older_than_a_repair_of_the_truth_tier() {
+    use coordinode_vector::storage::{VectorTierError, VectorTierHandle, VectorTierStorage};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Everything stored, in order.
+    #[derive(Default)]
+    struct Journaling {
+        stored: Mutex<Vec<(u64, Vec<f32>)>>,
+        rewrites: AtomicU64,
+    }
+    impl VectorTierStorage for Journaling {
+        fn put_f32(&self, _: u32, _: u32, id: u64, v: &[f32]) -> Result<(), VectorTierError> {
+            self.stored.lock().expect("stored").push((id, v.to_vec()));
+            Ok(())
+        }
+
+        fn multi_get_f32(
+            &self,
+            _: u32,
+            _: u32,
+            ids: &[u64],
+        ) -> Result<Vec<Option<Vec<f32>>>, VectorTierError> {
+            Ok(vec![None; ids.len()])
+        }
+
+        fn rewrites(&self) -> u64 {
+            self.rewrites.load(Ordering::SeqCst)
+        }
+    }
+
+    let fx = fixture();
+    let (old, new) = ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+    fx.apply_doc_at(1, old, fx.oracle.next().as_raw());
+    fx.apply_doc_at(2, old, fx.oracle.next().as_raw());
+    let backend = Arc::new(Journaling::default());
+    let tier = VectorTierHandle::new(backend.clone(), 3, fx.field);
+
+    let outcome = fx.build_doc_storing_with_snapshot_held(Some(&tier), || {
+        fx.apply_doc_at(1, new, fx.oracle.next().as_raw());
+        // The scan started afresh does not meet it any more.
+        fx.delete_node(2);
+        backend.rewrites.fetch_add(1, Ordering::SeqCst);
+    });
+
+    assert_eq!(outcome, Ok(BuildOutcome::Complete { scanned: 1 }));
+    let stored = backend.stored.lock().expect("stored").clone();
+    assert!(!stored.is_empty(), "the build stores what it reads");
+    assert!(
+        stored.iter().all(|put| *put == (1, new.to_vec())),
+        "{stored:?}"
+    );
+    assert!(fx.indexed(new, 1));
+    assert_eq!(fx.graph_len(), 1);
+}
+
+/// A vector the truth tier did not take fails the build with the tier's
+/// error, and is not in the graph: a graph holds nothing the tier lacks.
+#[test]
+fn a_build_fails_on_a_vector_the_truth_tier_refuses() {
+    use coordinode_vector::storage::{VectorTierError, VectorTierHandle, VectorTierStorage};
+
+    struct Refusing;
+    impl VectorTierStorage for Refusing {
+        fn put_f32(&self, _: u32, _: u32, _: u64, _: &[f32]) -> Result<(), VectorTierError> {
+            Err("the device is full".into())
+        }
+
+        fn multi_get_f32(
+            &self,
+            _: u32,
+            _: u32,
+            ids: &[u64],
+        ) -> Result<Vec<Option<Vec<f32>>>, VectorTierError> {
+            Ok(vec![None; ids.len()])
+        }
+
+        fn rewrites(&self) -> u64 {
+            0
+        }
+    }
+
+    let fx = fixture();
+    fx.apply_doc_at(1, [0.0, 1.0, 0.0], fx.oracle.next().as_raw());
+    let tier = VectorTierHandle::new(Arc::new(Refusing), 3, fx.field);
+    let hnsw = fx.registry.get("Doc", "embedding").expect("hnsw");
+    let (health, doc) = (fx.health(), fx.carriers("Doc"));
+    let token = fx.registry.new_build_token();
+    let outcome = VectorBuild {
+        engine: &fx.engine,
+        token: &token,
+        shard_id: 0,
+        targets: &[BuildTarget {
+            hnsw: &hnsw,
+            health: &health,
+            label: "Doc",
+            carriers: Some(&doc),
+            field_id: fx.field,
+            tier: Some(&tier),
+        }],
+    }
+    .run();
+    let reason = outcome.expect_err("the vector was not stored");
+    assert!(reason.contains("the device is full"), "{reason}");
+    assert_eq!(fx.graph_len(), 0);
+}
+
 /// A partition cleared during the build cannot be listed key by key: the
 /// build starts over from a fresh snapshot and indexes what the partition
 /// holds afterwards.
@@ -501,7 +702,11 @@ fn a_partition_replaced_before_the_scan_begins_scans_afresh() {
 fn a_scan_refused_for_released_history_starts_over_without_the_tap() {
     let fx = fixture();
     fx.apply_doc_at(1, [0.0, 1.0, 0.0], fx.oracle.next().as_raw());
-    let (tap, at) = LocalNodeStore.tap_writes(&fx.engine).expect("tap");
+    let (tap, snapshot) = LocalNodeStore.tap_writes(&fx.engine).expect("tap");
+    let start = ScanStart {
+        snapshot,
+        rewrites: 0,
+    };
     fx.engine
         .clear_partition(coordinode_storage::engine::partition::Partition::Node)
         .expect("clear");
@@ -523,9 +728,10 @@ fn a_scan_refused_for_released_history_starts_over_without_the_tap() {
             label: "Doc",
             carriers: Some(&doc),
             field_id: fx.field,
+            tier: None,
         }],
     }
-    .scan_from(&tap, at, None);
+    .scan_from(&tap, start, None);
 
     assert_eq!(outcome, Ok(BuildOutcome::Complete { scanned: 1 }));
     assert!(fx.indexed([0.0, 0.0, 1.0], 9), "the node after the clear");
@@ -616,6 +822,7 @@ fn a_build_begun_before_its_label_was_bound_claims_no_member_of_it() {
                     label: "Doc",
                     carriers: None,
                     field_id: fx.field,
+                    tier: None,
                 }],
             }
             .run()
@@ -961,6 +1168,7 @@ fn one_build_fills_every_index_of_the_shard() {
                 label: "Doc",
                 carriers: Some(&doc_carriers),
                 field_id: fx.field,
+                tier: None,
             },
             BuildTarget {
                 hnsw: &imgs,
@@ -968,6 +1176,7 @@ fn one_build_fills_every_index_of_the_shard() {
                 label: "Img",
                 carriers: Some(&img_carriers),
                 field_id: pixels,
+                tier: None,
             },
         ],
         || {
@@ -1117,6 +1326,7 @@ fn a_cancelled_build_concludes_no_survey() {
             label: "Doc",
             carriers: Some(&carriers),
             field_id: fx.field,
+            tier: None,
         }],
     }
     .run_surveying(&super::Survey::new(&met, &concluded));

@@ -59,11 +59,13 @@ use coordinode_core::txn::wake::Wake;
 use coordinode_core::txn::write_concern::WriteConcern;
 
 pub mod gc;
+pub mod repair;
 
 use crate::engine::coordinator::SnapshotPin;
 use crate::engine::core::StorageEngine;
 use crate::engine::partition::Partition;
 use crate::engine::transaction::{CommitContext, CommitError, Transaction};
+use crate::engine::tree_set::TreeSetHold;
 use crate::error::{StorageError, printable_key};
 
 /// How long a commit that keeps losing races on its own records is run
@@ -333,13 +335,13 @@ impl BlobStore {
         }
         let (blob, chunks) = create_blob(scope, data);
         let staging_id = self.oracle.next().as_raw();
-        let staged = self.stage(staging_id, &blob)?;
+        let (staged, held) = self.stage(staging_id, &blob)?;
         let upload = StagedUpload {
             staging_id,
             staged,
             blob,
         };
-        self.write_payload(&upload.staged, &chunks)
+        self.write_payload(&upload.staged, &chunks, held)
             .inspect_err(|_| self.give_up(&upload))?;
         Ok(upload)
     }
@@ -361,7 +363,16 @@ impl BlobStore {
     /// Admit an upload of `blob`: record it as staged under `staging_id` and
     /// pin each of its distinct contents, sharing the eligible
     /// representation of each content that has one.
-    fn stage(&self, staging_id: u64, blob: &BlobRef) -> BlobResult<StagingRecord> {
+    ///
+    /// An upload with payloads of its own to write comes with the set of trees
+    /// held since before its record committed, for [`Self::write_payload`]: a
+    /// repair of the payload tree runs before the record is there or after the
+    /// payloads are, so a recorded payload it does not find is a lost one.
+    fn stage(
+        &self,
+        staging_id: u64,
+        blob: &BlobRef,
+    ) -> BlobResult<(StagingRecord, Option<TreeSetHold>)> {
         let distinct = blob.distinct();
         self.retrying(|store| {
             let mut txn = store.begin();
@@ -395,22 +406,31 @@ impl BlobStore {
                 &staging_key(staging_id),
                 &encode(&record, "staging record")?,
             )?;
+            // Of this attempt: one refused gives the set back before the wait
+            // for the next.
+            let writes = record.contents.iter().any(|item| item.writes);
+            let held = writes.then(|| store.engine.hold_tree_set());
             store.commit(txn)?;
-            Ok(record)
+            Ok((record, held))
         })
     }
 
     /// Write the payload of every content `staged` writes itself, and make
-    /// it durable before it can be published.
+    /// it durable before it can be published. `held` is the set of trees as
+    /// [`Self::stage`] took it, given back once the payloads are in the tree;
+    /// without it the upload has none to write.
     fn write_payload(
         &self,
         staged: &StagingRecord,
         chunks: &[(ContentId, &[u8])],
+        held: Option<TreeSetHold>,
     ) -> BlobResult<()> {
+        let Some(held) = held else {
+            return Ok(());
+        };
         let by_content: rustc_hash::FxHashMap<ContentId, &[u8]> =
             chunks.iter().map(|(id, data)| (*id, *data)).collect();
-        let mut wrote = false;
-        for item in staged.contents.iter().filter(|c| c.writes) {
+        for item in staged.contents.iter().filter(|item| item.writes) {
             // Staged from these very chunks, so each content has its bytes.
             let Some(data) = by_content.get(&item.content.content) else {
                 return Err(BlobError::Unavailable {
@@ -422,13 +442,11 @@ impl BlobStore {
                 &payload_key(&item.content, item.generation),
                 data,
             )?;
-            wrote = true;
         }
-        if wrote {
-            // Interim blob payload path: the substrate's durable sealing
-            // replaces this flush.
-            self.engine.persist_partition(Partition::Blob)?;
-        }
+        drop(held);
+        // Interim blob payload path: the substrate's durable sealing replaces
+        // this flush.
+        self.engine.persist_partition(Partition::Blob)?;
         Ok(())
     }
 
@@ -846,6 +864,9 @@ impl BlobStore {
     /// cleanup may act on; a storage or commit failure otherwise, after which
     /// nothing was deleted.
     pub fn clean_up(&self, retired: &[(ScopedContent, u64)]) -> BlobResult<CleanedUp> {
+        // A repair replaces the tree with what it read of it: a payload
+        // deleted between the two would be back, with no record to name it.
+        let _held = self.engine.hold_tree_set();
         self.retrying(|store| {
             let mut txn = store.begin();
             let mut cleaned = CleanedUp::default();

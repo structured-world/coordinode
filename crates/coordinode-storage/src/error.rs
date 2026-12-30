@@ -102,6 +102,53 @@ pub enum StorageError {
         to: u64,
     },
 
+    /// A tree or a table lost part of what it held, or of what it records of
+    /// it, and neither a checkpoint nor the store's journal proves its state:
+    /// what it would answer could leave acknowledged writes out. The damaged
+    /// tree, the report of its damage and the journal are kept, so every later
+    /// open refuses too until a source that proves the state is there.
+    #[error(
+        "{tree} of the store at {path} is damaged and cannot be rebuilt: {reason}. Refusing to \
+         open over writes that may be lost. Keep this directory as it is; restore the store from \
+         a backup into an empty directory"
+    )]
+    TreeUnrecoverable {
+        /// The store's data directory.
+        path: String,
+        /// The damaged tree or table.
+        tree: String,
+        /// Why nothing at hand rebuilds it.
+        reason: crate::engine::rebuild::RebuildRefusal,
+    },
+
+    /// A tree or a table was rebuilt, and reading the result back found damage
+    /// in it: it is not put in use. The rebuild stays owed and what it was made
+    /// from stays as it was, so the next open runs it again.
+    #[error(
+        "{tree} of the store at {path} was rebuilt, but does not read back whole: {damage}. The \
+         rebuild is still owed and is run again by the next open; check the device the store is \
+         on first"
+    )]
+    RebuildDamaged {
+        /// The store's data directory.
+        path: String,
+        /// The rebuilt tree or table.
+        tree: String,
+        /// The first damage found in it.
+        damage: String,
+    },
+
+    /// A tree lost part of what it held and is owed a rebuild that this open
+    /// does not run. Nothing is answered from it.
+    #[error(
+        "a tree of the store at {path} is damaged and is owed a rebuild, which opening the \
+         store as a database runs, or refuses, saying why; nothing is read from it before that"
+    )]
+    RebuildOwed {
+        /// The store's data directory.
+        path: String,
+    },
+
     /// The store keeps a replicated group's history, and was opened with a
     /// journal of its own, as a store outside any group is: it would write
     /// outside the group's log. It opens only as a member of its group, in a

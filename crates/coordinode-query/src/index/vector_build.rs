@@ -17,12 +17,17 @@ use coordinode_storage::engine::tap::{Tapped, WriteTap};
 use coordinode_storage::error::StorageError;
 use coordinode_vector::health::HealthSignal;
 use coordinode_vector::hnsw::{AdmissionError, HnswIndex};
+use coordinode_vector::storage::VectorTierHandle;
 
 use crate::index::BuildToken;
 
 /// Nodes folded per hold of the graphs' write locks, bounding how long a fold
 /// keeps a partial-recall search of a rebuilding index waiting.
 const TAP_FOLD_CHUNK: usize = 1024;
+
+/// Vectors a scan writes together: stored under one hold of the set of trees,
+/// which a repair or a checkpoint waits for, then taken into the graphs.
+const SCAN_GROUP: usize = 256;
 
 /// Nodes scanned between two progress reports.
 const PROGRESS_INTERVAL: u64 = 1000;
@@ -110,8 +115,20 @@ enum ScanFailure {
     /// The history under the scan's snapshot was released: a scan from a
     /// fresh snapshot can succeed.
     Released(String),
+    /// The truth tier was repaired since the scan's start, from nodes its
+    /// snapshot may not have: a scan from a later one stores nothing older.
+    Repaired,
     /// Anything else; the build fails with it.
     Failed(String),
+}
+
+/// Where a scan starts.
+#[derive(Clone, Copy)]
+struct ScanStart {
+    snapshot: u64,
+    /// The truth tier's [`VectorTierHandle::rewrites`] before the snapshot
+    /// was taken.
+    rewrites: u64,
 }
 
 /// What a scan brought to the indexes so far.
@@ -121,6 +138,12 @@ struct Taken {
     vectors: u64,
     /// The first vector the graph refused while the survey went on.
     refused: Option<AdmissionError>,
+    /// Vectors met and not yet written, each with its node and the index it
+    /// is of, by position.
+    group: Vec<(usize, u64, Vec<f32>)>,
+    /// Whether a group was not stored for a repair of the truth tier since
+    /// the scan's start.
+    repaired: bool,
 }
 
 /// How far a scan is.
@@ -327,9 +350,32 @@ pub struct BuildTarget<'a> {
     pub carriers: Option<&'a crate::index::membership::LabelCarriers>,
     /// The interned id of the indexed property.
     pub field_id: u32,
+    /// The index's truth tier, of the same registration as the graph
+    /// ([`crate::index::VectorIndexRegistry::graph_to_fill`]); `None` for an
+    /// index without one.
+    pub tier: Option<&'a VectorTierHandle>,
 }
 
 impl BuildTarget<'_> {
+    /// Store `vectors` in the truth tier, before the graph takes them. Once
+    /// the index was let go of nothing is stored, and the graph filled on is
+    /// nobody's.
+    fn store<'v>(
+        &self,
+        vectors: impl IntoIterator<Item = (u64, &'v [f32])>,
+    ) -> Result<(), StoreError> {
+        let Some(tier) = self.tier else {
+            return Ok(());
+        };
+        match tier.store(vectors) {
+            Ok(_stored) => Ok(()),
+            Err(e) => Err(match e.downcast::<StorageError>() {
+                Ok(e) => StoreError::Storage(*e),
+                Err(e) => StoreError::Invariant(format!("store the vectors of an index: {e}")),
+            }),
+        }
+    }
+
     /// The vector `record` contributes to this index, if it is a member.
     fn member(&self, record: &NodeRecord) -> Option<Vec<f32>> {
         member_vector(self.carriers, self.field_id, record)
@@ -390,15 +436,17 @@ impl VectorBuild<'_> {
     }
 
     fn run_with(&self, survey: Option<&Survey<'_>>) -> Result<BuildOutcome, String> {
-        let (tap, at) = LocalNodeStore
+        let rewrites = self.tier_rewrites();
+        let (tap, snapshot) = LocalNodeStore
             .tap_writes(self.engine)
             .map_err(|e| format!("open the write tap: {e}"))?;
         tracing::debug!(
-            snapshot = at,
+            snapshot,
             indexes = self.targets.len(),
             "vector build: tap open"
         );
-        let mut outcome = self.scan_from(&tap, at, survey)?;
+        let start = ScanStart { snapshot, rewrites };
+        let mut outcome = self.scan_from(&tap, start, survey)?;
         tracing::debug!(?outcome, "vector build: scanned");
         loop {
             #[cfg(any(test, feature = "test-hooks"))]
@@ -424,12 +472,9 @@ impl VectorBuild<'_> {
                 // not listed, so start over from a fresh snapshot, which puts
                 // the indexes back to rebuilding.
                 Tapped::Replaced => {
-                    let at = self
-                        .engine
-                        .rebase_tap(&tap)
-                        .map_err(|e| format!("rebase the write tap: {e}"))?;
+                    let start = self.rebase(&tap)?;
                     // A survey concluded with the first scan.
-                    outcome = self.scan_from(&tap, at, None)?;
+                    outcome = self.scan_from(&tap, start, None)?;
                 }
                 Tapped::Keys(keys) => {
                     if !keys.is_empty() {
@@ -506,38 +551,65 @@ impl VectorBuild<'_> {
         super::membership::carriers_in_force(self.engine, label)
     }
 
-    /// Scan at `at`, starting over from a fresh snapshot while the history
-    /// under the snapshot was released (a partition cleared or range-dropped
-    /// since it was taken). The refusal itself says so: the tap is marked
-    /// only after the history goes, so it can lag a scan that already failed.
-    /// A fresh snapshot sits above every seqno handed out, the release's
-    /// included, and the rebase restarts the tap with it.
+    /// How many times the indexes' truth tier, one store for all of them, was
+    /// rewritten so far; a repair under way is waited for.
+    fn tier_rewrites(&self) -> u64 {
+        let Some(tier) = self.targets.iter().find_map(|target| target.tier) else {
+            return 0;
+        };
+        let _held = self.engine.hold_tree_set();
+        tier.rewrites()
+    }
+
+    /// Start over: empty `tap`, and take a snapshot above everything landed.
+    fn rebase(&self, tap: &WriteTap) -> Result<ScanStart, String> {
+        let rewrites = self.tier_rewrites();
+        let snapshot = self
+            .engine
+            .rebase_tap(tap)
+            .map_err(|e| format!("rebase the write tap: {e}"))?;
+        Ok(ScanStart { snapshot, rewrites })
+    }
+
+    /// Scan from `start`, starting over from a fresh snapshot while the
+    /// history under the snapshot was released (a partition cleared or
+    /// range-dropped since it was taken) or the truth tier was repaired. The
+    /// refusal itself says of the first: the tap is marked only after the
+    /// history goes, so it can lag a scan that already failed. A fresh
+    /// snapshot sits above every seqno handed out, the release's included,
+    /// and the rebase restarts the tap with it. After a repair the tap goes
+    /// on: the graphs have what the ended scan met, and a node that left them
+    /// since is known by the tap alone.
     ///
     /// # Errors
     ///
-    /// A scan failure of another kind, a failure to rebase the tap, or a
-    /// history released under every one of [`RESCANS`] snapshots in a row.
+    /// A scan failure of another kind, a failure to rebase the tap, or a scan
+    /// ended so [`RESCANS`] times in a row.
     fn scan_from(
         &self,
         tap: &WriteTap,
-        mut at: u64,
+        mut start: ScanStart,
         survey: Option<&Survey<'_>>,
     ) -> Result<BuildOutcome, String> {
         for _ in 0..RESCANS {
-            match self.scan(at, survey) {
+            match self.scan(start, survey) {
                 Ok(outcome) => return Ok(outcome),
                 Err(ScanFailure::Released(why)) => {
                     tracing::debug!(%why, "vector build: history released, scanning afresh");
-                    at = self
-                        .engine
-                        .rebase_tap(tap)
-                        .map_err(|e| format!("rebase the write tap: {e}"))?;
+                    start = self.rebase(tap)?;
+                }
+                Err(ScanFailure::Repaired) => {
+                    tracing::debug!("vector build: truth tier repaired, scanning afresh");
+                    // In this order: a repair counted later is noticed.
+                    let rewrites = self.tier_rewrites();
+                    let snapshot = self.engine.snapshot_boundary();
+                    start = ScanStart { snapshot, rewrites };
                 }
                 Err(ScanFailure::Failed(err)) => return Err(err),
             }
         }
         Err(format!(
-            "the history under the build's snapshot was released {RESCANS} times in a row"
+            "the build's scan lost its snapshot or met a repair {RESCANS} times in a row"
         ))
     }
 
@@ -553,7 +625,7 @@ impl VectorBuild<'_> {
         tracing::debug!("vector build: handed over to the maintainer");
     }
 
-    /// Scan the shard at `snapshot` and insert every member of every index.
+    /// Scan the shard from `start` and insert every member of every index.
     ///
     /// Progress is published to each index's [`HealthSignal`], never to the
     /// persisted definition: the definition key belongs to DDL, and a
@@ -564,7 +636,7 @@ impl VectorBuild<'_> {
     /// for a progress bar, never a row count.
     fn scan(
         &self,
-        snapshot: u64,
+        ScanStart { snapshot, rewrites }: ScanStart,
         survey: Option<&Survey<'_>>,
     ) -> Result<BuildOutcome, ScanFailure> {
         #[cfg(any(test, feature = "test-hooks"))]
@@ -589,7 +661,7 @@ impl VectorBuild<'_> {
                 &|| self.token.is_cancelled(),
                 &mut |node_id, _key, record| {
                     if self
-                        .take_node(node_id, record, survey, &mut taken)?
+                        .take_node((node_id, record), survey, rewrites, &mut taken)?
                         .is_break()
                     {
                         return Ok(std::ops::ControlFlow::Break(()));
@@ -600,7 +672,14 @@ impl VectorBuild<'_> {
                     Ok(std::ops::ControlFlow::Continue(()))
                 },
             )
+            .and_then(|walked| {
+                if walked.is_continue() && !self.token.is_cancelled() {
+                    self.write_group(survey.is_some(), rewrites, &mut taken)?;
+                }
+                Ok(walked)
+            })
             .map_err(|e| match e {
+                _ if taken.repaired => ScanFailure::Repaired,
                 StoreError::Storage(StorageError::SnapshotOutsideRetention { .. }) => {
                     ScanFailure::Released(format!("shard scan: {e}"))
                 }
@@ -633,17 +712,15 @@ impl VectorBuild<'_> {
     ///
     /// # Errors
     ///
-    /// A stored vector the index cannot take, unless a survey is still to
-    /// read the others: it fails the build with the reason rather than leave
-    /// the node out of the index.
+    /// As [`Self::write_group`].
     fn take_node(
         &self,
-        node_id: NodeId,
-        record: &NodeRecord,
+        (node_id, record): (NodeId, &NodeRecord),
         survey: Option<&Survey<'_>>,
+        rewrites: u64,
         taken: &mut Taken,
-    ) -> Result<std::ops::ControlFlow<()>, AdmissionError> {
-        for target in self.targets {
+    ) -> Result<std::ops::ControlFlow<()>, StoreError> {
+        for (at, target) in self.targets.iter().enumerate() {
             let Some(vector) = target.member(record) else {
                 continue;
             };
@@ -656,14 +733,58 @@ impl VectorBuild<'_> {
             if taken.refused.is_some() {
                 continue;
             }
-            let inserted =
-                super::vector_registry::insert_one(target.hnsw, node_id.as_raw(), &vector);
-            match inserted {
-                Err(refused) if survey.is_some() => taken.refused = Some(refused),
+            taken.group.push((at, node_id.as_raw(), vector));
+        }
+        if taken.group.len() >= SCAN_GROUP {
+            self.write_group(survey.is_some(), rewrites, taken)?;
+        }
+        Ok(std::ops::ControlFlow::Continue(()))
+    }
+
+    /// Store the vectors met since the last group, then take them into their
+    /// graphs. What the scan's snapshot has of a node changed since is
+    /// written over by the fold of that change, which the build ends with
+    /// unless it is stopped. Only a repair stores a vector later than the
+    /// snapshot meanwhile, and none is stored over one: once the truth tier
+    /// was rewritten more than `rewrites` times, the scan ends
+    /// ([`Taken::repaired`]).
+    ///
+    /// # Errors
+    ///
+    /// The truth tier was repaired, a failure to store them, or a stored
+    /// vector the index cannot take, unless the scan is `surveying` and still
+    /// to read the others: it fails the build with the reason rather than
+    /// leave the node out of the index.
+    fn write_group(
+        &self,
+        surveying: bool,
+        rewrites: u64,
+        taken: &mut Taken,
+    ) -> Result<(), StoreError> {
+        let group = std::mem::take(&mut taken.group);
+        if let Some(tier) = self.targets.iter().find_map(|target| target.tier) {
+            let _held = self.engine.hold_tree_set();
+            if tier.rewrites() != rewrites {
+                taken.repaired = true;
+                return Err(StoreError::Invariant(
+                    "the truth tier was repaired during the scan".to_string(),
+                ));
+            }
+            for (at, target) in self.targets.iter().enumerate() {
+                let of_target = group.iter().filter(|(of, ..)| *of == at);
+                target.store(of_target.map(|(_, id, vector)| (*id, vector.as_slice())))?;
+            }
+        }
+        for (at, id, vector) in group {
+            if taken.refused.is_some() {
+                break;
+            }
+            match super::vector_registry::insert_one(self.targets[at].hnsw, id, &vector) {
+                Err(refused) if surveying => taken.refused = Some(refused),
                 inserted => inserted?,
             }
         }
-        Ok(std::ops::ControlFlow::Continue(()))
+        Ok(())
     }
 
     /// Publish how far the scan is, unless the build was cancelled: the
@@ -698,6 +819,10 @@ impl VectorBuild<'_> {
     /// same lock; one that inserted before (an interactive statement, ahead
     /// of its commit) is delivered again by the tap when the commit lands,
     /// and that later fold reads the committed record.
+    ///
+    /// The set of trees is held over the read and the write to the truth
+    /// tier, since before the graphs are locked: a search never waits for a
+    /// repair through them.
     fn fold(&self, keys: &[Vec<u8>]) -> Result<bool, String> {
         // Other shards' rows and the per-version keys of temporal nodes
         // decode to nothing these indexes hold.
@@ -707,7 +832,9 @@ impl VectorBuild<'_> {
             .filter(|(shard, _)| *shard == self.shard_id)
             .map(|(_, id)| id)
             .collect();
+        let stores = self.targets.iter().any(|target| target.tier.is_some());
         for chunk in ids.chunks(TAP_FOLD_CHUNK) {
+            let held = stores.then(|| self.engine.hold_tree_set());
             let mut graphs = self
                 .targets
                 .iter()
@@ -739,6 +866,12 @@ impl VectorBuild<'_> {
                     }
                 }
             }
+            for (target, batch) in self.targets.iter().zip(&batches) {
+                target
+                    .store(batch.iter().map(|(id, vector)| (*id, vector.as_slice())))
+                    .map_err(|e| e.to_string())?;
+            }
+            drop(held);
             for (graph, batch) in graphs.iter_mut().zip(batches) {
                 if !batch.is_empty() {
                     graph.insert_batch(batch).map_err(|e| e.to_string())?;

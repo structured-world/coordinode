@@ -1737,15 +1737,22 @@ impl Database {
         Ok(self.engine.persist()?)
     }
 
-    /// Scrub every partition and rebuild any corrupt one from the latest
-    /// checkpoint plus oplog replay (single-node WAL-replay-repair, repair
-    /// path 2).
+    /// Read every partition in full and rebuild each damaged one from the
+    /// latest checkpoint and the journal, or from the journal alone when it
+    /// holds the whole history. Blob payloads come from wherever a whole copy
+    /// is left, exact vectors from their nodes.
     ///
-    /// Returns a [`RepairReport`](crate::repair::RepairReport).
-    /// `report.is_clean()` is `false` only if
-    /// corruption remained — e.g. no checkpoint existed to rebuild from, in
-    /// which case the operator must restore from an off-device backup. Called
-    /// automatically on open when a checkpoint is present.
+    /// `is_clean()` of the returned
+    /// [`RepairReport`](crate::repair::RepairReport) is `false` when a rebuild
+    /// was refused because no source gives what the tree held; the report says
+    /// which and why, and the store must be restored from a backup. An open
+    /// does not run this: it rebuilds only what the store already knows it
+    /// owes.
+    ///
+    /// # Errors
+    ///
+    /// A rebuilt tree does not read back whole: its rebuild stays owed and the
+    /// next open runs it again. A read or write failure of the store.
     pub fn verify_and_repair(&self) -> Result<crate::repair::RepairReport, DatabaseError> {
         let root = crate::repair::checkpoint_root(self.engine.data_dir());
         Ok(crate::repair::verify_and_repair(&self.engine, &root)?)
@@ -1773,54 +1780,45 @@ impl Database {
         // Repair on open, once per deployment, for an engine with its own
         // journal: what the store
         // already knows it owes (a rebuild a crash cut short, a salvage that
-        // lost data) is rebuilt from the latest checkpoint and the journal
-        // BEFORE any state is read below, or reported when it cannot be. The
-        // open reads nothing to look for more: a checkpoint on disk does not
-        // make it scrub the store, which is the background scrub's or an
-        // operator's `verify_and_repair()`. Cluster engines (no journal)
-        // skip this. A repair failure is logged, not fatal.
+        // lost data) is rebuilt from the latest checkpoint and the journal,
+        // or from the journal alone, BEFORE any state is read below. A tree
+        // neither proves refuses the open: what it lost would read as rows
+        // that never were. The open reads nothing to look for more: a
+        // checkpoint on disk does not make it scrub the store, which is the
+        // background scrub's or an operator's `verify_and_repair()`. Cluster
+        // engines (no journal) skip this.
         if opens_deployment && engine.has_journal() {
             let root = crate::repair::checkpoint_root(engine.data_dir());
-            // The journal keeps what a rebuild from the newest checkpoint
-            // replays; a floor that cannot be read keeps the whole journal.
-            let latest = crate::repair::latest_checkpoint(&root)?;
-            if let Some(latest) = &latest {
-                let floor = engine.checkpoint_replay_floor(latest).unwrap_or_else(|e| {
+            let report = crate::repair::repair_owed_on_open(&engine, &root)?;
+            if !report.repaired.is_empty() || !report.repaired_tables.is_empty() {
+                tracing::warn!(
+                    repaired = ?report.repaired,
+                    repaired_tables = ?report.repaired_tables,
+                    clean = report.clean_after,
+                    "auto-repaired corrupt trees and tables on open"
+                );
+            }
+            if let Some(refused) = report.unrecoverable(engine.data_dir()) {
+                tracing::error!(
+                    refused_trees = ?report.refused_trees,
+                    refused_tables = ?report.refused_tables,
+                    checkpoint = ?report.checkpoint_used,
+                    "trees or tables need a rebuild neither the checkpoint nor the journal \
+                     can give; the store is not opened"
+                );
+                return Err(refused.into());
+            }
+            // Once nothing is owed, the journal keeps what a rebuild from the
+            // newest checkpoint replays; a floor that cannot be read keeps the
+            // whole journal.
+            let keep_from = match crate::repair::latest_checkpoint(&root)? {
+                Some(latest) => engine.checkpoint_replay_floor(&latest).unwrap_or_else(|e| {
                     tracing::warn!(error = %e, "checkpoint replay floor unreadable; keeping the journal");
                     0
-                });
-                engine.set_journal_keep_from(floor);
-            }
-            // An interrupted rebuild or a lossy salvage is repaired, or
-            // reported, whether or not a checkpoint is there to rebuild from.
-            {
-                match crate::repair::repair_owed_on_open(&engine, &root) {
-                    Ok(report) => {
-                        if !report.repaired.is_empty() || !report.repaired_tables.is_empty() {
-                            tracing::warn!(
-                                repaired = ?report.repaired,
-                                repaired_tables = ?report.repaired_tables,
-                                clean = report.clean_after,
-                                "auto-repaired corrupt trees and tables on open"
-                            );
-                        }
-                        if !report.is_clean() {
-                            tracing::error!(
-                                corrupt = ?report.corrupt_trees,
-                                corrupt_tables = ?report.corrupt_tables,
-                                refused_trees = ?report.refused_trees,
-                                refused_tables = ?report.refused_tables,
-                                checkpoint = ?report.checkpoint_used,
-                                "trees or tables still need a rebuild the checkpoint and \
-                                 the journal cannot give; restore from an off-device backup"
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        tracing::error!(error = %e, "auto-repair on open failed; continuing")
-                    }
-                }
-            }
+                }),
+                None => u64::MAX,
+            };
+            engine.set_journal_keep_from(keep_from);
         }
 
         // What a table's drop or replacement left if a crash cut it short. It
@@ -1961,7 +1959,7 @@ impl Database {
                 registry: Arc::clone(&index_registry),
                 text_registry: Arc::clone(&text_index_registry),
                 vector_registry: Arc::clone(&vector_index_registry),
-                shard_id: 1,
+                shard_id: crate::repair::NODE_SHARD,
             }),
             coordinode_query::index::IndexBuildConfig::default(),
         );
@@ -2012,7 +2010,7 @@ impl Database {
         // invariant claim, and node keys carry the shard ahead of the id. This
         // is where the two halves meet: the handle knows the shard, the engine
         // does the lookup.
-        engine.set_node_shard(1);
+        engine.set_node_shard(crate::repair::NODE_SHARD);
 
         // Orphan blob collection runs on its own thread, woken by releases
         // and by the work it knows falls due; a group that holds other
@@ -2061,7 +2059,7 @@ impl Database {
             engine,
             fields,
             allocator,
-            shard_id: 1,
+            shard_id: crate::repair::NODE_SHARD,
             operations: None,
             query_registry: Arc::new(QueryRegistry::new()),
             nplus1_detector: Arc::new(NPlus1Detector::new()),
@@ -2319,10 +2317,8 @@ impl Database {
     ) {
         let mut members = Vec::with_capacity(resolved.len());
         for (def, field_id, claim) in resolved {
-            let (Some(hnsw), Some(health)) = (
-                registry.get(&def.label, def.property()),
-                registry.health_handle(&def.label, def.property()),
-            ) else {
+            let Some((hnsw, health, tier)) = registry.graph_to_fill(&def.label, def.property())
+            else {
                 tracing::warn!(index = %def, "registered vector index has no graph to build");
                 continue;
             };
@@ -2336,7 +2332,7 @@ impl Database {
                         continue;
                     }
                 };
-            members.push((def, field_id, hnsw, health, carriers, claim));
+            members.push((def, field_id, (hnsw, tier), health, carriers, claim));
         }
 
         // Each graph is filled with the members of its label's carriers now,
@@ -2368,13 +2364,14 @@ impl Database {
                 };
                 let targets: Vec<coordinode_query::index::BuildTarget<'_>> = members
                     .iter()
-                    .map(|(def, field_id, hnsw, health, carriers)| {
+                    .map(|(def, field_id, (hnsw, tier), health, carriers)| {
                         coordinode_query::index::BuildTarget {
                             hnsw: hnsw.as_ref(),
                             health: health.as_ref(),
                             label: &def.label,
                             carriers: carriers.as_ref(),
                             field_id: *field_id,
+                            tier: tier.as_ref(),
                         }
                     })
                     .collect();
@@ -2437,7 +2434,10 @@ impl Database {
         claim: coordinode_query::index::BuildClaim,
         def: &coordinode_query::index::IndexDefinition,
         field_id: u32,
-        hnsw: Arc<std::sync::RwLock<coordinode_vector::hnsw::HnswIndex>>,
+        (hnsw, tier): (
+            Arc<std::sync::RwLock<coordinode_vector::hnsw::HnswIndex>>,
+            Option<coordinode_vector::storage::VectorTierHandle>,
+        ),
         health: Arc<coordinode_vector::health::HealthSignal>,
         carriers: Option<coordinode_query::index::membership::LabelCarriers>,
     ) {
@@ -2460,6 +2460,7 @@ impl Database {
                             label: &label,
                             carriers: carriers.as_ref(),
                             field_id,
+                            tier: tier.as_ref(),
                         }],
                     }
                     .run()
