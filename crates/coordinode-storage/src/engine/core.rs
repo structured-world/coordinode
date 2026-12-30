@@ -12429,6 +12429,12 @@ fn find_local_journal(
     config: &StorageConfig,
     journaled: bool,
 ) -> StorageResult<Option<crate::oplog::manager::FoundLog>> {
+    // A received copy is read for its replicated rows alone. Its trees may
+    // say which local entries the sender applied; the sender keeps those in
+    // its own journal, and none of them is the receiver's to recover.
+    if config.disposable {
+        return Ok(None);
+    }
     // A store kept in memory has nothing to recover its records from; they
     // live in its trees alone.
     let Ok(endpoint) = config.select_oplog_endpoint(0) else {

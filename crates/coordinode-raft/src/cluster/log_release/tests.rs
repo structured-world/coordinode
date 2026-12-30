@@ -365,6 +365,141 @@ async fn applied_behind_the_snapshot(node: &RaftNode, ids: &ProposalIdGenerator)
     assert_eq!(snapshot_through(node), Some(covered), "no newer one");
 }
 
+/// A namespace closed for being idle keeps, in its trees, the bound it was
+/// closed with, while the log is purged past it for the others. The member
+/// starts again all the same: it resumes past the purge, with every write of
+/// both namespaces and the closed one's trees taking new ones. Before, the
+/// restart took the lowest bound of any tree, a point the log no longer
+/// reaches, for what the member had applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_restarts_past_a_purge_over_a_closed_namespace() {
+    use coordinode_core::namespace::NamespaceId;
+    use coordinode_core::txn::proposal::{MetadataCommand, in_namespace};
+    use coordinode_storage::engine::config::StorageConfig;
+    use coordinode_storage::engine::core::Deployment;
+
+    let dir = tempfile::TempDir::new().expect("dir");
+    let mut config = StorageConfig::single_directory(dir.path());
+    config.oplog_segment_max_entries = 1;
+    let engine = Arc::new(StorageEngine::open(&config).expect("open"));
+    let node = leader(&engine).await;
+    let ids = ProposalIdGenerator::new();
+    let propose = |node: &RaftNode, ts: u64, mutations: Vec<Mutation>| {
+        node.pipeline()
+            .propose_and_wait(&RaftProposal {
+                id: ids.next(),
+                mutations,
+                commit_ts: Timestamp::from_raw(ts),
+                start_ts: Timestamp::from_raw(ts - 1),
+                bypass_rate_limiter: false,
+            })
+            .expect("propose");
+    };
+    let put = |namespace: NamespaceId, key: &[u8]| {
+        in_namespace(
+            namespace,
+            [Mutation::Put {
+                partition: PartitionId::Node,
+                key: key.to_vec(),
+                value: key.to_vec(),
+            }],
+        )
+    };
+    let held = |engine: &StorageEngine, namespace: NamespaceId, key: &[u8]| {
+        let bound = engine.deployment().engine(namespace).expect("bind");
+        let value = bound.get(Partition::Node, key).expect("read");
+        value.is_some_and(|value| *value == *key)
+    };
+
+    propose(
+        &node,
+        100,
+        coordinode_storage::engine::scope::store_unit([Mutation::Command(
+            MetadataCommand::CreateNamespace {
+                name: "idle".into(),
+                token: coordinode_storage::engine::metadata::namespace_token(),
+                storage: Default::default(),
+            },
+        )]),
+    );
+    let own = engine.namespace();
+    let idle = engine.deployment().namespace_id("idle").expect("idle");
+    propose(&node, 200, put(idle, b"early"));
+    // The snapshot gives the idle namespace's trees the bound they keep; the
+    // write after it is theirs past that bound.
+    let bounded = snapshot(&node).await;
+    propose(&node, 201, put(idle, b"idle"));
+    let last_of_idle = node.applied_index();
+    let base = {
+        let bound = engine.deployment().engine(idle).expect("bind");
+        let coverage = engine.raft_coverage().expect("coverage");
+        coverage.base_of(bound.tree_id(Partition::Node))
+    };
+    assert_eq!(base, Some(bounded + 1), "the bound the trees close with");
+    until("the idle namespace closes", || {
+        let deployment = engine.deployment();
+        deployment.close_idle_namespaces().expect("pass");
+        !deployment.namespace_is_open(idle)
+    })
+    .await;
+
+    for n in 1..=5 {
+        propose(&node, 201 + n, put(own, format!("busy-{n}").as_bytes()));
+    }
+    let covered = snapshot(&node).await;
+    // Seals the segment of the last entry covered.
+    propose(&node, 300, put(own, b"last"));
+    let applied = node.applied_index();
+    let before = sealed(&node);
+    node.raft()
+        .trigger()
+        .purge_log(covered)
+        .await
+        .expect("purge");
+    let purged = purged(&node, covered).await;
+    assert!(purged > last_of_idle, "the purge ends before the closing");
+    assert!(sealed(&node) < before, "no segment went");
+    assert!(
+        !engine.deployment().namespace_is_open(idle),
+        "the purge opened the idle namespace"
+    );
+    node.shutdown().await.expect("shutdown");
+    drop(node);
+    drop(engine);
+
+    let deployment = Deployment::open(&config).expect("reopen the store");
+    let engine = Arc::new(deployment.engine(own).expect("bind"));
+    let written = |engine: &StorageEngine| {
+        for key in [b"early".as_slice(), b"idle"] {
+            assert!(held(engine, idle, key), "{key:?} of the idle one");
+        }
+        for n in 1..=5 {
+            let key = format!("busy-{n}");
+            assert!(held(engine, own, key.as_bytes()), "{key}");
+        }
+        assert!(held(engine, own, b"last"));
+    };
+    // Before anything is replayed: no entry below the purge can come back.
+    written(&engine);
+    let node = RaftNode::open(1, Arc::clone(&engine))
+        .await
+        .expect("the member starts past the purge");
+    assert!(
+        node.applied_index() >= applied,
+        "resumed at {}, below {applied}",
+        node.applied_index()
+    );
+    node.raft()
+        .wait(Some(Duration::from_secs(10)))
+        .metrics(|m| m.current_leader == Some(1), "it leads again")
+        .await
+        .expect("leader");
+    propose(&node, 400, put(idle, b"again"));
+    assert!(held(&engine, idle, b"again"));
+    written(&engine);
+    node.shutdown().await.expect("shutdown");
+}
+
 /// Wait until `reached` holds; `what` names it.
 async fn until(what: &str, reached: impl Fn() -> bool) {
     let waiting = async {

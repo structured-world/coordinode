@@ -352,6 +352,69 @@ fn a_received_store_reads_as_the_source_at_the_pin() {
     assert!(!dir.exists(), "the received store goes when dropped");
 }
 
+/// A member's store is received and read whatever records of its own it keeps
+/// beside the replicated rows, before and after its journal of them was
+/// compacted: the copy has neither that journal nor the consensus tree, and
+/// nothing of the sender's own is read from it. Bug prevented: the copy was
+/// taken for a store that lost its journal, so no snapshot of such a member
+/// could be installed.
+#[test]
+fn a_store_is_received_without_the_records_its_sender_keeps_for_itself() {
+    use crate::engine::core::{LocalSync, LocalWrite};
+    use crate::engine::index_copies::INDEX_TRANSFER_KEY;
+
+    // Every second record compacts the journal, or none does.
+    for compact_entries in [2, 4096] {
+        let source_dir = tempfile::tempdir().expect("tempdir");
+        let mut config = StorageConfig::single_directory(source_dir.path());
+        config.local_journal_compact_entries = compact_entries;
+        let oracle = std::sync::Arc::new(coordinode_core::txn::timestamp::TimestampOracle::new());
+        let source = StorageEngine::open_with_oracle(&config, oracle).expect("open a member");
+        populated(&source);
+        for term in 0..3u8 {
+            let vote = LocalWrite::Put {
+                partition: Partition::Raft,
+                key: b"raft:vote".to_vec(),
+                value: vec![term],
+            };
+            source
+                .commit_local(vec![vote], LocalSync::BeforeUse)
+                .expect("vote");
+        }
+        source.begin_index_transfer().expect("begin");
+        assert!(source.index_transfer_pending().expect("pending"));
+        let expected = rows(&source);
+
+        let sent = stream(&mut source.pin_store().expect("pin"));
+        let target = tempfile::tempdir().expect("tempdir");
+        let dir = target.path().join("received");
+        let mut received = receive_store(&mut sent.as_slice(), &dir, || false).expect("receive");
+        received.measure_rows().expect("measure");
+        let copy = received.read().expect("open the received store");
+        let namespace = copy.namespace(source.namespace()).expect("the namespace");
+        for (partition, rows) in &expected {
+            let read = if partition.is_deployment() {
+                &copy.records
+            } else {
+                &namespace.engine
+            };
+            let read = read.replicated_rows(*partition).expect("rows");
+            assert_eq!(
+                &read, rows,
+                "{partition:?}, compacting at {compact_entries}"
+            );
+            assert!(
+                read.iter().all(|(key, _)| key != INDEX_TRANSFER_KEY),
+                "the sender's own record is among the rows"
+            );
+        }
+        assert!(
+            !dir.join("local-journal").exists(),
+            "reading the copy started a journal in it"
+        );
+    }
+}
+
 /// The bytes counted of a partition are those of the rows an install writes,
 /// the closure ledger's among them and the node's own records not; measuring
 /// a received store lowers a tree's size to them and never raises it.
