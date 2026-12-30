@@ -777,10 +777,13 @@ async fn a_cut_of_nodes_is_lost_once_the_tree_of_their_versions_is_replaced() {
         )
         .expect("open engine"),
     );
-    let node = RaftNode::single_node(Arc::clone(&engine))
-        .await
-        .expect("bootstrap");
+    let node = Arc::new(
+        RaftNode::single_node(Arc::clone(&engine))
+            .await
+            .expect("bootstrap"),
+    );
     let engine_of = Arc::clone(&engine);
+    let rebuilder = Arc::clone(&node);
     tokio::task::spawn_blocking(move || {
         let engine = engine_of;
         let budget = coordinode_core::budget::QueryBudget::new(1 << 20);
@@ -824,6 +827,9 @@ async fn a_cut_of_nodes_is_lost_once_the_tree_of_their_versions_is_replaced() {
         assert_eq!(page(&retaken).expect("a new cut is served"), 0);
 
         // Not finished yet: the copy a page would read is not there.
+        let base = engine
+            .create_rebuild_base(1)
+            .expect("a checkpoint while whole");
         let repair = engine
             .begin_partition_rebuild(Partition::NodeHistory, &Vec::new())
             .expect("begin");
@@ -834,8 +840,19 @@ async fn a_cut_of_nodes_is_lost_once_the_tree_of_their_versions_is_replaced() {
             matches!(refused, Err(StorageError::CutNotReady { .. })),
             "no cut over a tree being replaced: {refused:?}"
         );
+        // Given up half way, the tree is owed the rebuild: it hands out no
+        // copy of itself, and is made whole from what was taken before.
         drop(repair);
-        replace();
+        let copied = engine
+            .copy_partition(Partition::NodeHistory)
+            .map(|copy| copy.rows.len());
+        assert!(
+            matches!(copied, Err(StorageError::CutNotReady { .. })),
+            "no copy of a tree owed a rebuild: {copied:?}"
+        );
+        rebuilder
+            .rebuild_tree_from_checkpoint(&base, engine.tree_id(Partition::NodeHistory))
+            .expect("rebuild the versions");
         let last = cut_of();
         assert_eq!(page(&last).expect("served once replaced"), 0);
     })

@@ -10,14 +10,16 @@ use lsm_tree::fs::{Fault, FaultFs, FaultInjector, FaultOp, FaultRule, StdFs};
 
 use super::*;
 
-/// The tables of `part` under `dir`, but for the empty files a tree creates
-/// ahead for its next ones.
-fn tables(dir: &Path, part: Partition) -> BTreeSet<PathBuf> {
-    std::fs::read_dir(tree_dir(dir, part).join("tables"))
-        .expect("the tree's tables")
-        .map(|entry| entry.expect("entry"))
-        .filter(|entry| entry.metadata().expect("metadata").len() > 0)
-        .map(|entry| entry.path())
+/// The files under `dir` of the tables `part`'s tree consists of. Beside them
+/// lie files made ahead for the next ones, and for a while the replaced ones.
+fn tables(engine: &StorageEngine, dir: &Path, part: Partition) -> BTreeSet<PathBuf> {
+    use lsm_tree::AbstractTree as _;
+    let version = engine.tree(part).expect("the tree").current_version();
+    let dir = tree_dir(dir, part).join("tables");
+    version
+        .iter_tables()
+        .map(|table| dir.join(table.id().to_string()))
+        .inspect(|file| assert!(file.is_file(), "no such table: {}", file.display()))
         .collect()
 }
 
@@ -36,15 +38,14 @@ fn only_table(engine: &StorageEngine, dir: &Path, part: Partition) -> PathBuf {
     let version = engine.tree(part).expect("the tree").current_version();
     let blocks: Vec<_> = version
         .iter_tables()
-        .map(|table| table.metadata.data_block_count)
+        .map(|table| (table.id(), table.metadata.data_block_count))
         .collect();
-    assert!(
-        matches!(blocks[..], [n] if n > 1),
-        "blocks by table: {blocks:?}"
-    );
-    let mut files = tables(dir, part);
-    assert_eq!(files.len(), 1, "{files:?}");
-    files.pop_first().expect("one table")
+    let [(id, 2..)] = blocks[..] else {
+        unreachable!("tables and their blocks: {blocks:?}");
+    };
+    let file = tree_dir(dir, part).join("tables").join(id.to_string());
+    assert!(file.is_file(), "no such table: {}", file.display());
+    file
 }
 
 /// Flip a byte of the last data block of the table at `path`, which leaves
@@ -161,7 +162,7 @@ fn a_check_that_cannot_read_a_file_replaces_nothing() {
     engine.force_compaction(rotten).expect("one table");
     engine.force_compaction(unread).expect("one table");
     rot(&only_table(&engine, dir.path(), rotten));
-    let before = [rotten, unread].map(|part| tables(dir.path(), part));
+    let before = [rotten, unread].map(|part| tables(&engine, dir.path(), part));
 
     let refused_dir = tree_dir(dir.path(), unread).join("tables");
     for op in [FaultOp::Open, FaultOp::Read, FaultOp::ReadAt] {
@@ -178,7 +179,7 @@ fn a_check_that_cannot_read_a_file_replaces_nothing() {
     assert_eq!((blocks, &refused_files), (0, &before[1]), "not refused");
     let outcome = verify_and_repair(&engine, &root);
     // What it left behind, before what it said.
-    let after = [rotten, unread].map(|part| tables(dir.path(), part));
+    let after = [rotten, unread].map(|part| tables(&engine, dir.path(), part));
     let owed = engine.pending_rebuilds().expect("intents");
     faults.clear();
     assert!(
