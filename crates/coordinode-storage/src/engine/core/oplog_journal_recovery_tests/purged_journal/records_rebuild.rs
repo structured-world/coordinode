@@ -612,6 +612,9 @@ fn a_records_rebuild_leaves_the_room_promised_to_writes() {
     let engine = store.deployment.engine(busy).expect("bind");
     let before = read_catalog(&store.deployment);
 
+    // Nothing is left for a flush beside the rebuild: one may take promised
+    // room, and the bytes below are to be the copy's alone.
+    store.deployment.persist().expect("persist");
     let promised = promise_all_room(&store.deployment);
     let footprint = store.deployment.footprints.iter().next().expect("a limit");
     let admitted = footprint.admitted();
