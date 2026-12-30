@@ -37,7 +37,8 @@ pub struct SegmentSurvey {
 pub struct Survey {
     /// The member and group the records are of.
     pub member: Option<MemberBinding>,
-    /// The voters of the membership the state machine last applied.
+    /// The voters of the membership the state machine last applied, and of a
+    /// snapshot whose install did not finish.
     pub voters: Vec<u64>,
     /// The entry that membership was applied from.
     pub membership_at: Option<LogId>,
@@ -125,9 +126,8 @@ fn record_history(dir: &std::path::Path) -> Result<Vec<(u64, u64, String, String
 /// A record cannot be read or decoded, or a segment cannot be read.
 pub fn survey(engine: &StorageEngine) -> Result<Survey, io::Error> {
     let raft = |key: &[u8]| load_stored::<LogId>(engine, Partition::Raft, key);
-    let membership: Option<StoredMembership> =
-        load_stored(engine, Partition::Deployment, KEY_SM_MEMBERSHIP)?;
     let applied = super::applied_point(engine)?;
+    let membership = super::stored_membership(engine, applied)?;
     let dirs = raft_oplog_dirs(engine, 0)?;
     // `<endpoint>/oplog/0`: the member-local journal is `<endpoint>/local-journal/0`.
     let journal = dirs
@@ -184,10 +184,7 @@ pub fn survey(engine: &StorageEngine) -> Result<Survey, io::Error> {
     segments.sort_by_key(|s| s.entries.first().map_or(u64::MAX, |&(index, _)| index));
     Ok(Survey {
         member: load_stored(engine, Partition::Raft, KEY_MEMBER)?,
-        voters: membership
-            .as_ref()
-            .map(|m| m.membership().voter_ids().collect())
-            .unwrap_or_default(),
+        voters: super::known_voters(engine)?.into_iter().collect(),
         membership_at: membership.as_ref().and_then(|m| *m.log_id()),
         // A vote left of a history whose beginning is lost may not be the
         // last one given: it names no term to go on from.

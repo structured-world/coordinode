@@ -57,7 +57,9 @@ use std::path::PathBuf;
 
 use coordinode_core::budget::{MemoryCharge, QueryBudget};
 use coordinode_storage::engine::batch::WriteBatch;
-use coordinode_storage::engine::core::{ColumnarTable, Deployment, RaftPosition, StorageEngine};
+use coordinode_storage::engine::core::{
+    AppliedRecord, ColumnarTable, Deployment, RaftPosition, StorageEngine,
+};
 use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::store_transfer::ReceivedStore;
 use coordinode_storage::format::implications::DeclaredImplications;
@@ -1670,13 +1672,15 @@ pub fn install_received(
     payload: &[u8],
 ) -> io::Result<()> {
     let finish = Deployment::finish_install;
-    replace_with_received(engine, received, next, payload, None, finish)
+    replace_with_received(engine, received, next, payload, None, None, finish)
 }
 
 /// [`install_received`] with new views still held below the install when it
 /// succeeds: for a caller with more to publish before a view may show the
 /// snapshot, who then calls [`Deployment::publish_install`]. `stood` is where
-/// that caller holds the applies, `None` before the first.
+/// that caller holds the applies, `None` before the first; `membership` is
+/// its record of the snapshot's membership, written with the deployment's
+/// records.
 ///
 /// # Errors
 ///
@@ -1687,14 +1691,17 @@ pub(crate) fn install_received_unpublished(
     next: u64,
     payload: &[u8],
     stood: Option<&RaftPosition>,
+    membership: &[u8],
 ) -> io::Result<()> {
     let finish = Deployment::finish_install_unpublished;
-    replace_with_received(engine, received, next, payload, stood, finish)
+    let membership = Some(membership);
+    replace_with_received(engine, received, next, payload, stood, membership, finish)
 }
 
 /// Replace the store's contents with `received` and, once every tree holds
 /// it, `finish` the install before another one can begin. The applies stand
-/// at `stood`, if anything says where.
+/// at `stood`, if anything says where; `membership` goes in with the
+/// deployment's records (`RowsCopy::recording_membership`).
 ///
 /// The groups are bound one after another, the consensus log's tree last, so
 /// a crash between two leaves the later ones at their own records, below the
@@ -1706,6 +1713,7 @@ pub(crate) fn replace_with_received(
     next: u64,
     payload: &[u8],
     stood: Option<&RaftPosition>,
+    membership: Option<&[u8]>,
     finish: impl FnOnce(&Deployment),
 ) -> io::Result<()> {
     let storage = |what: &str, e: coordinode_storage::error::StorageError| install_error(what, &e);
@@ -1768,11 +1776,7 @@ pub(crate) fn replace_with_received(
         // Bound before the history lands, so it never stands unbound.
         if let Some(domain) = adopt {
             engine
-                .put(
-                    Partition::Deployment,
-                    coordinode_core::group::DEPLOYMENT_KEY,
-                    domain.as_bytes(),
-                )
+                .record_applied(AppliedRecord::HistoryDomain(domain))
                 .map_err(|e| storage("bind the snapshot's history domain", e))?;
         }
         let mut total_written = 0u64;
@@ -1795,7 +1799,7 @@ pub(crate) fn replace_with_received(
         total_written += engine
             .install_raft_image(
                 &records,
-                source.records(),
+                source.records().recording_membership(membership),
                 next,
                 payload,
                 &ahead_of(engine, &records),

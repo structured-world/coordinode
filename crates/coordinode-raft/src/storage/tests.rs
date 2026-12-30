@@ -7,7 +7,7 @@ use crate::limited_store::{
 use coordinode_core::txn::proposal::PartitionId;
 use coordinode_core::txn::timestamp::Timestamp;
 use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
-use coordinode_storage::engine::footprint::{Admit, FileCharge};
+use coordinode_storage::engine::footprint::{Admission, Admit, FileCharge, Footprint};
 use coordinode_storage::engine::scope::{Scope, TreeId};
 
 /// A unit of the store's namespace: its marker, then the operations listed.
@@ -1632,6 +1632,307 @@ async fn a_snapshot_without_room_is_installed_once_room_comes_back() {
     assert_eq!(applied, member.meta.last_log_id);
 }
 
+/// The node identity `spiffe://td.test/<name>`.
+fn named(name: &str) -> crate::member::MemberIdentity {
+    let id = coordinode_wire::peer::SpiffeId::parse(&format!("spiffe://td.test/{name}"));
+    let id = coordinode_wire::peer::PeerIdentity::Spiffe(id.expect("id"));
+    crate::member::MemberIdentity::from(&id)
+}
+
+/// The entry at `index` making `members` the group's voters, each under the
+/// identity [`named`] so.
+fn members_entry(index: u64, members: &[(u64, &str)]) -> Entry {
+    use openraft::entry::RaftEntry;
+    let nodes = members.iter().map(|(id, name)| {
+        let node = MemberNode::new(format!("http://node-{id}"), Some(named(name)));
+        (*id, node)
+    });
+    let membership = openraft::Membership::new(
+        vec![members.iter().map(|(id, _)| *id).collect()],
+        nodes.collect::<std::collections::BTreeMap<_, _>>(),
+    );
+    Entry::new_membership(log_id(1, index), membership.expect("uniform"))
+}
+
+/// Whether `engine` records the identity [`named`] so as retired.
+fn retired(engine: &StorageEngine, name: &str) -> bool {
+    let identity = named(name).canonical();
+    coordinode_storage::engine::metadata::identity_retired(engine, &identity).expect("read")
+}
+
+/// Promise all the room left where `engine`'s trees go to a write that is not
+/// applied yet.
+fn promise_the_rest(engine: &StorageEngine) -> (Arc<Footprint>, Admission) {
+    const PROMISED: u64 = 8 << 20;
+    let footprint = Arc::clone(engine.footprints().get("default").expect("a limit"));
+    let promised = footprint
+        .admit(PROMISED, Admit::Client)
+        .expect("room for the write");
+    footprint.set_limit(footprint.committed(), 0);
+    (footprint, promised)
+}
+
+/// A membership change is applied, and the identity of the member it removes
+/// retired, though all the room left is promised to a write that comes after
+/// it in the log. Bug prevented: the records were refused room beside that
+/// write, which ends openraft's state machine for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_membership_is_applied_beside_the_room_of_a_later_write() {
+    let (_dir, engine) = limited_engine(10_000);
+    let mut sm = CoordinodeStateMachine::new(Arc::clone(&engine)).expect("open");
+    apply_entries(&mut sm, vec![members_entry(0, &[(1, "a"), (2, "b")])]).await;
+    assert!(!retired(&engine, "b"));
+
+    let (footprint, promised) = promise_the_rest(&engine);
+    let before = footprint.admitted();
+    apply_entries(&mut sm, vec![members_entry(1, &[(1, "a")])]).await;
+    assert!(retired(&engine, "b"), "the member that left");
+    assert!(!retired(&engine, "a"), "the member that stays");
+    assert_eq!(footprint.admitted(), before, "the write keeps its room");
+    drop(promised);
+
+    drop(sm);
+    let sm = CoordinodeStateMachine::new(Arc::clone(&engine)).expect("reopen");
+    let last = sm.last_membership.lock().expect("membership").clone();
+    assert_eq!(last.log_id(), &Some(log_id(1, 1)), "recorded");
+}
+
+/// A member that records no history domain yet binds the snapshot's though
+/// all the room its trees have left is promised to a write applied after the
+/// install. The log, and the records of the replacements with it, are on an
+/// endpoint with room: a write in the log is promised none there. Bug
+/// prevented: the install waited for the promised room.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_install_binds_the_history_domain_beside_the_room_of_a_later_write() {
+    use coordinode_storage::engine::metadata::recorded_deployment;
+    let domain = coordinode_core::group::DeploymentId([7; 16]);
+    let (_source, sender) = test_engine();
+    sender
+        .put(
+            Partition::Deployment,
+            coordinode_core::group::DEPLOYMENT_KEY,
+            domain.as_bytes(),
+        )
+        .expect("bind the sender");
+    let mut sending = CoordinodeStateMachine::new(sender).expect("open");
+    let theirs = vec![node_key_entry(1, 1000, b"node:1:b", b"b1")];
+    apply_entries(&mut sending, theirs).await;
+    let (meta, bytes) = sent(pinned(&mut sending).await);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let endpoint = |id: &str, media, tier| {
+        EndpointConfig::new(id, dir.path().join(id), media, Durability::Durable, tier)
+            .with_hard_limit_bytes(crate::limited_store::LIMIT)
+    };
+    let config = StorageConfig::with_endpoints(vec![
+        endpoint("log", Media::Ssd, Tier::Warm),
+        endpoint("default", Media::Nvme, Tier::Hot),
+    ]);
+    let engine = Arc::new(StorageEngine::open(&config).expect("open"));
+    let mut sm = CoordinodeStateMachine::new(Arc::clone(&engine)).expect("open");
+    assert_eq!(recorded_deployment(&engine).expect("read"), None);
+    let snapshot = received(&engine, &bytes);
+    let (footprint, promised) = promise_the_rest(&engine);
+    let (before, waits) = (footprint.admitted(), room_waits());
+
+    let install = sm.install_snapshot(&meta, snapshot);
+    let installed = tokio::time::timeout(Duration::from_secs(20), install).await;
+    assert_eq!(room_waits(), waits, "it waited for room");
+    installed.expect("the install ends").expect("installed");
+    assert_eq!(recorded_deployment(&engine).expect("read"), Some(domain));
+    let row = engine.get(Partition::Node, b"node:1:b").expect("get");
+    assert_eq!(row.as_deref(), Some(b"b1".as_slice()));
+    assert_eq!(footprint.admitted(), before, "the write keeps its room");
+    drop(promised);
+}
+
+/// A member of nodes 1 (`a`) and 2 (`b`), and a snapshot through entry 3 of a
+/// group that has replaced `b` by node 3 (`c`) in entry 2. Everything the
+/// member holds is durable.
+struct Regrouped {
+    rig: coordinode_test_fixtures::PowerRig,
+    engine: Arc<StorageEngine>,
+    sm: CoordinodeStateMachine,
+    meta: SnapshotMeta,
+    bytes: Vec<u8>,
+}
+
+const OLD_MEMBERS: [(u64, &str); 2] = [(1, "a"), (2, "b")];
+const NEW_MEMBERS: [(u64, &str); 2] = [(1, "a"), (3, "c")];
+
+async fn regrouped() -> Regrouped {
+    let (_source, sender) = test_engine();
+    let mut sending = CoordinodeStateMachine::new(sender).expect("open");
+    let theirs = vec![
+        members_entry(0, &OLD_MEMBERS),
+        node_key_entry(1, 1000, b"node:1:a", b"a1"),
+        members_entry(2, &NEW_MEMBERS),
+        node_key_entry(3, 3000, b"node:1:b", b"b1"),
+    ];
+    apply_entries(&mut sending, theirs).await;
+    let (meta, bytes) = sent(pinned(&mut sending).await);
+
+    let rig = coordinode_test_fixtures::PowerRig::new();
+    let (engine, oracle) = open_rig_engine(&rig);
+    let mut sm =
+        CoordinodeStateMachine::with_oracle(Arc::clone(&engine), Some(oracle)).expect("open");
+    apply_entries(&mut sm, vec![members_entry(0, &OLD_MEMBERS)]).await;
+    let saved = sm.applied_state_to_save().await.persist().await;
+    assert!(matches!(saved, Persisted::Ended(Save::Done(_))), "on disk");
+    Regrouped {
+        rig,
+        engine,
+        sm,
+        meta,
+        bytes,
+    }
+}
+
+/// Lose power on `member`'s store and open it again as the node `seat` names.
+fn cut_and_reopen(
+    rig: &coordinode_test_fixtures::PowerRig,
+    engine: Arc<StorageEngine>,
+    sm: CoordinodeStateMachine,
+    seat: &Arc<MembershipSeat>,
+) -> (Arc<StorageEngine>, CoordinodeStateMachine) {
+    drop(sm);
+    rig.cut(engine);
+    let (engine, oracle) = open_rig_engine(rig);
+    let sm = CoordinodeStateMachine::with_oracle(Arc::clone(&engine), Some(oracle))
+        .expect("reopen")
+        .with_seat(Arc::clone(seat));
+    (engine, sm)
+}
+
+/// Power lost right after a snapshot is installed, nothing flushed since:
+/// the member opens at the snapshot's position with the snapshot's own
+/// membership, and is seated by it. Bug prevented: the membership was written
+/// after the last barrier of the install, so the member came back at the new
+/// position with the members it had before, which no entry above that
+/// position corrects.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_power_cut_after_an_install_keeps_the_snapshots_membership() {
+    let Regrouped {
+        rig,
+        engine,
+        mut sm,
+        meta,
+        bytes,
+    } = regrouped().await;
+    let snapshot = received(&engine, &bytes);
+    sm.install_snapshot(&meta, snapshot)
+        .await
+        .expect("installed");
+
+    let seat = MembershipSeat::new(3, named("c"));
+    let (engine, mut sm) = cut_and_reopen(&rig, engine, sm, &seat);
+    let (applied, membership) = sm.applied_state().await.expect("state");
+    assert_eq!(applied, Some(log_id(1, 3)), "the snapshot's position");
+    assert_eq!(membership, meta.last_membership, "the snapshot's members");
+    assert!(seat.seated(), "node 3 is a member under its own identity");
+    seat.decide(|installed| {
+        assert_eq!(installed.member_of(&named("b")), None, "node 2 left");
+    });
+    assert!(retired(&engine, "b") && !retired(&engine, "c"));
+    assert!(has_other_voters(&engine, 1).expect("read"), "node 3 is one");
+}
+
+/// Power lost inside an install, the deployment's records replaced and the
+/// namespace's trees not, with no entry of the log beyond the old position:
+/// the member opens at that position with the membership it had applied there,
+/// seats nobody the unfinished snapshot added, and gives openraft the two
+/// together, as its state and as its current snapshot. The voters of both
+/// memberships are known to hold what it lacks. The snapshot then installs
+/// whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_power_cut_inside_an_install_keeps_the_membership_before_it() {
+    let Regrouped {
+        rig,
+        engine,
+        mut sm,
+        meta,
+        bytes,
+    } = regrouped().await;
+    let (_, before) = sm.applied_state().await.expect("state");
+    assert_eq!(*before.log_id(), Some(log_id(1, 0)));
+    let snapshot = received(&engine, &bytes);
+    *crate::snapshot::BEFORE_NAMESPACE.lock() =
+        Some(Box::new(|_| Err(io::Error::other("the member stops here"))));
+    let stopped = sm.install_snapshot(&meta, snapshot).await;
+    *crate::snapshot::BEFORE_NAMESPACE.lock() = None;
+    let stopped = stopped.expect_err("the install stops");
+    assert!(
+        stopped.to_string().contains("the member stops here"),
+        "{stopped}"
+    );
+
+    let seat = MembershipSeat::new(3, named("c"));
+    let (engine, mut sm) = cut_and_reopen(&rig, engine, sm, &seat);
+    let (applied, membership) = sm.applied_state().await.expect("state");
+    assert_eq!(applied, Some(log_id(1, 0)), "the old position");
+    assert_eq!(membership, before, "the members applied there");
+    assert!(!seat.seated(), "no install made node 3 a member");
+    seat.decide(|installed| {
+        assert_eq!(installed.member_of(&named("b")), Some(2));
+        assert_eq!(installed.member_of(&named("c")), None);
+    });
+    let current = sm.get_current_snapshot().await.expect("pin");
+    let current = current.expect("an entry is applied").meta;
+    assert_eq!(current.last_log_id, applied);
+    assert_eq!(current.last_membership, before);
+    let voters: Vec<u64> = known_voters(&engine).expect("read").into_iter().collect();
+    assert_eq!(voters, [1, 2, 3], "who may hold what the member lacks");
+
+    let snapshot = received(&engine, &bytes);
+    sm.install_snapshot(&meta, snapshot)
+        .await
+        .expect("installed");
+    let (applied, membership) = sm.applied_state().await.expect("state");
+    assert_eq!(applied, meta.last_log_id);
+    assert_eq!(membership, meta.last_membership);
+    assert!(seat.seated());
+}
+
+/// A member that stops and applies its log again from an earlier position
+/// than its records stand at retires nobody who is a member: the membership
+/// it holds is newer than the first ones the log gives it. Bug prevented: the
+/// older membership was taken for the next one, so every member added since
+/// was retired and no longer admitted by this node.
+#[tokio::test(flavor = "multi_thread")]
+async fn memberships_applied_again_retire_no_later_member() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = open_dir(dir.path());
+    let entries = || {
+        vec![
+            members_entry(0, &[(1, "a")]),
+            members_entry(1, &OLD_MEMBERS),
+            members_entry(2, &NEW_MEMBERS),
+        ]
+    };
+    let mut sm = CoordinodeStateMachine::new(Arc::clone(&engine)).expect("open");
+    apply_entries(&mut sm, entries()).await;
+    assert!(retired(&engine, "b") && !retired(&engine, "c"));
+    engine.persist().expect("persist");
+    drop(sm);
+    drop(engine);
+
+    let engine = open_dir(dir.path());
+    let seat = MembershipSeat::new(3, named("c"));
+    let mut sm = CoordinodeStateMachine::new(Arc::clone(&engine))
+        .expect("reopen")
+        .with_seat(Arc::clone(&seat));
+    assert_eq!(*sm.applied().lock().expect("applied"), None, "all again");
+    for entry in entries() {
+        apply_entries(&mut sm, vec![entry]).await;
+        assert!(seat.seated(), "never unseated by an older membership");
+    }
+    assert!(retired(&engine, "b"), "the member that left");
+    assert!(!retired(&engine, "a") && !retired(&engine, "c"), "members");
+    let (applied, membership) = sm.applied_state().await.expect("state");
+    assert_eq!(applied, Some(log_id(1, 2)));
+    assert_eq!(*membership.log_id(), Some(log_id(1, 2)));
+}
+
 /// The one command openraft gives to install a snapshot stands without room
 /// and completes once there is some. Bug prevented: it returned the refusal,
 /// which ends openraft's state machine for good. Room coming back has the
@@ -2421,7 +2722,15 @@ async fn an_install_never_releases_the_views_another_one_holds() {
         // The first is the state machine's: whole, its position to publish.
         tokio::task::block_in_place(|| {
             let next = last.index + 1;
-            crate::snapshot::install_received_unpublished(&engine, &first, next, &payload, None)
+            let members = encode_membership(&SnapshotMembership {
+                next,
+                installed: member.meta.last_membership.clone(),
+                before: StoredMembership::default(),
+            })
+            .expect("encode");
+            crate::snapshot::install_received_unpublished(
+                &engine, &first, next, &payload, None, &members,
+            )
         })
         .expect("the first installs");
         let held = engine.snapshot();
@@ -2491,8 +2800,10 @@ async fn a_direct_install_is_over_before_the_next_one_begins() {
                 started = Some((other, taken));
                 deployment.finish_install();
             };
-            crate::snapshot::replace_with_received(&engine, &first, next, &payload, None, finish)
-                .expect("the first installs");
+            crate::snapshot::replace_with_received(
+                &engine, &first, next, &payload, None, None, finish,
+            )
+            .expect("the first installs");
             let (other, taken) = started.expect("the first install finished");
             let refused = other.join().expect("join").expect_err("no room");
             assert_eq!(refused.kind(), io::ErrorKind::StorageFull, "{refused}");

@@ -40,8 +40,8 @@ use serde::{Deserialize, Serialize};
 use coordinode_core::txn::frame::{DecodeLimits, decode_proposal, encode_proposal};
 use coordinode_core::txn::proposal::{MetadataCommand, Mutation, RaftProposal};
 use coordinode_storage::engine::core::{
-    ConsensusBinding, LocalSync, LocalWrite, RaftApplyFence, RaftApplyState, RaftCoverage,
-    RaftPosition, StorageEngine, UnitTree,
+    AppliedRecord, ConsensusBinding, LocalSync, LocalWrite, RaftApplyFence, RaftApplyState,
+    RaftCoverage, RaftPosition, StorageEngine, UnitTree,
 };
 use coordinode_storage::engine::footprint::Lack;
 use coordinode_storage::engine::partition::Partition;
@@ -199,7 +199,8 @@ pub type StoredMembership = openraft::StoredMembership<CommittedLeaderId, Member
 const KEY_VOTE: &[u8] = b"raft:vote";
 const KEY_COMMITTED: &[u8] = b"raft:committed";
 const KEY_SM_APPLIED: &[u8] = b"raft:sm:applied";
-const KEY_SM_MEMBERSHIP: &[u8] = b"raft:sm:membership";
+const KEY_SM_MEMBERSHIP: &[u8] = coordinode_core::group::APPLIED_MEMBERSHIP_KEY;
+const KEY_SM_INSTALLED: &[u8] = coordinode_core::group::INSTALLED_MEMBERSHIP_KEY;
 const KEY_PURGED: &[u8] = b"raft:purged";
 /// The committed entry a member's disk lost and its peers still hold; present
 /// until the member has caught up past it.
@@ -663,16 +664,15 @@ pub enum LostCommitted {
     CatchUp,
 }
 
-/// Whether the membership the state machine last applied has a voter other
-/// than `node_id`: one that may hold entries this member's disk lost.
+/// Whether the group has a voter other than `node_id`: one that may hold
+/// entries this member's disk lost ([`known_voters`]).
 ///
 /// # Errors
 ///
-/// The stored membership cannot be read or decoded.
+/// The stored membership, or where the trees stand beside one a snapshot
+/// brought, cannot be read or decoded.
 pub(crate) fn has_other_voters(engine: &StorageEngine, node_id: u64) -> Result<bool, io::Error> {
-    let stored: Option<StoredMembership> =
-        load_stored(engine, Partition::Deployment, KEY_SM_MEMBERSHIP)?;
-    Ok(stored.is_some_and(|m| m.membership().voter_ids().any(|id| id != node_id)))
+    Ok(known_voters(engine)?.iter().any(|&id| id != node_id))
 }
 
 /// Forget the committed entry recorded as lost, once the member holds it
@@ -1370,8 +1370,7 @@ impl LogStore {
         let settings = engine.oplog_config();
         let committed: Option<LogId> = load_stored(&engine, Partition::Raft, KEY_COMMITTED)?;
         let history = committed.is_some()
-            || load_stored::<StoredMembership>(&engine, Partition::Deployment, KEY_SM_MEMBERSHIP)?
-                .is_some()
+            || stored_membership(&engine, None)?.is_some()
             || holds_segments(&recovery_dirs)?;
         let proved = prove_promises(&engine, history)?;
         let coverage = engine
@@ -2788,6 +2787,74 @@ impl Drop for HeldBuilds {
     }
 }
 
+/// `membership` as [`KEY_SM_MEMBERSHIP`] holds it, or an
+/// [`SnapshotMembership`] as [`KEY_SM_INSTALLED`] does.
+fn encode_membership(membership: &impl Serialize) -> Result<Vec<u8>, io::Error> {
+    rmp_serde::to_vec(membership).map_err(|e| io::Error::other(format!("encode membership: {e}")))
+}
+
+/// What [`KEY_SM_INSTALLED`] records. The deployment's records are the first
+/// trees an install replaces, and the member stands at the snapshot only once
+/// the last one is: until then a restart finds the membership before it.
+#[derive(Debug, Serialize, Deserialize)]
+struct SnapshotMembership {
+    /// The snapshot holds the entries below this index.
+    next: u64,
+    /// The snapshot's membership.
+    installed: StoredMembership,
+    /// The membership applied before the install began.
+    before: StoredMembership,
+}
+
+impl SnapshotMembership {
+    /// Whether a member whose every tree holds the log through `applied` has
+    /// the snapshot whole.
+    fn reached_by(&self, applied: Option<LogId>) -> bool {
+        applied.map_or(0, |id| id.index + 1) >= self.next
+    }
+}
+
+/// The membership the store stands at with every tree holding the log through
+/// `applied`, `None` when it never held one. A record that cannot be read or
+/// decoded is an error: taken as absent, the member would forget its group.
+fn stored_membership(
+    engine: &StorageEngine,
+    applied: Option<LogId>,
+) -> Result<Option<StoredMembership>, io::Error> {
+    // An install removes it, so it is of an entry applied since the last one.
+    if let Some(stored) = load_stored(engine, Partition::Deployment, KEY_SM_MEMBERSHIP)? {
+        return Ok(Some(stored));
+    }
+    let recorded: Option<SnapshotMembership> =
+        load_stored(engine, Partition::Deployment, KEY_SM_INSTALLED)?;
+    Ok(recorded.map(|install| {
+        if install.reached_by(applied) {
+            install.installed
+        } else {
+            install.before
+        }
+    }))
+}
+
+/// The voters of the membership the store stands at, and of a snapshot whose
+/// install did not finish: the deployment's records are already of that
+/// group, whose voters hold what this member lacks.
+fn known_voters(engine: &StorageEngine) -> Result<std::collections::BTreeSet<u64>, io::Error> {
+    let recorded: Option<SnapshotMembership> =
+        load_stored(engine, Partition::Deployment, KEY_SM_INSTALLED)?;
+    // Only beside a snapshot's record does the position decide anything.
+    let applied = match recorded {
+        Some(_) => applied_point(engine)?,
+        None => None,
+    };
+    let unfinished = recorded.filter(|install| !install.reached_by(applied));
+    Ok(stored_membership(engine, applied)?
+        .iter()
+        .chain(unfinished.as_ref().map(|install| &install.installed))
+        .flat_map(|stored| stored.membership().voter_ids())
+        .collect())
+}
+
 /// The consensus state stored at `key` in `partition`, `None` when nothing
 /// is. A read or decode failure is an error, never an absent value: the
 /// state it holds (a purge point, the applied membership) cannot be guessed.
@@ -2924,7 +2991,7 @@ impl CoordinodeStateMachine {
         // removes markers from index 0.
         let folded = 0;
         let skip_until = replay_skip.as_ref().map_or(0, RaftCoverage::skip_until);
-        let last_membership = Self::load_membership(&engine)?;
+        let last_membership = stored_membership(&engine, last_applied)?.unwrap_or_default();
 
         // Initialize applied watermark from the resume point.
         let initial_index = last_applied.map(|id| id.index).unwrap_or(0);
@@ -2986,32 +3053,29 @@ impl CoordinodeStateMachine {
         })
     }
 
-    /// Install `stored` as the applied membership: saved, then held in
-    /// memory, then the seat set from it, all before the caller publishes the
-    /// installation as applied. While the save runs the previous seat stands
-    /// (a member in both memberships is never refused in between); a failed
-    /// installation leaves no seat, neither one it would have granted nor one
-    /// the previous membership granted.
-    fn install_membership(&self, stored: StoredMembership) -> Result<(), io::Error> {
-        let installed = self.save_membership(&stored).and_then(|()| {
-            self.last_membership
-                .lock()
-                .map_err(|e| io::Error::other(format!("mutex poisoned: {e}")))
-        });
-        match installed {
-            Ok(mut last) => {
-                *last = stored;
-                if let Some(seat) = &self.seat {
-                    seat.update(last.membership());
-                }
-                Ok(())
-            }
-            Err(e) => {
-                if let Some(seat) = &self.seat {
-                    seat.clear();
-                }
-                Err(e)
-            }
+    /// Hold `stored`, which the store has recorded, as the applied
+    /// membership: in memory, then the seat set from it, before the caller
+    /// publishes the installation as applied. While it was recorded the
+    /// previous seat stood (a member in both memberships is never refused in
+    /// between).
+    fn hold_membership(&self, stored: StoredMembership) -> Result<(), io::Error> {
+        let mut last = self.last_membership.lock().map_err(|e| {
+            self.unseat();
+            io::Error::other(format!("mutex poisoned: {e}"))
+        })?;
+        *last = stored;
+        if let Some(seat) = &self.seat {
+            seat.update(last.membership());
+        }
+        Ok(())
+    }
+
+    /// Leave this member no seat: a failed installation of a membership
+    /// grants neither the one it would have nor the one the previous
+    /// membership did.
+    fn unseat(&self) {
+        if let Some(seat) = &self.seat {
+            seat.clear();
         }
     }
 
@@ -3086,7 +3150,8 @@ impl CoordinodeStateMachine {
     /// runtime, once: it is handed back beside the outcome, which is the
     /// trees it holds past `next`, or the error with the room the attempt
     /// lacked when that is what stopped it. A snapshot without data carries
-    /// metadata only and leaves the data as it is.
+    /// metadata only and leaves the data as it is. `membership`, the
+    /// snapshot's own, is durable once this succeeds, as `next` is.
     ///
     /// # Errors
     ///
@@ -3097,6 +3162,7 @@ impl CoordinodeStateMachine {
         last_log_index: Option<u64>,
         next: u64,
         payload: Vec<u8>,
+        membership: &StoredMembership,
     ) -> io::Result<(SnapshotData, Result<Positions, (io::Error, Option<Lack>)>)> {
         let engine = self.engine.share("snapshot install");
         let work = self.engine_work.start();
@@ -3114,6 +3180,18 @@ impl CoordinodeStateMachine {
                     .map_err(|e| io::Error::other(e.to_string()))
             })
             .transpose()?;
+        let membership = match &snapshot {
+            SnapshotData::Received(_) => encode_membership(&SnapshotMembership {
+                next,
+                installed: membership.clone(),
+                before: self
+                    .last_membership
+                    .lock()
+                    .map_err(|e| io::Error::other(format!("mutex poisoned: {e}")))?
+                    .clone(),
+            }),
+            _ => encode_membership(membership),
+        }?;
         #[cfg(test)]
         let before_install = self.before_install.clone();
         tokio::task::spawn_blocking(move || {
@@ -3135,10 +3213,14 @@ impl CoordinodeStateMachine {
                     next,
                     &payload,
                     stood.as_ref(),
+                    &membership,
                 )
                 .map(|()| Positions::of(received)),
+                // Recorded first: the flush that makes the position durable
+                // covers it.
                 SnapshotData::Empty => engine
-                    .reset_raft_coverage(next, &payload)
+                    .record_applied(AppliedRecord::Membership(&membership))
+                    .and_then(|()| engine.reset_raft_coverage(next, &payload))
                     .map(|()| Positions::default())
                     .map_err(|e| {
                         io::Error::other(format!("rebind raft coverage to snapshot: {e}"))
@@ -3300,13 +3382,6 @@ impl CoordinodeStateMachine {
         load_stored(engine, Partition::Deployment, key)
     }
 
-    /// The membership the state machine last applied, the initial one when
-    /// none was. A stored one that cannot be read or decoded fails the open:
-    /// taken as the initial membership, the member would forget its group.
-    fn load_membership(engine: &StorageEngine) -> Result<StoredMembership, io::Error> {
-        Ok(load_stored(engine, Partition::Deployment, KEY_SM_MEMBERSHIP)?.unwrap_or_default())
-    }
-
     /// Record every node identity that `previous` binds and `next` no longer
     /// does as retired: a member that left is never admitted again under
     /// it, whatever certificate for it is still about. Decided on applying
@@ -3325,20 +3400,15 @@ impl CoordinodeStateMachine {
         {
             tracing::info!(%identity, "a member left: its node identity is retired");
             self.engine
-                .put(
-                    Partition::Deployment,
-                    &coordinode_core::group::retired_identity_key(&identity.canonical()),
-                    &[],
-                )
+                .record_applied(AppliedRecord::RetiredIdentity(&identity.canonical()))
                 .map_err(|e| io::Error::other(format!("retire {identity}: {e}")))?;
         }
         Ok(())
     }
 
     fn save_membership(&self, membership: &StoredMembership) -> Result<(), io::Error> {
-        let bytes = rmp_serde::to_vec(membership).map_err(|e| io::Error::other(e.to_string()))?;
         self.engine
-            .put(Partition::Deployment, KEY_SM_MEMBERSHIP, &bytes)
+            .record_applied(AppliedRecord::Membership(&encode_membership(membership)?))
             .map_err(|e| io::Error::other(e.to_string()))
     }
 
@@ -3474,7 +3544,10 @@ impl CoordinodeStateMachine {
     }
 
     /// Apply the membership the entry at `log_id` carries, and retire the
-    /// members it removes.
+    /// members it removes. One the member's records already stand at or past
+    /// (they reached the disk ahead of the other trees, and the log applies
+    /// again) changes nothing: compared with a later membership, an earlier
+    /// one lacks members that did not leave.
     fn apply_membership(
         &self,
         log_id: openraft::type_config::alias::LogIdOf<TypeConfig>,
@@ -3487,13 +3560,21 @@ impl CoordinodeStateMachine {
             .lock()
             .map_err(|e| io::Error::other(format!("mutex poisoned: {e}")))?
             .clone();
+        if previous
+            .log_id()
+            .is_some_and(|recorded| recorded.index >= log_id.index)
+        {
+            return Ok(());
+        }
         // Before the membership itself: one partition's writes land in order,
         // so a membership that survives a crash has its retirements beside it.
         self.retire_removed(
             previous.membership().nodes().map(|(_, node)| node),
             membership.nodes().map(|(_, node)| node),
-        )?;
-        self.install_membership(stored)
+        )
+        .and_then(|()| self.save_membership(&stored))
+        .inspect_err(|_| self.unseat())?;
+        self.hold_membership(stored)
     }
 
     /// Apply the proposals of the entry at `index` in their order, then
@@ -3890,7 +3971,13 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
             let mut held = gate.state.lock().await;
             held.installing = true;
             let (tried, installed) = self
-                .try_install(snapshot, last_log_index, next, payload.clone())
+                .try_install(
+                    snapshot,
+                    last_log_index,
+                    next,
+                    payload.clone(),
+                    &meta.last_membership,
+                )
                 .await?;
             match installed {
                 Ok(positions) => break (held, positions),
@@ -3903,7 +3990,10 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
                     drop(held);
                     wait.until_over(&lack).await?;
                 }
-                Err((e, _)) => return Err(e),
+                Err((e, _)) => {
+                    self.unseat();
+                    return Err(e);
+                }
             }
         };
 
@@ -3939,10 +4029,11 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
             oracle.advance_to(coordinode_core::txn::timestamp::Timestamp::from_raw(at));
         }
 
-        // The snapshot's membership is installed before its entries are
-        // published as applied: a waiter woken by the watermark finds the
-        // membership that came with them, and whether it seats this member.
-        self.install_membership(meta.last_membership.clone())?;
+        // The install recorded the snapshot's membership with its position.
+        // It is held before the entries are published as applied: a waiter
+        // woken by the watermark finds the membership that came with them,
+        // and whether it seats this member.
+        self.hold_membership(meta.last_membership.clone())?;
 
         *self
             .last_applied

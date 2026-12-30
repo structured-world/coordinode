@@ -790,6 +790,20 @@ impl RecordRoom {
     pub(crate) const WITHIN_LIMIT: Self = Self(Room::WithinLimit);
 }
 
+/// A record of the deployment that the group already decided, for
+/// [`StorageEngine::record_applied`]. The set is closed: everything else a
+/// caller writes is admitted like any other write.
+#[derive(Debug, Clone, Copy)]
+pub enum AppliedRecord<'a> {
+    /// The membership applied last, encoded as the state machine reads it.
+    Membership(&'a [u8]),
+    /// The canonical node identity of a member an applied membership removed.
+    RetiredIdentity(&'a [u8]),
+    /// The history domain of the snapshot being installed, checked against
+    /// what this store is bound to.
+    HistoryDomain(coordinode_core::group::DeploymentId),
+}
+
 /// One partition tree repaired during engine open.
 ///
 /// Produced when the tree's `open` failed structurally (lost manifest
@@ -9574,6 +9588,31 @@ impl StorageEngine {
             crate::engine::footprint::footprint_of((key.len() + value.len()) as u64, 1),
         )?;
         self.write_point(part, key, value)
+    }
+
+    /// Write a record of what the group already decided, without admitting it
+    /// again: the applies cannot pass it, so refusing it for the room of a
+    /// write that applies after it would stop the member with both undone.
+    /// Its files are held to the endpoint's limit as every tree's are. As
+    /// durable as the applied entries around it: the next flush covers it.
+    ///
+    /// # Errors
+    ///
+    /// The write itself fails.
+    pub fn record_applied(&self, record: AppliedRecord<'_>) -> StorageResult<()> {
+        use coordinode_core::group;
+        let part = Partition::Deployment;
+        match record {
+            AppliedRecord::Membership(encoded) => {
+                self.write_point(part, group::APPLIED_MEMBERSHIP_KEY, encoded)
+            }
+            AppliedRecord::RetiredIdentity(identity) => {
+                self.write_point(part, &group::retired_identity_key(identity), &[])
+            }
+            AppliedRecord::HistoryDomain(domain) => {
+                self.write_point(part, group::DEPLOYMENT_KEY, domain.as_bytes())
+            }
+        }
     }
 
     /// Write an optional record (a derived copy nothing depends on) at `key`

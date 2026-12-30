@@ -91,6 +91,17 @@ pub const DEPLOYMENT_KEY: &[u8] = b"meta:deployment";
 /// bound to, before or without the deployment's own record reaching it.
 pub const ENROLLED_DEPLOYMENT_KEY: &[u8] = b"raft:enrolled_deployment";
 
+/// Deployment-partition key of the group's membership as this member applied
+/// it, a member's own record. Absent from the installation of a snapshot to
+/// the next membership applied: [`INSTALLED_MEMBERSHIP_KEY`] stands for it.
+pub const APPLIED_MEMBERSHIP_KEY: &[u8] = b"raft:sm:membership";
+
+/// Deployment-partition key of the membership of the snapshot installed
+/// last, a member's own record: with the position that snapshot reaches, and
+/// the membership the member had applied before it, which stands until every
+/// tree has reached that position.
+pub const INSTALLED_MEMBERSHIP_KEY: &[u8] = b"raft:sm:installed_membership";
+
 /// Deployment-partition prefix of the records a group's state machine
 /// writes as it applies the group's entries: group state, which a copy of
 /// the store carries to a member it catches up, unlike a member's own

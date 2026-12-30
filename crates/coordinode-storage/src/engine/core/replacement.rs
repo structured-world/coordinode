@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use coordinode_core::group::{APPLIED_MEMBERSHIP_KEY, INSTALLED_MEMBERSHIP_KEY};
 use coordinode_core::namespace::{NamespaceRecord, NamespaceState, decode_namespace_record_key};
 use lsm_tree::fs::{Fs, FsFile, FsOpenOptions, StdFs, SyncMode, SyncTarget, WriteOrigin};
 use lsm_tree::{AbstractTree as _, AnyIngestion, AnyTree, UserKey, UserValue};
@@ -24,12 +25,17 @@ use crate::engine::coverage;
 use crate::engine::footprint::Footprints;
 use crate::engine::installation::Addressing;
 use crate::engine::partition::Partition;
+use crate::engine::revision;
 use crate::engine::scope::{NamespaceId, TreeId};
 use crate::error::{StorageError, StorageResult};
 
 /// The rows a tree is replaced with.
 #[derive(Clone, Copy)]
-pub struct RowsCopy<'a>(Source<'a>);
+pub struct RowsCopy<'a> {
+    source: Source<'a>,
+    /// See [`Self::recording_membership`].
+    membership: Option<&'a [u8]>,
+}
 
 #[derive(Clone, Copy)]
 enum Source<'a> {
@@ -44,18 +50,34 @@ impl<'a> RowsCopy<'a> {
     /// The replicated rows of each partition as `store` holds them.
     #[must_use]
     pub fn of_store(store: &'a StorageEngine) -> Self {
-        Self(Source::Store(store))
+        Self {
+            source: Source::Store(store),
+            membership: None,
+        }
+    }
+
+    /// The same rows, and `membership` as this member's
+    /// [`INSTALLED_MEMBERSHIP_KEY`], encoded by the state machine that reads
+    /// it. In the one step that replaces the deployment's records it takes
+    /// the place of what they said of the applied membership, so it is
+    /// durable with them, and never stands over the contents before.
+    #[must_use]
+    pub fn recording_membership(self, membership: Option<&'a [u8]>) -> Self {
+        Self { membership, ..self }
     }
 
     /// `rows` for whichever partition is replaced, addressed as the
     /// application addresses them, values as stored.
     pub(crate) fn of_rows(rows: &'a Rows) -> Self {
-        Self(Source::Rows(rows))
+        Self {
+            source: Source::Rows(rows),
+            membership: None,
+        }
     }
 
     /// The namespaces the copy's catalog names, with the state of each.
     fn namespace_states(self) -> StorageResult<Vec<(NamespaceId, NamespaceState)>> {
-        let rows = match self.0 {
+        let rows = match self.source {
             Source::Store(store) => {
                 let named = crate::engine::metadata::namespaces(store)?;
                 return Ok(named.into_iter().map(|(id, r)| (id, r.state)).collect());
@@ -252,7 +274,7 @@ impl StorageEngine {
         // Every generation the copy holds rows of is bound before the first
         // row is written: the catalog goes in with the rows, and sorts below
         // them. Bound generations stay bound whatever happens after.
-        if let (Source::Store(store), Some(installations)) = (copy.0, installations) {
+        if let (Source::Store(store), Some(installations)) = (copy.source, installations) {
             for generation in store.generations_with_rows(partition)? {
                 installations.bind(tree, generation, self.next_seqno())?;
             }
@@ -260,7 +282,7 @@ impl StorageEngine {
         // In the index tree each generation's rows go to this member's
         // installation of it, which stays the same while this is held.
         let mut addressing = Addressing::new(installations, tree, self.next_seqno());
-        let mut listed = match copy.0 {
+        let mut listed = match copy.source {
             Source::Rows(rows) => stored_rows(rows, &mut addressing)?,
             Source::Store(_) => Vec::new(),
         };
@@ -271,20 +293,32 @@ impl StorageEngine {
         } else {
             Default::default()
         };
+        let membership = copy
+            .membership
+            .filter(|_| partition == Partition::Deployment);
         let kept = taken.kept.iter();
         own.extend(
             kept.filter(|(key, _)| !dropped.iter().any(|gone| key == gone))
+                .filter(|(key, _)| {
+                    membership.is_none()
+                        || (key != APPLIED_MEMBERSHIP_KEY && key != INSTALLED_MEMBERSHIP_KEY)
+                })
                 .cloned(),
         );
+        if let Some(membership) = membership {
+            let key = INSTALLED_MEMBERSHIP_KEY;
+            let stored = revision::stored(partition, key, membership, self.next_seqno());
+            own.push((key.to_vec(), stored.into_owned()));
+        }
         own.extend(unopened);
         own.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let expected = match copy.0 {
+        let expected = match copy.source {
             Source::Rows(_) => listed.len(),
             Source::Store(store) => store.tree(partition)?.approximate_len(),
         };
         let mut content = Content::of(tree, &own, expected)?;
-        match copy.0 {
+        match copy.source {
             Source::Rows(_) => {
                 for (key, value) in listed.drain(..) {
                     content.write(UserKey::from(key.as_ref()), UserValue::from(value))?;
