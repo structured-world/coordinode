@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::blob::repair::repair_payloads;
-use crate::engine::rebuild::{Rebuild, RebuildRefusal};
+use crate::engine::rebuild::{Rebuild, RebuildExtent, RebuildRefusal};
 
 /// Time for one thread to reach another; past it the test fails.
 const MET_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
@@ -33,6 +33,7 @@ fn a_replaced_tree_keeps_the_uploads_not_published_yet() {
     let expected = Rebuild::Rebuilt {
         versions: 2,
         replayed: 0,
+        extent: RebuildExtent::Whole,
     };
     assert_eq!(repaired, expected, "the published and the written payload");
 
@@ -188,6 +189,134 @@ fn a_range_repair_leaves_the_uploads_outside_it() {
     };
     assert!(!staged(&uploads[0]), "the upload in the range is fenced");
     assert!(staged(&uploads[1]), "the other is out of the range");
+}
+
+/// A repair of known ranges restores the published payloads in them, both ends
+/// included, and looks at no other. Ends that are no keys of payloads tell
+/// nothing of where the loss is: everything is looked at then.
+#[test]
+fn a_range_repair_restores_what_is_in_its_ranges() {
+    let (store, dir) = open_store();
+    let engine = store.engine();
+    let mut lost: Vec<(Vec<u8>, Vec<u8>)> = (1..=4)
+        .map(|tag| {
+            put(&store, tag, &chunk(tag));
+            (key_of(&store, &chunk(tag)), chunk(tag))
+        })
+        .collect();
+    lost.sort();
+    let checkpoint = dir.path().join("checkpoint");
+    engine.create_checkpoint(&checkpoint).expect("checkpoint");
+    for (key, _) in &lost {
+        engine.delete(Partition::Blob, key).expect("lose it");
+    }
+    let restored = || -> Vec<bool> {
+        lost.iter()
+            .map(|(key, data)| {
+                let found = payload(&store, key);
+                assert!(found.is_none() || found.as_ref() == Some(data));
+                found.is_some()
+            })
+            .collect()
+    };
+
+    let between = [(lost[1].0.clone(), lost[2].0.clone())];
+    let repaired =
+        repair_payloads(engine, Some(&checkpoint), Some(&between), false).expect("repair");
+    assert!(
+        matches!(repaired, Rebuild::Rebuilt { versions: 2, .. }),
+        "{repaired:?}"
+    );
+    assert_eq!(restored(), [false, true, true, false]);
+
+    let unknown = [(b"a".to_vec(), b"z".to_vec())];
+    let repaired =
+        repair_payloads(engine, Some(&checkpoint), Some(&unknown), false).expect("repair");
+    assert!(
+        matches!(repaired, Rebuild::Rebuilt { versions: 2, .. }),
+        "{repaired:?}"
+    );
+    assert_eq!(restored(), [true; 4]);
+}
+
+/// Two payloads are known to be lost, each in a range of its own, and by the
+/// time their repair has the tree a check has found another one rotten. The
+/// tree is replaced then, so every payload counts: the published ones between
+/// the ranges and beside them, and the one an upload has not published yet. One
+/// whole nowhere refuses the replacement, and the tree stays with its debt. Bug
+/// prevented: the tree was replaced by the payloads of the two ranges alone,
+/// and taken for whole.
+#[test]
+fn a_range_repair_of_a_tree_found_damaged_since_answers_for_all_of_it() {
+    const NEWER: u8 = 6;
+    const WAITING: u8 = 7;
+    for in_checkpoint in [true, false] {
+        let (store, dir) = open_store();
+        let mut published: Vec<(Vec<u8>, u8)> = (1..=5)
+            .map(|tag| {
+                put(&store, tag, &chunk(tag));
+                (key_of(&store, &chunk(tag)), tag)
+            })
+            .collect();
+        published.sort();
+        let engine = store.engine();
+        let checkpoint = dir.path().join("checkpoint");
+        engine.create_checkpoint(&checkpoint).expect("checkpoint");
+        put(&store, NEWER, &chunk(NEWER));
+        let waiting = upload(&store, &chunk(WAITING));
+
+        let lost = [&published[1], &published[3]];
+        for (key, _) in lost {
+            engine.delete(Partition::Blob, key).expect("lose it");
+        }
+        let ranges = lost.map(|(key, _)| (key.clone(), key.clone()));
+        let rotten = if in_checkpoint { published[4].1 } else { NEWER };
+        let key = key_of(&store, &chunk(rotten));
+        engine
+            .put(Partition::Blob, &key, &chunk(9))
+            .expect("other bytes under its key");
+        let id = engine.tree_id(Partition::Blob);
+        engine.owe_rebuild(id).expect("a check found it");
+
+        let repaired =
+            repair_payloads(engine, Some(&checkpoint), Some(&ranges), false).expect("no failure");
+        let owed = engine.pending_rebuilds().expect("intents");
+        engine.persist().expect("persist");
+        drop(store);
+
+        let store = store_over(&plain_config(&dir));
+        for tag in 1..=NEWER {
+            let gone = tag == rotten || lost.iter().any(|(_, lost)| *lost == tag);
+            if in_checkpoint || !gone {
+                let key = key_of(&store, &chunk(tag));
+                assert_eq!(
+                    payload(&store, &key),
+                    Some(chunk(tag)),
+                    "blob {tag}, in the checkpoint: {in_checkpoint}: {repaired:?}"
+                );
+            }
+        }
+        publish(&store, WAITING, &waiting).expect("the upload is whole");
+        assert_eq!(read_all(&store, &owner(WAITING)), chunk(WAITING));
+        if in_checkpoint {
+            assert!(
+                matches!(
+                    repaired,
+                    Rebuild::Rebuilt {
+                        extent: RebuildExtent::Whole,
+                        ..
+                    }
+                ),
+                "{repaired:?}"
+            );
+            assert_eq!(owed, [], "made good");
+        } else {
+            assert_eq!(repaired, Rebuild::Refused(RebuildRefusal::ContentLost));
+            assert_eq!(owed, [id], "the damage stays known");
+        }
+        let after = store.engine().pending_rebuilds().expect("intents");
+        assert_eq!(after, owed, "after a reopen");
+    }
 }
 
 /// An upload whose written payload is lost before it is published. The repair

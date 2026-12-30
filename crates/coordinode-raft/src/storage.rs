@@ -2827,7 +2827,7 @@ impl CoordinodeStateMachine {
     /// records, not from a key of its own: each tree flushes on its own
     /// schedule, so the position every tree holds is the lowest of their
     /// bases, and openraft re-delivers from there; a namespace closed for
-    /// being idle does not hold it below the purge point ([`resume_after`]).
+    /// being idle does not hold it below the purge point.
     ///
     /// # Errors
     ///

@@ -27,8 +27,9 @@ type Place = (u32, u32, u64);
 
 /// Restore the exact vectors the store at `engine` lost: those in `ranges`
 /// when the loss is known to lie in them, any otherwise. `damaged` says the
-/// tree holds files that do not read, and is replaced whole; it is only added
-/// to otherwise. The nodes are those of `shard_id`.
+/// tree holds files that do not read, and is replaced whole, with every vector
+/// it must hold, as is one owed a rebuild by now; it is only added to
+/// otherwise. The nodes are those of `shard_id`.
 ///
 /// The records of the nodes and of the schema must be whole.
 ///
@@ -41,8 +42,8 @@ pub fn repair_vectors(
     ranges: Option<&[KeyRange]>,
     damaged: bool,
 ) -> StorageResult<Rebuild> {
-    let places = lost_places(ranges);
-    repair_exact_vectors(engine, damaged, |writer| {
+    repair_exact_vectors(engine, ranges, damaged, |writer| {
+        let places = lost_places(writer.ranges());
         for (index, carriers) in &indexed_properties(engine)? {
             for &(first, last) in &places {
                 if let Some(nodes) = nodes_between(first, last, *index) {
@@ -143,3 +144,6 @@ fn storage_error(err: StoreError) -> StorageError {
         other => StorageError::Serialization(other.to_string()),
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -88,10 +88,22 @@ pub enum Rebuild {
         versions: usize,
         /// Journal entries replayed into the tree at their own timestamps.
         replayed: usize,
+        /// How much of the tree was restored, which may be more than the
+        /// caller asked for.
+        extent: RebuildExtent,
     },
     /// Nothing was changed: the checkpoint and the journal cannot prove the
     /// tree's state, and an unproved state is never installed.
     Refused(RebuildRefusal),
+}
+
+/// How much of a tree a rebuild restored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebuildExtent {
+    /// All of it, wherever in it the loss was.
+    Whole,
+    /// The key ranges the loss was known to lie in, the rest left alone.
+    Ranges,
 }
 
 /// Why a rebuild was refused.
@@ -418,6 +430,25 @@ pub(crate) fn tree_history(
     Ok(match tree {
         AnyTree::Standard(t) => Box::new(t.scan_since_seqno(0)?),
         AnyTree::Blob(t) => Box::new(t.scan_since_seqno(0)?),
+    })
+}
+
+/// [`tree_history`] of the keys from `start` up to `end`, not included, and
+/// of every removal of a range of keys that reaches them, whole: tables that
+/// hold none of them are not read.
+///
+/// # Errors
+///
+/// The tree's index or a data block cannot be read.
+pub(crate) fn tree_history_in(
+    tree: &AnyTree,
+    start: &[u8],
+    end: &[u8],
+) -> StorageResult<Box<dyn Iterator<Item = ScanSinceEvent>>> {
+    let keys = start.to_vec()..end.to_vec();
+    Ok(match tree {
+        AnyTree::Standard(t) => Box::new(t.scan_since_seqno_in_range(0, keys)?),
+        AnyTree::Blob(t) => Box::new(t.scan_since_seqno_in_range(0, keys)?),
     })
 }
 

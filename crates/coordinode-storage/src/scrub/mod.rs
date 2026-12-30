@@ -182,6 +182,29 @@ impl HeldFiles {
         }
     }
 
+    /// Those a repair left `tree` with when it kept `recovered` tables: the
+    /// ones written since, by an earlier open that did not get to check them,
+    /// are not among them. For a tree that keeps its values in its tables and
+    /// has not been compacted since.
+    pub(crate) fn left_by_repair(tree: &lsm_tree::AnyTree, recovered: usize) -> Self {
+        let version = tree.current_version();
+        // A flush takes a recency above that of every table there is; a
+        // table's number may be older than the table.
+        let mut tables: Vec<_> = version
+            .iter_tables()
+            .map(|table| (table.metadata.recency, table.id()))
+            .collect();
+        tables.sort_unstable();
+        Self {
+            tables: tables
+                .into_iter()
+                .take(recovered)
+                .map(|(_, id)| id)
+                .collect(),
+            blob_files: FxHashSet::default(),
+        }
+    }
+
     /// The first damage in the files `tree` has now and did not have then:
     /// each is read whole and compared with the digest its manifest records.
     /// For a rebuild of part of a tree, which leaves the rest unread.

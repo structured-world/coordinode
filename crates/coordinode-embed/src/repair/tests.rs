@@ -1136,6 +1136,97 @@ fn database_open_refuses_a_table_rebuild_it_cannot_finish() {
     );
 }
 
+/// A store with no checkpoint whose table `Trade`, declared by a statement,
+/// holds the rows 1 to 3 on disk, beside a table `Other` with row 9.
+fn with_a_declared_table() -> TempDir {
+    let dir = TempDir::new().expect("tempdir");
+    let mut db = crate::Database::open(dir.path()).expect("create");
+    for statement in [
+        "CREATE TABLE Other (id BIGINT PRIMARY KEY, qty INT) STORAGE COLUMNAR",
+        "CREATE (:Other {id: 9, qty: 90})",
+        "CREATE TABLE Trade (id BIGINT PRIMARY KEY, qty INT) STORAGE COLUMNAR",
+        "UNWIND [1, 2, 3] AS i CREATE (:Trade {id: i, qty: i * 10})",
+    ] {
+        db.execute_cypher(statement).expect(statement);
+    }
+    db.engine().persist().expect("persist");
+    dir
+}
+
+/// The rows of `table`, by id.
+fn declared_rows(db: &mut crate::Database, table: &str) -> Vec<(i64, i64)> {
+    use coordinode_core::graph::types::Value;
+
+    let mut rows: Vec<(i64, i64)> = db
+        .execute_cypher(&format!(
+            "MATCH (t:{table}) RETURN t.id AS id, t.qty AS qty"
+        ))
+        .expect("read the table")
+        .iter()
+        .map(|row| match (row.get("id"), row.get("qty")) {
+            (Some(Value::Int(id)), Some(Value::Int(qty))) => (*id, *qty),
+            other => unreachable!("{table} holds {other:?}"),
+        })
+        .collect();
+    rows.sort_unstable();
+    rows
+}
+
+/// With no checkpoint, a damaged table a statement declared is rebuilt at the
+/// open from the journal alone, which holds it from its declaration on. The
+/// table beside it keeps its rows, and the next open owes nothing.
+#[test]
+fn database_open_rebuilds_a_declared_table_from_the_journal_alone() {
+    let dir = with_a_declared_table();
+    let trade = table_dir(dir.path(), "Trade");
+    let root = checkpoint_root(dir.path());
+    assert!(corrupt_post_checkpoint_tables(&trade.join("tables"), &root) > 0);
+    lose_manifest(&trade);
+
+    for nth in 0..2 {
+        let mut db = crate::Database::open(dir.path()).expect("open");
+        assert_eq!(
+            declared_rows(&mut db, "Trade"),
+            [(1, 10), (2, 20), (3, 30)],
+            "open {nth}"
+        );
+        assert_eq!(declared_rows(&mut db, "Other"), [(9, 90)], "open {nth}");
+        let engine = db.engine();
+        assert!(engine.lossy_table_repairs().is_empty(), "open {nth}");
+        let owed = engine.pending_table_rebuilds().expect("intents");
+        assert!(owed.is_empty(), "open {nth}: {owed:?}");
+    }
+}
+
+/// The same table owed a rebuild once the journal no longer reaches back to
+/// its declaration: what is left of the journal is not taken for all of its
+/// rows, and each open is refused with the rebuild still owed.
+#[test]
+fn database_open_refuses_a_declared_table_behind_a_purged_journal() {
+    let dir = with_a_declared_table();
+    {
+        // The close finished the segment that holds the rows.
+        let db = crate::Database::open(dir.path()).expect("open");
+        let removed = db
+            .engine()
+            .oplog_purge_expired(4_000_000_000, u64::MAX)
+            .expect("purge");
+        assert!(removed > 0, "the purge took nothing");
+    }
+    let namespace = coordinode_storage::engine::scope::STORE_NAMESPACE;
+    let intents = dir.path().join("rebuild");
+    let intent = intents.join(format!("table.{}.Trade", namespace.dir_name()));
+    std::fs::create_dir_all(&intents).expect("intent dir");
+    std::fs::write(&intent, b"").expect("intent");
+
+    for nth in 0..2 {
+        let (tree, reason) = refused_open(dir.path());
+        assert!(tree.contains("Trade"), "open {nth}: {tree}");
+        assert_eq!(reason, RebuildRefusal::BeginningLost, "open {nth}");
+        assert!(intent.exists(), "open {nth}: the rebuild is forgotten");
+    }
+}
+
 /// A lossy table repair with no checkpoint to rebuild from is reported, not
 /// absorbed: the table is listed, nothing claims a rebuild, and the next open
 /// reports the same loss.

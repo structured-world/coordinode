@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use coordinode_core::graph::types::Value;
 use coordinode_storage::error::StorageError;
 use lsm_tree::AbstractTree as _;
+use lsm_tree::fs::{Fault, FaultFs, FaultInjector, FaultOp, FaultRule, StdFs};
 
 use super::*;
 use crate::Database;
@@ -202,8 +203,16 @@ struct Lost {
 
 impl Lost {
     fn new(basis: Basis) -> Self {
+        Self::over(basis, |config| config)
+    }
+
+    /// As [`Self::new`], in a store opened with what `configure` makes of the
+    /// configuration.
+    fn over(basis: Basis, configure: impl FnOnce(StorageConfig) -> StorageConfig) -> Self {
         let dir = TempDir::new().expect("tempdir");
-        let engine = open(&dir);
+        let oracle = Arc::new(TimestampOracle::new());
+        let config = configure(durable_cfg(&dir));
+        let engine = Arc::new(StorageEngine::open_embedded(&config, oracle).expect("open"));
         let mut ts = 0;
         let mut write = |half: &str, i: u32, value: &str| {
             ts += 1;
@@ -278,8 +287,12 @@ fn repair_range(
 fn assert_only_the_range_is_repaired(basis: Basis) {
     let lost = Lost::new(basis);
     let source = lost.repair().expect("the damage beside is not looked at");
-    let journal = matches!(source, Source::Journal);
-    assert!(journal || matches!(source, Source::Checkpoint), "refused");
+    let (journal, extent) = match source {
+        Source::Journal(extent) => (true, extent),
+        Source::Checkpoint(extent) => (false, extent),
+        Source::Records(_) | Source::Neither(_) => unreachable!("neither has the range"),
+    };
+    assert_eq!(extent, RebuildExtent::Ranges);
     assert_eq!(journal, basis != Basis::ACheckpoint);
 
     let Lost {
@@ -359,6 +372,156 @@ fn a_damaged_repair_of_a_range_is_not_taken() {
     assert_eq!(lost.engine.pending_rebuilds().expect("intents"), [node]);
 }
 
+/// A full check finds the rotten table beside the range while the repair of the
+/// range has its own record of the tree on disk, and ends early, unable to
+/// read a file of another tree. The repair does not look for that damage, so
+/// it stays known, and the next open makes it good. Bug prevented: the check
+/// took the record for one of the damage it found, and the repair removed it.
+#[test]
+fn damage_a_check_finds_beside_a_range_being_repaired_stays_known() {
+    let faults = Arc::new(FaultInjector::new());
+    let lost = Lost::over(Basis::ACheckpoint, |config| {
+        config.with_fs(Arc::new(FaultFs::with_injector(StdFs, Arc::clone(&faults))))
+    });
+    let root = checkpoint_root(lost.dir.path());
+    let node = lost.engine.tree_id(Partition::Node);
+    put(
+        &lost.engine,
+        10_000,
+        PartitionId::EdgeProp,
+        b"edgeprop:T:1",
+        b"unread",
+    );
+    lost.engine.persist().expect("persist");
+
+    let (tell, told) = std::sync::mpsc::channel();
+    let engine = Arc::downgrade(&lost.engine);
+    let unread = tree_dir(lost.dir.path(), Partition::EdgeProp).join("tables");
+    let checks_in = root.clone();
+    lost.engine.set_rebuilt_hook(Some(Box::new(move || {
+        let engine = engine.upgrade().expect("the engine runs the hook");
+        let owed = engine.pending_rebuilds().expect("intents");
+        for op in [FaultOp::Open, FaultOp::Read, FaultOp::ReadAt] {
+            let refused = Fault::Error(lsm_tree::io::ErrorKind::PermissionDenied);
+            faults.arm(FaultRule::new(op, refused).on_path(unread.display().to_string()));
+        }
+        let checked = verify_and_repair(&engine, &checks_in);
+        faults.clear();
+        tell.send((owed, checked)).expect("the test waits for it");
+    })));
+    let source = lost.repair().expect("the range is whole");
+    lost.engine.set_rebuilt_hook(None);
+    let (during, checked) = told.try_recv().expect("the check ran");
+    let after = lost.engine.pending_rebuilds().expect("intents");
+    assert_eq!(during, [node], "the repair's own record");
+    assert_eq!(after, [node], "what the check found: {checked:?}");
+    assert!(matches!(checked, Err(StorageError::Io(_))), "{checked:?}");
+    assert!(matches!(source, Source::Checkpoint(RebuildExtent::Ranges)));
+
+    let Lost {
+        dir,
+        engine,
+        acknowledged,
+        ..
+    } = lost;
+    assert_eq!(records(&engine), acknowledged, "the range is repaired");
+    drop(engine);
+    let engine = open(&dir);
+    let report = repair_owed_on_open(&engine, &root).expect("repair");
+    assert!(report.is_clean(), "{report:?}");
+    assert_eq!(report.repaired, [node], "{report:?}");
+    assert!(report.scoped.is_empty(), "{report:?}");
+    assert!(engine.pending_rebuilds().expect("intents").is_empty());
+    assert_eq!(records(&engine), acknowledged, "the range");
+    for i in 0..ROWS {
+        let key = format!("a:{i:08}");
+        let read = engine.get(Partition::Node, key.as_bytes()).expect("read");
+        assert_eq!(read.as_deref(), Some(padded("healthy").as_bytes()), "{key}");
+    }
+}
+
+/// The vectors of two nodes are known to be lost, each in a range of its own,
+/// and by the time their repair has the tree a check has found damage in it.
+/// The tree is replaced then, by the vectors of every node. Bug prevented: by
+/// those of the two ranges alone.
+#[test]
+fn a_range_repair_of_vectors_found_damaged_since_gives_every_vector() {
+    use coordinode_core::graph::types::VectorMetric;
+    use coordinode_query::index::{VectorIndexConfig, vector_repair::repair_vectors};
+    use coordinode_storage::engine::vector_keys::encode_f32_value;
+
+    let part = Partition::VectorF32;
+    let stored = |engine: &StorageEngine| -> BTreeMap<Vec<u8>, Vec<u8>> {
+        engine
+            .prefix_scan(part, b"")
+            .expect("scan")
+            .map(|guard| {
+                let (key, value) = guard.into_owned().expect("row");
+                (key, value.to_vec())
+            })
+            .collect()
+    };
+    let dir = TempDir::new().expect("tempdir");
+    let before = {
+        let mut db = Database::open_with_config(durable_cfg(&dir)).expect("open");
+        let vectors = (1..=5_u8).map(|key| vec![f32::from(key), 0.5, -1.25]);
+        for vector in vectors.clone() {
+            db.execute_cypher_with_params(
+                "CREATE (:Item {embedding: $vector})",
+                std::collections::HashMap::from([("vector".to_owned(), Value::Vector(vector))]),
+            )
+            .expect("create");
+        }
+        // Returns once every stored vector is in the tree.
+        db.create_vector_index(
+            "item_embedding",
+            "Item",
+            "embedding",
+            VectorIndexConfig {
+                dimensions: 3,
+                metric: VectorMetric::L2,
+                ..VectorIndexConfig::default()
+            },
+        )
+        .expect("create index");
+        let engine = db.engine_shared();
+        let before = stored(&engine);
+        let held: BTreeSet<Vec<u8>> = before.values().cloned().collect();
+        let written: BTreeSet<Vec<u8>> = vectors
+            .map(|vector| encode_f32_value(&vector).to_vec())
+            .collect();
+        assert_eq!(held, written, "the coordinates of every node");
+
+        let keys: Vec<&Vec<u8>> = before.keys().collect();
+        let lost = [keys[1], keys[3]];
+        for key in lost {
+            engine.delete(part, key).expect("lose it");
+        }
+        let ranges = lost.map(|key| (key.clone(), key.clone()));
+        engine
+            .owe_rebuild(engine.tree_id(part))
+            .expect("a check found it");
+        let repaired =
+            repair_vectors(&engine, NODE_SHARD, Some(&ranges), false).expect("no failure");
+        assert_eq!(stored(&engine), before, "{repaired:?}");
+        assert!(
+            matches!(
+                repaired,
+                Rebuild::Rebuilt {
+                    extent: RebuildExtent::Whole,
+                    ..
+                }
+            ),
+            "{repaired:?}"
+        );
+        assert!(engine.pending_rebuilds().expect("intents").is_empty());
+        before
+    };
+    // Without the database, which writes the coordinates again as it opens
+    // its index.
+    assert_eq!(stored(&open(&dir)), before, "after a reopen");
+}
+
 /// Every item with its value and the version a caller conditions a write on.
 fn items(db: &mut Database) -> Vec<(Value, Value, Value)> {
     db.execute_cypher(
@@ -402,7 +565,7 @@ fn assert_record_versions_survive(basis: Basis) {
         let source =
             repair_range(&engine, dir.path(), b"node:", b"node:\xff").expect("the source is whole");
         assert_eq!(
-            matches!(source, Source::Checkpoint),
+            matches!(source, Source::Checkpoint(_)),
             basis == Basis::ACheckpoint
         );
         assert!(!matches!(source, Source::Neither(_)), "refused");

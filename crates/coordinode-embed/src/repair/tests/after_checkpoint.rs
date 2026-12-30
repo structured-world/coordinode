@@ -479,6 +479,41 @@ fn a_range_repair_keeps_the_blobs_published_since_the_checkpoint() {
     assert_repair_keeps_every_value(&blobs(Lost::Checkpointed, found).0, found);
 }
 
+/// The open names the range a loss of blobs lies in, and while the pass repairs
+/// another tree first, a check finds the blobs' tree damaged as well. It is
+/// replaced then, by every payload, and the report says so. Bug prevented: it
+/// was replaced by the payloads of the range, and reported as repaired in the
+/// range alone.
+#[test]
+fn a_range_repair_of_blobs_found_damaged_meanwhile_is_of_the_whole_tree() {
+    let (damaged, _) = blobs(Lost::Checkpointed, Found::ByTheOpen);
+    let root = checkpoint_root(damaged.dir.path());
+    let engine = open(&damaged.dir);
+    let (first, id) = (
+        engine.tree_id(Partition::EdgeProp),
+        engine.tree_id(damaged.part),
+    );
+    engine.owe_rebuild(first).expect("a tree repaired first");
+    let mut check = Some(Arc::downgrade(&engine));
+    engine.set_rebuilt_hook(Some(Box::new(move || {
+        if let Some(engine) = check.take() {
+            let engine = engine.upgrade().expect("the engine runs the hook");
+            engine.owe_rebuild(id).expect("the check found it");
+        }
+    })));
+    let report = repair_owed_on_open(&engine, &root).expect("repair");
+    engine.set_rebuilt_hook(None);
+
+    let differing = differing(&engine, &damaged);
+    assert!(differing.is_empty(), "{differing:#?}\n{report:?}");
+    assert_eq!(report.repaired, [first, id], "{report:?}");
+    assert!(report.scoped.is_empty(), "{report:?}");
+    assert!(report.is_clean(), "{report:?}");
+    drop(engine);
+    let unread = unread_blobs(&open(&damaged.dir));
+    assert!(unread.is_empty(), "after a reopen: {unread:?}");
+}
+
 /// As above with the whole tree rebuilt.
 #[test]
 fn a_full_repair_keeps_the_blobs_published_since_the_checkpoint() {

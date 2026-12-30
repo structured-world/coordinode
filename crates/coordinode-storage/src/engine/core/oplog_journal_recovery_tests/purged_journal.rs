@@ -295,6 +295,77 @@ fn a_namespace_closed_over_a_journal_purge_reopens() {
     }
 }
 
+/// Damage each table of the tree in `dir` at the first byte of its data, and
+/// lose the tree's manifest: the next open of the tree repairs it and loses
+/// what the tables held.
+fn damage_tree(dir: &Path) {
+    let mut damaged = 0;
+    for entry in std::fs::read_dir(dir.join("tables")).expect("list the tables") {
+        let path = entry.expect("entry").path();
+        let mut bytes = std::fs::read(&path).expect("read a table");
+        // Files made ahead of their tables are empty.
+        if bytes.is_empty() {
+            continue;
+        }
+        let archive = lsm_tree::sfa::Reader::from_reader(&mut std::io::Cursor::new(&bytes))
+            .expect("read the table layout");
+        let data = archive.toc().section(b"data").expect("data section");
+        bytes[usize::try_from(data.pos()).expect("data position")] ^= 0xFF;
+        std::fs::write(&path, &bytes).expect("write the damage");
+        damaged += 1;
+    }
+    assert!(damaged > 0, "no table in {}", dir.display());
+    crate::engine::core::deployment_bootstrap_tests::lose_manifest(dir);
+}
+
+/// A namespace whose tree was damaged while it was closed for being idle is
+/// not served what is left of it: every use of it in the same run is refused
+/// as owed a rebuild, the namespace beside it goes on, and the next open of
+/// the store still has the loss to restore. Bug prevented: the namespace
+/// opened without its rows, read as if they were never written.
+#[test]
+fn a_namespace_damaged_while_closed_is_refused_in_the_same_run() {
+    let rig = PowerRig::new();
+    let config = config_of(&rig);
+    let store = Store::open(&config, "open");
+    let (busy, idle) = (store.create("busy"), store.create("idle"));
+    store.write(busy, &["a"]);
+    store.write(idle, &["a"]);
+    store.close(idle);
+    damage_tree(&tree_dir(&config, idle, Partition::Node));
+
+    for attempt in 0..2 {
+        let read = store
+            .deployment
+            .engine(idle)
+            .and_then(|engine| engine.get(Partition::Node, b"a"));
+        assert!(
+            matches!(&read, Err(StorageError::RebuildOwed { .. })),
+            "read {attempt}: {read:?}"
+        );
+        let written = store.try_write(idle, "b");
+        assert!(
+            matches!(&written, Err(StorageError::RebuildOwed { .. })),
+            "write {attempt}: {written:?}"
+        );
+        assert!(!store.deployment.namespace_is_open(idle), "{attempt}");
+    }
+    store.write(busy, &["b"]);
+    store.assert_holds(busy, &["a", "b"], "beside it");
+    rig.kill(store.deployment);
+
+    let store = Store::open(&config, "reopen");
+    let owed: Vec<TreeId> = store
+        .deployment
+        .owed_open_repairs()
+        .iter()
+        .map(|repair| repair.tree)
+        .collect();
+    assert_eq!(owed, [TreeId::namespace(idle, Partition::Node)]);
+    store.assert_holds(busy, &["a", "b"], "reopen");
+    rig.cut(store.deployment);
+}
+
 /// The columnar rows of a namespace closed for being idle are there after a
 /// purge of their entries, and none is replayed twice.
 #[cfg(feature = "columnar")]
@@ -836,6 +907,119 @@ fn the_files_of_a_dropped_table_do_not_pass_for_the_one_made_again() {
             let store = Store::open(&config, &case);
             assert_eq!(rows(&store, "t"), [row("new")], "{case}");
             assert_eq!(rows(&store, "quiet"), [row("quiet")], "{case}");
+            rig.cut(store.deployment);
+        }
+    }
+}
+
+/// A columnar table that was repaired with nothing lost, and whose report was
+/// not taken note of yet, is judged by the entries it holds like any other:
+/// the table itself opens with every row, an older copy in its place, short
+/// of a row the purge took from the journal, is refused by every open, with
+/// the report still there. Were the repair taken for a loss a rebuild makes
+/// good, the store would open without the row.
+#[cfg(feature = "columnar")]
+#[test]
+fn an_older_table_repaired_without_a_loss_is_refused() {
+    use crate::engine::routing::PartitionRouting;
+    use crate::engine::scope::Scope;
+
+    let lost_nothing = |report: &lsm_tree::RepairReport, case: &str| {
+        assert!(
+            matches!(
+                report.wal_replay_scope(),
+                lsm_tree::WalReplayScope::TailOnly
+            ),
+            "{case}: {report:?}"
+        );
+    };
+    for purge in PURGES {
+        for put_back in [true, false] {
+            let case = format!("{purge:?}, put back {put_back}");
+            let rig = PowerRig::new();
+            let mut config = config_of(&rig);
+            config.compaction_workers = 0;
+            let store = Store::open(&config, &case);
+            let (busy, idle) = (store.create("busy"), store.create("idle"));
+            let table = config.endpoints[0]
+                .path
+                .join(Scope::Namespace(idle).dir())
+                .join(crate::columnar::TABLES_DIR)
+                .join("t");
+            let row = |key: &str| (key.as_bytes().to_vec(), format!("row {key}").into_bytes());
+            let insert = |store: &Store, key: &str| {
+                let engine = store.deployment.engine(idle).expect("bind");
+                let (key, value) = row(key);
+                engine
+                    .columnar_insert("t", key, value, store.oracle.next().as_raw())
+                    .expect("insert");
+            };
+            insert(&store, "old");
+            store.deployment.persist().expect("persist");
+            let kept = tempfile::tempdir().expect("dir");
+            copy_dir(&table, kept.path());
+            insert(&store, "new");
+            store.close(idle);
+            store.purge_all_so_far(purge, busy, "after");
+            rig.cut(store.deployment);
+
+            if put_back {
+                lose(&config, &table);
+                copy_dir(kept.path(), &table);
+            }
+            // The stopped table, with the settings the store opens it with.
+            let stopped = || {
+                let routing = PartitionRouting::default_for_endpoints(&config.endpoints);
+                let codecs = config
+                    .namespace_compression_policy(
+                        Partition::Node,
+                        &coordinode_core::namespace::NamespaceStorage::default(),
+                    )
+                    .expect("codecs");
+                let seqno = lsm_tree::SharedSequenceNumberGenerator::from(
+                    lsm_tree::SequenceNumberCounter::default(),
+                );
+                config
+                    .to_table_tree_config(idle, "t", seqno, Some(&routing))
+                    .data_block_compression_policy(codecs)
+            };
+            let repaired = stopped().repair().expect("repair the table");
+            lost_nothing(&repaired, &case);
+            let before = recovery_files(&config);
+            if put_back {
+                for open in 0..2 {
+                    let refused = Store::try_open(&config).err();
+                    assert!(
+                        matches!(
+                            &refused,
+                            Some(StorageError::CoverageUnprovable { tree, .. })
+                                if tree.starts_with("t columnar table of ")
+                        ),
+                        "{case}, open {open}: {refused:?}"
+                    );
+                    assert!(recovery_files(&config) == before, "{case}: changed");
+                }
+                let (_, owed) = stopped()
+                    .open_or_repair(lsm_tree::RepairPolicy::default())
+                    .expect("open the table");
+                let owed = owed.unwrap_or_else(|| panic!("{case}: the report is gone"));
+                assert_eq!(owed.id, repaired.id, "{case}");
+                continue;
+            }
+            let store = Store::open(&config, &case);
+            let rows = {
+                let engine = store.deployment.engine(idle).expect("bind");
+                engine.columnar_scan("t", u64::MAX).expect("scan")
+            };
+            assert_eq!(rows, [row("new"), row("old")], "{case}");
+            assert!(
+                store
+                    .deployment
+                    .pending_table_rebuilds()
+                    .expect("intents")
+                    .is_empty(),
+                "{case}: a rebuild is owed"
+            );
             rig.cut(store.deployment);
         }
     }

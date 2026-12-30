@@ -17,8 +17,8 @@ use lsm_tree::{AbstractTree as _, AnyIngestion, AnyTree, UserKey, UserValue};
 
 use super::raft_coverage::node_local_prefixes;
 use super::{
-    PartitionRepair, REBUILD_INTENT_DIR, RebuildTarget, Rows, STAGED_INTENT_PREFIX, StorageEngine,
-    encode_kept_rows, read_rebuild_intents,
+    Deployment, PartitionRepair, REBUILD_INTENT_DIR, RebuildTarget, Rows, STAGED_INTENT_PREFIX,
+    StorageEngine, encode_kept_rows, read_rebuild_intents,
 };
 use crate::engine::coverage;
 use crate::engine::footprint::Footprints;
@@ -90,6 +90,14 @@ pub(super) struct Replacement<'e> {
     bound: Option<Vec<u8>>,
     /// Whether the tree was owed a rebuild before this replacement.
     owed_before: bool,
+}
+
+impl Deployment {
+    /// Remove the rebuild intents of `trees`, whoever wrote them.
+    pub(super) fn remove_tree_intents(&self, trees: &[TreeId]) -> StorageResult<()> {
+        let targets: Vec<_> = trees.iter().map(|id| RebuildTarget::Tree(*id)).collect();
+        remove_intents(&StdFs, &self.data_dir, &targets, &self.footprints)
+    }
 }
 
 impl StorageEngine {
@@ -166,18 +174,13 @@ impl StorageEngine {
             .collect();
         // An intent left behind asks for a rebuild the tree does not need,
         // which loses nothing: the repair stays with it.
-        if let Err(e) = self.remove_tree_intents(&untouched) {
+        if let Err(e) = self.withdraw_own_intents(&untouched) {
             tracing::warn!(error = %e, "rebuild intents of unchanged trees stay");
             return;
         }
         for id in untouched {
             self.leave_repair(id);
         }
-    }
-
-    fn remove_tree_intents(&self, trees: &[TreeId]) -> StorageResult<()> {
-        let targets: Vec<_> = trees.iter().map(|id| RebuildTarget::Tree(*id)).collect();
-        remove_intents(&StdFs, &self.data_dir, &targets, &self.footprints)
     }
 
     /// This member's own records in `partition`, as stored, revisions
@@ -334,7 +337,7 @@ impl StorageEngine {
             }
             established.push(id);
         }
-        let removed = self.remove_tree_intents(&established);
+        let removed = self.discharge_whole(&established);
         if removed.is_ok() {
             for id in established {
                 self.end_rebuild(id);

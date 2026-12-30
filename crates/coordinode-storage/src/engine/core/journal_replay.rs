@@ -22,7 +22,7 @@ use lsm_tree::AnyTree;
 
 use coordinode_core::namespace::NamespaceState;
 
-use super::deployment_bootstrap::{RebuildInputs, Settled, StagedRebuild};
+use super::deployment_bootstrap::{ProvedRebuild, RebuildInputs, Settled, StagedRebuild};
 use super::namespace_open::{self, TreeOpener};
 use super::{
     OpenRepair, RebuildTarget, group_history_evidence, read_rebuild_intents, write_rebuild_intent,
@@ -254,7 +254,15 @@ impl<'a> JournalReplay<'a> {
         let damaged = self.read_coverage(settled.owed.is_some())?;
         let rebuild = settled
             .rebuild
-            .map(|rebuild| rebuild.stage(self.config, self.footprints, self.opener.repair_policy))
+            .map(|rebuild| {
+                rebuild.stage(
+                    self.config,
+                    self.footprints,
+                    self.opener.repair_policy,
+                    &self.opener.maintenance,
+                    found.entries(),
+                )
+            })
             .transpose()?;
         // One past the last entry applied, as the journal and every other
         // tree say. An index a tree records as covered, or that a segment
@@ -275,7 +283,11 @@ impl<'a> JournalReplay<'a> {
         }
         // The rebuilds owed are on disk before the journal is repaired and
         // before a tree is cleared.
-        if let Some(owed) = settled.owed {
+        if let Some(owed) = settled.owed
+            && rebuild
+                .as_ref()
+                .is_none_or(ProvedRebuild::replaces_the_tree)
+        {
             owed.write(self.config.data_dir(), self.footprints)?;
         }
         for id in damaged {
@@ -300,6 +312,7 @@ impl<'a> JournalReplay<'a> {
                 seqno: &self.opener.seqno,
                 footprints: self.footprints,
                 entries: &entries,
+                maintenance: &self.opener.maintenance,
             })?;
         }
         if !replayed {

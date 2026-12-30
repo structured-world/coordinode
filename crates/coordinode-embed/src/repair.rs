@@ -34,7 +34,7 @@ use coordinode_storage::blob::repair::repair_payloads;
 use coordinode_storage::engine::core::{KeyRange, StorageEngine};
 use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::rebuild::{
-    CHECKPOINT_PREFIX, Rebuild, RebuildRefusal, RetainedJournal,
+    CHECKPOINT_PREFIX, Rebuild, RebuildExtent, RebuildRefusal, RetainedJournal,
 };
 pub use coordinode_storage::engine::rebuild::{checkpoint_root, latest_checkpoint};
 use coordinode_storage::engine::scope::{NamespaceId, Scope, TreeId};
@@ -115,8 +115,9 @@ pub struct RepairReport {
     /// The subset of [`repaired`](Self::repaired) restored range-scoped:
     /// only the key ranges the open-time salvage dropped were cleared and
     /// rebuilt, leaving every other SST untouched. Trees repaired by a full
-    /// rebuild (scrub-detected corruption, or an unscopable loss) are listed
-    /// in `repaired` only.
+    /// rebuild (scrub-detected corruption, one found by the time the ranges
+    /// were to be rebuilt included, or an unscopable loss) are listed in
+    /// `repaired` only.
     pub scoped: Vec<TreeId>,
     /// The checkpoint tried first as the rebuild base, if repair ran and
     /// there was one.
@@ -212,7 +213,6 @@ pub fn verify_and_repair(
     // not changed since is not verified again.
     let verified = |id: TreeId| engine.verified_at_open(id.part);
     let scrub = scrub_all_except(engine, &ScrubConfig::default(), verified)?;
-    let pending = engine.pending_rebuilds()?;
     let mut found: Vec<TreeId> = scrub
         .errors
         .iter()
@@ -223,8 +223,10 @@ pub fn verify_and_repair(
     found.dedup();
     // Before the first rebuild: the next open, which reads no tree in full,
     // would take up as whole each one the repair is refused, fails or is cut
-    // short of. A rebuild that is done removes its tree's record.
-    for id in found.iter().filter(|id| !pending.contains(id)) {
+    // short of. A rebuild that is done removes its tree's record. One that
+    // stands already may be of a repair of some ranges, which removes it at
+    // its end unless it is told of this damage beside them.
+    for id in &found {
         engine.owe_rebuild(*id)?;
     }
     // A file that could not be read is neither whole nor damaged: its tree is
@@ -253,9 +255,8 @@ pub(crate) static FULL_CHECKS: std::sync::atomic::AtomicU64 = std::sync::atomic:
 /// for.
 ///
 /// What is owed and cannot be rebuilt from any source [`verify_and_repair`]
-/// names is reported as refused,
-/// with `clean_after = false`; the open then refuses the store
-/// ([`RepairReport::unrecoverable`]).
+/// names is reported as refused, with `clean_after = false`; the open then
+/// refuses the store.
 ///
 /// # Errors
 ///
@@ -300,15 +301,15 @@ struct TreeJob {
     damaged: bool,
 }
 
-/// What gave a rebuild its data.
+/// What gave a rebuild its data, and how much of the tree it restored.
 enum Source {
     /// The latest checkpoint, carried forward by the journal.
-    Checkpoint,
+    Checkpoint(RebuildExtent),
     /// The journal alone, which holds the whole history.
-    Journal,
+    Journal(RebuildExtent),
     /// The store's records of what the tree holds, which is written past the
     /// journal: each value from wherever a whole copy of it is left.
-    Records,
+    Records(RebuildExtent),
     /// Nothing at hand proves the state, and the tree is as it was: what
     /// refused it, the checkpoint where there is one.
     Neither(RebuildRefusal),
@@ -376,7 +377,7 @@ impl Sources {
                 repair_vectors(&own, NODE_SHARD, ranges, job.damaged)?
             };
             return Ok(match rebuilt {
-                Rebuild::Rebuilt { .. } => Source::Records,
+                Rebuild::Rebuilt { extent, .. } => Source::Records(extent),
                 Rebuild::Refused(reason) => Source::Neither(reason),
             });
         }
@@ -389,7 +390,7 @@ impl Sources {
                 None => own.repair_partition_from_checkpoint(dir, since, id.part)?,
             };
             match rebuilt {
-                Rebuild::Rebuilt { .. } => return Ok(Source::Checkpoint),
+                Rebuild::Rebuilt { extent, .. } => return Ok(Source::Checkpoint(extent)),
                 Rebuild::Refused(reason) => refused = Some(reason),
             }
         }
@@ -403,7 +404,7 @@ impl Sources {
             None => own.repair_partition_from_journal(journal, id.part)?,
         };
         Ok(match rebuilt {
-            Rebuild::Rebuilt { .. } => Source::Journal,
+            Rebuild::Rebuilt { extent, .. } => Source::Journal(extent),
             Rebuild::Refused(reason) => Source::Neither(refused.unwrap_or(reason)),
         })
     }
@@ -418,7 +419,7 @@ impl Sources {
             let name = coordinode_storage::columnar::table_of_tree(table);
             let catalog_keys = [encode_label_current_revision_key(name)];
             match own.repair_table_from_checkpoint(dir, since, table, &catalog_keys)? {
-                Rebuild::Rebuilt { .. } => return Ok(Source::Checkpoint),
+                Rebuild::Rebuilt { extent, .. } => return Ok(Source::Checkpoint(extent)),
                 Rebuild::Refused(reason) => refused = Some(reason),
             }
         }
@@ -428,7 +429,7 @@ impl Sources {
             ));
         };
         Ok(match own.repair_table_from_journal(journal, table)? {
-            Rebuild::Rebuilt { .. } => Source::Journal,
+            Rebuild::Rebuilt { extent, .. } => Source::Journal(extent),
             Rebuild::Refused(reason) => Source::Neither(refused.unwrap_or(reason)),
         })
     }
@@ -513,9 +514,9 @@ fn repair(
     let mut refused_trees = Vec::new();
     for job in &jobs {
         match sources.rebuild_tree(engine, job, &refused_trees)? {
-            Source::Checkpoint | Source::Journal | Source::Records => {
+            Source::Checkpoint(extent) | Source::Journal(extent) | Source::Records(extent) => {
                 repaired.push(job.tree);
-                if job.ranges.is_some() {
+                if extent == RebuildExtent::Ranges {
                     scoped.push(job.tree);
                 }
             }
@@ -540,7 +541,7 @@ fn repair(
             continue;
         }
         match sources.rebuild_table(&own, id)? {
-            Source::Checkpoint | Source::Journal | Source::Records => {
+            Source::Checkpoint(_) | Source::Journal(_) | Source::Records(_) => {
                 repaired_tables.push(table.clone());
             }
             Source::Neither(reason) => {
@@ -555,14 +556,18 @@ fn repair(
         }
     }
 
-    // Each rebuild read its result back before it was done, and nothing else
-    // changed since the pass looked.
+    // Each rebuild read its result back before it was done. What another pass
+    // found damaged meanwhile, beside a range repaired here, is still owed.
+    let mut owed = false;
+    for id in engine.pending_rebuilds()? {
+        owed |= engine.serves_tree(id)?;
+    }
     Ok(RepairReport {
         corrupt_trees: corrupt,
         repaired,
         corrupt_tables,
         repaired_tables,
-        clean_after: refused_trees.is_empty() && refused_tables.is_empty(),
+        clean_after: !owed && refused_trees.is_empty() && refused_tables.is_empty(),
         refused_trees,
         refused_tables,
         scoped,

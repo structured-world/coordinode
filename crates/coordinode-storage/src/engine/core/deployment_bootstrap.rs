@@ -12,7 +12,9 @@
 //! trees say which of its entries they hold, the latest checkpoint and the
 //! journal prove the rebuilt tree, and the open is refused where they do not.
 //! Up to there nothing of the store is written. The rebuild is recorded as
-//! owed next, and the tree is rebuilt before the journal is replayed.
+//! owed next, and the tree is rebuilt before the journal is replayed. Where
+//! all that is wrong is a loss at known keys, only those are restored
+//! ([`super::lost_records`]), and the salvage's own report is what owes it.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -23,9 +25,10 @@ use coordinode_core::namespace::{NamespaceId, NamespaceRecord, NamespaceState};
 use lsm_tree::fs::Fs;
 use lsm_tree::{AbstractTree as _, AnyTree, Guard as _, ScanSinceEvent};
 
+use super::lost_records::{self, LostRecords};
 use super::namespace_open::catalog_at;
 use super::{
-    OpenRepair, RebuildIntents, RebuildTarget, Rows, encode_kept_rows, keeps_no_rows,
+    KeyRange, OpenRepair, RebuildIntents, RebuildTarget, Rows, encode_kept_rows, keeps_no_rows,
     read_kept_rows, read_rebuild_intents, remove_rebuild_intent, sealed_replay_floor,
     write_rebuild_intent_with,
 };
@@ -41,6 +44,7 @@ use crate::engine::rebuild::{
 use crate::engine::scope::TreeId;
 use crate::error::{StorageError, StorageResult};
 use crate::oplog::entry::{OplogEntry, OplogOp};
+use crate::scrub::HeldFiles;
 
 /// Where, under the data directory, the open stages its copy of a
 /// checkpoint's deployment tree: the checkpoint itself is copied, never
@@ -54,7 +58,7 @@ const RECORDS_TREE: TreeId = TreeId::system(Partition::Deployment);
 /// deployment tree: its routes and records (`meta:`) and its consensus state
 /// machine's (`raft:`). The group's records (`group:`) are rebuilt as the
 /// rest of the tree is.
-const MEMBER_RANGES: [(&[u8], &[u8]); 2] = [(b"meta:", b"meta;"), (b"raft:", b"raft;")];
+pub(super) const MEMBER_RANGES: [(&[u8], &[u8]); 2] = [(b"meta:", b"meta;"), (b"raft:", b"raft;")];
 
 /// The closure ledger's records, the head and the breakpoints, as a range:
 /// read at the open as well, on a store whose log is a group's.
@@ -64,6 +68,12 @@ pub(super) const CLOSURE_RANGE: (&[u8], &[u8]) = (b"\x00cl", b"\x00cm");
 /// clear.
 #[cfg(any(test, feature = "test-faults"))]
 pub static CUT_AFTER_CLEAR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A restoration of the lost records at the open fails once they are on disk,
+/// before it is said to be met.
+#[cfg(any(test, feature = "test-faults"))]
+pub static CUT_BEFORE_DISCHARGE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// A step a test runs once, right before the open checks every block of the
@@ -157,33 +167,19 @@ impl Bootstrap<'_> {
         let verifies = self.journaled && (!intents.trees.is_empty() || !intents.tables.is_empty());
         let mut verified = None;
         let mut corrupt = known_damaged;
-        if verifies && !pending && !known_damaged && lossy.is_none() {
+        // What a salvage lost at known keys is restored by itself, which
+        // leaves the rest of the tree as it is: checked here all the same.
+        let stays = lossy.is_none_or(|repair| {
+            checkpoint.is_some() && repair.report.unknowable_losses.is_empty()
+        });
+        if verifies && !pending && !known_damaged && stays {
             #[cfg(test)]
             if let Some(hook) = BEFORE_RECORDS_CHECK.lock().take() {
                 hook();
             }
-            let report = self.records.verify_checksum_with(
-                &lsm_tree::verify::VerifyOptions::default()
-                    .rate_limiter(Arc::clone(self.maintenance)),
-            );
-            // A file the system would not read now may be whole: replacing the
-            // tree over it would answer a passing refusal with a rebuild. The
-            // open fails with nothing changed, and the next one looks again.
-            if let Some(unread) = report
-                .errors
-                .iter()
-                .find(|error| !crate::scrub::is_corruption(error))
-            {
-                return Err(StorageError::Io(format!(
-                    "the deployment's records could not be checked in full: {unread}"
-                )));
-            }
-            if report.errors.is_empty() {
+            if reads_whole(self.records, self.maintenance)? {
                 verified = Some(self.records.current_version().id());
             } else {
-                for error in &report.errors {
-                    tracing::error!(%error, "the deployment's records hold a corrupt block");
-                }
                 corrupt = true;
             }
         }
@@ -217,12 +213,24 @@ impl Bootstrap<'_> {
         } else {
             None
         };
+        // Lost at known keys, and nothing else wrong with the tree.
+        let lost = lossy
+            .filter(|_| !(pending || corrupt || coverage_damaged))
+            .map(|repair| {
+                let lost = repair.report.lost_coverage.iter();
+                lost.map(|(_, min, max, _)| (min.to_vec(), max.to_vec()))
+                    .collect()
+            });
         // With no checkpoint, nothing here rebuilds the tree: what it lost
         // stays owed to the repair that follows the open, and the records the
         // open reads from it are the ones proved above.
         Ok(Settled {
             verified: None,
-            rebuild: checkpoint.map(|checkpoint| DeploymentRebuild { checkpoint, kept }),
+            rebuild: checkpoint.map(|checkpoint| DeploymentRebuild {
+                checkpoint,
+                kept,
+                lost,
+            }),
             owed,
             whole: false,
         })
@@ -291,47 +299,135 @@ impl Bootstrap<'_> {
     }
 }
 
+/// Whether every block of `records`, the deployment's or a checkpoint's copy
+/// of them, matches its checksum.
+///
+/// # Errors
+///
+/// [`StorageError::Io`] when a file could not be read. It may be whole:
+/// replacing a tree over it would answer a passing refusal with a rebuild, so
+/// the open fails with nothing changed, and the next one looks again.
+fn reads_whole(
+    records: &AnyTree,
+    maintenance: &Arc<lsm_tree::rate_limiter::RateLimiter>,
+) -> StorageResult<bool> {
+    let report = records.verify_checksum_with(
+        &lsm_tree::verify::VerifyOptions::default().rate_limiter(Arc::clone(maintenance)),
+    );
+    if let Some(unread) = report
+        .errors
+        .iter()
+        .find(|error| !crate::scrub::is_corruption(error))
+    {
+        return Err(StorageError::Io(format!(
+            "the deployment's records could not be checked in full: {unread}"
+        )));
+    }
+    for error in &report.errors {
+        tracing::error!(%error, "the deployment's records hold a corrupt block");
+    }
+    Ok(report.errors.is_empty())
+}
+
+/// The outcome of a read of the checkpoint's records alone: damage it met is
+/// the checkpoint's, which refuses the rebuild. Any other failure, one of the
+/// system's included, stays as it is.
+pub(super) fn of_checkpoint<T>(read: StorageResult<T>) -> StorageResult<T> {
+    read.map_err(|e| {
+        if e.is_data_damage() {
+            tracing::error!(error = %e, "the checkpoint's copy of the deployment's records is damaged");
+            StorageError::DeploymentRecoveryRefused(RebuildRefusal::CheckpointDamaged)
+        } else {
+            e
+        }
+    })
+}
+
 /// A rebuild of the deployment tree from the latest checkpoint and the
 /// journal, owed by the open: proved once the journal is read, before the
 /// open changes anything.
 pub(super) struct DeploymentRebuild {
     checkpoint: PathBuf,
     kept: Rows,
+    /// The key ranges a salvage lost, when they are all that is wrong with
+    /// the tree: they are restored, and the rest stays as it is.
+    lost: Option<Vec<KeyRange>>,
 }
 
 impl DeploymentRebuild {
-    /// Open a copy of the checkpoint's tree and read what it proves of the
-    /// journal's purged beginning. The copy is removed when what is returned,
-    /// or the rebuild proved from it, drops.
+    /// Open the checkpoint's tree and read what it proves of the journal's
+    /// purged beginning, `entries` being all the journal holds: where it lies
+    /// when only known ranges were lost, else a copy, removed when what is
+    /// returned, or the rebuild proved from it, drops.
     ///
     /// # Errors
     ///
-    /// [`StorageError::DeploymentRecoveryRefused`] when the checkpoint's copy
-    /// is damaged or is another deployment's. Otherwise a read or write
-    /// failure of the copy.
+    /// [`StorageError::DeploymentRecoveryRefused`] when the checkpoint's tree
+    /// is damaged or is another deployment's. Otherwise a read failure, or a
+    /// write failure of the copy.
     pub(super) fn stage(
-        self,
+        mut self,
         config: &StorageConfig,
         footprints: &Footprints,
         repair_policy: lsm_tree::RepairPolicy,
+        maintenance: &Arc<lsm_tree::rate_limiter::RateLimiter>,
+        entries: &[OplogEntry],
     ) -> StorageResult<StagedRebuild> {
-        let copy = StagedCopy::open(config, footprints, repair_policy, &self.checkpoint)?;
-        let held = TreeCoverage::read(copy.records(), Domain::Journal)?;
-        if let Some(refusal) = self.other_deployment(copy.records())? {
+        let in_place = match self.lost.take() {
+            Some(ranges) => self.source_of(ranges, config, repair_policy, entries)?,
+            None => None,
+        };
+        let (source, held) = match in_place {
+            Some(in_place) => in_place,
+            None => {
+                let copy = StagedCopy::open(config, footprints, repair_policy, &self.checkpoint)?;
+                // All of it is read here, before the tree it replaces is
+                // cleared: damage met later would leave neither.
+                if !reads_whole(copy.records(), maintenance)? {
+                    return Err(StorageError::DeploymentRecoveryRefused(
+                        RebuildRefusal::CheckpointDamaged,
+                    ));
+                }
+                let held = of_checkpoint(TreeCoverage::read(copy.records(), Domain::Journal))?;
+                (Source::Copy(copy), held)
+            }
+        };
+        let ours = deployment_in(&self.kept);
+        // The live tree's record: one that does not decode is not the
+        // checkpoint's damage.
+        ours.map(crate::engine::revision::payload_of).transpose()?;
+        if let Some(refusal) = of_checkpoint(other_deployment(ours, source.records()))? {
             return Err(StorageError::DeploymentRecoveryRefused(refusal));
         }
-        let mut proof = PurgeProof::read(copy.records(), &held)?;
+        let mut proof = of_checkpoint(PurgeProof::read(source.records(), &held))?;
         // The checkpoint folded every entry below its floor into the trees
         // it captured, and no namespace closed over that floor without its
         // own trees or a record here saying so. A purge since stays below the
         // floor or proves by itself.
         proof.below = proof.below.max(self.replay_floor()?);
         Ok(StagedRebuild {
-            copy,
+            source,
             held,
             proof,
             rebuild: self,
         })
+    }
+
+    /// The checkpoint's tree with what it and `entries` say of `ranges` and
+    /// of all that a removal of a range reaching them took, and the journal
+    /// entries that tree holds; `None` when these records are not restored
+    /// one by one ([`LostRecords::read`]).
+    fn source_of(
+        &self,
+        ranges: Vec<KeyRange>,
+        config: &StorageConfig,
+        repair_policy: lsm_tree::RepairPolicy,
+        entries: &[OplogEntry],
+    ) -> StorageResult<Option<(Source, TreeCoverage)>> {
+        let records = lost_records::open_in_place(config, repair_policy, &self.checkpoint)?;
+        let held = of_checkpoint(TreeCoverage::read(&records, Domain::Journal))?;
+        let lost = LostRecords::read(&records, &held, entries, ranges)?;
+        Ok(lost.map(|lost| (Source::InPlace { records, lost }, held)))
     }
 
     /// The floor the checkpoint was sealed with; 0, which proves nothing,
@@ -372,8 +468,8 @@ impl DeploymentRebuild {
 /// A rebuild of the deployment tree with its source at hand and not proved
 /// yet.
 pub(super) struct StagedRebuild {
-    copy: StagedCopy,
-    /// The journal entries the copy holds.
+    source: Source,
+    /// The journal entries the source holds.
     held: TreeCoverage,
     proof: PurgeProof,
     rebuild: DeploymentRebuild,
@@ -391,24 +487,42 @@ impl StagedRebuild {
     ///
     /// # Errors
     ///
-    /// The catalog cannot be read.
+    /// [`StorageError::DeploymentRecoveryRefused`] when the checkpoint is
+    /// damaged there. Otherwise a read failure.
     pub(super) fn catalog(&self) -> StorageResult<Vec<(NamespaceId, NamespaceRecord)>> {
-        catalog_at(self.copy.records(), lsm_tree::SeqNo::MAX)
+        of_checkpoint(catalog_at(self.source.records(), lsm_tree::SeqNo::MAX))
     }
 
     /// Prove that the checkpoint and `entries`, every entry the journal
     /// holds, bring the tree to `next`, one past the last entry applied. The
-    /// proved rebuild keeps the copy; a refusal removes it and leaves the
-    /// store as it was.
+    /// proved rebuild keeps the source; a refusal removes a copy and leaves
+    /// the store as it was.
     ///
     /// # Errors
     ///
     /// [`StorageError::DeploymentRecoveryRefused`] when an applied entry is
-    /// in neither the copy nor the journal.
+    /// in neither the source nor the journal.
     pub(super) fn prove(self, entries: &[OplogEntry], next: u64) -> StorageResult<ProvedRebuild> {
         match uncovered_entry(&self.held, entries, (next, &[])) {
             Some(refusal) => Err(StorageError::DeploymentRecoveryRefused(refusal)),
             None => Ok(ProvedRebuild { staged: self, next }),
+        }
+    }
+}
+
+/// The checkpoint's deployment tree, as the rebuild reads it.
+enum Source {
+    /// Whole, from a copy: the tree is rebuilt from its first record.
+    Copy(StagedCopy),
+    /// Where it lies, with all it says of what was lost read already.
+    InPlace { records: AnyTree, lost: LostRecords },
+}
+
+impl Source {
+    fn records(&self) -> &AnyTree {
+        match self {
+            Self::Copy(copy) => copy.records(),
+            Self::InPlace { records, .. } => records,
         }
     }
 }
@@ -496,13 +610,19 @@ pub(super) struct RebuildInputs<'a> {
     pub(super) footprints: &'a Footprints,
     /// Every entry the journal holds, as the rebuild was proved with.
     pub(super) entries: &'a [OplogEntry],
+    pub(super) maintenance: &'a lsm_tree::rate_limiter::RateLimiter,
 }
 
 impl ProvedRebuild {
-    /// Rebuild the tree: the checkpoint copy's history at its own seqnos,
-    /// the kept records, every journal entry the copy lacks at its own
-    /// timestamp, and the record that the tree holds every entry applied.
-    /// The rebuild's intent is on disk already.
+    /// Whether the tree is taken down to be rebuilt, which an intent on disk
+    /// must say first. A restoration of what was lost adds to the tree and
+    /// can be made again from the start: what still owes it is the report of
+    /// the salvage, which the tree keeps until it is met.
+    pub(super) fn replaces_the_tree(&self) -> bool {
+        matches!(self.staged.source, Source::Copy(_))
+    }
+
+    /// Rebuild the tree, or restore what it lost where that is known.
     ///
     /// # Errors
     ///
@@ -510,18 +630,112 @@ impl ProvedRebuild {
     pub(super) fn run(self, inputs: RebuildInputs<'_>) -> StorageResult<()> {
         let Self { staged, next } = self;
         let StagedRebuild {
-            copy,
+            source,
             held,
             proof,
             rebuild,
         } = staged;
-        let RebuildInputs {
+        match source {
+            Source::Copy(copy) => rebuild.replace(copy, &held, &proof, next, &inputs),
+            Source::InPlace { records, mut lost } => {
+                // All it says of the ranges is in `lost`.
+                drop(records);
+                rebuild.restore(&mut lost, &proof, next, &inputs)
+            }
+        }
+    }
+}
+
+impl DeploymentRebuild {
+    /// Write what the tree `lost`, and nothing else: the tables that were not
+    /// damaged stay the files they are.
+    fn restore(
+        &self,
+        lost: &mut LostRecords,
+        proof: &PurgeProof,
+        next: u64,
+        inputs: &RebuildInputs<'_>,
+    ) -> StorageResult<()> {
+        let &RebuildInputs {
+            config,
+            records,
+            repair,
+            seqno,
+            entries,
+            maintenance,
+            ..
+        } = inputs;
+        // An earlier open may have written some of it and stopped before the
+        // check below: the report it left owed says which tables came first.
+        let files = match repair {
+            Some(repair) => HeldFiles::left_by_repair(records, repair.report.recovered),
+            None => HeldFiles::of(records),
+        };
+        let damaged = |damage| StorageError::RebuildDamaged {
+            path: config.data_dir().display().to_string(),
+            tree: RECORDS_TREE.to_string(),
+            damage,
+        };
+        let (written, replayed) = match lost.restore(records, entries) {
+            Err(e) if e.is_data_damage() => return Err(damaged(e.to_string())),
+            restored => restored?,
+        };
+        if let Some(max) = records.get_highest_seqno() {
+            seqno.fetch_max(max + 1);
+        }
+        if lost.reaches_coverage() {
+            // What the coverage record lost, the proof says: every entry
+            // applied is in the tree by now, and what the closed namespaces
+            // held is what the open was let through on.
+            let at = seqno.next();
+            for (key, _) in closed_sets::rows(records)? {
+                if closed_sets::namespace_of(&key).is_none_or(|of| !proof.sets.contains_key(&of)) {
+                    records.remove(key, at);
+                }
+            }
+            write_coverage(records, proof, next, at)?;
+        }
+        flush(config, records)?;
+        #[cfg(any(test, feature = "test-faults"))]
+        if CUT_BEFORE_DISCHARGE.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return Err(StorageError::Io("cut short before the discharge".into()));
+        }
+        if let Some(damage) = files.damage_since(maintenance, records) {
+            return Err(damaged(damage));
+        }
+        if let Some(repair) = repair {
+            records.acknowledge_repair_report(repair.report.id)?;
+        }
+        tracing::warn!(
+            written,
+            replayed,
+            checkpoint = %self.checkpoint.display(),
+            "the deployment's records a salvage lost were restored from the latest checkpoint and \
+             the journal"
+        );
+        Ok(())
+    }
+
+    /// Rebuild the whole tree: the checkpoint copy's history at its own
+    /// seqnos, the kept records, every journal entry the copy lacks at its own
+    /// timestamp, and the record that the tree holds every entry applied.
+    /// The rebuild's intent is on disk already.
+    fn replace(
+        &self,
+        copy: StagedCopy,
+        held: &TreeCoverage,
+        proof: &PurgeProof,
+        next: u64,
+        inputs: &RebuildInputs<'_>,
+    ) -> StorageResult<()> {
+        let &RebuildInputs {
             config,
             records,
             repair,
             seqno,
             footprints,
             entries,
+            ..
         } = inputs;
         let data_dir = config.data_dir();
         let source_floor = copy.records().retention_floor();
@@ -535,24 +749,16 @@ impl ProvedRebuild {
         // closed namespaces held is the checkpoint's to say, as the open was
         // let through on.
         let at = seqno.next();
-        for (key, value) in &rebuild.kept {
+        for (key, value) in &self.kept {
             if closed_sets::namespace_of(key).is_none() {
                 records.insert(key.as_slice(), value.as_slice(), at);
             }
         }
-        for (&namespace, held) in &proof.sets {
-            records.insert(closed_sets::key(namespace), held.encode()?, at);
-        }
 
         // The entries the copy lacks, each at its own timestamp with its
         // marker, then the record of every entry applied.
-        let replayed = replay_lacking(records, &held, entries)?;
-        records.insert(
-            Domain::Journal.base_key(),
-            // The bound a base carries never lies past it.
-            coverage::encode_base(next, &proof.below.min(next).to_be_bytes()),
-            seqno.next(),
-        );
+        let replayed = replay_lacking(records, held, entries)?;
+        write_coverage(records, proof, next, seqno.next())?;
 
         // On disk, then served from the copy's floor, then no longer owed.
         flush(config, records)?;
@@ -566,11 +772,31 @@ impl ProvedRebuild {
         tracing::warn!(
             versions,
             replayed,
-            checkpoint = %rebuild.checkpoint.display(),
+            checkpoint = %self.checkpoint.display(),
             "the deployment's records were rebuilt from the latest checkpoint and the journal"
         );
         Ok(())
     }
+}
+
+/// Record in `records`, at `at`, that they hold every journal entry below
+/// `next`, and what `proof` says of the closed namespaces.
+fn write_coverage(
+    records: &AnyTree,
+    proof: &PurgeProof,
+    next: u64,
+    at: lsm_tree::SeqNo,
+) -> StorageResult<()> {
+    for (&namespace, held) in &proof.sets {
+        records.insert(closed_sets::key(namespace), held.encode()?, at);
+    }
+    records.insert(
+        Domain::Journal.base_key(),
+        // The bound a base carries never lies past it.
+        coverage::encode_base(next, &proof.below.min(next).to_be_bytes()),
+        at,
+    );
+    Ok(())
 }
 
 /// Write into the deployment tree `records` what each of `entries` that
@@ -636,30 +862,33 @@ fn reinstall_history(
     Ok(versions)
 }
 
-impl DeploymentRebuild {
-    /// Refused when the checkpoint's copy names a deployment the kept
-    /// records do not: the store's binding lands before any history it
-    /// binds, so a checkpoint of this store holding one was taken by a store
-    /// whose records name it too. A checkpoint taken before the binding
-    /// names none.
-    fn other_deployment(&self, source: &AnyTree) -> StorageResult<Option<RebuildRefusal>> {
-        use coordinode_core::group::DEPLOYMENT_KEY;
-        let Some(theirs) = source.get(DEPLOYMENT_KEY, lsm_tree::SeqNo::MAX)? else {
-            return Ok(None);
-        };
-        // Both rows are as stored; the deployment they name is the payload.
-        let payload = crate::engine::revision::payload_of;
-        let theirs = payload(&theirs)?;
-        let ours = match self
-            .kept
-            .iter()
-            .find(|(key, _)| key.as_slice() == DEPLOYMENT_KEY)
-        {
-            Some((_, value)) => Some(payload(value)?),
-            None => None,
-        };
-        Ok((ours != Some(theirs)).then_some(RebuildRefusal::OtherDeployment))
-    }
+/// The record of the store's deployment among its own records `kept`, as
+/// stored.
+pub(super) fn deployment_in(kept: &Rows) -> Option<&[u8]> {
+    use coordinode_core::group::DEPLOYMENT_KEY;
+    kept.iter()
+        .find(|(key, _)| key.as_slice() == DEPLOYMENT_KEY)
+        .map(|(_, stored)| stored.as_slice())
+}
+
+/// Refused when `source`, a checkpoint's copy of the tree, names a deployment
+/// other than `ours`, the store's own record of it as stored: the store's
+/// binding lands before any history it binds, so a checkpoint of this store
+/// holding one was taken by a store whose records name it too. A checkpoint
+/// taken before the binding names none.
+pub(super) fn other_deployment(
+    ours: Option<&[u8]>,
+    source: &AnyTree,
+) -> StorageResult<Option<RebuildRefusal>> {
+    use coordinode_core::group::DEPLOYMENT_KEY;
+    let Some(theirs) = source.get(DEPLOYMENT_KEY, lsm_tree::SeqNo::MAX)? else {
+        return Ok(None);
+    };
+    // Both rows are as stored; the deployment they name is the payload.
+    let payload = crate::engine::revision::payload_of;
+    let theirs = payload(&theirs)?;
+    let ours = ours.map(payload).transpose()?;
+    Ok((ours != Some(theirs)).then_some(RebuildRefusal::OtherDeployment))
 }
 
 /// The checkpoint's deployment tree, from a copy staged at `staged`. The
@@ -690,9 +919,10 @@ fn open_source(
     )];
     let seqno =
         lsm_tree::SharedSequenceNumberGenerator::from(lsm_tree::SequenceNumberCounter::default());
-    let (source, repair) = config
+    let opened = config
         .to_tree_config(tree, seqno)
-        .open_or_repair(repair_policy)?;
+        .open_or_repair(repair_policy);
+    let (source, repair) = of_checkpoint(opened.map_err(StorageError::from))?;
     if repair.is_some_and(|report| {
         !matches!(
             report.wal_replay_scope(),
@@ -727,14 +957,22 @@ fn member_records_intact(repair: &OpenRepair, journaled: bool) -> bool {
     if !repair.report.unknowable_losses.is_empty() {
         return false;
     }
+    repair
+        .report
+        .lost_coverage
+        .iter()
+        .all(|(_, min, max, _)| !reaches_member_records(min, max, journaled))
+}
+
+/// Whether a loss from `min` to `max`, both included, can have taken one of
+/// those records.
+pub(super) fn reaches_member_records(min: &[u8], max: &[u8], journaled: bool) -> bool {
     let closure = (!journaled).then_some(CLOSURE_RANGE);
-    repair.report.lost_coverage.iter().all(|(_, min, max, _)| {
-        MEMBER_RANGES
-            .iter()
-            .copied()
-            .chain(closure)
-            .all(|(start, end)| min.as_ref() >= end || max.as_ref() < start)
-    })
+    MEMBER_RANGES
+        .iter()
+        .copied()
+        .chain(closure)
+        .any(|(start, end)| min < end && max >= start)
 }
 
 /// This member's own records in the deployment tree, read at its newest

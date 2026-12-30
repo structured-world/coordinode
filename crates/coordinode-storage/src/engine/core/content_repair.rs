@@ -12,9 +12,9 @@ use std::path::Path;
 
 use lsm_tree::AnyIngestion;
 
-use super::{RebuildTarget, StorageEngine, write_rebuild_intent};
+use super::{KeyRange, RebuildTarget, StorageEngine, write_rebuild_intent};
 use crate::engine::partition::Partition;
-use crate::engine::rebuild::{Rebuild, RebuildRefusal, names_damage};
+use crate::engine::rebuild::{Rebuild, RebuildExtent, RebuildRefusal, names_damage};
 use crate::engine::revision;
 use crate::error::{StorageError, StorageResult};
 use crate::scrub::HeldFiles;
@@ -36,16 +36,27 @@ pub struct ContentWriter<'t> {
     /// The new content being written beside the tree, or `None` when missing
     /// rows are added to the tree itself.
     replacing: Option<AnyIngestion<'t>>,
+    /// The key ranges the loss is known to lie in, when it is.
+    lost: Option<&'t [KeyRange]>,
     written: usize,
 }
 
-impl ContentWriter<'_> {
+impl<'t> ContentWriter<'t> {
     /// Whether every row is wanted, those the tree still reads included: the
     /// tree is replaced by what is given. Otherwise only the rows it lacks,
     /// or reads otherwise, are.
     #[must_use]
     pub fn wants_all(&self) -> bool {
         self.replacing.is_some()
+    }
+
+    /// The key ranges to look for lost rows in, both ends of each included;
+    /// `None` when rows are wanted from everywhere. That is so of any tree
+    /// being replaced, whatever ranges the caller of the repair named: what
+    /// is not given goes with the old one.
+    #[must_use]
+    pub fn ranges(&self) -> Option<&'t [KeyRange]> {
+        self.lost.filter(|_| !self.wants_all())
     }
 
     /// The revision of the row at `key` when the tree still reads it, with
@@ -87,10 +98,15 @@ impl StorageEngine {
     /// kept is removed or written again. A `damaged` one, holding files that
     /// do not read, is replaced in one step by the rows given, written beside
     /// it first: until that step it stands as it was, and a refusal or a
-    /// failure before it changes nothing.
+    /// failure before it changes nothing. So is one owed a rebuild by the time
+    /// the repair has it, whatever the caller knew.
+    ///
+    /// `lost` is where the caller knows the loss to lie. `give` asks the
+    /// writer for it ([`ContentWriter::ranges`]), which answers for the repair
+    /// being made and not for the one asked for.
     ///
     /// Commits go on while `give` runs. What writes rows of this tree holds
-    /// the set of trees for it ([`Self::hold_tree_set`]), so such a row lands
+    /// the set of trees for it ([`Deployment::hold_tree_set`](super::Deployment::hold_tree_set)), so such a row lands
     /// before the repair begins, and `give` sees the records it was made for
     /// or from, or after it ends, over what was given: never in between, to
     /// be lost with the tree replaced.
@@ -107,6 +123,7 @@ impl StorageEngine {
     pub fn repair_content(
         &self,
         partition: Partition,
+        lost: Option<&[KeyRange]>,
         damaged: bool,
         give: impl FnOnce(&mut ContentWriter<'_>) -> StorageResult<Option<RebuildRefusal>>,
     ) -> StorageResult<Rebuild> {
@@ -115,6 +132,10 @@ impl StorageEngine {
         };
         let alone = self.rebuild_alone()?;
         let id = self.tree_id(partition);
+        // Found damaged, or left half repaired, since the caller looked: rows
+        // added to such a tree do not make it whole. One found damaged after
+        // this stays owed.
+        let damaged = damaged || self.pending_rebuilds()?.contains(&id);
         let mut repair = self.enter_repair(id)?;
         repair._alone = Some(alone);
         let tree = self.tree(partition)?;
@@ -125,6 +146,7 @@ impl StorageEngine {
                 engine: self,
                 partition,
                 replacing: damaged.then(|| tree.replacing_ingestion()).transpose()?,
+                lost,
                 written: 0,
             };
             Ok::<_, StorageError>((give(&mut writer)?, writer.replacing, writer.written))
@@ -179,6 +201,11 @@ impl StorageEngine {
         Ok(Rebuild::Rebuilt {
             versions: written,
             replayed: 0,
+            extent: if damaged || lost.is_none() {
+                RebuildExtent::Whole
+            } else {
+                RebuildExtent::Ranges
+            },
         })
     }
 

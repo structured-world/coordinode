@@ -15,7 +15,9 @@ use lsm_tree::fs::{Fault, FaultOp, FaultRule};
 
 use super::super::PowerRig;
 use super::{PURGES, Purge, Store, config_of};
-use crate::engine::footprint::Admit;
+use crate::engine::config::StorageConfig;
+use crate::engine::core::Deployment;
+use crate::engine::footprint::{Admit, Admitted};
 use crate::engine::operations::operation_outcome;
 use crate::engine::partition::Partition;
 use crate::engine::rebuild::{CHECKPOINT_PREFIX, Rebuild, RebuildRefusal, checkpoint_root};
@@ -374,9 +376,8 @@ fn a_read_begun_before_the_records_were_replaced_is_answered() {
     assert!(
         matches!(
             at_it,
-            Err(StorageError::Engine(
-                lsm_tree::Error::SnapshotBelowRetention { .. }
-            ))
+            Err(StorageError::SnapshotOutsideRetention { snapshot, watermark })
+                if snapshot == taken && watermark > taken
         ),
         "{at_it:?}"
     );
@@ -435,6 +436,91 @@ fn a_records_rebuild_cut_before_the_replacement_changes_nothing() {
     rig.cut(store.deployment);
 }
 
+/// A repair of one range of the records cut short is finished by the next
+/// open. Its intent holds none of the store's own records: they were not
+/// touched, and that open reads them in the tree.
+#[test]
+fn a_range_repair_of_the_records_cut_short_is_finished_by_the_next_open() {
+    use lsm_tree::AbstractTree as _;
+    let rig = PowerRig::new();
+    let config = config_of(&rig);
+    let root = config.endpoints[0].path.clone();
+    let store = Store::open(&config, "open");
+    let busy = store.create("busy");
+    store.write(busy, &["a"]);
+    let base = checkpoint(&store, &root, 0);
+    store.create("late");
+    let before = read_catalog(&store.deployment);
+    let records = TreeId::system(Partition::Deployment);
+    let engine = store.deployment.engine(busy).expect("bind");
+    // A record whose removal was lost, for the repair to take out. In a table
+    // on disk: from memory alone the cut would take it, repair or none.
+    let back = b"catalog:back";
+    let tree = engine.tree(Partition::Deployment).expect("the records");
+    tree.insert(
+        &back[..],
+        crate::engine::revision::stored(Partition::Deployment, back, b"old", 1).as_ref(),
+        engine.next_seqno(),
+    );
+    engine.persist().expect("persist");
+    let on_disk = tree.current_version().iter_tables().any(|table| {
+        table
+            .iter()
+            .any(|row| row.expect("read a row").key.user_key[..] == back[..])
+    });
+    assert!(on_disk, "the record is in no table");
+
+    let faults = Arc::clone(&rig.faults);
+    let under = root.join(records.dir()).display().to_string();
+    *store.deployment.on_rows_kept.lock() = Some(Box::new(move || {
+        faults.arm(
+            FaultRule::new(FaultOp::Open, Fault::Error(lsm_tree::io::ErrorKind::Other))
+                .on_path(under),
+        );
+    }));
+    let since = engine
+        .oplog_read_since(engine.checkpoint_replay_floor(&base).expect("floor"))
+        .expect("read the journal")
+        .expect("a journal");
+    let lost = [(b"catalog:a".to_vec(), b"catalog:z".to_vec())];
+    let failed =
+        engine.repair_partition_ranges_from_checkpoint(&base, &since, Partition::Deployment, &lost);
+    rig.faults.clear();
+    assert!(failed.is_err(), "{failed:?}");
+    assert_eq!(read_catalog(&store.deployment), before, "after the failure");
+    assert_eq!(
+        store.deployment.pending_rebuilds().expect("intents"),
+        [records],
+        "what is owed after the failure"
+    );
+    assert!(
+        crate::engine::core::keeps_no_rows(&root, records).expect("the intent"),
+        "the intent copies records the repair does not touch"
+    );
+    drop(engine);
+    rig.cut(store.deployment);
+
+    let store = Store::open(&config, "reopen");
+    assert_eq!(read_catalog(&store.deployment), before, "reopened");
+    store.assert_holds(busy, &["a"], "reopened");
+    let engine = store.deployment.engine(busy).expect("bind");
+    assert_eq!(
+        engine
+            .get(Partition::Deployment, back)
+            .expect("read")
+            .as_deref(),
+        None,
+        "the lost removal"
+    );
+    assert_eq!(
+        store.deployment.pending_rebuilds().expect("intents"),
+        [],
+        "what is owed once the open has finished the repair"
+    );
+    drop(engine);
+    rig.cut(store.deployment);
+}
+
 /// A checkpoint whose copy of the records is damaged is refused as a source:
 /// the records stand as they were, no rebuild is owed, and nothing of the copy
 /// stays in the store.
@@ -487,47 +573,138 @@ fn a_records_rebuild_from_a_damaged_checkpoint_is_refused() {
     rig.cut(store.deployment);
 }
 
-/// With no room left to admit a write, the rebuild puts back the rows it kept
-/// all the same: asking for the room would have the journal reclaimed, which
-/// waits for the fold lock the rebuild holds.
-#[test]
-fn a_records_rebuild_ends_with_no_room_to_admit_a_write() {
-    let rig = PowerRig::new();
-    let mut config = config_of(&rig);
+/// Writes under way that were promised all the room `deployment` has.
+fn promise_all_room(deployment: &Deployment) -> Vec<Admitted> {
+    let promised = (0..=40)
+        .rev()
+        .filter_map(|bit| deployment.footprints.admit(1 << bit, Admit::Recovery).ok())
+        .collect();
+    assert!(
+        deployment.footprints.admit(1, Admit::Recovery).is_err(),
+        "there is room left"
+    );
+    promised
+}
+
+/// A store with a hard limit, its one namespace holding the row `a`, and a
+/// checkpoint of it.
+fn limited(rig: &PowerRig) -> (StorageConfig, Store, NamespaceId, PathBuf) {
+    let mut config = config_of(rig);
     config.endpoints[0] = config.endpoints[0]
         .clone()
         .with_hard_limit_bytes(crate::engine::config::MIN_HARD_LIMIT_BYTES);
-    let root = config.endpoints[0].path.clone();
     let store = Store::open(&config, "open");
     let busy = store.create("busy");
     store.write(busy, &["a"]);
-    let base = checkpoint(&store, &root, 0);
-    let engine = store.deployment.engine(busy).expect("bind");
+    let base = checkpoint(&store, &config.endpoints[0].path, 0);
+    (config, store, busy, base)
+}
 
-    // Writes under way that were promised everything there is.
-    let promised: Vec<_> = (0..=40)
-        .rev()
-        .filter_map(|bit| {
-            store
-                .deployment
-                .footprints
-                .admit(1 << bit, Admit::Recovery)
-                .ok()
-        })
-        .collect();
-    assert!(
-        store
-            .deployment
-            .footprints
-            .admit(1, Admit::Recovery)
-            .is_err(),
-        "there is room left"
+/// The copy a rebuild is made from takes no room promised to a write already
+/// let in: with all of it promised, the rebuild is refused before anything
+/// changes, and runs once the room is back. Bug prevented: the copy was
+/// charged into the promised room, and the rebuild failed further on.
+#[test]
+fn a_records_rebuild_leaves_the_room_promised_to_writes() {
+    let rig = PowerRig::new();
+    let (config, store, busy, base) = limited(&rig);
+    let engine = store.deployment.engine(busy).expect("bind");
+    let before = read_catalog(&store.deployment);
+
+    let promised = promise_all_room(&store.deployment);
+    let footprint = store.deployment.footprints.iter().next().expect("a limit");
+    let admitted = footprint.admitted();
+    let refused = engine.repair_partition_from_checkpoint(&base, &[], Partition::Deployment);
+    match refused {
+        Err(StorageError::CapacityExhausted {
+            used_bytes,
+            hard_limit_bytes,
+            ..
+        }) => assert!(
+            used_bytes + admitted <= hard_limit_bytes,
+            "{used_bytes} are taken and {admitted} promised of {hard_limit_bytes}"
+        ),
+        other => panic!("not refused for the room: {other:?}"),
+    }
+    assert_eq!(read_catalog(&store.deployment), before, "after the refusal");
+    assert_eq!(
+        store.deployment.pending_rebuilds().expect("intents"),
+        [],
+        "what is owed after the refusal"
     );
+    let staged = config.endpoints[0].path.join("deployment-source");
+    assert!(!staged.exists(), "the copy stays");
+
+    drop(promised);
     let rebuilt = engine
         .repair_partition_from_checkpoint(&base, &[], Partition::Deployment)
-        .expect("rebuild");
+        .expect("rebuild with the room back");
     assert!(matches!(rebuilt, Rebuild::Rebuilt { .. }), "{rebuilt:?}");
-    drop(promised);
+    drop(engine);
+    store.write(busy, &["b"]);
+    rig.cut(store.deployment);
+
+    let store = Store::open(&config, "reopen");
+    store.assert_holds(busy, &["a", "b"], "reopen");
+    rig.cut(store.deployment);
+}
+
+/// The new files of a rebuild take no room promised to a write already let
+/// in: with all of it promised once the intent is written, the rebuild gets
+/// none and ends refused, the records as they were and the rebuild owed,
+/// to be made once the room is back. Bugs prevented: the files grew into the
+/// promised room; and a rebuild that asked for room waited for ever, for the
+/// journal is reclaimed under the fold lock it holds.
+#[test]
+fn a_records_rebuild_ends_with_no_room_to_admit_a_write() {
+    let rig = PowerRig::new();
+    let (config, store, busy, base) = limited(&rig);
+    let engine = store.deployment.engine(busy).expect("bind");
+    let before = read_catalog(&store.deployment);
+    let records = TreeId::system(Partition::Deployment);
+
+    let promised = Arc::new(parking_lot::Mutex::new(None));
+    {
+        let (deployment, promised) = (Arc::clone(&store.deployment), Arc::clone(&promised));
+        *store.deployment.on_rows_kept.lock() = Some(Box::new(move || {
+            // One promise that is let in: a refused one asks for a flush.
+            let footprint = deployment.footprints.iter().next().expect("a limit");
+            let room = footprint.admission_room(Admit::Recovery);
+            assert!(room > 0, "no room is left to promise");
+            let all = footprint.admit(room, Admit::Recovery).expect("promise it");
+            assert_eq!(footprint.admission_room(Admit::Recovery), 0);
+            *promised.lock() = Some(all);
+        }));
+    }
+    let refused = engine.repair_partition_from_checkpoint(&base, &[], Partition::Deployment);
+    assert!(
+        promised.lock().is_some(),
+        "the rebuild did not get to its intent: {refused:?}"
+    );
+    // The rebuild cannot end without writing a file: one that ends well got
+    // the room for it out of what is promised.
+    match refused {
+        Err(e) if e.is_out_of_room() => {}
+        other => panic!("not refused for the room: {other:?}"),
+    }
+    assert_eq!(read_catalog(&store.deployment), before, "after the refusal");
+    assert_eq!(
+        store.deployment.pending_rebuilds().expect("intents"),
+        [records],
+        "what is owed after the refusal"
+    );
+
+    drop(promised.lock().take());
+    let rebuilt = engine
+        .repair_partition_from_checkpoint(&base, &[], Partition::Deployment)
+        .expect("rebuild with the room back");
+    assert!(matches!(rebuilt, Rebuild::Rebuilt { .. }), "{rebuilt:?}");
+    assert_eq!(read_catalog(&store.deployment), before, "after the rebuild");
+    assert_eq!(
+        store.deployment.pending_rebuilds().expect("intents"),
+        [],
+        "what is owed at the end"
+    );
     drop(engine);
     store.write(busy, &["b"]);
     rig.cut(store.deployment);

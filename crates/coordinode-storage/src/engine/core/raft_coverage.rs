@@ -490,7 +490,7 @@ impl Deployment {
     /// Read the Raft coverage record of every partition tree that may hold an
     /// entry no table does: the open ones and those being closed for being
     /// idle. A tree without a base takes the one its namespace's history
-    /// proves ([`coverage::Opening`]); the bases of the trees beside it say
+    /// proves; the bases of the trees beside it say
     /// nothing of what it holds.
     ///
     /// # Errors

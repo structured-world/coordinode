@@ -332,6 +332,51 @@ fn a_logical_backup_and_restore_carry_one_namespace() {
     );
 }
 
+/// A store with a tree known to have lost rows is not backed up: the command
+/// rebuilds nothing, so it is refused each time, before it makes the output
+/// file. The same store backs up while nothing is owed. Bug prevented: the
+/// backup of what was left of the tree passed for a whole one.
+#[test]
+fn a_store_owed_a_rebuild_is_not_backed_up() {
+    use coordinode_embed::backup::BackupFormat;
+    let source = tempfile::tempdir().expect("source");
+    {
+        let mut database = coordinode_embed::Database::open(source.path()).expect("open");
+        database
+            .execute_cypher("CREATE (:Owned {v: 1})")
+            .expect("write");
+    }
+    let data_dir = source.path().display().to_string();
+    let out = tempfile::tempdir().expect("out");
+    let back_up = |name: &str| {
+        let file = out.path().join(name);
+        let output = file.display().to_string();
+        let done = super::run_backup(data_dir.clone(), None, output, BackupFormat::Json, None);
+        (done.map_err(|e| e.to_string()), file)
+    };
+    let (whole, file) = back_up("whole.json");
+    whole.expect("nothing is owed yet");
+    assert!(file.exists());
+
+    {
+        let database = coordinode_embed::Database::open(source.path()).expect("open again");
+        let engine = database.engine();
+        engine
+            .deployment()
+            .owe_rebuild(engine.tree_id(Partition::Node))
+            .expect("record the damage");
+    }
+    let owed = coordinode_storage::error::StorageError::RebuildOwed {
+        path: data_dir.clone(),
+    };
+    for attempt in ["first.json", "second.json"] {
+        let (refused, file) = back_up(attempt);
+        let refused = refused.expect_err("backed up without the rows it lost");
+        assert!(refused.contains(&owed.to_string()), "{attempt}: {refused}");
+        assert!(!file.exists(), "{attempt}: an output file was made");
+    }
+}
+
 // ── Maintenance commands open the directory the way the server does ──
 
 /// Wall-clock microseconds plus a wide margin: opening an engine allocates

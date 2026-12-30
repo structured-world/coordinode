@@ -51,7 +51,7 @@ fn assert_only_a_surviving_row_has_a_revision(damaged: bool) {
     assert_ne!(before.1, UNKNOWN_REVISION, "it was written with a revision");
 
     for when in ["first repair", "second repair"] {
-        let repaired = repair_exact_vectors(&engine, damaged, |vectors| {
+        let repaired = repair_exact_vectors(&engine, None, damaged, |vectors| {
             for (node, vector) in [(1, 1.0), (2, 2.0), (3, 3.0)] {
                 vectors.give(INDEX, NodeId::from_raw(node), &[vector])?;
             }

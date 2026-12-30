@@ -132,13 +132,17 @@ pub(super) fn coverage_record_table(engine: &StorageEngine) -> HashSet<u64> {
 /// Remove the deployment tree's manifest snapshots and edit logs under
 /// `endpoint`, its tables left in place: the next open repairs the tree.
 fn lose_records_manifest(endpoint: &Path) {
-    let dir = endpoint.join(records_dir());
+    lose_manifest(&endpoint.join(records_dir()));
+}
+
+/// Remove the manifest snapshots and edit logs of the tree in `dir`.
+pub(super) fn lose_manifest(dir: &Path) {
     let numbered = |rest: Option<&str>| {
         rest.is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
     };
     let mut lost = 0;
-    for entry in std::fs::read_dir(&dir)
-        .expect("read the deployment tree's dir")
+    for entry in std::fs::read_dir(dir)
+        .expect("read the tree's dir")
         .flatten()
     {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -652,6 +656,66 @@ fn a_rebuild_from_a_damaged_checkpoint_is_refused() {
     assert_eq!(tree_files(&store.checkpoint), checkpoint);
 }
 
+/// A checkpoint damaged where nothing looks before the rebuild reads it from
+/// end to end refuses the open each time, with the tree it was to replace
+/// still there. Bug prevented: the tree was cleared first and the damage met
+/// after, which left neither.
+#[test]
+fn a_rebuild_reads_all_of_the_checkpoint_before_the_tree_is_cleared() {
+    let store = Checkpointed::new(false);
+    let checkpoint = store.checkpoint.with_file_name(format!(
+        "{}{:020}",
+        crate::engine::rebuild::CHECKPOINT_PREFIX,
+        1
+    ));
+    let last = {
+        let engine = open_journaled(&store.config).expect("open");
+        // Each fills a block: the last one is read by nothing but the rebuild.
+        commit_record(&engine, b"zone:y", &[b'y'; 16 * 1024]);
+        commit_record(&engine, b"zone:z", &[b'z'; 16 * 1024]);
+        engine.persist().expect("persist");
+        engine.create_checkpoint(&checkpoint).expect("checkpoint");
+        let tables = store.primary().join(records_dir()).join("tables");
+        let holds_last = |id: &u64| table_rows(&engine, *id).contains(&b"zone:z".to_vec());
+        let id = records_table_ids(&engine).into_iter().find(holds_last);
+        std::fs::read(tables.join(id.expect("the table").to_string())).expect("read the table")
+    };
+    owe_the_records(&store);
+
+    let (path, _) = tree_files(&checkpoint.join(records_dir()).join("tables"))
+        .into_iter()
+        .find(|(_, bytes)| *bytes == last)
+        .expect("the checkpoint shares the table");
+    let mut bytes = last;
+    let archive = lsm_tree::sfa::Reader::from_reader(&mut std::io::Cursor::new(&bytes))
+        .expect("read the table layout");
+    let data = archive.toc().section(b"data").expect("data section");
+    let end = usize::try_from(data.pos() + data.len()).expect("the end of the data");
+    bytes[end - 1] ^= 0xFF;
+    std::fs::remove_file(&path).expect("unlink the table");
+    std::fs::write(&path, &bytes).expect("write the damaged table");
+
+    let mut tables = tree_files(&store.primary().join(records_dir()).join("tables"));
+    // Files made ahead of their tables are empty.
+    tables.retain(|_, bytes| !bytes.is_empty());
+    for open in 0..2 {
+        match open_journaled(&store.config) {
+            Err(StorageError::DeploymentRecoveryRefused(RebuildRefusal::CheckpointDamaged)) => {}
+            Err(e) => panic!("open {open} refused for another reason: {e}"),
+            Ok(_) => panic!("open {open}: rebuilt from a damaged checkpoint"),
+        }
+        let now = tree_files(&store.primary().join(records_dir()).join("tables"));
+        for (path, bytes) in &tables {
+            assert!(
+                now.get(path) == Some(bytes),
+                "open {open}: {} is not the file it was",
+                path.display()
+            );
+        }
+        assert!(!store.primary().join("deployment-source").exists());
+    }
+}
+
 /// A salvage of the deployment tree that lost a table whose key range is not
 /// known cannot show the store's own records survived: the open is refused
 /// with a checkpoint at hand, since nothing but the tree holds the routes.
@@ -1150,6 +1214,700 @@ fn a_rebuild_from_another_stores_checkpoint_is_refused() {
         Err(e) => panic!("refused for another reason: {e}"),
         Ok(_) => panic!("rebuilt from another store's checkpoint"),
     }
+}
+
+/// Commit `value` at `key` of the deployment's records.
+fn commit_record(engine: &StorageEngine, key: &[u8], value: &[u8]) {
+    commit_to(
+        engine,
+        PartitionId::Deployment,
+        engine.next_seqno(),
+        key,
+        value,
+    );
+}
+
+/// The rows the open deployment tree's table `id` holds, but for the engine's
+/// own.
+fn table_rows(engine: &StorageEngine, id: u64) -> Vec<Vec<u8>> {
+    let version = engine
+        .tree(Partition::Deployment)
+        .expect("the deployment tree")
+        .current_version();
+    let table = version
+        .iter_tables()
+        .find(|table| table.id() == id)
+        .expect("the table");
+    table
+        .iter()
+        .map(|row| row.expect("read a row").key.user_key.to_vec())
+        .filter(|key| !crate::engine::coverage::is_reserved(key))
+        .collect()
+}
+
+/// A loss known to lie in one range is made good there alone: only the rows
+/// that are wrong are written, a record still there is neither taken out nor
+/// written again, and the neighbouring table stays the same file, with the
+/// versions older snapshots read.
+#[test]
+fn a_range_repair_of_the_records_writes_only_what_was_lost() {
+    let store = Checkpointed::new(false);
+    let engine = open_journaled(&store.config).expect("open");
+    commit_record(&engine, b"catalog:gone", b"dropped later");
+    commit_record(&engine, b"catalog:kept", b"whole");
+    commit_record(&engine, b"zone:a", b"old");
+    let checkpoint = store.checkpoint.with_file_name(format!(
+        "{}{:020}",
+        crate::engine::rebuild::CHECKPOINT_PREFIX,
+        1
+    ));
+    engine.create_checkpoint(&checkpoint).expect("checkpoint");
+    let old = engine.current_seqno();
+    commit_record(&engine, b"zone:a", b"new");
+    commit_record(&engine, b"catalog:x", b"last");
+    engine
+        .commit_journaled(
+            &crate::engine::scope::store_unit([Mutation::Delete {
+                partition: PartitionId::Deployment,
+                key: b"catalog:gone".to_vec(),
+            }]),
+            engine.next_seqno(),
+        )
+        .expect("commit");
+
+    // The newest rows of the range are lost: one shows its older version, one
+    // is not there at all, and a dropped one is back.
+    let records = engine
+        .tree(Partition::Deployment)
+        .expect("the deployment tree")
+        .clone();
+    let stale = |value: &[u8]| {
+        crate::engine::revision::stored(Partition::Deployment, b"catalog:x", value, 20)
+            .as_ref()
+            .to_vec()
+    };
+    records.insert(&b"catalog:x"[..], stale(b"before"), engine.next_seqno());
+    records.remove(&b"catalog:y"[..], engine.next_seqno());
+    records.insert(
+        &b"catalog:gone"[..],
+        stale(b"dropped later"),
+        engine.next_seqno(),
+    );
+    engine.persist().expect("persist");
+    assert_eq!(
+        read(&engine, Partition::Deployment, b"catalog:y"),
+        None,
+        "the loss is in place"
+    );
+    let before = records_table_ids(&engine);
+    let files = tree_files(&store.primary().join(records_dir()).join("tables"));
+
+    let floor = engine.checkpoint_replay_floor(&checkpoint).expect("floor");
+    let since = engine
+        .oplog_read_since(floor)
+        .expect("read the journal")
+        .expect("a journal");
+    let lost = [(b"catalog:gone".to_vec(), b"catalog:y".to_vec())];
+    let rebuilt = engine
+        .repair_partition_ranges_from_checkpoint(&checkpoint, &since, Partition::Deployment, &lost)
+        .expect("repair");
+    assert!(matches!(rebuilt, Rebuild::Rebuilt { .. }), "{rebuilt:?}");
+
+    for (key, value) in [
+        (&b"catalog:x"[..], Some(&b"last"[..])),
+        (b"catalog:y", Some(b"tail")),
+        (b"catalog:gone", None),
+        (b"catalog:kept", Some(b"whole")),
+        (b"zone:a", Some(b"new")),
+    ] {
+        assert_eq!(
+            read(&engine, Partition::Deployment, key).as_deref(),
+            value,
+            "{}",
+            key.escape_ascii()
+        );
+    }
+    let after = records_table_ids(&engine);
+    assert!(before.is_subset(&after), "{before:?} of {after:?}");
+    let mut written: Vec<Vec<u8>> = after
+        .difference(&before)
+        .flat_map(|id| table_rows(&engine, *id))
+        .collect();
+    written.sort();
+    assert_eq!(
+        written,
+        [&b"catalog:gone"[..], b"catalog:x", b"catalog:y"],
+        "the rows the repair wrote"
+    );
+    let now = tree_files(&store.primary().join(records_dir()).join("tables"));
+    for (path, bytes) in files {
+        // Files made ahead of their tables are empty.
+        assert!(
+            bytes.is_empty() || now.get(&path) == Some(&bytes),
+            "{} changed",
+            path.display()
+        );
+    }
+    let at_old = engine
+        .system_snapshot_get(&old, Partition::Deployment, b"zone:a")
+        .expect("the old snapshot is served");
+    assert_eq!(at_old.as_deref(), Some(&b"old"[..]));
+    assert!(engine.pending_rebuilds().expect("intents").is_empty());
+}
+
+/// Damage the deployment table `id` under `endpoint` so that no open reads it
+/// and nothing of its rows is left, while the keys it covered are still told:
+/// both copies of its index and its data, in a new file (see
+/// [`damage_records_tables`]).
+fn lose_a_records_table(endpoint: &Path, id: u64) {
+    let tables = endpoint.join(records_dir()).join("tables");
+    damage_sections(
+        &tables.join(id.to_string()),
+        &[b"data", b"tli", b"tli_tail"],
+    );
+}
+
+/// Damage every byte of the `sections` of the table at `path`, in a new file.
+fn damage_sections(path: &Path, sections: &[&[u8]]) {
+    let mut bytes = std::fs::read(path).expect("read table");
+    let archive = lsm_tree::sfa::Reader::from_reader(&mut std::io::Cursor::new(&bytes))
+        .expect("read the table layout");
+    for name in sections {
+        let section = archive.toc().section(name).expect("the table's section");
+        let start = usize::try_from(section.pos()).expect("position");
+        let len = usize::try_from(section.len()).expect("length");
+        for byte in &mut bytes[start..start + len] {
+            *byte ^= 0xFF;
+        }
+    }
+    std::fs::remove_file(path).expect("unlink the table");
+    std::fs::write(path, &bytes).expect("write the damaged table");
+}
+
+/// Remove the deployment's records from `start` up to `end` in one step.
+fn remove_records(engine: &StorageEngine, start: &[u8], end: &[u8]) {
+    engine
+        .commit_journaled(
+            &crate::engine::scope::store_unit([Mutation::RemoveRange {
+                partition: PartitionId::Deployment,
+                start: start.to_vec(),
+                end: end.to_vec(),
+            }]),
+            engine.next_seqno(),
+        )
+        .expect("commit");
+}
+
+/// A store that lost one table of the deployment's records, written after the
+/// latest checkpoint and lying between two others: it held the newest version
+/// of one record, the only one of another and the removal of a third.
+struct LostTable {
+    store: Checkpointed,
+    checkpoint: PathBuf,
+    /// A snapshot from before the lost table's commits.
+    old: lsm_tree::SeqNo,
+    /// The tables' files but the lost one's, as the damage left them.
+    others: BTreeMap<PathBuf, Vec<u8>>,
+}
+
+impl LostTable {
+    fn new() -> Self {
+        Self::with(|_| (), |_| (), |_| ())
+    }
+
+    /// With what `first` commits in the checkpoint, `then` in the table after
+    /// the lost one, and `last` in the journal alone.
+    fn with(
+        first: impl FnOnce(&StorageEngine),
+        then: impl FnOnce(&StorageEngine),
+        last: impl FnOnce(&StorageEngine),
+    ) -> Self {
+        let store = Checkpointed::new(false);
+        let checkpoint = store.checkpoint.with_file_name(format!(
+            "{}{:020}",
+            crate::engine::rebuild::CHECKPOINT_PREFIX,
+            1
+        ));
+        let engine = open_journaled(&store.config).expect("open");
+        commit_record(&engine, b"catalog:gone", b"dropped later");
+        commit_record(&engine, b"zone:a", b"old");
+        first(&engine);
+        engine.create_checkpoint(&checkpoint).expect("checkpoint");
+        engine.persist().expect("persist");
+        let old = engine.current_seqno();
+        let before = records_table_ids(&engine);
+
+        commit_record(&engine, b"catalog:x", b"last");
+        commit_record(&engine, b"catalog:new", b"only here");
+        engine
+            .commit_journaled(
+                &crate::engine::scope::store_unit([Mutation::Delete {
+                    partition: PartitionId::Deployment,
+                    key: b"catalog:gone".to_vec(),
+                }]),
+                engine.next_seqno(),
+            )
+            .expect("commit");
+        engine.persist().expect("persist the table to lose");
+        let victim = &records_table_ids(&engine) - &before;
+        assert_eq!(victim.len(), 1, "the commits are in a table of their own");
+        let victim = victim.into_iter().next().expect("the table");
+        commit_record(&engine, b"zone:a", b"new");
+        then(&engine);
+        engine.persist().expect("persist the table after it");
+        last(&engine);
+        drop(engine);
+
+        lose_a_records_table(&store.primary(), victim);
+        let tables = store.primary().join(records_dir()).join("tables");
+        let mut others = tree_files(&tables);
+        others.remove(&tables.join(victim.to_string()));
+        // Files made ahead of their tables are empty.
+        others.retain(|_, bytes| !bytes.is_empty());
+        assert!(others.len() >= 2, "a table on each side of the lost one");
+        Self {
+            store,
+            checkpoint,
+            old,
+            others,
+        }
+    }
+
+    /// Every record is as committed, nothing is owed, and the tables that were
+    /// not damaged are the files they were.
+    fn assert_restored(&self, engine: &StorageEngine) {
+        assert_eq!(
+            read(engine, Partition::Deployment, &routing_key(Partition::Node)).as_deref(),
+            Some(self.store.routes.as_slice()),
+            "the store's routes"
+        );
+        for (key, value) in [
+            (&b"catalog:x"[..], Some(&b"last"[..])),
+            (b"catalog:new", Some(b"only here")),
+            (b"catalog:gone", None),
+            (b"catalog:y", Some(b"tail")),
+            (b"zone:a", Some(b"new")),
+        ] {
+            assert_eq!(
+                read(engine, Partition::Deployment, key).as_deref(),
+                value,
+                "{}",
+                key.escape_ascii()
+            );
+        }
+        for (key, value) in [
+            (&b"catalog:x"[..], Some(&b"after"[..])),
+            (b"catalog:new", None),
+            (b"catalog:gone", Some(b"dropped later")),
+            (b"zone:a", Some(b"old")),
+        ] {
+            let at_old = engine
+                .system_snapshot_get(&self.old, Partition::Deployment, key)
+                .expect("the old snapshot is served");
+            assert_eq!(at_old.as_deref(), value, "before: {}", key.escape_ascii());
+        }
+        assert_eq!(
+            read(engine, Partition::Node, b"node:0:00000002").as_deref(),
+            Some(&b"second"[..])
+        );
+        assert!(engine.pending_rebuilds().expect("intents").is_empty());
+        assert!(
+            engine.open_repairs().is_empty(),
+            "{:?}",
+            engine.open_repairs()
+        );
+        self.assert_others_untouched();
+    }
+
+    fn assert_others_untouched(&self) {
+        let now = tree_files(&self.store.primary().join(records_dir()).join("tables"));
+        for (path, bytes) in &self.others {
+            assert!(
+                now.get(path) == Some(bytes),
+                "{} is not the file it was",
+                path.display()
+            );
+        }
+    }
+}
+
+/// An open that finds one table of the deployment's records lost restores what
+/// that table held, from the checkpoint and the journal, and nothing else: the
+/// tables around it stay the files they were, and the checkpoint is read, not
+/// changed. The next open finds a whole tree. Bug prevented: any loss copied
+/// the checkpoint's whole tree and wrote the live one anew from it.
+#[test]
+fn an_open_restores_only_the_records_a_lost_table_held() {
+    let lost = LostTable::new();
+    let checkpoint = tree_files(&lost.checkpoint);
+    for open in 0..2 {
+        let engine =
+            open_journaled(&lost.store.config).unwrap_or_else(|e| panic!("open {open}: {e}"));
+        lost.assert_restored(&engine);
+    }
+    assert!(
+        tree_files(&lost.checkpoint) == checkpoint,
+        "the open changed the checkpoint"
+    );
+}
+
+/// A restoration that fails once its records are on disk is made again by the
+/// next open, still of the lost table alone. Bug prevented: a mark that the
+/// tree is owed a whole rebuild, left by the first open, widens the second.
+#[test]
+fn a_restoration_cut_short_is_made_again_and_stays_narrow() {
+    let lost = LostTable::new();
+    super::deployment_bootstrap::CUT_BEFORE_DISCHARGE
+        .store(true, std::sync::atomic::Ordering::Release);
+    match open_journaled(&lost.store.config) {
+        Err(StorageError::Io(why)) if why.contains("before the discharge") => {}
+        Err(e) => panic!("failed for another reason: {e}"),
+        Ok(_) => panic!("the cut did not stop the open"),
+    }
+    assert!(
+        read_rebuild_intents(&lost.store.primary())
+            .expect("intents")
+            .trees
+            .is_empty(),
+        "a whole rebuild is owed for a known range"
+    );
+    lost.assert_others_untouched();
+
+    let engine = open_journaled(&lost.store.config).expect("open after the cut");
+    lost.assert_restored(&engine);
+}
+
+/// Ranges of records removed in one step since the checkpoint, none of them
+/// near the lost table's keys, leave the restoration as narrow as it is
+/// without them: the removal a table holds and the one the journal alone
+/// tells are both in force, what the lost table held is back, and the other
+/// tables stay the files they were. Bug prevented: any such removal in the
+/// journal had the whole tree written anew.
+#[test]
+fn a_removed_range_apart_from_the_lost_table_leaves_the_restoration_narrow() {
+    let lost = LostTable::with(
+        |engine| {
+            commit_record(engine, b"region:b", b"taken");
+            commit_record(engine, b"region:n", b"taken last");
+            commit_record(engine, b"region:z", b"kept");
+        },
+        |engine| remove_records(engine, b"region:a", b"region:m"),
+        |engine| remove_records(engine, b"region:m", b"region:p"),
+    );
+    for open in 0..2 {
+        let engine =
+            open_journaled(&lost.store.config).unwrap_or_else(|e| panic!("open {open}: {e}"));
+        lost.assert_restored(&engine);
+        for (key, now, before) in [
+            (&b"region:b"[..], None, &b"taken"[..]),
+            (b"region:n", None, b"taken last"),
+            (b"region:z", Some(&b"kept"[..]), b"kept"),
+        ] {
+            let case = format!("open {open}: {}", key.escape_ascii());
+            assert_eq!(
+                read(&engine, Partition::Deployment, key).as_deref(),
+                now,
+                "{case}"
+            );
+            let at_old = engine
+                .system_snapshot_get(&lost.old, Partition::Deployment, key)
+                .expect("the old snapshot is served");
+            assert_eq!(at_old.as_deref(), Some(before), "{case}, before");
+        }
+    }
+}
+
+/// What a restoration wrote before it was cut short is checked whole by the
+/// open that follows, not taken because its records read: damaged where no
+/// read looks, it is refused each time and stays owed, and put right it is
+/// met. Bug prevented: the second open counted those files among the ones it
+/// found and met the obligation without looking at them.
+#[test]
+fn what_a_cut_restoration_wrote_is_checked_by_the_next_open() {
+    let lost = LostTable::new();
+    let tables = lost.store.primary().join(records_dir()).join("tables");
+    let before = tree_files(&tables);
+    super::deployment_bootstrap::CUT_BEFORE_DISCHARGE
+        .store(true, std::sync::atomic::Ordering::Release);
+    match open_journaled(&lost.store.config) {
+        Err(StorageError::Io(why)) if why.contains("before the discharge") => {}
+        Err(e) => panic!("failed for another reason: {e}"),
+        Ok(_) => panic!("the cut did not stop the open"),
+    }
+    let written: Vec<(PathBuf, Vec<u8>)> = tree_files(&tables)
+        .into_iter()
+        .filter(|(path, bytes)| !bytes.is_empty() && before.get(path) != Some(bytes))
+        .collect();
+    assert!(!written.is_empty(), "the cut restoration wrote no table");
+    for (path, _) in &written {
+        // The first copy of the index: the last one is read before it.
+        damage_sections(path, &[b"tli"]);
+    }
+
+    for open in 0..2 {
+        match open_journaled(&lost.store.config) {
+            Err(StorageError::RebuildDamaged { tree, .. }) => {
+                assert_eq!(tree, TreeId::system(Partition::Deployment).to_string());
+            }
+            Err(e) => panic!("open {open} failed for another reason: {e}"),
+            Ok(_) => panic!("open {open}: a damaged file was taken for restored records"),
+        }
+        lost.assert_others_untouched();
+    }
+
+    for (path, bytes) in &written {
+        std::fs::write(path, bytes).expect("put the table right");
+    }
+    let engine = open_journaled(&lost.store.config).expect("open");
+    lost.assert_restored(&engine);
+}
+
+/// The checkpoint's copy of the lost records is damaged as well: the open is
+/// refused each time, no rebuild is recorded and the tables that were not
+/// damaged stay as they were.
+#[test]
+fn lost_records_are_not_restored_from_a_damaged_checkpoint() {
+    let lost = LostTable::new();
+    let tables: HashSet<u64> = tree_files(&lost.checkpoint.join(records_dir()).join("tables"))
+        .into_iter()
+        .filter(|(_, bytes)| !bytes.is_empty())
+        .filter_map(|(path, _)| path.file_name()?.to_str()?.parse().ok())
+        .collect();
+    assert!(damage_records_tables(&lost.checkpoint, &tables) > 0);
+    let checkpoint = tree_files(&lost.checkpoint);
+
+    for open in 0..2 {
+        match open_journaled(&lost.store.config) {
+            Err(StorageError::DeploymentRecoveryRefused(RebuildRefusal::CheckpointDamaged)) => {}
+            Err(e) => panic!("open {open} refused for another reason: {e}"),
+            Ok(_) => panic!("open {open}: restored from a damaged checkpoint"),
+        }
+        assert!(
+            read_rebuild_intents(&lost.store.primary())
+                .expect("intents")
+                .trees
+                .is_empty()
+        );
+        lost.assert_others_untouched();
+    }
+    assert!(tree_files(&lost.checkpoint) == checkpoint);
+}
+
+/// When, beside a repair of a range, the tree is found to have lost more.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Found {
+    /// The repair has read its source and not taken the tree yet.
+    BeforeItBegins,
+    /// The repair has written the range.
+    BeforeItEnds,
+}
+
+/// Lose the rows at `lost` and `beside` of `part`, the second only once the
+/// first's repair is under way, where another check of the store finds it and
+/// records the tree as damaged.
+fn assert_damage_found_beside_a_range_is_not_forgotten(
+    part: Partition,
+    lost: &'static [u8],
+    beside: &'static [u8],
+    found: Found,
+) {
+    let store = Checkpointed::new(false);
+    let engine = open_journaled(&store.config).expect("open");
+    let id = engine.tree_id(part);
+    let tree = engine.tree(part).expect("the tree").clone();
+    tree.remove(lost, engine.next_seqno());
+    engine.persist().expect("persist");
+
+    let deployment = Arc::downgrade(engine.deployment());
+    let at = engine.next_seqno();
+    let lose_more = move || {
+        tree.remove(beside, at);
+        let deployment = deployment.upgrade().expect("the repair runs on it");
+        deployment.owe_rebuild(id).expect("record the damage");
+    };
+    match found {
+        Found::BeforeItBegins => *engine.on_ranges_read.lock() = Some(Box::new(lose_more)),
+        Found::BeforeItEnds => {
+            let mut once = Some(lose_more);
+            engine.set_rebuilt_hook(Some(Box::new(move || {
+                if let Some(lose_more) = once.take() {
+                    lose_more();
+                }
+            })));
+        }
+    }
+    let floor = engine
+        .checkpoint_replay_floor(&store.checkpoint)
+        .expect("floor");
+    let since = engine
+        .oplog_read_since(floor)
+        .expect("read the journal")
+        .expect("a journal");
+    let range = [(lost.to_vec(), lost.to_vec())];
+    let repaired = engine
+        .repair_partition_ranges_from_checkpoint(&store.checkpoint, &since, part, &range)
+        .expect("repair the range");
+    assert!(
+        matches!(repaired, Rebuild::Rebuilt { .. }),
+        "{part:?} {found:?}: {repaired:?}"
+    );
+
+    if found == Found::BeforeItEnds {
+        assert_eq!(
+            engine.pending_rebuilds().expect("intents"),
+            [id],
+            "{part:?}: the repair of the range answered for what it did not repair"
+        );
+        assert_eq!(read(&engine, part, beside), None, "{part:?}: still lost");
+        let rebuilt = engine
+            .repair_partition_from_checkpoint(&store.checkpoint, &since, part)
+            .expect("rebuild the tree");
+        assert!(matches!(rebuilt, Rebuild::Rebuilt { .. }), "{rebuilt:?}");
+    }
+    store.assert_whole(&engine);
+}
+
+fn assert_damaged_records_are_not_forgotten(found: Found) {
+    let (lost, beside) = (b"catalog:x", b"catalog:y");
+    assert_damage_found_beside_a_range_is_not_forgotten(Partition::Deployment, lost, beside, found);
+}
+
+fn assert_damaged_nodes_are_not_forgotten(found: Found) {
+    let (lost, beside) = (b"node:0:00000001", b"node:0:00000002");
+    assert_damage_found_beside_a_range_is_not_forgotten(Partition::Node, lost, beside, found);
+}
+
+/// Bug prevented: whether the tree was owed a whole rebuild was looked at
+/// before the repair had it. Damage recorded in between was left out of the
+/// repair, which then removed its record: the tree passed for whole.
+#[test]
+fn records_found_damaged_before_a_range_repair_begins_are_repaired_with_it() {
+    assert_damaged_records_are_not_forgotten(Found::BeforeItBegins);
+}
+
+/// As above for a tree whose lost range is cleared and written anew.
+#[test]
+fn nodes_found_damaged_before_a_range_repair_begins_are_repaired_with_it() {
+    assert_damaged_nodes_are_not_forgotten(Found::BeforeItBegins);
+}
+
+/// Bug prevented: a repair of a range removed the record of damage found
+/// elsewhere in the tree while it ran.
+#[test]
+fn damage_found_in_the_records_during_a_range_repair_outlives_it() {
+    assert_damaged_records_are_not_forgotten(Found::BeforeItEnds);
+}
+
+/// As above for a tree whose lost range is cleared and written anew.
+#[test]
+fn damage_found_in_the_nodes_during_a_range_repair_outlives_it() {
+    assert_damaged_nodes_are_not_forgotten(Found::BeforeItEnds);
+}
+
+/// A loss that can have taken a record of the store's own is not made good
+/// from a checkpoint, which tells what that record was.
+#[test]
+fn a_range_repair_does_not_take_the_stores_own_records_from_a_checkpoint() {
+    let store = Checkpointed::new(true);
+    let engine = open_journaled(&store.config).expect("open");
+    let lost = [(b"catalog:x".to_vec(), b"meta:probe".to_vec())];
+    let refused = engine
+        .repair_partition_ranges_from_checkpoint(
+            &store.checkpoint,
+            &[],
+            Partition::Deployment,
+            &lost,
+        )
+        .expect("a refusal");
+    assert!(
+        matches!(refused, Rebuild::Refused(RebuildRefusal::LocalStateLost)),
+        "{refused:?}"
+    );
+    store.assert_whole(&engine);
+}
+
+/// The records under a checkpoint sealed by this store are another store's,
+/// whose journal stands at the same positions: neither the seal nor the
+/// positions tell them apart, the deployment they name does. Bug prevented:
+/// the catalog was replaced with the other store's.
+#[test]
+fn the_records_of_another_store_under_our_seal_are_refused() {
+    use coordinode_core::group::{DEPLOYMENT_KEY, DeploymentId};
+    let bound = |store: &Checkpointed, id: u8, value: &[u8]| {
+        let engine = open_journaled(&store.config).expect("open");
+        engine
+            .put(
+                Partition::Deployment,
+                DEPLOYMENT_KEY,
+                &DeploymentId([id; 16]).0,
+            )
+            .expect("bind the deployment");
+        commit_record(&engine, b"catalog:whose", value);
+        let checkpoint = store.checkpoint.with_file_name(format!(
+            "{}{:020}",
+            crate::engine::rebuild::CHECKPOINT_PREFIX,
+            1
+        ));
+        engine.create_checkpoint(&checkpoint).expect("checkpoint");
+        commit_record(&engine, b"catalog:after", value);
+        (engine, checkpoint)
+    };
+    let (ours, theirs) = (Checkpointed::new(false), Checkpointed::new(false));
+    let (engine, checkpoint) = bound(&ours, 1, b"ours");
+    let (other, foreign) = bound(&theirs, 2, b"theirs");
+    let floor = engine.checkpoint_replay_floor(&checkpoint).expect("floor");
+    assert_eq!(
+        floor,
+        other.checkpoint_replay_floor(&foreign).expect("floor"),
+        "the journals stand at the same position"
+    );
+
+    let copied = checkpoint.join(records_dir());
+    std::fs::remove_dir_all(&copied).expect("take our records out");
+    let theirs_dir = foreign.join(records_dir());
+    for (path, bytes) in tree_files(&theirs_dir) {
+        let to = copied.join(path.strip_prefix(&theirs_dir).expect("under the tree"));
+        std::fs::create_dir_all(to.parent().expect("a parent")).expect("dir");
+        std::fs::write(&to, bytes).expect("copy");
+    }
+    let since = engine
+        .oplog_read_since(floor)
+        .expect("read the journal")
+        .expect("a journal");
+    assert!(!since.is_empty(), "the journal goes on past the checkpoint");
+    engine.persist().expect("persist");
+    let tables = records_table_ids(&engine);
+
+    let whole = engine.repair_partition_from_checkpoint(&checkpoint, &since, Partition::Deployment);
+    assert_eq!(
+        read(&engine, Partition::Deployment, b"catalog:whose").as_deref(),
+        Some(&b"ours"[..]),
+        "the catalog after the whole repair, which gave {whole:?}"
+    );
+    let range = [(b"catalog:a".to_vec(), b"catalog:z".to_vec())];
+    let ranged = engine.repair_partition_ranges_from_checkpoint(
+        &checkpoint,
+        &since,
+        Partition::Deployment,
+        &range,
+    );
+    for (way, refused) in [("whole", whole), ("range", ranged)] {
+        assert!(
+            matches!(
+                refused,
+                Ok(Rebuild::Refused(RebuildRefusal::OtherDeployment))
+            ),
+            "{way}: {refused:?}"
+        );
+    }
+    for key in [&b"catalog:whose"[..], b"catalog:after"] {
+        assert_eq!(
+            read(&engine, Partition::Deployment, key).as_deref(),
+            Some(&b"ours"[..])
+        );
+    }
+    assert_eq!(records_table_ids(&engine), tables);
+    assert!(engine.pending_rebuilds().expect("intents").is_empty());
 }
 
 /// The records a cut-short rebuild of the deployment's records keeps in its

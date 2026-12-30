@@ -27,8 +27,9 @@ type CatalogRange = (Vec<u8>, Vec<u8>);
 
 /// Restore the payloads the store at `engine` lost: those in `ranges` when
 /// the loss is known to lie in them, any otherwise. `damaged` says the tree
-/// holds files that do not read, and is replaced whole; it is only added to
-/// otherwise. A payload the tree lacks is taken from the `checkpoint`.
+/// holds files that do not read, and is replaced whole, with every payload it
+/// must hold, as is one owed a rebuild by now; it is only added to otherwise.
+/// A payload the tree lacks is taken from the `checkpoint`.
 ///
 /// Refused with [`RebuildRefusal::ContentLost`] when a payload the catalog
 /// names is whole in neither: every one that is left stays readable, and the
@@ -48,9 +49,8 @@ pub fn repair_payloads(
         Some(dir) => engine.content_copy(dir)?,
         None => None,
     };
-    let catalog = catalog_ranges(ranges);
-    engine.repair_content(Partition::Blob, damaged, |writer| {
-        let given = give_payloads(engine, copy.as_ref(), ranges, &catalog, writer);
+    engine.repair_content(Partition::Blob, ranges, damaged, |writer| {
+        let given = give_payloads(engine, copy.as_ref(), writer);
         // What was given to a new tree goes with it, and what comes after the
         // place the walk ended at was not looked at.
         match &given {
@@ -86,23 +86,21 @@ fn fence_lost_uploads(engine: &StorageEngine) -> StorageResult<()> {
     Ok(())
 }
 
-/// Give `writer` the payload of every entry of the `catalog` ranges, and
-/// those no entry names yet or any more: of an addition to the tree only the
-/// uploads' in `ranges`.
+/// Give `writer` the payload of every catalog entry in its ranges, and those
+/// no entry names yet or any more: of an addition to the tree only the
+/// uploads'.
 fn give_payloads(
     engine: &StorageEngine,
     copy: Option<&StorageEngine>,
-    ranges: Option<&[KeyRange]>,
-    catalog: &[CatalogRange],
     writer: &mut ContentWriter<'_>,
 ) -> StorageResult<Option<RebuildRefusal>> {
-    let mut unnamed = uploaded_payloads(engine, ranges)?;
+    let mut unnamed = uploaded_payloads(engine, writer.ranges())?;
     if writer.wants_all() {
         add_retired_payloads(engine, &mut unnamed)?;
     }
     let mut lost = 0u64;
-    for (first, last) in catalog {
-        for entry in engine.range_scan(Partition::BlobRef, first, last)? {
+    for (first, last) in catalog_ranges(writer.ranges()) {
+        for entry in engine.range_scan(Partition::BlobRef, &first, &last)? {
             let (key, value) = entry.into_owned()?;
             let (content, generation) = named_by(&key, &value)?;
             let payload = payload_key(&content, generation);
