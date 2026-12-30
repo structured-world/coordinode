@@ -437,15 +437,17 @@ impl Deployment {
         Ok(())
     }
 
-    /// Read the Raft coverage record of every partition tree.
+    /// Read the Raft coverage record of every partition tree that may hold an
+    /// entry no table does: the open ones and those being closed for being
+    /// idle.
     ///
     /// # Errors
     ///
     /// A tree read failure, or a malformed record.
     pub fn raft_coverage(&self) -> StorageResult<RaftCoverage> {
-        let open = self.coordinator.trees();
-        let mut trees = HashMap::with_capacity(open.len());
-        for (id, tree) in &open {
+        let listed = self.trees_with_closing();
+        let mut trees = HashMap::with_capacity(listed.len());
+        for (id, tree) in &listed {
             trees.insert(*id, TreeCoverage::read(tree, Domain::Raft)?);
         }
         Ok(RaftCoverage { trees })
@@ -1201,9 +1203,12 @@ impl Deployment {
     /// A tree read or flush failure.
     pub fn raft_durable_floor(&self) -> StorageResult<u64> {
         let floor = self.lowest_raft_base()?;
+        // Listed after the floor is read: a namespace opened in between is
+        // flushed with whatever it took below the floor, and one no longer
+        // listed went to its tables whole.
         // The log holds these records until this returns: they can wait for
         // room beside what the next open needs.
-        for (_, tree) in self.coordinator.trees() {
+        for (_, tree) in self.trees_with_closing() {
             self.persist_memtables_in_order(&tree, true)?;
         }
         self.sync_endpoint_devices()?;

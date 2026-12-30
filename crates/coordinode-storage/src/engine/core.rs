@@ -2060,7 +2060,7 @@ impl Deployment {
         // an install of unknown outcome above all, fails the open.
         let refused = std::cell::Cell::new(false);
         match local.compact(
-            || self.trees_unless_closing(),
+            || self.trees_with_closing(),
             || self.next_seqno(),
             |tree| {
                 self.flush_memtables(tree).inspect_err(|e| {
@@ -2070,15 +2070,9 @@ impl Deployment {
         ) {
             // Every tree now covers it durably, so a later open has nothing
             // to replay and no journal to drain again.
-            Ok(true) => {
+            Ok(()) => {
                 drop(attempt);
                 local.retire(&self.footprints)
-            }
-            // Nothing closes a namespace before the open returns; were one
-            // closing, the journal would stay for the next open to drain.
-            Ok(false) => {
-                self.local_journal = Some(local);
-                Ok(())
             }
             // Its records are replayed and synced: the journal stays as it
             // is, no longer written, until an open finds room to drain it.
@@ -9156,9 +9150,8 @@ impl Deployment {
         if compact {
             // Every tree open now, of every namespace: the journal drops an
             // entry only once each tree it reached covers it.
-            // One put off leaves the journal due: the next record compacts.
             local.compact(
-                || self.trees_unless_closing(),
+                || self.trees_with_closing(),
                 || self.next_seqno(),
                 |tree| self.flush_memtables(tree),
             )?;

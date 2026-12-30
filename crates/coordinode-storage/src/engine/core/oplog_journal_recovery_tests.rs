@@ -2201,7 +2201,7 @@ fn a_crash_inside_a_member_local_compaction_keeps_every_record() {
             .as_ref()
             .expect("a member-local journal")
             .compact(
-                || Some(engine.coordinator.sets().list()),
+                || engine.coordinator.sets().list(),
                 || engine.next_seqno(),
                 |tree| engine.flush_memtables(tree),
             )
@@ -2923,11 +2923,11 @@ fn a_periodic_fold_keeps_what_a_compaction_recorded() {
         .as_ref()
         .expect("a local journal")
         .compact(
-            || deployment.trees_unless_closing(),
+            || deployment.trees_with_closing(),
             || deployment.next_seqno(),
             |tree| deployment.flush_memtables(tree),
         );
-    assert!(compacted.expect("compact"), "put off with nothing closing");
+    compacted.expect("compact");
     for _ in 0..FOLD_EVERY {
         engine
             .commit_local(vec![member_put(b"m", b"x")], LocalSync::Deferred)
@@ -3026,7 +3026,7 @@ fn a_compaction_cut_between_two_trees_excuses_neither_from_a_lost_segment() {
         .as_ref()
         .expect("a local journal")
         .compact(
-            || Some(trees),
+            || trees,
             || deployment.next_seqno(),
             |tree| {
                 if flushed.replace(true) {
@@ -3107,16 +3107,14 @@ fn a_namespace_closed_over_a_member_journal_compaction_reopens() {
 
 /// A namespace being closed for idleness is out of the open sets before its
 /// trees are written to tables. A compaction of the member-local journal due
-/// in that moment does not see them, so it drops nothing: when the close then
-/// fails to write them and a power cut follows, their record is still there.
-/// Once the set is closed whole or back in the engine, the journal compacts
-/// again and the record stays.
+/// in that moment writes them itself before it drops their record: whether
+/// the close then succeeds or fails, a power cut after it loses nothing.
 #[test]
 fn a_compaction_during_an_idle_close_keeps_the_closing_namespaces_record() {
     use super::namespace_gates::AFTER_TAKEN;
     use lsm_tree::fs::{Fault, FaultOp, FaultRule};
-    for (close_fails, compacts_after) in [(true, false), (true, true), (false, true)] {
-        let case = format!("close fails {close_fails}, compacts after {compacts_after}");
+    for close_fails in [true, false] {
+        let case = format!("close fails {close_fails}");
         let rig = PowerRig::new();
         let mut config = rig.config();
         config.oplog_segment_max_entries = 2;
@@ -3139,11 +3137,11 @@ fn a_compaction_during_an_idle_close_keeps_the_closing_namespaces_record() {
                         .commit_local(vec![schema_put(&[b'b', i], b"x")], LocalSync::BeforeUse)
                         .expect("commit while closing");
                 }
+                // The compactions wrote the closing trees to tables, so the
+                // device flush is what the close has left to fail in.
                 if close_fails {
-                    for op in [FaultOp::Open, FaultOp::Write, FaultOp::SyncAll] {
-                        let refuse = Fault::Error(lsm_tree::io::ErrorKind::Other);
-                        faults.arm(FaultRule::new(op, refuse));
-                    }
+                    let refuse = Fault::Error(lsm_tree::io::ErrorKind::Other);
+                    faults.arm(FaultRule::new(FaultOp::SyncDevice, refuse));
                 }
             }));
         });
@@ -3158,20 +3156,11 @@ fn a_compaction_during_an_idle_close_keeps_the_closing_namespaces_record() {
         };
         rig.faults.clear();
         assert_eq!(closed.is_err(), close_fails, "{case}: {closed:?}");
-        let first_index = || {
+        let first_index = {
             let local = deployment.local_journal.as_ref().expect("a local journal");
             local.log().lock().expect("journal lock").first_index()
         };
-        assert_eq!(first_index(), 0, "{case}: dropped under a closing set");
-        if compacts_after {
-            // Due since the one put off: the next record compacts.
-            deployment
-                .engine(busy)
-                .expect("bind busy")
-                .commit_local(vec![schema_put(b"after", b"x")], LocalSync::BeforeUse)
-                .expect("commit");
-            assert_eq!(first_index(), 10, "{case}: not compacted");
-        }
+        assert_eq!(first_index, 8, "{case}: the closing set's record stayed");
         rig.cut(deployment);
         let deployment =
             open_group_deployment(&config).unwrap_or_else(|e| panic!("{case}: reopen: {e}"));
@@ -3179,6 +3168,86 @@ fn a_compaction_during_an_idle_close_keeps_the_closing_namespaces_record() {
             let engine = deployment.engine(id).expect("bind");
             let held = engine.get(Partition::Schema, key).expect("get");
             assert_eq!(held.as_deref(), Some(b"x".as_slice()), "{case}: {key:?}");
+        }
+        rig.cut(deployment);
+    }
+}
+
+/// A purge of the consensus log due while an idle namespace is being closed
+/// sees its trees too: the floor stays at the bound they have, so an entry
+/// only they lack is kept, and what lies below the floor is in tables whether
+/// the close then succeeds or fails. Read off the open trees alone, the floor
+/// passed an entry no table held yet.
+#[test]
+fn a_log_purge_during_an_idle_close_keeps_what_the_closing_trees_lack() {
+    use super::namespace_gates::AFTER_TAKEN;
+    use lsm_tree::fs::{Fault, FaultOp, FaultRule};
+    for close_fails in [true, false] {
+        let case = format!("close fails {close_fails}");
+        let rig = PowerRig::new();
+        let config = rig.config();
+        let deployment = open_group_deployment(&config).expect("open");
+        let idle = deployment.create_namespace("idle").expect("idle");
+        let busy = deployment.create_namespace("busy").expect("busy");
+        deployment.reset_raft_coverage(0, &[]).expect("establish");
+        // Entry `index` writes its own key of the namespace, at a commit
+        // timestamp past the resets and folds before it.
+        let apply = |deployment: &Deployment, namespace: NamespaceId, index: u8| {
+            let put = Mutation::Put {
+                partition: PartitionId::Node,
+                key: vec![b'k', index],
+                value: b"x".to_vec(),
+            };
+            let unit = coordinode_core::txn::proposal::in_namespace(namespace, [put]);
+            let at = deployment.next_seqno();
+            deployment
+                .apply_raft_proposal(&unit, at, u64::from(index), 0, |_| false)
+                .expect("apply");
+        };
+        apply(&deployment, idle, 0);
+        deployment.fold_raft_coverage(0, 1, b"id-of-0", |_| false);
+        apply(&deployment, idle, 1);
+
+        let floor = std::rc::Rc::new(std::cell::Cell::new(None));
+        AFTER_TAKEN.with(|hook| {
+            let (deployment, floor) = (Arc::clone(&deployment), std::rc::Rc::clone(&floor));
+            let faults = Arc::clone(&rig.faults);
+            *hook.borrow_mut() = Some(Box::new(move || {
+                apply(&deployment, busy, 2);
+                deployment.fold_raft_coverage(0, 3, b"id-of-2", |_| false);
+                floor.set(Some(deployment.raft_durable_floor().expect("floor")));
+                // The floor wrote the closing trees to tables, so the device
+                // flush is what the close has left to fail in.
+                if close_fails {
+                    let refuse = Fault::Error(lsm_tree::io::ErrorKind::Other);
+                    faults.arm(FaultRule::new(FaultOp::SyncDevice, refuse));
+                }
+            }));
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while floor.get().is_none() {
+            assert!(std::time::Instant::now() < deadline, "{case}: never taken");
+            let closed = deployment.close_idle_namespaces();
+            assert!(
+                closed.is_ok() || floor.get().is_some(),
+                "{case}: {closed:?}"
+            );
+        }
+        rig.faults.clear();
+        assert_eq!(deployment.namespace_is_open(idle), close_fails, "{case}");
+        assert_eq!(floor.get(), Some(1), "{case}: entry 1 is the closing one's");
+
+        rig.cut(deployment);
+        let deployment = open_group_deployment(&config).expect("reopen");
+        for (namespace, index) in [(idle, 0u8), (idle, 1), (busy, 2)] {
+            let engine = deployment.engine(namespace).expect("bind");
+            let held = engine
+                .get(Partition::Node, &[b'k', index])
+                .expect("read the entry's key");
+            assert_eq!(held.as_deref(), Some(b"x".as_slice()), "{case}: {index}");
+            let tree = TreeId::namespace(namespace, Partition::Node);
+            let coverage = deployment.raft_coverage().expect("coverage");
+            assert!(coverage.holds(tree, u64::from(index), 0), "{case}: {index}");
         }
         rig.cut(deployment);
     }

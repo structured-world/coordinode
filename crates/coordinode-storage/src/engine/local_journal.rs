@@ -464,15 +464,12 @@ impl LocalJournal {
     /// Fold the base of every tree that holds local records, flush those
     /// trees through `flush`, record in the recording tree that every tree
     /// holds what lies below, and only then drop the segments below.
-    /// `trees` lists every tree open now, of every namespace: an entry is
-    /// dropped only once each tree it reached covers it. A tree not listed is
-    /// a dropped namespace's, whose entries nothing needs, or one closed for
-    /// being idle, whose tables hold what it took. It returns `None` while a
-    /// set of trees is out of reach with entries in no table: nothing is
-    /// dropped then, and the next record written tries again.
-    /// `fold_seqno` hands out a seqno above every one applied so far.
-    ///
-    /// Returns whether the journal was compacted.
+    /// `trees` lists every tree that may hold an entry no table does, of
+    /// every namespace, one being closed included: an entry is dropped only
+    /// once each tree it reached covers it. A tree not listed is a dropped
+    /// namespace's, whose entries nothing needs, or one closed for being
+    /// idle, whose tables hold what it took. `fold_seqno` hands out a seqno
+    /// above every one applied so far.
     ///
     /// # Errors
     ///
@@ -480,10 +477,10 @@ impl LocalJournal {
     /// `trees` lacks the recording tree.
     pub(crate) fn compact(
         &self,
-        trees: impl FnOnce() -> Option<Vec<(TreeId, AnyTree)>>,
+        trees: impl FnOnce() -> Vec<(TreeId, AnyTree)>,
         fold_seqno: impl Fn() -> u64,
         flush: impl Fn(&AnyTree) -> StorageResult<()>,
-    ) -> StorageResult<bool> {
+    ) -> StorageResult<()> {
         let below = {
             let mut folded = self.coverage.lock_folded();
             // The bound is taken before the trees are listed: an entry below
@@ -494,10 +491,7 @@ impl LocalJournal {
             // Drawn under the fold lock: a fold that ran before it wrote an
             // older base at a lower seqno, which must not hide this one.
             let at = fold_seqno();
-            let Some(trees) = trees() else {
-                tracing::debug!(dir = %self.dir.display(), "local journal compaction put off");
-                return Ok(false);
-            };
+            let trees = trees();
             #[cfg(test)]
             run_after_listing();
             let Some((_, recording)) = trees.iter().find(|(id, _)| *id == RECORDING) else {
@@ -534,7 +528,7 @@ impl LocalJournal {
         drop(log);
         self.since_compaction.store(0, Ordering::Relaxed);
         tracing::debug!(dir = %self.dir.display(), removed, below, "local journal compacted");
-        Ok(true)
+        Ok(())
     }
 
     /// Remove the journal's directory once [`Self::compact`] left every

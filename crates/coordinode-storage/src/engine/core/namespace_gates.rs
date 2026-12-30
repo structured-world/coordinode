@@ -7,9 +7,11 @@
 use std::sync::Arc;
 
 use coordinode_core::namespace::{NamespaceId, NamespaceStorage};
+use lsm_tree::AnyTree;
 
 use super::Deployment;
 use crate::engine::open_sets::SetTrees;
+use crate::engine::scope::TreeId;
 use crate::error::{StorageError, StorageResult};
 
 /// One namespace's opens and closes in flight.
@@ -33,16 +35,17 @@ struct Gate {
     /// An open of the set failed part way and may have left files: a drop
     /// has them removed although no set of the namespace is open or closed.
     left_files: bool,
-    /// The set is out of the engine to be closed and its memtables may hold
-    /// what no table does. Set and cleared together with the set's removal
-    /// and return, so the open sets and this flag never both miss it.
-    unwritten: bool,
+    /// The trees of a set out of the engine to be closed, while their
+    /// memtables may hold what no table does. Set and cleared together with
+    /// the set's removal and return, so the open sets and this list never
+    /// both miss them.
+    unwritten: Vec<(TreeId, AnyTree)>,
 }
 
 impl Gate {
     /// Whether the entry holds nothing a later open, close or drop needs.
     fn idle(&self) -> bool {
-        self.closing.is_empty() && !self.left_files && !self.unwritten
+        self.closing.is_empty() && !self.left_files && self.unwritten.is_empty()
     }
 }
 
@@ -179,18 +182,18 @@ impl Deployment {
         held
     }
 
-    /// Every open tree; `None` while a namespace's set is out of the engine
-    /// to be closed with entries that may be in no table, which no list of
-    /// the open trees shows.
-    pub(super) fn trees_unless_closing(
-        &self,
-    ) -> Option<Vec<(crate::engine::scope::TreeId, lsm_tree::AnyTree)>> {
-        // Under the table, where such a set leaves and returns.
+    /// Every tree that may hold an entry no table does: the open ones and
+    /// those of a set out of the engine to be closed and not yet written to
+    /// tables. What drops a log's entries flushes these; a tree not listed
+    /// has in its tables everything it took.
+    pub(super) fn trees_with_closing(&self) -> Vec<(TreeId, AnyTree)> {
+        // Under the table, where a closing set leaves and returns.
         let table = self.namespace_gates.table.lock();
-        if table.by_namespace.values().any(|gate| gate.unwritten) {
-            return None;
+        let mut trees = self.coordinator.sets().list();
+        for gate in table.by_namespace.values() {
+            trees.extend(gate.unwritten.iter().cloned());
         }
-        Some(self.coordinator.sets().list())
+        trees
     }
 
     /// Take namespace `id`'s set out of the engine and have its directories
@@ -231,8 +234,8 @@ impl Deployment {
 
 impl Turn<'_> {
     /// Take the namespace's set out of the engine to close it; `None` when it
-    /// is not open. Until [`Self::written`] or [`Self::put_back`], it counts
-    /// as holding entries no table does.
+    /// is not open. Until [`Self::written`] or [`Self::put_back`], its trees
+    /// stay in [`Deployment::trees_with_closing`].
     pub(super) fn take_unwritten(&self) -> Option<Arc<SetTrees>> {
         let taken = {
             let mut table = self.deployment.namespace_gates.table.lock();
@@ -241,7 +244,7 @@ impl Turn<'_> {
                 .by_namespace
                 .entry(self.namespace)
                 .or_default()
-                .unwritten = true;
+                .unwritten = taken.iter().map(|(id, tree)| (id, tree.clone())).collect();
             taken
         };
         #[cfg(test)]
@@ -253,10 +256,13 @@ impl Turn<'_> {
 
     /// The set taken by [`Self::take_unwritten`] is whole in its tables.
     pub(super) fn written(&self) {
-        let mut table = self.deployment.namespace_gates.table.lock();
-        if let Some(gate) = table.by_namespace.get_mut(&self.namespace) {
-            gate.unwritten = false;
-        }
+        let written = {
+            let mut table = self.deployment.namespace_gates.table.lock();
+            let gate = table.by_namespace.get_mut(&self.namespace);
+            gate.map(|gate| std::mem::take(&mut gate.unwritten))
+        };
+        // Let go outside the table: other namespaces' turns go through it.
+        drop(written);
     }
 
     /// Put `set`, taken by [`Self::take_unwritten`] and not closed, back into
@@ -341,8 +347,9 @@ impl Turn<'_> {
                     // with them what an earlier failed open left.
                     gate.dropped = false;
                     gate.left_files = false;
-                    // Nothing of a dropped namespace is needed again.
-                    gate.unwritten = false;
+                    // Nothing of a dropped namespace is needed again. `set`
+                    // holds the trees, so none closes under the table.
+                    gate.unwritten = Vec::new();
                     drop(table);
                     // This open may have taken the series after the drop.
                     deployment.table_metrics.drop_namespace(self.namespace);
@@ -355,8 +362,8 @@ impl Turn<'_> {
                 if storage.is_none() && scan_epoch == self.scan_epoch {
                     // The open set holds the files from here on.
                     gate.left_files = false;
-                    // A list of the open trees shows it again.
-                    gate.unwritten = false;
+                    // The open sets show its trees again.
+                    gate.unwritten = Vec::new();
                     deployment.coordinator.sets().insert(Arc::clone(&set));
                     return Ok(set);
                 }

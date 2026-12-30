@@ -540,17 +540,71 @@ fn holds_segments(dirs: &[std::path::PathBuf]) -> Result<bool, io::Error> {
 ///
 /// # Errors
 ///
-/// The coverage records cannot be read or decoded.
+/// The coverage records or the purge point cannot be read or decoded.
 pub(crate) fn applied_point(engine: &StorageEngine) -> Result<Option<LogId>, io::Error> {
     let coverage = engine
         .raft_coverage()
         .map_err(|e| io::Error::other(format!("read raft coverage: {e}")))?;
-    match coverage.resume_point() {
-        Some((_, payload)) if !payload.is_empty() => rmp_serde::from_slice(payload)
+    resume_after(engine, &coverage)
+}
+
+/// The entry the applies resume after over trees recorded as `coverage`: the
+/// one before the lowest base, or the purge point when only namespaces closed
+/// for being idle stand below it.
+///
+/// A closed namespace's trees keep the base they closed with while the log is
+/// purged past it for the others: the purge waits until every entry it drops
+/// is in tables, theirs included. A tree of the deployment's own set never
+/// closes, so one below the purge point keeps the lowest base, and the start
+/// is refused as behind the log. So does any tree or table that lost rows or
+/// whose rebuild did not finish, whatever its base: a rebuild takes the base
+/// away until it ends, and a base missing for that reason proves nothing.
+///
+/// # Errors
+///
+/// The purge point, a base's log id or the record of the owed rebuilds cannot
+/// be read or decoded.
+fn resume_after(
+    engine: &StorageEngine,
+    coverage: &coordinode_storage::engine::core::RaftCoverage,
+) -> Result<Option<LogId>, io::Error> {
+    use coordinode_storage::engine::scope::Scope;
+
+    let Some((next, payload)) = coverage.resume_point() else {
+        return Ok(None);
+    };
+    let lowest = if payload.is_empty() {
+        None
+    } else {
+        rmp_serde::from_slice(payload)
             .map(Some)
-            .map_err(|e| io::Error::other(format!("raft coverage base log id: {e}"))),
-        _ => Ok(None),
-    }
+            .map_err(|e| io::Error::other(format!("raft coverage base log id: {e}")))?
+    };
+    let purged: Option<LogId> = load_stored(engine, Partition::Raft, KEY_PURGED)?;
+    let Some(purged) = purged.filter(|purged| purged.index >= next) else {
+        return Ok(lowest);
+    };
+    let owes_a_rebuild = !engine
+        .pending_rebuilds()
+        .map_err(|e| io::Error::other(format!("read the owed rebuilds: {e}")))?
+        .is_empty()
+        || !engine
+            .pending_table_rebuilds()
+            .map_err(|e| io::Error::other(format!("read the owed table rebuilds: {e}")))?
+            .is_empty()
+        || engine.open_repairs().iter().any(|repair| repair.is_lossy())
+        || !engine.lossy_tables().is_empty();
+    let system_behind = coverage.trees().any(|tree| {
+        !matches!(tree.scope, Scope::Namespace(_))
+            && coverage
+                .base_of(tree)
+                .is_some_and(|base| base <= purged.index)
+    });
+    Ok(if owes_a_rebuild || system_behind {
+        lowest
+    } else {
+        Some(purged)
+    })
 }
 
 /// What opening the log does when the disk lost entries already committed.
@@ -2714,7 +2768,8 @@ impl CoordinodeStateMachine {
     /// The applied position is read from the partition trees' Raft coverage
     /// records, not from a key of its own: each tree flushes on its own
     /// schedule, so the position every tree holds is the lowest of their
-    /// bases, and openraft re-delivers from there.
+    /// bases, and openraft re-delivers from there; a namespace closed for
+    /// being idle does not hold it below the purge point ([`resume_after`]).
     ///
     /// # Errors
     ///
@@ -2730,17 +2785,7 @@ impl CoordinodeStateMachine {
             .raft_coverage()
             .map_err(|e| io::Error::other(format!("read raft coverage: {e}")))?;
         let (last_applied, replay_skip) = match coverage.resume_point() {
-            Some((_, payload)) => {
-                let last_applied: Option<openraft::type_config::alias::LogIdOf<TypeConfig>> =
-                    if payload.is_empty() {
-                        None
-                    } else {
-                        Some(rmp_serde::from_slice(payload).map_err(|e| {
-                            io::Error::other(format!("raft coverage base log id: {e}"))
-                        })?)
-                    };
-                (last_applied, Some(coverage))
-            }
+            Some(_) => (resume_after(&engine, &coverage)?, Some(coverage)),
             None if Self::load_log_id(&engine, KEY_SM_APPLIED)?.is_some() => {
                 return Err(io::Error::other(
                     "this store applied Raft entries without an apply-coverage record, so \

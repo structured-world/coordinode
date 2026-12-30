@@ -8,6 +8,7 @@ use coordinode_core::txn::proposal::PartitionId;
 use coordinode_core::txn::timestamp::Timestamp;
 use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
 use coordinode_storage::engine::footprint::{Admit, FileCharge};
+use coordinode_storage::engine::scope::{Scope, TreeId};
 
 /// A unit of the store's namespace: its marker, then the operations listed.
 macro_rules! unit {
@@ -5678,6 +5679,153 @@ fn data_holds_through(config: &StorageConfig, through: LogId) {
             &rmp_serde::to_vec(&through).expect("encode"),
         )
         .expect("coverage");
+}
+
+/// The bound the trees of [`purged_past_some_trees`] left behind stand at,
+/// and the entry its log is purged through, from a later term.
+const BEHIND: (u64, u64) = (1, 2);
+const PURGED: (u64, u64) = (2, 8);
+
+/// A store whose log is purged through [`PURGED`], every tree holding the
+/// entries through it but those `behind` names, which record [`BEHIND`].
+fn purged_past_some_trees(
+    behind: impl Fn(&StorageEngine, TreeId) -> bool,
+) -> (tempfile::TempDir, StorageConfig, Arc<StorageEngine>) {
+    let (dir, engine) = test_engine();
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path(),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let encoded = |(term, index)| rmp_serde::to_vec(&log_id(term, index)).expect("encode");
+    engine
+        .reset_raft_coverage(BEHIND.1 + 1, &encoded(BEHIND))
+        .expect("coverage");
+    engine.fold_raft_coverage(0, PURGED.1 + 1, &encoded(PURGED), |tree| {
+        behind(&engine, tree)
+    });
+    engine
+        .put(Partition::Raft, KEY_PURGED, &encoded(PURGED))
+        .expect("purge point");
+    engine.persist().expect("persist");
+    (dir, config, engine)
+}
+
+/// The entry a member resumes after, told alike to the log's open, the
+/// offline survey and the state machine.
+async fn resumed_after(engine: &Arc<StorageEngine>) -> Option<LogId> {
+    let applied = applied_point(engine).expect("applied point");
+    let surveyed = offline_reset::survey(engine).expect("survey").applied;
+    assert_eq!(surveyed, applied, "the survey");
+    let mut sm = CoordinodeStateMachine::new(Arc::clone(engine)).expect("state machine");
+    let (resumed, _) = sm.applied_state().await.expect("applied state");
+    assert_eq!(resumed, applied, "the state machine");
+    applied
+}
+
+/// Trees of a namespace below the purge point were closed whole before it:
+/// the member resumes after the very entry the log was purged through, term
+/// included. A purge that reached no tree's bound leaves the bound.
+#[tokio::test]
+async fn a_member_resumes_after_the_purge_over_a_closed_namespaces_trees() {
+    let in_namespace = |_: &StorageEngine, tree: TreeId| matches!(tree.scope, Scope::Namespace(_));
+    let (_dir, _, engine) = purged_past_some_trees(in_namespace);
+    let resumed = resumed_after(&engine).await;
+    assert_eq!(resumed, Some(log_id(PURGED.0, PURGED.1)));
+
+    let encoded = rmp_serde::to_vec(&log_id(1, 1)).expect("encode");
+    engine
+        .put(Partition::Raft, KEY_PURGED, &encoded)
+        .expect("an earlier purge point");
+    let resumed = resumed_after(&engine).await;
+    assert_eq!(resumed, Some(log_id(BEHIND.0, BEHIND.1)));
+}
+
+/// A tree of the deployment's own set never closes, so one below the purge
+/// point lost what the log no longer holds: its bound stands.
+#[tokio::test]
+async fn a_system_tree_behind_the_purge_keeps_its_bound() {
+    let records = |_: &StorageEngine, tree| tree == TreeId::system(Partition::Deployment);
+    let (_dir, _, engine) = purged_past_some_trees(records);
+    let resumed = resumed_after(&engine).await;
+    assert_eq!(resumed, Some(log_id(BEHIND.0, BEHIND.1)));
+}
+
+/// A tree under a rebuild has no bound until the rebuild ends, so it is not
+/// among those below the purge point. While it is owed, the closed trees
+/// beside it do not raise the position, here or after a restart; the rebuild
+/// done, they do. Bug prevented: the missing bound passed for a whole tree.
+#[tokio::test]
+async fn an_unfinished_rebuild_keeps_the_position_below_the_purge() {
+    let in_namespace = |_: &StorageEngine, tree: TreeId| matches!(tree.scope, Scope::Namespace(_));
+    let (_dir, config, engine) = purged_past_some_trees(in_namespace);
+    drop(
+        engine
+            .begin_partition_rebuild(Partition::Node, &Vec::new())
+            .expect("begin"),
+    );
+    let node = engine.tree_id(Partition::Node);
+    let base = engine.raft_coverage().expect("coverage").base_of(node);
+    assert_eq!(base, None, "the tree under the rebuild has no bound");
+    let bound = Some(log_id(BEHIND.0, BEHIND.1));
+    assert_eq!(resumed_after(&engine).await, bound);
+    drop(engine);
+
+    let engine = Arc::new(StorageEngine::open(&config).expect("reopen"));
+    assert_eq!(engine.pending_rebuilds().expect("owed"), [node]);
+    assert_eq!(resumed_after(&engine).await, bound, "after a restart");
+
+    let repair = engine
+        .begin_partition_rebuild(Partition::Node, &Vec::new())
+        .expect("begin again");
+    let through = log_id(PURGED.0, PURGED.1);
+    let encoded = rmp_serde::to_vec(&through).expect("encode");
+    engine
+        .finish_raft_rebuild(repair, PURGED.1 + 1, &encoded)
+        .expect("finish");
+    assert_eq!(resumed_after(&engine).await, Some(through), "rebuilt");
+}
+
+/// A tree the open repaired without some of its rows holds less than the
+/// purge found in it: until it is rebuilt the position stays below the purge.
+#[tokio::test]
+async fn a_tree_repaired_with_loss_keeps_the_position_below_the_purge() {
+    let (dir, config, engine) = purged_past_some_trees(|engine, tree| {
+        matches!(tree.scope, Scope::Namespace(_)) && tree != engine.tree_id(Partition::Node)
+    });
+    engine
+        .put(Partition::Node, b"node:1:1", b"lost")
+        .expect("put");
+    engine.persist().expect("persist");
+    let node = engine.tree_id(Partition::Node);
+    drop(engine);
+    let tree = dir.path().join(node.dir());
+    for entry in std::fs::read_dir(&tree).expect("list the tree") {
+        let path = entry.expect("entry").path();
+        let name = path.file_name().expect("name").to_string_lossy();
+        // The version files: without them the open rebuilds the tree from
+        // its tables.
+        let version = name.strip_prefix('v').or(name.strip_prefix("edits-"));
+        if version.is_some_and(|id| id.parse::<u64>().is_ok()) {
+            std::fs::remove_file(&path).expect("lose a version file");
+        }
+    }
+    for entry in std::fs::read_dir(tree.join("tables")).expect("list the tables") {
+        let path = entry.expect("entry").path();
+        let zeroed = vec![0; std::fs::read(&path).expect("read a table").len()];
+        std::fs::write(&path, zeroed).expect("damage a table");
+    }
+
+    let engine = Arc::new(StorageEngine::open(&config).expect("reopen repairs the tree"));
+    let repairs = engine.open_repairs();
+    assert!(
+        repairs.iter().any(|r| r.tree == node && r.is_lossy()),
+        "{repairs:?}"
+    );
+    let resumed = resumed_after(&engine).await;
+    assert_eq!(resumed, Some(log_id(BEHIND.0, BEHIND.1)));
 }
 
 /// A member alone whose loss record names entries its data already holds
