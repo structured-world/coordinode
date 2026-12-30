@@ -1880,8 +1880,26 @@ async fn a_power_cut_inside_an_install_keeps_the_membership_before_it() {
     let current = current.expect("an entry is applied").meta;
     assert_eq!(current.last_log_id, applied);
     assert_eq!(current.last_membership, before);
-    let voters: Vec<u64> = known_voters(&engine).expect("read").into_iter().collect();
-    assert_eq!(voters, [1, 2, 3], "who may hold what the member lacks");
+    // The report of an offline reset keeps the two apart, and the reset is
+    // refused for either.
+    let survey = offline_reset::survey(&engine).expect("survey");
+    assert_eq!(survey.voters, [1, 2], "the voters applied");
+    assert_eq!(survey.membership_at, Some(log_id(1, 0)));
+    assert_eq!(
+        survey.known_voters,
+        [1, 2, 3],
+        "who may hold what the member lacks"
+    );
+    let alone = offline_reset::Survey {
+        member: Some(MemberBinding { node: 1, group: 0 }),
+        voters: vec![1],
+        known_voters: vec![1, 3],
+        ..survey
+    };
+    assert!(matches!(
+        offline_reset::plan(&alone),
+        Err(offline_reset::Refusal::OtherVoters { voters }) if voters == [1, 3]
+    ));
 
     let snapshot = received(&engine, &bytes);
     sm.install_snapshot(&meta, snapshot)
@@ -6977,7 +6995,7 @@ async fn an_offline_reset_is_refused_where_no_safe_point_exists() {
         Err(Refusal::NoMember)
     ));
     let shared = offline_reset::Survey {
-        voters: vec![1, 2],
+        known_voters: vec![1, 2],
         ..survey.clone()
     };
     assert!(matches!(

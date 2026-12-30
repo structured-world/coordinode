@@ -199,7 +199,12 @@ pub type StoredMembership = openraft::StoredMembership<CommittedLeaderId, Member
 const KEY_VOTE: &[u8] = b"raft:vote";
 const KEY_COMMITTED: &[u8] = b"raft:committed";
 const KEY_SM_APPLIED: &[u8] = b"raft:sm:applied";
+/// The membership entry applied last, with its position; absent from an
+/// install to the next membership entry applied. [`stored_membership`] says
+/// which membership the member stands at.
 const KEY_SM_MEMBERSHIP: &[u8] = coordinode_core::group::APPLIED_MEMBERSHIP_KEY;
+/// The [`SnapshotMembership`] of the snapshot installed last, finished or
+/// not: its voters are the member's own only once the snapshot is whole.
 const KEY_SM_INSTALLED: &[u8] = coordinode_core::group::INSTALLED_MEMBERSHIP_KEY;
 const KEY_PURGED: &[u8] = b"raft:purged";
 /// The committed entry a member's disk lost and its peers still hold; present

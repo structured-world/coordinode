@@ -10,9 +10,9 @@ use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::oplog::SegmentReader;
 
 use super::{
-    ConsensusBinding, KEY_CATCH_UP, KEY_COMMITTED, KEY_MEMBER, KEY_PURGED, KEY_SM_MEMBERSHIP,
-    KEY_VOTE, LocalSync, LocalWrite, LogId, MemberBinding, StoredMembership, Vote, load_stored,
-    raft_oplog_dirs, refresh_promises,
+    ConsensusBinding, KEY_CATCH_UP, KEY_COMMITTED, KEY_MEMBER, KEY_PURGED, KEY_SM_INSTALLED,
+    KEY_SM_MEMBERSHIP, KEY_VOTE, LocalSync, LocalWrite, LogId, MemberBinding, SnapshotMembership,
+    StoredMembership, Vote, load_stored, raft_oplog_dirs, refresh_promises,
 };
 
 /// One segment file of the log, as its complete entries read.
@@ -37,11 +37,15 @@ pub struct SegmentSurvey {
 pub struct Survey {
     /// The member and group the records are of.
     pub member: Option<MemberBinding>,
-    /// The voters of the membership the state machine last applied, and of a
-    /// snapshot whose install did not finish.
+    /// The voters of the membership the member stands at: the one applied
+    /// last, by an entry or a whole snapshot.
     pub voters: Vec<u64>,
-    /// The entry that membership was applied from.
+    /// The entry that membership is of.
     pub membership_at: Option<LogId>,
+    /// Every voter the records name: [`Self::voters`], and those of a
+    /// snapshot whose install did not finish, which the member never applied.
+    /// Each may hold what this member lacks.
+    pub known_voters: Vec<u64>,
     /// The member's vote.
     pub vote: Option<Vote>,
     /// The commit point recorded.
@@ -64,13 +68,22 @@ fn describe_record(key: &[u8], value: Option<&[u8]>) -> String {
     let Some(value) = value else {
         return "deleted".to_string();
     };
+    let members = |m: &StoredMembership| {
+        format!(
+            "log_id={:?} voters={:?}",
+            m.log_id(),
+            m.membership().voter_ids().collect::<Vec<_>>()
+        )
+    };
     let decoded = match key {
         KEY_VOTE => rmp_serde::from_slice::<Vote>(value).map(|v| format!("{v:?}")),
-        KEY_SM_MEMBERSHIP => rmp_serde::from_slice::<StoredMembership>(value).map(|m| {
+        KEY_SM_MEMBERSHIP => rmp_serde::from_slice::<StoredMembership>(value).map(|m| members(&m)),
+        KEY_SM_INSTALLED => rmp_serde::from_slice::<SnapshotMembership>(value).map(|m| {
             format!(
-                "log_id={:?} voters={:?}",
-                m.log_id(),
-                m.membership().voter_ids().collect::<Vec<_>>()
+                "snapshot of the entries below {}: {}; before it: {}",
+                m.next,
+                members(&m.installed),
+                members(&m.before)
             )
         }),
         _ => rmp_serde::from_slice::<LogId>(value).map(|id| format!("{id:?}")),
@@ -184,8 +197,12 @@ pub fn survey(engine: &StorageEngine) -> Result<Survey, io::Error> {
     segments.sort_by_key(|s| s.entries.first().map_or(u64::MAX, |&(index, _)| index));
     Ok(Survey {
         member: load_stored(engine, Partition::Raft, KEY_MEMBER)?,
-        voters: super::known_voters(engine)?.into_iter().collect(),
+        voters: membership
+            .iter()
+            .flat_map(|m| m.membership().voter_ids())
+            .collect(),
         membership_at: membership.as_ref().and_then(|m| *m.log_id()),
+        known_voters: super::known_voters(engine)?.into_iter().collect(),
         // A vote left of a history whose beginning is lost may not be the
         // last one given: it names no term to go on from.
         vote: if engine.member_records_lost() {
@@ -240,11 +257,11 @@ pub enum Refusal {
     NoMember,
     /// Other voters hold the group's log.
     #[error(
-        "the group's voters are {voters:?}: the other members hold the log, and this member \
-         catches up from them instead"
+        "the group's voters known to this member are {voters:?}: the others may hold the log, \
+         and this member catches up from them instead"
     )]
     OtherVoters {
-        /// The voters of the applied membership.
+        /// [`Survey::known_voters`].
         voters: Vec<u64>,
     },
     /// No applied point is recorded, so no state of the data can be named.
@@ -277,9 +294,13 @@ pub enum Refusal {
 /// A [`Refusal`] naming what keeps the reset from being safe.
 pub fn plan(survey: &Survey) -> Result<Plan, Refusal> {
     let member = survey.member.ok_or(Refusal::NoMember)?;
-    if survey.voters.iter().any(|&voter| voter != member.node) {
+    if survey
+        .known_voters
+        .iter()
+        .any(|&voter| voter != member.node)
+    {
         return Err(Refusal::OtherVoters {
-            voters: survey.voters.clone(),
+            voters: survey.known_voters.clone(),
         });
     }
     let recovery_point = survey.applied.ok_or(Refusal::NoAppliedPoint)?;

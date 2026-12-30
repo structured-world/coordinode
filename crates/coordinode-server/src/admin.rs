@@ -151,13 +151,31 @@ pub(crate) fn run_raft_reset(
     Ok(())
 }
 
+/// The voters the member applied, with the entry they are of, and apart from
+/// them those only an unfinished snapshot names: no position was applied for
+/// these.
+fn describe_voters(survey: &coordinode_raft::storage::offline_reset::Survey) -> String {
+    let applied = format!(
+        "{:?} (applied from {:?})",
+        survey.voters, survey.membership_at
+    );
+    let unapplied: Vec<u64> = survey
+        .known_voters
+        .iter()
+        .copied()
+        .filter(|voter| !survey.voters.contains(voter))
+        .collect();
+    if unapplied.is_empty() {
+        applied
+    } else {
+        format!("{applied}; {unapplied:?} named by a snapshot whose install did not finish")
+    }
+}
+
 /// Print what `survey` found.
 fn print_survey(survey: &coordinode_raft::storage::offline_reset::Survey) {
     println!("member:    {:?}", survey.member);
-    println!(
-        "voters:    {:?} (applied from {:?})",
-        survey.voters, survey.membership_at
-    );
+    println!("voters:    {}", describe_voters(survey));
     println!("vote:      {:?}", survey.vote);
     println!("committed: {:?}", survey.committed);
     println!("purged:    {:?}", survey.purged);

@@ -20,6 +20,42 @@ fn gzip_input_is_transparently_decompressed() {
     assert_eq!(out, plain);
 }
 
+/// The report of an offline Raft reset gives a position to the voters the
+/// member applied alone: one that only an unfinished snapshot names is said
+/// to be of that snapshot. Bug prevented: all of them were printed as applied
+/// from the entry of the first.
+#[test]
+fn a_voter_of_an_unfinished_snapshot_is_not_reported_as_applied() {
+    use coordinode_raft::storage::{CommittedLeaderId, LogId, offline_reset::Survey};
+    let applied = LogId::new(
+        CommittedLeaderId {
+            term: 1,
+            node_id: 1,
+        },
+        7,
+    );
+    let mut survey = Survey {
+        member: None,
+        voters: vec![1, 2],
+        membership_at: Some(applied),
+        known_voters: vec![1, 2, 3],
+        vote: None,
+        committed: None,
+        purged: None,
+        catch_up: None,
+        applied: None,
+        segments: Vec::new(),
+        record_history: Vec::new(),
+    };
+    let standing = format!("[1, 2] (applied from {:?})", Some(applied));
+    assert_eq!(
+        super::describe_voters(&survey),
+        format!("{standing}; [3] named by a snapshot whose install did not finish")
+    );
+    survey.known_voters = vec![1, 2];
+    assert_eq!(super::describe_voters(&survey), standing);
+}
+
 /// The backup an offline Raft reset takes first copies a member's data
 /// directory whole: every file at every depth with its bytes, synced on
 /// every platform (a read-only handle cannot be flushed on Windows, and a
