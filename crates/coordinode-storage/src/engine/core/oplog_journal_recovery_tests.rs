@@ -24,6 +24,8 @@ use crate::engine::scope::{NamespaceId, TreeId};
 use crate::error::{StorageError, StorageResult};
 use coordinode_core::txn::write_concern::Journal;
 
+mod journal_tail;
+mod member_checkpoint;
 mod records_transfer;
 mod unjournalled_commit;
 

@@ -34,7 +34,7 @@ use crate::oplog::entry::{OplogEntry, OplogOp};
 use crate::oplog::manager::FoundLog;
 use crate::placement::partition_wire_tag;
 
-/// What [`AFTER_LISTING`] runs.
+/// What [`AFTER_LISTING`], [`AFTER_APPEND`] and [`ON_APPEND_WAIT`] run.
 #[cfg(test)]
 type ListingHook = Box<dyn FnOnce()>;
 
@@ -51,6 +51,43 @@ std::thread_local! {
 #[cfg(test)]
 fn run_after_listing() {
     let hook = AFTER_LISTING.with(|hook| hook.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Runs once on this thread between the append of a local entry and its
+    /// apply: the moment a cut must wait out.
+    pub(crate) static AFTER_APPEND: core::cell::RefCell<Option<ListingHook>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// Run this thread's [`AFTER_APPEND`] hook, if one is set.
+#[cfg(test)]
+fn run_after_append() {
+    let hook = AFTER_APPEND.with(|hook| hook.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Runs once when this thread's append finds the journal held by another:
+    /// it waits there next.
+    pub(crate) static ON_APPEND_WAIT: core::cell::RefCell<Option<ListingHook>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// Run this thread's [`ON_APPEND_WAIT`] hook, if one is set and `log` is held.
+#[cfg(test)]
+fn run_on_append_wait(log: &Mutex<EmbeddedOplog>) {
+    if !matches!(log.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+        return;
+    }
+    let hook = ON_APPEND_WAIT.with(|hook| hook.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
@@ -76,7 +113,33 @@ pub(crate) enum Compaction {
 
 /// The tree whose local base records what every tree holds: the member's own
 /// consensus tree, which no other member's copy ever replaces.
-const RECORDING: TreeId = TreeId::system(Partition::Raft);
+pub(crate) const RECORDING: TreeId = TreeId::system(Partition::Raft);
+
+/// The base of a copy's recording tree and the removal of the markers it
+/// stands for.
+pub(crate) type CopiedBound = (lsm_tree::PinnedEntry, lsm_tree::PinnedRangeTombstone);
+
+/// What the recording tree of a copy holds in place of the journal the copy
+/// lacks: every tree of it holds each local entry below `next`. Written at
+/// `seqno`, which exceeds every seqno the copied tree holds. `None` when no
+/// entry lies below `next`.
+pub(crate) fn copied_bound(next: u64, seqno: lsm_tree::SeqNo) -> Option<CopiedBound> {
+    (next > 0).then(|| {
+        (
+            lsm_tree::PinnedEntry {
+                key: Domain::Local.base_key().into(),
+                value: coverage::encode_base(next, &next.to_be_bytes()).into(),
+                seqno,
+                value_type: lsm_tree::ValueType::Value,
+            },
+            lsm_tree::PinnedRangeTombstone {
+                start: Domain::Local.marker_key(0, 0).into(),
+                end: Domain::Local.marker_key(next, 0).into(),
+                seqno,
+            },
+        )
+    })
+}
 
 /// The index below which every tree holds in its tables each local entry it
 /// took, from `base`, the recording tree's local base and its payload: what
@@ -113,6 +176,8 @@ pub(crate) struct Proven {
     covered: HashMap<TreeId, TreeCoverage>,
     /// The bound the recording tree's base carries ([`recorded_bound`]).
     held_below: u64,
+    /// One past the last index the journal or a tree records.
+    next: u64,
 }
 
 impl Proven {
@@ -137,10 +202,12 @@ impl Proven {
         let purged = |id: TreeId, hole: &Range<u64>| {
             id != RECORDING && hole.start == 0 && hole.end <= held_below
         };
-        refuse_uncovered(found, &covered, purged)?;
+        // No columnar table takes a member's own record.
+        let next = refuse_uncovered(found, &covered, 0, purged)?;
         Ok(Self {
             covered,
             held_below,
+            next,
         })
     }
 }
@@ -190,19 +257,14 @@ impl LocalJournal {
         let Proven {
             covered,
             held_below,
+            next,
         } = Proven::by(targets, &found)?;
         let dir = found.dir().to_path_buf();
         // No durable ceiling: local records do not bound a read view.
         let (mut log, entries) = EmbeddedOplog::open_found(found, cfg, None, footprints)?;
         // An index a tree covers is never handed out again, even when the
         // entry that held it was purged.
-        log.advance_next_index(
-            covered
-                .values()
-                .map(TreeCoverage::next_uncovered)
-                .max()
-                .unwrap_or(0),
-        );
+        log.advance_next_index(next);
         let coverage = Coverage::new(log.next_index());
         // Every tree that holds local records is folded and flushed by the
         // next compaction, so its base keeps up with the purge.
@@ -251,10 +313,42 @@ impl LocalJournal {
         &self.log
     }
 
-    /// Journal `writes` and apply them to `into`'s trees at `seqno`, durable
-    /// before returning under [`LocalSync::BeforeUse`]; `fold_seqno` hands
-    /// out a seqno above every one applied so far, for a fold. Returns
-    /// whether a compaction is due, and how urgently.
+    /// Run `cut` while no local record is appended, handing it the index the
+    /// next one takes: every tree holds each entry below it, and none at or
+    /// above it. Waits up to `limit` for the entries appended but still
+    /// applying; their writers need nothing `cut`'s caller may hold but a
+    /// tree. `cut` must neither append here nor flush a tree, and be brief:
+    /// the writer of the consensus log records through this journal.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::CutNotReady`] when an entry has not applied in time.
+    pub(crate) fn at_cut<R>(
+        &self,
+        limit: core::time::Duration,
+        cut: impl FnOnce(u64) -> R,
+    ) -> StorageResult<R> {
+        let log = self
+            .log
+            .lock()
+            .map_err(|_| StorageError::Io("local journal mutex poisoned".into()))?;
+        let next = log.next_index();
+        if self.coverage.prefix_past(next, limit).is_none() {
+            return Err(StorageError::CutNotReady {
+                reason: format!("a member-local record below {next} has not reached its trees"),
+            });
+        }
+        let taken = cut(next);
+        drop(log);
+        Ok(taken)
+    }
+
+    /// Journal `writes` and apply them to `into`'s trees, durable before
+    /// returning under [`LocalSync::BeforeUse`]. `seqno` draws the seqno they
+    /// apply at, under the append lock: entries take seqnos in index order,
+    /// and a writer waiting for the lock holds none a cut would wait for.
+    /// `fold_seqno` hands out a seqno above every one applied so far, for a
+    /// fold. Returns whether a compaction is due, and how urgently.
     ///
     /// # Errors
     ///
@@ -265,7 +359,7 @@ impl LocalJournal {
         namespace: Option<NamespaceId>,
         writes: Vec<LocalWrite>,
         sync: LocalSync,
-        seqno: u64,
+        seqno: impl FnOnce() -> u64,
         fold_seqno: impl Fn() -> u64,
     ) -> StorageResult<Compaction> {
         let ops = entry_ops(namespace, writes)?;
@@ -278,11 +372,18 @@ impl LocalJournal {
         // apply before the append could reach a table ahead of its entry.
         // Local records are a few keys, so the copy is small.
         let applied = ops.clone();
-        let index = self
-            .log
-            .lock()
-            .map_err(|_| StorageError::Io("local journal mutex poisoned".into()))?
-            .append_ops(ops, seqno, level, bytes)?;
+        #[cfg(test)]
+        run_on_append_wait(&self.log);
+        let (index, seqno) = {
+            let mut log = self
+                .log
+                .lock()
+                .map_err(|_| StorageError::Io("local journal mutex poisoned".into()))?;
+            let seqno = seqno();
+            (log.append_ops(ops, seqno, level, bytes)?, seqno)
+        };
+        #[cfg(test)]
+        run_after_append();
         for (id, ops) in &into.group_ops(&applied, index)? {
             let (tree, installations) = into.tree(*id)?;
             self.coverage.note_touched(*id, index);
@@ -635,7 +736,12 @@ fn op_bytes(op: &OplogOp) -> u64 {
 
 /// Refuse the journal `found` when it lost an entry some tree of `covered`
 /// does not account for, naming the first such run of indices and one such
-/// tree. `excused` is as for [`first_uncovered`].
+/// tree. `excused` is as for [`first_uncovered`]. Returns one past the last
+/// index the journal or a tree records, which is how far it looked: a tree
+/// that covers an index past the journal's end tells the journal held it,
+/// since every flush syncs the journal first, and proves nothing for another.
+/// `shown` is as far as trees not in `covered` record, 0 when none does: they
+/// tell of a loss and need not cover it themselves.
 ///
 /// # Errors
 ///
@@ -643,10 +749,15 @@ fn op_bytes(op: &OplogOp) -> u64 {
 pub(crate) fn refuse_uncovered(
     found: &FoundLog,
     covered: &HashMap<TreeId, TreeCoverage>,
+    shown: u64,
     excused: impl Fn(TreeId, &Range<u64>) -> bool,
-) -> StorageResult<()> {
-    match first_uncovered(found.entries(), found.end(), covered, excused) {
-        None => Ok(()),
+) -> StorageResult<u64> {
+    let next = covered
+        .values()
+        .map(TreeCoverage::next_uncovered)
+        .fold(found.end().max(shown), u64::max);
+    match first_uncovered(found.entries(), next, covered, excused) {
+        None => Ok(next),
         Some((tree, missing)) => Err(StorageError::CoverageUnprovable {
             path: found.dir().display().to_string(),
             tree: tree.to_string(),

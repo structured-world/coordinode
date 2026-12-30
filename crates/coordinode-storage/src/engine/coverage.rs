@@ -36,6 +36,27 @@ use crate::engine::scope::{NamespaceId, Scope, TreeId};
 use crate::engine::{StorageGuard, StorageIter};
 use crate::error::{StorageError, StorageResult};
 
+/// What [`ON_WAIT`] runs.
+#[cfg(test)]
+type WaitHook = Box<dyn FnOnce()>;
+
+#[cfg(test)]
+std::thread_local! {
+    /// Runs once when this thread starts to wait for an entry still applying,
+    /// so a test knows that it waits. It must not touch the coverage.
+    pub(crate) static ON_WAIT: core::cell::RefCell<Option<WaitHook>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// Run this thread's [`ON_WAIT`] hook, if one is set.
+#[cfg(test)]
+fn run_on_wait() {
+    let hook = ON_WAIT.with(|hook| hook.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// First key past the engine-reserved namespace. Every user key sorts at or
 /// above it; every coverage key sorts below it.
 pub(crate) const USER_KEYSPACE_START: &[u8] = &[0x01];
@@ -493,14 +514,33 @@ impl Coverage {
     /// called: the entries before the highest one applied, still applying
     /// now, have applied too. `None` when they did not within `limit`.
     pub(crate) fn prefix_past_applied(&self, limit: core::time::Duration) -> Option<u64> {
-        let deadline = std::time::Instant::now() + limit;
-        let mut applied = self.applied.lock();
+        let applied = self.applied.lock();
         // One past the highest index applied: what the prefix must reach.
         let target = applied
             .above()
             .max()
             .map_or(applied.next(), |highest| highest + 1);
+        self.prefix_reaching(applied, target, limit)
+    }
+
+    /// The applied prefix once every index below `target` is applied; `None`
+    /// when one still was not after `limit`.
+    pub(crate) fn prefix_past(&self, target: u64, limit: core::time::Duration) -> Option<u64> {
+        self.prefix_reaching(self.applied.lock(), target, limit)
+    }
+
+    fn prefix_reaching(
+        &self,
+        mut applied: parking_lot::MutexGuard<'_, AppliedSet>,
+        target: u64,
+        limit: core::time::Duration,
+    ) -> Option<u64> {
+        let deadline = std::time::Instant::now() + limit;
         while applied.next() < target {
+            // Under the lock an apply is recorded with: none is missed between
+            // this and the wait.
+            #[cfg(test)]
+            run_on_wait();
             if self
                 .prefix_moved
                 .wait_until(&mut applied, deadline)

@@ -49,6 +49,7 @@ use crate::engine::core::{
     ColumnarTable, Deployment, RaftApplyState, RaftPosition, RowsCopy, StorageEngine,
 };
 use crate::engine::coverage::{Domain, TreeCoverage};
+use crate::engine::local_journal::{CopiedBound, RECORDING, copied_bound};
 use crate::engine::open_sets::SetTrees;
 use crate::engine::partition::Partition;
 use crate::engine::scope::{NAMESPACES_DIR, NamespaceId, Scope, TreeId};
@@ -202,6 +203,10 @@ struct PinnedStore {
     trees: Vec<PinnedTree>,
     /// The sealed inventory of the index copies, for a transfer.
     inventory: Option<Vec<u8>>,
+    /// What a checkpoint's own [`RECORDING`] tree holds beside what was
+    /// pinned of it ([`copied_bound`]); `None` for a transfer, and on a store
+    /// whose member-local journal took nothing or that keeps none.
+    local: Option<CopiedBound>,
     /// The sets the trees belong to, held as long as the pins: a pin keeps
     /// its tree's directory taken, so a namespace closed for being idle
     /// meanwhile could not open again before the copy is done.
@@ -319,6 +324,8 @@ impl StoreTransfer {
         let PinnedStore {
             trees,
             inventory,
+            // A transfer has none: the receiver keeps its own journal.
+            local: _,
             sets,
         } = pinned;
         let mut parts = Vec::new();
@@ -585,11 +592,28 @@ impl Deployment {
     /// [`Self::pin_trees`] of `scope`, with the applies paused when a Raft
     /// state machine runs over the store. `None` when a namespace live by then
     /// is not in `held`.
+    ///
+    /// A pause of the applies does not stop this member's own records, so a
+    /// checkpoint also holds back their appends while it pins, and has its
+    /// copy record the index it was taken at. That record's seqno is drawn
+    /// after the pins, so it hides any base they hold; the checkpoint's
+    /// position stays what the pins say. A transfer leaves the records out.
     fn pin_fenced(&self, scope: PinScope, held: &LiveSets) -> StorageResult<Option<PinnedStore>> {
         let pin = |applies: Option<&RaftApplyState>| {
-            self.sets_at(held, lsm_tree::SeqNo::MAX)?
-                .map(|sets| self.pin_trees(applies, scope, sets))
-                .transpose()
+            let Some(sets) = self.sets_at(held, lsm_tree::SeqNo::MAX)? else {
+                return Ok(None);
+            };
+            match self.local_journal() {
+                Some(local) if scope == PinScope::Whole => {
+                    local.at_cut(CHECKPOINT_CUT_WAIT, |next| {
+                        let mut pinned = self.pin_trees(applies, scope, sets)?;
+                        pinned.local = copied_bound(next, self.next_seqno());
+                        Ok(pinned)
+                    })?
+                }
+                _ => self.pin_trees(applies, scope, sets),
+            }
+            .map(Some)
         };
         match self.raft_fence() {
             Some(fence) => {
@@ -626,6 +650,12 @@ impl Deployment {
     /// `bound`. Returns the trees and `bound`, or `None` when a namespace
     /// live below it is not in `held`: its flushes were not held back.
     ///
+    /// With a member's own journal, `bound` is drawn while none of its
+    /// entries is appended or applying. An entry draws its seqno under the
+    /// same lock, so the ones below the index read there lie below `bound`
+    /// and every later one above it; so does a base covering a later one,
+    /// written at a seqno drawn after that entry applied.
+    ///
     /// # Errors
     ///
     /// [`StorageError::CutNotReady`] when a write below the cut is still in
@@ -638,7 +668,15 @@ impl Deployment {
             .map(|(_, tree)| tree.get_flush_lock())
             .chain(tables.iter().map(|(_, _, tree)| tree.get_flush_lock()))
             .collect();
-        let bound = self.next_seqno();
+        // The copy's own record takes `bound` as its seqno: nothing else is
+        // written at it.
+        let (local, bound) = match self.local_journal() {
+            Some(local) => local.at_cut(CHECKPOINT_CUT_WAIT, |next| {
+                let bound = self.next_seqno();
+                (copied_bound(next, bound), bound)
+            })?,
+            None => (None, self.next_seqno()),
+        };
         let below = bound
             .checked_sub(1)
             .ok_or_else(|| StorageError::Io("the commit clock drew 0".into()))?;
@@ -650,7 +688,9 @@ impl Deployment {
         let Some(sets) = self.sets_at(held, bound)? else {
             return Ok(None);
         };
-        Ok(Some((self.pin_trees(None, PinScope::Whole, sets)?, bound)))
+        let mut pinned = self.pin_trees(None, PinScope::Whole, sets)?;
+        pinned.local = local;
+        Ok(Some((pinned, bound)))
     }
 
     /// Pin the trees of `scope` in `sets`, their tables' included, with the
@@ -705,6 +745,7 @@ impl Deployment {
         let mut pinned = PinnedStore {
             trees,
             inventory: None,
+            local: None,
             sets,
         };
         if scope == PinScope::Whole {
@@ -739,6 +780,9 @@ impl Deployment {
     /// ([`Self::pin_at_cut`]), and a journal copied beside the trees replays
     /// the commits past it.
     ///
+    /// This member's own journal is not copied: the copy's trees hold every
+    /// entry of it below the cut, and the copy, never the store, records so.
+    ///
     /// With the trees pinned, and the set of trees still held, it reads where
     /// the journal under `journal` ends and returns it: the copy of the
     /// journal stops there, so no operation that starts after the pins
@@ -764,7 +808,7 @@ impl Deployment {
             waited_ms: u64::try_from(CHECKPOINT_CUT_WAIT.as_millis()).unwrap_or(u64::MAX),
         };
         let started = std::time::Instant::now();
-        let (alone, pinned, bound) = loop {
+        let (alone, mut pinned, bound) = loop {
             // Before the set of trees is held: opening one takes no turn from
             // the operations that change it.
             let held = self.hold_live_sets()?;
@@ -787,6 +831,7 @@ impl Deployment {
             drop(alone);
             retry_changed_catalog(started)?;
         };
+        let mut local = pinned.local.take();
         let trees = &pinned.trees;
         if bound.is_some() {
             self.check_catalog(trees)?;
@@ -798,7 +843,12 @@ impl Deployment {
             hook();
         }
         for tree in trees {
-            summary.total_bytes += self.materialize(tree, target, bound)?;
+            let added = if tree.name == TreeName::Partition(RECORDING) {
+                local.take()
+            } else {
+                None
+            };
+            summary.total_bytes += self.materialize(tree, target, bound, added)?;
             let held = bound.map_or(tree.pin.seqno(), |bound| tree.pin.seqno().min(bound));
             summary.max_seqno = summary.max_seqno.max(held);
             if matches!(tree.name, TreeName::Partition(_)) {
@@ -869,12 +919,14 @@ impl Deployment {
 
     /// Lay `tree`'s pinned files into its folder under `root` and rebuild it
     /// there with its memtable contents, those below `bound` when one is
-    /// given. Returns the bytes copied: none for files hard-linked.
+    /// given, and with `added`, a record only the copy holds. Returns the
+    /// bytes copied: none for files hard-linked.
     fn materialize(
         &self,
         tree: &PinnedTree,
         root: &Path,
         bound: Option<u64>,
+        added: Option<CopiedBound>,
     ) -> StorageResult<u64> {
         let dir = tree.name.dir(root);
         let mut copied = 0;
@@ -914,15 +966,18 @@ impl Deployment {
         // The engine error as it is, so a rebuild refused for room stays a
         // refusal for room.
         let below = |seqno: u64| bound.is_none_or(|bound| seqno < bound);
+        let (added, removed) = added.unzip();
         let rebuilt = config.restore_pinned(
             &tree.pin.layout()?,
             tree.pin
                 .memtable_entries()
-                .filter(|entry| below(entry.seqno)),
+                .filter(|entry| below(entry.seqno))
+                .chain(added),
             tree.pin
                 .memtable_range_tombstones()
                 .into_iter()
-                .filter(|tombstone| below(tombstone.seqno)),
+                .filter(|tombstone| below(tombstone.seqno))
+                .chain(removed),
         )?;
         // Closed before the checkpoint is opened as a store of its own.
         drop(rebuilt);

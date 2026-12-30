@@ -542,6 +542,12 @@ fn a_rebuild_at_the_open_cut_short_is_finished_by_the_next_open() {
 #[test]
 fn a_rebuild_the_journal_cannot_cover_is_refused() {
     let store = Checkpointed::new(true);
+    {
+        // Every other tree covers the whole journal: only the records'
+        // rebuild needs what it loses.
+        let engine = open_journaled(&store.config).expect("open");
+        engine.persist_coverage_base().expect("cover every tree");
+    }
     store.cut_a_records_rebuild_short();
     let checkpoint = tree_files(&store.checkpoint);
     let journal = store.primary().join("oplog").join("0");
@@ -578,6 +584,9 @@ fn a_rebuild_refused_at_its_proof_changes_nothing() {
     let store = Checkpointed::new(true);
     let coverage = {
         let engine = open_journaled(&store.config).expect("open");
+        // Every other tree covers the whole journal: only the records'
+        // rebuild needs what it loses.
+        engine.persist_coverage_base().expect("cover every tree");
         coverage_record_table(&engine)
     };
     assert_eq!(damage_records_tables(&store.primary(), &coverage), 1);

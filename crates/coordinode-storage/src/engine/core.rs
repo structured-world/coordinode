@@ -290,10 +290,11 @@ pub struct Deployment {
     /// when `oplog` is.
     journal_flusher: Option<crate::engine::oplog_journal::JournalFlusher>,
     /// This member's own recovery records when `oplog` is `None`: the store's
-    /// log is a consensus log, which never carries them.
+    /// log is a consensus log, which never carries them. Beside an `oplog`
+    /// only one the open found no room to drain, written no longer.
     local_journal: Option<crate::engine::local_journal::LocalJournal>,
     /// Syncs what deferred local records left unsynced. `Some` exactly when
-    /// `local_journal` is.
+    /// `local_journal` is written.
     local_flusher: Option<crate::engine::oplog_journal::JournalFlusher>,
     /// Memtables written to tables on demand ([`Self::flush_memtables`]):
     /// each costs a table, a manifest and a directory sync.
@@ -1531,7 +1532,7 @@ impl Deployment {
             journal: oplog,
             deployment_rebuilt,
             #[cfg(feature = "columnar")]
-                columnar: columnar_rows,
+                columnar: columnar_replay,
         } = replayed;
         // A rebuilt deployment tree's repair is met; any other stays owed.
         if let Some(repair) = deployment_repair
@@ -1781,7 +1782,7 @@ impl Deployment {
             &footprints,
             &seqno,
             coverage.as_ref(),
-            columnar_rows,
+            columnar_replay,
         )?;
 
         let fs: Arc<dyn lsm_tree::fs::Fs> = config
@@ -2075,7 +2076,10 @@ impl Deployment {
             }
             // Nothing closes a namespace before the open returns; were one
             // closing, the journal would stay for the next open to drain.
-            Ok(false) => Ok(()),
+            Ok(false) => {
+                self.local_journal = Some(local);
+                Ok(())
+            }
             // Its records are replayed and synced: the journal stays as it
             // is, no longer written, until an open finds room to drain it.
             // Replayed again beside newer records of the store's journal,
@@ -2083,6 +2087,9 @@ impl Deployment {
             Err(e) if refused.get() => {
                 tracing::warn!(error = %e, "the member-local journal is kept: no room to drain it");
                 attempt.failed();
+                // Written no longer, and still what says which local entries
+                // the trees hold: a checkpoint carries that bound.
+                self.local_journal = Some(local);
                 Ok(())
             }
             Err(e) => Err(e),
@@ -2528,6 +2535,10 @@ impl StorageEngine {
             coverage::encode_base(next, &[]),
             self.next_seqno(),
         );
+        // The journal first, as before any flush: the base covers entries of
+        // other commits, and one the journal lost under it would have its
+        // index given to a row this table then never replays.
+        crate::engine::oplog_journal::sync_journal(oplog)?;
         tree.flush_active_memtable(0)?;
         tree.persist_flushes()?;
         Ok(())
@@ -3899,6 +3910,11 @@ impl Deployment {
             end.0.insert(rel(&path)?, len);
         }
         Ok(end)
+    }
+
+    /// This member's own journal, when the store keeps one.
+    pub(crate) fn local_journal(&self) -> Option<&crate::engine::local_journal::LocalJournal> {
+        self.local_journal.as_ref()
     }
 
     /// The file system every tree writes through.
@@ -9106,16 +9122,24 @@ impl Deployment {
         };
         let compaction = {
             // The record stays on this member: nothing reaches the log for a
-            // closing entry to cover once it is written.
-            let (seqno, _held) = self.pending_commits.obligate_local(|| self.next_seqno());
-            local.commit(
+            // closing entry to cover once it is written. Held until the
+            // record is applied.
+            let mut held = None;
+            let committed = local.commit(
                 crate::engine::local_journal::Targets::new(&sets),
                 namespace,
                 writes,
                 sync,
-                seqno,
+                || {
+                    let (seqno, unlogged) =
+                        self.pending_commits.obligate_local(|| self.next_seqno());
+                    held = Some(unlogged);
+                    seqno
+                },
                 || self.next_seqno(),
-            )?
+            )?;
+            drop(held);
+            committed
         };
         // Written past the coordinator, so the flush monitor is told.
         self.coordinator.flush_trigger().wrote_unmeasured();

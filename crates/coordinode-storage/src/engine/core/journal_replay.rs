@@ -8,9 +8,10 @@
 //! late-finalized commit can sit in a memtable behind a flushed newer one,
 //! so no seqno comparison can stand in for the record.
 //!
-//! Columnar tables live outside the partition trees and their registries are
-//! read once every namespace's set is open, so their rows are collected by
-//! the replay and written in a second pass.
+//! Columnar tables live outside the partition trees. What they hold of the
+//! journal is read with the trees' records, before anything changes; their
+//! rows are collected by the replay and written in a second pass, once every
+//! namespace's set is open.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -40,9 +41,36 @@ use crate::error::{StorageError, StorageResult};
 use crate::oplog::entry::{OplogEntry, OplogOp};
 use crate::oplog::manager::FoundLog;
 
+/// What the replay leaves for the second pass, which writes the rows of
+/// `STORAGE COLUMNAR` tables.
+#[cfg(feature = "columnar")]
+#[derive(Default)]
+pub(super) struct ColumnarReplay {
+    rows: Vec<ColumnarRow>,
+    /// What each table says it holds of the journal.
+    covered: HashMap<(NamespaceId, String), TreeCoverage>,
+}
+
+#[cfg(feature = "columnar")]
+impl ColumnarReplay {
+    /// Read what each table of `set` says it holds of the journal.
+    fn read_tables(&mut self, set: &SetTrees) -> StorageResult<()> {
+        let (Scope::Namespace(namespace), Some(registry)) = (set.scope(), set.columnar()) else {
+            return Ok(());
+        };
+        for table_id in registry.table_ids() {
+            if let Some(tree) = registry.get(&table_id) {
+                let held = TreeCoverage::read(&tree, Domain::Journal)?;
+                self.covered.insert((namespace, table_id), held);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One journalled `STORAGE COLUMNAR` row, kept for the second pass.
 #[cfg(feature = "columnar")]
-pub(super) struct ColumnarRow {
+struct ColumnarRow {
     namespace: NamespaceId,
     table_id: String,
     key: Vec<u8>,
@@ -59,7 +87,7 @@ pub(super) struct Replayed {
     /// Whether the rebuild the deployment's records were owed ran.
     pub(super) deployment_rebuilt: bool,
     #[cfg(feature = "columnar")]
-    pub(super) columnar: Vec<ColumnarRow>,
+    pub(super) columnar: ColumnarReplay,
 }
 
 /// The open's trees, as the journal is replayed into them.
@@ -81,7 +109,7 @@ pub(super) struct JournalReplay<'a> {
     /// Trees left to the rebuild that follows the open.
     rebuilding: Vec<TreeId>,
     #[cfg(feature = "columnar")]
-    columnar: Vec<ColumnarRow>,
+    columnar: ColumnarReplay,
 }
 
 impl<'a> JournalReplay<'a> {
@@ -105,7 +133,7 @@ impl<'a> JournalReplay<'a> {
             owed: Vec::new(),
             rebuilding: Vec::new(),
             #[cfg(feature = "columnar")]
-            columnar: Vec::new(),
+            columnar: ColumnarReplay::default(),
         })
     }
 
@@ -150,17 +178,15 @@ impl<'a> JournalReplay<'a> {
         // one keeps its files as they are.
         let found = FoundLog::read(&dir, 0)?;
         let damaged = self.read_coverage(settled.owed.is_some())?;
-        crate::engine::local_journal::refuse_uncovered(&found, &self.covered, |id, _| {
-            self.rebuilding.contains(&id)
-        })?;
         // One past the last entry applied, as the journal and every other
         // tree say. An index a tree records as covered, or that a segment
         // past a loss held, is never handed out again.
-        let next = self
-            .covered
-            .values()
-            .map(TreeCoverage::next_uncovered)
-            .fold(found.end(), u64::max);
+        let next = crate::engine::local_journal::refuse_uncovered(
+            &found,
+            &self.covered,
+            self.tables_next(),
+            |id, _| self.rebuilding.contains(&id),
+        )?;
         let rebuild = settled
             .rebuild
             .map(|rebuild| {
@@ -212,6 +238,23 @@ impl<'a> JournalReplay<'a> {
         })
     }
 
+    /// One past the last entry some columnar table records, 0 when none does.
+    /// A table's flush syncs the journal first, so an index past the
+    /// journal's end is one it lost. A table tells only that: it takes the
+    /// rows written to it and is not folded while it takes none, so an index
+    /// it lacks says nothing.
+    fn tables_next(&self) -> u64 {
+        #[cfg(feature = "columnar")]
+        {
+            let tables = self.columnar.covered.values();
+            tables.map(TreeCoverage::next_uncovered).max().unwrap_or(0)
+        }
+        #[cfg(not(feature = "columnar"))]
+        {
+            0
+        }
+    }
+
     /// Read what each open tree says it holds of the journal.
     ///
     /// A tree without a coverage record is replayed every entry that touches
@@ -254,6 +297,10 @@ impl<'a> JournalReplay<'a> {
             }
         }
         self.rebuilding = self.owed.iter().chain(&damaged).copied().collect();
+        #[cfg(feature = "columnar")]
+        for set in self.namespace_sets.values() {
+            self.columnar.read_tables(set)?;
+        }
         Ok(damaged)
     }
 
@@ -318,7 +365,7 @@ impl<'a> JournalReplay<'a> {
                 // A row of a namespace dropped since is not kept, as its
                 // apply would not keep it.
                 if let Some(Some(namespace)) = namespace {
-                    self.columnar.push(ColumnarRow {
+                    self.columnar.rows.push(ColumnarRow {
                         namespace,
                         table_id: table_id.clone(),
                         key: key.clone(),
@@ -372,6 +419,8 @@ impl<'a> JournalReplay<'a> {
                 write_rebuild_intent(self.config.data_dir(), RebuildTarget::Tree(tree_id))?;
             }
         }
+        #[cfg(feature = "columnar")]
+        self.columnar.read_tables(&set)?;
         self.namespace_sets.insert(id, set);
         Ok(Some(id))
     }
@@ -439,17 +488,18 @@ type Registries = HashMap<NamespaceId, Arc<crate::columnar::ColumnarTableRegistr
 
 /// Raise the shared seqno past any persisted columnar write (what the
 /// partition trees hold does not say a columnar-only seqno line), then write
-/// the journalled columnar `rows` that did not reach an SST: the mirror of
+/// the journalled rows of `columnar` that did not reach an SST: the mirror of
 /// the replay into the partition trees, routed to the table registries.
-/// `coverage` is the store's, when it keeps a journal. A flush a hard limit
-/// of `footprints` has no room for is left to the flush monitor.
+/// `coverage` is the store's, when it keeps a journal: the markers the tables
+/// already hold are noted in it, for its next fold. A flush a hard limit of
+/// `footprints` has no room for is left to the flush monitor.
 #[cfg(feature = "columnar")]
 pub(super) fn replay_columnar_rows(
     sets: &crate::engine::open_sets::OpenSets,
     footprints: &crate::engine::footprint::Footprints,
     seqno: &lsm_tree::SharedSequenceNumberGenerator,
     coverage: Option<&Coverage>,
-    rows: Vec<ColumnarRow>,
+    columnar: ColumnarReplay,
 ) -> StorageResult<()> {
     let registries: Registries = sets
         .namespace_sets()
@@ -472,7 +522,15 @@ pub(super) fn replay_columnar_rows(
     // that is gone was dropped: its rows are not brought back, and a table
     // created later under the same name starts its record past every entry
     // journalled before it (`open_columnar_table`).
-    let covered = table_coverage(&registries, coverage)?;
+    let ColumnarReplay { rows, covered } = columnar;
+    for ((namespace, table_id), held) in &covered {
+        // A namespace found dropped since took its tables with it.
+        if registries.contains_key(namespace) {
+            for index in held.marked_indices() {
+                coverage.note_table_marker(*namespace, table_id, index);
+            }
+        }
+    }
     let mut touched: std::collections::HashSet<(NamespaceId, String)> =
         std::collections::HashSet::new();
     let mut replayed = 0usize;
@@ -534,27 +592,4 @@ pub(super) fn replay_columnar_rows(
         );
     }
     Ok(())
-}
-
-/// What each table of `registries` says it holds of the journal. Markers
-/// already on disk are noted in `coverage`, whose next fold folds them.
-#[cfg(feature = "columnar")]
-fn table_coverage(
-    registries: &Registries,
-    coverage: &Coverage,
-) -> StorageResult<HashMap<(NamespaceId, String), TreeCoverage>> {
-    let mut covered = HashMap::new();
-    for (&ns, registry) in registries {
-        for table_id in registry.table_ids() {
-            let Some(tree) = registry.get(&table_id) else {
-                continue;
-            };
-            let held = TreeCoverage::read(&tree, Domain::Journal)?;
-            for index in held.marked_indices() {
-                coverage.note_table_marker(ns, &table_id, index);
-            }
-            covered.insert((ns, table_id), held);
-        }
-    }
-    Ok(covered)
 }

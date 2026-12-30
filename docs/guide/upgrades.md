@@ -215,9 +215,23 @@ damage: a lost journal file, a lost part of the store.
 
 | Directory written by 0.20 or 0.21 | This release |
 |---|---|
-| Its journal still starts at its first entry | opens it |
-| Entries were removed, and every part of the store shows it holds them | opens it |
-| Entries were removed, and some part of the store cannot show it | refuses it, even when nothing was lost: the directory does not tell the two apart |
+| Its journal holds every entry in a row, from the very first to the last one any part of the store shows | opens it |
+| Entries are missing (at the beginning, in the middle or at the end), and every part of the store shows it holds them | opens it |
+| Entries are missing, and some part of the store cannot show it holds them | refuses it, even when nothing was lost: the directory does not tell the two apart |
+
+The check sees as far as the directory does. When the newest entries are lost
+and no data file holds anything of them, nothing is left to tell that they
+existed: the store opens without them, as it does after a crash that lost
+entries not yet synced to disk.
+
+A server outside a group keeps one journal, `oplog`, for data and recovery
+records alike. It is checked the same way at every open, and the rows of
+`STORAGE COLUMNAR` tables count: a table that shows an entry past the end of
+the journal tells that the journal lost it.
+
+A checkpoint of a group member holds no `local-journal`. This release records
+in the checkpoint itself which entries its data files hold; one taken by 0.20
+or 0.21 falls under the table above as if every entry had been removed.
 
 Being refused changes nothing in the journals or the `ENGINE_FORMAT` file. To
 move the data:
