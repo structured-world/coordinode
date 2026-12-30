@@ -1466,7 +1466,9 @@ impl Database {
     /// the caller can open a multi-endpoint topology rather than the single
     /// default endpoint `open` derives from a path. The maintenance CLI
     /// (`backup` / `restore`) uses this to open the same topology the server
-    /// runs with. The primary data directory is the first endpoint's path.
+    /// runs with. The primary data directory is
+    /// [`StorageConfig::data_dir`]: the path of the first endpoint that is not
+    /// volatile.
     ///
     /// Uses `OwnedLocalProposalPipeline` for embedded single-node mode; for
     /// cluster mode use [`Self::from_engine`] with a `RaftProposalPipeline`.

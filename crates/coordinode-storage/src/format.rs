@@ -408,11 +408,7 @@ fn examine<'d>(
     dirs: &[&'d Path],
     resolved: &[PathBuf],
 ) -> StorageResult<Examined<'d>> {
-    let primary = config
-        .endpoints
-        .first()
-        .filter(|endpoint| endpoint.durability != Durability::Volatile)
-        .and(dirs.first().copied());
+    let primary = dirs.first().copied();
     // A partial image is never served: only the restore installing it opens
     // the directories until that restore has finished, which the primary's
     // claim tells. A secondary's claim outlives it by a moment and binds the
@@ -575,20 +571,19 @@ pub fn prepare_restoring(config: &StorageConfig, claim: RestoreClaim) -> Storage
 
 /// The format half of [`prepare`], on the primary endpoint.
 fn prepare_primary(config: &StorageConfig) -> StorageResult<FormatOpen> {
-    let Some(primary) = config.endpoints.first() else {
+    let Some(&primary) = durable_dirs(config).first() else {
         return Ok(FormatOpen::Volatile);
     };
-    if primary.durability == Durability::Volatile {
-        return Ok(FormatOpen::Volatile);
-    }
     prepare_dir(
-        &primary.path,
+        primary,
         coordinode_core::version::engine_format_version(),
         MIGRATIONS,
     )
 }
 
-/// The directories of the configuration's durable endpoints, in order.
+/// The directories of the configuration's durable endpoints, in order: the
+/// first is the primary's ([`StorageConfig::primary`]), and there is none
+/// when every endpoint is volatile.
 fn durable_dirs(config: &StorageConfig) -> Vec<&Path> {
     config
         .endpoints
@@ -873,7 +868,7 @@ impl RestoreClaim {
 ///
 /// # Errors
 ///
-/// [`StorageError::RestoreTarget`] when the primary endpoint is volatile, a
+/// [`StorageError::RestoreTarget`] when every endpoint is volatile, a
 /// directory holds a store or something else, or the unfinished restore of
 /// another image or into other directories; nothing is changed then.
 /// [`StorageError::StoreInUse`] when an open or a restore holds one. A
@@ -895,19 +890,17 @@ pub(crate) fn begin_restore_with(
         reason: reason.into(),
     };
     // The primary holds the engine format and the claim that covers the
-    // rest: a configuration whose first endpoint keeps nothing has no place
-    // for either.
-    let primary = match config.endpoints.first() {
-        Some(first) if first.durability != Durability::Volatile => first.path.as_path(),
-        Some(first) => {
-            return Err(refuse(
-                &first.path,
-                "the primary endpoint is volatile; a restore installs into durable directories",
-            ));
-        }
-        None => return Err(refuse(Path::new(""), "no endpoint is configured")),
-    };
+    // rest: a configuration that keeps nothing has no place for either.
     let dirs = durable_dirs(config);
+    let Some(&primary) = dirs.first() else {
+        return Err(match config.endpoints.first() {
+            Some(first) => refuse(
+                &first.path,
+                "every endpoint is volatile; a restore installs into durable directories",
+            ),
+            None => refuse(Path::new(""), "no endpoint is configured"),
+        });
+    };
     // Content no store or restore of this engine made is refused before any
     // directory is created; the check under the holds below decides.
     for &dir in &dirs {

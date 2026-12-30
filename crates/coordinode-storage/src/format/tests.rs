@@ -276,9 +276,43 @@ fn a_restore_ending_part_way_keeps_its_secondary_bound() {
     );
 }
 
-/// A claim the ordinary open cannot see is no claim: with a volatile first
-/// endpoint, either the restore is refused or the open still refuses the
-/// claimed directory.
+/// A restore needs a directory that keeps what it installs: endpoints that
+/// are all volatile, and none at all, are refused by what is wrong with them,
+/// and nothing is created.
+#[test]
+fn a_restore_needs_an_endpoint_that_keeps_data() {
+    use crate::engine::config::{EndpointConfig, Media, Tier};
+    let root = tempfile::tempdir().expect("tempdir");
+    let mem = root.path().join("mem");
+    let mut config = StorageConfig::with_endpoints_no_persistence(vec![EndpointConfig::new(
+        "mem",
+        &mem,
+        Media::Ram,
+        Durability::Volatile,
+        Tier::Memory,
+    )]);
+    let refused = |config: &StorageConfig| match begin_restore(config, 7) {
+        Err(StorageError::RestoreTarget { path, reason }) => (path, reason),
+        other => panic!("not refused as a target: {other:?}"),
+    };
+    let (path, reason) = refused(&config);
+    assert_eq!(path, mem.display().to_string());
+    assert!(reason.contains("every endpoint is volatile"), "{reason}");
+    assert!(!mem.exists(), "a refused restore created its target");
+
+    config.endpoints.clear();
+    let (path, reason) = refused(&config);
+    assert_eq!(
+        (path.as_str(), reason.as_str()),
+        ("", "no endpoint is configured")
+    );
+}
+
+/// A restore into a configuration whose first endpoint is volatile claims the
+/// directories that keep data, and an ordinary open sees the claim: cut short,
+/// it is refused until the same restore has finished. Bugs prevented: a claim
+/// the open did not look for, and a restore refused though a durable endpoint
+/// was there.
 #[test]
 fn a_claim_is_seen_by_every_open_of_its_configuration() {
     use crate::engine::config::{EndpointConfig, Media, Tier};
@@ -299,11 +333,27 @@ fn a_claim_is_seen_by_every_open_of_its_configuration() {
             Tier::Warm,
         ),
     ]);
-    let claimed = begin_restore(&config, 7).is_ok();
+    let (mem, disk) = (root.path().join("mem"), root.path().join("disk"));
+    drop(begin_restore(&config, 7).expect("claim the durable endpoint"));
     assert!(
-        !claimed || prepare(&config).is_err(),
-        "an ordinary open did not see the claim"
+        read_claim(&disk).expect("read").is_some(),
+        "no claim on disk"
     );
+    assert!(!mem.exists(), "the volatile endpoint was claimed");
+    let refused = prepare(&config).expect_err("an unfinished restore");
+    assert!(
+        matches!(
+            &refused,
+            StorageError::RestoreIncomplete { path, image: 7 } if *path == disk.display().to_string()
+        ),
+        "{refused:?}"
+    );
+
+    let claim = begin_restore(&config, 7).expect("taken up again");
+    let restoring = prepare_restoring(&config, claim).expect("the restore itself");
+    finish_restore(&config).expect("finish");
+    drop(restoring);
+    prepare(&config).expect("an ordinary open");
 }
 
 #[test]

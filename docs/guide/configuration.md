@@ -1124,6 +1124,23 @@ storage:
       capacity_bytes: 16000000000000
 ```
 
+The first endpoint of the list that is not `volatile` is the primary one: it
+keeps the format marker, the catalog, the manifests of the trees and the
+records of unfinished repairs. A `volatile` endpoint may stand anywhere in the
+list, and losing it loses no data.
+
+Where each partition's levels land is decided at the first start and stored.
+Do not change an endpoint that already holds data to `volatile`: the tables on
+it have no other copy, so the start is refused with an error naming the
+endpoint and the level, and the data stays as it is. Set its `durability` back
+to start the node again.
+
+Keep the primary endpoint the primary one. Turning it `volatile`, or putting
+another endpoint that is not volatile before it, makes another directory the
+primary: one that holds files of the store but no format marker is refused as
+an unsupported format, and an empty one is taken for a new store, with the
+data left where it was and not served.
+
 Precedence: when `storage.endpoints` is set it overrides `data_dir` for storage
 placement (`data_dir` still anchors the consensus log and CDC). Passing `--data`
 on the command line wins over the file — it names a single directory, so it
@@ -1532,8 +1549,9 @@ not hold them unless it crashed there too.
   holds its own; a second restore or a server started on it meanwhile is
   refused with "in use by another open store or a restore". Two endpoints
   naming the same directory are refused, and so is a configuration whose
-  first endpoint is volatile, since it keeps the catalog and the restore's
-  claim nowhere durable.
+  endpoints are all volatile, since it keeps the catalog and the restore's
+  claim nowhere durable. Beside a durable or degraded endpoint a volatile one
+  is allowed in any place of the list; the restore installs nothing into it.
 - **A restore cut short is finished by running it again.** The restore marks
   every target directory with the image it installs and the full set of
   directories before writing anything, and removes the marks only once

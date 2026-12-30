@@ -860,8 +860,57 @@ fn with_endpoints_explicit_multi_endpoint() {
     );
     assert_eq!(config.endpoints[1].id, "ep-hdd");
     assert_eq!(config.endpoints[1].tier, Tier::Cold);
-    // data_dir() returns first endpoint's path.
+    // The first endpoint keeps data, degraded as it is: it is the primary.
     assert_eq!(config.data_dir(), Path::new("/mnt/nvme"));
+}
+
+/// The primary is the first endpoint that is not volatile, and the trees'
+/// manifests lie on it whatever stands before it; where it is the first of
+/// all, as without a volatile one, nothing moves. A configuration of volatile
+/// endpoints alone keeps the first.
+#[test]
+fn the_primary_is_the_first_endpoint_that_keeps_data() {
+    use crate::engine::scope::TreeId;
+    use Durability::{Degraded, Durable, Volatile};
+    for (declared, expected) in [
+        (vec![Durable, Durable], 0),
+        (vec![Degraded, Durable], 0),
+        (vec![Durable, Volatile], 0),
+        (vec![Volatile, Degraded, Durable], 1),
+        (vec![Volatile, Volatile, Durable], 2),
+        (vec![Volatile, Volatile], 0),
+    ] {
+        let endpoints: Vec<EndpointConfig> = declared
+            .iter()
+            .enumerate()
+            .map(|(i, &durability)| {
+                EndpointConfig::new(
+                    format!("e{i}"),
+                    format!("/e{i}"),
+                    Media::Hdd,
+                    durability,
+                    Tier::Warm,
+                )
+            })
+            .collect();
+        let config = StorageConfig::with_endpoints_no_persistence(endpoints);
+        let root = config.endpoints[expected].path.clone();
+        assert_eq!(config.primary().id, format!("e{expected}"), "{declared:?}");
+        assert_eq!(config.data_dir(), root, "{declared:?}");
+        let records = TreeId::system(Partition::Deployment);
+        let tree = config.to_tree_config_with_routing(
+            records,
+            Arc::new(lsm_tree::SequenceNumberCounter::default()),
+            None,
+        );
+        // Compared absolute, as the tree config keeps its path.
+        let manifest = std::path::absolute(root.join(records.dir())).expect("absolute");
+        assert_eq!(
+            std::path::absolute(&tree.path).expect("absolute"),
+            manifest,
+            "{declared:?}"
+        );
+    }
 }
 
 #[test]

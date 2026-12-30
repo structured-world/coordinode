@@ -64,6 +64,15 @@ pub enum RoutingError {
     )]
     UnknownEndpoint { endpoint_id: String },
 
+    /// Persisted routing places tables on an endpoint declared volatile
+    /// since: the only copy of them would lie where losing data is allowed.
+    #[error(
+        "persisted routing places level {level} on endpoint {endpoint_id:?}, which the \
+         current StorageConfig declares volatile: its tables would have no durable copy; \
+         declare the endpoint durable or degraded again"
+    )]
+    VolatileEndpoint { endpoint_id: String, level: u8 },
+
     /// Persisted routing is missing a level. Either the file is corrupt
     /// or it was written by an incompatible engine version.
     #[error("persisted routing is missing level {level} (expected 0..={MAX_ROUTED_LEVEL})")]
@@ -115,20 +124,35 @@ impl PartitionRouting {
         Self { levels }
     }
 
-    /// Validate that every endpoint id referenced by this routing exists
-    /// in the current `StorageConfig.endpoints`. Returns
-    /// [`RoutingError::UnknownEndpoint`] for the first missing id.
+    /// Validate that this routing still places every level where the current
+    /// `StorageConfig.endpoints` lets a table lie.
+    ///
+    /// # Errors
+    ///
+    /// For the first level at fault: [`RoutingError::MissingLevel`],
+    /// [`RoutingError::UnknownEndpoint`] for an id `endpoints` lacks, or
+    /// [`RoutingError::VolatileEndpoint`] for a volatile endpoint of a
+    /// configuration that keeps data. One of volatile endpoints alone keeps
+    /// none, and its tables lie on them.
     pub fn validate(&self, endpoints: &[EndpointConfig]) -> Result<(), RoutingError> {
-        let known: std::collections::HashSet<&str> =
-            endpoints.iter().map(|e| e.id.as_str()).collect();
-        for lvl in 0..=MAX_ROUTED_LEVEL {
+        let keeps_data = endpoints
+            .iter()
+            .any(|endpoint| endpoint.durability != Durability::Volatile);
+        for level in 0..=MAX_ROUTED_LEVEL {
             let id = self
                 .levels
-                .get(&lvl)
-                .ok_or(RoutingError::MissingLevel { level: lvl })?;
-            if !known.contains(id.as_str()) {
-                return Err(RoutingError::UnknownEndpoint {
+                .get(&level)
+                .ok_or(RoutingError::MissingLevel { level })?;
+            let endpoint = endpoints
+                .iter()
+                .find(|endpoint| endpoint.id == *id)
+                .ok_or_else(|| RoutingError::UnknownEndpoint {
                     endpoint_id: id.clone(),
+                })?;
+            if keeps_data && endpoint.durability == Durability::Volatile {
+                return Err(RoutingError::VolatileEndpoint {
+                    endpoint_id: id.clone(),
+                    level,
                 });
             }
         }

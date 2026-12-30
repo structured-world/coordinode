@@ -91,6 +91,38 @@ fn validate_unknown_endpoint_errors() {
     }
 }
 
+/// A level on an endpoint declared volatile since is refused while another
+/// endpoint keeps data, whichever level it is; endpoints that are volatile
+/// all together keep none and are taken as they are.
+#[test]
+fn a_level_on_a_volatile_endpoint_is_refused_beside_a_durable_one() {
+    let declared = |fast: Durability, slow: Durability| {
+        vec![
+            ep("fast", Tier::Hot, Media::Nvme, fast),
+            ep("slow", Tier::Cold, Media::Hdd, slow),
+        ]
+    };
+    use Durability::{Degraded, Durable, Volatile};
+    let routing = PartitionRouting::default_for_endpoints(&declared(Durable, Durable));
+    for (fast, slow, refused) in [
+        (Durable, Degraded, None),
+        (Volatile, Volatile, None),
+        (Volatile, Durable, Some(("fast", 0))),
+        (Volatile, Degraded, Some(("fast", 0))),
+        (Durable, Volatile, Some(("slow", 4))),
+    ] {
+        let found = match routing.validate(&declared(fast, slow)) {
+            Ok(()) => None,
+            Err(RoutingError::VolatileEndpoint { endpoint_id, level }) => {
+                Some((endpoint_id, level))
+            }
+            Err(other) => panic!("{fast:?}, {slow:?}: {other:?}"),
+        };
+        let expected = refused.map(|(id, level)| (id.to_owned(), level));
+        assert_eq!(found, expected, "{fast:?}, {slow:?}");
+    }
+}
+
 #[test]
 fn validate_missing_level_errors() {
     let endpoints = vec![ep("only", Tier::Warm, Media::Hdd, Durability::Durable)];

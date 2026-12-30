@@ -191,6 +191,17 @@ is refused by name before anything in it is changed. Releases older than the
 previous one are not guaranteed to move to this one, directly or through the
 releases between.
 
+A store whose configuration lists a `volatile` endpoint before the first
+`durable` or `degraded` one was laid out differently by releases up to 0.21:
+they kept the catalog and the trees' manifests on that volatile endpoint, and
+wrote no `ENGINE_FORMAT` file. This release keeps them on the first endpoint
+that is not volatile. It finds that directory holding files but no
+`ENGINE_FORMAT`, and refuses it as a store of an unsupported format, changing
+nothing. Nothing moves such a store automatically. While the volatile endpoint
+still holds its files, take a logical backup with the release that wrote the
+store and restore it into empty directories with this one. A store whose first
+endpoint is `durable` or `degraded` is not concerned.
+
 An index definition of unknown version gets a version of its own once, by
 writing the definition again as it stands: a store the server alone writes
 does it when it opens, a group's leader does it before it takes up index

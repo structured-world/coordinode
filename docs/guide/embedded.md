@@ -116,8 +116,11 @@ fn find_person(dir: &Path, name: &str) -> Result<usize, DatabaseError> {
 `Database::open_with_config(config)` opens from an explicit
 `coordinode_storage` `StorageConfig`: several endpoints (one per disk, with
 media, durability and tier), each endpoint's hard limit, the time-travel
-retention window, the free-space reserve. The first endpoint's directory is
-the database's primary directory.
+retention window, the free-space reserve. The database's primary directory is
+that of the first endpoint that is not volatile: it holds the format marker,
+the catalog and the trees' manifests, so losing a volatile endpoint loses no
+data wherever it stands in the list. With volatile endpoints alone it is the
+first one, and nothing is kept.
 
 ```rust
 use std::path::Path;

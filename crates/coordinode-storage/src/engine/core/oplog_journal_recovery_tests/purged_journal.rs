@@ -19,6 +19,7 @@ use crate::engine::scope::{NamespaceId, TreeId};
 use crate::error::{StorageError, StorageResult};
 
 mod records_rebuild;
+mod volatile_endpoints;
 
 const COUNTER: &[u8] = b"counter:rows";
 

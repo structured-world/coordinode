@@ -120,7 +120,7 @@ impl Change {
 }
 
 /// Take a checkpoint of `store`, the `at`-th of the test.
-fn checkpoint(store: &Store, root: &std::path::Path, at: u32) -> PathBuf {
+pub(super) fn checkpoint(store: &Store, root: &std::path::Path, at: u32) -> PathBuf {
     let target = checkpoint_root(root).join(format!("{CHECKPOINT_PREFIX}{at:020}"));
     store
         .deployment

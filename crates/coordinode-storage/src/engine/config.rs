@@ -1267,16 +1267,28 @@ impl StorageConfig {
         self
     }
 
-    /// Primary data directory — the path of the first configured endpoint.
+    /// The endpoint that keeps what the store is found by: its format marker,
+    /// the manifests of its trees, the catalog, the records of unfinished
+    /// rebuilds. The first that is not volatile, whatever stands before it:
+    /// losing a volatile one loses no data. The first of all where nothing
+    /// is kept, in a configuration of volatile endpoints alone.
+    #[must_use]
+    pub fn primary(&self) -> &EndpointConfig {
+        self.endpoints
+            .iter()
+            .find(|endpoint| endpoint.durability != Durability::Volatile)
+            // Every constructor refuses an empty list.
+            .unwrap_or(&self.endpoints[0])
+    }
+
+    /// Primary data directory: the path of [`Self::primary`].
     ///
-    /// Kept as a convenience accessor for diagnostics and the single-
-    /// endpoint case. Subsystems that need a specific endpoint per their
+    /// Subsystems that need a specific endpoint per their
     /// placement contract (WAL → [`Self::select_wal_endpoint`], oplog →
     /// [`Self::select_oplog_endpoint`], partition trees → per-LSM-level
     /// routing) MUST use those methods rather than `data_dir`.
     pub fn data_dir(&self) -> &Path {
-        // SAFETY: with_endpoints asserts non-empty.
-        &self.endpoints[0].path
+        &self.primary().path
     }
 
     /// Select the endpoint that hosts the **standalone WAL** for this
@@ -1650,11 +1662,11 @@ impl StorageConfig {
     ) -> bool {
         let flush_endpoint = routing
             .and_then(|routing| routing.levels.get(&0))
-            .or_else(|| self.endpoints.first().map(|endpoint| &endpoint.id));
+            .unwrap_or(&self.primary().id);
         !self
             .endpoints
             .iter()
-            .find(|endpoint| Some(&endpoint.id) == flush_endpoint)
+            .find(|endpoint| endpoint.id == *flush_endpoint)
             .is_some_and(|endpoint| endpoint.media == Media::Hdd)
     }
 
@@ -1678,8 +1690,8 @@ impl StorageConfig {
             None => self.compression.to_compression_policy(),
         };
 
-        // The lsm-tree primary `Config.path` lives at the first
-        // configured endpoint, which hosts the tree's manifest. SST files
+        // The lsm-tree primary `Config.path` lives at the primary
+        // endpoint, which hosts the tree's manifest. SST files
         // land at per-level paths derived from `routing`: L0-L1 on the hot
         // endpoint, L2-L3 on warm, L4-L6 on cold. Levels routed to the
         // primary endpoint fall through to `Config.path` (no explicit
@@ -1688,9 +1700,9 @@ impl StorageConfig {
         // When `routing` is `None` (the bootstrap case: the Schema
         // partition, tests using `with_endpoints_no_persistence`), the
         // tree stays single-tier on the primary endpoint.
-        let primary_endpoint_id = self.endpoints[0].id.clone();
+        let primary = self.primary();
         let mut config = lsm_tree::Config::new_with_generators(
-            self.endpoints[0].path.join(dir),
+            primary.path.join(dir),
             Arc::clone(&seqno),
             Arc::clone(&seqno), // visible_seqno = seqno: all writes immediately visible
         )
@@ -1724,7 +1736,7 @@ impl StorageConfig {
             let routes = routing.to_level_routes(
                 &self.endpoints,
                 dir,
-                &primary_endpoint_id,
+                &primary.id,
                 Arc::clone(&fs_for_routes),
             );
             if !routes.is_empty() {

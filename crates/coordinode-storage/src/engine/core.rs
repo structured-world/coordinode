@@ -14335,7 +14335,9 @@ fn routing_key_for(partition: Partition) -> Vec<u8> {
 /// `endpoints` list. If a previously-referenced endpoint id is missing,
 /// returns [`StorageError::Io`] wrapping a `RoutingError::UnknownEndpoint` —
 /// the operator removed an endpoint that still hosts SSTs, and continuing
-/// would orphan that data when lsm-tree's recovery scan misses it.
+/// would orphan that data when lsm-tree's recovery scan misses it. One that
+/// has been declared volatile since is refused the same way: the tables on it
+/// have no other copy.
 ///
 /// **Persistence format:** MessagePack via `rmp_serde::to_vec` /
 /// `from_slice`, matching the rest of the storage layer's serialisation
@@ -14391,7 +14393,7 @@ fn load_or_init_partition_routing(
 /// # Errors
 ///
 /// The record cannot be read or decoded, or names an endpoint `endpoints`
-/// lacks.
+/// lacks or declares volatile beside one that keeps data.
 pub(crate) fn persisted_partition_routing(
     records: &lsm_tree::AnyTree,
     seqno: lsm_tree::SeqNo,
