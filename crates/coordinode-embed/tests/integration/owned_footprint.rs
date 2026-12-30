@@ -900,3 +900,80 @@ fn reclamation_keeps_the_journal_a_checkpoint_replays() {
         "the journal from the checkpoint's floor {floor} stays, first kept {first}"
     );
 }
+
+/// A backup taken elsewhere is no base of this database's repairs: the
+/// journal its own checkpoint lacks stays under the cap, and with the backup
+/// gone the damaged nodes come back whole from the checkpoint and it.
+///
+/// Bug prevented: the backup moved the journal's floor to its own cut, the
+/// reclamation took what lay between, and the rows written after the local
+/// checkpoint were in no copy the database had.
+#[test]
+fn a_backup_elsewhere_leaves_the_journal_of_the_local_checkpoint() {
+    use coordinode_storage::engine::partition::Partition;
+
+    /// Fewer than the cap holds with the journal and the checkpoint both
+    /// kept, and enough to seal segments past the checkpoint.
+    const ROWS: u64 = 20;
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open_with_config(capped(dir.path())).unwrap();
+    db.execute_cypher(&create(0)).unwrap();
+    let checkpoint = db.checkpoint(1).expect("checkpoint");
+    let needed = db
+        .engine()
+        .checkpoint_replay_floor(&checkpoint)
+        .expect("the checkpoint's replay floor");
+    for key in 1..ROWS {
+        db.execute_cypher(&create(key)).unwrap();
+    }
+    let elsewhere = tempfile::tempdir().unwrap();
+    db.physical_backup(&elsewhere.path().join("backup"))
+        .expect("backup");
+    drop(elsewhere);
+    // What the cap asks for whenever a write finds no room.
+    db.engine().reclaim_footprint();
+    assert_within(dir.path(), "after the reclamation");
+    let journal = journal_segments(dir.path()).first().copied();
+    let nodes = dir.path().join(db.engine().tree_id(Partition::Node).dir());
+    drop(db);
+
+    // The manifest is lost, so the open salvages what it can of the tables,
+    // and each of those is cut short; a new file each, as the checkpoint
+    // links the old one.
+    let mut manifests = 0;
+    for entry in std::fs::read_dir(&nodes).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let numbered = name
+            .strip_prefix('v')
+            .or_else(|| name.strip_prefix("edits-"))
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+        if numbered {
+            std::fs::remove_file(&path).unwrap();
+            manifests += 1;
+        }
+    }
+    assert!(manifests > 0, "the nodes have a manifest");
+    let mut cut = 0;
+    for entry in std::fs::read_dir(nodes.join("tables")).unwrap() {
+        let path = entry.unwrap().path();
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+        cut += 1;
+    }
+    assert!(cut > 0, "the nodes have tables");
+
+    for open in ["the repairing open", "the open after it"] {
+        let at = &format!("{open}: the journal starts at {journal:?}, needed from {needed}");
+        let mut db = Database::open_with_config(capped(dir.path())).expect(at);
+        let rows = db
+            .execute_cypher("MATCH (n:Footprint) RETURN n.key AS key ORDER BY key")
+            .expect(at);
+        let keys: Vec<_> = rows.iter().filter_map(|row| row.get("key")).collect();
+        let whole: Vec<_> = (0..ROWS as i64)
+            .map(coordinode_core::graph::types::Value::Int)
+            .collect();
+        assert_eq!(keys, whole.iter().collect::<Vec<_>>(), "{at}");
+    }
+}

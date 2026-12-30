@@ -897,10 +897,27 @@ async fn a_failure_to_persist_fails_the_build() {
     );
 }
 
-/// Checkpoint `engine` into `path` off the async runtime: the checkpoint
-/// blocks, and on a store a state machine runs over it waits for the applies
-/// to pause.
+/// Record in `engine` what a node records as it opens: its deployment, of
+/// sixteen `deployment` bytes, and its place in one of its groups.
+fn record_member(engine: &StorageEngine, deployment: u8, member: MemberBinding) {
+    engine
+        .system_put(
+            Partition::Deployment,
+            coordinode_core::group::DEPLOYMENT_KEY,
+            &[deployment; 16],
+        )
+        .expect("the deployment");
+    let record = rmp_serde::to_vec(&member).expect("encode");
+    engine
+        .system_put(Partition::Raft, KEY_MEMBER, &record)
+        .expect("the member");
+}
+
+/// Checkpoint `engine`, the store of a group's member, into `path` off the
+/// async runtime: the checkpoint blocks, and on a store a state machine runs
+/// over it waits for the applies to pause.
 async fn checkpoint_off_runtime(engine: &Arc<StorageEngine>, path: &std::path::Path) {
+    record_member(engine, 1, MemberBinding { group: 0, node: 1 });
     let (engine, path) = (Arc::clone(engine), path.to_path_buf());
     tokio::task::spawn_blocking(move || engine.create_checkpoint(&path))
         .await
@@ -909,16 +926,151 @@ async fn checkpoint_off_runtime(engine: &Arc<StorageEngine>, path: &std::path::P
 }
 
 #[tokio::test]
-async fn a_checkpoint_raft_floor_is_the_lowest_base_of_its_trees() {
+async fn a_reopened_store_keeps_the_log_from_the_lowest_base_of_its_checkpoint() {
     let (_dir, engine) = test_engine();
+    record_member(&engine, 1, MemberBinding { group: 0, node: 1 });
     engine.reset_raft_coverage(7, &[]).unwrap();
     let ckpt_root = tempfile::tempdir().unwrap();
-    let ckpt = ckpt_root.path().join("c");
-    engine.create_checkpoint(&ckpt).unwrap();
-    assert_eq!(
-        coordinode_storage::engine::core::Deployment::checkpoint_raft_floor(&ckpt).unwrap(),
-        7
+    engine.keep_raft_log_for_checkpoints(ckpt_root.path());
+    assert_eq!(engine.raft_log_keep_from(), u64::MAX, "no checkpoint");
+
+    engine
+        .create_checkpoint(&ckpt_root.path().join("ckpt-1"))
+        .unwrap();
+    engine.keep_raft_log_for_checkpoints(ckpt_root.path());
+    assert_eq!(engine.raft_log_keep_from(), 7);
+}
+
+/// A newer checkpoint of another deployment, of a store's own journal or one
+/// never finished stands at no position of this group's log: the log stays
+/// for the older one of this history, whatever theirs would say.
+#[tokio::test]
+async fn the_log_is_kept_for_the_newest_checkpoint_of_this_history() {
+    let here = MemberBinding { group: 0, node: 1 };
+    let root = tempfile::tempdir().unwrap();
+    let (_dir, engine) = test_engine();
+    record_member(&engine, 1, here);
+    engine.reset_raft_coverage(7, &[]).unwrap();
+    let own = root.path().join("ckpt-1");
+    engine.create_checkpoint(&own).unwrap();
+
+    // Another deployment, and another group of this one: neither's log holds
+    // what this one's does at the same index.
+    let elsewhere = MemberBinding { group: 5, node: 1 };
+    for (name, deployment, member, why) in [
+        ("ckpt-2", 2, here, "another deployment"),
+        ("ckpt-3", 1, elsewhere, "group 5"),
+    ] {
+        let (_foreign_dir, foreign) = test_engine();
+        record_member(&foreign, deployment, member);
+        foreign.reset_raft_coverage(90, &[]).unwrap();
+        let other = root.path().join(name);
+        foreign.create_checkpoint(&other).unwrap();
+
+        engine.set_raft_log_keep_from(u64::MAX);
+        engine.keep_raft_log_for_checkpoints(root.path());
+        assert_eq!(engine.raft_log_keep_from(), 7, "{why}");
+        // Nor is a tree rebuilt from it.
+        let refused = engine
+            .checkpoint_raft_partition(&other, Partition::Node)
+            .expect_err("another history");
+        assert!(refused.to_string().contains(why), "{refused}");
+    }
+    let unfinished = root.path().join("ckpt-3").join("replay-floor");
+    std::fs::remove_file(&unfinished).unwrap();
+    engine.keep_raft_log_for_checkpoints(root.path());
+    assert_eq!(engine.raft_log_keep_from(), 7);
+
+    // One that cannot be read now may be a base: the older one covers it,
+    // and without that one the whole log stays.
+    let unread = root.path().join("ckpt-4").join("replay-floor");
+    std::fs::create_dir_all(&unread).unwrap();
+    engine.set_raft_log_keep_from(u64::MAX);
+    engine.keep_raft_log_for_checkpoints(root.path());
+    assert_eq!(engine.raft_log_keep_from(), 7);
+    std::fs::rename(&own, root.path().join("moved")).unwrap();
+    engine.set_raft_log_keep_from(u64::MAX);
+    engine.keep_raft_log_for_checkpoints(root.path());
+    assert_eq!(engine.raft_log_keep_from(), 0);
+}
+
+/// A checkpoint another member of the same group wrote stands in the same
+/// log: it is as good a base as one of this member's own.
+#[tokio::test]
+async fn a_checkpoint_of_the_groups_other_member_is_a_base() {
+    let root = tempfile::tempdir().unwrap();
+    let (_dir, engine) = test_engine();
+    record_member(&engine, 1, MemberBinding { group: 3, node: 1 });
+    engine.reset_raft_coverage(20, &[]).unwrap();
+    let (_peer_dir, peer) = test_engine();
+    record_member(&peer, 1, MemberBinding { group: 3, node: 2 });
+    peer.reset_raft_coverage(12, &[]).unwrap();
+    let base = root.path().join("ckpt-1");
+    peer.create_checkpoint(&base).unwrap();
+
+    engine.keep_raft_log_for_checkpoints(root.path());
+    assert_eq!(engine.raft_log_keep_from(), 12);
+    let (_, held) = engine
+        .checkpoint_raft_partition(&base, Partition::Node)
+        .expect("the group's own log");
+    assert_eq!(held.base_next(), 12);
+}
+
+/// A checkpoint that says nothing of whose it is, or of where its trees
+/// stand, is no base; but nothing shows it is another's either, so the log is
+/// not purged for its sake, nor for the store that does not know its own
+/// group.
+/// Bug prevented: two stores without a deployment counted as one history.
+#[tokio::test]
+async fn a_history_that_cannot_be_told_keeps_the_log_and_gives_no_base() {
+    let here = MemberBinding { group: 0, node: 1 };
+    let refused = |engine: &StorageEngine, root: &std::path::Path, why: &str| {
+        engine.set_raft_log_keep_from(u64::MAX);
+        engine.keep_raft_log_for_checkpoints(root);
+        assert_eq!(engine.raft_log_keep_from(), 0, "{why}");
+        let refused = engine
+            .checkpoint_raft_partition(&root.join("ckpt-1"), Partition::Node)
+            .expect_err(why);
+        assert!(refused.to_string().contains(why), "{refused}");
+    };
+    let checkpoint = |engine: &StorageEngine| {
+        let root = tempfile::tempdir().unwrap();
+        engine
+            .create_checkpoint(&root.path().join("ckpt-1"))
+            .unwrap();
+        root
+    };
+    let (_dir, unnamed) = test_engine();
+    unnamed.reset_raft_coverage(7, &[]).unwrap();
+    let by_unnamed = checkpoint(&unnamed);
+    refused(
+        &unnamed,
+        by_unnamed.path(),
+        "this store names no deployment",
     );
+
+    let (_dir, member) = test_engine();
+    record_member(&member, 1, here);
+    member.reset_raft_coverage(7, &[]).unwrap();
+    refused(&member, by_unnamed.path(), "seal names no deployment");
+
+    let (_dir, ungrouped) = test_engine();
+    ungrouped
+        .system_put(
+            Partition::Deployment,
+            coordinode_core::group::DEPLOYMENT_KEY,
+            &[1; 16],
+        )
+        .unwrap();
+    ungrouped.reset_raft_coverage(7, &[]).unwrap();
+    let by_ungrouped = checkpoint(&ungrouped);
+    refused(&member, by_ungrouped.path(), "records no group");
+
+    // Of this group, and at no position of its log.
+    let (_dir, unplaced) = test_engine();
+    record_member(&unplaced, 1, here);
+    let by_unplaced = checkpoint(&unplaced);
+    refused(&member, by_unplaced.path(), "records a position");
 }
 
 #[tokio::test]
@@ -3661,6 +3813,181 @@ async fn a_partition_installed_ahead_is_not_rebuilt_from_a_checkpoint() {
     let refused = rebuilt.expect_err("a rebuild behind the tree it replaces");
     assert!(refused.to_string().contains("behind"), "{refused}");
     assert_eq!(kept, 6, "the refusal left the copy whole");
+}
+
+/// The entry that starts a group's history, its initial membership, and the
+/// merges of entries 1 to `last`.
+fn history_through(last: u64) -> Vec<Entry> {
+    use openraft::entry::RaftEntry;
+    let membership = openraft::Membership::new(
+        vec![std::collections::BTreeSet::from([1])],
+        std::collections::BTreeMap::from([(1, MemberNode::new("http://node-1".into(), None))]),
+    )
+    .expect("a uniform configuration");
+    std::iter::once(Entry::new_membership(log_id(1, 0), membership))
+        .chain((1..=last).map(|i| two_tree_merge_entry(i, 1000 * i)))
+        .collect()
+}
+
+/// A checkpoint of the group ahead of this member repairs nothing until the
+/// member has applied what the checkpoint holds, and is a good base then.
+/// Bug prevented: its rows were recorded as those of the entries before the
+/// member's position, and the entries between applied over them again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_ahead_of_the_applies_repairs_nothing_until_they_reach_it() {
+    let ckpt_root = tempfile::tempdir().expect("tempdir");
+    let ckpt = ckpt_root.path().join("c");
+    {
+        let (_dir, peer) = test_engine();
+        let mut sm = CoordinodeStateMachine::new(Arc::clone(&peer)).expect("open");
+        apply_entries(&mut sm, history_through(6)).await;
+        checkpoint_off_runtime(&peer, &ckpt).await;
+    }
+    let (_dir, engine) = test_engine();
+    // The log first: a store with a member and no vote has lost it.
+    let mut log = LogStore::open(Arc::clone(&engine)).expect("log");
+    record_member(&engine, 1, MemberBinding { group: 0, node: 1 });
+    let mut sm = CoordinodeStateMachine::new(Arc::clone(&engine)).expect("open");
+    append_durable(&mut log, history_through(3)).await;
+    apply_entries(&mut sm, history_through(3)).await;
+
+    let (rebuilder, oplog, from) = (Arc::clone(&engine), log.oplog_handle(), ckpt.clone());
+    let ahead = tokio::task::spawn_blocking(move || {
+        rebuild_partition_from_checkpoint(&rebuilder, &oplog, &from, Partition::Counter)
+    })
+    .await
+    .expect("rebuild task");
+    let kept = counted(&engine);
+
+    let later: Vec<Entry> = history_through(8).split_off(4);
+    append_durable(&mut log, later.clone()).await;
+    apply_entries(&mut sm, later).await;
+    assert_eq!(counted(&engine), 8, "every entry once; rebuilt: {ahead:?}");
+    let refused = ahead.expect_err("a base ahead of the member");
+    assert!(refused.to_string().contains("caught up"), "{refused}");
+    assert_eq!(kept, 3, "the refusal left the tree whole");
+    assert!(engine.pending_rebuilds().expect("intents").is_empty());
+
+    rebuild(&engine, log.oplog_handle(), &ckpt, Partition::Counter).await;
+    assert_eq!(counted(&engine), 8, "every entry once after the repair");
+}
+
+/// Leave Counter of `engine` owed a rebuild, as a repair cut short does.
+async fn cut_a_repair_of_counter_short(engine: &Arc<StorageEngine>) {
+    let engine = Arc::clone(engine);
+    tokio::task::spawn_blocking(move || {
+        let begun = engine.begin_partition_rebuild(Partition::Counter, &Vec::new());
+        drop(begun.expect("begun"));
+    })
+    .await
+    .expect("repair task");
+}
+
+/// A member owed a repair has a snapshot at its position and nothing to send
+/// for it; it takes no such snapshot for its own state either. Once repaired
+/// it pins its store as before.
+/// Bug prevented: the snapshot went out as the whole state with a tree in it
+/// that had lost its rows, and the member it reached held the loss for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owed_member_has_no_snapshot_to_send_until_repaired() {
+    let (_dir, engine) = test_engine();
+    let mut log = LogStore::open(Arc::clone(&engine)).expect("log");
+    let mut sm = CoordinodeStateMachine::new(Arc::clone(&engine)).expect("open");
+    append_durable(&mut log, history_through(3)).await;
+    apply_entries(&mut sm, history_through(3)).await;
+    let ckpt_root = tempfile::tempdir().expect("tempdir");
+    let ckpt = ckpt_root.path().join("c");
+    checkpoint_off_runtime(&engine, &ckpt).await;
+    cut_a_repair_of_counter_short(&engine).await;
+
+    let owed = sm
+        .get_current_snapshot()
+        .await
+        .expect("no failure of the member")
+        .expect("its position stands");
+    assert_eq!(owed.meta.last_log_id, Some(log_id(1, 3)));
+    assert!(
+        matches!(owed.snapshot, SnapshotData::Withheld { .. }),
+        "{:?}",
+        owed.snapshot
+    );
+
+    rebuild(&engine, log.oplog_handle(), &ckpt, Partition::Counter).await;
+    let whole = sm
+        .get_current_snapshot()
+        .await
+        .expect("snapshot")
+        .expect("applied");
+    assert_eq!(whole.meta.last_log_id, Some(log_id(1, 3)));
+    assert!(
+        matches!(whole.snapshot, SnapshotData::Pinned { .. }),
+        "{:?}",
+        whole.snapshot
+    );
+    drop(whole);
+
+    let ahead = SnapshotMeta {
+        last_log_id: Some(log_id(1, 9)),
+        ..owed.meta
+    };
+    let refused = sm
+        .install_snapshot(&ahead, owed.snapshot)
+        .await
+        .expect_err("nothing to install");
+    assert!(
+        refused.to_string().contains("without its data"),
+        "{refused}"
+    );
+    let coverage = engine.raft_coverage().expect("coverage");
+    let counter = engine.tree_id(Partition::Counter);
+    assert!(
+        !coverage.holds(counter, 9, 0),
+        "no position without its rows"
+    );
+    assert_eq!(counted(&engine), 3);
+}
+
+/// A repair that stops half way after a copy of its partition was asked for,
+/// and before the copy is captured, leaves nothing to copy.
+/// Bug prevented: whether the partition was whole was asked before the
+/// applies paused, so the copy left with the full position and half the rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repair_cut_short_before_the_capture_gives_no_copy() {
+    let (dir, engine) = test_engine();
+    let mut sm = CoordinodeStateMachine::new(Arc::clone(&engine)).expect("open");
+    apply_entries(&mut sm, history_through(3)).await;
+    // Made once a copy is about to wait for the applies to pause.
+    let asked = dir.path().join("partition-capture");
+    assert!(!asked.exists());
+
+    let (paused_tx, paused) = std::sync::mpsc::channel();
+    let repairer = Arc::clone(&engine);
+    let repair = tokio::task::spawn_blocking(move || {
+        let fence = repairer.raft_fence().expect("a state machine runs");
+        fence.with_applies_paused(&mut |_, _| {
+            paused_tx.send(()).expect("the test waits");
+            let by = Instant::now() + Duration::from_secs(60);
+            while !asked.exists() {
+                assert!(Instant::now() < by, "no copy was asked for");
+                std::thread::yield_now();
+            }
+            repairer
+                .begin_partition_rebuild(Partition::Counter, &Vec::new())
+                .map(drop)
+        })
+    });
+    let copied = tokio::task::spawn_blocking(move || {
+        paused.recv().expect("the applies are paused");
+        engine.copy_partition(Partition::Counter)
+    })
+    .await
+    .expect("copy task");
+    repair.await.expect("repair task").expect("begun");
+    assert!(
+        matches!(copied, Err(StorageError::CutNotReady { .. })),
+        "{:?}",
+        copied.map(|copy| copy.rows)
+    );
 }
 
 /// A snapshot sent while a partition stands ahead of the applies carries

@@ -91,6 +91,7 @@ pub(super) fn options(
     options.consumers = registry::background_config(registry::RegistryTuning {
         heartbeat_window_ms: cfg.registry_heartbeat_ms,
     });
+    options.checkpoints = Some(cfg.checkpoint_directory());
     // A server is not embedded in an application with a format of its own:
     // its host epoch is zero.
     options.host_epoch = 0;

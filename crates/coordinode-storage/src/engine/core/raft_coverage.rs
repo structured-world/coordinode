@@ -10,7 +10,7 @@
 //! already holds.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use coordinode_core::namespace::NamespaceState;
@@ -20,8 +20,8 @@ use lsm_tree::AbstractTree;
 use super::namespace_gates::Turn;
 use super::replacement::RowsCopy;
 use super::{
-    Deployment, PartitionRepair, RecordRoom, Rows, StorageEngine, claim_checkpoint_dir,
-    namespace_open,
+    CheckpointUse, Deployment, PartitionRepair, RecordRoom, Rows, StorageEngine,
+    claim_checkpoint_dir, namespace_open,
 };
 use crate::engine::MAX_DERIVED_EFFECTS;
 use crate::engine::coverage::{self, Domain, Mark, Opening, TreeCoverage, none_if_owed};
@@ -34,6 +34,11 @@ use crate::error::{StorageError, StorageResult};
 /// another node. Nothing under it outlives the copy; the engine clears what
 /// a crash left behind when it opens.
 pub(super) const PARTITION_CAPTURE_DIR: &str = "partition-capture";
+
+/// What [`Deployment::trees_owed_at`] holds while a tree the store serves is
+/// owed a rebuild: like `u64::MAX` past every log position, so an applied entry
+/// asks nothing, but no view is settled.
+const AWAITS_REBUILD: u64 = u64::MAX - 1;
 
 /// What [`BEFORE_FIRST_PUBLISH`] runs.
 #[cfg(test)]
@@ -236,6 +241,12 @@ impl RaftHeld {
     #[must_use]
     pub fn base_next(&self) -> u64 {
         self.0.base().map_or(0, |(next, _)| next)
+    }
+
+    /// The tree holds nothing of this entry nor of any after it.
+    #[must_use]
+    pub fn next_absent(&self) -> u64 {
+        self.0.next_uncovered()
     }
 }
 
@@ -594,8 +605,25 @@ impl Deployment {
         let owed_at = self
             .trees_owed_at
             .load(std::sync::atomic::Ordering::Acquire);
-        // The sentinel of nothing owed is past every position.
+        // The sentinels, of nothing owed and of a rebuild waited for, are past
+        // every position.
         next >= owed_at && owed_at != u64::MAX
+    }
+
+    /// Have the next applied entry look again at the trees waiting for a
+    /// rebuild: one of them may be owed nothing any more.
+    pub(super) fn reconsider_owed_rebuilds(&self) {
+        use std::sync::atomic::Ordering;
+        // Any other value already says when to look, or that nothing waits.
+        let waited = self.trees_owed_at.compare_exchange(
+            AWAITS_REBUILD,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        if waited.is_ok() {
+            tracing::debug!("the owed rebuilds are looked at again with the next entry");
+        }
     }
 
     /// [`Self::serve_replaced_trees`] when a state machine opens over the
@@ -616,6 +644,10 @@ impl Deployment {
     /// Only a tree that records its replacement is touched, and only while
     /// its floor is the one the replacement left: a floor the collection of
     /// history raised since is never lowered.
+    ///
+    /// A tree still owed a rebuild keeps its floor and its record: what it
+    /// holds is not proved whole, however far its log record reaches. No view
+    /// is settled until that rebuild, and nothing is asked again before it.
     fn settle_trees(&self, next: u64) -> StorageResult<()> {
         use lsm_tree::AbstractTree as _;
         use std::sync::atomic::Ordering;
@@ -648,9 +680,14 @@ impl Deployment {
                 Ok(None)
             };
             let mut ahead = None;
-            // One that cannot be read and is owed a rebuild stays as it is:
-            // the rebuild installs it anew and serves it then.
+            // One owed a rebuild stays as it is: the rebuild installs it anew
+            // and serves it then.
+            let owed = self.unproved_content()?;
             for (id, tree) in self.coordinator.trees() {
+                if owed.trees.contains(&id) {
+                    continue;
+                }
+                // The log's own tree is not among them, and may be damaged.
                 let holds_to =
                     none_if_owed(settle(&tree), || Ok(self.owed_trees()?.contains(&id)))?;
                 ahead = ahead.max(holds_to);
@@ -659,14 +696,15 @@ impl Deployment {
             {
                 let mut settled = Ok(());
                 self.for_each_table(|namespace, id, tree| {
-                    if settled.is_ok() {
-                        settled = none_if_owed(settle(tree), || self.owes_table(namespace, id))
-                            .map(|holds_to| ahead = ahead.max(holds_to));
+                    if settled.is_ok() && !owed.has_table(namespace, id) {
+                        settled = settle(tree).map(|holds_to| ahead = ahead.max(holds_to));
                     }
                 });
                 settled?;
             }
-            if let Some(holds_to) = ahead {
+            if self.any_served(&owed)? {
+                owed_at = AWAITS_REBUILD;
+            } else if let Some(holds_to) = ahead {
                 owed_at = holds_to;
             }
         }
@@ -790,13 +828,49 @@ impl Deployment {
     /// store's open repaired with a loss.
     pub(super) fn owed_trees(&self) -> StorageResult<Vec<TreeId>> {
         let mut owed = super::read_rebuild_intents(&self.data_dir)?.trees;
-        owed.extend(
-            self.open_repairs
-                .iter()
-                .filter(|repair| repair.is_lossy())
-                .map(|repair| repair.tree),
-        );
+        owed.extend(self.owed_open_repairs().iter().map(|repair| repair.tree));
         Ok(owed)
+    }
+
+    /// The trees and tables whose content no completed rebuild or install
+    /// proves whole: [`Self::owed_trees`] and the tables owed the same. The
+    /// consensus log's own tree is not among them: no view reads it, and its
+    /// records have a second copy.
+    fn unproved_content(&self) -> StorageResult<super::RebuildIntents> {
+        let mut owed = super::read_rebuild_intents(&self.data_dir)?;
+        owed.trees
+            .extend(self.owed_open_repairs().iter().map(|repair| repair.tree));
+        owed.trees.retain(|id| id.part != Partition::Raft);
+        owed.tables.extend(self.lossy_tables());
+        Ok(owed)
+    }
+
+    /// Whether a view of the store could read any of `owed`: a dropped
+    /// namespace's trees and a dropped table's are read by none.
+    ///
+    /// # Errors
+    ///
+    /// The deployment's records cannot be read.
+    fn any_served(&self, owed: &super::RebuildIntents) -> StorageResult<bool> {
+        // Asked first: which namespaces live is told by one of these trees.
+        if owed.trees.iter().any(|id| id.scope == Scope::System) {
+            return Ok(true);
+        }
+        for &id in &owed.trees {
+            if self.serves_tree(id)? {
+                return Ok(true);
+            }
+        }
+        #[cfg(feature = "columnar")]
+        for (namespace, id) in &owed.tables {
+            // The set of a namespace closed for being idle is not asked.
+            let dropped = self.coordinator.sets().namespace(*namespace).is_some()
+                && self.table_tree(*namespace, id).is_none();
+            if !dropped && self.serves_tree(TreeId::namespace(*namespace, Partition::Schema))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether the table whose tree is `id` in `namespace` may lack rows: it is
@@ -819,9 +893,7 @@ impl Deployment {
     ///
     /// The record of the owed rebuilds cannot be read.
     pub fn stands_whole_behind(&self, coverage: &RaftCoverage, purged: u64) -> StorageResult<bool> {
-        if self.open_repairs.iter().any(super::OpenRepair::is_lossy)
-            || !self.lossy_tables().is_empty()
-        {
+        if !self.owed_open_repairs().is_empty() || !self.lossy_tables().is_empty() {
             return Ok(false);
         }
         let owed = super::read_rebuild_intents(&self.data_dir)?;
@@ -1310,7 +1382,9 @@ impl Deployment {
     /// already holds everything below `next` is left alone: its base is past
     /// `next`, and a fold would lower it. A `STORAGE COLUMNAR` table is asked
     /// itself, and one whose record cannot be read keeps its base, which
-    /// holds the log for it.
+    /// holds the log for it. So does a tree or a table owed a rebuild after
+    /// its content was replaced: it may lack entries applied before, and only
+    /// the end of its rebuild says which it holds.
     pub fn fold_raft_coverage(
         &self,
         from: u64,
@@ -1318,18 +1392,36 @@ impl Deployment {
         payload: &[u8],
         ahead: impl Fn(TreeId) -> bool,
     ) {
+        use std::sync::atomic::Ordering;
+
+        // Nothing is read while every tree serves.
+        let owed = if self.trees_owed_at.load(Ordering::Acquire) == u64::MAX {
+            super::RebuildIntents::default()
+        } else {
+            match self.unproved_content() {
+                Ok(owed) => owed,
+                Err(e) => {
+                    // Every base stays, and the log with them.
+                    tracing::warn!(error = %e, "the owed rebuilds cannot be read: the log coverage is not folded");
+                    return;
+                }
+            }
+        };
         // Above every marker below `next`: those proposals were applied, and
         // the oracle advanced past their commit_ts, before this call.
         let at = self.next_seqno();
         #[cfg(feature = "columnar")]
         self.note_raft_bound(next, payload);
         for (id, tree) in &self.coordinator.trees() {
-            if !ahead(*id) {
+            if !ahead(*id) && !owed.trees.contains(id) {
                 coverage::write_fold(tree, Domain::Raft, from, next, payload, at);
             }
         }
         #[cfg(feature = "columnar")]
         self.for_each_table(|namespace, id, tree| {
+            if owed.has_table(namespace, id) {
+                return;
+            }
             if let Err(e) = fold_table(tree, next, payload, at) {
                 tracing::warn!(%namespace, table = %id, error = %e, "a table's log coverage is not folded");
             }
@@ -1409,6 +1501,8 @@ impl Deployment {
                 tracing::warn!(%tree, error = %e, "the tree of a dropped table is left behind");
             }
         }
+        // One of them may have been waiting for a rebuild.
+        self.reconsider_owed_rebuilds();
     }
 
     /// The tree `id` of the open namespace `namespace`'s tables.
@@ -1646,14 +1740,28 @@ impl StorageEngine {
         checkpoint_dir: &Path,
         partition: Partition,
     ) -> StorageResult<(Rows, RaftHeld)> {
-        let checkpoint = Deployment::open_checkpoint(checkpoint_dir)?;
+        let unusable = |why: String| {
+            StorageError::Io(format!(
+                "no rebuild can start from the checkpoint {checkpoint_dir:?}: {why}"
+            ))
+        };
+        let checkpoint = self
+            .checkpoint_of_group(checkpoint_dir)?
+            .map_err(unusable)?;
+        let id = self.tree_id(partition);
+        if checkpoint.owed_open_repairs().iter().any(|r| r.tree == id) {
+            return Err(unusable(format!("its {id} tree opens only with a loss")));
+        }
         let ckpt = if partition.is_deployment() {
             checkpoint.member_engine()
         } else {
             checkpoint.engine(self.namespace())?
         };
-        let rows = ckpt.replicated_rows(partition)?;
         let mut coverage = checkpoint.raft_coverage()?;
+        if coverage.resume_point().is_none() {
+            return Err(Deployment::no_raft_position(checkpoint_dir));
+        }
+        let rows = ckpt.replicated_rows(partition)?;
         let held = coverage.trees.remove(&ckpt.tree_id(partition));
         Ok((rows, RaftHeld(held.unwrap_or_default())))
     }
@@ -1762,6 +1870,10 @@ impl StorageEngine {
         // The binding flushed every tree after its last write: nothing of
         // them is left to flush here.
         self.finish_replacements(group, index_inventory)?;
+        // Whatever the store's open salvaged of them is replaced as well.
+        for &partition in partitions {
+            self.acknowledge_open_repair(self.tree_id(partition))?;
+        }
         tracing::debug!(
             partitions = partitions.len(),
             rows,
@@ -1843,6 +1955,7 @@ impl StorageEngine {
     ) -> StorageResult<()> {
         // Another store's repair is refused before anything changes here.
         self.check_repair(&repair)?;
+        let id = repair.tree;
         let partition = repair.partition();
         let tree = self.tree(partition)?;
         // Written after the rebuilt data, so a persisted record implies the
@@ -1856,9 +1969,11 @@ impl StorageEngine {
             check()?;
             self.establish_replaced(partition, None, &RecordRoom::BESIDE_PROMISES)
         })?;
+        // Whatever the store's open salvaged of it is replaced as well.
+        self.acknowledge_open_repair(id)?;
         // The partition was replaced wholesale, from a peer's copy or a
         // checkpoint: followers of the applies read it afresh.
-        self.applied_feed.replaced(Some(self.tree_id(partition)));
+        self.applied_feed.replaced(Some(id));
         Ok(())
     }
 
@@ -1882,7 +1997,19 @@ impl StorageEngine {
                     .into(),
             ));
         }
+        // A copy says it holds the log up to its position: one of a tree
+        // owed a rebuild would hand its loss on. Another member serves it.
+        let whole = || {
+            let id = self.tree_id(partition);
+            if self.owed_trees()?.contains(&id) {
+                return Err(StorageError::CutNotReady {
+                    reason: format!("the {id} tree is owed a rebuild"),
+                });
+            }
+            Ok(())
+        };
         let Some(fence) = self.raft_fence() else {
+            whole()?;
             return Ok(PartitionCopy {
                 rows: self.replicated_rows(partition)?,
                 position: None,
@@ -1901,6 +2028,9 @@ impl StorageEngine {
         let mut position = None;
         let copied = fence
             .with_applies_paused(&mut |applies, payload| {
+                // With the applies paused, as a repair replaces a tree: one
+                // that stopped half way before the capture is seen here.
+                whole()?;
                 self.capture_partition(partition, &dir)?;
                 position = Some(RaftPosition {
                     next: applies.next(),
@@ -2156,21 +2286,255 @@ impl Deployment {
     }
 
     /// Keep the Raft log from `index` on for a rebuild from the latest local
-    /// checkpoint ([`Self::checkpoint_raft_floor`]); `u64::MAX` when none
-    /// needs it.
+    /// checkpoint; `u64::MAX` when none needs it.
     pub fn set_raft_log_keep_from(&self, index: u64) {
         self.raft_log_keep_from
             .store(index, std::sync::atomic::Ordering::Release);
     }
 
-    /// The lowest Raft log index some tree of the checkpoint at
-    /// `checkpoint_dir` may lack: the lowest of its trees' bounds.
+    /// The group whose log orders this store's entries, as its consensus
+    /// records name it.
     ///
     /// # Errors
     ///
-    /// The checkpoint cannot be opened or read.
-    pub fn checkpoint_raft_floor(checkpoint_dir: &Path) -> StorageResult<u64> {
-        Self::open_checkpoint(checkpoint_dir)?.lowest_raft_base()
+    /// They name none, or cannot be read.
+    fn recorded_group(&self) -> StorageResult<u64> {
+        use coordinode_core::group::{MEMBER_KEY, MemberBinding};
+
+        let record = self
+            .system_get(Partition::Raft, MEMBER_KEY)?
+            .ok_or_else(|| StorageError::Io("the store records no group of its own".to_owned()))?;
+        let member: MemberBinding = rmp_serde::from_slice(&record).map_err(|e| {
+            StorageError::Serialization(format!("the member record does not decode: {e}"))
+        })?;
+        Ok(member.group)
+    }
+
+    /// The checkpoint at `dir`, opened, when it stands at a position of the
+    /// log of this store's group; the inner error says why it certainly does
+    /// not: it was never finished, or is of another deployment, of another of
+    /// its groups or of the store's time before a group. It may be another
+    /// member's of the same group.
+    ///
+    /// # Errors
+    ///
+    /// Neither is proved: the checkpoint is damaged or cannot be read now, or
+    /// it or this store names no deployment or no group.
+    fn checkpoint_of_group(&self, dir: &Path) -> StorageResult<Result<Arc<Self>, String>> {
+        let unproved = |what: &str| StorageError::Io(format!("{what} names no deployment"));
+        let ours = crate::engine::metadata::bound_deployment(self)?
+            .ok_or_else(|| unproved("this store"))?;
+        let Some(seal) = super::read_seal(dir)? else {
+            return Ok(Err("it was never finished".to_owned()));
+        };
+        if seal.sealed_by == super::deployment_tag(None) {
+            return Err(unproved("the checkpoint's seal"));
+        }
+        if seal.sealed_by != super::deployment_tag(Some(ours)) {
+            return Ok(Err(
+                "it was sealed by a store of another deployment".to_owned()
+            ));
+        }
+        // A store in a group keeps no journal of its own to seal.
+        if seal.floor != 0 {
+            return Ok(Err(format!(
+                "it stands at entry {} of the store's own journal, not of the group's log",
+                seal.floor
+            )));
+        }
+        let checkpoint = Self::open_checkpoint(dir)?;
+        let (theirs, ours) = (checkpoint.recorded_group()?, self.recorded_group()?);
+        Ok(if theirs == ours {
+            Ok(checkpoint)
+        } else {
+            Err(format!(
+                "it holds the log of group {theirs}, not of group {ours}"
+            ))
+        })
+    }
+
+    /// The Raft log index a rebuild from the checkpoint at `dir` replays
+    /// from, the lowest of its trees' bases; the inner error says why it
+    /// holds nothing of this group's log. It is opened, so that is told here
+    /// and not when it is needed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::checkpoint_of_group`]; the checkpoint opens only with a
+    /// loss, or none of its trees records a position.
+    fn raft_base_of(&self, dir: &Path) -> StorageResult<Result<u64, String>> {
+        let checkpoint = match self.checkpoint_of_group(dir)? {
+            Ok(checkpoint) => checkpoint,
+            Err(why) => return Ok(Err(why)),
+        };
+        let lossy = checkpoint
+            .owed_open_repairs()
+            .iter()
+            .any(|repair| repair.tree.part != Partition::Raft);
+        if lossy || !checkpoint.lossy_tables().is_empty() {
+            return Err(StorageError::Io(format!(
+                "the checkpoint {dir:?} opens only with a loss"
+            )));
+        }
+        #[cfg(not(feature = "columnar"))]
+        if checkpoint.keeps_unopened_tables()? {
+            return Ok(Ok(0));
+        }
+        let coverage = checkpoint.raft_coverage()?;
+        coverage
+            .resume_point()
+            .map(|(next, _)| Ok(next))
+            .ok_or_else(|| Self::no_raft_position(dir))
+    }
+
+    /// The refusal of a checkpoint none of whose trees says where it stands
+    /// in the group's log.
+    fn no_raft_position(dir: &Path) -> StorageError {
+        StorageError::Io(format!(
+            "no tree of the checkpoint {dir:?} records a position of the group's log"
+        ))
+    }
+
+    /// Keep the Raft log for a rebuild from the newest checkpoint under
+    /// `root` one could start from: called before the log a reopened store
+    /// holds is first purged. One that is certainly not of this group's log
+    /// is passed over; with no other, the log is kept for none.
+    ///
+    /// One of which that cannot be told, damaged or unreadable now, may still
+    /// be such a base. An older one needs more of the log, so it covers that
+    /// one too; without any, the whole log stays until the next checkpoint is
+    /// written. From then on `root` is [`Self::checkpoint_root`]. Blocks on
+    /// the disk.
+    pub fn keep_raft_log_for_checkpoints(&self, root: &Path) {
+        *self.checkpoint_root.lock() = root.to_path_buf();
+        let mut unproved = false;
+        let dirs = crate::engine::rebuild::checkpoint_dirs(root).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "the checkpoints cannot be listed");
+            unproved = true;
+            Vec::new()
+        });
+        for (_, dir) in dirs.iter().rev() {
+            match self.raft_base_of(dir) {
+                Ok(Ok(floor)) => {
+                    self.set_raft_log_keep_from(floor);
+                    return;
+                }
+                Ok(Err(why)) => {
+                    tracing::warn!(checkpoint = %dir.display(), %why, "no rebuild can start from this checkpoint");
+                }
+                Err(e) => {
+                    tracing::warn!(checkpoint = %dir.display(), error = %e, "whether a rebuild can start from this checkpoint cannot be told");
+                    unproved = true;
+                }
+            }
+        }
+        if unproved {
+            tracing::warn!("the group's log is kept whole until the next checkpoint");
+            self.set_raft_log_keep_from(0);
+        }
+    }
+
+    /// Write the checkpoint a later rebuild starts from, as the newest under
+    /// [`Self::checkpoint_root`], and drop the older ones past the `keep`
+    /// newest whole ones, itself included however low `keep` is. The log, the
+    /// group's or the store's own journal, keeps what its trees lack from
+    /// then on; until it is whole, and when it fails, the older ones stay and
+    /// the log keeps what they need. One is made at a time. Returns where it
+    /// is.
+    ///
+    /// Its number follows the highest one there and not a clock, which may
+    /// step back: the newest would then be dropped as the oldest. A copy
+    /// taken for any other purpose is [`Self::create_checkpoint`]'s, which
+    /// leaves the log alone.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_checkpoint`]; no rebuild could start from the
+    /// checkpoint written, which is removed again; an older one cannot be
+    /// removed, with the new one in place.
+    pub fn create_rebuild_base(&self, keep: usize) -> StorageResult<PathBuf> {
+        let _turn = self.making_base.lock();
+        let root = self.checkpoint_root();
+        let older = crate::engine::rebuild::checkpoint_dirs(&root)?;
+        let number = match older.last() {
+            Some((highest, _)) => highest.checked_add(1).ok_or_else(|| {
+                StorageError::Io(format!("no checkpoint number is left under {root:?}"))
+            })?,
+            None => 0,
+        };
+        let target = root.join(format!(
+            "{}{number:020}",
+            crate::engine::rebuild::CHECKPOINT_PREFIX
+        ));
+        self.write_rebuild_base(&target)?;
+
+        let mut kept = 1;
+        for (_, dir) in older.iter().rev() {
+            if kept < keep {
+                // One a crash left unfinished, or of which that cannot be
+                // told, takes no whole one's place.
+                match crate::engine::rebuild::is_finished(dir) {
+                    Ok(finished) => kept += usize::from(finished),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "a checkpoint is kept beside the whole ones");
+                    }
+                }
+                continue;
+            }
+            if let Err(e) = std::fs::remove_dir_all(dir) {
+                // What the removal left on disk stays charged.
+                self.footprints.removed_partly(dir);
+                return Err(StorageError::Io(format!("remove checkpoint {dir:?}: {e}")));
+            }
+            self.footprints.removed_tree(dir);
+        }
+        Ok(target)
+    }
+
+    /// Write a rebuild base into `target` and move the log's floor to it.
+    /// The caller has the turn.
+    fn write_rebuild_base(&self, target: &Path) -> StorageResult<super::CheckpointSummary> {
+        use std::sync::atomic::Ordering;
+
+        if self.raft_fence().is_none() {
+            return self.write_checkpoint(target, CheckpointUse::RebuildBase);
+        }
+        // The first one has none before it to hold the log meanwhile: what is
+        // held now is at or below what its trees will lack.
+        let provisional = self.lowest_raft_base()?;
+        let held = self.raft_log_keep_from.compare_exchange(
+            u64::MAX,
+            provisional,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        let written = self.write_checkpoint(target, CheckpointUse::RebuildBase);
+        let written = written.and_then(|summary| {
+            let floor = self.raft_base_of(target).and_then(|base| {
+                base.map_err(|why| {
+                    StorageError::Io(format!(
+                        "no rebuild can start from the checkpoint {target:?}: {why}"
+                    ))
+                })
+            });
+            if floor.is_err() {
+                self.discard_checkpoint(target);
+            }
+            Ok((summary, floor?))
+        });
+        match written {
+            Ok((summary, floor)) => {
+                self.set_raft_log_keep_from(floor);
+                Ok(summary)
+            }
+            Err(e) => {
+                if held.is_ok() {
+                    // No other base was made meanwhile.
+                    self.set_raft_log_keep_from(u64::MAX);
+                }
+                Err(e)
+            }
+        }
     }
 }
 

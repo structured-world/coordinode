@@ -251,7 +251,8 @@ pub struct Deployment {
     ledger_owed: std::sync::atomic::AtomicBool,
     /// The log position from which the trees replaced last can serve a view
     /// with the others, once [`Self::serve_replaced_trees`] runs there;
-    /// `u64::MAX` when they do. No view is settled before.
+    /// `u64::MAX` when they do, and the value just below it while one of them
+    /// waits for a rebuild. No view is settled before.
     trees_owed_at: std::sync::atomic::AtomicU64,
     /// What keeps new views below a snapshot install under way
     /// ([`Self::begin_install`]).
@@ -349,6 +350,15 @@ pub struct Deployment {
     /// lack, which a partition rebuild from that checkpoint replays from;
     /// the log keeps it. `u64::MAX` when no checkpoint needs any.
     raft_log_keep_from: AtomicU64,
+    /// The directory of the checkpoints a repair of this store starts from:
+    /// the one under its data directory unless its group's member keeps them
+    /// elsewhere.
+    /// no-std: spin::Mutex
+    checkpoint_root: parking_lot::Mutex<PathBuf>,
+    /// Held while one of those checkpoints is made and the older ones go:
+    /// its number, the log's floor and what is dropped are of one decision.
+    /// no-std: spin::Mutex
+    making_base: parking_lot::Mutex<()>,
     /// Where the trees were last bound to the group's log in this process: a
     /// position the applies stand at or past, with the log id of the entry
     /// before it. A table made between two folds takes its bound from here.
@@ -2061,6 +2071,10 @@ impl Deployment {
             raft_fence: parking_lot::RwLock::new(None),
             log_group: parking_lot::RwLock::new(None),
             raft_log_keep_from: AtomicU64::new(u64::MAX),
+            making_base: parking_lot::Mutex::new(()),
+            checkpoint_root: parking_lot::Mutex::new(crate::engine::rebuild::checkpoint_root(
+                config.data_dir(),
+            )),
             #[cfg(feature = "columnar")]
             raft_bound: parking_lot::Mutex::new(None),
             #[cfg(feature = "columnar")]
@@ -3171,6 +3185,13 @@ impl StorageEngine {
                     .store(0, std::sync::atomic::Ordering::Release);
                 self.pending_commits().note_settled(0);
             }
+            // What a member's tables were owed goes with the rows it was
+            // owed for.
+            let owed = if self.oplog.is_some() || tables.is_empty() {
+                RebuildIntents::default()
+            } else {
+                read_rebuild_intents(&self.data_dir)?
+            };
             for (table_id, rows) in &tables {
                 let replace = |tree: &lsm_tree::AnyTree| {
                     crate::columnar::replace_columnar_rows(tree, rows, position_of(table_id))?;
@@ -3195,6 +3216,13 @@ impl StorageEngine {
                 })?;
                 if !made {
                     replace(&tree)?;
+                }
+                if self.oplog.is_none() {
+                    self.acknowledge_table_repair(table_id)?;
+                    if owed.has_table(self.namespace(), table_id) {
+                        let target = RebuildTarget::Table(self.namespace(), table_id);
+                        remove_rebuild_intent(&self.data_dir, target, &self.footprints)?;
+                    }
                 }
             }
             Ok(())
@@ -4049,6 +4077,12 @@ impl Deployment {
         &self.endpoints
     }
 
+    /// The directory of the checkpoints a repair of this store starts from:
+    /// what is written for one goes there, or no repair finds it.
+    pub fn checkpoint_root(&self) -> PathBuf {
+        self.checkpoint_root.lock().clone()
+    }
+
     /// Create a consistent on-disk checkpoint of the whole database in
     /// `target` (which must not yet exist). Each partition tree is captured
     /// as it stands, its memtables included, without a flush: its files are
@@ -4076,9 +4110,22 @@ impl Deployment {
     /// - [`StorageError::CutNotReady`]: a commit below the cut did not land
     ///   in time; the same checkpoint can be taken again
     /// - the oplog directory cannot be copied
+    ///
+    /// The store's log keeps nothing for it: one a later repair is to start
+    /// from is [`Self::create_rebuild_base`]'s.
     pub fn create_checkpoint(&self, target: &Path) -> StorageResult<CheckpointSummary> {
+        self.write_checkpoint(target, CheckpointUse::Copy)
+    }
+
+    /// Claim `target` and write a checkpoint into it for `purpose`; a failure
+    /// removes what was written.
+    fn write_checkpoint(
+        &self,
+        target: &Path,
+        purpose: CheckpointUse,
+    ) -> StorageResult<CheckpointSummary> {
         claim_checkpoint_dir(target)?;
-        let taken = self.take_checkpoint(target);
+        let taken = self.take_checkpoint(target, purpose);
         if taken.is_err() {
             self.discard_checkpoint(target);
         }
@@ -4094,8 +4141,12 @@ impl Deployment {
         }
     }
 
-    /// The steps of [`Self::create_checkpoint`] after `target` is claimed.
-    fn take_checkpoint(&self, target: &Path) -> StorageResult<CheckpointSummary> {
+    /// The steps of [`Self::write_checkpoint`] after `target` is claimed.
+    fn take_checkpoint(
+        &self,
+        target: &Path,
+        purpose: CheckpointUse,
+    ) -> StorageResult<CheckpointSummary> {
         let mut summary = CheckpointSummary::default();
         // No reclamation removes journal segments while the checkpoint is
         // taken: the floor its rebuild replays from is kept once it exists.
@@ -4136,10 +4187,13 @@ impl Deployment {
                 capture_journal_tail(src, &target.join("oplog"), end, &self.footprints)?;
         }
         self.seal_checkpoint(target, replay_floor.unwrap_or(0))?;
-        // The newest checkpoint is the one a rebuild starts from: its trees
-        // hold every entry below the folded base, and the journal keeps the
-        // rest for it.
-        if let Some(floor) = replay_floor {
+        // The newest base is the one a rebuild starts from: its trees hold
+        // every entry below the folded base, and the journal keeps the rest
+        // for it. A copy kept elsewhere is none: the base before it still
+        // needs what it needed.
+        if purpose == CheckpointUse::RebuildBase
+            && let Some(floor) = replay_floor
+        {
             self.set_journal_keep_from(floor);
         }
         Ok(summary)
@@ -14944,6 +14998,15 @@ impl Drop for Deployment {
     }
 }
 
+/// What a checkpoint is written for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckpointUse {
+    /// A copy its taker keeps: this store starts no repair from it.
+    Copy,
+    /// The base a later repair of this store starts from.
+    RebuildBase,
+}
+
 /// Outcome of [`Deployment::create_checkpoint`].
 #[derive(Debug, Default, Clone)]
 pub struct CheckpointSummary {
@@ -15567,18 +15630,47 @@ fn sealed_replay_floor(
     deployment: Option<coordinode_core::group::DeploymentId>,
 ) -> StorageResult<u64> {
     let path = checkpoint_dir.join(REPLAY_FLOOR_FILE);
-    // no-std: StoragePort trait, caller-injected
-    let bytes =
-        std::fs::read(&path).map_err(|e| StorageError::Io(format!("read {path:?}: {e}")))?;
-    let not_ours = |why: &str| StorageError::Io(format!("{path:?} is not a replay floor: {why}"));
-    let payload = open_record(REPLAY_FLOOR_MAGIC, &bytes).map_err(not_ours)?;
-    let (floor, sealed_by) = payload
-        .split_first_chunk::<8>()
-        .ok_or_else(|| not_ours("too short"))?;
-    if sealed_by != deployment_tag(deployment) {
-        return Err(not_ours("sealed by a store of another deployment"));
+    match read_seal(checkpoint_dir)? {
+        None => Err(StorageError::Io(format!("{path:?} was never written"))),
+        Some(seal) if seal.sealed_by != deployment_tag(deployment) => Err(StorageError::Io(
+            format!("{path:?} is not a replay floor: sealed by a store of another deployment"),
+        )),
+        Some(seal) => Ok(seal.floor),
     }
-    Ok(u64::from_be_bytes(*floor))
+}
+
+/// What a finished checkpoint was sealed with.
+struct Seal {
+    /// The journal index a rebuild from it replays from; 0 when a group's log
+    /// orders the store's commits.
+    floor: u64,
+    /// The binding of the store that wrote it, as [`deployment_tag`] forms it.
+    sealed_by: [u8; 17],
+}
+
+/// The seal of the checkpoint in `checkpoint_dir`, `None` when it was never
+/// finished: the seal is written last.
+///
+/// # Errors
+///
+/// The seal is there and cannot be read, or is damaged.
+fn read_seal(checkpoint_dir: &Path) -> StorageResult<Option<Seal>> {
+    let path = checkpoint_dir.join(REPLAY_FLOOR_FILE);
+    // no-std: StoragePort trait, caller-injected
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(StorageError::Io(format!("read {path:?}: {e}"))),
+    };
+    open_record(REPLAY_FLOOR_MAGIC, &bytes)
+        .and_then(|payload| {
+            let (floor, sealed_by) = payload.split_first_chunk::<8>().ok_or("too short")?;
+            Ok(Some(Seal {
+                floor: u64::from_be_bytes(*floor),
+                sealed_by: sealed_by.try_into().map_err(|_| "of another length")?,
+            }))
+        })
+        .map_err(|why| StorageError::Io(format!("{path:?} is not a replay floor: {why}")))
 }
 
 /// The kind of the records a Schema rebuild keeps in its intent.
@@ -15782,6 +15874,15 @@ fn remove_rebuild_intent(
 struct RebuildIntents {
     trees: Vec<TreeId>,
     tables: Vec<(NamespaceId, String)>,
+}
+
+impl RebuildIntents {
+    #[cfg(feature = "columnar")]
+    fn has_table(&self, namespace: NamespaceId, id: &str) -> bool {
+        self.tables
+            .iter()
+            .any(|(of, table)| *of == namespace && table == id)
+    }
 }
 
 fn read_rebuild_intents(data_dir: &Path) -> StorageResult<RebuildIntents> {

@@ -122,10 +122,11 @@ impl Change {
 /// Take a checkpoint of `store`, the `at`-th of the test.
 pub(super) fn checkpoint(store: &Store, root: &std::path::Path, at: u32) -> PathBuf {
     let target = checkpoint_root(root).join(format!("{CHECKPOINT_PREFIX}{at:020}"));
-    store
+    let written = store
         .deployment
-        .create_checkpoint(&target)
+        .create_rebuild_base(usize::MAX)
         .expect("checkpoint");
+    assert_eq!(written, target);
     target
 }
 

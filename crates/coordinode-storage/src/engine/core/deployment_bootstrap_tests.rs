@@ -494,6 +494,24 @@ fn a_cut_short_records_rebuild_is_finished_from_the_checkpoint() {
     store.assert_whole(&engine);
 }
 
+/// The next checkpoint got no further than its directory: the records are
+/// rebuilt from the finished one before it. Bug prevented: the unfinished one
+/// was taken for the latest, and the store did not open.
+#[test]
+fn a_records_rebuild_passes_over_a_checkpoint_cut_short() {
+    let store = Checkpointed::new(true);
+    store.cut_a_records_rebuild_short();
+    let root = crate::engine::rebuild::checkpoint_root(&store.primary());
+    let cut_short = format!("{}{:020}", crate::engine::rebuild::CHECKPOINT_PREFIX, 1);
+    std::fs::create_dir(root.join(cut_short)).expect("cut short");
+
+    for nth in 0..2 {
+        let engine = open_journaled(&store.config)
+            .unwrap_or_else(|e| unreachable!("open {nth}: refused: {e}"));
+        store.assert_whole(&engine);
+    }
+}
+
 /// A rebuild at the open that fails after its clear leaves the rebuild owed
 /// with the records it keeps, and no copy of the checkpoint's tree; the next
 /// open finishes it. A crash at the same point removes nothing: what it
@@ -944,15 +962,7 @@ fn a_records_copy_that_does_not_fit_the_endpoint_is_refused() {
                 .expect("a record of the deployment");
         }
         engine.persist().expect("persist");
-        engine
-            .create_checkpoint(
-                &crate::engine::rebuild::checkpoint_root(&primary).join(format!(
-                    "{}{:020}",
-                    crate::engine::rebuild::CHECKPOINT_PREFIX,
-                    1
-                )),
-            )
-            .expect("checkpoint");
+        engine.create_rebuild_base(usize::MAX).expect("checkpoint");
     }
     store.cut_a_records_rebuild_short();
     let latest = crate::engine::rebuild::latest_checkpoint(

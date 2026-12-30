@@ -1685,18 +1685,16 @@ impl Database {
     }
 
     /// Create a checkpoint (repair base + oplog copy) under
-    /// `<data_dir>/checkpoints`, retaining the newest `keep`. Returns the new
-    /// checkpoint path.
+    /// `<data_dir>/checkpoints`, or where the group's member keeps its
+    /// checkpoints, retaining the newest `keep`. Returns the new checkpoint
+    /// path.
     ///
     /// A checkpoint is the base [`verify_and_repair`](Self::verify_and_repair)
     /// rebuilds a corrupt partition from. Take them periodically (see
     /// [`crate::repair::CheckpointScheduler`]) or before risky operations; the
     /// retained oplog journal rolls the base forward to the moment of repair.
     pub fn checkpoint(&self, keep: usize) -> Result<std::path::PathBuf, DatabaseError> {
-        let root = crate::repair::checkpoint_root(self.engine.data_dir());
-        let path = crate::repair::create_checkpoint(&self.engine, &root)?;
-        crate::repair::prune_checkpoints(&self.engine, &root, keep)?;
-        Ok(path)
+        Ok(self.engine.create_rebuild_base(keep)?)
     }
 
     /// Write a physical backup of the whole database into `target`, a
@@ -1756,7 +1754,7 @@ impl Database {
     /// A rebuilt tree does not read back whole: its rebuild stays owed and the
     /// next open runs it again. A read or write failure of the store.
     pub fn verify_and_repair(&self) -> Result<crate::repair::RepairReport, DatabaseError> {
-        let root = crate::repair::checkpoint_root(self.engine.data_dir());
+        let root = self.engine.checkpoint_root();
         Ok(crate::repair::verify_and_repair(&self.engine, &root)?)
     }
 
@@ -1790,7 +1788,7 @@ impl Database {
         // background scrub's or an operator's `verify_and_repair()`. Cluster
         // engines (no journal) skip this.
         if opens_deployment && engine.has_journal() {
-            let root = crate::repair::checkpoint_root(engine.data_dir());
+            let root = engine.checkpoint_root();
             let report = crate::repair::repair_owed_on_open(&engine, &root)?;
             if !report.repaired.is_empty() || !report.repaired_tables.is_empty() {
                 tracing::warn!(

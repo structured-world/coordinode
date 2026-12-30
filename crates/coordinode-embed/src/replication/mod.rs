@@ -29,6 +29,7 @@ pub mod routing;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -146,6 +147,10 @@ pub struct MemberOptions {
     /// registry, which serves its change-stream consumers from the group's
     /// log.
     pub consumers: coordinode_replicate::BackgroundConfig,
+    /// Where the member's local checkpoints are written, whose newest usable
+    /// one the group's log is kept for from the open on; `None` for
+    /// `checkpoints` under the data directory.
+    pub checkpoints: Option<PathBuf>,
 }
 
 impl MemberOptions {
@@ -161,6 +166,7 @@ impl MemberOptions {
             snapshots: SnapshotTriggerConfig::default(),
             routing: routing::RoutingLimits::default(),
             consumers: coordinode_replicate::BackgroundConfig::default(),
+            checkpoints: None,
         }
     }
 }
@@ -740,7 +746,12 @@ impl Member {
             snapshots,
             routing: _,
             consumers,
+            checkpoints,
         } = options;
+        // Before consensus runs: its first purge may come at once.
+        engine.keep_raft_log_for_checkpoints(
+            &checkpoints.unwrap_or_else(|| crate::repair::checkpoint_root(storage.data_dir())),
+        );
         let mut node_options = NodeOptions {
             snapshots,
             timing,

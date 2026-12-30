@@ -110,6 +110,8 @@ async fn network_to(
         deployment: DeploymentView::new(deployment, None),
         connections: Arc::new(connections),
         book: Arc::default(),
+        #[cfg(feature = "test-faults")]
+        snapshot_try: SnapshotTry::default(),
     };
     let node = MemberNode::new(addr, Some(MemberIdentity::from(&pki.identity(PEER))));
     (factory.new_client(PEER, &node).await, closing, applied)

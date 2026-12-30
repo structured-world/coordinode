@@ -91,6 +91,27 @@ pub const DEPLOYMENT_KEY: &[u8] = b"meta:deployment";
 /// bound to, before or without the deployment's own record reaching it.
 pub const ENROLLED_DEPLOYMENT_KEY: &[u8] = b"raft:enrolled_deployment";
 
+/// Raft-partition key of the [`MemberBinding`] the store's consensus records
+/// belong to, a member's own record.
+pub const MEMBER_KEY: &[u8] = b"raft:member";
+
+/// The group and the member a store's consensus records belong to: a vote is
+/// a promise of one member in one group, never of another opening the same
+/// store, and a log position is one of that group's log alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemberBinding {
+    /// The group's id.
+    pub group: u64,
+    /// The member's node id in it.
+    pub node: u64,
+}
+
+impl fmt::Display for MemberBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "member {} of group {}", self.node, self.group)
+    }
+}
+
 /// Deployment-partition key of the group's membership as this member applied
 /// it, a member's own record. Absent from the installation of a snapshot to
 /// the next membership applied: [`INSTALLED_MEMBERSHIP_KEY`] stands for it.

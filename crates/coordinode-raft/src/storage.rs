@@ -41,6 +41,7 @@ use openraft::storage::{IOFlushed, LogState, RaftLogStorage, RaftStateMachine};
 use openraft::{OptionalSend, RaftLogReader, RaftSnapshotBuilder};
 use serde::{Deserialize, Serialize};
 
+use coordinode_core::group::MemberBinding;
 use coordinode_core::txn::frame::{DecodeLimits, decode_proposal, encode_proposal};
 use coordinode_core::txn::proposal::{MetadataCommand, Mutation, RaftProposal};
 use coordinode_storage::engine::core::{
@@ -215,7 +216,7 @@ const KEY_PURGED: &[u8] = b"raft:purged";
 /// until the member has caught up past it.
 const KEY_CATCH_UP: &[u8] = b"raft:catch-up";
 /// The member and group the store's consensus records belong to.
-const KEY_MEMBER: &[u8] = b"raft:member";
+const KEY_MEMBER: &[u8] = coordinode_core::group::MEMBER_KEY;
 /// The position, within entry `request`, of its closure record: past the
 /// proposals and one position left free. `None` past 2^32 positions.
 fn closure_position(request: &Request) -> Option<u32> {
@@ -261,23 +262,6 @@ struct Promises {
     purged: Option<LogId>,
     /// The highest committed entry the disk lost, until caught up.
     catch_up: Option<LogId>,
-}
-
-/// The group and the member a store's consensus records belong to: a vote is
-/// a promise of one member in one group, never of another opening the same
-/// store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MemberBinding {
-    /// The group's id.
-    pub group: u64,
-    /// The member's node id in it.
-    pub node: u64,
-}
-
-impl std::fmt::Display for MemberBinding {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "member {} of group {}", self.node, self.group)
-    }
 }
 
 /// One record as a copy holds it.
@@ -759,13 +743,24 @@ pub fn rebuild_partition_from_checkpoint(
             let _beside_promises = coordinode_storage::engine::footprint::MaintenanceScope::enter();
             let (rows, held) = engine.checkpoint_raft_partition(checkpoint_dir, partition)?;
             let (from, to) = (held.base_next(), applies.next());
+            // Its rows would be recorded at a position before their entries,
+            // which then apply over them once more.
+            if held.next_absent() > to {
+                return Err(StorageError::Io(format!(
+                    "the checkpoint's {} holds entries up to {}, and this member has applied \
+                     those below {to}; repair it once the member has caught up",
+                    partition.name(),
+                    held.next_absent()
+                )));
+            }
+            // From the base on, which that leaves at or below `to`.
             let entries = if from < to {
                 log.read_range(from, to)?
             } else {
                 Vec::new()
             };
             let complete = entries.first().is_none_or(|e| e.index == from)
-                && u64::try_from(entries.len()).is_ok_and(|n| n == to.saturating_sub(from));
+                && u64::try_from(entries.len()).is_ok_and(|n| n == to - from);
             if !complete {
                 return Err(StorageError::Io(format!(
                     "the Raft log no longer holds entries {from}..{to} the checkpoint \
@@ -3239,6 +3234,9 @@ impl CoordinodeStateMachine {
                 SnapshotData::Pinned { .. } => Err(io::Error::other(
                     "a snapshot pinned for sending cannot be installed over its own store",
                 )),
+                SnapshotData::Withheld { reason } => Err(io::Error::other(format!(
+                    "a snapshot without its data cannot be installed: {reason}"
+                ))),
             };
             let installed = installed.map_err(|e| {
                 let lack = (e.kind() == io::ErrorKind::StorageFull).then(|| probe.found());
@@ -4092,17 +4090,27 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
         // dropped: work a shutdown waits out.
         let work = self.engine_work.start();
         let engine = self.engine.share("snapshot pin");
-        let transfer = tokio::task::spawn_blocking(move || engine.pin_store())
+        let pinned = tokio::task::spawn_blocking(move || engine.pin_store())
             .await
-            .map_err(|e| io::Error::other(format!("snapshot pin task: {e}")))?
-            .map_err(|e| io::Error::other(format!("pin the store for a snapshot: {e}")))?;
-        Ok(Some(Snapshot {
-            meta,
-            snapshot: SnapshotData::Pinned {
+            .map_err(|e| io::Error::other(format!("snapshot pin task: {e}")))?;
+        let snapshot = match pinned {
+            Ok(transfer) => SnapshotData::Pinned {
                 transfer,
                 _work: work,
             },
-        }))
+            // The store stands where it says; what it holds cannot be copied
+            // for now. An error, or no snapshot, would stop this member.
+            Err(StorageError::CutNotReady { reason }) => {
+                tracing::warn!(%reason, "no snapshot of this store can be sent yet");
+                SnapshotData::Withheld { reason }
+            }
+            Err(e) => {
+                return Err(io::Error::other(format!(
+                    "pin the store for a snapshot: {e}"
+                )));
+            }
+        };
+        Ok(Some(Snapshot { meta, snapshot }))
     }
 }
 

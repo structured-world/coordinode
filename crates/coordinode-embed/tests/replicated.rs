@@ -6072,6 +6072,539 @@ async fn a_members_consumer_registration_survives_a_reopen() {
     member.shutdown().await.unwrap();
 }
 
+/// The names of the :Person nodes a read that waits for nothing is answered
+/// with by `member` itself.
+async fn people(member: &ReplicatedDatabase) -> Result<Vec<Vec<Value>>, DatabaseError> {
+    let read = Statement {
+        requested: Requested {
+            readiness: coordinode_core::txn::read_concern::Readiness::Immediate,
+            read_preference: Some(ReadPreference::Nearest),
+            ..Requested::default()
+        },
+        ..Statement::new("MATCH (p:Person) RETURN p.name AS name ORDER BY name")
+    };
+    let answered = member.ingress().execute(read).await?;
+    Ok(answered.value.rows)
+}
+
+/// Have `member`, alone in its group, apply two entries more, none of them a
+/// node's: what the apply of the first settles is settled once the second is
+/// answered.
+fn apply_two_more(member: &ReplicatedDatabase) {
+    use coordinode_core::txn::proposal::{
+        Mutation, PartitionId, ProposalIdGenerator, ProposalPipeline as _, RaftProposal,
+    };
+
+    let clock = member.member().engine().oracle().expect("the clock");
+    let pipeline = member.member().node().pipeline();
+    for _ in 0..2 {
+        let ts = clock.next();
+        pipeline
+            .propose_and_wait(&RaftProposal {
+                id: ProposalIdGenerator::with_base(ts.as_raw()).next(),
+                mutations: coordinode_storage::engine::scope::store_unit([Mutation::Merge {
+                    partition: PartitionId::Counter,
+                    key: b"counter:degree:9".to_vec(),
+                    operand: coordinode_storage::engine::merge::encode_counter_delta(1),
+                }]),
+                commit_ts: ts,
+                start_ts: ts,
+                bypass_rate_limiter: false,
+            })
+            .expect("propose");
+    }
+}
+
+/// A member alone in its group, over `dir`, whose repair of the nodes from
+/// its checkpoint stopped once the checkpoint's rows were in place and before
+/// the log's tail was replayed: they lack 'b', a confirmed node written after
+/// the checkpoint and served until then. With it, the checkpoint and the tree.
+async fn with_a_repair_cut_short(
+    dir: &Path,
+) -> (
+    ReplicatedDatabase,
+    std::path::PathBuf,
+    coordinode_storage::engine::scope::TreeId,
+) {
+    let member = ReplicatedDatabase::open(&storage(dir), MemberOptions::new(1), None)
+        .await
+        .unwrap();
+    wait_until("the member leads", || member.leader() == Some(1)).await;
+    let checkpoint = write_around_a_checkpoint(&member).await;
+    let nodes = cut_a_repair_short(&member, &checkpoint).await;
+    (member, checkpoint, nodes)
+}
+
+/// Have `member`, which leads, confirm 'a', write a checkpoint and confirm
+/// 'b'. Returns the checkpoint.
+async fn write_around_a_checkpoint(member: &ReplicatedDatabase) -> std::path::PathBuf {
+    let write = |query: &str| member.database().write().execute_cypher(query).unwrap();
+    write("CREATE NODE TYPE Person WITH (name: STRING)");
+    write("CREATE (:Person {name: 'a'})");
+    let database = Arc::clone(member.database());
+    let checkpoint = tokio::task::spawn_blocking(move || database.read().checkpoint(1))
+        .await
+        .unwrap()
+        .expect("checkpoint");
+    write("CREATE (:Person {name: 'b'})");
+    checkpoint
+}
+
+/// Stop a repair of `member`'s nodes from `checkpoint` once the checkpoint's
+/// rows are in place, 'b' not among them. Returns the tree.
+async fn cut_a_repair_short(
+    member: &ReplicatedDatabase,
+    checkpoint: &Path,
+) -> coordinode_storage::engine::scope::TreeId {
+    let engine = member.database().read().engine_handle();
+    assert!(
+        engine.settled_view().is_some(),
+        "the group's log closed a bound"
+    );
+    assert_eq!(people(member).await.expect("served"), both());
+
+    let nodes = engine.tree_id(Partition::Node);
+    let from = checkpoint.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let (rows, _) = engine
+            .checkpoint_raft_partition(&from, Partition::Node)
+            .expect("the checkpoint's copy");
+        drop(
+            engine
+                .begin_partition_rebuild(Partition::Node, &rows)
+                .expect("the rows go in"),
+        );
+        assert_eq!(engine.pending_rebuilds().expect("intents"), [nodes]);
+    })
+    .await
+    .unwrap();
+    nodes
+}
+
+/// The names of both nodes [`with_a_repair_cut_short`] confirmed.
+fn both() -> Vec<Vec<Value>> {
+    ["a", "b"]
+        .map(|name| vec![Value::String(name.into())])
+        .to_vec()
+}
+
+/// `member` answers no read while the repair is owed, and every confirmed
+/// node once it is made.
+async fn refuses_until_repaired(
+    member: &ReplicatedDatabase,
+    checkpoint: std::path::PathBuf,
+    nodes: coordinode_storage::engine::scope::TreeId,
+) {
+    for entries in ["none", "two"] {
+        if entries == "two" {
+            apply_two_more(member);
+        }
+        assert_eq!(
+            member.member().engine().pending_rebuilds().unwrap(),
+            [nodes],
+            "the repair is owed"
+        );
+        let refused = people(member).await;
+        assert!(
+            matches!(refused, Err(DatabaseError::ReadNotReady { .. })),
+            "{entries} applied since: {refused:?}"
+        );
+    }
+
+    let node = Arc::clone(member.member().node());
+    tokio::task::spawn_blocking(move || node.rebuild_tree_from_checkpoint(&checkpoint, nodes))
+        .await
+        .unwrap()
+        .expect("the log holds what the checkpoint lacks");
+    assert!(
+        member
+            .member()
+            .engine()
+            .pending_rebuilds()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(people(member).await.expect("served again"), both());
+}
+
+/// Bug prevented: the next applied entry took the checkpoint's rows for the
+/// whole tree, and reads were answered without a node confirmed before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_serves_no_read_from_nodes_a_failed_repair_left() {
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let (member, checkpoint, nodes) = with_a_repair_cut_short(dir.path()).await;
+        refuses_until_repaired(&member, checkpoint, nodes).await;
+        member.shutdown().await.unwrap();
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
+/// The same across an ordinary stop and start. Bug prevented: the stop
+/// recorded the applied prefix in the tree that lacks part of it, and the
+/// start served it, or replayed nothing into it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_reopened_serves_no_read_from_nodes_a_cut_repair_left() {
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let (member, checkpoint, nodes) = with_a_repair_cut_short(dir.path()).await;
+        member.shutdown().await.unwrap();
+
+        let member = ReplicatedDatabase::open(&storage(dir.path()), MemberOptions::new(1), None)
+            .await
+            .expect("a member owed a repair starts");
+        wait_until("the member leads", || member.leader() == Some(1)).await;
+        refuses_until_repaired(&member, checkpoint, nodes).await;
+        member.shutdown().await.unwrap();
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
+/// The index of the first entry `member`'s log holds on disk.
+fn oldest_segment(member: &ReplicatedDatabase) -> u64 {
+    coordinode_raft::storage::raft_oplog_dirs(member.member().engine(), 0)
+        .unwrap()
+        .all
+        .iter()
+        .flat_map(|dir| std::fs::read_dir(dir).unwrap())
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            let index = name.strip_prefix("oplog-")?.strip_suffix(".bin")?;
+            Some(index.parse::<u64>().unwrap())
+        })
+        .min()
+        .expect("the log has a segment")
+}
+
+/// Have `member` compact its log and give back all it may of what is applied.
+async fn give_the_log_back(member: &ReplicatedDatabase) {
+    let node = member.member().node();
+    let through = node.applied_index();
+    // Behind the last entry given up, so its segment is sealed.
+    apply_two_more(member);
+    node.checkpoint().await.unwrap();
+    let patience = Some(Duration::from_secs(30));
+    node.raft()
+        .wait(patience)
+        .metrics(
+            |m| m.snapshot.is_some_and(|id| id.index >= through),
+            "the store holds what is applied",
+        )
+        .await
+        .unwrap();
+    node.raft().trigger().purge_log(through).await.unwrap();
+    node.raft()
+        .wait(patience)
+        .metrics(
+            |m| m.purged.is_some_and(|id| id.index >= through),
+            "the log is given back",
+        )
+        .await
+        .unwrap();
+}
+
+/// Rebuild the nodes of `member` from `checkpoint` and the log it kept.
+async fn rebuild_nodes(member: &ReplicatedDatabase, checkpoint: &Path) {
+    let node = Arc::clone(member.member().node());
+    let nodes = member
+        .database()
+        .read()
+        .engine_handle()
+        .tree_id(Partition::Node);
+    let from = checkpoint.to_path_buf();
+    tokio::task::spawn_blocking(move || node.rebuild_tree_from_checkpoint(&from, nodes))
+        .await
+        .unwrap()
+        .expect("the log holds what the checkpoint lacks");
+}
+
+/// A leader owed a repair of its nodes, asked for a snapshot by a member that
+/// joins, sends none and goes on leading and committing; once it is repaired
+/// the same catch-up ends with every confirmed node on both.
+///
+/// Bug prevented: the snapshot went out as the leader's whole state without
+/// the nodes its repair had not brought back, and the joined member held the
+/// loss for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leader_owed_a_repair_sends_its_state_once_it_is_whole() {
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (mut members, ports) = group(&dirs[..1], None).await;
+        let leader = members.pop().unwrap();
+        wait_until("the member leads", || leader.leader() == Some(1)).await;
+        let checkpoint = write_around_a_checkpoint(&leader).await;
+        // What a joining member needs is in no log entry any more.
+        give_the_log_back(&leader).await;
+        cut_a_repair_short(&leader, &checkpoint).await;
+
+        let tried = leader.member().node().next_snapshot_to(2);
+        let repaired_under_way = async {
+            let with_the_store = tried.await.expect("the leader tries to send one");
+            assert!(!with_the_store, "a state without 'b' was sent");
+            apply_two_more(&leader);
+            assert_eq!(leader.leader(), Some(1), "it leads on");
+            rebuild_nodes(&leader, &checkpoint).await;
+        };
+        let at = Founding::Join(leader.enrollment(addr(ports[0])).expect("enrollment"));
+        let port = alloc_port();
+        let (joined, added, ()) = tokio::join!(
+            open(2, dirs[1].path(), port, at, ElectionPreference::Ordinary),
+            leader.add_learner(2, addr(port), PKI.identity(2)),
+            repaired_under_way,
+        );
+        added.unwrap();
+        let joined = joined.unwrap();
+        applied_as(&joined, &leader).await;
+        for member in [&joined, &leader] {
+            assert_eq!(people(member).await.expect("served"), both());
+        }
+        joined.shutdown().await.unwrap();
+        leader.shutdown().await.unwrap();
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
+/// A host that keeps its member's checkpoints elsewhere finds the one it took
+/// through the database there after a restart, with the log it lacks.
+///
+/// Bug prevented: the checkpoint was written under the data directory, which
+/// a member told of another place never looked in, so the log was given back
+/// with the only copy of what followed it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_kept_elsewhere_is_the_base_after_a_restart() {
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        // An entry a segment, so what a purge gives up leaves the disk.
+        let mut config = storage(dir.path());
+        config.oplog_segment_max_entries = 1;
+        let options = || {
+            let mut options = MemberOptions::new(1);
+            options.checkpoints = Some(elsewhere.path().to_path_buf());
+            options
+        };
+        let member = ReplicatedDatabase::open(&config, options(), None)
+            .await
+            .unwrap();
+        wait_until("the member leads", || member.leader() == Some(1)).await;
+        let checkpoint = write_around_a_checkpoint(&member).await;
+        member.shutdown().await.unwrap();
+
+        let member = ReplicatedDatabase::open(&config, options(), None)
+            .await
+            .expect("reopen");
+        wait_until("the member leads", || member.leader() == Some(1)).await;
+        give_the_log_back(&member).await;
+        cut_a_repair_short(&member, &checkpoint).await;
+        rebuild_nodes(&member, &checkpoint).await;
+        assert_eq!(people(&member).await.expect("served again"), both());
+        assert_eq!(checkpoint.parent(), Some(elsewhere.path()));
+        member.shutdown().await.unwrap();
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
+/// A member alone has no peer to repair from: its log keeps what the newest
+/// checkpoint lacks across a restart, in files and not in memory alone, and
+/// lets it go once a newer whole checkpoint stands in its place.
+///
+/// Bug prevented: a reopened member kept its log for no checkpoint until the
+/// next one was written, so the first compaction removed the only copy of
+/// what a rebuild from the checkpoint had to replay.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reopened_member_keeps_the_log_its_checkpoint_needs() {
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dir = tempfile::tempdir().unwrap();
+        // An entry a segment, so what a purge gives up leaves the disk.
+        let mut config = storage(dir.path());
+        config.oplog_segment_max_entries = 1;
+        // `behind`: the last entry before those that wrote 'b'.
+        let (member, checkpoint, behind) = {
+            let member = ReplicatedDatabase::open(&config, MemberOptions::new(1), None)
+                .await
+                .unwrap();
+            wait_until("the member leads", || member.leader() == Some(1)).await;
+            let write = |query: &str| member.database().write().execute_cypher(query).unwrap();
+            write("CREATE NODE TYPE Person WITH (name: STRING)");
+            write("CREATE (:Person {name: 'a'})");
+            let database = Arc::clone(member.database());
+            let checkpoint = tokio::task::spawn_blocking(move || database.read().checkpoint(1))
+                .await
+                .unwrap()
+                .expect("checkpoint");
+            let behind = member.member().node().applied_index();
+            write("CREATE (:Person {name: 'b'})");
+            (member, checkpoint, behind)
+        };
+        let first = oldest_segment(&member);
+        assert!(first < behind, "the log holds what the checkpoint does");
+        member.shutdown().await.unwrap();
+
+        let member = ReplicatedDatabase::open(&config, MemberOptions::new(1), None)
+            .await
+            .expect("reopen");
+        wait_until("the member leads", || member.leader() == Some(1)).await;
+        give_the_log_back(&member).await;
+        let oldest = oldest_segment(&member);
+        assert!(
+            oldest <= behind + 1,
+            "the log on disk starts at {oldest}: 'b', written after entry {behind}, is gone from \
+             it, and the checkpoint lacks it"
+        );
+        assert!(oldest > first, "what the checkpoint holds is given back");
+
+        // The repair is cut short once the checkpoint's rows are in place.
+        let engine = member.database().read().engine_handle();
+        let from = checkpoint.clone();
+        tokio::task::spawn_blocking(move || {
+            let (rows, _) = engine
+                .checkpoint_raft_partition(&from, Partition::Node)
+                .expect("the checkpoint's copy");
+            drop(
+                engine
+                    .begin_partition_rebuild(Partition::Node, &rows)
+                    .expect("the rows go in"),
+            );
+        })
+        .await
+        .unwrap();
+        member.shutdown().await.unwrap();
+
+        let member = ReplicatedDatabase::open(&config, MemberOptions::new(1), None)
+            .await
+            .expect("a member owed a repair starts");
+        wait_until("the member leads", || member.leader() == Some(1)).await;
+        rebuild_nodes(&member, &checkpoint).await;
+        assert_eq!(people(&member).await.expect("served again"), both());
+        member.shutdown().await.unwrap();
+
+        let member = ReplicatedDatabase::open(&config, MemberOptions::new(1), None)
+            .await
+            .expect("reopen");
+        wait_until("the member leads", || member.leader() == Some(1)).await;
+        assert_eq!(people(&member).await.expect("served"), both());
+
+        // A newer checkpoint takes the older one's place, and the log's
+        // entries between them go.
+        let database = Arc::clone(member.database());
+        let newer = tokio::task::spawn_blocking(move || database.read().checkpoint(1))
+            .await
+            .unwrap()
+            .expect("a newer checkpoint");
+        assert!(!checkpoint.exists(), "the older one is pruned");
+        let behind_c = member.member().node().applied_index();
+        member
+            .database()
+            .write()
+            .execute_cypher("CREATE (:Person {name: 'c'})")
+            .unwrap();
+        give_the_log_back(&member).await;
+        let oldest = oldest_segment(&member);
+        assert!(
+            (behind + 2..=behind_c + 1).contains(&oldest),
+            "the log on disk starts at {oldest}: 'b' follows entry {behind}, 'c' {behind_c}"
+        );
+        rebuild_nodes(&member, &newer).await;
+        let three = ["a", "b", "c"].map(|name| vec![Value::String(name.into())]);
+        assert_eq!(people(&member).await.expect("served"), three);
+        member.shutdown().await.unwrap();
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
+/// Bug prevented: a member whose open salvaged a damaged tree with a loss
+/// answered reads from what was left of it, as if it were whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_serves_no_read_from_nodes_its_open_salvaged_with_a_loss() {
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let (checkpoint, nodes) = {
+            let member =
+                ReplicatedDatabase::open(&storage(dir.path()), MemberOptions::new(1), None)
+                    .await
+                    .unwrap();
+            wait_until("the member leads", || member.leader() == Some(1)).await;
+            let write = |query: &str| member.database().write().execute_cypher(query).unwrap();
+            write("CREATE NODE TYPE Person WITH (name: STRING)");
+            write("CREATE (:Person {name: 'a'})");
+            let database = Arc::clone(member.database());
+            let checkpoint = tokio::task::spawn_blocking(move || database.read().checkpoint(1))
+                .await
+                .unwrap()
+                .expect("checkpoint");
+            write("CREATE (:Person {name: 'b'})");
+            let nodes = member
+                .database()
+                .read()
+                .engine_handle()
+                .tree_id(Partition::Node);
+            member.shutdown().await.unwrap();
+            (checkpoint, nodes)
+        };
+
+        // The manifest is lost, and with it half of every table.
+        let tree = dir.path().join(nodes.dir());
+        for entry in std::fs::read_dir(&tree).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let manifest = name
+                .strip_prefix('v')
+                .or_else(|| name.strip_prefix("edits-"))
+                .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+            if manifest {
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+        for entry in std::fs::read_dir(tree.join("tables")).unwrap() {
+            let path = entry.unwrap().path();
+            let whole = std::fs::read(&path).unwrap();
+            // A new file: the checkpoint links the old one.
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+        }
+
+        let member = ReplicatedDatabase::open(&storage(dir.path()), MemberOptions::new(1), None)
+            .await
+            .expect("a member owed a repair starts");
+        wait_until("the member leads", || member.leader() == Some(1)).await;
+        let owed = |member: &ReplicatedDatabase| -> Vec<_> {
+            let engine = member.member().engine();
+            engine.owed_open_repairs().iter().map(|r| r.tree).collect()
+        };
+        assert_eq!(owed(&member), [nodes], "the open reports the loss");
+        for entries in ["none", "two"] {
+            if entries == "two" {
+                apply_two_more(&member);
+            }
+            let refused = people(&member).await;
+            assert!(
+                matches!(refused, Err(DatabaseError::ReadNotReady { .. })),
+                "{entries} applied since: {refused:?}"
+            );
+        }
+
+        rebuild_nodes(&member, &checkpoint).await;
+        assert!(owed(&member).is_empty(), "nothing is owed any more");
+        assert_eq!(people(&member).await.expect("served again"), both());
+        member.shutdown().await.unwrap();
+
+        let member = ReplicatedDatabase::open(&storage(dir.path()), MemberOptions::new(1), None)
+            .await
+            .expect("reopen");
+        wait_until("the member leads", || member.leader() == Some(1)).await;
+        assert!(owed(&member).is_empty(), "nor after a restart");
+        assert_eq!(people(&member).await.expect("served"), both());
+        member.shutdown().await.unwrap();
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
 /// The schema key of index `name` in `db`'s catalog.
 fn definition_key(db: &ReplicatedDatabase, name: &str) -> Vec<u8> {
     let engine = db.database().read().engine_handle();

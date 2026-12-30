@@ -52,42 +52,61 @@ pub fn checkpoint_root(data_dir: &Path) -> PathBuf {
 ///
 /// # Errors
 ///
-/// `root` exists and cannot be listed.
+/// `root` exists and cannot be listed whole: a checkpoint missing from the
+/// list may be the newest.
 pub fn checkpoint_dirs(root: &Path) -> StorageResult<Vec<(u64, PathBuf)>> {
+    let failed =
+        |e: std::io::Error| StorageError::Io(format!("read checkpoint root {root:?}: {e}"));
     // no-std: StoragePort trait, caller-injected
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => {
-            return Err(StorageError::Io(format!(
-                "read checkpoint root {root:?}: {e}"
-            )));
-        }
+        Err(e) => return Err(failed(e)),
     };
-    let mut dirs: Vec<(u64, PathBuf)> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let index = path
-                .file_name()?
-                .to_str()?
-                .strip_prefix(CHECKPOINT_PREFIX)?
-                .parse()
-                .ok()?;
-            Some((index, path))
-        })
-        .collect();
+    let mut dirs: Vec<(u64, PathBuf)> = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(failed)?.path();
+        let index = path
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .and_then(|name| name.strip_prefix(CHECKPOINT_PREFIX))
+            .and_then(|index| index.parse().ok());
+        if let Some(index) = index {
+            dirs.push((index, path));
+        }
+    }
     dirs.sort_by_key(|(index, _)| *index);
     Ok(dirs)
 }
 
-/// The newest checkpoint under `root`, if any.
+/// The newest finished checkpoint under `root`, if any. One a crash cut short
+/// is passed over: until the next is finished, the one before it is the base,
+/// and the journal is kept for that one.
 ///
 /// # Errors
 ///
-/// `root` exists and cannot be listed.
+/// `root` exists and cannot be listed, or whether a checkpoint was finished
+/// cannot be told.
 pub fn latest_checkpoint(root: &Path) -> StorageResult<Option<PathBuf>> {
-    Ok(checkpoint_dirs(root)?.pop().map(|(_, path)| path))
+    for (_, dir) in checkpoint_dirs(root)?.into_iter().rev() {
+        if is_finished(&dir)? {
+            return Ok(Some(dir));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the checkpoint in `dir` was written to its end: the marker naming
+/// it a store appears in one step, after everything else is durable.
+///
+/// # Errors
+///
+/// `dir` cannot be looked into.
+pub(crate) fn is_finished(dir: &Path) -> StorageResult<bool> {
+    // no-std: StoragePort trait, caller-injected
+    dir.join(crate::format::MARKER_FILE)
+        .try_exists()
+        .map_err(|e| StorageError::Io(format!("look into checkpoint {dir:?}: {e}")))
 }
 
 /// The outcome of rebuilding a partition or a `STORAGE COLUMNAR` table from a

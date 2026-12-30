@@ -238,6 +238,36 @@ impl MemberBook {
     }
 }
 
+/// Test builds only: the peer whose next snapshot a test waits for, and where
+/// it is told whether there was anything to send.
+#[cfg(feature = "test-faults")]
+#[derive(Clone, Default)]
+pub(crate) struct SnapshotTry(Arc<parking_lot::Mutex<Option<AwaitedTry>>>);
+
+/// The peer awaited, and where its test is told.
+#[cfg(feature = "test-faults")]
+type AwaitedTry = (u64, tokio::sync::oneshot::Sender<bool>);
+
+#[cfg(feature = "test-faults")]
+impl SnapshotTry {
+    /// Fires at the next snapshot openraft hands over for `peer`: `true` when
+    /// it carries the store.
+    pub(crate) fn to(&self, peer: u64) -> tokio::sync::oneshot::Receiver<bool> {
+        let (tried, told) = tokio::sync::oneshot::channel();
+        *self.0.lock() = Some((peer, tried));
+        told
+    }
+
+    fn tried(&self, peer: u64, with_the_store: bool) {
+        let waiting = self.0.lock().take_if(|(awaited, _)| *awaited == peer);
+        if let Some((_, tried)) = waiting
+            && tried.send(with_the_store).is_err()
+        {
+            tracing::debug!(peer, "nobody waits for the snapshot any more");
+        }
+    }
+}
+
 // ── Network Factory ────────────────────────────────────────────────
 
 /// gRPC-based network factory for multi-node cluster.
@@ -256,6 +286,9 @@ pub struct GrpcNetworkFactory {
     pub(crate) connections: Arc<PeerConnections>,
     /// The members as the membership in effect records them.
     pub(crate) book: Arc<MemberBook>,
+    /// Test builds only: tells a test of a snapshot handed over to send.
+    #[cfg(feature = "test-faults")]
+    pub(crate) snapshot_try: SnapshotTry,
 }
 
 impl RaftNetworkFactory<C> for GrpcNetworkFactory {
@@ -273,6 +306,8 @@ impl RaftNetworkFactory<C> for GrpcNetworkFactory {
             gate: Arc::clone(&self.gate),
             deployment: self.deployment.clone(),
             connections: Arc::clone(&self.connections),
+            #[cfg(feature = "test-faults")]
+            snapshot_try: self.snapshot_try.clone(),
         }
     }
 }
@@ -316,6 +351,8 @@ pub struct GrpcNetwork {
     deployment: DeploymentView,
     /// The connections calls travel over.
     connections: Arc<PeerConnections>,
+    #[cfg(feature = "test-faults")]
+    snapshot_try: SnapshotTry,
 }
 
 impl GrpcNetwork {
@@ -701,6 +738,29 @@ impl GrpcNetwork {
                 format!("the peer did not admit the snapshot within {opening:?}"),
             ))
         };
+        #[cfg(feature = "test-faults")]
+        self.snapshot_try.tried(
+            self.target_node_id,
+            matches!(
+                snapshot.snapshot,
+                crate::snapshot::SnapshotData::Pinned { .. }
+            ),
+        );
+        // Before the peer is reached: with nothing to send there is no
+        // transfer to open. openraft backs off and asks for a snapshot anew.
+        let (mut transfer, work) = match snapshot.snapshot {
+            crate::snapshot::SnapshotData::Pinned { transfer, _work } => (transfer, _work),
+            crate::snapshot::SnapshotData::Withheld { reason } => {
+                return Err(io_unreachable(std::io::Error::other(format!(
+                    "this member cannot send a snapshot yet: {reason}"
+                ))));
+            }
+            crate::snapshot::SnapshotData::Empty | crate::snapshot::SnapshotData::Received(_) => {
+                return Err(io_unreachable(std::io::Error::other(
+                    "only a pinned store can be sent as a snapshot",
+                )));
+            }
+        };
         let client = tokio::time::timeout_at(open_by, self.get_client())
             .await
             .map_err(not_opened)?
@@ -714,15 +774,6 @@ impl GrpcNetwork {
         // A header message, then the pinned store in chunks read off the
         // runtime as the stream is consumed: the snapshot is never in memory
         // whole, and never copied on this side.
-        let crate::snapshot::SnapshotData::Pinned {
-            mut transfer,
-            _work: work,
-        } = snapshot.snapshot
-        else {
-            return Err(io_unreachable(std::io::Error::other(
-                "only a pinned store can be sent as a snapshot",
-            )));
-        };
         let data_size = transfer.len();
         // Two chunks ahead at most: the reader waits on the send.
         let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);

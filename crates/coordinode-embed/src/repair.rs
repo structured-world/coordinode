@@ -5,8 +5,8 @@
 //! rebuild from the last checkpoint plus the retained oplog journal. This
 //! module wires the storage primitives together:
 //!
-//! - [`create_checkpoint`] snapshots a repair base (and copies the oplog into
-//!   it) under `<data_dir>/checkpoints/ckpt-<n>`.
+//! - [`create_rebuild_base`] snapshots a repair base (and copies the oplog
+//!   into it) under `<data_dir>/checkpoints/ckpt-<n>`.
 //! - [`verify_and_repair`] scrubs every partition and, for each corrupt one,
 //!   rebuilds it from the latest checkpoint plus the oplog entries recorded
 //!   after that checkpoint's cursor, or from the journal alone when it holds
@@ -20,6 +20,8 @@
 //!
 //! Same-disk checkpoints protect against localized corruption only; whole-disk
 //! loss requires an off-device backup (PITR).
+//!
+//! [`create_rebuild_base`]: coordinode_storage::engine::core::Deployment::create_rebuild_base
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,59 +36,13 @@ use coordinode_storage::blob::repair::repair_payloads;
 use coordinode_storage::engine::core::{KeyRange, StorageEngine};
 use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::rebuild::{
-    CHECKPOINT_PREFIX, Rebuild, RebuildExtent, RebuildRefusal, RetainedJournal,
+    Rebuild, RebuildExtent, RebuildRefusal, RetainedJournal,
 };
 pub use coordinode_storage::engine::rebuild::{checkpoint_root, latest_checkpoint};
 use coordinode_storage::engine::scope::{NamespaceId, Scope, TreeId};
 use coordinode_storage::error::{StorageError, StorageResult};
 use coordinode_storage::oplog::entry::OplogEntry;
 use coordinode_storage::scrub::{ScrubConfig, scrub_all_except};
-
-/// Create a checkpoint (repair base + oplog copy) under `root`, named
-/// `ckpt-<next>` with a monotonic zero-padded index so lexical order = age
-/// order. Returns the new checkpoint path.
-pub fn create_checkpoint(engine: &StorageEngine, root: &Path) -> StorageResult<PathBuf> {
-    std::fs::create_dir_all(root)
-        .map_err(|e| StorageError::Io(format!("create checkpoint root {root:?}: {e}")))?;
-    loop {
-        let next = coordinode_storage::engine::rebuild::checkpoint_dirs(root)?
-            .last()
-            .map(|(idx, _)| idx + 1)
-            .unwrap_or(0);
-        let target = root.join(format!("{CHECKPOINT_PREFIX}{next:020}"));
-        match engine.create_checkpoint(&target) {
-            Ok(_) => return Ok(target),
-            // A concurrent checkpoint took the name between the listing and
-            // the claim; the next listing sees it and moves past it.
-            Err(StorageError::TargetExists { .. }) => {}
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-/// Delete all but the newest `keep` checkpoints under `root`. `keep == 0` is
-/// treated as `1` (never prune the only base). Returns the number removed.
-/// What a removed checkpoint alone held is given back to `engine`'s owned
-/// footprint; files it shared with the live store by hard link stay charged.
-pub fn prune_checkpoints(engine: &StorageEngine, root: &Path, keep: usize) -> StorageResult<usize> {
-    let keep = keep.max(1);
-    let all = coordinode_storage::engine::rebuild::checkpoint_dirs(root)?;
-    if all.len() <= keep {
-        return Ok(0);
-    }
-    let remove_count = all.len() - keep;
-    let mut removed = 0;
-    for (_, path) in all.into_iter().take(remove_count) {
-        if let Err(e) = std::fs::remove_dir_all(&path) {
-            // What the removal left on disk stays charged.
-            engine.footprints().removed_partly(&path);
-            return Err(StorageError::Io(format!("prune checkpoint {path:?}: {e}")));
-        }
-        engine.footprints().removed_tree(&path);
-        removed += 1;
-    }
-    Ok(removed)
-}
 
 /// Outcome of a [`verify_and_repair`] pass.
 #[derive(Debug, Clone, Default)]
@@ -622,17 +578,13 @@ pub struct CheckpointScheduler {
 }
 
 impl CheckpointScheduler {
-    /// Start the scheduler against `engine` rooted at `data_dir`.
-    pub fn start(
-        engine: Arc<StorageEngine>,
-        data_dir: PathBuf,
-        cfg: CheckpointSchedulerConfig,
-    ) -> Self {
+    /// Start the scheduler against `engine`, whose own checkpoint directory
+    /// it writes to.
+    pub fn start(engine: Arc<StorageEngine>, cfg: CheckpointSchedulerConfig) -> Self {
         let shutdown = Arc::new(AtomicBool::new(false));
         let wake = Arc::new(Wake::default());
         let stop = Arc::clone(&shutdown);
         let stopped = Arc::clone(&wake);
-        let root = checkpoint_root(&data_dir);
         let handle = std::thread::Builder::new()
             .name("coordinode-checkpoint".into())
             .spawn(move || {
@@ -646,11 +598,10 @@ impl CheckpointScheduler {
                         continue;
                     }
                     next = now + cfg.interval;
-                        if let Err(e) = create_checkpoint(&engine, &root) {
+                        // An older one goes only once a newer one stands in
+                        // its place.
+                        if let Err(e) = engine.create_rebuild_base(cfg.keep) {
                             tracing::error!(error = %e, "scheduled checkpoint failed");
-                        }
-                        if let Err(e) = prune_checkpoints(&engine, &root, cfg.keep) {
-                            tracing::warn!(error = %e, "checkpoint prune failed");
                         }
                         let now = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
@@ -659,6 +610,7 @@ impl CheckpointScheduler {
                         // The repair floor: keep every entry the latest
                         // checkpoint's trees may lack so a rebuild can always
                         // roll forward from that base.
+                        let root = engine.checkpoint_root();
                         let keep_from = match latest_checkpoint(&root).and_then(|latest| {
                             latest
                                 .map(|c| engine.checkpoint_replay_floor(&c))

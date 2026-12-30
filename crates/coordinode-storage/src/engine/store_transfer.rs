@@ -535,8 +535,10 @@ impl Deployment {
     ///
     /// # Errors
     ///
-    /// A tree, a coverage record or the index inventory cannot be read, or a
-    /// header field exceeds the stream's limits.
+    /// [`StorageError::CutNotReady`] while a tree or a table is under repair
+    /// or owed one: a copy would hand on its loss as whole. It can be asked
+    /// for again. Otherwise a tree, a coverage record or the index inventory
+    /// cannot be read, or a header field exceeds the stream's limits.
     pub fn pin_store(&self) -> StorageResult<StoreTransfer> {
         let started = std::time::Instant::now();
         loop {
@@ -603,6 +605,12 @@ impl Deployment {
             let Some(sets) = self.sets_at(held, lsm_tree::SeqNo::MAX)? else {
                 return Ok(None);
             };
+            // A transfer says it holds every applied entry. Asked with the
+            // applies paused: no repair installs its result meanwhile. A
+            // checkpoint has asked while it holds the set of trees alone.
+            if scope == PinScope::Replicated {
+                self.refuse_while_repairing()?;
+            }
             match self.local_journal() {
                 Some(local) if scope == PinScope::Whole => {
                     local.at_cut(CHECKPOINT_CUT_WAIT, |next| {
@@ -874,11 +882,23 @@ impl Deployment {
 
     /// Refuse a capture while a repair has not installed its result: its
     /// tree may be cleared or only partly filled, whether the repair is
-    /// running or stopped short (its intent is still on disk).
+    /// running or stopped short (its intent is still on disk). So may one the
+    /// store's open salvaged with a loss, but for the consensus log's own,
+    /// whose records have a second copy.
     fn refuse_while_repairing(&self) -> StorageResult<()> {
         let not_ready = |what: String| StorageError::CutNotReady {
             reason: format!("the repair of {what} has not installed its result"),
         };
+        if let Some(repair) = self
+            .owed_open_repairs()
+            .iter()
+            .find(|repair| repair.tree.part != Partition::Raft)
+        {
+            return Err(not_ready(format!("the {} tree", repair.tree)));
+        }
+        if let Some((namespace, table)) = self.lossy_tables().first() {
+            return Err(not_ready(format!("table {table} of {namespace}")));
+        }
         if let Some(id) = self.any_under_repair() {
             return Err(not_ready(format!("the {id} tree")));
         }

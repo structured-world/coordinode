@@ -52,6 +52,7 @@ pub use timing::{ElectionPreference, ElectionTiming, TimingError};
 
 use std::sync::Arc;
 
+use coordinode_core::group::MemberBinding;
 pub use coordinode_core::group::{DeploymentId, GroupId};
 use coordinode_core::txn::proposal::MetadataCommand;
 use coordinode_storage::engine::core::StorageEngine;
@@ -759,6 +760,9 @@ pub struct RaftNode {
     /// Test builds only: where the state machine's applies stop.
     #[cfg(feature = "test-faults")]
     apply_pause: crate::storage::ApplyPause,
+    /// Test builds only: tells of a snapshot handed over to send to a peer.
+    #[cfg(feature = "test-faults")]
+    snapshot_try: network::SnapshotTry,
 }
 
 /// Default for [`RaftNode::join_readiness_lag`]: close enough that the
@@ -924,7 +928,7 @@ impl RaftNode {
             deployment: forming_in,
         } = options;
         let config = Arc::new(snap_config.raft_config(timing, preference));
-        let member = crate::storage::MemberBinding {
+        let member = MemberBinding {
             group: group.0,
             node: node_id,
         };
@@ -1063,6 +1067,8 @@ impl RaftNode {
             work_drain_ms: core::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "test-faults")]
             apply_pause,
+            #[cfg(feature = "test-faults")]
+            snapshot_try: network::SnapshotTry::default(),
             // No peers to call.
             closing: tokio::sync::watch::Sender::new(false),
             _snapshot_trigger: Some(snap_handle),
@@ -1182,7 +1188,7 @@ impl RaftNode {
             // A node forming its group is enrolled in nothing.
             (Founding::Form { .. }, _) => None,
         };
-        let member = crate::storage::MemberBinding {
+        let member = MemberBinding {
             group: group.0,
             node: node_id,
         };
@@ -1270,6 +1276,8 @@ impl RaftNode {
         let engine_work = state_machine.engine_work_handle();
 
         let book = Arc::new(network::MemberBook::default());
+        #[cfg(feature = "test-faults")]
+        let snapshot_try = network::SnapshotTry::default();
         let network = GrpcNetworkFactory {
             local_node_id: node_id,
             closing: network::Closing::new(closing_rx.clone()),
@@ -1277,6 +1285,8 @@ impl RaftNode {
             deployment: deployment_view.clone(),
             connections: Arc::clone(&connections),
             book: Arc::clone(&book),
+            #[cfg(feature = "test-faults")]
+            snapshot_try: snapshot_try.clone(),
         };
         let applied = state_machine.applied();
         #[cfg(feature = "test-faults")]
@@ -1508,6 +1518,8 @@ impl RaftNode {
             work_drain_ms: core::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "test-faults")]
             apply_pause,
+            #[cfg(feature = "test-faults")]
+            snapshot_try,
             closing,
             _snapshot_trigger: Some(snap_handle),
             version,
@@ -3118,6 +3130,14 @@ impl RaftNode {
         self.apply_pause.at(index)
     }
 
+    /// Test builds only: fires at the next snapshot this node is to send to
+    /// `peer`, before the peer is reached: `true` when it carries the store,
+    /// `false` when there is nothing to send.
+    #[cfg(feature = "test-faults")]
+    pub fn next_snapshot_to(&self, peer: u64) -> tokio::sync::oneshot::Receiver<bool> {
+        self.snapshot_try.to(peer)
+    }
+
     /// Test builds only: wait until no consensus work holds the engine any
     /// more, with no deadline of its own.
     #[cfg(feature = "test-faults")]
@@ -4367,7 +4387,7 @@ impl RaftNodeError {
 /// cannot be read, before its log is opened.
 fn check_store_owner(
     engine: &StorageEngine,
-    member: crate::storage::MemberBinding,
+    member: MemberBinding,
     founding: &Founding,
 ) -> Result<(), RaftNodeError> {
     crate::storage::check_member(engine, member).map_err(|e| match (founding, e) {

@@ -657,6 +657,28 @@ fn a_lost_table_behind_a_purged_journal_comes_back_from_the_checkpoint() {
     }
 }
 
+/// The next checkpoint got no further than its directory before the process
+/// ended: the one before it is still the source, on both opens. Bug
+/// prevented: the unfinished one was taken for the latest, without a copy of
+/// the table, and the store was refused.
+#[test]
+fn a_lost_table_comes_back_past_a_checkpoint_cut_short() {
+    use coordinode_storage::engine::rebuild::{CHECKPOINT_PREFIX, checkpoint_root};
+
+    let (root, _) = lost_since_a_checkpoint(|_| (), |_| ());
+    let cut_short = format!("{CHECKPOINT_PREFIX}{:020}", 1);
+    std::fs::create_dir(checkpoint_root(root.path()).join(cut_short)).expect("cut short");
+    for nth in 0..2 {
+        let mut db = Database::open(root.path())
+            .unwrap_or_else(|error| unreachable!("open {nth}: refused: {error}"));
+        assert_eq!(
+            rows_of(&mut db, "Trade"),
+            Ok(Some(vec![(1, 10), (2, 20)])),
+            "open {nth}"
+        );
+    }
+}
+
 /// Bug prevented: a table of the same name dropped and made again in another
 /// namespace since the checkpoint was taken for a change of the lost one, and
 /// the store was refused. Both tables have exactly their rows, on both opens.

@@ -298,6 +298,8 @@ impl Deployment {
     /// removed once nothing works in them, without waiting for it: a turn in
     /// flight takes the removal over. Its tables' series go now.
     pub(super) fn retire_namespace(&self, id: NamespaceId) {
+        // A tree of it may have been waiting for a rebuild.
+        self.reconsider_owed_rebuilds();
         let closing = {
             let mut table = self.namespace_gates.table.lock();
             // Under the table: no set of the namespace is published past

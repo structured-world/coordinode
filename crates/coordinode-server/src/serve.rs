@@ -104,7 +104,6 @@ pub(crate) async fn serve(
     let sizes = or_exit(cfg.byte_sizes(), "");
 
     let scrub_cfg = cfg.scrub_config();
-    let checkpoint_dir = cfg.checkpoint_directory();
     let statement_defaults = cfg.statement_defaults();
     let peer_timeouts = cfg.peer_timeouts();
     // Refused at start: a timing that keeps a healthy group electing is not
@@ -393,12 +392,7 @@ pub(crate) async fn serve(
 
     // The background integrity scrub, and the repair of what it finds.
     if scrub_cfg.enabled {
-        let scrub = maintenance::Scrub::new(
-            Arc::clone(&engine),
-            Arc::clone(&raft_node),
-            checkpoint_dir.clone(),
-            scrub_cfg,
-        );
+        let scrub = maintenance::Scrub::new(Arc::clone(&engine), Arc::clone(&raft_node), scrub_cfg);
         tokio::spawn(scrub.run(node_id));
     }
 
@@ -407,7 +401,6 @@ pub(crate) async fn serve(
     if checkpoint_enabled {
         let checkpoints = maintenance::Checkpoints {
             engine: Arc::clone(&engine),
-            dir: checkpoint_dir,
             keep: checkpoint_keep,
             interval: std::time::Duration::from_secs(checkpoint_interval_secs.max(1)),
         };

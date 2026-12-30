@@ -1205,7 +1205,6 @@ fn damaged_records_are_proved_by_a_checkpoint_or_refused() {
     use crate::engine::core::deployment_bootstrap_tests::{
         coverage_record_table, damage_records_tables,
     };
-    use crate::engine::rebuild::{CHECKPOINT_PREFIX, checkpoint_root};
 
     for purge in PURGES {
         for checkpointed in [true, false] {
@@ -1220,11 +1219,7 @@ fn damaged_records_are_proved_by_a_checkpoint_or_refused() {
             store.write(busy, &["k0", "k1", "k2"]);
             let root = config.endpoints[0].path.clone();
             if checkpointed {
-                let target = checkpoint_root(&root).join(format!("{CHECKPOINT_PREFIX}{:020}", 0));
-                store
-                    .deployment
-                    .create_checkpoint(&target)
-                    .expect("checkpoint");
+                store.deployment.create_rebuild_base(1).expect("checkpoint");
                 // The checkpoint opened it.
                 store.close(idle);
             }

@@ -4,17 +4,16 @@
 //! or shared state; the I/O is blocking and runs off the async runtime.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use coordinode_raft::cluster::RaftNode;
 use coordinode_replicate::{PieceEncoding, RepairError, SegmentInstaller};
-use coordinode_storage::engine::core::{Deployment, StorageEngine};
+use coordinode_storage::engine::core::StorageEngine;
+use coordinode_storage::engine::partition::Partition;
+use coordinode_storage::engine::rebuild::checkpoint_dirs;
 use coordinode_storage::engine::scope::TreeId;
 use coordinode_storage::scrub::{ScrubConfig, ScrubReport, scrub_all};
-
-use crate::checkpoint;
 
 /// Delay before a periodic task's first run: `node_id mod 16` sixteenths of
 /// its interval, so a fleet does not run it in lockstep. The product is at
@@ -40,8 +39,6 @@ pub(super) struct Scrub {
     engine: Arc<StorageEngine>,
     /// Names the peers to repair from, and holds the log a rebuild replays.
     raft: Arc<RaftNode>,
-    /// Where the checkpoints a rebuild starts from are written.
-    checkpoints: PathBuf,
     installer: Arc<SegmentInstaller>,
     config: ScrubConfig,
 }
@@ -50,14 +47,12 @@ impl Scrub {
     pub(super) fn new(
         engine: Arc<StorageEngine>,
         raft: Arc<RaftNode>,
-        checkpoints: PathBuf,
         config: ScrubConfig,
     ) -> Self {
         Self {
             installer: Arc::new(SegmentInstaller::new(Arc::clone(&engine))),
             engine,
             raft,
-            checkpoints,
             config,
         }
     }
@@ -104,8 +99,10 @@ impl Scrub {
     }
 
     /// The trees `report` found corrupt, and those a rebuild a crash
-    /// interrupted left with an unknown part of their data: such a tree
-    /// scrubs clean, so only its intent says so.
+    /// interrupted or the store's open left with an unknown part of their
+    /// data: such a tree scrubs clean, so only its intent or the open's
+    /// report says so. The consensus log's own tree is not among the
+    /// latter: it is copied from no peer, and its records have a second copy.
     fn damaged_trees(&self, report: &ScrubReport) -> BTreeSet<TreeId> {
         let mut damaged = BTreeSet::new();
         for err in &report.errors {
@@ -124,6 +121,12 @@ impl Scrub {
                 }
             }
             Err(e) => tracing::warn!(%e, "reading rebuild intents failed"),
+        }
+        for repair in self.engine.owed_open_repairs() {
+            if repair.tree.part != Partition::Raft {
+                tracing::error!(tree = %repair.tree, "the store's open repaired the tree with a loss");
+                damaged.insert(repair.tree);
+            }
         }
         damaged
     }
@@ -154,23 +157,30 @@ impl Scrub {
         true
     }
 
-    /// Rebuild `tree` from the latest local checkpoint and the Raft log, with
-    /// the applies paused.
+    /// Rebuild `tree` from the newest local checkpoint it can be rebuilt from
+    /// and the Raft log, with the applies paused.
     async fn rebuild_from_checkpoint(&self, tree: TreeId) {
-        let Some(base) = checkpoint::latest_checkpoint(&self.checkpoints) else {
-            tracing::warn!(%tree, "no checkpoint available for WAL-replay repair");
-            return;
-        };
         let raft = Arc::clone(&self.raft);
-        let rebuilt =
-            tokio::task::spawn_blocking(move || raft.rebuild_tree_from_checkpoint(&base, tree))
-                .await;
+        let root = self.engine.checkpoint_root();
+        let rebuilt = tokio::task::spawn_blocking(move || {
+            let dirs = checkpoint_dirs(&root).map_err(|e| e.to_string())?;
+            for (_, base) in dirs.iter().rev() {
+                match raft.rebuild_tree_from_checkpoint(base, tree) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        tracing::warn!(%tree, checkpoint = %base.display(), %e, "WAL-replay repair failed");
+                    }
+                }
+            }
+            Err("no checkpoint to rebuild it from".to_owned())
+        })
+        .await;
         match rebuilt {
             Ok(Ok(())) => {
                 metrics::counter!("coordinode_scrub_wal_repairs_total").increment(1);
                 tracing::info!(%tree, "repaired tree by WAL replay from checkpoint");
             }
-            Ok(Err(e)) => tracing::warn!(%tree, %e, "WAL-replay repair failed"),
+            Ok(Err(e)) => tracing::warn!(%tree, %e, "tree left owed its repair"),
             Err(e) => tracing::warn!(%tree, %e, "WAL-replay repair task panicked"),
         }
     }
@@ -195,8 +205,6 @@ fn record(report: &ScrubReport) {
 /// when no healthy replica can serve it.
 pub(super) struct Checkpoints {
     pub(super) engine: Arc<StorageEngine>,
-    /// Where they are written.
-    pub(super) dir: PathBuf,
     /// How many of the newest are kept.
     pub(super) keep: usize,
     pub(super) interval: Duration,
@@ -221,22 +229,12 @@ impl Checkpoints {
     /// Write one checkpoint and drop those past the ones kept.
     async fn write(&self) {
         let engine = Arc::clone(&self.engine);
-        let dir = self.dir.clone();
         let keep = self.keep;
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let written = tokio::task::spawn_blocking(move || {
-            let path = checkpoint::run_checkpoint_cycle(&engine, &dir, keep, now_secs)?;
-            // A rebuild from this checkpoint replays the Raft log from what
-            // its trees lack; the log keeps that.
-            let floor = Deployment::checkpoint_raft_floor(&path)
-                .map_err(|e| format!("read the checkpoint's raft floor: {e}"))?;
-            engine.set_raft_log_keep_from(floor);
-            Ok::<_, String>(path)
-        })
-        .await;
+        let written = tokio::task::spawn_blocking(move || engine.create_rebuild_base(keep)).await;
         match written {
             Ok(Ok(path)) => {
                 metrics::counter!("coordinode_checkpoint_total").increment(1);
@@ -252,3 +250,7 @@ impl Checkpoints {
         }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests;

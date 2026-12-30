@@ -23,6 +23,13 @@ pub enum SnapshotData {
         transfer: StoreTransfer,
         _work: EngineWorkGuard,
     },
+    /// The store stands at the snapshot's position but cannot be copied for
+    /// now, a part of it being owed a repair: never sent, never installed.
+    /// The next snapshot asked for may carry the data.
+    Withheld {
+        /// What keeps it from being copied.
+        reason: String,
+    },
     /// A store received from the leader, to install.
     Received(ReceivedStore),
 }
@@ -32,6 +39,9 @@ impl std::fmt::Debug for SnapshotData {
         match self {
             Self::Empty => f.write_str("Empty"),
             Self::Pinned { transfer, .. } => f.debug_tuple("Pinned").field(transfer).finish(),
+            Self::Withheld { reason } => {
+                f.debug_struct("Withheld").field("reason", reason).finish()
+            }
             Self::Received(received) => f.debug_tuple("Received").field(received).finish(),
         }
     }
