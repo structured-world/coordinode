@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use coordinode_core::group::{DeploymentId, GroupId};
-use coordinode_storage::format::CATALOG_LAYOUT;
+use coordinode_storage::format::ENTRY_LAYOUT;
 use coordinode_wire::peer::{PeerConnectInfo, PeerConnections, PeerTarget};
 use openraft::LogIdOptionExt;
 use openraft::rt::watch::WatchReceiver;
@@ -47,7 +47,7 @@ pub const NOT_A_NODE: &str = "NOT_A_NODE";
 /// `ErrorInfo.reason`: the caller belongs to another deployment, or named
 /// none.
 pub const OTHER_DEPLOYMENT: &str = "OTHER_DEPLOYMENT";
-/// `ErrorInfo.reason`: the caller's build keeps the catalog in another layout
+/// `ErrorInfo.reason`: the caller's build writes log entries in another layout
 /// than this member's, so neither takes the other's log, snapshots or
 /// commands. Told apart from [`OTHER_DEPLOYMENT`] because its remedy is the
 /// release the member runs, not where it belongs.
@@ -179,7 +179,7 @@ pub enum RoutingRefusal {
     /// member may run the command.
     Executor(Status),
     /// The sender may not route here: its node identity does not verify (or
-    /// no longer does), it names another catalog layout or deployment, or the
+    /// no longer does), it names another entry layout or deployment, or the
     /// membership this member installed binds it to no member. A verdict of this member's
     /// installed membership, not of the group's: the refusal is the sender's
     /// to act on, not a reason to route the command elsewhere.
@@ -250,7 +250,7 @@ impl Admission {
     /// Admit a session another member opens to route its clients' commands
     /// here, from the call's `extensions` (the identity
     /// [`routing_nodes_only`] found) and its opening `metadata`: the caller
-    /// names this member's catalog layout and deployment, and one installed
+    /// names this member's entry layout and deployment, and one installed
     /// membership both
     /// seats this member and binds the identity to a member. A newer
     /// membership another member only attests decides neither.
@@ -703,25 +703,25 @@ fn caller_identity(info: Option<&PeerConnectInfo>) -> Result<MemberIdentity, Sta
     Ok(MemberIdentity::from(&identity))
 }
 
-/// Bytes naming the caller's catalog layout and deployment in a call.
-const LAYOUT_LEN: usize = CATALOG_LAYOUT.len();
+/// Bytes naming the caller's entry layout and deployment in a call.
+const LAYOUT_LEN: usize = ENTRY_LAYOUT.len();
 const NAMED_LEN: usize = LAYOUT_LEN + size_of::<DeploymentId>();
 
 /// What every call between members but the version exchange carries under
-/// [`DEPLOYMENT_METADATA_KEY`]: the layout of the catalog the caller applies,
-/// then its deployment. One value, so a member that knows only deployments
-/// reads none in it and refuses the call, as this one refuses a bare
-/// deployment.
+/// [`DEPLOYMENT_METADATA_KEY`]: the layout of the log entries the caller
+/// writes and applies, then its deployment. One value, so a member that knows
+/// only deployments, or another layout, reads no deployment in it and refuses
+/// the call, as this one refuses a bare deployment.
 pub fn layout_and_deployment(deployment: DeploymentId) -> [u8; NAMED_LEN] {
     let mut named = [0; NAMED_LEN];
-    named[..LAYOUT_LEN].copy_from_slice(&CATALOG_LAYOUT);
+    named[..LAYOUT_LEN].copy_from_slice(&ENTRY_LAYOUT);
     named[LAYOUT_LEN..].copy_from_slice(deployment.as_bytes());
     named
 }
 
 /// Refuse a call of `op` unless its metadata names the deployment `ours`, in
 /// the form `op` carries it: bare for the version exchange, which members of
-/// any build answer each other, and after this build's catalog layout for
+/// any build answer each other, and after this build's entry layout for
 /// everything else. A caller applying another layout is told so before
 /// anything of its call is read, whichever deployment it belongs to.
 fn check_deployment(
@@ -747,14 +747,14 @@ fn check_deployment(
         DeploymentId::from_slice(&named)
     } else {
         let deployment = named
-            .strip_prefix(&CATALOG_LAYOUT)
+            .strip_prefix(&ENTRY_LAYOUT)
             .and_then(DeploymentId::from_slice);
         if deployment.is_none() {
             return Err(refuse(
                 Code::FailedPrecondition,
                 OTHER_LAYOUT,
-                "the caller runs a release that keeps the catalog in another layout than this \
-                 member's: members of one group run releases that keep it alike"
+                "the caller runs a release that writes log entries in another layout than this \
+                 member's: members of one group run releases that write them alike"
                     .to_owned(),
             ));
         }
@@ -768,7 +768,7 @@ fn check_deployment(
 }
 
 /// Name `deployment` in the metadata of a call between members other than
-/// the version exchange, after the catalog layout this build applies.
+/// the version exchange, after the entry layout this build applies.
 pub(crate) fn write_deployment(metadata: &mut MetadataMap, deployment: DeploymentId) {
     metadata.insert_bin(
         DEPLOYMENT_METADATA_KEY,

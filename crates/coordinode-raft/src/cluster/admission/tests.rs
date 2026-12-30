@@ -67,25 +67,29 @@ fn a_call_is_admitted_by_the_layout_and_deployment_it_names() {
     }
 }
 
+/// What the builds before table rows were part of a commit write before their
+/// deployment, at the numeric pair this build runs.
+const BEFORE_TABLE_ROWS: &[u8] = b"IMP1";
+
 /// A build naming its deployment alone, or after another layout, is refused
 /// for its layout on every call but the version exchange, and by its
 /// deployment nowhere: whose member it is changes nothing.
 /// Bug prevented: two builds of one numeric pair, one of which records no
-/// implication, replicated to each other.
+/// implication, or reads no table row in a log entry, replicated to each
+/// other.
 #[test]
 fn a_build_of_another_layout_is_refused_whatever_deployment_it_names() {
     let ours = DeploymentId([9; 16]);
     let envelope = layout_and_deployment(ours);
-    let mut other_layout = envelope;
-    other_layout[3] ^= 1;
+    let before_table_rows = [BEFORE_TABLE_ROWS, ours.as_bytes()].concat();
     for op in ORDINARY {
         for named in [
             ours.as_bytes().as_slice(),
             [7; 16].as_slice(),
-            &other_layout,
+            &before_table_rows,
             &envelope[..19],
             &[envelope.as_slice(), &[0]].concat(),
-            &CATALOG_LAYOUT,
+            &ENTRY_LAYOUT,
             &[],
         ] {
             let refused = check_deployment(&naming(named), ours, op).expect_err("another layout");
@@ -100,13 +104,15 @@ fn a_build_of_another_layout_is_refused_whatever_deployment_it_names() {
     assert_eq!(reason(&refused), OTHER_DEPLOYMENT);
 }
 
-/// What an earlier build does with the calls of this one: it reads the value
-/// as a deployment of 16 bytes and finds none, whatever the deployment is.
+/// What the earlier builds do with the calls of this one: the first read the
+/// value as a deployment of 16 bytes, the later ones look for their own layout
+/// before it. Neither finds a deployment, whatever it is.
 #[test]
-fn a_build_knowing_only_deployments_finds_none_in_an_ordinary_call() {
+fn an_earlier_build_finds_no_deployment_in_an_ordinary_call() {
     for id in [[9; 16], [0; 16]] {
-        let id = DeploymentId(id);
-        assert_eq!(DeploymentId::from_slice(&layout_and_deployment(id)), None);
+        let named = layout_and_deployment(DeploymentId(id));
+        assert_eq!(DeploymentId::from_slice(&named), None);
+        assert_eq!(named.strip_prefix(BEFORE_TABLE_ROWS), None);
     }
 }
 

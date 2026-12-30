@@ -722,13 +722,15 @@ pub const TIMELINE_LINE: &str = "temporal-timeline";
 /// so it refuses the store instead of opening it.
 pub const IMPLICATIONS_LINE: &str = "record-revisions reverse-implications";
 
-/// What names the layout of the catalog this build applies, in the calls the
-/// members of a group make to each other. Two builds may run one engine
-/// format and host epoch and still keep the catalog differently, as this one
-/// and those before [`IMPLICATIONS_LINE`] do: a log entry one of them wrote
-/// is incomplete to the other. A change of what an applied definition has to
-/// carry changes these bytes together with the marker's line.
-pub const CATALOG_LAYOUT: [u8; 4] = *b"IMP1";
+/// What names the layout of the log entries this build writes and applies, in
+/// the calls the members of a group make to each other. Two builds may run
+/// one engine format and host epoch and still not apply each other's entries:
+/// one from before [`IMPLICATIONS_LINE`] defines a type without the records
+/// this one requires, and one from before the rows of `STORAGE COLUMNAR`
+/// tables were part of a commit cannot read them. Whatever changes what an
+/// entry has to carry, or may, changes these bytes. A directory is judged by
+/// its own marker and contents, never by them.
+pub const ENTRY_LAYOUT: [u8; 4] = *b"ROW1";
 
 /// What a directory's marker records, read once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

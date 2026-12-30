@@ -2,11 +2,31 @@
 
 **Before you start, check which kind of move it is.** The member-by-member
 update below is only for a move the release notes of the new release name as
-supported in place. Before 1.0 a release may store the catalog differently
-under the same version pair, so equal pairs in `GET /version` do not say that
-two releases can share a group. The move to this release from 0.20 or earlier
-is not supported in place: see
+supported in place. Before 1.0 a release may write its log or its catalog
+differently under the same version pair, so equal pairs in `GET /version` do
+not say that two releases can share a group.
+
+**A group cannot be moved to this release from 0.21 or earlier member by
+member.** This release and 0.21 (every 0.21.x) refuse each other's calls, as
+do this release and the ones before 0.21. Stop the whole group first: see
 [Moving a group that cannot be updated in place](#moving-a-group-that-cannot-be-updated-in-place).
+
+**A single directory is a separate question.** This release opens many
+directories of 0.20 and 0.21 as they are, and refuses these, unchanged:
+
+- one with a `STORAGE COLUMNAR` table that took rows: see
+  [Columnar tables of an earlier release](#columnar-tables-of-an-earlier-release);
+- one whose own journal (`local-journal` of a group member, `oplog` of a
+  server outside a group or an embedded database) lacks entries that some part
+  of the store cannot show it holds: see
+  [A journal that no longer holds every entry](#a-journal-that-no-longer-holds-every-entry);
+- one of a group member in which some part records no position in the
+  replicated log, though entries it may need were removed from the beginning
+  of that log: see
+  [The replicated log of a group member](#the-replicated-log-of-a-group-member);
+- one written by 0.20 or earlier in which a type declares `IMPLIES`, and one
+  whose first endpoint is `volatile` while another is not: see
+  [Moving a directory from the previous release](#moving-a-directory-from-the-previous-release).
 
 Members of one replica set never run mixed versions side by side. A group
 moves to a new version by majority: you update members one at a time, the
@@ -28,13 +48,13 @@ make two different releases interchangeable, so a group runs one release on
 every member and moves to the next as described below.
 
 Besides the pair, every call between members other than that handshake names
-the layout of the catalog the caller keeps. A member refuses a caller of
+the layout of the log entries the caller writes. A member refuses a caller of
 another layout before it reads anything of the call: with
 `FAILED_PRECONDITION` and reason `OTHER_LAYOUT` where the refusing member runs
-this release, and as a caller of another deployment (`OTHER_DEPLOYMENT`) where
-it runs one that does not know layouts. Seeing either right after one member
-was updated means the two releases cannot share a group: stop that member and
-follow the section below.
+this release or 0.21, and as a caller of another deployment
+(`OTHER_DEPLOYMENT`) where it runs one that does not know layouts. Seeing
+either right after one member was updated means the two releases cannot share
+a group: stop that member and follow the section below.
 
 ## Moving a group that cannot be updated in place
 
@@ -59,12 +79,12 @@ less, and updating a second one leaves neither side a majority: writes stop.
 5. **Point the clients** at the new group once the restored data is checked.
    Keep the old directories until then: the old release still opens them.
 
-A group whose types declare no `IMPLIES` can keep its directories instead:
-stop every member, update all of them, and start them again. Nothing is
-written between, so no member meets one of the other layout. A member whose
-directory holds such a declaration refuses to open (see
-[Moving a directory from the previous release](#moving-a-directory-from-the-previous-release))
-and changes nothing in it; the old release still starts from it.
+A group whose directories this release opens (see the list at the top of this
+page) can keep them instead: stop every member, update all of them, and start
+them again. Nothing is written between, so no member meets one of the other
+layout. Try it on copies of the directories first: each member's directory is
+judged by itself, and one that is refused is left unchanged. Once this release
+has opened a directory, the old one is not to be started on it again.
 
 ## Updating a replica set
 

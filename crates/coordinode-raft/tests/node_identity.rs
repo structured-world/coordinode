@@ -515,58 +515,67 @@ async fn another_deployment_is_refused_under_a_host_adapter() {
     .expect("in time");
 }
 
-/// A voter whose build names its deployment alone, as those before the
-/// catalog kept implications under the implied label do, runs this member's
-/// numeric versions and is refused all the same: on every call that carries
-/// work, before any of it is read, whether this member knows it or not. The
-/// version exchange still answers it, and admits it to nothing: a call after
-/// it, on a connection made anew, is refused again.
+/// What the builds before table rows were part of a commit write before their
+/// deployment, at the numeric versions this build runs.
+const BEFORE_TABLE_ROWS: &[u8] = b"IMP1";
+
+/// A voter of an earlier build runs this member's numeric versions, in this
+/// member's deployment, and is refused all the same: on every call that
+/// carries work, before any of it is read, whether this member knows it or
+/// not. It names its deployment alone, as those before the catalog kept
+/// implications under the implied label do, or after the layout of those
+/// before table rows were part of a commit. The version exchange still
+/// answers it, and admits it to nothing: a call after it, on a connection made
+/// anew, is refused again.
 /// Bug prevented: equal numbers admitted a build whose log entries define
-/// types without the records this one decides a definition by.
+/// types without the records this one decides a definition by, or that cannot
+/// read the table rows in this one's.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_build_of_another_catalog_layout_is_refused_before_any_effect() {
+async fn a_build_of_another_entry_layout_is_refused_before_any_effect() {
     tokio::time::timeout(TEST_TIMEOUT, async {
         let fx = Fixture::spiffe();
         let g = group(&fx, 2).await;
         let deployment = g[0].node.deployment().expect("a deployment");
         let bare = deployment.as_bytes().as_slice();
+        let before_table_rows = [BEFORE_TABLE_ROWS, bare].concat();
+        let earlier = [bare, before_table_rows.as_slice()];
         let vote = || g[1].node.raft().metrics().borrow_watched().vote;
         let before = vote();
 
         // One no member is bound to is refused for its build too, not looked
         // for among members it could not join.
-        for caller in [1, 9] {
+        for (caller, named) in [1, 9].into_iter().flat_map(|c| earlier.map(|n| (c, n))) {
             let connections = fx.connections(caller);
             let mut c = client(&fx, &connections, &g[1]);
             let one = || vote_in(1_000, caller);
             let stream = || futures_util::stream::iter([one()]);
             assert_refused(
-                c.vote(call_naming(&g[1], caller, Some(bare), one())).await,
+                c.vote(call_naming(&g[1], caller, Some(named), one())).await,
                 OTHER_LAYOUT,
             );
             assert_refused(
-                c.pre_vote(call_naming(&g[1], caller, Some(bare), one()))
+                c.pre_vote(call_naming(&g[1], caller, Some(named), one()))
                     .await,
                 OTHER_LAYOUT,
             );
             assert_refused(
-                c.stream_append(call_naming(&g[1], caller, Some(bare), stream()))
+                c.stream_append(call_naming(&g[1], caller, Some(named), stream()))
                     .await
                     .map(|_| ()),
                 OTHER_LAYOUT,
             );
             assert_refused(
-                c.snapshot(call_naming(&g[1], caller, Some(bare), stream()))
+                c.snapshot(call_naming(&g[1], caller, Some(named), stream()))
                     .await,
                 OTHER_LAYOUT,
             );
             assert_refused(
-                c.transfer_leader(call_naming(&g[1], caller, Some(bare), one()))
+                c.transfer_leader(call_naming(&g[1], caller, Some(named), one()))
                     .await,
                 OTHER_LAYOUT,
             );
             assert_refused(
-                c.members(call_naming(&g[1], caller, Some(bare), members_query()))
+                c.members(call_naming(&g[1], caller, Some(named), members_query()))
                     .await,
                 OTHER_LAYOUT,
             );
@@ -588,11 +597,13 @@ async fn a_build_of_another_catalog_layout_is_refused_before_any_effect() {
             .expect("the exchange answers a member of any build");
         let anew = fx.connections(1);
         let mut c = client(&fx, &anew, &g[1]);
-        assert_refused(
-            c.vote(call_naming(&g[1], 1, Some(bare), vote_in(1_000, 1)))
-                .await,
-            OTHER_LAYOUT,
-        );
+        for named in earlier {
+            assert_refused(
+                c.vote(call_naming(&g[1], 1, Some(named), vote_in(1_000, 1)))
+                    .await,
+                OTHER_LAYOUT,
+            );
+        }
         assert_eq!(vote(), before);
         // What refused it is the build alone.
         c.vote(call(&g[1], 1, Some(deployment), vote_in(1_000, 1)))
@@ -608,11 +619,29 @@ async fn a_build_of_another_catalog_layout_is_refused_before_any_effect() {
 }
 
 /// The other way round: a member that reads the value as a deployment alone
-/// finds none in what this build sends, so it refuses every call before it
-/// takes anything of it. The leader keeps trying, and the member catches up
-/// once it runs this build.
+/// finds none in what this build sends.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_knowing_only_deployments_takes_nothing_from_this_build() {
+    an_earlier_member_takes_nothing_from_this_build(DeploymentId::from_slice).await;
+}
+
+/// Nor does a member that looks for the layout before table rows were part of
+/// a commit. Bug prevented: it took this build's entries at equal numeric
+/// versions and could not read the rows in them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_from_before_table_rows_takes_nothing_from_this_build() {
+    an_earlier_member_takes_nothing_from_this_build(|named| {
+        named
+            .strip_prefix(BEFORE_TABLE_ROWS)
+            .and_then(DeploymentId::from_slice)
+    })
+    .await;
+}
+
+/// A member whose build finds a caller's deployment by `reads` refuses every
+/// call of this build before it takes anything of it. The leader keeps trying,
+/// and the member catches up once it runs this build.
+async fn an_earlier_member_takes_nothing_from_this_build(reads: fn(&[u8]) -> Option<DeploymentId>) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     tokio::time::timeout(TEST_TIMEOUT, async {
@@ -633,7 +662,7 @@ async fn a_member_knowing_only_deployments_takes_nothing_from_this_build() {
         .await
         .expect("open a joining node");
 
-        // Its check of the deployment, as a build before this one makes it.
+        // Its check of the deployment, as its build makes it.
         let (updated, refused) = (
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicUsize::new(0)),
@@ -643,7 +672,7 @@ async fn a_member_knowing_only_deployments_takes_nothing_from_this_build() {
             move |request: tonic::Request<()>| {
                 let named = request.metadata().get_bin(DEPLOYMENT_METADATA_KEY);
                 let named = named.and_then(|value| value.to_bytes().ok());
-                let deployment = named.as_deref().and_then(DeploymentId::from_slice);
+                let deployment = named.as_deref().and_then(reads);
                 if deployment.is_none() && !updated.load(Ordering::Acquire) {
                     refused.fetch_add(1, Ordering::AcqRel);
                     return Err(tonic::Status::permission_denied("another deployment"));
