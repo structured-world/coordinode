@@ -69,7 +69,8 @@ fn rows(engine: &StorageEngine, part: Partition) -> BTreeMap<Vec<u8>, Vec<u8>> {
 }
 
 /// The files a damage found as `found` is done to, of `part`'s tree under
-/// `dir`: its tables, or the files its larger values are in.
+/// `dir`: its tables, or the files its larger values are in. The store may be
+/// open, and a file it removes meanwhile is not one of them.
 fn files(dir: &Path, part: Partition, found: Found) -> BTreeSet<PathBuf> {
     let folder = match found {
         Found::ByAFullCheck => "tables",
@@ -80,8 +81,7 @@ fn files(dir: &Path, part: Partition, found: Found) -> BTreeSet<PathBuf> {
         .map(|entry| entry.expect("entry"))
         .filter(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
-            name.bytes().all(|b| b.is_ascii_digit())
-                && entry.metadata().expect("metadata").len() > 0
+            name.bytes().all(|b| b.is_ascii_digit()) && holds_bytes(entry)
         })
         .map(|entry| entry.path())
         .collect()

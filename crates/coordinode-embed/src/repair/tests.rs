@@ -40,6 +40,17 @@ fn table_dir(root: &Path, id: &str) -> std::path::PathBuf {
         .join(id)
 }
 
+/// Whether the file `entry` names holds anything: an empty one is made ahead
+/// for a table to come, and an open store may have removed it, or a table it
+/// has replaced, since the directory was listed.
+fn holds_bytes(entry: &std::fs::DirEntry) -> bool {
+    match entry.metadata() {
+        Ok(meta) => meta.len() > 0,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => panic!("metadata of {}: {e}", entry.path().display()),
+    }
+}
+
 /// Remove every manifest snapshot (`v{id}`) and edit log (`edits-{id}`) of
 /// the tree at `tree_dir`, its tables left in place: the structural damage
 /// that makes the next open repair the tree.
@@ -1989,8 +2000,7 @@ fn a_loss_of_vectors_is_judged_by_whole_records_and_keeps_the_survivors() {
         std::fs::read_dir(&tables)
             .expect("tables")
             .map(|entry| entry.expect("entry"))
-            // An empty file is made ahead for a table to come.
-            .filter(|entry| entry.metadata().expect("metadata").len() > 0)
+            .filter(holds_bytes)
             .map(|entry| entry.path())
             .collect()
     };
