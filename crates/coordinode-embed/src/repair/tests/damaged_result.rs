@@ -36,6 +36,15 @@ impl Rebuilt {
         }
     }
 
+    /// The tree itself, as `engine` has it now.
+    fn tree(self, engine: &StorageEngine) -> lsm_tree::AnyTree {
+        if self.is_table() {
+            engine.columnar_table_tree("trades").expect("the table")
+        } else {
+            engine.tree(Partition::Node).expect("the tree").clone()
+        }
+    }
+
     fn write(self, engine: &StorageEngine, oracle: &TimestampOracle, i: u32) {
         let at = oracle.next().as_raw();
         let (key, value) = row(i);
@@ -87,27 +96,20 @@ fn row(i: u32) -> (Vec<u8>, Vec<u8>) {
     )
 }
 
-/// Flip a byte of the first data block of every table in `tree_dir`, in
-/// place: the tree under rebuild has them open. Returns how many.
-fn damage_the_tables(tree_dir: &Path) -> usize {
+/// Flip a byte of the middle data block of every table `tree` consists of, in
+/// place: the tree under rebuild has them open. Returns how many. Its
+/// directory, `dir`, also has files made ahead for later tables, and replaced
+/// ones, which go at any moment; those of a version held do not.
+fn damage_the_tables(tree: &lsm_tree::AnyTree, dir: &Path) -> usize {
+    use lsm_tree::AbstractTree as _;
+    let version = tree.current_version();
     let mut damaged = 0;
-    for entry in std::fs::read_dir(tree_dir.join("tables")).expect("the tree's tables") {
-        let entry = entry.expect("entry");
-        if !matches!(
-            lsm_tree::file::TableDirEntry::classify(&entry.file_name().to_string_lossy()),
-            lsm_tree::file::TableDirEntry::Table(_)
-        ) {
-            continue;
-        }
-        if entry.metadata().expect("metadata").len() == 0 {
-            // Made ahead for a table to come.
-            continue;
-        }
+    for table in version.iter_tables() {
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .open(entry.path())
-            .expect("open the table");
+            .open(dir.join("tables").join(table.id().to_string()))
+            .expect("open a table of the version held");
         let archive = lsm_tree::sfa::Reader::from_reader(&mut file).expect("layout");
         let data = archive.toc().section(b"data").expect("data section");
         let at = data.pos() + data.len() / 2;
@@ -154,11 +156,17 @@ fn assert_a_damaged_result_is_not_taken(what: Rebuilt) {
     for nth in 1..=2 {
         let engine = open();
         let (tree_dir, count) = (live.clone(), Arc::clone(&damaged));
+        let rebuilt = engine.clone();
         engine.set_rebuilt_hook(Some(Box::new(move || {
-            assert!(damage_the_tables(&tree_dir) > 0, "the result has a table");
+            assert!(
+                damage_the_tables(&what.tree(&rebuilt), &tree_dir) > 0,
+                "the result has a table"
+            );
             count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         })));
         let outcome = repair_owed_on_open(&engine, &root);
+        // It holds the engine, which the next open needs closed.
+        engine.set_rebuilt_hook(None);
         assert_eq!(
             damaged.load(std::sync::atomic::Ordering::Relaxed),
             nth,

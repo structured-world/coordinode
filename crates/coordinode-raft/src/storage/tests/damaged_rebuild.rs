@@ -7,27 +7,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 
-/// Flip a byte of the first data block of every table in `tree`, in place:
-/// the tree under rebuild has them open. Returns how many.
-fn damage_the_tables(tree: &std::path::Path) -> usize {
+/// Flip a byte of the middle data block of every table `tree` consists of, in
+/// place: the tree under rebuild has them open. Returns how many. Its
+/// directory, `dir`, also has files made ahead for later tables, and replaced
+/// ones, which go at any moment; those of a version held do not.
+fn damage_the_tables(tree: &lsm_tree::AnyTree, dir: &std::path::Path) -> usize {
+    use lsm_tree::AbstractTree as _;
+    let version = tree.current_version();
     let mut damaged = 0;
-    for entry in std::fs::read_dir(tree.join("tables")).expect("the tree's tables") {
-        let entry = entry.expect("entry");
-        if !matches!(
-            lsm_tree::file::TableDirEntry::classify(&entry.file_name().to_string_lossy()),
-            lsm_tree::file::TableDirEntry::Table(_)
-        ) {
-            continue;
-        }
-        if entry.metadata().expect("metadata").len() == 0 {
-            // Made ahead for a table to come.
-            continue;
-        }
+    for table in version.iter_tables() {
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .open(entry.path())
-            .expect("open the table");
+            .open(dir.join("tables").join(table.id().to_string()))
+            .expect("open a table of the version held");
         let archive = lsm_tree::sfa::Reader::from_reader(&mut file).expect("layout");
         let data = archive.toc().section(b"data").expect("data section");
         let at = data.pos() + data.len() / 2;
@@ -86,16 +79,22 @@ async fn a_damaged_repair_from_a_checkpoint_stays_owed() {
         append_durable(&mut log, tail.clone()).await;
         apply_entries(&mut sm, tail).await;
 
-        let tree = dir.path().join(engine.tree_id(Partition::Counter).dir());
+        let tree_dir = dir.path().join(engine.tree_id(Partition::Counter).dir());
         let damaged = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&damaged);
+        let (count, rebuilt) = (Arc::clone(&damaged), Arc::clone(&engine));
         engine.set_rebuilt_hook(Some(Box::new(move || {
-            assert!(damage_the_tables(&tree) > 0, "the result has a table");
+            let tree = rebuilt.tree(Partition::Counter).expect("the tree");
+            assert!(
+                damage_the_tables(tree, &tree_dir) > 0,
+                "the result has a table"
+            );
             count.fetch_add(1, Ordering::Relaxed);
         })));
         let refused = repair_counter(&engine, log.oplog_handle(), &ckpt)
             .await
             .expect_err("a damaged result ends no repair");
+        // It holds the engine, which the restart below is to close.
+        engine.set_rebuilt_hook(None);
         assert_eq!(damaged.load(Ordering::Relaxed), 1, "{refused}");
         let name = format!("the {} tree", engine.tree_id(Partition::Counter));
         assert!(refused.to_string().contains(&name), "{refused}");
