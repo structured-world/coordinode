@@ -6644,18 +6644,16 @@ fn forget_definition_commit(db: &ReplicatedDatabase, key: &[u8]) {
 }
 
 /// A unique email: a held one is refused, a new one taken, through `db`.
+#[track_caller]
 fn unique_email_holds(db: &ReplicatedDatabase, held: &str, new: &str) {
     let mut database = db.database().write();
+    let refused = database.execute_cypher(&format!("CREATE (:U {{email: '{held}'}})"));
     assert!(
-        matches!(
-            database.execute_cypher(&format!("CREATE (:U {{email: '{held}'}})")),
-            Err(DatabaseError::UniqueViolation { .. })
-        ),
-        "{held} is held"
+        matches!(refused, Err(DatabaseError::UniqueViolation { .. })),
+        "{held} is held: {refused:?}"
     );
-    database
-        .execute_cypher(&format!("CREATE (:U {{email: '{new}'}})"))
-        .unwrap();
+    let taken = database.execute_cypher(&format!("CREATE (:U {{email: '{new}'}})"));
+    assert!(taken.is_ok(), "{new} is free: {taken:?}");
 }
 
 /// A group with a unique index whose definition every member knows at one
