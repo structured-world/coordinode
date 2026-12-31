@@ -19,8 +19,7 @@ use super::{
 };
 use crate::executor::runner::{ExecutionContext, ExecutionError, operation_value};
 use crate::index::{
-    CheckOutcome, CheckState, CheckStatus, GenerationId, IndexId, IndexSelector, Integrity,
-    Mismatch,
+    CheckState, CheckStatus, GenerationId, IndexId, IndexSelector, Integrity, Mismatch,
 };
 
 /// The index check procedures, for the built-in catalog.
@@ -158,28 +157,23 @@ impl Procedure for IndexCheckProcedure {
                 let operation = builds
                     .request_check(def.id)
                     .map_err(|e| ExecutionError::Unsupported(e.to_string()))?;
-                Ok(vec![status_row(&status_of(builds, name, operation)?, None)])
+                Ok(vec![status_row(&status_of(builds, name, operation)?)])
             }
-            Kind::List => Ok(builds
-                .checks()?
-                .iter()
-                .map(|status| status_row(status, None))
-                .collect()),
+            Kind::List => Ok(builds.checks()?.iter().map(status_row).collect()),
             Kind::Inspect => {
                 let operation = operation_arg(name, args.first())?;
                 let wait = wait_arg(name, args.get(1))?;
-                let outcome = ctx.await_called_check(builds, operation, wait)?;
-                Ok(vec![status_row(
-                    &status_of(builds, name, operation)?,
-                    outcome.as_ref(),
-                )])
+                // The columns show the check the catalog holds by then: the one
+                // waited for, or another admitted since.
+                ctx.await_called_check(builds, operation, wait)?;
+                Ok(vec![status_row(&status_of(builds, name, operation)?)])
             }
             Kind::Cancel => {
                 let operation = operation_arg(name, args.first())?;
                 builds
                     .cancel_check(operation)
                     .map_err(ExecutionError::Unsupported)?;
-                Ok(vec![status_row(&status_of(builds, name, operation)?, None)])
+                Ok(vec![status_row(&status_of(builds, name, operation)?)])
             }
             Kind::Reindex => {
                 let def = selector_arg(name, args.first())?
@@ -258,9 +252,8 @@ fn status_of(
         })
 }
 
-/// One check as the status columns show it; `outcome` fills the failure of
-/// a check that ended without its record saying why.
-fn status_row(status: &CheckStatus, outcome: Option<&CheckOutcome>) -> Vec<Value> {
+/// One check as the status columns show it.
+fn status_row(status: &CheckStatus) -> Vec<Value> {
     let record = &status.record;
     let check = record.check.as_ref();
     let int = |n: u64| Value::Int(i64::try_from(n).unwrap_or(i64::MAX));
@@ -300,11 +293,7 @@ fn status_row(status: &CheckStatus, outcome: Option<&CheckOutcome>) -> Vec<Value
         check
             .and_then(|c| c.rebuilt_into)
             .map_or(Value::Null, |g| Value::Int(operation_value(g))),
-        match (check.map(|c| &c.state), outcome) {
-            (Some(CheckState::Failed { reason }), _) => Value::String(reason.clone()),
-            (_, Some(CheckOutcome::Failed(reason))) => Value::String(reason.clone()),
-            _ => Value::Null,
-        },
+        status.failure.clone().map_or(Value::Null, Value::String),
     ]
 }
 

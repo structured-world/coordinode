@@ -1627,7 +1627,7 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
                 .index_checks()
                 .map_err(db_error_to_status)?
                 .iter()
-                .map(|status| check_to_proto(status, None))
+                .map(check_to_proto)
                 .collect())
         })?;
         Ok(Response::new(schema::ListIndexChecksResponse { checks }))
@@ -1731,11 +1731,11 @@ fn check_of(
     operation: GenerationId,
     wait: Duration,
 ) -> Result<schema::IndexCheck, Status> {
-    let (status, outcome) = db
+    let (status, _) = db
         .index_check(operation, wait)
         .map_err(db_error_to_status)?
         .ok_or_else(|| unknown_check(operation))?;
-    Ok(check_to_proto(&status, outcome.as_ref()))
+    Ok(check_to_proto(&status))
 }
 
 /// No check has `operation`.
@@ -1751,11 +1751,8 @@ fn unknown_check(operation: GenerationId) -> Status {
 }
 
 /// One generation's integrity and latest check as the wire shows it.
-fn check_to_proto(
-    status: &coordinode_query::index::CheckStatus,
-    outcome: Option<&coordinode_query::index::CheckOutcome>,
-) -> schema::IndexCheck {
-    use coordinode_query::index::{CheckOutcome, CheckState, Integrity, Mismatch};
+fn check_to_proto(status: &coordinode_query::index::CheckStatus) -> schema::IndexCheck {
+    use coordinode_query::index::{CheckState, Integrity, Mismatch};
     let record = &status.record;
     let check = record.check.as_ref();
     schema::IndexCheck {
@@ -1801,11 +1798,7 @@ fn check_to_proto(
             })
             .collect(),
         rebuilt_into: check.and_then(|c| c.rebuilt_into).map(|g| g.as_raw()),
-        failure: match (check.map(|c| &c.state), outcome) {
-            (Some(CheckState::Failed { reason }), _) => reason.clone(),
-            (_, Some(CheckOutcome::Failed(reason))) => reason.clone(),
-            _ => String::new(),
-        },
+        failure: status.failure.clone().unwrap_or_default(),
     }
 }
 

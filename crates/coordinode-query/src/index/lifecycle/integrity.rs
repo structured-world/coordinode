@@ -61,15 +61,93 @@ const MAINTENANCE_TICK: Duration = Duration::from_secs(1);
 /// How often a waiter whose executor lost the check looks at the record.
 const LOST_POLL: Duration = Duration::from_millis(20);
 
-/// Where an executor of this process stands with one check.
-pub(super) enum CheckSlot {
-    /// An executor thread has it.
-    Running,
-    /// The executor reached this outcome.
-    Done(CheckOutcome),
-    /// The executor lost the check to another one, whose outcome the record
-    /// will carry.
-    Lost,
+/// One admitted check as this process waits for it. Its waiters hold it, so
+/// what a later check of the generation comes to is never taken for its
+/// outcome.
+struct AwaitedCheck {
+    /// Which check of the generation: [`IndexCheck::admission`].
+    admission: u64,
+    /// How it ended, once it did.
+    // no-std: once_cell::race::OnceBox
+    ended: std::sync::OnceLock<Executed>,
+}
+
+impl AwaitedCheck {
+    fn has_ended(&self) -> bool {
+        self.ended.get().is_some()
+    }
+}
+
+/// Where this process stands with the checks of one generation. Read and
+/// moved under the lock of [`Shared::checks`].
+#[derive(Default)]
+pub(super) struct CheckSlot {
+    /// The checks asked for here in the order they were admitted: the latest,
+    /// and those before it that have not ended.
+    awaited: Vec<Arc<AwaitedCheck>>,
+    /// Whether the generation is queued or held by an executor, which takes
+    /// whatever check the catalog has admitted by then.
+    executing: bool,
+    /// Whether this member's mark asked for a check meanwhile.
+    marked: bool,
+}
+
+impl CheckSlot {
+    /// Wait for the pending check `admission`. Whether an executor is to be
+    /// started for it.
+    fn ask(&mut self, admission: u64) -> bool {
+        // One that ended here while the record shows it pending could not
+        // record its end, and nothing holds it any more: it is run again.
+        if !self.executing {
+            self.awaited
+                .retain(|check| check.admission != admission || !check.has_ended());
+        }
+        if self
+            .awaited
+            .last()
+            .is_none_or(|latest| latest.admission < admission)
+        {
+            self.awaited.retain(|check| !check.has_ended());
+            self.awaited.push(Arc::new(AwaitedCheck {
+                admission,
+                ended: std::sync::OnceLock::new(),
+            }));
+        }
+        !core::mem::replace(&mut self.executing, true)
+    }
+
+    /// End the check `admission` with `executed`, unless it ended before.
+    fn end(&mut self, admission: u64, executed: &Executed) {
+        self.end_each(executed, |at| at == admission);
+    }
+
+    /// End every check `which` names with `executed`, unless it ended before.
+    fn end_each(&mut self, executed: &Executed, which: impl Fn(u64) -> bool) {
+        for check in self.awaited.iter().filter(|check| which(check.admission)) {
+            check.ended.get_or_init(|| executed.clone());
+        }
+        let latest = self.awaited.last().map(|check| check.admission);
+        self.awaited
+            .retain(|check| Some(check.admission) == latest || !check.has_ended());
+    }
+
+    /// End the checks before `admission`, which the catalog holds by now.
+    /// What one of them came to is known where this process cancelled it or
+    /// admitted the one after it, and it ended then; of any other it is not.
+    fn end_before(&mut self, admission: u64) {
+        self.end_each(&Executed::Replaced, |at| at < admission);
+    }
+
+    /// End what an executor is done with. A check asked for after it came to
+    /// the generation stays awaited.
+    fn close(&mut self, ended: Ended) {
+        let Some(admission) = ended.admission else {
+            return self.end_each(&ended.executed, |at| at <= ended.asked);
+        };
+        self.end(admission, &ended.executed);
+        // The catalog was read after those up to `asked` were admitted.
+        self.end_before(admission.max(ended.asked + 1));
+    }
 }
 
 /// The outcome of a check, as a waiter receives it.
@@ -110,6 +188,9 @@ pub struct CheckStatus {
     pub record: IndexIntegrityRecord,
     /// Whether an executor of this process runs it now.
     pub running_here: bool,
+    /// Why the record's check failed: as recorded, or, where the failure
+    /// could not be recorded, as the executor of this process met it.
+    pub failure: Option<String>,
     /// The index the record names, while its definition exists. `None`
     /// once the index is dropped.
     pub index: Option<super::BuildIndex>,
@@ -120,12 +201,40 @@ pub struct CheckStatus {
 struct Taken {
     def: IndexDefinition,
     token: u64,
+    /// Which check of the generation it took.
+    admission: u64,
+}
+
+/// What an executor is done with, and how it ended for this process.
+struct Ended {
+    /// The check that did; `None` for one the executor learned nothing of:
+    /// then those up to `asked` did.
+    admission: Option<u64>,
+    /// The latest check asked for here when the executor came to the
+    /// generation; 0 for one that took its check.
+    asked: u64,
+    executed: Executed,
 }
 
 /// How a check's executor ended.
+#[derive(Clone)]
 enum Executed {
+    /// The check reached this outcome.
     Outcome(CheckOutcome),
+    /// Another executor has the check: the record will carry its outcome.
     Lost,
+    /// Another executor had the check and the record is of a later one by
+    /// now: what it came to is not known here.
+    Replaced,
+}
+
+/// What a waiter is told of a check that is [`Executed::Replaced`].
+fn replaced_unread() -> CheckOutcome {
+    CheckOutcome::Failed(
+        "another check was admitted before the outcome of this one, run by another executor, \
+         was read"
+            .into(),
+    )
 }
 
 /// Log how the check of `generation` ended and how long it took: lookups
@@ -166,6 +275,11 @@ fn log_check_end(generation: GenerationId, executed: &Executed, took: core::time
             generation,
             took_ms,
             "index generation check stopped: another executor holds it"
+        ),
+        Executed::Replaced => tracing::info!(
+            generation,
+            took_ms,
+            "index generation check stopped: another check was admitted since"
         ),
     }
 }
@@ -301,12 +415,15 @@ struct Active {
 
 /// What became of disagreements a read reported.
 enum ReportFate {
-    /// Recorded against the generation, with a check admitted.
-    Recorded,
+    /// Recorded against the generation, with the check of this
+    /// [`IndexCheck::admission`] pending.
+    Recorded(u64),
     /// Not recorded: the index no longer serves from the generation, or this
     /// member takes no writes and checks its own copy instead.
     NotHere,
-    /// Nothing to record: every one was resolved before it was looked at.
+    /// Nothing to record: every one was resolved before it was looked at, or
+    /// the check of the generation running here answers for this member's
+    /// mark.
     Resolved,
 }
 
@@ -369,8 +486,8 @@ impl IndexBuildService {
             let (found, tail) = core::mem::take(&mut rest).split_at_mut(len);
             rest = tail;
             match self.record(index, generation, found) {
-                Ok(ReportFate::Recorded) => {
-                    if let Err(e) = self.submit_check(generation) {
+                Ok(ReportFate::Recorded(admitted)) => {
+                    if let Err(e) = self.run_admitted(generation, admitted) {
                         tracing::warn!(generation = generation.as_raw(), error = %e,
                             "could not start the check of a reported index generation");
                     }
@@ -391,34 +508,39 @@ impl IndexBuildService {
     /// unfit, as its marks name them: for findings whose reports were
     /// dropped at the queue's bound, and marks read back at open.
     fn admit_unfit_here(&self) {
+        for generation in self.shared.env.registry().unfit_here() {
+            self.admit_marked(generation);
+        }
+    }
+
+    /// Admit the check of `generation` this member's mark of it asks for.
+    fn admit_marked(&self, generation: GenerationId) {
         let registry = self.shared.env.registry();
-        for generation in registry.unfit_here() {
-            let Some(index) = registry.index_of_generation(generation) else {
-                // A generation that left the catalog: nothing serves from it
-                // to check.
-                continue;
-            };
-            if !registry.look_at(index, |d| d.is_some_and(|d| d.state == IndexState::Ready)) {
-                // Still being built: nothing reads it, and its publication
-                // admits the check.
-                continue;
-            }
-            match self.record(index, generation, &mut []) {
-                Ok(ReportFate::Recorded) => {
-                    if let Err(e) = self.submit_check(generation) {
-                        tracing::warn!(generation = generation.as_raw(), error = %e,
-                            "could not start the check of an index generation found unfit");
-                    }
+        let Some(index) = registry.index_of_generation(generation) else {
+            // A generation that left the catalog: nothing serves from it to
+            // check.
+            return;
+        };
+        if !registry.look_at(index, |d| d.is_some_and(|d| d.state == IndexState::Ready)) {
+            // Still being built: nothing reads it, and its publication admits
+            // the check.
+            return;
+        }
+        match self.record(index, generation, &mut []) {
+            Ok(ReportFate::Recorded(admitted)) => {
+                if let Err(e) = self.run_admitted(generation, admitted) {
+                    tracing::warn!(generation = generation.as_raw(), error = %e,
+                        "could not start the check of an index generation found unfit");
                 }
-                // A member that takes no writes checks its own copy itself:
-                // the shared check another member runs proves only that
-                // member's copy.
-                Ok(ReportFate::NotHere) => self.submit_local_check(generation),
-                // A mark is never resolved before it is recorded.
-                Ok(ReportFate::Resolved) => {}
-                Err(e) => tracing::warn!(generation = generation.as_raw(), error = %e,
-                    "could not record an index generation found unfit"),
             }
+            // A member that takes no writes checks its own copy itself: the
+            // shared check another member runs proves only that member's
+            // copy.
+            Ok(ReportFate::NotHere) => self.submit_local_check(generation),
+            // A check running here answers for the mark, or one lifted it.
+            Ok(ReportFate::Resolved) => {}
+            Err(e) => tracing::warn!(generation = generation.as_raw(), error = %e,
+                "could not record an index generation found unfit"),
         }
     }
 
@@ -473,6 +595,20 @@ impl IndexBuildService {
                 Some((record, version)) => (record, Some(version)),
                 None => (IndexIntegrityRecord::new(index, generation), None),
             };
+            // A mark is no evidence once a check has proved the copy it
+            // names. That check lifts it after recording its conclusion, and
+            // gives up its place here after that: looked at in this order,
+            // after the record this move is conditioned on, a mark the check
+            // answers for is never taken for a new finding.
+            if found.is_empty()
+                && (self.shared.left_to_running_check(generation)
+                    || env.registry().local_revision(generation) == 0)
+            {
+                return Ok(ReportFate::Resolved);
+            }
+            // Before the reports change what the check they follow came to.
+            let was_pending = record.check_pending();
+            let admitted = self.pending_check(&mut record);
             let mut new = false;
             for report in found {
                 new |= record.report(&report.found);
@@ -484,11 +620,12 @@ impl IndexBuildService {
                 record.evidence_revision += 1;
                 new = true;
             }
-            if !new && record.integrity == Integrity::Suspect && record.check_pending() {
-                return Ok(ReportFate::Recorded);
+            if !new && record.integrity == Integrity::Suspect && was_pending {
+                return Ok(ReportFate::Recorded(admitted));
             }
-            if !record.check_pending() {
-                record.check = Some(IndexCheck::accepted(record.evidence_revision));
+            if !was_pending && let Some(check) = record.check.as_mut() {
+                // Admitted with this evidence.
+                check.started_revision = record.evidence_revision;
             }
             let committed = {
                 let mut txn = begin(env);
@@ -500,7 +637,7 @@ impl IndexBuildService {
             match committed {
                 Ok(()) => {
                     self.refresh_integrity()?;
-                    return Ok(ReportFate::Recorded);
+                    return Ok(ReportFate::Recorded(admitted));
                 }
                 Err(e) if is_contention(&e) => continue,
                 Err(e) if cannot_move_here(&e) => return Ok(ReportFate::NotHere),
@@ -602,12 +739,13 @@ impl IndexBuildService {
                 Some((record, version)) => (record, Some(version)),
                 None => (IndexIntegrityRecord::new(index, generation), None),
             };
-            if record.check_pending() {
-                self.submit_check(generation)
+            let pending = record.check_pending();
+            let admitted = self.pending_check(&mut record);
+            if pending {
+                self.run_admitted(generation, admitted)
                     .map_err(CheckRequestError::Other)?;
                 return Ok(generation);
             }
-            record.check = Some(IndexCheck::accepted(record.evidence_revision));
             let committed = {
                 let mut txn = begin(env);
                 store
@@ -617,7 +755,7 @@ impl IndexBuildService {
             };
             match committed {
                 Ok(()) => {
-                    self.submit_check(generation)
+                    self.run_admitted(generation, admitted)
                         .map_err(CheckRequestError::Other)?;
                     return Ok(generation);
                 }
@@ -632,13 +770,31 @@ impl IndexBuildService {
         )))
     }
 
-    /// Run the check of `generation` on an executor of this process, unless
-    /// one already has it.
+    /// The [`IndexCheck::admission`] of the check pending in `record`,
+    /// admitting one there when none is. What the check before it came to is
+    /// told to its waiters at once, before the new one can be committed: once
+    /// it is, nothing in the catalog tells of that any more.
+    fn pending_check(&self, record: &mut IndexIntegrityRecord) -> u64 {
+        if let Some(check) = &record.check {
+            let Some(outcome) = check_outcome(record, check) else {
+                return check.admission;
+            };
+            if let Some(slot) = self.shared.checks.lock().get_mut(&record.generation) {
+                slot.end(check.admission, &Executed::Outcome(outcome));
+                self.shared.check_done.notify_all();
+            }
+        }
+        record.admit_check()
+    }
+
+    /// Have the check `admission` of `generation` run on an executor of this
+    /// process. One that has the generation already runs it after the check
+    /// it took, unless that is the one.
     ///
     /// # Errors
     ///
     /// The executor thread could not be started.
-    pub fn submit_check(&self, generation: GenerationId) -> Result<(), String> {
+    fn run_admitted(&self, generation: GenerationId, admission: u64) -> Result<(), String> {
         if self
             .shared
             .stopping
@@ -648,10 +804,9 @@ impl IndexBuildService {
         }
         {
             let mut checks = self.shared.checks.lock();
-            if matches!(checks.get(&generation), Some(CheckSlot::Running)) {
+            if !checks.entry(generation).or_default().ask(admission) {
                 return Ok(());
             }
-            checks.insert(generation, CheckSlot::Running);
         }
         // Lookups that cannot use the generation meanwhile read the records,
         // so an operator needs to see the check run and end.
@@ -659,38 +814,7 @@ impl IndexBuildService {
             generation = generation.as_raw(),
             "checking an index generation"
         );
-        let start = {
-            let mut queue = self.shared.check_queue.lock();
-            queue.pending.push(generation);
-            !core::mem::replace(&mut queue.running, true)
-        };
-        if !start {
-            return Ok(());
-        }
-        let shared = Arc::clone(&self.shared);
-        let spawned = std::thread::Builder::new()
-            .name("index-check".into())
-            .spawn(move || shared.check_rounds());
-        match spawned {
-            Ok(executor) => {
-                let mut executors = self.shared.executors.lock();
-                executors.retain(|e| !e.is_finished());
-                executors.push(executor);
-                Ok(())
-            }
-            Err(e) => {
-                let pending = {
-                    let mut queue = self.shared.check_queue.lock();
-                    queue.running = false;
-                    core::mem::take(&mut queue.pending)
-                };
-                let mut checks = self.shared.checks.lock();
-                for generation in pending {
-                    checks.remove(&generation);
-                }
-                Err(format!("start the check executor: {e}"))
-            }
-        }
+        self.shared.enqueue_check(generation)
     }
 
     /// Check this member's own copy of `generation` against this member's
@@ -758,6 +882,10 @@ impl IndexBuildService {
     /// (`None`: until it has one). `None` when it has none yet. Waiting
     /// cancels nothing.
     ///
+    /// The check waited for is the latest one asked for here before the call:
+    /// its outcome is returned whether or not another check of the generation
+    /// follows it.
+    ///
     /// # Errors
     ///
     /// The integrity record could not be read.
@@ -791,20 +919,25 @@ impl IndexBuildService {
                 shared.check_done.notify_all();
             });
         }
-        {
-            let mut checks = self.shared.checks.lock();
+        let mut checks = self.shared.checks.lock();
+        // The check waited for is chosen here, once: another one of the
+        // generation, admitted later, has an outcome of its own.
+        let awaited = checks
+            .get(&generation)
+            .and_then(|slot| slot.awaited.last().map(Arc::clone));
+        let mut admission = awaited.as_ref().map(|check| check.admission);
+        if let Some(check) = awaited {
             loop {
-                #[cfg(any(test, feature = "test-hooks"))]
-                if matches!(checks.get(&generation), Some(CheckSlot::Running)) {
-                    super::on_operation_wait();
+                match check.ended.get() {
+                    Some(Executed::Outcome(outcome)) => return Ok(Some(outcome.clone())),
+                    Some(Executed::Replaced) => return Ok(Some(replaced_unread())),
+                    Some(Executed::Lost) => break,
+                    None => {}
                 }
-                match checks.get(&generation) {
-                    Some(CheckSlot::Done(outcome)) => return Ok(Some(outcome.clone())),
-                    Some(CheckSlot::Running) if given_up(cancelled.as_ref()) => {
-                        return Err(StoreError::Budget(BudgetStop::Cancelled));
-                    }
-                    Some(CheckSlot::Running) => {}
-                    Some(CheckSlot::Lost) | None => break,
+                #[cfg(any(test, feature = "test-hooks"))]
+                super::on_operation_wait();
+                if given_up(cancelled.as_ref()) {
+                    return Err(StoreError::Budget(BudgetStop::Cancelled));
                 }
                 match deadline {
                     Some(at) => {
@@ -818,11 +951,17 @@ impl IndexBuildService {
                 }
             }
         }
+        drop(checks);
         let store = LocalIndexStore::new(self.shared.env.engine());
         loop {
             let outcome = match store.load_integrity(generation)? {
                 None => Some(CheckOutcome::Cancelled),
-                Some((record, _)) => terminal_outcome(&record),
+                Some((record, _)) => match &record.check {
+                    Some(check) if *admission.get_or_insert(check.admission) != check.admission => {
+                        Some(replaced_unread())
+                    }
+                    _ => terminal_outcome(&record),
+                },
             };
             if outcome.is_some() {
                 return Ok(outcome);
@@ -842,9 +981,27 @@ impl IndexBuildService {
         }
     }
 
+    /// What a waiter for `generation` that came now holds: the outcome of the
+    /// check it waits for, whenever it looks.
+    #[cfg(test)]
+    pub(crate) fn awaited_check(
+        &self,
+        generation: GenerationId,
+    ) -> Option<impl Fn() -> Option<CheckOutcome> + Send + use<>> {
+        let check = Arc::clone(self.shared.checks.lock().get(&generation)?.awaited.last()?);
+        Some(move || match check.ended.get() {
+            Some(Executed::Outcome(outcome)) => Some(outcome.clone()),
+            Some(Executed::Replaced) => Some(replaced_unread()),
+            Some(Executed::Lost) | None => None,
+        })
+    }
+
     /// Cancel the check of `generation`. `false` when it already had an
     /// outcome or none was admitted. An executor running it repairs nothing
     /// more once its current pass over the records ends.
+    ///
+    /// The check cancelled is the one admitted as the call first reads the
+    /// record: once another took its place this cancels nothing, `false`.
     ///
     /// # Errors
     ///
@@ -853,6 +1010,7 @@ impl IndexBuildService {
     pub fn cancel_check(&self, generation: GenerationId) -> Result<bool, String> {
         let env = self.shared.env.as_ref();
         let store = LocalIndexStore::new(env.engine());
+        let mut chosen = None;
         for () in move_attempts() {
             let Some((mut record, version)) = store.load_integrity(generation).map_err(text)?
             else {
@@ -861,7 +1019,8 @@ impl IndexBuildService {
             let Some(check) = record.check.as_mut() else {
                 return Ok(false);
             };
-            if check.state.is_terminal() {
+            let admission = check.admission;
+            if check.state.is_terminal() || *chosen.get_or_insert(admission) != admission {
                 return Ok(false);
             }
             check.state = CheckState::Cancelled;
@@ -874,7 +1033,13 @@ impl IndexBuildService {
                 env.commit_catalog(&mut txn)
             };
             match committed {
-                Ok(()) => return Ok(true),
+                Ok(()) => {
+                    if let Some(slot) = self.shared.checks.lock().get_mut(&generation) {
+                        slot.end(admission, &Executed::Outcome(CheckOutcome::Cancelled));
+                        self.shared.check_done.notify_all();
+                    }
+                    return Ok(true);
+                }
                 Err(e) if is_contention(&e) => continue,
                 Err(e) => return Err(e.to_string()),
             }
@@ -899,13 +1064,31 @@ impl IndexBuildService {
             let index = store
                 .load_definition(record.index)?
                 .map(|d| super::BuildIndex::of(&d));
-            let running_here = matches!(
-                self.shared.checks.lock().get(&record.generation),
-                Some(CheckSlot::Running)
-            );
+            let check = record.check.as_ref();
+            let (running_here, met) = {
+                let checks = self.shared.checks.lock();
+                let slot = checks.get(&record.generation);
+                let of_record = |awaited: &&Arc<AwaitedCheck>| {
+                    check.is_some_and(|check| check.admission == awaited.admission)
+                };
+                let met = match slot
+                    .and_then(|slot| slot.awaited.iter().find(of_record))
+                    .and_then(|awaited| awaited.ended.get())
+                {
+                    Some(Executed::Outcome(CheckOutcome::Failed(reason))) => Some(reason.clone()),
+                    _ => None,
+                };
+                (slot.is_some_and(|slot| slot.executing), met)
+            };
+            let failure = match check.map(|check| &check.state) {
+                Some(CheckState::Failed { reason }) => Some(reason.clone()),
+                Some(CheckState::Accepted | CheckState::Running { .. }) => met,
+                Some(CheckState::Done | CheckState::Cancelled) | None => None,
+            };
             out.push(CheckStatus {
                 generation: record.generation,
                 running_here,
+                failure,
                 index,
                 record,
             });
@@ -923,8 +1106,8 @@ impl IndexBuildService {
         let store = LocalIndexStore::new(self.shared.env.engine());
         let mut resumed = Vec::new();
         for record in store.list_integrity().map_err(text)? {
-            if record.check_pending() {
-                self.submit_check(record.generation)?;
+            if let Some(check) = record.check.filter(|check| !check.state.is_terminal()) {
+                self.run_admitted(record.generation, check.admission)?;
                 resumed.push(record.generation);
             }
         }
@@ -1534,32 +1717,49 @@ impl Shared {
             if self.stopping.load(core::sync::atomic::Ordering::Acquire) {
                 let started = Instant::now();
                 for generation in pending {
-                    self.finish_check(generation, Executed::Lost, started);
+                    let left = Ended {
+                        admission: None,
+                        asked: self.latest_asked(generation),
+                        executed: Executed::Lost,
+                    };
+                    self.finish_check(generation, left, started, 0);
                 }
                 for held in active.drain(..) {
                     let executed = self
                         .lost_check(held.generation, &held.taken)
                         .unwrap_or_else(|e| Executed::Outcome(CheckOutcome::Failed(e)));
-                    self.finish_check(held.generation, executed, held.started);
+                    self.finish_active(&held, executed);
                 }
                 continue;
             }
             for generation in pending {
                 let started = Instant::now();
-                match guarded(|| self.take_check(generation)) {
-                    Ok(Ok(taken)) => active.push(Active {
-                        generation,
-                        taken,
-                        repaired: 0,
-                        started,
-                        local_revision: 0,
-                    }),
-                    Ok(Err(executed)) => self.finish_check(generation, executed, started),
-                    Err(e) => self.finish_check(
-                        generation,
-                        Executed::Outcome(CheckOutcome::Failed(e)),
-                        started,
-                    ),
+                let asked = self.latest_asked(generation);
+                match guarded(|| self.take_check(generation, asked)) {
+                    Ok(Ok(taken)) => {
+                        self.checks
+                            .lock()
+                            .entry(generation)
+                            .or_default()
+                            .end_before(taken.admission);
+                        self.check_done.notify_all();
+                        active.push(Active {
+                            generation,
+                            taken,
+                            repaired: 0,
+                            started,
+                            local_revision: 0,
+                        });
+                    }
+                    Ok(Err(ended)) => self.finish_check(generation, ended, started, 0),
+                    Err(e) => {
+                        let failed = Ended {
+                            admission: None,
+                            asked,
+                            executed: Executed::Outcome(CheckOutcome::Failed(e)),
+                        };
+                        self.finish_check(generation, failed, started, 0);
+                    }
                 }
             }
             if !active.is_empty() {
@@ -1596,7 +1796,7 @@ impl Shared {
                     check.local_revision = env.registry().local_revision(check.generation);
                     held.push(check);
                 }
-                Ok(Some(executed)) => self.finish_check(check.generation, executed, check.started),
+                Ok(Some(executed)) => self.finish_active(&check, executed),
                 Err(e) => self.fail_check(&check, &e),
             }
         }
@@ -1635,11 +1835,11 @@ impl Shared {
         let findings = match read {
             Ok(Some((findings, _))) => findings,
             Ok(None) => {
-                for check in held {
+                for check in &held {
                     let executed = self
                         .lost_check(check.generation, &check.taken)
                         .unwrap_or_else(|e| Executed::Outcome(CheckOutcome::Failed(e)));
-                    self.finish_check(check.generation, executed, check.started);
+                    self.finish_active(check, executed);
                 }
                 return Vec::new();
             }
@@ -1659,7 +1859,7 @@ impl Shared {
         {
             match guarded(|| self.after_pass(&mut check, interpretation, found)) {
                 Ok(None) => again.push(check),
-                Ok(Some(executed)) => self.finish_check(check.generation, executed, check.started),
+                Ok(Some(executed)) => self.finish_active(&check, executed),
                 Err(e) => self.fail_check(&check, &e),
             }
         }
@@ -1685,38 +1885,155 @@ impl Shared {
     }
 
     /// Record that the check `check` holds failed with `reason`, and end it.
-    fn fail_check(&self, check: &Active, reason: &str) {
+    fn fail_check(self: &Arc<Self>, check: &Active, reason: &str) {
         let executed = self
             .conclude_failed(check.generation, &check.taken, reason)
             .unwrap_or_else(|e| Executed::Outcome(CheckOutcome::Failed(e)));
-        self.finish_check(check.generation, executed, check.started);
+        self.finish_active(check, executed);
     }
 
-    /// Hand `executed` to the waiters of `generation`'s check.
-    fn finish_check(&self, generation: GenerationId, executed: Executed, started: Instant) {
-        log_check_end(generation, &executed, started.elapsed());
-        let slot = match executed {
-            Executed::Outcome(outcome) => CheckSlot::Done(outcome),
-            Executed::Lost => CheckSlot::Lost,
+    /// [`Self::finish_check`] for a check this executor took.
+    fn finish_active(self: &Arc<Self>, check: &Active, executed: Executed) {
+        let ended = Ended {
+            admission: Some(check.taken.admission),
+            asked: 0,
+            executed,
         };
-        let mut checks = self.checks.lock();
-        checks.insert(generation, slot);
-        self.check_done.notify_all();
+        self.finish_check(check.generation, ended, check.started, check.local_revision);
+    }
+
+    /// Hand what a check of `generation` came to to its waiters, and take up
+    /// what was asked for the generation meanwhile: a check admitted since, or
+    /// one for a finding made on this member after its evidence revision
+    /// `read_at`, which the ended check did not read (0 when none read
+    /// anything).
+    fn finish_check(
+        self: &Arc<Self>,
+        generation: GenerationId,
+        ended: Ended,
+        started: Instant,
+        read_at: u64,
+    ) {
+        log_check_end(generation, &ended.executed, started.elapsed());
+        let stopping = self.stopping.load(core::sync::atomic::Ordering::Acquire);
+        let (followed, marked) = {
+            let mut checks = self.checks.lock();
+            let slot = checks.entry(generation).or_default();
+            slot.close(ended);
+            if stopping {
+                // The next open takes up what the catalog holds.
+                slot.end_each(&Executed::Lost, |_| true);
+            }
+            self.check_done.notify_all();
+            let followed = slot.awaited.last().is_some_and(|check| !check.has_ended());
+            slot.executing = followed;
+            (followed, !followed && core::mem::take(&mut slot.marked))
+        };
+        if followed {
+            if let Err(e) = self.enqueue_check(generation) {
+                tracing::warn!(generation = generation.as_raw(), error = %e,
+                    "could not run the check admitted while another one ran");
+            }
+        } else if marked && !stopping && self.env.registry().local_revision(generation) > read_at {
+            let service = IndexBuildService {
+                shared: Arc::clone(self),
+            };
+            service.admit_marked(generation);
+        }
+    }
+
+    /// The latest check of `generation` asked for here, 0 when none was.
+    fn latest_asked(&self, generation: GenerationId) -> u64 {
+        let checks = self.checks.lock();
+        let latest = checks.get(&generation).and_then(|slot| slot.awaited.last());
+        latest.map_or(0, |check| check.admission)
+    }
+
+    /// Leave `generation` to the check of it that runs here, when one does:
+    /// its executor looks at this member's mark once more when it ends.
+    fn left_to_running_check(&self, generation: GenerationId) -> bool {
+        match self.checks.lock().get_mut(&generation) {
+            Some(slot) if slot.executing => {
+                slot.marked = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Queue `generation`, whose slot says it is executing, with an executor
+    /// to take its check.
+    ///
+    /// # Errors
+    ///
+    /// The executor thread could not be started: nothing queued is executing
+    /// any more, and the record alone tells of the checks asked for.
+    fn enqueue_check(self: &Arc<Self>, generation: GenerationId) -> Result<(), String> {
+        let start = {
+            let mut queue = self.check_queue.lock();
+            queue.pending.push(generation);
+            !core::mem::replace(&mut queue.running, true)
+        };
+        if !start {
+            return Ok(());
+        }
+        let shared = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("index-check".into())
+            .spawn(move || shared.check_rounds());
+        match spawned {
+            Ok(executor) => {
+                let mut executors = self.executors.lock();
+                executors.retain(|e| !e.is_finished());
+                executors.push(executor);
+                Ok(())
+            }
+            Err(e) => {
+                let pending = {
+                    let mut queue = self.check_queue.lock();
+                    queue.running = false;
+                    core::mem::take(&mut queue.pending)
+                };
+                let mut checks = self.checks.lock();
+                for generation in pending {
+                    if let Some(slot) = checks.get_mut(&generation) {
+                        slot.end_each(&Executed::Lost, |_| true);
+                        slot.executing = false;
+                    }
+                }
+                self.check_done.notify_all();
+                Err(format!("start the check executor: {e}"))
+            }
+        }
     }
 
     /// Take the check of `generation`: its state moves to running under a
     /// fresh token, conditioned on the record as read. A check whose index
-    /// no longer serves from the generation is cancelled instead.
-    fn take_check(&self, generation: GenerationId) -> Result<Result<Taken, Executed>, String> {
+    /// no longer serves from the generation is cancelled instead. `asked` is
+    /// the latest one asked for here.
+    fn take_check(
+        &self,
+        generation: GenerationId,
+        asked: u64,
+    ) -> Result<Result<Taken, Ended>, String> {
         let env = self.env.as_ref();
         let store = LocalIndexStore::new(env.engine());
+        let ended = |admission, executed| {
+            Ok(Err(Ended {
+                admission,
+                asked,
+                executed,
+            }))
+        };
+        let cancelled = || Executed::Outcome(CheckOutcome::Cancelled);
         for () in move_attempts() {
             let Some((mut record, version)) = store.load_integrity(generation).map_err(text)?
             else {
-                return Ok(Err(Executed::Outcome(CheckOutcome::Cancelled)));
+                return ended(None, cancelled());
             };
+            let admission = record.check.as_ref().map(|check| check.admission);
             if let Some(outcome) = terminal_outcome(&record) {
-                return Ok(Err(Executed::Outcome(outcome)));
+                return ended(admission, Executed::Outcome(outcome));
             }
             let def = store
                 .load_definition(record.index)
@@ -1728,8 +2045,9 @@ impl Shared {
                 });
             let token = next_token();
             let Some(check) = record.check.as_mut() else {
-                return Ok(Err(Executed::Outcome(CheckOutcome::Cancelled)));
+                return ended(None, cancelled());
             };
+            let taken = check.admission;
             if check.state == CheckState::Accepted {
                 check.started_revision = record.evidence_revision;
             }
@@ -1746,11 +2064,15 @@ impl Shared {
             };
             match (committed, def) {
                 (Ok(()), Some(def)) => {
-                    return Ok(Ok(Taken { def, token }));
+                    return Ok(Ok(Taken {
+                        def,
+                        token,
+                        admission: taken,
+                    }));
                 }
-                (Ok(()), None) => return Ok(Err(Executed::Outcome(CheckOutcome::Cancelled))),
+                (Ok(()), None) => return ended(admission, cancelled()),
                 (Err(e), _) if is_contention(&e) => continue,
-                (Err(e), _) if cannot_move_here(&e) => return Ok(Err(Executed::Lost)),
+                (Err(e), _) if cannot_move_here(&e) => return ended(admission, Executed::Lost),
                 (Err(e), _) => return Err(e.to_string()),
             }
         }
@@ -1807,6 +2129,9 @@ impl Shared {
         // as they were then. A direct-mode engine keeps no older snapshots to
         // protect.
         let now = self.env.oracle().map(|oracle| oracle.current().as_raw());
+        // This member's mark the pass read the copy under: a finding the
+        // record may hold no evidence of, as it was left to this check.
+        let marked = check.local_revision > 0;
         let finished_at = wall_clock_ms();
         let mut passes = 0;
         let mut recorded = None;
@@ -1831,7 +2156,7 @@ impl Shared {
                     held.started_revision = rec.evidence_revision;
                     return;
                 }
-                if rec.evidence_revision > 0 || held.repaired > 0 {
+                if rec.evidence_revision > 0 || held.repaired > 0 || marked {
                     rec.trusted_from = now.or(rec.trusted_from);
                 }
                 rec.integrity = Integrity::Verified;
@@ -2189,15 +2514,15 @@ impl Shared {
     /// The outcome after the executor holding `taken` found its check moved:
     /// the outcome the record carries, or [`Executed::Lost`] while another
     /// executor runs it.
-    fn lost_check(&self, generation: GenerationId, _taken: &Taken) -> Result<Executed, String> {
+    fn lost_check(&self, generation: GenerationId, taken: &Taken) -> Result<Executed, String> {
         let store = LocalIndexStore::new(self.env.engine());
-        Ok(match store.load_integrity(generation).map_err(text)? {
-            None => Executed::Outcome(CheckOutcome::Cancelled),
-            Some((record, _)) => match terminal_outcome(&record) {
-                Some(outcome) => Executed::Outcome(outcome),
-                None => Executed::Lost,
-            },
-        })
+        let Some((record, _)) = store.load_integrity(generation).map_err(text)? else {
+            return Ok(Executed::Outcome(CheckOutcome::Cancelled));
+        };
+        if record.check.as_ref().map(|check| check.admission) != Some(taken.admission) {
+            return Ok(Executed::Replaced);
+        }
+        Ok(terminal_outcome(&record).map_or(Executed::Lost, Executed::Outcome))
     }
 }
 

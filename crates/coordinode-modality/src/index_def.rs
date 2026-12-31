@@ -1740,10 +1740,17 @@ pub struct IndexCheck {
     /// Wall-clock milliseconds when the check reached its outcome: what a
     /// periodic check measures its interval from.
     pub finished_at_ms: Option<u64>,
+    /// Which of the checks admitted for the generation, one after another,
+    /// this is: they share the generation that names the operation, so a
+    /// waiter tells its own from the next by this. 0 for one admitted before
+    /// checks were numbered.
+    #[serde(default)]
+    pub admission: u64,
 }
 
 impl IndexCheck {
     /// A check admitted at evidence revision `revision`, not taken.
+    /// [`IndexIntegrityRecord::admit_check`] numbers it.
     pub fn accepted(revision: u64) -> Self {
         Self {
             state: CheckState::Accepted,
@@ -1754,6 +1761,7 @@ impl IndexCheck {
             repaired: 0,
             rebuilt_into: None,
             finished_at_ms: None,
+            admission: 0,
         }
     }
 }
@@ -1848,6 +1856,8 @@ struct IndexCheckShape {
     repaired: u64,
     rebuilt_into: Option<GenerationId>,
     finished_at_ms: Option<u64>,
+    #[serde(default)]
+    admission: u64,
 }
 
 /// [`CheckState`] as its decode checks it, a failure's reason read and
@@ -1986,6 +1996,18 @@ impl IndexIntegrityRecord {
     /// Whether a check is admitted or running.
     pub fn check_pending(&self) -> bool {
         self.check.as_ref().is_some_and(|c| !c.state.is_terminal())
+    }
+
+    /// Admit a check at the evidence the record holds, in place of the one
+    /// before it, and return its [`IndexCheck::admission`].
+    pub fn admit_check(&mut self) -> u64 {
+        // A count of admitted checks; it never nears the type's range.
+        let admission = self.check.as_ref().map_or(0, |check| check.admission) + 1;
+        self.check = Some(IndexCheck {
+            admission,
+            ..IndexCheck::accepted(self.evidence_revision)
+        });
+        admission
     }
 }
 

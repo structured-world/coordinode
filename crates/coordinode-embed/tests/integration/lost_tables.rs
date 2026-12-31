@@ -528,7 +528,7 @@ fn a_rolled_back_declaration_leaves_no_row_to_the_next_one() {
 
 /// The engine of the store at `dir` alone, without the repair that follows a
 /// database's open: what a process killed between the two leaves behind.
-fn open_storage(dir: &Path) -> coordinode_storage::engine::core::StorageEngine {
+pub(super) fn open_storage(dir: &Path) -> coordinode_storage::engine::core::StorageEngine {
     use coordinode_storage::engine::config::{
         Durability, EndpointConfig, Media, StorageConfig, Tier,
     };

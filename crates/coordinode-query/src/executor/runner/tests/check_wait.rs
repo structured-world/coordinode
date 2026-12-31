@@ -189,9 +189,7 @@ fn a_call_for_a_check_run_elsewhere_ends_with_its_statement() {
     assert_eq!(stop, Some(BudgetStop::Cancelled));
     assert!(took < AT_ONCE, "deaf for {took:?}");
 
-    member
-        .builds
-        .submit_check(member.generation)
-        .expect("run it here");
+    let resumed = member.builds.resume_checks().expect("run it here");
+    assert_eq!(resumed, vec![member.generation]);
     member.assert_verified();
 }

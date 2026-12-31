@@ -326,10 +326,19 @@ fn entry_key(db: &Database, name: &str, value: &str, node: i64) -> Vec<u8> {
 
 /// The owners of the entries of `value` in the index `name`, in id order.
 fn holders(db: &Database, name: &str, value: &str) -> Vec<u64> {
+    entry_holders(db.engine(), name, value)
+}
+
+/// [`holders`] read from the storage alone.
+fn entry_holders(
+    engine: &coordinode_storage::engine::core::StorageEngine,
+    name: &str,
+    value: &str,
+) -> Vec<u64> {
     use coordinode_core::index::encoding::{decode_entry, entry_value_prefix};
-    let index = index_named(db.engine(), name).expect("index");
+    let index = index_named(engine, name).expect("index");
     let tuple = encode_tuple(&[Value::String(value.into())]).expect("tuple");
-    db.engine()
+    engine
         .prefix_scan(
             Partition::Idx,
             &entry_value_prefix(index.generation, &tuple),
@@ -521,14 +530,37 @@ fn a_copy_found_unfit_here_stays_unfit_across_a_restart() {
         generation = index_named(db.engine(), "u_email")
             .expect("index")
             .generation;
+        let holder = [u64::try_from(c).expect("id")];
+        assert_eq!(holders(&db, "u_email", "c@x"), holder, "c's entry");
         // c's entry lost and this member's copy marked, with no report made.
         let tuple = encode_tuple(&[Value::String("c@x".into())]).expect("tuple");
         drop_entries(&db, generation, &tuple);
+        assert!(holders(&db, "u_email", "c@x").is_empty(), "the entry lost");
         let store = LocalIndexStore::new(db.engine());
         let copy = store.local_copy(generation).expect("c's copy is here");
         store
             .mark_unfit_here(copy)
             .expect("mark this member's copy");
+    }
+    {
+        // What the restart finds, before anything checks it: the storage
+        // alone, its journal replayed and no index layer over it.
+        let engine = super::lost_tables::open_storage(dir.path());
+        assert!(
+            entry_holders(&engine, "u_email", "c@x").is_empty(),
+            "the entry is still lost after the replay"
+        );
+        assert_eq!(
+            index_named(&engine, "u_email").expect("index").generation,
+            generation
+        );
+        let marked = LocalIndexStore::new(&engine)
+            .list_unfit_here()
+            .expect("marks");
+        assert_eq!(
+            marked.iter().map(|m| m.generation).collect::<Vec<_>>(),
+            [generation]
+        );
     }
     let mut db = Database::open(dir.path()).expect("reopen db");
     // Before or after the check repairs c's entry, c is found: from the
@@ -551,6 +583,19 @@ fn a_copy_found_unfit_here_stays_unfit_across_a_restart() {
             .expect("marks")
             .is_empty(),
         "the check run here lifted the stored mark"
+    );
+    assert_eq!(status.record.integrity, Integrity::Verified);
+    assert_eq!(
+        index_named(db.engine(), "u_email")
+            .expect("index")
+            .generation,
+        generation,
+        "repaired in place, not rebuilt"
+    );
+    assert_eq!(
+        holders(&db, "u_email", "c@x"),
+        [u64::try_from(c).expect("id")],
+        "the entry is back"
     );
     assert_eq!(found(&mut db, "c@x"), vec![c]);
 }

@@ -40,6 +40,11 @@ impl Database {
     /// The check `operation`, after waiting up to `wait` for its outcome;
     /// `None` when no check has that operation. Waiting cancels nothing.
     ///
+    /// The outcome is that of the latest check asked for on this member
+    /// before the call. The status is read after it, as the catalog stands
+    /// then: where another check of the generation was admitted meanwhile, it
+    /// tells of that one.
+    ///
     /// # Errors
     ///
     /// The record could not be read.

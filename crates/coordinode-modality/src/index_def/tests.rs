@@ -167,6 +167,26 @@ fn reports_past_the_cap_still_move_the_revision() {
     );
 }
 
+/// Every check admitted for a generation has a number of its own, kept with
+/// the record, the evidence revision moving or not between them. Bug
+/// prevented: two checks in a row were told apart by nothing in the record.
+#[test]
+fn each_admitted_check_has_a_number_of_its_own() {
+    let mut record = IndexIntegrityRecord::new(IndexId::from_raw(1), GenerationId::from_raw(2));
+    record.report(&extra(7));
+    let first = record.admit_check();
+    let revision = record.evidence_revision;
+    record.check.as_mut().expect("admitted").state = CheckState::Cancelled;
+    let bytes = rmp_serde::to_vec(&record).expect("encode");
+    let mut record: IndexIntegrityRecord = rmp_serde::from_slice(&bytes).expect("decode");
+    let second = record.admit_check();
+
+    assert_eq!((first, second), (1, 2));
+    let check = record.check.expect("admitted");
+    assert_eq!((check.admission, check.state), (2, CheckState::Accepted));
+    assert_eq!(check.started_revision, revision, "no evidence between them");
+}
+
 /// The state read without the evidence refuses whatever the whole record's
 /// decode refuses: a field of the wrong type among those it does not keep
 /// (the index, the evidence or one disagreement in it, the revision, the
@@ -406,6 +426,11 @@ fn an_integrity_state_agrees_with_the_record_on_every_shape() {
     assert_eq!(
         IndexIntegrityRecord::state_from_msgpack(&utf8).expect("a UTF-8 bin is read"),
         whole.state()
+    );
+    assert_eq!(
+        whole.check.map(|check| check.admission),
+        Some(0),
+        "a check stored without its number"
     );
     let not_utf8 = with_reason(&[0xff]);
     assert!(rmp_serde::from_slice::<IndexIntegrityRecord>(&not_utf8).is_err());

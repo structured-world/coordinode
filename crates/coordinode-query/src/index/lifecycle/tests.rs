@@ -865,9 +865,7 @@ fn a_check_followed_at_once_by_another_reports_its_own_outcome() {
         {
             return false;
         }
-        record.check = Some(coordinode_modality::IndexCheck::accepted(
-            record.evidence_revision,
-        ));
+        record.admit_check();
         let mut txn = member.begin();
         store
             .put_integrity_txn(&mut txn, &record, Some(version))
@@ -884,6 +882,606 @@ fn a_check_followed_at_once_by_another_reports_its_own_outcome() {
         "{outcome:?}"
     );
     assert_eq!(env.holders(&def, "b@x"), vec![2], "repaired");
+}
+
+/// Run `act` once, right after the check of `generation` recorded its
+/// conclusion and before its executor lifts this member's mark and hands the
+/// outcome over.
+fn once_concluded(env: &TestEnv, generation: GenerationId, act: impl Fn() + Send + 'static) {
+    env.after_catalog_commit(move |engine| {
+        let concluded = LocalIndexStore::new(engine)
+            .load_integrity(generation)
+            .expect("read")
+            .and_then(|(record, _)| record.check)
+            .is_some_and(|check| check.state == coordinode_modality::CheckState::Done);
+        if concluded {
+            act();
+        }
+        concluded
+    });
+}
+
+/// Wait until no check of `def` is pending in the catalog or runs here, and
+/// return its integrity record.
+fn await_settled(
+    env: &TestEnv,
+    builds: &IndexBuildService,
+    def: &IndexDefinition,
+) -> coordinode_modality::IndexIntegrityRecord {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let status_now = || {
+        builds
+            .checks()
+            .expect("checks")
+            .into_iter()
+            .find(|status| status.generation == def.generation)
+            .expect("a record")
+    };
+    loop {
+        // The record is read again once the executor is seen gone: read
+        // before, it may miss a check admitted while that one concluded.
+        let ran = status_now().running_here;
+        let status = status_now();
+        if !ran && !status.running_here && !status.record.check_pending() {
+            return status.record;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a check admitted here is run by nobody: {:?}, suspect here: {}",
+            status.record,
+            env.registry.is_suspect(def.generation)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// This member's mark asks for a check again while the check it asked for
+/// before has recorded its conclusion and not yet lifted the mark, as an open
+/// does whose maintenance thread admitted the mark first. The copy is proved
+/// by then: no further check is admitted, the outcome of the one that
+/// repaired it stays, and the generation serves.
+#[test]
+fn a_mark_its_check_answered_for_admits_no_other_check() {
+    let (env, builds, def) = member_with_users();
+    lose_entry(&env, &def, "b@x", 2);
+    assert!(env.holders(&def, "b@x").is_empty(), "the entry is lost");
+    let again = builds.clone();
+    once_concluded(&env, def.generation, move || {
+        again.resume_checks().expect("admit once more");
+    });
+    mark_and_admit(&env, &builds, def.generation);
+
+    let outcome = builds
+        .wait_check(def.generation, Some(Duration::from_secs(30)))
+        .expect("wait");
+    assert!(
+        matches!(outcome, Some(CheckOutcome::Verified { repaired: 1, .. })),
+        "{outcome:?}"
+    );
+    let record = await_settled(&env, &builds, &def);
+    assert_eq!(record.integrity, coordinode_modality::Integrity::Verified);
+    assert_eq!(
+        record.check.map(|check| check.repaired),
+        Some(1),
+        "the check that repaired the copy is the latest one"
+    );
+    assert!(!env.registry.is_suspect(def.generation), "it serves again");
+    assert!(
+        LocalIndexStore::new(&env.engine)
+            .list_unfit_here()
+            .expect("marks")
+            .is_empty(),
+        "the mark is lifted"
+    );
+    assert_eq!(env.holders(&def, "b@x"), vec![2]);
+}
+
+/// How long a test waits for what must come.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// Wait for the check of `generation` on a thread of its own; back once it
+/// waits.
+fn waiting(
+    builds: &IndexBuildService,
+    generation: GenerationId,
+) -> std::thread::JoinHandle<Option<CheckOutcome>> {
+    let (parked, waits) = std::sync::mpsc::channel();
+    *crate::index::lifecycle::ON_OPERATION_WAIT.lock() =
+        Some(Box::new(move || parked.send(()).expect("told")));
+    let builds = builds.clone();
+    let waiter =
+        std::thread::spawn(move || builds.wait_check(generation, Some(PATIENCE)).expect("wait"));
+    waits.recv_timeout(PATIENCE).expect("it waits");
+    waiter
+}
+
+/// A check cancelled as it reads, and another requested before its executor
+/// noticed. The waiter of the first is told of the cancellation, and the
+/// second one runs after it and repairs the copy. Bug prevented: the first
+/// waiter read the record of the second check for its own.
+#[test]
+fn a_cancelled_check_followed_by_another_is_told_as_cancelled() {
+    let (env, builds, def) = member_with_users();
+    let generation = def.generation;
+    lose_entry(&env, &def, "b@x", 2);
+    env.hold_pages_after(0);
+    builds.request_check(def.id).expect("the first check");
+    env.await_held_page();
+    let first = waiting(&builds, generation);
+    assert!(builds.cancel_check(generation).expect("cancel"));
+    builds.request_check(def.id).expect("the second check");
+    let second = waiting(&builds, generation);
+    env.release_pages();
+
+    let outcome = first.join().expect("the first waiter");
+    assert_eq!(outcome, Some(CheckOutcome::Cancelled));
+    let outcome = second.join().expect("the second waiter");
+    assert!(
+        matches!(outcome, Some(CheckOutcome::Verified { repaired: 1, .. })),
+        "the second check: {outcome:?}"
+    );
+    assert_eq!(env.holders(&def, "b@x"), vec![2]);
+}
+
+/// Cancel the check of `def` and request another, with a waiter of its own.
+fn cancel_and_request_again(
+    builds: &IndexBuildService,
+    def: &IndexDefinition,
+) -> std::thread::JoinHandle<Option<CheckOutcome>> {
+    assert!(builds.cancel_check(def.generation).expect("cancel"));
+    builds.request_check(def.id).expect("the second check");
+    waiting(builds, def.generation)
+}
+
+/// The first of two checks was cancelled, and the second found and repaired
+/// the lost entry of `b@x`: their waiters are told so, each of its own.
+fn assert_cancelled_then_repaired(
+    env: &TestEnv,
+    builds: &IndexBuildService,
+    def: &IndexDefinition,
+    first: std::thread::JoinHandle<Option<CheckOutcome>>,
+    second: std::thread::JoinHandle<Option<CheckOutcome>>,
+) {
+    let first = first.join().expect("the first waiter");
+    let second = second.join().expect("the second waiter");
+    assert!(
+        first == Some(CheckOutcome::Cancelled)
+            && matches!(second, Some(CheckOutcome::Verified { repaired: 1, .. })),
+        "the first check: {first:?}, the second: {second:?}"
+    );
+    let record = await_settled(env, builds, def);
+    assert_eq!(record.integrity, coordinode_modality::Integrity::Verified);
+    assert_eq!(env.holders(def, "b@x"), vec![2], "repaired");
+}
+
+/// Leave `builds` one seat and take it: a check admitted now stays queued
+/// until the returned sender is used.
+fn occupy_the_only_seat(builds: &IndexBuildService) -> std::sync::mpsc::Sender<()> {
+    builds.set_config(IndexBuildConfig {
+        max_running: 1,
+        ..builds.config()
+    });
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (sits, sat) = std::sync::mpsc::channel();
+    builds
+        .run_local(
+            GenerationId::from_raw(10_000),
+            Box::new(move |_| {
+                sits.send(()).expect("told");
+                held.recv().expect("released");
+                Ok(0)
+            }),
+        )
+        .expect("take the only seat");
+    sat.recv_timeout(PATIENCE).expect("the seat is taken");
+    release
+}
+
+/// The latest check of `def` is admitted and no executor took it.
+fn assert_queued(env: &TestEnv, def: &IndexDefinition) {
+    let (record, _) = LocalIndexStore::new(&env.engine)
+        .load_integrity(def.generation)
+        .expect("read")
+        .expect("a record");
+    assert_eq!(
+        record.check.map(|check| check.state),
+        Some(coordinode_modality::CheckState::Accepted)
+    );
+}
+
+/// A check cancelled while it is queued, and another requested before any
+/// executor takes either. Bug prevented: both had one place in the queue, and
+/// the waiter of the first was told what the second came to.
+#[test]
+fn a_check_cancelled_in_the_queue_is_told_apart_from_the_next() {
+    let (env, builds, def) = member_with_users();
+    lose_entry(&env, &def, "b@x", 2);
+    let release = occupy_the_only_seat(&builds);
+
+    builds.request_check(def.id).expect("the first check");
+    let first = waiting(&builds, def.generation);
+    assert_queued(&env, &def);
+    let second = cancel_and_request_again(&builds, &def);
+    assert_queued(&env, &def);
+    release.send(()).expect("free the seat");
+    assert_cancelled_then_repaired(&env, &builds, &def, first, second);
+}
+
+/// Two cancellations chose the same queued check. One of them landed, and
+/// another check was requested, before the second opened its move, which then
+/// lost to the first. The second cancels nothing: the check it chose is no
+/// longer there. Bug prevented: it read the record again and cancelled the
+/// check that nobody had asked to cancel.
+#[test]
+fn a_cancellation_that_lost_to_another_leaves_the_next_check_alone() {
+    let (env, builds, def) = member_with_users();
+    lose_entry(&env, &def, "b@x", 2);
+    let release = occupy_the_only_seat(&builds);
+    builds.request_check(def.id).expect("the first check");
+    let first = waiting(&builds, def.generation);
+    assert_queued(&env, &def);
+
+    let landed = env.catalog_commits();
+    let moves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (hand, second) = std::sync::mpsc::channel();
+    env.before_moves({
+        let (builds, def, moves) = (builds.clone(), def.clone(), Arc::clone(&moves));
+        move || {
+            if moves.fetch_add(1, Ordering::AcqRel) == 0 {
+                let waiter = cancel_and_request_again(&builds, &def);
+                hand.send(waiter).expect("the test waits for it");
+            }
+            false
+        }
+    });
+    let cancelled = builds.cancel_check(def.generation).expect("cancel");
+    let opened = moves.load(Ordering::Acquire);
+    // The hook holds the service, which holds the member.
+    env.before_moves(|| true);
+    assert_eq!(
+        (cancelled, opened, env.catalog_commits() - landed),
+        (false, 1, 2),
+        "cancelled; moves it opened; commits, the other cancellation's and the request's"
+    );
+    assert_queued(&env, &def);
+
+    release.send(()).expect("free the seat");
+    let second = second.recv_timeout(PATIENCE).expect("requested");
+    assert_cancelled_then_repaired(&env, &builds, &def, first, second);
+}
+
+/// Told that what the check came to is not known here, for another check was
+/// admitted since.
+fn assert_told_unknown(outcome: Option<CheckOutcome>) {
+    assert!(
+        matches!(&outcome, Some(CheckOutcome::Failed(reason))
+            if reason.contains("another check was admitted")),
+        "{outcome:?}"
+    );
+}
+
+/// A check queued here is taken and verified by another service, which then
+/// runs a second one, all before a seat is free here. The waiter here is told
+/// that its outcome is unknown. Bug prevented: a check that verified the
+/// generation was reported cancelled, though nobody cancelled it.
+#[test]
+fn a_queued_check_finished_elsewhere_before_another_is_not_told_as_cancelled() {
+    let (env, builds, def) = member_with_users();
+    lose_entry(&env, &def, "b@x", 2);
+    let release = occupy_the_only_seat(&builds);
+    builds.request_check(def.id).expect("the first check");
+    let first = waiting(&builds, def.generation);
+    assert_queued(&env, &def);
+
+    let elsewhere = service(&env);
+    let run_there = |repairs: u64| {
+        elsewhere.request_check(def.id).expect("take it there");
+        let outcome = elsewhere
+            .wait_check(def.generation, Some(PATIENCE))
+            .expect("wait");
+        assert!(
+            matches!(outcome, Some(CheckOutcome::Verified { repaired, .. }) if repaired == repairs),
+            "{outcome:?}"
+        );
+    };
+    run_there(1);
+    lose_entry(&env, &def, "a@x", 1);
+    lose_entry(&env, &def, "b@x", 2);
+    run_there(2);
+    assert!(!first.is_finished(), "nothing here knows yet");
+
+    release.send(()).expect("free the seat");
+    assert_told_unknown(first.join().expect("the first waiter"));
+}
+
+/// The same with the check already reading its pages here, when another
+/// member took it over, verified the generation and admitted the next.
+#[test]
+fn a_running_check_finished_elsewhere_before_another_is_not_told_as_cancelled() {
+    let (env, builds, def) = member_with_users();
+    // Only a repair commits a page the check can be held at.
+    lose_entry(&env, &def, "b@x", 2);
+    env.hold_pages_after(0);
+    builds.request_check(def.id).expect("the first check");
+    env.await_held_page();
+    let first = waiting(&builds, def.generation);
+
+    write_elsewhere(&env, &def, |record| {
+        record.check.as_mut().expect("running").state = coordinode_modality::CheckState::Done;
+        record.integrity = coordinode_modality::Integrity::Verified;
+        record.admit_check();
+    });
+    env.release_pages();
+    assert_told_unknown(first.join().expect("the first waiter"));
+}
+
+/// A check whose failure the catalog did not take is shown running with the
+/// reason its executor met, and the next check of the same index, running,
+/// shows none. Bug prevented: the reason of the first was shown beside the
+/// state of the second.
+#[test]
+fn a_failure_the_catalog_did_not_take_is_shown_for_its_own_check_only() {
+    use coordinode_modality::CheckState;
+    let (env, builds, def) = member_with_users();
+    // The state the record holds, whichever executor runs it, and the failure.
+    let shown = || {
+        let mut checks = builds.checks().expect("checks").into_iter();
+        let status = checks
+            .find(|status| status.generation == def.generation)
+            .expect("a record");
+        let state = match status.record.check.expect("a check").state {
+            CheckState::Accepted => "accepted",
+            CheckState::Running { .. } => "running",
+            CheckState::Done => "done",
+            CheckState::Failed { .. } => "failed",
+            CheckState::Cancelled => "cancelled",
+        };
+        (state, status.failure)
+    };
+    let hold_a_repair = || {
+        lose_entry(&env, &def, "b@x", 2);
+        env.hold_pages_after(0);
+        builds.request_check(def.id).expect("check");
+        env.await_held_page();
+    };
+    let outcome = || {
+        builds
+            .wait_check(def.generation, Some(PATIENCE))
+            .expect("wait")
+    };
+
+    hold_a_repair();
+    env.inject(Some(Fault::CatalogRefuses));
+    env.release_pages();
+    let Some(CheckOutcome::Failed(reason)) = outcome() else {
+        panic!("the catalog took it");
+    };
+    assert!(reason.contains("the catalog takes nothing"), "{reason}");
+    assert_eq!(shown(), ("running", Some(reason)));
+
+    env.inject(None);
+    assert_eq!(builds.cancel_check(def.generation), Ok(true));
+    assert_eq!(shown(), ("cancelled", None));
+    hold_a_repair();
+    assert_eq!(shown(), ("running", None));
+    env.release_pages();
+    assert!(matches!(outcome(), Some(CheckOutcome::Verified { .. })));
+    assert_eq!(shown(), ("done", None));
+}
+
+/// Change the integrity record of `def` as another member's commit does.
+fn write_elsewhere(
+    env: &TestEnv,
+    def: &IndexDefinition,
+    change: impl FnOnce(&mut coordinode_modality::IndexIntegrityRecord),
+) {
+    let store = LocalIndexStore::new(&env.engine);
+    let stored = store.load_integrity(def.generation).expect("read");
+    let version = stored.as_ref().map(|(_, version)| *version);
+    let mut record = stored.map_or_else(
+        || coordinode_modality::IndexIntegrityRecord::new(def.id, def.generation),
+        |(record, _)| record,
+    );
+    change(&mut record);
+    let mut txn = env.begin();
+    store
+        .put_integrity_txn(&mut txn, &record, version)
+        .expect("stage");
+    commit(&mut txn).expect("another member's commit");
+}
+
+/// A check cancelled right after its executor took it in the catalog and
+/// before anything in this process knows it did, and another requested in the
+/// same window. Bug prevented: the second was joined to the first, whose
+/// cancellation its waiter was told.
+#[test]
+fn a_check_cancelled_as_it_is_taken_is_told_apart_from_the_next() {
+    let (env, builds, def) = member_with_users();
+    let generation = def.generation;
+    lose_entry(&env, &def, "b@x", 2);
+    let (hand, waiters) = std::sync::mpsc::channel();
+    let (service, checked) = (builds.clone(), def.clone());
+    env.after_catalog_commit(move |engine| {
+        let taken = LocalIndexStore::new(engine)
+            .load_integrity(generation)
+            .expect("read")
+            .and_then(|(record, _)| record.check)
+            .is_some_and(|c| matches!(c.state, coordinode_modality::CheckState::Running { .. }));
+        if taken {
+            let first = waiting(&service, generation);
+            let second = cancel_and_request_again(&service, &checked);
+            hand.send((first, second)).expect("the test waits for them");
+        }
+        taken
+    });
+    builds.request_check(def.id).expect("the first check");
+    let (first, second) = waiters.recv_timeout(PATIENCE).expect("the check is taken");
+    assert_cancelled_then_repaired(&env, &builds, &def, first, second);
+}
+
+/// A check this member may not take is left to the member that leads, and by
+/// the time its waiter here looks at the record another check is there,
+/// verified. The waiter is told its own outcome is unknown. Bug prevented: it
+/// took the verification of the other check for its own.
+#[test]
+fn a_waiter_is_not_told_the_outcome_of_a_check_run_elsewhere_later() {
+    let (env, builds, def) = member_with_users();
+    write_elsewhere(&env, &def, |record| {
+        record.admit_check();
+    });
+    env.inject(Some(Fault::NotLeader));
+    builds.resume_checks().expect("take it up");
+    let deadline = std::time::Instant::now() + PATIENCE;
+    while builds.checks().expect("checks")[0].running_here {
+        assert!(std::time::Instant::now() < deadline, "it is not left");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    write_elsewhere(&env, &def, |record| {
+        record.check.as_mut().expect("admitted").state = coordinode_modality::CheckState::Cancelled;
+        record.admit_check();
+        record.check.as_mut().expect("admitted").state = coordinode_modality::CheckState::Done;
+        record.integrity = coordinode_modality::Integrity::Verified;
+    });
+    let outcome = builds
+        .wait_check(def.generation, Some(PATIENCE))
+        .expect("wait");
+    assert_told_unknown(outcome);
+}
+
+/// Two checks of one generation back to back, the second requested once the
+/// first recorded its conclusion and before its executor handed it over. The
+/// first one is asked for twice, the second time as it runs. Each waiter is
+/// told the outcome of the check it waits for: the first one while
+/// the second check still runs, and the second only once that check ends, a
+/// wait too short for it ending without an outcome. Bug prevented: both read
+/// one place per generation, so one took the other's outcome.
+#[test]
+fn waiters_of_two_checks_in_a_row_are_each_told_their_own_outcome() {
+    let (env, builds, def) = member_with_users();
+    let generation = def.generation;
+    lose_entry(&env, &def, "b@x", 2);
+    env.hold_pages_after(0);
+    builds.request_check(def.id).expect("the first check");
+    env.await_held_page();
+    let first_run = builds.awaited_check(generation).expect("a run");
+    let first = waiting(&builds, generation);
+    // Asked for again while it runs: the same check, joined.
+    builds.request_check(def.id).expect("join the first check");
+    let joined = waiting(&builds, generation);
+
+    let (hand, second) = std::sync::mpsc::channel();
+    let (member, again) = (Arc::downgrade(&env), builds.clone());
+    let damaged = def.clone();
+    once_concluded(&env, generation, move || {
+        let member = member.upgrade().expect("the member runs the check");
+        lose_entry(&member, &damaged, "a@x", 1);
+        lose_entry(&member, &damaged, "b@x", 2);
+        member.hold_pages_after(0);
+        again.request_check(damaged.id).expect("the second check");
+        let run = again.awaited_check(damaged.generation).expect("a run");
+        let waiter = waiting(&again, damaged.generation);
+        hand.send((run, waiter)).expect("the test waits for it");
+    });
+    env.release_pages();
+
+    let (second_run, second) = second.recv_timeout(PATIENCE).expect("requested");
+    let repaired_one = |outcome: &Option<CheckOutcome>| {
+        matches!(outcome, Some(CheckOutcome::Verified { repaired: 1, .. }))
+    };
+    let outcome = first.join().expect("the first waiter");
+    assert!(repaired_one(&outcome), "the first check: {outcome:?}");
+    let early = builds
+        .wait_check(generation, Some(Duration::from_millis(50)))
+        .expect("wait");
+    assert_eq!(early, None, "the second check has not ended");
+    assert!(!second.is_finished(), "told of a check that goes on");
+
+    env.release_pages();
+    let outcome = second.join().expect("the second waiter");
+    assert!(
+        matches!(outcome, Some(CheckOutcome::Verified { repaired: 2, .. })),
+        "the second check: {outcome:?}"
+    );
+    let told = joined.join().expect("the waiter that joined");
+    assert!(repaired_one(&told), "the first check, joined: {told:?}");
+    // A waiter that wakes only now is told the same.
+    assert!(repaired_one(&first_run()), "{:?}", first_run());
+    assert_eq!(second_run(), outcome);
+    let record = await_settled(&env, &builds, &def);
+    assert_eq!(record.check.map(|check| check.repaired), Some(2));
+    assert_eq!(env.holders(&def, "a@x"), vec![1]);
+    assert_eq!(env.holders(&def, "b@x"), vec![2]);
+}
+
+/// A mark found while a requested check has begun and read nothing yet is
+/// answered by that check: no second one runs. The copy is trusted from that
+/// conclusion on only, since the pass proves nothing of what an older
+/// snapshot reads.
+#[test]
+fn a_mark_under_a_running_check_is_answered_by_it() {
+    let (env, builds, def) = member_with_users();
+    let member = Arc::downgrade(&env);
+    let marker = builds.clone();
+    let generation = def.generation;
+    env.after_catalog_commit(move |engine| {
+        let taken = LocalIndexStore::new(engine)
+            .load_integrity(generation)
+            .expect("read")
+            .and_then(|(record, _)| record.check)
+            .is_some_and(|check| {
+                matches!(check.state, coordinode_modality::CheckState::Running { .. })
+            });
+        if taken {
+            let member = member.upgrade().expect("the member runs the check");
+            mark_and_admit(&member, &marker, generation);
+        }
+        taken
+    });
+    builds.request_check(def.id).expect("check");
+
+    let record = await_settled(&env, &builds, &def);
+    assert_eq!(record.integrity, coordinode_modality::Integrity::Verified);
+    let check = record.check.expect("the check");
+    assert_eq!((check.passes, check.repaired), (1, 0), "one pass, no other");
+    let trusted_from = record.trusted_from.expect("trusted from the conclusion");
+    assert!(!env.registry.is_suspect(generation), "it serves again");
+    assert!(!env.registry.answers_at(generation, trusted_from - 1));
+    assert!(env.registry.answers_at(generation, trusted_from));
+}
+
+/// Damage found after a check recorded its conclusion and before its
+/// executor gave up its place is not covered by that check: the one its
+/// report admits runs, repairs it, and only then the generation serves.
+#[test]
+fn damage_reported_as_a_check_concludes_is_checked() {
+    let (env, builds, def) = member_with_users();
+    let member = Arc::downgrade(&env);
+    let reporter = builds.clone();
+    let damaged = def.clone();
+    once_concluded(&env, def.generation, move || {
+        let member = member.upgrade().expect("the member runs the check");
+        lose_entry(&member, &damaged, "b@x", 2);
+        let tuple = coordinode_core::index::encoding::encode_tuple(&[Value::String("b@x".into())])
+            .expect("tuple");
+        member.registry.report_mismatch(
+            &member.engine,
+            &damaged,
+            coordinode_modality::Mismatch::Missing {
+                node: 2,
+                valid_from: None,
+                tuple,
+            },
+        );
+        reporter.record_reports(member.registry.take_reports(Duration::ZERO));
+    });
+    builds.request_check(def.id).expect("check");
+
+    let record = await_settled(&env, &builds, &def);
+    assert_eq!(record.integrity, coordinode_modality::Integrity::Verified);
+    assert_eq!(record.check.map(|check| check.repaired), Some(1));
+    assert_eq!(env.holders(&def, "b@x"), vec![2], "repaired");
+    assert!(!env.registry.is_suspect(def.generation), "it serves again");
 }
 
 /// Compact the catalog as a bottommost compaction does to records it keeps
