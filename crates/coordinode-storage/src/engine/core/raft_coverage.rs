@@ -1590,8 +1590,9 @@ impl Deployment {
 
 impl StorageEngine {
     /// Capture `partition` as it stands into `target` (which must not
-    /// exist), for [`Self::open_checkpoint`]. Taken with the applies paused,
-    /// the capture is the partition at the applies' position.
+    /// exist), for [`Self::copy_partition`] to read. Taken with the applies
+    /// paused, the capture is the partition at the applies' position. It is
+    /// no checkpoint: it holds this one tree.
     ///
     /// # Errors
     ///
@@ -1626,11 +1627,34 @@ impl StorageEngine {
     /// ([`Self::capture_partition`]), opened as the tree's set: this
     /// engine's namespace, or the deployment's own.
     ///
+    /// Only that tree is in it, and it is read for its replicated rows alone:
+    /// the other trees open empty and lose nothing by it, and the member's
+    /// own records the tree took are in this store's journal, which stays
+    /// here. So the capture is proved against no journal, as a received copy
+    /// is not, and stands by the tree itself.
+    ///
     /// # Errors
     ///
-    /// The capture cannot be opened.
+    /// The capture cannot be opened, or [`StorageError::CutNotReady`] when
+    /// its tree is not there, which the open would make anew and empty, or
+    /// opened only by a repair: what that lost is not known here.
     pub(crate) fn open_capture(&self, dir: &Path, partition: Partition) -> StorageResult<Self> {
-        let capture = Deployment::open_checkpoint(dir)?;
+        let id = self.tree_id(partition);
+        let lost = || StorageError::CutNotReady {
+            reason: format!("the capture of the {id} tree does not read as it was taken"),
+        };
+        let tree_dir = dir.join(id.dir());
+        let there = crate::engine::footprint::holds_tree(&tree_dir).map_err(|e| {
+            StorageError::Io(format!("list the capture {}: {e}", tree_dir.display()))
+        })?;
+        if !there {
+            return Err(lost());
+        }
+        let config = Deployment::read_base_config(dir).disposable_on(super::default_filesystem());
+        let capture = Deployment::open_read_base(&config)?;
+        if capture.open_repairs.iter().any(|repair| repair.tree == id) {
+            return Err(lost());
+        }
         if partition.is_deployment() {
             Ok(capture.member_engine())
         } else {

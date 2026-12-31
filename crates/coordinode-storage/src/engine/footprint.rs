@@ -211,6 +211,27 @@ pub(crate) fn is_manifest(path: &Path) -> bool {
     manifest_file(path).is_some()
 }
 
+/// Whether `dir` holds a tree: an installed snapshot of its manifest, which
+/// every tree has, an empty one too. Where there is none, an open makes a new
+/// empty tree or rebuilds one from the files it finds.
+///
+/// # Errors
+///
+/// The directory is there and cannot be listed.
+pub(crate) fn holds_tree(dir: &Path) -> std::io::Result<bool> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        if let Some((_, _, ManifestFile::Snapshot)) = manifest_file(&entry?.path()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// What one generation of a tree's manifest takes.
 #[derive(Clone, Copy)]
 struct Generation {

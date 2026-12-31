@@ -665,6 +665,210 @@ impl RaftApplyFence for OpenFence {
     }
 }
 
+/// Applies paused below an entry, with its predecessor's log id.
+struct AppliedBelow(u64);
+
+impl RaftApplyFence for AppliedBelow {
+    fn with_applies_paused(
+        &self,
+        work: &mut dyn FnMut(&mut RaftApplyState, &[u8]) -> StorageResult<()>,
+    ) -> StorageResult<()> {
+        work(&mut RaftApplyState::new(self.0), b"last-applied")
+    }
+}
+
+/// A record of the Schema tree that is the member's own and no peer's.
+const OWN_RECORD: &[u8] = b"meta:own";
+
+/// A member with rows in several trees, whose Schema tree also took a record
+/// of the member's own.
+fn member_with_own_records(dir: &TempDir) -> StorageEngine {
+    use crate::engine::core::{LocalSync, LocalWrite};
+    let (engine, _) = open(dir);
+    engine
+        .put(Partition::Schema, b"schema:idx:1", b"definition")
+        .expect("put");
+    engine
+        .put(Partition::Node, b"node:00:0001", b"n")
+        .expect("put");
+    engine
+        .commit_local(
+            vec![LocalWrite::Put {
+                partition: Partition::Schema,
+                key: OWN_RECORD.to_vec(),
+                value: b"x".to_vec(),
+            }],
+            LocalSync::BeforeUse,
+        )
+        .expect("a record of the member's own");
+    engine.register_raft_fence(Arc::new(AppliedBelow(7)));
+    engine
+}
+
+/// Every partition of a member can be copied for a peer once one of its trees
+/// took records of the member's own: the copy holds that partition's rows as
+/// stored, revisions included, at the applies' position, and none of the
+/// member's own. A partition without rows is copied as one without rows.
+/// Bug prevented: the capture of the one tree was opened as a whole store, so
+/// the trees it never held were taken for ones that lost those records, and no
+/// member could give its catalog to a peer that asked.
+#[test]
+fn a_partition_of_a_member_with_own_records_is_copied() {
+    let dir = TempDir::new().expect("dir");
+    let engine = member_with_own_records(&dir);
+    let own = engine.get(Partition::Schema, OWN_RECORD).expect("get");
+    assert_eq!(own.as_deref(), Some(b"x".as_slice()), "the member has it");
+    let mut without_rows = 0;
+    for &partition in Partition::all() {
+        if partition == Partition::Raft {
+            continue;
+        }
+        let copy = engine
+            .copy_partition(partition)
+            .expect("every partition is copied");
+        without_rows += usize::from(copy.rows.is_empty());
+        assert_eq!(
+            copy.rows,
+            engine.replicated_rows(partition).expect("rows"),
+            "{}",
+            partition.name()
+        );
+        assert_eq!(
+            copy.position,
+            Some(RaftPosition {
+                next: 7,
+                payload: b"last-applied".to_vec(),
+            })
+        );
+    }
+    let schema = engine
+        .copy_partition(Partition::Schema)
+        .expect("copy the catalog");
+    assert!(
+        schema.rows.iter().any(|(key, _)| key == b"schema:idx:1"),
+        "the definition travels"
+    );
+    assert!(
+        schema.rows.iter().all(|(key, _)| key != OWN_RECORD),
+        "the member's own record stays"
+    );
+    assert!(without_rows > 0, "a partition without rows was copied");
+}
+
+/// Capture the Schema tree of `engine`, damage the capture with `damage`,
+/// given the tree's directory, and check that no engine is opened over it,
+/// while the live tree still gives its copy. Returns the refusal.
+fn refusal_of_damaged_capture(engine: &StorageEngine, damage: impl FnOnce(&Path)) -> StorageError {
+    let captures = TempDir::new().expect("dir");
+    let target = captures.path().join("schema");
+    engine
+        .capture_partition(Partition::Schema, &target)
+        .expect("capture");
+    damage(&target.join(engine.tree_id(Partition::Schema).dir()));
+
+    let refused = engine
+        .open_capture(&target, Partition::Schema)
+        .map(drop)
+        .expect_err("the capture lost rows");
+    let live = engine
+        .copy_partition(Partition::Schema)
+        .expect("the live tree is whole");
+    assert!(live.rows.iter().any(|(key, _)| key == b"schema:idx:1"));
+    refused
+}
+
+fn assert_no_whole_capture(refused: &StorageError) {
+    assert!(
+        matches!(refused, StorageError::CutNotReady { reason } if reason.contains("schema")),
+        "{refused:?}"
+    );
+}
+
+/// Replace each file of `dir` that `chosen` picks by name with what `damaged`
+/// makes of its bytes: a file of its own in place of the link, so the live
+/// tree keeps its own.
+fn replace_files(dir: &Path, chosen: impl Fn(&str) -> bool, damaged: impl Fn(&[u8]) -> Vec<u8>) {
+    let mut replaced = 0;
+    for entry in std::fs::read_dir(dir).expect("list") {
+        let path = entry.expect("entry").path();
+        let name = path.file_name().and_then(|name| name.to_str());
+        if !path.is_file() || !name.is_some_and(&chosen) {
+            continue;
+        }
+        let bytes = std::fs::read(&path).expect("read");
+        std::fs::remove_file(&path).expect("unlink");
+        std::fs::write(&path, damaged(&bytes)).expect("write the damaged file");
+        replaced += 1;
+    }
+    assert!(replaced > 0, "a file to damage in {}", dir.display());
+}
+
+/// Whether `name` is that of an installed snapshot of a manifest.
+fn is_manifest_snapshot(name: &str) -> bool {
+    name.strip_prefix('v')
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn half(bytes: &[u8]) -> Vec<u8> {
+    bytes[..bytes.len() / 2].to_vec()
+}
+
+/// A capture whose own tree opens only by a repair gives no rows: what the
+/// repair left out is known to nobody who would read them.
+#[test]
+fn a_capture_opened_by_a_repair_is_refused() {
+    let dir = TempDir::new().expect("dir");
+    let engine = member_with_own_records(&dir);
+    let refused = refusal_of_damaged_capture(&engine, |tree| {
+        // Of its whole length and holding nothing: the manifest is built anew
+        // from the tables, and those are cut short.
+        replace_files(tree, is_manifest_snapshot, |bytes| vec![0; bytes.len()]);
+        replace_files(&tree.join("tables"), |_| true, half);
+    });
+    assert_no_whole_capture(&refused);
+}
+
+/// A capture whose own tree does not open, with a repair or without, is
+/// refused with what the engine found: here a manifest cut below the shortest
+/// one there can be, which no repair is made on.
+#[test]
+fn a_capture_that_does_not_open_is_refused() {
+    let dir = TempDir::new().expect("dir");
+    let engine = member_with_own_records(&dir);
+    let refused = refusal_of_damaged_capture(&engine, |tree| {
+        replace_files(tree, is_manifest_snapshot, |bytes| bytes[..1].to_vec());
+    });
+    assert!(
+        matches!(
+            refused,
+            StorageError::Engine(lsm_tree::Error::Unrecoverable)
+        ),
+        "{refused:?}"
+    );
+}
+
+/// A capture whose own tree is gone gives no rows either: its directory
+/// removed while the set's stays, or left without a file.
+/// Bug prevented: the open made the missing tree anew, so a peer was handed an
+/// empty catalog at a valid position and replaced its own with it.
+#[test]
+fn a_capture_without_its_tree_is_refused() {
+    let dir = TempDir::new().expect("dir");
+    let (engine, _) = open(&dir);
+    engine
+        .put(Partition::Schema, b"schema:idx:1", b"definition")
+        .expect("put");
+    engine.register_raft_fence(Arc::new(AppliedBelow(7)));
+    assert_no_whole_capture(&refusal_of_damaged_capture(&engine, |tree| {
+        std::fs::remove_dir_all(tree).expect("remove the tree");
+        assert!(tree.parent().is_some_and(Path::is_dir), "the set stays");
+    }));
+    assert_no_whole_capture(&refusal_of_damaged_capture(&engine, |tree| {
+        std::fs::remove_dir_all(tree).expect("remove the tree");
+        std::fs::create_dir(tree).expect("an empty directory");
+    }));
+}
+
 /// Apply entry `index` as the state machine does: a node put at `ts`, then
 /// the closure records with the closed bound `below` it carries (0 for none).
 fn apply_put(engine: &StorageEngine, index: u64, ts: u64, value: &[u8], below: u64) {
