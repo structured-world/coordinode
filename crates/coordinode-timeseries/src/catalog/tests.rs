@@ -907,6 +907,9 @@ fn compact_all_pending_discovers_and_compacts_every_stale_bucket() {
             .unwrap();
     }
     catalog.flush_all().unwrap();
+    // Each bucket's own: one closed just short of the instant its late
+    // measurements come at is opened again for them.
+    let future = SystemTime::now() + Duration::from_secs(1);
     for i in 0..51 {
         catalog
             .write_measurement_at(
@@ -927,6 +930,7 @@ fn compact_all_pending_discovers_and_compacts_every_stale_bucket() {
             .unwrap();
     }
     catalog.flush_all().unwrap();
+    let future = SystemTime::now() + Duration::from_secs(1);
     for i in 0..10 {
         catalog
             .write_measurement_at(
