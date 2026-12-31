@@ -652,10 +652,8 @@ impl IndexBuildService {
 
     /// Bring this process's registry in line with the integrity records.
     fn refresh_integrity(&self) -> Result<(), String> {
-        let store = LocalIndexStore::new(self.shared.env.engine());
-        let states = store.integrity_states().map_err(text)?;
-        self.shared.env.registry().apply_integrity(&states);
-        Ok(())
+        let env = &self.shared.env;
+        env.registry().load_integrity(env.engine()).map_err(text)
     }
 
     /// Ask for the check of every B-tree index whose generation has not been
@@ -2177,11 +2175,7 @@ impl Shared {
         }
         if let Some(outcome) = recorded {
             let env = self.env.as_ref();
-            env.registry().apply_integrity(
-                &LocalIndexStore::new(env.engine())
-                    .integrity_states()
-                    .map_err(text)?,
-            );
+            env.registry().load_integrity(env.engine()).map_err(text)?;
             // The pass read this member's copy whole, after the revision it
             // took: that copy is proved, unless a report found it disagreeing
             // since.
@@ -2458,9 +2452,7 @@ impl Shared {
             recorded = check_outcome(record, check);
         })?;
         let env = self.env.as_ref();
-        let store = LocalIndexStore::new(env.engine());
-        env.registry()
-            .apply_integrity(&store.integrity_states().map_err(text)?);
+        env.registry().load_integrity(env.engine()).map_err(text)?;
         if !landed {
             return self.lost_check(generation, taken);
         }

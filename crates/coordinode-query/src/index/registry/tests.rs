@@ -1138,6 +1138,177 @@ fn load_all_from_storage() {
     assert_eq!(reg.get("idx2"), Some(second));
 }
 
+/// A load that read the catalog before another change of the registry landed
+/// leaves that change in force. Bug prevented: the earlier reading replaced
+/// the whole active set, so a definition whose commit became unknown was
+/// taken for one of a known commit and never asked of the leader, a dropped
+/// index came back, and one just published went missing.
+#[test]
+fn a_load_that_read_an_earlier_catalog_does_not_replace_a_later_one() {
+    use coordinode_storage::engine::partition::Partition::Schema;
+
+    type Change = fn(&StorageEngine, &IndexRegistry, &IndexDefinition);
+    let changes: [(&str, Change); 3] = [
+        ("a later load", |engine, reg, def| {
+            let forgotten = engine.forget_revision(Schema, &def.schema_key());
+            assert!(forgotten.expect("forget the commit"));
+            reg.load_all(engine).expect("the later load");
+        }),
+        ("a drop", |engine, reg, def| {
+            LocalIndexStore::new(engine)
+                .delete_definition_txn(&mut txn(engine), def)
+                .expect("drop");
+            reg.unregister(def.id);
+        }),
+        ("a publication", |engine, reg, _| {
+            let published = LocalIndexStore::new(engine)
+                .publish_definition_txn(
+                    &mut txn(engine),
+                    crate::index::IndexDescriptor::btree("idx2", "User", "name"),
+                )
+                .expect("publish");
+            reg.register_published(engine, published).expect("register");
+        }),
+    ];
+    let mut wrong = Vec::new();
+    for (case, change) in changes {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Arc::new(test_engine(dir.path()));
+        let def = LocalIndexStore::new(&engine)
+            .publish_definition_txn(
+                &mut txn(&engine),
+                crate::index::IndexDescriptor::btree("idx1", "User", "email"),
+            )
+            .expect("publish");
+        let reg = Arc::new(IndexRegistry::new());
+        reg.load_all(&engine).expect("load");
+        let held = |reg: &IndexRegistry| {
+            let named = |name| reg.get(name).is_some();
+            (named("idx1"), named("idx2"), reg.has_unknown_revision())
+        };
+        assert_eq!(held(&reg), (true, false, false), "{case}: before");
+
+        *reg.after_catalog_read.lock() = Some((
+            super::CatalogPart::Definitions,
+            Box::new({
+                let (engine, reg) = (Arc::clone(&engine), Arc::clone(&reg));
+                move || change(&engine, &reg, &def)
+            }),
+        ));
+        reg.load_all(&engine).expect("the earlier load");
+        assert!(reg.after_catalog_read.lock().is_none(), "{case}: made");
+
+        let fresh = IndexRegistry::new();
+        fresh.load_all(&engine).expect("load");
+        if held(&reg) != held(&fresh) {
+            let (kept, stored) = (held(&reg), held(&fresh));
+            wrong.push(format!("{case}: {kept:?}, the catalog holds {stored:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "idx1, idx2, unknown: {wrong:#?}");
+}
+
+/// A load that read the integrity records before a later load took a newer
+/// one leaves the newer one in force, on a member with no finding of its own.
+/// Bug prevented: the earlier reading replaced the later one, and a
+/// generation the catalog calls suspect proved lookups complete again.
+#[test]
+fn a_load_that_read_earlier_integrity_does_not_replace_a_later_one() {
+    use coordinode_modality::index_def::IndexIntegrityRecord;
+
+    let index = btree("user_email", "email", 1);
+    let (id, generation) = (index.id, index.generation);
+    let record = move |engine: &StorageEngine, (integrity, trusted_from)| {
+        let store = LocalIndexStore::new(engine);
+        let mut record = IndexIntegrityRecord::new(id, generation);
+        record.integrity = integrity;
+        record.trusted_from = trusted_from;
+        let version = store
+            .load_integrity(generation)
+            .expect("read the record")
+            .map(|(_, version)| version);
+        store
+            .put_integrity_txn(&mut txn(engine), &record, version)
+            .expect("store the record");
+    };
+    // The record the earlier load reads, the one that lands meanwhile, and
+    // whether a read at 5 and one at 20 may use the generation then.
+    let cases = [
+        (
+            "found damaged meanwhile",
+            (Integrity::Verified, None),
+            (Integrity::Suspect, None),
+            (false, false),
+        ),
+        (
+            "repaired meanwhile",
+            (Integrity::Suspect, None),
+            (Integrity::Verified, Some(10)),
+            (false, true),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, before, after, expected) in cases {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Arc::new(test_engine(dir.path()));
+        let reg = Arc::new(IndexRegistry::new());
+        record(&engine, before);
+        *reg.after_catalog_read.lock() = Some((
+            super::CatalogPart::Integrity,
+            Box::new({
+                let (engine, reg) = (Arc::clone(&engine), Arc::clone(&reg));
+                move || {
+                    record(&engine, after);
+                    reg.load_all(&engine).expect("the later load");
+                }
+            }),
+        ));
+        reg.load_all(&engine).expect("the earlier load");
+        assert!(reg.after_catalog_read.lock().is_none(), "{case}: made");
+        let answers = (
+            reg.answers_at(generation, 5),
+            reg.answers_at(generation, 20),
+        );
+        if answers != expected {
+            wrong.push(format!("{case}: {answers:?}, not {expected:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "answers at 5 and at 20: {wrong:#?}");
+}
+
+/// A load that read this member's mark of an unfit copy before a check
+/// proved the copy does not bring the mark back. Bug prevented: the copy the
+/// check had just verified was unfit again, with no mark stored that says
+/// so, and stayed out of use until another whole check.
+#[test]
+fn a_load_that_read_a_mark_does_not_bring_it_back_once_its_copy_is_verified() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = Arc::new(test_engine(dir.path()));
+    let reg = Arc::new(IndexRegistry::new());
+    let index = btree("user_email", "email", 1);
+    report(&reg, &engine, &index, 7);
+    let marked = reg.local_revision(index.generation);
+    assert!(marked > 0, "the finding marks the copy");
+
+    *reg.after_catalog_read.lock() = Some((
+        super::CatalogPart::UnfitHere,
+        Box::new({
+            let (engine, reg, index) = (Arc::clone(&engine), Arc::clone(&reg), index.clone());
+            move || {
+                let lifted = reg.verified_here(&engine, &index, marked, 0);
+                assert!(lifted.expect("lift the mark"), "nothing was found since");
+            }
+        }),
+    ));
+    reg.load_all(&engine).expect("load");
+    assert!(reg.after_catalog_read.lock().is_none(), "the check ended");
+
+    let stored = LocalIndexStore::new(&engine).list_unfit_here();
+    assert!(stored.expect("list the marks").is_empty(), "none is stored");
+    assert_eq!(reg.local_revision(index.generation), 0, "marked again");
+    assert!(reg.answers_at(index.generation, 20), "the copy is unused");
+}
+
 #[test]
 fn sparse_index_skips_null_on_create() {
     let dir = tempfile::tempdir().expect("tempdir");

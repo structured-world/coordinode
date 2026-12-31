@@ -19,6 +19,7 @@ use coordinode_storage::error::StorageError;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::definition::{GenerationId, IndexDefinition, IndexId, IndexType, Integrity, Mismatch};
+use coordinode_modality::index_def::IntegrityState;
 
 /// Registry of active indexes.
 ///
@@ -50,6 +51,26 @@ pub struct IndexRegistry {
     /// removed, so a test can make a finding at that point.
     #[cfg(test)]
     after_mark_removed: parking_lot::Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Runs once, when the named part of the catalog is read and before what
+    /// it holds is taken here, so a test can change it at that point.
+    #[cfg(test)]
+    after_catalog_read: parking_lot::Mutex<Option<CatalogReadHook>>,
+}
+
+/// What runs once the part of the catalog it names is read.
+#[cfg(test)]
+type CatalogReadHook = (CatalogPart, Box<dyn FnOnce() + Send>);
+
+/// What a load reads of the catalog in one go.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CatalogPart {
+    /// The integrity records.
+    Integrity,
+    /// This member's marks of its unfit copies.
+    UnfitHere,
+    /// The index definitions.
+    Definitions,
 }
 
 /// The suspect generations as this process knows them, and the local copies
@@ -58,6 +79,9 @@ pub struct IndexRegistry {
 struct IntegrityView {
     /// Suspect per the catalog's integrity records.
     recorded: FxHashSet<GenerationId>,
+    /// How many times the catalog's integrity records were taken here: a
+    /// reading begun before the latest of them may be older than it.
+    loads: u64,
     /// Generations whose copy on this member was found disagreeing with the
     /// records: they answer from the records here until a check verifies
     /// this copy, whatever the catalog says about another member's.
@@ -198,6 +222,9 @@ struct Catalog {
     /// stored definition, the one registered being behind it from the commit
     /// until it is registered.
     folding: Option<IndexId>,
+    /// Changes the active set took in this process: a load that read the
+    /// definitions before the latest of them reads them again.
+    changes: u64,
 }
 
 /// Marks an index whose definition a fold is committing, until dropped
@@ -225,6 +252,7 @@ fn of_unknown_revision(registered: &Registered) -> bool {
 
 impl Catalog {
     fn insert(&mut self, registered: Registered) {
+        self.changes += 1;
         let id = registered.def.id;
         if registered.def.index_type == IndexType::Labels {
             self.labels = Some(id);
@@ -243,6 +271,7 @@ impl Catalog {
     }
 
     fn remove(&mut self, id: IndexId) {
+        self.changes += 1;
         if let Some(old) = self.by_id.remove(&id) {
             // It was counted in when inserted.
             self.proposed_btree -= usize::from(proposes_btree(&old.def));
@@ -486,6 +515,8 @@ impl IndexRegistry {
             recovery_flushes: AtomicU64::new(0),
             #[cfg(test)]
             after_mark_removed: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            after_catalog_read: parking_lot::Mutex::new(None),
         }
     }
 
@@ -660,12 +691,40 @@ impl IndexRegistry {
     }
 
     /// Bring the suspect set in line with the catalog's integrity
-    /// `records`: a generation recorded suspect stays so until a check
+    /// records: a generation recorded suspect stays so until a check
     /// verifies it. A suspicion found here is about this member's copy and
     /// is left alone: a verified record proves the copy of the member that
-    /// checked.
-    pub fn apply_integrity(&self, states: &[coordinode_modality::index_def::IntegrityState]) {
-        let mut view = self.integrity.lock();
+    /// checked. What an earlier reading found never replaces what a later one
+    /// did.
+    ///
+    /// # Errors
+    ///
+    /// The records cannot be read.
+    pub fn load_integrity(&self, engine: &StorageEngine) -> Result<(), StoreError> {
+        let store = LocalIndexStore::new(engine);
+        loop {
+            // Read without the lock lookups take; one that took its records
+            // meanwhile may have read later ones, so they are read again.
+            let loads = self.integrity.lock().loads;
+            let states = store.integrity_states()?;
+            #[cfg(test)]
+            self.catalog_read(CatalogPart::Integrity);
+            let mut view = self.integrity.lock();
+            if view.loads == loads {
+                self.take_integrity(&mut view, &states);
+                return Ok(());
+            }
+        }
+    }
+
+    /// Take `states` as the catalog's integrity records.
+    #[cfg(test)]
+    fn apply_integrity(&self, states: &[IntegrityState]) {
+        self.take_integrity(&mut self.integrity.lock(), states);
+    }
+
+    fn take_integrity(&self, view: &mut IntegrityView, states: &[IntegrityState]) {
+        view.loads += 1;
         view.recorded = states
             .iter()
             .filter(|r| r.integrity == Integrity::Suspect)
@@ -676,16 +735,28 @@ impl IndexRegistry {
             .filter(|r| r.integrity == Integrity::Verified)
             .filter_map(|r| r.trusted_from.map(|ts| (r.generation, ts)))
             .collect();
-        self.refresh_any_suspect(&view);
+        self.refresh_any_suspect(view);
     }
 
-    /// Copies this member stored as found disagreeing with the records, as
-    /// an open reads them back.
-    pub fn found_unfit_here(&self, copies: &[LocalCopy]) {
-        if copies.is_empty() {
-            return;
-        }
-        let mut view = self.integrity.lock();
+    /// Read back the copies this member stored as found disagreeing with the
+    /// records.
+    fn load_unfit_here(&self, engine: &StorageEngine) -> Result<(), StoreError> {
+        let store = LocalIndexStore::new(engine);
+        let (copies, mut view) = loop {
+            // A copy verified since the marks were read has its mark gone, so
+            // they are read again after any finding or verification.
+            let revision = self.integrity.lock().last_revision;
+            let copies = store.list_unfit_here()?;
+            #[cfg(test)]
+            self.catalog_read(CatalogPart::UnfitHere);
+            if copies.is_empty() {
+                return Ok(());
+            }
+            let view = self.integrity.lock();
+            if view.last_revision == revision {
+                break (copies, view);
+            }
+        };
         let mut new = false;
         for copy in copies {
             if view.local.contains_key(&copy.generation) {
@@ -710,6 +781,7 @@ impl IndexRegistry {
             self.reported.notify_all();
         }
         self.refresh_any_suspect(&view);
+        Ok(())
     }
 
     /// A check's pass read this member's copy of `def`'s generation from its
@@ -1264,6 +1336,16 @@ impl IndexRegistry {
         self.indexes.write().remove(id);
     }
 
+    /// Run the hook a test left for `part`, now read.
+    #[cfg(test)]
+    fn catalog_read(&self, part: CatalogPart) {
+        // Taken out while it runs: it may load the catalog itself.
+        let hook = self.after_catalog_read.lock().take_if(|(p, _)| *p == part);
+        if let Some((_, hook)) = hook {
+            hook();
+        }
+    }
+
     /// Replace the active set with the definitions stored in the schema
     /// partition, and the suspect generations with the catalog's integrity
     /// records. A member that applied another member's CREATE or DROP INDEX,
@@ -1276,31 +1358,42 @@ impl IndexRegistry {
             StoreError::Storage(e) => e,
             other => StorageError::Serialization(other.to_string()),
         };
-        let states = store.integrity_states().map_err(storage)?;
-        self.apply_integrity(&states);
-        let defs = super::ops::list_index_definitions(engine)?;
+        self.load_integrity(engine).map_err(storage)?;
         // This member's own marks survive a restart. A generation that left
         // the catalog keeps its mark: a reader pinned to an older snapshot,
         // plan or cursor may still reach its entries, and nothing records
         // when the last such reader is gone.
-        self.found_unfit_here(&store.list_unfit_here().map_err(storage)?);
-        let mut loaded = Catalog::default();
-        for listed in defs {
-            // The definition and its version from one stored value: read
-            // apart, a publication landing between the two reads would bind
-            // writers of the earlier definition to the later version. One
-            // whose commit is not known binds its writers to it staying so.
-            let Some((def, version)) = store.definition_versioned(listed.id).map_err(storage)?
-            else {
-                continue;
-            };
-            loaded.insert(self.registered(def, Some(version)));
+        self.load_unfit_here(engine).map_err(storage)?;
+        loop {
+            // Read without the lock lookups take; a change that landed
+            // meanwhile may be later than what was read, so the definitions
+            // are read again.
+            let changes = self.indexes.read().changes;
+            let mut loaded = Catalog::default();
+            for listed in super::ops::list_index_definitions(engine)? {
+                // The definition and its version from one stored value: read
+                // apart, a publication landing between the two reads would
+                // bind writers of the earlier definition to the later
+                // version. One whose commit is not known binds its writers to
+                // it staying so.
+                let Some((def, version)) =
+                    store.definition_versioned(listed.id).map_err(storage)?
+                else {
+                    continue;
+                };
+                loaded.insert(self.registered(def, Some(version)));
+            }
+            #[cfg(test)]
+            self.catalog_read(CatalogPart::Definitions);
+            let mut indexes = self.indexes.write();
+            if indexes.changes == changes {
+                loaded.changes = changes + 1;
+                loaded.folding = indexes.folding;
+                self.admit_published(&indexes, loaded.by_id.values().map(|r| &*r.def));
+                *indexes = loaded;
+                return Ok(());
+            }
         }
-        let mut indexes = self.indexes.write();
-        loaded.folding = indexes.folding;
-        self.admit_published(&indexes, loaded.by_id.values().map(|r| &*r.def));
-        *indexes = loaded;
-        Ok(())
     }
 
     /// The labels of the B-tree indexes with parts kept apart: a node being
