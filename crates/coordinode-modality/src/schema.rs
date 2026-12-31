@@ -20,6 +20,7 @@
 //! valid revision number, …).
 
 use coordinode_core::budget::{MemoryCharge, QueryBudget};
+use coordinode_core::graph::intern::validate_name_len;
 use coordinode_core::schema::definition::{
     EdgeTypeSchema, ImplicationOutcomes, LabelSchema, decode_label_binding_history_commit,
     encode_constraint_name_key, encode_edge_type_current_revision_key, encode_edge_type_schema_key,
@@ -31,7 +32,7 @@ use coordinode_core::schema::label_id::{
     implied_by_prefix, label_id_key,
 };
 use coordinode_core::schema::labels::{LabelDeclarationError, implication_cycle};
-use coordinode_core::schema::names::GraphNameKind;
+use coordinode_core::schema::names::{GraphNameKind, validate_graph_names};
 use coordinode_core::txn::invariant::{Claim, ClaimPredicate, ClaimScope, ClaimSet};
 use coordinode_storage::engine::batch::WriteBatch;
 use coordinode_storage::engine::core::StorageEngine;
@@ -1617,6 +1618,9 @@ fn decode_label_name(id: LabelId, bytes: Vec<u8>) -> StoreResult<String> {
 /// unresolved, or is not what its properties resolve to, gives its writers no
 /// key shape to agree on, so every writer of the definition refuses it here.
 fn edge_type_body(schema: &EdgeTypeSchema) -> StoreResult<Vec<u8>> {
+    // A declared type is not registered before its first relationship, so its
+    // name is judged here for those too.
+    validate_graph_names(GraphNameKind::RelationshipType, &[schema.name.as_str()])?;
     schema.check_identity().map_err(StoreError::Invariant)?;
     schema.to_msgpack().map_err(|e| StoreError::Decode {
         kind: "edge type schema",
@@ -2226,6 +2230,7 @@ impl SchemaStore for LocalSchemaStore<'_> {
         name: &str,
         label: &str,
     ) -> StoreResult<()> {
+        validate_name_len(name.len())?;
         let key = encode_constraint_name_key(name);
         txn.expect_condition(Partition::Schema, &key, None)?;
         txn.put(Partition::Schema, &key, label.as_bytes())?;

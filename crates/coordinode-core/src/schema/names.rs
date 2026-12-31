@@ -10,8 +10,12 @@
 //! relationship type.
 
 use crate::budget::QueryBudget;
-use crate::graph::intern::{DictionaryError, validate_registration};
+use crate::graph::edge::edge_type_key_len;
+use crate::graph::intern::{DictionaryError, validate_name_len, validate_registration};
 use crate::schema::label_id::LabelId;
+
+#[cfg(test)]
+mod tests;
 
 /// What a graph name names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -23,18 +27,25 @@ pub enum GraphNameKind {
     RelationshipType,
 }
 
-/// Check that a registration or a declaration may carry the graph `names` at
-/// all. Asked before one is proposed and again where the log applies it.
+/// Check that a registration or a declaration may carry the graph `names` of
+/// `kind` at all. Asked before one is proposed and again where the log applies
+/// it.
 ///
 /// # Errors
 ///
 /// As [`validate_registration`], and [`DictionaryError::EmptyGraphName`].
-pub fn validate_graph_names(names: &[&str]) -> Result<(), DictionaryError> {
+pub fn validate_graph_names(kind: GraphNameKind, names: &[&str]) -> Result<(), DictionaryError> {
     validate_registration(names)?;
     if names.iter().any(|name| name.is_empty()) {
         return Err(DictionaryError::EmptyGraphName);
     }
-    Ok(())
+    match kind {
+        GraphNameKind::Label => Ok(()),
+        // Some of its bytes take two in the keys of its relationships.
+        GraphNameKind::RelationshipType => names
+            .iter()
+            .try_for_each(|name| validate_name_len(edge_type_key_len(name))),
+    }
 }
 
 /// The authority that registers the graph names a write uses for the first

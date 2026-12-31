@@ -312,6 +312,8 @@ The type label and the labels it implies cannot be removed.
 
 ### DDL Clauses
 
+The name of a label, a relationship type, a property, an index, a constraint or a trigger is at most 65407 bytes of UTF-8. In a relationship type a `:` counts for two. A longer name is refused, and nothing of the statement is applied.
+
 #### CREATE / DROP / SHOW NAMESPACE ✅
 
 A namespace is what a database is inside a PostgreSQL or MySQL server: its

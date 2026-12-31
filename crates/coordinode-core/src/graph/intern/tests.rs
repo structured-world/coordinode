@@ -241,7 +241,9 @@ fn intern_continues_above_adopted_bindings() {
 #[test]
 fn registration_limits() {
     assert!(validate_registration(&["a", "b"]).is_ok());
-    let long = "x".repeat(MAX_FIELD_NAME_BYTES + 1);
+    let longest = "x".repeat(MAX_NAME_BYTES);
+    assert!(validate_registration(&[longest.as_str()]).is_ok());
+    let long = "x".repeat(MAX_NAME_BYTES + 1);
     assert!(matches!(
         validate_registration(&[long.as_str()]),
         Err(DictionaryError::NameTooLong { .. })

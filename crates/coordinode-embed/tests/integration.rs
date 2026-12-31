@@ -53,6 +53,7 @@ mod integration {
     mod multi_label;
     mod mvcc;
     mod mvcc_snapshots;
+    mod name_length;
     mod node_cut;
     mod node_id_lookup;
     mod operation_identity;

@@ -14,6 +14,7 @@
 //! it hands raw bytes back and forth so the query layer keeps the value codec
 //! (`rmp_serde`) and its diagnostic error messages (the raw-bytes pattern).
 
+use coordinode_core::graph::intern::validate_name_len;
 use coordinode_core::schema::triggers::{
     encode_trigger_index_key, encode_trigger_key, encode_trigger_pending_key, trigger_scan_prefix,
 };
@@ -89,6 +90,7 @@ impl TriggerStore for LocalTriggerStore {
     }
 
     fn put_definition(&self, txn: &mut Transaction, name: &str, bytes: &[u8]) -> StoreResult<()> {
+        validate_name_len(name.len())?;
         txn.put(Partition::Schema, &encode_trigger_key(name), bytes)?;
         Ok(())
     }

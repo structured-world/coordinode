@@ -533,7 +533,7 @@ impl FieldDictionary {
         // leaves none of the others registered.
         for batch in missing.chunks(MAX_REGISTRATION_BATCH) {
             let batch: Vec<&str> = batch.iter().map(String::as_str).collect();
-            validate_graph_names(&batch)?;
+            validate_graph_names(kind, &batch)?;
         }
         // One registration at a time: the names one waited for are known by
         // the time it runs, and are not proposed again.

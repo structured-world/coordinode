@@ -13,6 +13,7 @@
 //! are added when that lands; the catalog typing here exists so the DDL path
 //! conforms to the storage layering today.
 
+use coordinode_core::graph::intern::validate_name_len;
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::transaction::Transaction;
@@ -101,6 +102,7 @@ impl EncryptedIndexStore for LocalEncryptedIndexStore<'_> {
         txn: &mut Transaction,
         def: &EncryptedIndexDefinition,
     ) -> StoreResult<()> {
+        validate_name_len(def.name.len())?;
         let value = rmp_serde::to_vec(def).map_err(|e| {
             StoreError::Invariant(format!("encrypted index definition serialize: {e}"))
         })?;

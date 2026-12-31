@@ -953,7 +953,7 @@ fn edge_type_name_effects(
     names: &[String],
 ) -> StorageResult<Vec<Mutation>> {
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    if let Err(e) = validate_graph_names(&refs) {
+    if let Err(e) = validate_graph_names(GraphNameKind::RelationshipType, &refs) {
         tracing::warn!(error = %e, "relationship type registration refused");
         return Ok(Vec::new());
     }
@@ -1029,7 +1029,7 @@ pub fn label_binding_effects(
     commit_ts: u64,
 ) -> StorageResult<Vec<Mutation>> {
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    if let Err(e) = validate_graph_names(&refs) {
+    if let Err(e) = validate_graph_names(GraphNameKind::Label, &refs) {
         tracing::warn!(error = %e, "label binding refused");
         return Ok(Vec::new());
     }

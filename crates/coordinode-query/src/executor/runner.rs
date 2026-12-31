@@ -26311,7 +26311,8 @@ fn execute_create_trigger(
     c: &crate::plan::TriggerDef,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
-    use coordinode_core::schema::triggers::TriggerSchema;
+    use coordinode_core::schema::names::{GraphNameKind, validate_graph_names};
+    use coordinode_core::schema::triggers::{TriggerSchema, TriggerTargetSchema};
     use coordinode_modality::{LocalTriggerStore, TriggerStore as _};
 
     ctx.sync_txn_state();
@@ -26324,6 +26325,12 @@ fn execute_create_trigger(
 
     validate_trigger_body_source(&c.name, &c.body_source)?;
 
+    // Nothing may use the label or the type yet, so nothing has judged it.
+    let (kind, target) = match &c.target {
+        TriggerTargetSchema::Label { name } => (GraphNameKind::Label, name),
+        TriggerTargetSchema::EdgeType { name } => (GraphNameKind::RelationshipType, name),
+    };
+    validate_graph_names(kind, &[target.as_str()])?;
     let target_segment = c.target.index_key_segment();
     let events_schema = c.events;
 

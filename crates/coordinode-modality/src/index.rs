@@ -30,6 +30,7 @@
 //! its identities and binds its name in the publishing transaction, so a
 //! failed or refused publication takes nothing, and no number is reused.
 
+use coordinode_core::graph::intern::validate_name_len;
 use coordinode_core::graph::node::NodeId;
 use coordinode_core::graph::types::Value;
 use coordinode_core::index::derive::{
@@ -2305,6 +2306,7 @@ impl IndexStore for LocalIndexStore<'_> {
         descriptor: IndexDescriptor,
     ) -> StoreResult<IndexDefinition> {
         if let Some(name) = &descriptor.name {
+            validate_name_len(name.len())?;
             let key = IndexDefinition::name_key_of(name);
             if txn.get(Partition::Schema, &key)?.is_some() {
                 return Err(StoreError::IndexNameTaken(name.clone()));

@@ -116,6 +116,13 @@ impl From<coordinode_core::index::derive::FanOut> for StoreError {
     }
 }
 
+// A refused name keeps the storage layer's variant, whoever refuses it.
+impl From<coordinode_core::graph::intern::DictionaryError> for StoreError {
+    fn from(e: coordinode_core::graph::intern::DictionaryError) -> Self {
+        Self::Storage(e.into())
+    }
+}
+
 impl From<lsm_tree::Error> for StoreError {
     fn from(e: lsm_tree::Error) -> Self {
         StoreError::Storage(StorageError::from(e))

@@ -26,8 +26,27 @@ pub const FIELD_NAME_KEY_PREFIX: &[u8] = b"ids:field:n:";
 /// Schema key prefix of the id → name record of a binding.
 pub const FIELD_ID_KEY_PREFIX: &[u8] = b"ids:field:i:";
 
-/// Longest field name, in bytes, a binding accepts.
-pub const MAX_FIELD_NAME_BYTES: usize = u16::MAX as usize;
+/// Longest name, in bytes, of anything the catalog names: a property, a
+/// label, a relationship type, an index, a constraint, a trigger. The store
+/// keeps a key's length in two bytes, and a record is found by a key that
+/// holds the name and at most 128 bytes beside it.
+pub const MAX_NAME_BYTES: usize = u16::MAX as usize - 128;
+
+/// Check that a name may be `len` bytes long in the keys it is part of. Asked
+/// where the name is given: the store cannot refuse a longer key by then.
+///
+/// # Errors
+///
+/// [`DictionaryError::NameTooLong`].
+pub fn validate_name_len(len: usize) -> Result<(), DictionaryError> {
+    if len > MAX_NAME_BYTES {
+        return Err(DictionaryError::NameTooLong {
+            len,
+            max: MAX_NAME_BYTES,
+        });
+    }
+    Ok(())
+}
 
 /// Most names one registration carries.
 pub const MAX_REGISTRATION_BATCH: usize = 4096;
@@ -111,8 +130,8 @@ pub enum DictionaryError {
         /// Its hard limit.
         hard_limit_bytes: u64,
     },
-    /// A name longer than [`MAX_FIELD_NAME_BYTES`].
-    #[error("field name of {len} bytes is longer than the {max}-byte limit")]
+    /// A name longer than [`MAX_NAME_BYTES`].
+    #[error("a name of {len} bytes is longer than the {max}-byte limit")]
     NameTooLong {
         /// Its length in bytes.
         len: usize,
@@ -189,13 +208,7 @@ pub fn validate_registration(names: &[&str]) -> Result<(), DictionaryError> {
             max: MAX_REGISTRATION_BATCH,
         });
     }
-    match names.iter().find(|n| n.len() > MAX_FIELD_NAME_BYTES) {
-        Some(n) => Err(DictionaryError::NameTooLong {
-            len: n.len(),
-            max: MAX_FIELD_NAME_BYTES,
-        }),
-        None => Ok(()),
-    }
+    names.iter().try_for_each(|n| validate_name_len(n.len()))
 }
 
 /// Bindings published together and never changed afterwards.
@@ -473,7 +486,7 @@ impl FieldInterner {
         for (name, id) in pairs {
             let name_len = u16::try_from(name.len()).map_err(|_| DictionaryError::NameTooLong {
                 len: name.len(),
-                max: MAX_FIELD_NAME_BYTES,
+                max: MAX_NAME_BYTES,
             })?;
             buf.extend_from_slice(&id.to_le_bytes());
             buf.extend_from_slice(&name_len.to_le_bytes());

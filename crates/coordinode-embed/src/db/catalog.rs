@@ -651,7 +651,8 @@ pub(super) fn check_property_nesting(
 /// [`EdgeTypeSchema::resolve_identity`] before handing the schema over; one
 /// whose properties changed since, so that they resolve otherwise, is refused.
 pub(super) fn resolve_edge_identity(schema: &mut EdgeTypeSchema) -> Result<(), DatabaseError> {
-    coordinode_core::schema::names::validate_graph_names(&[&schema.name])
+    use coordinode_core::schema::names::{GraphNameKind, validate_graph_names};
+    validate_graph_names(GraphNameKind::RelationshipType, &[&schema.name])
         .map_err(|e| refused(e.to_string()))?;
     check_property_nesting(&schema.name, &schema.properties)?;
     if let Some(p) = schema.properties.values().find(|p| !p.unordered.is_empty()) {
