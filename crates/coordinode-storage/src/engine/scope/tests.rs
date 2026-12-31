@@ -68,6 +68,39 @@ fn tree_names_round_trip_and_refuse_others() {
     }
 }
 
+/// A table is one component of a path whatever its name holds, gets its name
+/// back from it, and shares it with no other. Bug prevented: the id was the
+/// directory's name as it was, so one with a separator was another directory.
+#[test]
+fn a_tables_file_name_is_one_component_and_gives_the_table_back() {
+    let ids = [
+        ("trades@7", "trades@7"),
+        ("имя@7", "имя@7"),
+        ("a/b@7", "a%2Fb@7"),
+        ("../../out@7", "%2E%2E%2F%2E%2E%2Fout@7"),
+        ("..", "%2E%2E"),
+        ("a\\b:c*?\"<>|", "a%5Cb%3Ac%2A%3F%22%3C%3E%7C"),
+        ("a%2Fb@7", "a%252Fb@7"),
+        ("nul.txt\0\n ", "nul%2Etxt%00%0A%20"),
+    ];
+    for (id, name) in ids {
+        assert_eq!(table_file_name(id), name, "{id:?}");
+        assert_eq!(table_of_file_name(name).as_deref(), Some(id), "{name}");
+        let path = PathBuf::from(name);
+        let parts: Vec<_> = path.components().collect();
+        assert!(
+            matches!(parts[..], [std::path::Component::Normal(_)]),
+            "{name}: {parts:?}"
+        );
+    }
+    // Names no table is given: a raw one, and other spellings of one.
+    for name in [
+        "", ".", "..", "a/b", "a.b", "a%2fb", "a%41", "a%", "a%2", "a%zz", "a%+5", "a%é", "a%E9",
+    ] {
+        assert_eq!(table_of_file_name(name), None, "{name:?}");
+    }
+}
+
 /// A namespace directory name gives its id back; any other name gives none,
 /// so a stray directory is never taken for a namespace.
 #[test]

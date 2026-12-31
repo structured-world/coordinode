@@ -141,6 +141,7 @@ pub fn columnar_batch_rows(batch: &ColumnBatch) -> StorageResult<Vec<(Vec<u8>, V
 }
 
 pub(crate) use crate::engine::scope::TABLES_DIR;
+use crate::engine::scope::{table_file_name, table_of_file_name};
 
 /// A registry of per-table columnar trees, keyed by table id.
 ///
@@ -434,21 +435,28 @@ impl ColumnarTableRegistry {
             if !entry.is_dir {
                 continue;
             }
-            let (tree, repair) = registry.open_tree(&entry.file_name)?;
+            let Some(id) = table_of_file_name(&entry.file_name) else {
+                tracing::warn!(
+                    dir = %primary.join(&entry.file_name).display(),
+                    "a directory no table is kept in is left alone"
+                );
+                continue;
+            };
+            let (tree, repair) = registry.open_tree(&id)?;
             if let Some(report) = repair {
                 tracing::warn!(
-                    table = %entry.file_name,
+                    table = %id,
                     recovered = report.recovered,
                     salvaged = report.salvaged,
                     scope = ?report.wal_replay_scope(),
                     "columnar table tree structurally repaired at open"
                 );
                 repairs.push(TableRepair {
-                    table: entry.file_name.clone(),
+                    table: id.clone(),
                     report,
                 });
             }
-            trees.put(&entry.file_name, TableEntry::new(tree, 0));
+            trees.put(&id, TableEntry::new(tree, 0));
         }
         *registry.lock() = trees;
         Ok((registry, repairs))
@@ -993,8 +1001,9 @@ impl ColumnarTableRegistry {
             closing.wait();
             self.settings.metrics.remove(table_id);
         }
+        let dir = table_file_name(table_id);
         for root in &self.settings.roots {
-            match self.fs.remove_dir_all(&root.join(table_id)) {
+            match self.fs.remove_dir_all(&root.join(&dir)) {
                 Ok(()) => {}
                 // A table that was never written there has no directory.
                 Err(e) if e.kind() == lsm_tree::io::ErrorKind::NotFound => {}

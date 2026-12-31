@@ -639,7 +639,8 @@ impl<'a> JournalReplay<'a> {
                 let copied = checkpoint.as_ref().is_some_and(|checkpoint| {
                     let tables = checkpoint.join(Scope::Namespace(namespace).dir());
                     let tables = tables.join(crate::engine::scope::TABLES_DIR);
-                    tables.join(&tree).is_dir()
+                    let dir = crate::engine::scope::table_file_name(&tree);
+                    tables.join(dir).is_dir()
                 });
                 let mut undeclared = undeclared.iter();
                 let undeclared = undeclared.any(|(of, id)| *of == namespace && id == name);

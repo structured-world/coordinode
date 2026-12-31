@@ -73,6 +73,7 @@ mod integration {
     mod schema_publication;
     mod shared_engine;
     mod state_cut;
+    mod table_names;
     mod temporal_history_layout;
     mod temporal_node_reads;
     mod temporal_strict_schema;

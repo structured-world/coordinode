@@ -314,6 +314,8 @@ The type label and the labels it implies cannot be removed.
 
 The name of a label, a relationship type, a property, an index, a constraint or a trigger is at most 65407 bytes of UTF-8. In a relationship type a `:` counts for two. A longer name is refused, and nothing of the statement is applied.
 
+A `STORAGE COLUMNAR` table keeps its files in a directory of its own, so its name is at most 200 bytes, where an ASCII character other than a letter, a digit, `_`, `-` or `@` counts for three.
+
 #### CREATE / DROP / SHOW NAMESPACE ✅
 
 A namespace is what a database is inside a PostgreSQL or MySQL server: its

@@ -59,7 +59,7 @@ use crate::error::{StorageError, StorageResult};
 const MAGIC: [u8; 4] = *b"CNST";
 /// The stream's shape after its magic; a receiver refuses any other.
 const VERSION: u8 = 1;
-use crate::engine::scope::TABLES_DIR;
+use crate::engine::scope::{TABLES_DIR, table_file_name, table_of_file_name};
 /// The name prefix of a `STORAGE COLUMNAR` table's tree within its
 /// namespace.
 const TABLE_PREFIX: &str = "tables/";
@@ -117,7 +117,8 @@ impl TreeName {
         match self {
             Self::Partition(tree) => tree.name(),
             Self::Table(ns, id) => {
-                format!("{NAMESPACES_DIR}/{}/{TABLE_PREFIX}{id}", ns.dir_name())
+                let table = table_file_name(id);
+                format!("{NAMESPACES_DIR}/{}/{TABLE_PREFIX}{table}", ns.dir_name())
             }
         }
     }
@@ -125,8 +126,9 @@ impl TreeName {
     /// The tree a received name stands for: a partition or a table named
     /// with its set, so a stream naming bare partitions or tables, made
     /// before trees had sets, is refused before anything is written. The
-    /// node-local consensus log never travels. A table id must be one path
-    /// component: the stream decides where its files land.
+    /// node-local consensus log never travels. A table is named as its
+    /// directory is, one path component: the stream decides where its files
+    /// land.
     fn decode(name: &str) -> StorageResult<Self> {
         let table = name
             .strip_prefix(NAMESPACES_DIR)
@@ -134,14 +136,10 @@ impl TreeName {
             .and_then(|rest| rest.split_once('/'))
             .and_then(|(ns, rest)| Some((NamespaceId::from_dir_name(ns)?, rest)))
             .and_then(|(ns, rest)| Some((ns, rest.strip_prefix(TABLE_PREFIX)?)));
-        if let Some((ns, id)) = table {
-            let valid =
-                !id.is_empty() && id != "." && id != ".." && !id.contains(['/', '\\', '\0']);
-            return if valid {
-                Ok(Self::Table(ns, id.to_owned()))
-            } else {
-                Err(malformed(format!("table name {name:?}")))
-            };
+        if let Some((ns, table)) = table {
+            return table_of_file_name(table)
+                .map(|id| Self::Table(ns, id))
+                .ok_or_else(|| malformed(format!("table name {name:?}")));
         }
         TreeId::parse(name)
             .filter(|tree| tree.part != Partition::Raft)
@@ -156,7 +154,7 @@ impl TreeName {
             Self::Table(ns, id) => root
                 .join(Scope::Namespace(*ns).dir())
                 .join(TABLES_DIR)
-                .join(id),
+                .join(table_file_name(id)),
         }
     }
 }

@@ -30,12 +30,14 @@
 use std::collections::BTreeMap;
 use std::sync::Weak;
 
+use coordinode_core::graph::intern::DictionaryError;
 use coordinode_core::schema::label_id::LabelId;
 use coordinode_core::txn::proposal::Mutation;
 
 use crate::columnar::{ColumnarTableRegistry, Declared, tree_id};
 use crate::engine::claims::evaluate::{current_binding, label_body};
 use crate::engine::core::{StorageEngine, WritePressure};
+use crate::engine::scope::{MAX_TABLE_FILE_NAME, table_file_name};
 use crate::engine::transaction::WriteBuffer;
 use crate::engine::tree_set::TreeSetHold;
 use crate::error::{StorageError, StorageResult};
@@ -397,12 +399,26 @@ impl TableTrees {
 
     /// Create the tree of `table`, the transaction's own until it commits.
     /// `staged` holds the transaction's declaration of it.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::FieldDictionary`] for a name no file can be named by,
+    /// before anything of the table is made or declared to a group.
     pub(crate) fn create(
         &mut self,
         engine: &StorageEngine,
         table: &str,
         staged: &WriteBuffer,
     ) -> StorageResult<()> {
+        let len = table_file_name(table).len();
+        if len > MAX_TABLE_FILE_NAME {
+            return Err(StorageError::FieldDictionary(
+                DictionaryError::NameTooLong {
+                    len,
+                    max: MAX_TABLE_FILE_NAME,
+                },
+            ));
+        }
         self.hold(engine);
         self.registry = engine.table_registry()?;
         let label = current_binding(engine, table, staged)?

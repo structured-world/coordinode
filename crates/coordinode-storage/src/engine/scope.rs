@@ -23,6 +23,55 @@ pub const NAMESPACES_DIR: &str = "ns";
 /// a store's directories mean the same to every build.
 pub const TABLES_DIR: &str = "tables";
 
+/// The most bytes a table's name takes in a file name, as
+/// [`table_file_name`] writes it: a file name is at most 255 bytes, and this
+/// leaves room for what stands beside it, the identity of the table's label
+/// and the prefix of a rebuild intent.
+#[cfg(feature = "columnar")]
+pub(crate) const MAX_TABLE_FILE_NAME: usize = 200;
+
+/// Whether a file name holds `byte` of a table's id as it is. Any other is
+/// a separator, a special name or a reserved character on some filesystem.
+const fn is_plain(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'@') || !byte.is_ascii()
+}
+
+/// The table tree `id` as one component of a path, whatever its name holds:
+/// its directory within [`TABLES_DIR`], and its part of any other file name.
+/// A byte no file name may hold is written `%XX`.
+#[must_use]
+pub fn table_file_name(id: &str) -> String {
+    use core::fmt::Write as _;
+    let mut out = String::with_capacity(id.len());
+    for c in id.chars() {
+        match u8::try_from(c) {
+            Ok(byte) if byte.is_ascii() && !is_plain(byte) => {
+                // Writing to a `String` cannot fail.
+                let _ = write!(out, "%{byte:02X}");
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// The table tree whose [`table_file_name`] is `name`, or `None` for a name
+/// it gives to no tree.
+#[must_use]
+pub fn table_of_file_name(name: &str) -> Option<String> {
+    let mut id = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(at) = rest.find('%') {
+        id.push_str(&rest[..at]);
+        let byte = u8::from_str_radix(rest.get(at + 1..at + 3)?, 16).ok()?;
+        id.push(char::from(byte));
+        rest = &rest[at + 3..];
+    }
+    id.push_str(rest);
+    // One name for one tree: any other spelling is nobody's.
+    (!id.is_empty() && table_file_name(&id) == name).then_some(id)
+}
+
 pub use coordinode_core::namespace::NamespaceId;
 
 /// The set of trees a tree belongs to.

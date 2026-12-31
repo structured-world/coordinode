@@ -1600,8 +1600,11 @@ impl StorageConfig {
     /// `ns`, built as a partition's: a table holds node rows kept apart, so
     /// it takes the node partition's compression and per-level `routing`
     /// (its levels land on the endpoints the node partition's do, under the
-    /// namespace's `tables/<table_id>`), with the engine's sync mode,
+    /// namespace's tables, in one named [`table_file_name`] of the id), with
+    /// the engine's sync mode,
     /// filesystem and page ECC.
+    ///
+    /// [`table_file_name`]: crate::engine::scope::table_file_name
     #[cfg(feature = "columnar")]
     pub(crate) fn to_table_tree_config(
         &self,
@@ -1613,7 +1616,7 @@ impl StorageConfig {
         let dir = crate::engine::scope::Scope::Namespace(ns)
             .dir()
             .join(crate::columnar::TABLES_DIR)
-            .join(table_id);
+            .join(crate::engine::scope::table_file_name(table_id));
         self.base_tree_config(Partition::Node, &dir, seqno, routing)
             .prefix_extractor(Arc::new(ColonSeparatedPrefix))
     }

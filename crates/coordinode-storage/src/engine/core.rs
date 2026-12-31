@@ -15752,6 +15752,7 @@ impl RebuildTarget<'_> {
         match self {
             Self::Tree(id) => id.name().replace('/', "."),
             Self::Table(namespace, table) => {
+                let table = crate::engine::scope::table_file_name(table);
                 format!("{TABLE_INTENT_PREFIX}{}.{table}", namespace.dir_name())
             }
         }
@@ -15907,9 +15908,12 @@ fn read_rebuild_intents(data_dir: &Path) -> StorageResult<RebuildIntents> {
         if let Some(rest) = name.strip_prefix(TABLE_INTENT_PREFIX) {
             let (namespace, table) = rest
                 .split_once('.')
-                .and_then(|(dir, table)| Some((NamespaceId::from_dir_name(dir)?, table)))
+                .and_then(|(dir, table)| {
+                    let table = crate::engine::scope::table_of_file_name(table)?;
+                    Some((NamespaceId::from_dir_name(dir)?, table))
+                })
                 .ok_or_else(unknown)?;
-            pending.tables.push((namespace, table.to_string()));
+            pending.tables.push((namespace, table));
             continue;
         }
         let id = TreeId::parse(&name.replace('.', "/")).ok_or_else(unknown)?;
