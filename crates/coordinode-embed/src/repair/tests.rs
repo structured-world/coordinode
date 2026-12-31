@@ -1758,8 +1758,10 @@ fn a_checkpoint_never_takes_a_table_half_rebuilt() {
 #[test]
 fn a_rebuilt_table_keeps_refusing_a_transaction_older_than_it() {
     use crate::Database;
+    use crate::db::id_lease::NODE_LEASE_SIZE;
     use coordinode_core::schema::label_id::LabelId;
     use coordinode_core::txn::timestamp::Timestamp;
+    use coordinode_storage::engine::metadata::node_lease_ceiling;
     use coordinode_storage::engine::transaction::Transaction;
     use coordinode_storage::error::StorageError;
 
@@ -1781,6 +1783,15 @@ fn a_rebuilt_table_keeps_refusing_a_transaction_older_than_it() {
     run("CREATE (:Trade {id: 7, qty: 70})").expect("row of the new table");
 
     let engine = db.engine();
+    // That row drew the first range of identifiers, and the next one is
+    // granted in the background, once: here, so that the grant does not land
+    // between the read of the journal and the repair below.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let granted = || node_lease_ceiling(engine).expect("read the granted ranges");
+    while granted() < 2 * NODE_LEASE_SIZE {
+        assert!(std::time::Instant::now() < deadline, "no second range");
+        std::thread::yield_now();
+    }
     let root = checkpoint_root(dir.path());
     let checkpoint = create_checkpoint(engine, &root).expect("checkpoint");
     let from = engine.checkpoint_replay_floor(&checkpoint).expect("floor");

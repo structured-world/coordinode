@@ -6892,7 +6892,7 @@ mod fields;
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod find_or_create_tests;
-mod id_lease;
+pub(crate) mod id_lease;
 mod index_builds;
 mod index_maintenance;
 mod interactive;
