@@ -1096,11 +1096,12 @@ fn oldest_segment(proc: &CoordinodeProcess, log: &str) -> Option<u64> {
 }
 
 /// A server killed with SIGKILL at random moments of a running load, with no
-/// checkpoint and its log cleaned up all the time, loses no acknowledged
-/// write and applies none twice. Clients write without a pause and learn of
-/// the kill by losing their connection; nothing is flushed, stopped or waited
-/// for first. The server starts over the same directory and ordinary clients
-/// read it back, again and again.
+/// checkpoint, loses no acknowledged write and applies none twice. Clients
+/// write without a pause and learn of the kill by losing their connection;
+/// nothing is flushed, stopped or waited for first. The server starts over the
+/// same directory and ordinary clients read it back, again and again. It cleans
+/// up the beginning of its log on its own, whatever the kills, and at least one
+/// kill follows that.
 ///
 /// `COORDINODE_KILL_FUZZ_SEED` replays a reported run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1133,6 +1134,9 @@ async fn kill_under_load(seed: u64) {
     /// rest of the campaign's limit.
     const LAST_ROUND_STARTS: Duration = Duration::from_secs(60);
     const CLIENTS: usize = 4;
+    /// Statements each client writes before the first round: together above
+    /// the thousand entries the log keeps whatever a snapshot holds.
+    const WRITTEN_AHEAD: i64 = 300;
 
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
 
@@ -1156,7 +1160,31 @@ async fn kill_under_load(seed: u64) {
     }
     let began_at = oldest_log_index(&proc).expect("a log segment");
 
-    let (mut kills, mut acknowledged, mut cleaned) = (0u32, 0usize, false);
+    // More entries than the log keeps behind a snapshot, written as any other
+    // and checked with them after every kill.
+    let mut seeding = Vec::new();
+    for stream in &streams {
+        let mut client = proc.cypher_client().await;
+        let mut stream = stream.clone();
+        seeding.push(tokio::spawn(async move {
+            while stream.next < WRITTEN_AHEAD {
+                write_loaded(&mut client, &stream.name, stream.next)
+                    .await
+                    .unwrap_or_else(|e| panic!("write {} ahead: {e}", stream.next));
+                stream.kept.insert(stream.next);
+                stream.next += 1;
+            }
+            stream
+        }));
+    }
+    for (stream, seeded) in streams.iter_mut().zip(seeding) {
+        *stream = seeded.await.expect("the writes ahead of the kills");
+    }
+
+    // Where the log began after each kill.
+    let mut begins = Vec::new();
+    let mut kills = 0u32;
+    let mut acknowledged: usize = streams.iter().map(|stream| stream.kept.len()).sum();
     while started.elapsed() < LAST_ROUND_STARTS {
         let killed = Arc::new(AtomicBool::new(false));
         let writing = Arc::new(tokio::sync::Semaphore::new(0));
@@ -1192,11 +1220,14 @@ async fn kill_under_load(seed: u64) {
             .unwrap_or_else(|_| panic!("seed {seed}, kill {kills}: no write acknowledged"))
             .expect("the semaphore stays open")
             .forget();
-        let delay = Duration::from_millis(rng.random_range(0..1_500));
+        // Each start begins the wait for a snapshot anew, so one round is long
+        // enough for the server to come to it; what it does by then does not
+        // move the kill.
+        let millis = if kills == 0 { 2_000..6_000 } else { 0..1_500 };
+        let delay = Duration::from_millis(rng.random_range(millis));
         tokio::time::sleep(delay).await;
 
         let context = format!("seed {seed}, kill {kills}, {delay:?} into the load");
-        cleaned |= oldest_log_index(&proc).is_some_and(|oldest| oldest > began_at);
         killed.store(true, Ordering::Release);
         proc = proc.restart_unclean().await;
         kills += 1;
@@ -1217,10 +1248,11 @@ async fn kill_under_load(seed: u64) {
             !proc.data_dir().join("checkpoints").exists(),
             "{context}: a checkpoint was taken"
         );
+        begins.push(oldest_log_index(&proc).expect("a log segment"));
     }
     eprintln!(
         "kill under load: seed {seed}, {kills} kills, {acknowledged} acknowledged writes, all \
-         kept once, {:?}",
+         kept once, {:?}; the log began at {began_at}, after each kill at {begins:?}",
         started.elapsed()
     );
     // Each kill fell after its round's first acknowledged write; the second
@@ -1229,7 +1261,14 @@ async fn kill_under_load(seed: u64) {
         kills >= 2,
         "seed {seed}: {kills} kills under load, two are the least"
     );
-    assert!(cleaned, "seed {seed}: the log was never cleaned up");
+    // Seen cleaned up before the last kill: at least that kill, and the start
+    // after it, met a store whose tables alone hold the log's beginning.
+    let before_the_last = &begins[..begins.len() - 1];
+    assert!(
+        before_the_last.iter().any(|begin| *begin > began_at),
+        "seed {seed}: no kill followed a clean-up of the log, which began at {began_at} and \
+         after each kill at {begins:?}; the server's lines above tell its snapshots and purges"
+    );
     proc.stop().await;
 }
 

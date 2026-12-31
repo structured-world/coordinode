@@ -125,10 +125,18 @@ impl CoordinodeProcess {
         let path = config.as_ref().map(|f| f.path().to_path_buf());
         let mut proc =
             Self::spawn_on_free_port(data_dir, starts, |port, ops_port, rest_port, data| {
-                (
-                    standalone_launch(port, ops_port, rest_port, data, path.as_deref()),
-                    None,
-                )
+                let mut launch =
+                    standalone_launch(port, ops_port, rest_port, data, path.as_deref());
+                // A campaign of kills that fails tells when the server took
+                // snapshots and purged its log.
+                if starts == Starts::Once && std::env::var_os("RUST_LOG").is_none() {
+                    launch.set_env(
+                        "RUST_LOG",
+                        "error,coordinode_raft::cluster=debug,coordinode_raft::snapshot=info,\
+                         coordinode_raft::storage::log_purge=debug",
+                    );
+                }
+                (launch, None)
             })
             .await;
         proc.config = config;
