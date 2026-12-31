@@ -1014,6 +1014,11 @@ fn a_physical_backup_opens_as_a_database_of_its_own() {
         Durability, EndpointConfig, Media, StorageConfig, Tier,
     };
     const LIMIT: u64 = 8 << 20;
+    /// Bytes a pad writes as hex digits, which the store's codecs find little
+    /// to compress in beyond the digits.
+    const PAD: u64 = 16 << 10;
+    /// Ends a fill the limit never refuses: far more than it takes.
+    const MOST: u64 = 1024;
     let dir = tempfile::tempdir().unwrap();
     let endpoint = EndpointConfig::new(
         "data",
@@ -1037,11 +1042,10 @@ fn a_physical_backup_opens_as_a_database_of_its_own() {
          (:U {email: 'b@x', bio: 'gardening', emb: [0.0, 1.0]})",
     )
     .unwrap();
-    // Incompressible, so the stored bytes grow with the payload.
     let pad = |seed: u64| {
         let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-        let mut out = String::with_capacity(32 << 10);
-        while out.len() < 32 << 10 {
+        let mut out = String::new();
+        for _ in 0..PAD / 8 {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
@@ -1049,18 +1053,29 @@ fn a_physical_backup_opens_as_a_database_of_its_own() {
         }
         out
     };
-    let mut full = false;
-    for i in 0..1024 {
-        match db.execute_cypher(&format!("CREATE (:Pad {{i: {i}, pad: '{}'}})", pad(i))) {
-            Ok(_) => {}
-            Err(DatabaseError::CapacityExhausted { .. }) => {
-                full = true;
-                break;
+    // Write pads from number `from` on until the limit refuses one; returns
+    // the number refused.
+    let fill = |db: &mut Database, from: u64| {
+        for i in from..=MOST {
+            match db.execute_cypher(&format!("CREATE (:Pad {{i: {i}, pad: '{}'}})", pad(i))) {
+                Ok(_) => {}
+                Err(DatabaseError::CapacityExhausted {
+                    endpoint_id,
+                    hard_limit_bytes,
+                    ..
+                }) => {
+                    assert_eq!((endpoint_id.as_str(), hard_limit_bytes), ("data", LIMIT));
+                    return i;
+                }
+                Err(other) => panic!("unexpected refusal: {other:?}"),
             }
-            Err(other) => panic!("unexpected refusal: {other:?}"),
         }
-    }
-    assert!(full, "the limit refused a write");
+        panic!(
+            "{MOST} pads taken under a limit of {LIMIT}: {:#?}",
+            files_under(dir.path())
+        );
+    };
+    let full_at = fill(&mut db, 0);
 
     let pads = |db: &mut Database| {
         db.execute_cypher("MATCH (p:Pad) RETURN count(p) AS n")
@@ -1077,20 +1092,11 @@ fn a_physical_backup_opens_as_a_database_of_its_own() {
             files_under(dir.path())
         );
     }
-    // What the backup released (flushed memtables, retired journal) may take
-    // a few more writes before the limit refuses again.
-    let mut refused = false;
-    for i in 1024..1088 {
-        match db.execute_cypher(&format!("CREATE (:Pad {{i: {i}, pad: '{}'}})", pad(i))) {
-            Ok(_) => {}
-            Err(DatabaseError::CapacityExhausted { .. }) => {
-                refused = true;
-                break;
-            }
-            Err(other) => panic!("unexpected refusal: {other:?}"),
-        }
-    }
-    assert!(refused, "the backup did not lift the original's limit");
+    // The store's own work may go on giving room back after the refusal (a
+    // compaction into a denser level, a flush that then releases the
+    // journal): how many more pads that takes is a matter of time, that the
+    // limit refuses again is not.
+    fill(&mut db, full_at);
     drop(db);
 
     let mut restored = Database::open(&target).unwrap();
