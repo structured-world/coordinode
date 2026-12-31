@@ -377,9 +377,11 @@ fn deployment_bytes(deployment: &str) -> Vec<u8> {
 }
 
 /// What members of this build name `deployment` by in the calls they make to
-/// each other: the layout of the catalog they apply, then the deployment.
+/// each other, written as they write it: the layout of the log entries they
+/// apply, then the deployment.
 fn as_members_name(deployment: &str) -> Vec<u8> {
-    [b"IMP1".as_slice(), &deployment_bytes(deployment)].concat()
+    let deployment = deployment.parse().expect("a deployment");
+    coordinode_raft::cluster::layout_and_deployment(deployment).to_vec()
 }
 
 /// `body` as a call between members, with `named` where the deployment goes.

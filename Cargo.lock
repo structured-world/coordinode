@@ -888,6 +888,7 @@ name = "coordinode-integration"
 version = "0.21.1"
 dependencies = [
  "coordinode-client",
+ "coordinode-raft",
  "coordinode-test-fixtures",
  "coordinode-wire",
  "prost",
