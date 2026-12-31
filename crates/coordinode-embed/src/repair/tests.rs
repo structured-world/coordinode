@@ -45,9 +45,8 @@ fn table_dir(root: &Path, id: &str) -> std::path::PathBuf {
 /// has replaced, since the directory was listed.
 fn holds_bytes(entry: &std::fs::DirEntry) -> bool {
     match entry.metadata() {
-        Ok(meta) => meta.len() > 0,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => panic!("metadata of {}: {e}", entry.path().display()),
+        meta => meta.expect("a file's metadata").len() > 0,
     }
 }
 
