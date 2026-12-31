@@ -2080,6 +2080,19 @@ enum Cut {
     Unmarked,
 }
 
+/// The key and record of node `i`, whose label is of its number: a node an
+/// open reads, told from every other by either.
+fn node_row(i: u32) -> (Vec<u8>, Vec<u8>) {
+    use coordinode_core::graph::node::{NodeId, NodeRecord, encode_node_key};
+
+    let label = LabelId::new(i).expect("numbered from one");
+    let record = NodeRecord::with_labels(vec![label]);
+    (
+        encode_node_key(1, NodeId::from_raw(u64::from(i))),
+        record.to_msgpack().expect("encode"),
+    )
+}
+
 fn nodes_come_back_past(cut: Cut) {
     use coordinode_storage::engine::oplog_journal::OplogJournalConfig;
 
@@ -2092,7 +2105,10 @@ fn nodes_come_back_past(cut: Cut) {
         max_segment_entries: 1,
         ..OplogJournalConfig::default()
     };
-    let key = |i: u64| format!("node:0:{i:04}");
+    let put_node = |engine: &StorageEngine, i: u32| {
+        let (key, record) = node_row(i);
+        put(engine, u64::from(i), PartitionId::Node, &key, &record);
+    };
     let later = aside.path().join("later");
     {
         let oracle = Arc::new(TimestampOracle::new());
@@ -2100,12 +2116,12 @@ fn nodes_come_back_past(cut: Cut) {
         let engine = StorageEngine::open_embedded_with_journal(&config, oracle, journal)
             .expect("open_embedded_with_journal");
         for i in 1..=4 {
-            put(&engine, i, PartitionId::Node, key(i).as_bytes(), b"row");
+            put_node(&engine, i);
         }
         engine.persist().expect("persist");
         let base = create_checkpoint(&engine, &root).expect("checkpoint");
         for i in 5..=8 {
-            put(&engine, i, PartitionId::Node, key(i).as_bytes(), b"row");
+            put_node(&engine, i);
         }
         engine.persist().expect("persist");
         // Only the checkpoint holds the first rows from here on.
@@ -2141,12 +2157,14 @@ fn nodes_come_back_past(cut: Cut) {
         let db = crate::Database::open(dir.path())
             .unwrap_or_else(|e| unreachable!("open {nth}: refused: {e}"));
         for i in 1..=8 {
-            let row = db.engine().get(Partition::Node, key(i).as_bytes());
+            let (key, record) = node_row(i);
             assert_eq!(
-                row.expect("get").as_deref(),
-                Some(b"row".as_slice()),
-                "open {nth}: {}",
-                key(i)
+                db.engine()
+                    .get(Partition::Node, &key)
+                    .expect("get")
+                    .as_deref(),
+                Some(record.as_slice()),
+                "open {nth}: node {i}"
             );
         }
     }
@@ -2679,10 +2697,11 @@ fn database_open_finishes_an_interrupted_rebuild() {
     );
     let data_dir = engine.data_dir().to_path_buf();
     let root = checkpoint_root(&data_dir);
-    put(&engine, 1, PartitionId::Node, b"node:0:0001", b"base");
+    let (base, tail) = (node_row(1), node_row(2));
+    put(&engine, 1, PartitionId::Node, &base.0, &base.1);
     engine.persist().expect("persist");
     let ckpt = create_checkpoint(&engine, &root).expect("checkpoint");
-    put(&engine, 2, PartitionId::Node, b"node:0:0002", b"tail");
+    put(&engine, 2, PartitionId::Node, &tail.0, &tail.1);
     engine.persist().expect("persist");
     let since = engine.oplog_read_since(0).expect("read").expect("journal");
 
@@ -2695,16 +2714,13 @@ fn database_open_finishes_an_interrupted_rebuild() {
     rig.cut(engine);
 
     let db = crate::Database::open(&data_dir).expect("open repairs");
-    for (key, value) in [
-        (&b"node:0:0001"[..], &b"base"[..]),
-        (b"node:0:0002", b"tail"),
-    ] {
+    for (key, record) in [&base, &tail] {
         assert_eq!(
             db.engine()
                 .get(Partition::Node, key)
                 .expect("get")
                 .as_deref(),
-            Some(value)
+            Some(record.as_slice())
         );
     }
     let pending = db.engine().pending_rebuilds().expect("intents");

@@ -1373,8 +1373,9 @@ fn a_node_id_lease_refused_by_the_limit_is_capacity_exhausted() {
         StorageEngine::open_with_oracle(&storage_config, std::sync::Arc::clone(&oracle))
             .expect("open engine"),
     );
-    // Filled before any node exists, so no lease was granted yet.
-    saturate(&engine, Partition::Node, "node:0:");
+    // Filled before any node exists, so no lease was granted yet, and under
+    // keys of no node: the open reads every node record.
+    saturate(&engine, Partition::Node, "pad:0:");
     let pipeline: std::sync::Arc<dyn coordinode_core::txn::proposal::ProposalPipeline> =
         std::sync::Arc::new(
             coordinode_storage::engine::local_pipeline::OwnedLocalProposalPipeline::new(&engine),

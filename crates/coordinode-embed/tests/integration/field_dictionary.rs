@@ -464,19 +464,18 @@ fn a_missing_field_dictionary_with_stored_properties_refuses_to_open() {
 /// one that never had a property.
 #[test]
 fn an_undecodable_node_record_without_a_dictionary_refuses_to_open() {
-    use coordinode_core::graph::node::{NodeId, encode_node_key, encode_temporal_node_key};
-    use coordinode_core::graph::node_history::{
-        BlockBuilder, BlockLimits, NODE_COPY_TAG, block_key, block_key_prefix, time_record_key,
-    };
+    use coordinode_core::graph::node_history::{BlockBuilder, BlockLimits, NODE_COPY_TAG};
     use coordinode_storage::error::StorageError;
 
-    let id = NodeId::from_raw(900);
-    let node = encode_node_key(1, id);
-    let version = encode_temporal_node_key(1, id, 0);
+    let StoredKeys {
+        node,
+        version,
+        block,
+        timed,
+    } = stored_keys();
     let bare = NodeRecord::with_labels(Vec::new()).to_msgpack().unwrap();
-    let block = block_key(1, id, 0, 1);
-    let timed = time_record_key(1, 0, id, 1);
-    let stray = block_key_prefix(1, id);
+    // Without the part and the generation a block's key ends with.
+    let stray = block[..block.len() - 10].to_vec();
     let no_states = BlockBuilder::new(BlockLimits::DEFAULT).encode().unwrap();
     let mut another = BlockBuilder::new(BlockLimits::DEFAULT);
     another.push_removed(5, None).unwrap();
@@ -555,6 +554,89 @@ fn an_undecodable_node_record_without_a_dictionary_refuses_to_open() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The keys a store holds one node under, as it wrote them itself.
+struct StoredKeys {
+    /// Its own record.
+    node: Vec<u8>,
+    /// Its version, where it is temporal.
+    version: Vec<u8>,
+    /// The block of that version's history.
+    block: Vec<u8>,
+    /// The record of the version ordered by time.
+    timed: Vec<u8>,
+}
+
+/// Write a node, and a version of it in the layouts that keep blocks and time
+/// records, and read back the keys.
+fn stored_keys() -> StoredKeys {
+    use coordinode_core::graph::node::NodeId;
+    use coordinode_core::graph::node_history::{BLOCK_PREFIX, HistoryLayout, TIME_RECORD_PREFIX};
+    use coordinode_modality::{LocalNodeStore, NodeStore as _, VersionState};
+
+    let written_in = |layout: HistoryLayout| {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, oracle) = open_embedded(dir.path());
+        let (id, record) = (NodeId::from_raw(900), NodeRecord::with_labels(Vec::new()));
+        commit(&engine, &oracle, &|txn| {
+            let state = VersionState::new(&record, Default::default());
+            LocalNodeStore.put(txn, 1, id, &record).unwrap();
+            LocalNodeStore
+                .put_temporal(txn, 1, id, 0, state, layout)
+                .unwrap();
+        });
+        move |part, prefix: &[u8]| {
+            // Held with the store it is the directory of.
+            let _dir = &dir;
+            let mut rows = engine.prefix_scan(part, prefix).unwrap();
+            let (key, _) = rows.next().unwrap().into_inner().unwrap();
+            assert!(rows.next().is_none(), "one row under {prefix:?}");
+            key.to_vec()
+        }
+    };
+    let by_node = written_in(HistoryLayout::Entity);
+    let by_time = written_in(HistoryLayout::Time);
+    StoredKeys {
+        node: by_node(Partition::Node, b"node:"),
+        version: by_node(Partition::NodeHistory, b"node:"),
+        block: by_node(Partition::NodeHistory, BLOCK_PREFIX),
+        timed: by_time(Partition::NodeHistory, TIME_RECORD_PREFIX),
+    }
+}
+
+/// An embedded store at `dir` with the clock its commits take.
+fn open_embedded(dir: &std::path::Path) -> (Arc<StorageEngine>, Arc<TimestampOracle>) {
+    let oracle = Arc::new(TimestampOracle::new());
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir,
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let engine = StorageEngine::open_embedded(&config, Arc::clone(&oracle)).unwrap();
+    (Arc::new(engine), oracle)
+}
+
+/// Commit what `stage` puts into a transaction.
+fn commit(
+    engine: &StorageEngine,
+    oracle: &TimestampOracle,
+    stage: &dyn Fn(&mut coordinode_storage::engine::transaction::Transaction<'_>),
+) {
+    use coordinode_core::txn::write_concern::WriteConcern;
+    use coordinode_storage::engine::transaction::{CommitContext, Transaction};
+
+    let mut txn = Transaction::begin(engine, Some(oracle), oracle.next());
+    stage(&mut txn);
+    let wc = WriteConcern::majority();
+    txn.commit(&CommitContext {
+        write_concern: &wc,
+        pipeline: None,
+        id_gen: None,
+    })
+    .unwrap();
+}
+
 /// A copy of a temporal node's state without properties.
 fn bare_copy() -> Vec<u8> {
     coordinode_core::graph::node_history::NodeCopy {
@@ -573,29 +655,25 @@ fn bare_copy() -> Vec<u8> {
 /// from still needs one.
 #[test]
 fn a_copy_of_a_temporal_node_neither_refuses_the_open_nor_hides_its_version() {
-    use coordinode_core::graph::node::{NodeId, encode_node_key, encode_temporal_node_key};
     use coordinode_storage::error::StorageError;
 
+    let keys = stored_keys();
     for with_property in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         {
             let mut db = Database::open(dir.path()).unwrap();
             db.execute_cypher("CREATE (:Bare)").unwrap();
-            let id = NodeId::from_raw(900);
             let mut version = NodeRecord::with_labels(Vec::new());
             if with_property {
                 version.props.insert(41, Value::Int(1));
             }
+            let version = version.to_msgpack().unwrap();
             let engine = db.engine();
             engine
-                .put(
-                    Partition::NodeHistory,
-                    &encode_temporal_node_key(1, id, 0),
-                    &version.to_msgpack().unwrap(),
-                )
+                .put(Partition::NodeHistory, &keys.version, &version)
                 .unwrap();
             engine
-                .put(Partition::Node, &encode_node_key(1, id), &bare_copy())
+                .put(Partition::Node, &keys.node, &bare_copy())
                 .unwrap();
             db.persist().unwrap();
         }
@@ -677,19 +755,9 @@ fn leave_only_history(
     with_field: bool,
 ) -> Option<u32> {
     use coordinode_core::graph::node::NodeId;
-    use coordinode_core::txn::write_concern::WriteConcern;
     use coordinode_modality::{LocalNodeStore, NodeStore as _, VersionState};
-    use coordinode_storage::engine::transaction::{CommitContext, Transaction};
 
-    let oracle = Arc::new(TimestampOracle::new());
-    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
-        "default",
-        dir,
-        Media::Hdd,
-        Durability::Durable,
-        Tier::Warm,
-    )]);
-    let engine = Arc::new(StorageEngine::open_embedded(&config, oracle.clone()).unwrap());
+    let (engine, oracle) = open_embedded(dir);
     let pipeline: Arc<dyn ProposalPipeline> = Arc::new(OwnedLocalProposalPipeline::new(&engine));
     let mut db = Database::from_engine(dir, Arc::clone(&engine), oracle.clone(), pipeline).unwrap();
     db.execute_cypher("CREATE (:Bare)").unwrap();
@@ -705,24 +773,13 @@ fn leave_only_history(
     });
 
     let node = NodeId::from_raw(900);
-    let commit = |stage: &dyn Fn(&mut Transaction<'_>)| {
-        let mut txn = Transaction::begin(&engine, Some(&oracle), oracle.next());
-        stage(&mut txn);
-        let wc = WriteConcern::majority();
-        txn.commit(&CommitContext {
-            write_concern: &wc,
-            pipeline: None,
-            id_gen: None,
-        })
-        .unwrap();
-    };
-    commit(&|txn| {
+    commit(&engine, &oracle, &|txn| {
         let state = VersionState::new(&version, Default::default());
         LocalNodeStore
             .put_temporal(txn, 1, node, 0, state, layout)
             .unwrap();
     });
-    commit(&|txn| {
+    commit(&engine, &oracle, &|txn| {
         LocalNodeStore
             .delete_temporal(txn, 1, node, 0, layout)
             .unwrap();
