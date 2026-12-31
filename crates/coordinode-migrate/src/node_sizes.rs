@@ -6,8 +6,21 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::Context as _;
-use coordinode_core::graph::node::NodeRecord;
+use coordinode_core::graph::node::{NodeRecord, decode_node_key};
+use coordinode_core::graph::node_history::is_node_copy;
 use coordinode_storage::engine::partition::Partition;
+
+/// What the node partition of a store holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeSizes {
+    /// The nodes' own records per primary label, the largest labels first.
+    pub labels: Vec<(String, LabelSizes)>,
+    /// Copies kept there of temporal nodes' states, whose own records are in
+    /// the history.
+    pub copies: u64,
+    /// Bytes of those copies as stored.
+    pub copy_bytes: u64,
+}
 
 /// Totals of one label's current records.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -26,13 +39,14 @@ pub struct LabelSizes {
 /// Per property: records holding it and the bytes of its values.
 type PropertyTotals = HashMap<String, (u64, u64)>;
 
-/// The current node records of the store at `dir`, per primary label, the
-/// largest labels first.
+/// What the node partition of the store at `dir` holds. The history of
+/// temporal nodes is not read.
 ///
 /// # Errors
 ///
-/// The store cannot be opened, or a record cannot be read or decoded.
-pub fn node_sizes(dir: &Path) -> anyhow::Result<Vec<(String, LabelSizes)>> {
+/// The store cannot be opened, or a row cannot be read or is no record of a
+/// node, which names it.
+pub fn node_sizes(dir: &Path) -> anyhow::Result<NodeSizes> {
     let engine = crate::open_store(dir)?;
     // Records store label identities; they are reported by name.
     let names: HashMap<_, String> = coordinode_modality::LocalSchemaStore::new(&engine)
@@ -41,12 +55,24 @@ pub fn node_sizes(dir: &Path) -> anyhow::Result<Vec<(String, LabelSizes)>> {
         .into_iter()
         .collect();
     let mut labels: HashMap<String, (LabelSizes, PropertyTotals)> = HashMap::new();
+    let (mut copies, mut copy_bytes) = (0, 0);
     for row in engine
         .prefix_scan(Partition::Node, b"node:")
         .context("scan the node records")?
     {
-        let (_, value) = row.into_inner().context("read a node record")?;
-        let record = NodeRecord::from_msgpack(&value).context("decode a node record")?;
+        let (key, value) = row.into_inner().context("read a node record")?;
+        anyhow::ensure!(
+            decode_node_key(&key).is_some(),
+            "the key {} of the node partition names no node",
+            key.escape_ascii()
+        );
+        if is_node_copy(&value) {
+            copies += 1;
+            copy_bytes += value.len() as u64;
+            continue;
+        }
+        let record = NodeRecord::from_msgpack(&value)
+            .with_context(|| format!("decode the node record {}", key.escape_ascii()))?;
         // A record without labels counts under no name; an id without an
         // identity record under its number.
         let label = match record.primary_label() {
@@ -84,5 +110,9 @@ pub fn node_sizes(dir: &Path) -> anyhow::Result<Vec<(String, LabelSizes)>> {
         })
         .collect();
     out.sort_by_key(|(_, sizes)| core::cmp::Reverse(sizes.bytes));
-    Ok(out)
+    Ok(NodeSizes {
+        labels: out,
+        copies,
+        copy_bytes,
+    })
 }

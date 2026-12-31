@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: coordinode-migrate --data <dir> [--apply | --check | --journal-stats]\n\n\
+const USAGE: &str = "usage: coordinode-migrate --data <dir> [--apply | --check | --journal-stats | --node-sizes]\n\n\
     Reports every store in the data directory this build's open refuses\n\
     before it writes (restore claims, engine format, tree placement, temporal\n\
     layout), changing nothing, and what an earlier build wrote in a shape\n\
@@ -18,6 +18,9 @@ const USAGE: &str = "usage: coordinode-migrate --data <dir> [--apply | --check |
     --check decodes every catalog record of the store and its checkpoints and\n\
     lists the ones this build cannot read, migrated or not. --journal-stats\n\
     totals what the store's journal holds, by kind of write and key prefix.\n\
+    --node-sizes totals the nodes' own records by label and property, and\n\
+    apart from them the copies kept of temporal nodes; it stops at a record\n\
+    it cannot decode and names it.\n\
     Stop the server first.";
 
 enum Mode {
@@ -162,8 +165,9 @@ fn journal_stats(data: &Path) -> anyhow::Result<bool> {
 fn node_sizes(data: &Path) -> anyhow::Result<bool> {
     let kib = |b: u64| b as f64 / 1024.0;
     let mut total = 0;
+    let held = coordinode_migrate::node_sizes::node_sizes(data)?;
     println!("label: records, KiB, largest KiB; properties: records, KiB");
-    for (label, sizes) in coordinode_migrate::node_sizes::node_sizes(data)? {
+    for (label, sizes) in held.labels {
         total += sizes.bytes;
         println!(
             "  {label}: {}, {:.1}, {:.1}",
@@ -176,6 +180,11 @@ fn node_sizes(data: &Path) -> anyhow::Result<bool> {
         }
     }
     println!("current node records: {:.1} KiB", kib(total));
+    println!(
+        "copies of temporal nodes: {}, {:.1} KiB",
+        held.copies,
+        kib(held.copy_bytes)
+    );
     Ok(true)
 }
 
