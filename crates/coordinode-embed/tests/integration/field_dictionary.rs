@@ -12,6 +12,8 @@
 
 use std::sync::Arc;
 
+use coordinode_core::graph::intern::DictionaryError;
+use coordinode_core::graph::node::NodeRecord;
 use coordinode_core::graph::types::{Value, VectorMetric};
 use coordinode_core::txn::proposal::{
     Mutation, ProposalError, ProposalOutcome, ProposalPipeline, RaftProposal,
@@ -454,6 +456,324 @@ fn a_missing_field_dictionary_with_stored_properties_refuses_to_open() {
         opened.is_err(),
         "a lost dictionary opened as if the database were new"
     );
+}
+
+/// With no dictionary, a row that is no node record of its partition refuses
+/// the open, by its key, on both attempts: whether it held properties cannot
+/// be told. Bug prevented: the row was passed over, and the store served as
+/// one that never had a property.
+#[test]
+fn an_undecodable_node_record_without_a_dictionary_refuses_to_open() {
+    use coordinode_core::graph::node::{NodeId, encode_node_key, encode_temporal_node_key};
+    use coordinode_core::graph::node_history::{
+        BlockBuilder, BlockLimits, NODE_COPY_TAG, block_key, block_key_prefix, time_record_key,
+    };
+    use coordinode_storage::error::StorageError;
+
+    let id = NodeId::from_raw(900);
+    let node = encode_node_key(1, id);
+    let version = encode_temporal_node_key(1, id, 0);
+    let bare = NodeRecord::with_labels(Vec::new()).to_msgpack().unwrap();
+    let block = block_key(1, id, 0, 1);
+    let timed = time_record_key(1, 0, id, 1);
+    let stray = block_key_prefix(1, id);
+    let no_states = BlockBuilder::new(BlockLimits::DEFAULT).encode().unwrap();
+    let mut another = BlockBuilder::new(BlockLimits::DEFAULT);
+    another.push_removed(5, None).unwrap();
+    let mut wrong = Vec::new();
+    for (case, part, key, value) in [
+        ("a record", Partition::Node, &node, vec![0xFF, 0x01]),
+        (
+            "a copy's damaged header",
+            Partition::Node,
+            &node,
+            vec![NODE_COPY_TAG, 1, 0b100],
+        ),
+        ("a version", Partition::NodeHistory, &version, vec![0xFF, 1]),
+        (
+            "a copy among the versions",
+            Partition::NodeHistory,
+            &version,
+            bare_copy(),
+        ),
+        (
+            "a node's key in the history",
+            Partition::NodeHistory,
+            &node,
+            bare,
+        ),
+        (
+            "a history block",
+            Partition::NodeHistory,
+            &block,
+            vec![0xFF, 1],
+        ),
+        (
+            "a time record",
+            Partition::NodeHistory,
+            &timed,
+            vec![0xFF, 1],
+        ),
+        (
+            "a time record of no state",
+            Partition::NodeHistory,
+            &timed,
+            no_states.clone(),
+        ),
+        (
+            "a time record of another version",
+            Partition::NodeHistory,
+            &timed,
+            another.encode().unwrap(),
+        ),
+        (
+            "a block under no node's key",
+            Partition::NodeHistory,
+            &stray,
+            no_states,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut db = Database::open(dir.path()).unwrap();
+            db.execute_cypher("CREATE (:Bare)").unwrap();
+            assert!(dictionary_keys(&db).is_empty(), "{case}: a dictionary");
+            db.engine().put(part, key, &value).unwrap();
+            db.persist().unwrap();
+        }
+        let named = key.escape_ascii().to_string();
+        for nth in 0..2 {
+            match Database::open(dir.path()) {
+                Ok(_) => wrong.push(format!("{case}, open {nth}: served")),
+                Err(error) => match error.storage_cause() {
+                    Some(StorageError::Serialization(told)) if told.contains(&named) => {}
+                    _ => wrong.push(format!("{case}, open {nth}: {error}")),
+                },
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A copy of a temporal node's state without properties.
+fn bare_copy() -> Vec<u8> {
+    coordinode_core::graph::node_history::NodeCopy {
+        from: None,
+        until: None,
+        base: 0,
+        revision: 1,
+        record: NodeRecord::with_labels(Vec::new()).to_msgpack().unwrap(),
+    }
+    .encode()
+}
+
+/// The other direction: a copy of a temporal node beside the nodes' own
+/// records is no damage. Where no version has a property either the store
+/// opens without a dictionary; a property of the version the copy was read
+/// from still needs one.
+#[test]
+fn a_copy_of_a_temporal_node_neither_refuses_the_open_nor_hides_its_version() {
+    use coordinode_core::graph::node::{NodeId, encode_node_key, encode_temporal_node_key};
+    use coordinode_storage::error::StorageError;
+
+    for with_property in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut db = Database::open(dir.path()).unwrap();
+            db.execute_cypher("CREATE (:Bare)").unwrap();
+            let id = NodeId::from_raw(900);
+            let mut version = NodeRecord::with_labels(Vec::new());
+            if with_property {
+                version.props.insert(41, Value::Int(1));
+            }
+            let engine = db.engine();
+            engine
+                .put(
+                    Partition::NodeHistory,
+                    &encode_temporal_node_key(1, id, 0),
+                    &version.to_msgpack().unwrap(),
+                )
+                .unwrap();
+            engine
+                .put(Partition::Node, &encode_node_key(1, id), &bare_copy())
+                .unwrap();
+            db.persist().unwrap();
+        }
+        match (with_property, Database::open(dir.path())) {
+            (false, Ok(mut db)) => {
+                let rows = db.execute_cypher("MATCH (n:Bare) RETURN n").unwrap();
+                assert_eq!(rows.len(), 1);
+            }
+            (false, Err(error)) => panic!("refused: {error}"),
+            (true, Ok(_)) => panic!("the version's property has no name"),
+            (true, Err(error)) => {
+                let unbound = matches!(
+                    error.storage_cause(),
+                    Some(StorageError::FieldDictionary(DictionaryError::Unbound(41)))
+                );
+                assert!(unbound, "{error}");
+            }
+        }
+    }
+}
+
+/// A field id left only in the retained history of a removed version still
+/// needs its binding, in every history layout: with the dictionary lost, an
+/// open that serves the store has the binding back, and any other open is
+/// refused for that very id, both times. The version is removed through the
+/// node store: a DELETE statement leaves a tombstone with fields of its own.
+/// History whose states hold no field needs no binding. Bug
+/// prevented: the store served as one that never had a property, free to
+/// give the id kept in its history to another name.
+#[test]
+fn a_field_only_retained_history_holds_needs_its_binding() {
+    use coordinode_core::graph::node_history::HistoryLayout;
+    use coordinode_storage::error::StorageError;
+
+    let mut wrong = Vec::new();
+    for layout in [
+        HistoryLayout::Entity,
+        HistoryLayout::Time,
+        HistoryLayout::Both,
+    ] {
+        for with_field in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let bound = leave_only_history(dir.path(), layout, with_field);
+            for nth in 0..2 {
+                let case = format!("{layout:?}, a field: {with_field}, open {nth}");
+                match (bound, Database::open(dir.path())) {
+                    (Some(id), Ok(db)) => {
+                        let found = db.interner().unwrap().lookup("colour");
+                        if found != Some(id) {
+                            wrong.push(format!("{case}: served with {found:?} for {id}"));
+                        }
+                    }
+                    (Some(id), Err(error)) => match error.storage_cause() {
+                        Some(StorageError::FieldDictionary(DictionaryError::Unbound(told)))
+                            if *told == id => {}
+                        _ => wrong.push(format!("{case}: refused, not for {id}: {error}")),
+                    },
+                    (None, Ok(mut db)) => {
+                        let rows = db.execute_cypher("MATCH (n:Bare) RETURN n").unwrap();
+                        if rows.len() != 1 {
+                            wrong.push(format!("{case}: {rows:?}"));
+                        }
+                    }
+                    (None, Err(error)) => wrong.push(format!("{case}: refused: {error}")),
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Leave in a store at `dir` one node without properties and the history in
+/// `layout` of another, whose only version was written and then removed: with
+/// `with_field` that version held `colour`, whose id is returned and whose
+/// binding is lost, on both sides.
+fn leave_only_history(
+    dir: &std::path::Path,
+    layout: coordinode_core::graph::node_history::HistoryLayout,
+    with_field: bool,
+) -> Option<u32> {
+    use coordinode_core::graph::node::NodeId;
+    use coordinode_core::txn::write_concern::WriteConcern;
+    use coordinode_modality::{LocalNodeStore, NodeStore as _, VersionState};
+    use coordinode_storage::engine::transaction::{CommitContext, Transaction};
+
+    let oracle = Arc::new(TimestampOracle::new());
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir,
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let engine = Arc::new(StorageEngine::open_embedded(&config, oracle.clone()).unwrap());
+    let pipeline: Arc<dyn ProposalPipeline> = Arc::new(OwnedLocalProposalPipeline::new(&engine));
+    let mut db = Database::from_engine(dir, Arc::clone(&engine), oracle.clone(), pipeline).unwrap();
+    db.execute_cypher("CREATE (:Bare)").unwrap();
+
+    let mut version = NodeRecord::with_labels(Vec::new());
+    let bound = with_field.then(|| {
+        // The name is bound by an ordinary write, whose node goes again.
+        db.execute_cypher("CREATE (:Gone {colour: 'red'})").unwrap();
+        db.execute_cypher("MATCH (n:Gone) DELETE n").unwrap();
+        let id = db.interner().unwrap().lookup("colour").unwrap();
+        version.props.insert(id, Value::String("red".into()));
+        id
+    });
+
+    let node = NodeId::from_raw(900);
+    let commit = |stage: &dyn Fn(&mut Transaction<'_>)| {
+        let mut txn = Transaction::begin(&engine, Some(&oracle), oracle.next());
+        stage(&mut txn);
+        let wc = WriteConcern::majority();
+        txn.commit(&CommitContext {
+            write_concern: &wc,
+            pipeline: None,
+            id_gen: None,
+        })
+        .unwrap();
+    };
+    commit(&|txn| {
+        let state = VersionState::new(&version, Default::default());
+        LocalNodeStore
+            .put_temporal(txn, 1, node, 0, state, layout)
+            .unwrap();
+    });
+    commit(&|txn| {
+        LocalNodeStore
+            .delete_temporal(txn, 1, node, 0, layout)
+            .unwrap();
+    });
+    assert_eq!(
+        (fields_in_records(&engine), fields_in_history(&engine)),
+        (Vec::new(), Vec::from_iter(bound)),
+        "{layout:?}: field ids in the node records and in the retained states"
+    );
+
+    for key in dictionary_keys(&db) {
+        engine.delete(Partition::Schema, &key).unwrap();
+    }
+    assert!(dictionary_keys(&db).is_empty());
+    db.persist().unwrap();
+    bound
+}
+
+/// The field ids of every node record, a temporal node's versions included.
+fn fields_in_records(engine: &StorageEngine) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for part in [Partition::Node, Partition::NodeHistory] {
+        for guard in engine.prefix_scan(part, b"node:").unwrap() {
+            let (_, value) = guard.into_inner().unwrap();
+            ids.extend(NodeRecord::from_msgpack(&value).unwrap().props.keys());
+        }
+    }
+    ids
+}
+
+/// The field ids of every state the retained history holds, in the blocks
+/// and the time records alike.
+fn fields_in_history(engine: &StorageEngine) -> Vec<u32> {
+    use coordinode_core::graph::node_history::{
+        BLOCK_PREFIX, BlockLimits, EntryState, HistoryBlock, TIME_RECORD_PREFIX,
+    };
+    let mut ids = Vec::new();
+    for prefix in [BLOCK_PREFIX, TIME_RECORD_PREFIX] {
+        for guard in engine.prefix_scan(Partition::NodeHistory, prefix).unwrap() {
+            let (_, value) = guard.into_inner().unwrap();
+            let block = HistoryBlock::decode(&value).unwrap();
+            for entry in 0..u16::try_from(block.len()).unwrap() {
+                if let EntryState::State { record, .. } =
+                    block.state(entry, BlockLimits::DEFAULT).unwrap()
+                {
+                    ids.extend(record.props.keys());
+                }
+            }
+        }
+    }
+    ids
 }
 
 /// A database whose nodes carry no properties needs no dictionary, and opens

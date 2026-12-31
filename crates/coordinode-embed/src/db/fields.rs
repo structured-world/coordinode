@@ -588,25 +588,92 @@ fn unregistered(kind: GraphNameKind, name: &str) -> DictionaryError {
 /// timestamp, which a fresh proposal moves past.
 const MAX_REGISTRATION_ATTEMPTS: usize = 4;
 
+/// The refusal of the row `key` of `part`, which is no `what`.
+fn undecodable_row(
+    part: coordinode_storage::engine::partition::Partition,
+    key: &[u8],
+    what: &str,
+    why: &dyn std::fmt::Display,
+) -> StorageError {
+    StorageError::Serialization(format!(
+        "the row {} of {} is no {what}: {why}",
+        key.escape_ascii(),
+        part.name()
+    ))
+}
+
 /// Refuse an empty dictionary over stored properties: the bindings their ids
 /// need are gone. Nodes without properties need none, so the check reads node
-/// records until the first one that has a property.
+/// records, and then the states kept in the history of temporal nodes, until
+/// the first one that has a property: the last id a removed version used is
+/// in its history alone.
+///
+/// # Errors
+///
+/// [`StorageError::Serialization`] for a row that is no node record of its
+/// partition, or no state of a history: whether it held properties cannot be
+/// told, so the store is not taken for one that never had any.
 fn refuse_unbound_properties(engine: &StorageEngine) -> Result<(), StorageError> {
-    use coordinode_core::graph::node::NodeRecord;
+    use coordinode_core::graph::node::{NodeRecord, decode_node_key, decode_temporal_node_key};
+    use coordinode_core::graph::node_history::{
+        BLOCK_PREFIX, BlockError, BlockLimits, EntryState, HistoryBlock, TIME_RECORD_PREFIX,
+        decode_block_key, decode_time_record_key, is_node_copy,
+    };
     use coordinode_storage::engine::partition::Partition;
 
     // Nodes' own records and versions of temporal nodes.
     for part in [Partition::Node, Partition::NodeHistory] {
         for guard in engine.prefix_scan(part, b"node:")? {
             let (key, value) = guard.into_inner()?;
-            if Partition::of_node_row(&key) != part {
+            let undecodable =
+                |why: &dyn std::fmt::Display| undecodable_row(part, &key, "node record", why);
+            let belongs = match part {
+                Partition::Node => decode_node_key(&key).is_some(),
+                _ => decode_temporal_node_key(&key).is_some(),
+            };
+            if !belongs {
+                return Err(undecodable(&"its key names no node there"));
+            }
+            // A copy of a temporal node's state is no authority: the version
+            // it was read from is checked where it lies.
+            if part == Partition::Node && is_node_copy(&value) {
                 continue;
             }
-            let Ok(record) = NodeRecord::from_msgpack(&value) else {
-                continue;
-            };
+            let record = NodeRecord::from_msgpack(&value).map_err(|e| undecodable(&e))?;
             if let Some(&id) = record.props.keys().next() {
                 return Err(DictionaryError::Unbound(id).into());
+            }
+        }
+    }
+    // The states of every history layout.
+    for prefix in [BLOCK_PREFIX, TIME_RECORD_PREFIX] {
+        for guard in engine.prefix_scan(Partition::NodeHistory, prefix)? {
+            let (key, value) = guard.into_inner()?;
+            let undecodable = |why: &dyn std::fmt::Display| {
+                undecodable_row(Partition::NodeHistory, &key, "history state", why)
+            };
+            let recorded_from = decode_time_record_key(&key).map(|(_, from, _, _)| from);
+            if recorded_from.is_none() && decode_block_key(&key).is_none() {
+                return Err(undecodable(&"its key names no node there"));
+            }
+            let block = HistoryBlock::decode(&value).map_err(|e| undecodable(&e))?;
+            // A time record is the one state its key names, as a read of the
+            // history requires.
+            if let Some(from) = recorded_from
+                && (block.len() != 1 || block.valid_from(0).map_err(|e| undecodable(&e))? != from)
+            {
+                return Err(undecodable(&"it holds another version, or not one"));
+            }
+            let entries = u16::try_from(block.len()).map_err(|_| undecodable(&BlockError::Full))?;
+            for entry in 0..entries {
+                let state = block
+                    .state(entry, BlockLimits::DEFAULT)
+                    .map_err(|e| undecodable(&e))?;
+                if let EntryState::State { record, .. } = state
+                    && let Some(&id) = record.props.keys().next()
+                {
+                    return Err(DictionaryError::Unbound(id).into());
+                }
             }
         }
     }
