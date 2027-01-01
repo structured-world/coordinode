@@ -236,7 +236,7 @@ fn a_current_state_index_refuses_a_read_at_a_timestamp() {
 
     let dir = TempDir::new().unwrap();
     let mut idx = MultiLanguageTextIndex::create_scratch(
-        dir.path(),
+        &dir.path().join("idx"),
         15_000_000,
         MultiLangConfig::default(),
         Default::default(),

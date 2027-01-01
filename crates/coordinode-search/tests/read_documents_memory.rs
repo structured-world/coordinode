@@ -42,8 +42,9 @@ fn try_make(
     limit: u64,
 ) -> Result<(), u64> {
     let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("idx");
     let index =
-        MultiLanguageTextIndex::create_scratch(dir.path(), 15_000_000, config, Default::default())
+        MultiLanguageTextIndex::create_scratch(&path, 15_000_000, config, Default::default())
             .unwrap();
     let view = index.view().unwrap();
     let budget = Arc::new(QueryBudget::new(limit));
