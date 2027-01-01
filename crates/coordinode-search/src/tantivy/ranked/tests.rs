@@ -35,13 +35,14 @@ fn text(tf: usize, len: usize) -> String {
     words.collect::<Vec<_>>().join(" ")
 }
 
-/// An index in `dir`, recreated from its source (node ids in a column) or
+/// An index under `dir`, recreated from its source (node ids in a column) or
 /// opened as it stands (node ids only in the stored documents).
 fn index(dir: &Path, scratch: bool) -> TextIndex {
+    let dir = dir.join("idx");
     let made = if scratch {
-        TextIndex::create_scratch(dir, 15_000_000, None, Default::default())
+        TextIndex::create_scratch(&dir, 15_000_000, None, Default::default())
     } else {
-        TextIndex::open_or_create(dir, 15_000_000, None)
+        TextIndex::open_or_create(&dir, 15_000_000, None)
     };
     made.unwrap()
 }
