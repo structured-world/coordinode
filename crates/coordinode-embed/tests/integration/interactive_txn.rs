@@ -180,6 +180,65 @@ fn max_buffered_bytes_aborts_transaction() {
     assert_eq!(rows.len(), 0);
 }
 
+/// A transaction holding exactly the ceiling goes on and commits. One byte
+/// less of a ceiling, or one more statement, ends it with the size it reached,
+/// and nothing of it is committed, its earlier statements included.
+#[test]
+fn a_transaction_may_hold_exactly_its_ceiling() {
+    use coordinode_embed::{DatabaseError, TransactionEnd};
+    const CREATE: &str = "CREATE (n:Big {payload: 'the same bytes each time'})";
+
+    let mut db = open_db();
+    // The label and the field are in the catalog before anything is measured.
+    db.execute_cypher(CREATE).expect("seed");
+    let count = |db: &mut Database| {
+        db.execute_cypher("MATCH (n:Big) RETURN n")
+            .expect("read")
+            .len()
+    };
+    let too_large = |db: &Database, tx| match db.execute_in_transaction(tx, CREATE, None) {
+        Err(DatabaseError::TransactionTooLarge {
+            id,
+            buffered,
+            limit,
+        }) => {
+            assert_eq!(id, tx);
+            (buffered, limit)
+        }
+        other => panic!("expected TransactionTooLarge, got {other:?}"),
+    };
+
+    db.set_max_interactive_txn_bytes(0);
+    let tx = db.begin_transaction().expect("begin");
+    let (one, _) = too_large(&db, tx);
+    let ceiling = usize::try_from(one).expect("a size in memory");
+
+    db.set_max_interactive_txn_bytes(ceiling - 1);
+    let tx = db.begin_transaction().expect("begin");
+    assert_eq!(too_large(&db, tx), (one, one - 1));
+
+    db.set_max_interactive_txn_bytes(ceiling);
+    let tx = db.begin_transaction().expect("begin");
+    db.execute_in_transaction(tx, CREATE, None)
+        .expect("exactly the ceiling");
+    db.commit_transaction(tx).expect("commit");
+    assert_eq!(count(&mut db), 2);
+
+    let tx = db.begin_transaction().expect("begin");
+    db.execute_in_transaction(tx, CREATE, None)
+        .expect("exactly the ceiling");
+    let (buffered, limit) = too_large(&db, tx);
+    assert!(buffered > limit, "{buffered} over {limit}");
+    assert!(matches!(
+        db.commit_transaction(tx),
+        Err(DatabaseError::TransactionAborted {
+            id,
+            end: TransactionEnd::StatementFailed,
+        }) if id == tx
+    ));
+    assert_eq!(count(&mut db), 2, "nothing of the refused transaction");
+}
+
 #[test]
 fn configured_idle_timeout_reaps_on_begin() {
     let mut db = open_db();

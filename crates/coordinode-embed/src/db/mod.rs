@@ -3255,32 +3255,19 @@ impl Database {
     }
 
     /// Before a statement refused for a commit it did not see runs again:
-    /// wait until a view of this member can hold what its log landed here so
-    /// far. A member just elected may hold a commit its log has not closed
-    /// past: until it has, every run would read below that commit and be
-    /// refused again. A commit in flight here is no reason to wait. Standalone
-    /// there is nothing to wait for.
+    /// wait until a view chosen for `session` can hold every commit landed
+    /// here so far, the one it met among them. Until one can, every run would
+    /// read below that commit and be refused again. What holds the views back
+    /// is a commit in flight stamped before it, however slow, or on a member
+    /// just elected a log that has not closed past it. A commit stamped later
+    /// holds nothing up. `false` for a session that waits for nothing, when
+    /// no such view is there yet.
     ///
     /// # Errors
     ///
-    /// As [`Self::await_time`].
-    fn await_applied_in_view(
-        &self,
-        budget: &coordinode_core::budget::QueryBudget,
-    ) -> Result<(), DatabaseError> {
-        let Some(applied) = self.engine.applied_commit_ceiling() else {
-            return Ok(());
-        };
-        let pending = self.engine.pending_commits();
-        if pending.is_settled_above(applied) {
-            return Ok(());
-        }
-        tracing::debug!(
-            term = pending.applied_term(),
-            applied,
-            "auto-commit statement runs again once a view here holds the commits applied"
-        );
-        wait_in_budget(pending.settled_above(applied), budget)
+    /// As [`Self::await_view_holding`].
+    fn await_applied_in_view(&self, session: &QuerySession) -> Result<bool, DatabaseError> {
+        self.await_view_holding(self.engine.landed_commit_ceiling()?, session)
     }
 
     /// The view (exclusive) of a read that names no time, pinned: the latest
@@ -3454,9 +3441,9 @@ impl Database {
     pub const DEFAULT_INTERACTIVE_TXN_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
     /// Default runs of an auto-commit statement refused at commit for
-    /// contention. Each run after the first waits for the commits that were in
-    /// flight at the refusal, then for [`Self::DEFAULT_AUTOCOMMIT_BACKOFF`]
-    /// doubled per run.
+    /// contention. Each run after the first waits for a view that holds what
+    /// was committed at the refusal, then for
+    /// [`Self::DEFAULT_AUTOCOMMIT_BACKOFF`] doubled per run.
     pub const DEFAULT_AUTOCOMMIT_ATTEMPTS: core::num::NonZeroU32 =
         core::num::NonZeroU32::new(6).expect("six is not zero");
 
@@ -4868,8 +4855,13 @@ impl Database {
                 }) if run.reexecutable.get() && attempt < self.autocommit_attempts.get() => {
                     #[cfg(feature = "stage-timing")]
                     let retrying = Instant::now();
-                    tracing::debug!(attempt, %reason, "auto-commit statement refused at commit; running it again");
-                    self.await_applied_in_view(&run.session.budget)?;
+                    tracing::debug!(attempt, %reason, "auto-commit statement refused at commit");
+                    if !self.await_applied_in_view(run.session)? {
+                        return Err(DatabaseError::TransactionConflict {
+                            transaction: None,
+                            message: reason,
+                        });
+                    }
                     pause_before_rerun(&run.session.budget, backoff)?;
                     #[cfg(feature = "stage-timing")]
                     coordinode_storage::stage_timing::record("embed.retry", retrying);
