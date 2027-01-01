@@ -8,6 +8,7 @@ pub(crate) mod dimension;
 pub mod lifecycle;
 pub mod membership;
 pub mod ops;
+pub mod overlap;
 pub mod reconcile;
 pub mod registry;
 mod repair;

@@ -2076,6 +2076,7 @@ impl Concluding {
             &mut txn,
             operation,
             &[(label, "Probe".to_string())],
+            &crate::index::overlap::ChangeScope::default(),
         )
         .expect("propose the parts");
         store
@@ -3436,6 +3437,7 @@ fn a_cancelled_build_leaves_nothing_in_its_parts() {
         &mut txn,
         operation,
         &[(user, "User".to_string())],
+        &crate::index::overlap::ChangeScope::default(),
     )
     .expect("propose the parts");
     let mut next = declared.clone();
@@ -3534,6 +3536,7 @@ fn a_change_staged_on_a_building_lookup_keeps_it_ready() {
         &mut txn,
         operation,
         &[(thing, "Thing".to_string())],
+        &crate::index::overlap::ChangeScope::default(),
     )
     .expect("stage the parts on the building lookup");
     env.release_pages();
@@ -3664,6 +3667,7 @@ fn a_rebuild_keeps_a_change_landing_under_it() {
                 &mut txn,
                 operation,
                 &[(thing, "Thing".to_string())],
+                &crate::index::overlap::ChangeScope::default(),
             )
             .expect("stage the parts");
             commit(&mut txn).expect("the change lands under the rebuild");
