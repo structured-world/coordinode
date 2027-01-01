@@ -119,6 +119,47 @@ fn an_auto_commit_statement_outwaits_a_slow_commit_in_flight() {
     assert_eq!(rows[0].get("n"), Some(&Value::Int(2)));
 }
 
+/// Two writes of one node by one caller, one after the other, while a slow
+/// commit of another node stamped before both is in flight: that one holds
+/// every view below the first write, so the second is refused until it lands.
+/// It waits for that and is through, instead of spending its runs before the
+/// slow commit ends and answering a conflict with the caller's own write.
+#[test]
+fn an_auto_commit_statement_outwaits_a_slow_commit_below_what_it_missed() {
+    use coordinode_core::graph::node::{NodeId, encode_node_key};
+    use coordinode_core::graph::types::Value;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    db.execute_cypher("CREATE (:U {n: 0})").expect("create");
+    let pending = Arc::clone(db.engine().pending_commits());
+    let elsewhere = encode_node_key(db.shard_id, NodeId::from_raw(u64::MAX >> 16));
+    let node_tree = db.engine().tree_id(Partition::Node);
+    let (_ts, slow) = pending
+        .admit_allocated(
+            || db.oracle.next().as_raw(),
+            Vec::new(),
+            vec![(node_tree, elsewhere)],
+            None,
+        )
+        .expect("admit the slow commit");
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            // Several times what six doubling retries from 2 ms wait.
+            std::thread::sleep(Duration::from_millis(500));
+            drop(slow);
+        });
+        for write in ["the first write", "the write after it"] {
+            db.execute_cypher("MATCH (u:U) SET u.n = u.n + 1")
+                .unwrap_or_else(|e| panic!("{write}: {e}"));
+        }
+    });
+    let rows = db
+        .execute_cypher("MATCH (u:U) RETURN u.n AS n")
+        .expect("read");
+    assert_eq!(rows[0].get("n"), Some(&Value::Int(2)));
+}
+
 /// A standalone causal wait lasts no longer than its statement: an ordinary
 /// read waiting to see a commit still in flight ends with the deadline's
 /// outcome once its deadline passes, and with the cancel's once it is
