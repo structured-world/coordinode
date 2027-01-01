@@ -4,8 +4,12 @@
 //! What the declaration requires of the types implying the label is decided
 //! by the commit, where no such type can still be on its way.
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use coordinode_core::budget::{BudgetStop, MemoryCharge};
 use coordinode_core::schema::definition::{LabelKind, LabelSchema};
 use coordinode_core::schema::labels::check_label_declaration;
+use coordinode_modality::index::WriteBudget;
 use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::transaction::Transaction;
@@ -61,7 +65,7 @@ pub fn admit_label_kind(
         let staged_writes = coordinode_storage::engine::transaction::WriteBuffer::new();
         if let Some(node) = coordinode_storage::engine::claims::evaluate::first_node_typed_by(
             engine,
-            id,
+            &[id],
             &staged_writes,
         )? {
             let why = match schema.kind() {
@@ -83,6 +87,151 @@ pub fn admit_label_kind(
     // through it before any node stores it.
     for implied in schema.implies() {
         store.bind_label_txn(txn, implied)?;
+    }
+    Ok(())
+}
+
+/// What a publication makes of one label it defines.
+pub struct Defined<'s> {
+    /// What the label implies in force once the publication commits.
+    pub implies: &'s [String],
+    /// Whether this is its first definition: before it, the label implied
+    /// nothing.
+    pub first: bool,
+}
+
+/// Admit what the first definition of a label, taking effect with `txn`'s
+/// commit, makes it imply, over the types that implied the name before it was
+/// defined: the nodes of one that would come to carry a label through it
+/// have to be reconciled, which a first definition does not do. A type that
+/// carries every such label already, or that has no stored node, is in no
+/// one's way.
+///
+/// `defined` answers for the labels the same publication defines, `schema`
+/// among them. The commit judges the same over the nodes stored by then; this
+/// names the node beforehand.
+///
+/// # Errors
+///
+/// `SchemaViolation` naming a stored node, a catalog read failure, or the
+/// refusal of the transaction's budget.
+pub fn admit_first_implication<'s>(
+    engine: &StorageEngine,
+    txn: &mut Transaction<'_>,
+    schema: &LabelSchema,
+    defined: &dyn for<'n> Fn(&'n str) -> Option<Defined<'s>>,
+) -> Result<(), ExecutionError> {
+    if schema.implies().is_empty() {
+        return Ok(());
+    }
+    let store = LocalSchemaStore::new(engine);
+    let Some(id) = store.label_id_txn(txn, &schema.name)? else {
+        return Ok(());
+    };
+    let write_budget = WriteBudget::of(txn);
+    let budget = write_budget.get();
+    let implying = store.implying_types_txn(txn, id, budget)?;
+    // Only itself: no type implied the name.
+    if implying.len() == 1 {
+        return Ok(());
+    }
+    // What the labels `from` lead to once the publication commits, or before
+    // it, when a label it defines first implied nothing. Each definition of
+    // the catalog is read once, and only the names it implies are kept.
+    let mut read: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut kept = budget.empty_charge();
+    let mut reached = |txn: &mut Transaction<'_>,
+                       from: &[String],
+                       published: bool,
+                       paid: &mut MemoryCharge<'_>|
+     -> Result<BTreeSet<String>, ExecutionError> {
+        let mut reached = BTreeSet::new();
+        let mut pending = Vec::new();
+        queue_names(from, &mut pending, paid)?;
+        while let Some(name) = pending.pop() {
+            budget.work(1)?;
+            if reached.contains(&name) {
+                continue;
+            }
+            match defined(&name) {
+                Some(own) if own.first && !published => {}
+                Some(own) => queue_names(own.implies, &mut pending, paid)?,
+                None => {
+                    if !read.contains_key(&name) {
+                        let implies = store
+                            .load_label_txn(txn, &name)?
+                            .map(|schema| schema.implies().to_vec())
+                            .unwrap_or_default();
+                        kept.grow(
+                            PER_NAME
+                                + name.len() as u64
+                                + implies
+                                    .iter()
+                                    .map(|n| PER_NAME + n.len() as u64)
+                                    .sum::<u64>(),
+                        )?;
+                        read.insert(name.clone(), implies);
+                    }
+                    if let Some(implies) = read.get(&name) {
+                        queue_names(implies, &mut pending, paid)?;
+                    }
+                }
+            }
+            reached.insert(name);
+        }
+        Ok(reached)
+    };
+    let mut held = budget.empty_charge();
+    let brought = reached(txn, schema.implies(), true, &mut held)?;
+    let mut gaining = Vec::new();
+    for child in implying.into_iter().filter(|child| *child != id) {
+        // What one type carries goes before the next is looked at.
+        let mut passing = budget.empty_charge();
+        let Some(name) = store.label_name_txn(txn, child)? else {
+            return Err(ExecutionError::Serialization(format!(
+                "label {child} implies :{} and has no identity record",
+                schema.name
+            )));
+        };
+        let carried = reached(txn, &[name], false, &mut passing)?;
+        if carried.contains(&schema.name) && !brought.is_subset(&carried) {
+            gaining.push(child);
+        }
+    }
+    if gaining.is_empty() {
+        return Ok(());
+    }
+    let staged_writes = coordinode_storage::engine::transaction::WriteBuffer::new();
+    match coordinode_storage::engine::claims::evaluate::first_node_typed_by(
+        engine,
+        &gaining,
+        &staged_writes,
+    )? {
+        None => Ok(()),
+        Some(node) => Err(ExecutionError::SchemaViolation(format!(
+            ":{0} cannot be declared so: the type of stored node {1} implies :{0}, and the node \
+             would come to carry what :{0} implies ({2}) unchecked; declare :{0} without IMPLIES, \
+             then ALTER NODE TYPE {0} SET IMPLIES ({2})",
+            schema.name,
+            node.as_raw(),
+            schema.implies().join(", ")
+        ))),
+    }
+}
+
+/// What a name takes at most in the queue of those to go through and in the
+/// set it is moved to, besides its own bytes, each growing by doubling.
+const PER_NAME: u64 = 8 * size_of::<String>() as u64;
+
+/// Queue `names`, each paid for by `paid` before it is copied.
+fn queue_names(
+    names: &[String],
+    pending: &mut Vec<String>,
+    paid: &mut MemoryCharge<'_>,
+) -> Result<(), BudgetStop> {
+    for name in names {
+        paid.grow(PER_NAME + name.len() as u64)?;
+        pending.push(name.clone());
     }
     Ok(())
 }

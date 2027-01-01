@@ -950,6 +950,93 @@ fn saving_and_dropping_a_type_keeps_its_reverse_implications() {
     commit_identity(&mut txn).expect("implied by nothing");
 }
 
+/// The types a way leads to a label from are read as the transaction leaves
+/// them, candidates included, each once however many ways it has, and are
+/// held to the commit: one joining the set beside it refuses the commit, a
+/// label nothing implied included, and one implying another label does not.
+#[test]
+fn the_types_implying_a_label_are_held_to_the_commit_that_read_them() {
+    use coordinode_core::budget::{BudgetStop, QueryBudget};
+    use coordinode_storage::engine::transaction::CommitError;
+
+    let fx = open_engine();
+    let engine = &fx.engine;
+    let oracle = coordinode_core::txn::timestamp::TimestampOracle::new();
+    let store = LocalSchemaStore::new(engine);
+    for schema in [
+        implying("Thing", &[], 1),
+        implying("Lone", &[], 1),
+        // Bound here: two commits binding a name each conflict over the ids.
+        implying("Marker", &[], 1),
+        implying("Task", &["Thing"], 1),
+        implying("Chore", &["Task", "Thing"], 1),
+    ] {
+        store.save_label(&schema).expect("save");
+    }
+    let id = |name: &str| store.label_id(name).expect("read").expect("bound");
+    let budget = QueryBudget::new(1 << 20);
+
+    let mut txn = identity_txn(engine, &oracle);
+    store
+        .save_label_txn(&mut txn, &implying("Errand", &["Chore"], 1))
+        .expect("stage");
+    let mut expected = vec![id("Thing"), id("Task"), id("Chore")];
+    expected.push(
+        store
+            .label_id_txn(&mut txn, "Errand")
+            .expect("read")
+            .expect("bound by the staged definition"),
+    );
+    expected.sort();
+    let types = store
+        .implying_types_txn(&mut txn, id("Thing"), &budget)
+        .expect("types");
+    assert_eq!(types, expected);
+    let alone = store
+        .implying_types_txn(&mut txn, id("Lone"), &budget)
+        .expect("types");
+    assert_eq!(alone, [id("Lone")]);
+
+    for (read, joins, held) in [
+        ("Thing", "Task", true),
+        ("Lone", "Lone", true),
+        ("Lone", "Thing", false),
+    ] {
+        let mut txn = identity_txn(engine, &oracle);
+        store
+            .implying_types_txn(&mut txn, id(read), &budget)
+            .expect("types");
+        store
+            .save_label_txn(&mut txn, &implying("Marker", &[], 1))
+            .expect("something to commit");
+        let joining = format!("{read}{joins}");
+        store
+            .save_label(&implying(&joining, &[joins], 1))
+            .expect("a type joins");
+        let committed = commit_identity(&mut txn);
+        if held {
+            assert!(
+                matches!(&committed, Err(CommitError::InvariantRefused { reason })
+                    if reason.contains("ImplyingTypesComplete")),
+                "{read} beside a type implying {joins}: {committed:?}"
+            );
+        } else {
+            committed.expect("a type implying another label");
+        }
+    }
+
+    let refused = store.implying_types_txn(&mut identity_txn(engine, &oracle), id("Thing"), &{
+        QueryBudget::new(8)
+    });
+    assert!(
+        matches!(
+            refused,
+            Err(StoreError::Budget(BudgetStop::Memory { limit: 8, .. }))
+        ),
+        "{refused:?}"
+    );
+}
+
 /// The check of definitions about to be published reads each label as the
 /// attempt leaves it, its own staged definitions included, and under each
 /// outcome of a candidate: one operation's changes come into force together,

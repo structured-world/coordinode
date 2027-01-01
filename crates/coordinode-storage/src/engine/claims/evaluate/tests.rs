@@ -1227,6 +1227,90 @@ fn a_set_of_implying_types_is_held_to_what_the_view_showed() {
     assert_eq!(unchanged(changed), Verdict::Broken, "one went");
 }
 
+/// The first definition of a name types implied before it was defined is
+/// refused at its commit while a node of one of them, however far below, is
+/// stored or written with it and would come to carry a label it does not
+/// carry; not by a node of a type that carries the label on another way, nor
+/// by one of a type beside. Bug prevented: only the nodes of the name itself
+/// were looked for, and the others joined the label with no index entry.
+#[test]
+fn a_first_implication_is_held_to_the_nodes_of_the_types_below() {
+    use coordinode_core::graph::node::{NodeRecord, encode_node_key};
+    use coordinode_core::schema::definition::encode_label_current_revision_key;
+    use coordinode_core::schema::label_id::{BindingState, LabelBinding};
+
+    let (engine, _d) = engine();
+    for (child, parents) in [
+        ("Owner", &[] as &[&str]),
+        ("Device", &["Asset"]),
+        ("Phone", &["Device"]),
+        ("Leased", &["Asset", "Owner"]),
+        ("Task", &["Owner"]),
+    ] {
+        store_label_schema(&engine, &implying(child, parents, 1));
+        for parent in parents {
+            record_implication(&engine, parent, child);
+        }
+    }
+    let asset = implying("Asset", &["Owner"], 1);
+    let binding = LabelBinding {
+        id: bind(&engine, "Asset"),
+        revision: 1,
+        state: BindingState::Declared,
+    };
+    let mut points = BTreeMap::from([
+        (
+            (Partition::Schema, body_key(&engine, "Asset", 1)),
+            Some(asset.to_msgpack().expect("encode")),
+        ),
+        (
+            (
+                Partition::Schema,
+                encode_label_current_revision_key("Asset"),
+            ),
+            Some(binding.encode().to_vec()),
+        ),
+        staged_implication(&engine, "Owner", "Asset"),
+    ]);
+    let claim = schema_claim("Asset", ClaimPredicate::SchemaActivated { revision: 1 });
+    let decide = |points: &BTreeMap<_, _>| {
+        evaluate(&engine, &claim, &[], points, engine.snapshot()).expect("evaluate")
+    };
+    let of_type = |name: &str| {
+        NodeRecord::with_labels(ids(&engine, &[name]))
+            .to_msgpack()
+            .expect("encode")
+    };
+
+    assert_eq!(decide(&points), Verdict::Holds, "no node stored");
+    for (at, beside) in ["Task", "Leased"].into_iter().enumerate() {
+        engine
+            .put(
+                Partition::Node,
+                &encode_node_key(0, node(at as u64 + 1)),
+                &of_type(beside),
+            )
+            .expect("node");
+        assert_eq!(decide(&points), Verdict::Holds, "a {beside} gains nothing");
+    }
+    for below in ["Device", "Phone"] {
+        let key = encode_node_key(0, node(10));
+        points.insert((Partition::Node, key.clone()), Some(of_type(below)));
+        assert_eq!(
+            decide(&points),
+            Verdict::Broken,
+            "a {below} written with it"
+        );
+        points.remove(&(Partition::Node, key.clone()));
+        engine
+            .put(Partition::Node, &key, &of_type(below))
+            .expect("node");
+        assert_eq!(decide(&points), Verdict::Broken, "a stored {below}");
+        engine.delete(Partition::Node, &key).expect("delete");
+        assert_eq!(decide(&points), Verdict::Holds, "the {below} is gone");
+    }
+}
+
 /// `name` implying `implies`, at `revision`.
 fn implying(
     name: &str,

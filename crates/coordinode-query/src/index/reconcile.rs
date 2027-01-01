@@ -817,12 +817,14 @@ fn after_parts_listed() {
 /// (with its name) in the label lookup and in every B-tree index on it,
 /// each conditioned on its record as read: from that commit every writer
 /// keeps both interpretations, and one still holding an index as it was is
-/// refused at its commit.
+/// refused at its commit. `scope` is what
+/// [`super::overlap::admit_changes_txn`] found the change to depend on.
 ///
 /// # Errors
 ///
 /// [`StoreError::PartsNotFolded`] for a label whose earlier change is
-/// concluded and its parts not folded yet, which
+/// concluded and its parts not folded yet, or for a label moved by such a
+/// change `scope` overlaps, which
 /// [`super::IndexBuildService::outwait_fold`] waits for;
 /// [`StoreError::Invariant`] for a label another change is certified for,
 /// or for an index on an affected label of a kind that does not take moved
@@ -832,24 +834,41 @@ pub fn propose_parts_txn(
     txn: &mut Transaction<'_>,
     operation: GenerationId,
     affected: &[(LabelId, String)],
+    scope: &super::overlap::ChangeScope,
 ) -> Result<(), StoreError> {
+    // Nothing moves, so nothing kept for views before an earlier change is
+    // in the way.
     if affected.is_empty() {
         return Ok(());
     }
     let indexes = LocalIndexStore::new(engine);
-    // Only the definitions on an affected label, and the lookup, are read
-    // whole; the rest of the catalog is passed over by kind and label,
-    // charged to the statement's budget while each is looked at.
+    // Only the definitions on an affected label, the lookup, and those still
+    // keeping parts of a concluded change are read whole; the rest of the
+    // catalog is passed over by its head, charged to the statement's budget
+    // while each is looked at.
     let budget = coordinode_modality::index::WriteBudget::of(txn);
     let on_affected = indexes.definitions_where(
         |head| {
             head.index_type == IndexType::Labels
                 || affected.iter().any(|(_, name)| name == head.label)
+                || head.parts.iter().any(|p| p.state != PartState::Proposed)
         },
         budget.get(),
     )?;
     #[cfg(test)]
     after_parts_listed();
+    // A change concluded since the view is caught by the definitions read
+    // for `scope`; one concluded before it left its parts in this listing,
+    // unless they are folded. Each change is judged once per label.
+    let mut judged: Vec<(GenerationId, LabelId)> = Vec::new();
+    for part in on_affected.iter().flat_map(|def| &def.selection) {
+        let change = (part.operation, part.label);
+        if part.state != PartState::Proposed && !judged.contains(&change) {
+            budget.get().work(1 + judged.len() as u64)?;
+            judged.push(change);
+            scope.admit_beside(engine, txn, part)?;
+        }
+    }
     for def in on_affected {
         let labels: Vec<&(LabelId, String)> = match def.index_type {
             IndexType::Labels => affected.iter().collect(),
