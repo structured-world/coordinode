@@ -3686,7 +3686,8 @@ async fn a_leader_behind_a_primary_reads_bound_waits_for_it_there() {
     assert!(result.is_ok(), "TIMED OUT");
 }
 
-/// Reports that a statement waits for its leader's term to apply.
+/// Reports that a statement waits for its leader's term to apply, or, refused
+/// for a commit its view does not hold, for a view that does.
 struct WaitsForTerm(tokio::sync::mpsc::UnboundedSender<()>);
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WaitsForTerm {
@@ -3695,8 +3696,9 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WaitsForTerm {
         event: &tracing::Event<'_>,
         _context: tracing_subscriber::layer::Context<'_, S>,
     ) {
+        let fields = event.metadata().fields();
         if event.metadata().target() == "coordinode_embed::db"
-            && event.metadata().fields().field("term").is_some()
+            && (fields.field("term").is_some() || fields.field("attempt").is_some())
         {
             // Each statement that waits is given a test's receiver that
             // outlives it.
