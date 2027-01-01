@@ -252,7 +252,7 @@ impl TableTrees {
 
     /// Stage a row of `table`, declared as `label` in the transaction's
     /// view, which reads at `read_at`. The rows of a table all go into the
-    /// tree its first one found.
+    /// tree its first one found. Returns the value staged under `key` before.
     ///
     /// # Errors
     ///
@@ -264,7 +264,7 @@ impl TableTrees {
         (table, label): (&str, LabelId),
         key: Vec<u8>,
         value: Vec<u8>,
-    ) -> StorageResult<()> {
+    ) -> StorageResult<Option<Vec<u8>>> {
         let at = match self
             .staged
             .iter()
@@ -284,8 +284,7 @@ impl TableTrees {
                 self.staged.len() - 1
             }
         };
-        self.staged[at].rows.insert(key, value);
-        Ok(())
+        Ok(self.staged[at].rows.insert(key, value))
     }
 
     /// Refuse a row of `table` whose tree `tree` is not the one the
@@ -444,16 +443,28 @@ impl TableTrees {
     /// Drop the tree of `table`: at once when the transaction created it, a
     /// tree nobody else has; otherwise when the commit is decided. `staged`
     /// holds the transaction's drop of it, which names the identity the table
-    /// has in the transaction's view, whatever the name is bound to since.
+    /// has in the transaction's view, whatever the name is bound to since. The
+    /// size of the rows that go with it is taken off `held_bytes`, when the
+    /// transaction keeps one.
     pub(crate) fn drop_table(
         &mut self,
         engine: &StorageEngine,
         table: &str,
         staged: &WriteBuffer,
+        mut held_bytes: Option<&mut usize>,
     ) -> StorageResult<()> {
         self.hold(engine);
         // Rows written to it go with it.
-        self.staged.retain(|rows| rows.table != table);
+        self.staged.retain_mut(|staged| {
+            let kept = staged.table != table;
+            if !kept && let Some(held) = held_bytes.as_deref_mut() {
+                // Counted as they are freed, in the one pass over them.
+                for (key, value) in std::mem::take(&mut staged.rows) {
+                    *held -= key.len() + value.len();
+                }
+            }
+            kept
+        });
         let registry = engine.table_registry()?;
         self.registry = registry.clone();
         let Some(registry) = registry.upgrade() else {

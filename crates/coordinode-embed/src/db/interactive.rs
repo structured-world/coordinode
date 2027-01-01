@@ -926,7 +926,9 @@ impl Database {
         if let Some(principal) = principal {
             txn.act_as(principal);
         }
-        let state = txn.take_state();
+        let mut state = txn.take_state();
+        // Held to the ceiling after each of its statements.
+        state.keep_buffered_size();
         // Every statement reads this snapshot, so a causal bound past it is
         // refused here rather than answered from before it. The snapshot,
         // not the attempt's timestamp, which the clock can have moved past.
