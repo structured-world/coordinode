@@ -79,9 +79,10 @@ pub fn admit_changes_txn<'s>(
     staged: &dyn for<'n> Fn(&'n str) -> Option<&'s LabelSchema>,
 ) -> Result<ChangeScope, StoreError> {
     let write_budget = WriteBudget::of(txn);
+    let budget = write_budget.get();
     let mut ways = Ways {
         store: LocalSchemaStore::new(engine),
-        budget: write_budget.get(),
+        budget,
         changes,
         staged,
         known: BTreeMap::new(),
@@ -111,9 +112,11 @@ pub fn admit_changes_txn<'s>(
             if undecided.is_empty() {
                 continue;
             }
-            // Its names were paid for once kept; the copy is as large.
+            // What is kept of them is paid for; the copy is as large.
+            budget
+                .reserve(names_held(undecided))?
+                .keep_until_query_ends();
             let undecided = undecided.clone();
-            ways.keep(names_held(&undecided))?;
             let theirs = ways.reached_from(txn, undecided)?;
             let shared = if change.at_commit {
                 theirs.get(change.label)

@@ -158,10 +158,8 @@ pub fn admit_first_implication<'s>(
                 Some(own) => queue_names(own.implies, &mut pending, paid)?,
                 None => {
                     if !read.contains_key(&name) {
-                        let implies = store
-                            .load_label_txn(txn, &name)?
-                            .map(|schema| schema.implies().to_vec())
-                            .unwrap_or_default();
+                        let schema = store.load_label_txn(txn, &name)?;
+                        let implies = schema.as_ref().map_or(&[][..], |s| s.implies());
                         kept.grow(
                             PER_NAME
                                 + name.len() as u64
@@ -170,7 +168,7 @@ pub fn admit_first_implication<'s>(
                                     .map(|n| PER_NAME + n.len() as u64)
                                     .sum::<u64>(),
                         )?;
-                        read.insert(name.clone(), implies);
+                        read.insert(name.clone(), implies.to_vec());
                     }
                     if let Some(implies) = read.get(&name) {
                         queue_names(implies, &mut pending, paid)?;
