@@ -1538,7 +1538,7 @@ impl LocalNodeStore {
         let Some(record) = Self::post_state(txn, node_key)? else {
             return Ok(());
         };
-        txn.node_deltas_mut().retain(|(k, _)| k != node_key);
+        txn.drop_node_deltas(node_key);
         let new_bytes = record.to_msgpack().map_err(|e| StoreError::Decode {
             kind: "node record",
             message: format!("RYOW encode: {e}"),
