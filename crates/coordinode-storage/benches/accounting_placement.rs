@@ -40,7 +40,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use coordinode_core::txn::proposal::{Mutation, PartitionId};
+use coordinode_core::namespace::NamespaceId;
+use coordinode_core::txn::proposal::{Mutation, PartitionId, in_namespace};
 use coordinode_core::txn::timestamp::TimestampOracle;
 use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
 use coordinode_storage::engine::core::StorageEngine;
@@ -207,7 +208,7 @@ fn dir_bytes(dir: &std::path::Path) -> u64 {
         .sum()
 }
 
-fn unit(workload: &str, n: u64) -> Vec<Mutation> {
+fn unit(namespace: NamespaceId, workload: &str, n: u64) -> Vec<Mutation> {
     let key = match workload {
         "overwrite" => n % 1024,
         _ => n,
@@ -222,14 +223,15 @@ fn unit(workload: &str, n: u64) -> Vec<Mutation> {
         key: format!("adj:V:out:{:04}", n % 64).into_bytes(),
         operand: coordinode_storage::engine::merge::encode_add(n),
     };
-    vec![node, adj]
+    in_namespace(namespace, [node, adj])
 }
 
-fn delete_unit(n: u64) -> Vec<Mutation> {
-    vec![Mutation::Delete {
+fn delete_unit(namespace: NamespaceId, n: u64) -> Vec<Mutation> {
+    let node = Mutation::Delete {
         partition: PartitionId::Node,
         key: format!("node:00:{n:012}").into_bytes(),
-    }]
+    };
+    in_namespace(namespace, [node])
 }
 
 fn logical(unit: &[Mutation]) -> u64 {
@@ -333,13 +335,15 @@ fn main() {
         index: 0,
     };
 
+    let namespace = store.engine.namespace();
+
     // The keys to delete, with their maintenance done before the measured
     // phase, so none of it lands in that phase's counters; a debt the
     // engine leaves standing is reported.
     let mut preload_debt_left = BTreeMap::new();
     if workload == "delete" {
         for n in 0..ops {
-            store.commit(&unit("insert", n));
+            store.commit(&unit(namespace, "insert", n));
         }
         store.engine.persist().expect("persist");
         preload_debt_left = maintenance_done(&store.engine, &compactions, maintenance_limit);
@@ -354,9 +358,9 @@ fn main() {
     let started = Instant::now();
     for n in 0..ops {
         let unit = if workload == "delete" {
-            delete_unit(n)
+            delete_unit(namespace, n)
         } else {
-            unit(&workload, n)
+            unit(namespace, &workload, n)
         };
         logical_bytes += logical(&unit);
         let at = Instant::now();
