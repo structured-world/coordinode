@@ -7043,15 +7043,15 @@ fn parallel_occ_detects_conflict_on_target_node() {
     // the opt-in serializable level and FOR UPDATE.
     let dummy_key = coordinode_core::graph::node::encode_node_key(1, NodeId::from_raw(999));
     ctx.txn
-        .write_buffer_mut()
-        .insert((Partition::Node, dummy_key), Some(b"dummy".to_vec()));
+        .put(Partition::Node, &dummy_key, b"dummy")
+        .expect("buffer the unrelated write");
 
     // But a write to the SAME node the concurrent writer touched is a
     // write-write overlap and must lose (first committer wins).
     let contested_key = coordinode_core::graph::node::encode_node_key(1, NodeId::from_raw(5));
     ctx.txn
-        .write_buffer_mut()
-        .insert((Partition::Node, contested_key), Some(b"from-txn".to_vec()));
+        .put(Partition::Node, &contested_key, b"from-txn")
+        .expect("buffer the contested write");
 
     let conflict = ctx.mvcc_flush();
     assert!(
