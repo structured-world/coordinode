@@ -17,6 +17,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use coordinode_core::graph::types::Value;
+use coordinode_core::txn::read_concern::{ReadConcern, ReadConcernLevel, Readiness};
 use coordinode_embed::Database;
 
 fn open_db() -> (Database, tempfile::TempDir) {
@@ -128,6 +129,15 @@ impl HeldCoverage {
     }
 }
 
+/// The bound of a statement over every write acknowledged by now.
+fn over_writes(db: &Database) -> ReadConcern {
+    ReadConcern {
+        level: ReadConcernLevel::Majority,
+        after_ts: Some(db.causal_receipt()),
+        ..ReadConcern::default()
+    }
+}
+
 /// Run `query` over every write acknowledged before it. A statement without a
 /// bound may stand on a view below a commit still in flight, an index build's
 /// among them, and leave out writes acknowledged after that one began.
@@ -135,13 +145,7 @@ fn after_writes(
     db: &Database,
     query: &str,
 ) -> Result<Vec<std::collections::BTreeMap<String, Value>>, DatabaseError> {
-    use coordinode_core::txn::read_concern::{ReadConcern, ReadConcernLevel};
-    let bound = ReadConcern {
-        level: ReadConcernLevel::Majority,
-        after_ts: Some(db.causal_receipt()),
-        ..ReadConcern::default()
-    };
-    db.execute_cypher_shared(query, None, None, Some(&bound), None)
+    db.execute_cypher_shared(query, None, None, Some(&over_writes(db)), None)
         .map(|result| result.rows)
 }
 
@@ -258,8 +262,8 @@ fn an_index_search_for_no_rows_answers_an_empty_page() {
 }
 
 /// An ordinary read leaves out a write acknowledged before it while an
-/// earlier commit is in flight, and the same read bounded by that write waits
-/// for both.
+/// earlier commit is in flight; the same read bounded by that write is not
+/// ready until both are complete, and then finds it.
 #[test]
 fn a_read_bounded_by_a_write_finds_it_past_an_earlier_commit_in_flight() {
     let (mut db, _dir) = open_db();
@@ -276,14 +280,20 @@ fn a_read_bounded_by_a_write_finds_it_past_an_earlier_commit_in_flight() {
     let unbounded = db.execute_cypher(seek).expect("an ordinary read");
     assert!(unbounded.is_empty(), "the view stands below both commits");
 
-    let bounded = std::thread::scope(|scope| {
-        let reading = scope.spawn(|| after_writes(&db, seek));
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(!reading.is_finished(), "answered past a commit in flight");
-        drop(earlier);
-        reading.join().expect("the read")
-    });
-    assert_eq!(bounded.expect("bounded by the write").len(), 1);
+    // Refused rather than waited for, so no timing decides what this shows.
+    let immediate = ReadConcern {
+        readiness: Readiness::Immediate,
+        ..over_writes(&db)
+    };
+    let refused = db.execute_cypher_shared(seek, None, None, Some(&immediate), None);
+    assert!(
+        matches!(refused, Err(DatabaseError::ReadNotReady { .. })),
+        "the bound needs both commits: {refused:?}"
+    );
+
+    drop(earlier);
+    let bounded = after_writes(&db, seek).expect("bounded by the write");
+    assert_eq!(bounded.len(), 1);
 }
 
 /// A filtered top-k over enough rows to use the index answers the rows of
