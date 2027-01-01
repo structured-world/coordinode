@@ -19,10 +19,10 @@ use coordinode_core::schema::label_id::{
 };
 use coordinode_core::schema::labels::{direct_implication_conflict, implication_cycle};
 use coordinode_core::txn::invariant::{ClaimPredicate, ClaimScope, ClaimSet};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
-    Closures, StagedPoints, Verdict, current_binding, identity_name, identity_record, is_node_row,
+    StagedPoints, Verdict, current_binding, identity_name, identity_record, is_node_row,
     label_body, staged_schema_read, stored_binding,
 };
 use crate::engine::core::StorageEngine;
@@ -315,14 +315,7 @@ pub(super) fn carried<'b>(
                 continue;
             };
             for (name, _) in outcomes.by_outcome() {
-                let implied = current_binding(engine, name, staged_points)?
-                    .filter(|b| b.live_id().is_some())
-                    .ok_or_else(|| {
-                        StorageError::Serialization(format!(
-                            "label {} implies :{name}, which has no identity",
-                            binding.id
-                        ))
-                    })?;
+                let implied = implied_binding(engine, binding.id, name, staged_points)?;
                 if !labels.contains_key(&implied.id) {
                     pay(labels.len())?;
                 }
@@ -370,6 +363,130 @@ pub(super) fn implying_types_unchanged(
             None => Verdict::Holds,
         },
     )
+}
+
+/// The types whose nodes come to carry a label they do not carry now once the
+/// attempt puts its definition of `label` in force, `label` aside: the nodes
+/// of a type implying it carry through it whatever it implies.
+///
+/// The types are found through the reverse implications committed now. One
+/// the attempt itself declares has no stored node its own claim does not
+/// answer for. A change of the set beside the attempt reads the definition
+/// of `label`, which keeps the two apart. `paid` pays for the answer, with
+/// room in it for `label`; what each type implies is let go of before the
+/// next one's is gathered.
+pub(super) fn types_gaining_labels(
+    engine: &StorageEngine,
+    label: LabelId,
+    staged_points: StagedPoints<'_>,
+    budget: &QueryBudget,
+    paid: &mut MemoryCharge<'_>,
+) -> StorageResult<Vec<LabelId>> {
+    // In the set, and in the two lists: each of them, as it doubles, beside
+    // the one it outgrew.
+    const PER_TYPE: u64 = (4 * (size_of::<LabelId>() + 1) + 2 * 4 * size_of::<LabelId>()) as u64;
+    let nothing = WriteBuffer::new();
+    paid.grow(FIRST_CARRIED as u64 + PER_TYPE)?;
+    let mut seen: FxHashSet<LabelId> = [label].into_iter().collect();
+    let mut pending = vec![label];
+    let mut gaining = Vec::new();
+    while let Some(parent) = pending.pop() {
+        let implying = Implying {
+            engine,
+            staged_points: &nothing,
+            parent,
+            budget: Some(budget),
+        };
+        implying.find_type(|child| {
+            if !seen.contains(&child) {
+                paid.grow(PER_TYPE)?;
+                seen.insert(child);
+                pending.push(child);
+                let mut held = budget.empty_charge();
+                let carried = implied_in_force(engine, child, &nothing, &mut held, |_| true)?;
+                let mut gains = false;
+                implied_in_force(engine, child, staged_points, &mut held, |implied| {
+                    gains = !carried.contains(&implied);
+                    !gains
+                })?;
+                if gains {
+                    gaining.push(child);
+                }
+            }
+            Ok(None::<()>)
+        })?;
+    }
+    Ok(gaining)
+}
+
+/// The labels type `of` implies in force, over any number of definitions, as
+/// the attempt leaves them: all of them, or those met until `go_on`, asked
+/// about each once, answers no. What a candidate would change is left out:
+/// its own proof answers for the nodes it moves. `held` pays for the set and
+/// for going through the definitions, each read for its implied names alone.
+fn implied_in_force(
+    engine: &StorageEngine,
+    of: LabelId,
+    staged_points: StagedPoints<'_>,
+    held: &mut MemoryCharge<'_>,
+    mut go_on: impl FnMut(LabelId) -> bool,
+) -> StorageResult<FxHashSet<LabelId>> {
+    let mut implied: FxHashSet<LabelId> = FxHashSet::default();
+    let identity = identity_record(engine, staged_points, of)?;
+    // A name of another label by now defines nothing for this one.
+    let Some(own) = current_binding(engine, identity_name(of, &identity)?, staged_points)?
+        .filter(|b| b.live_id() == Some(of))
+    else {
+        return Ok(implied);
+    };
+    held.grow(FIRST_CARRIED as u64)?;
+    let mut queue = vec![own];
+    let mut passing = held.empty_like();
+    while let Some(binding) = queue.pop() {
+        passing.shrink(passing.bytes());
+        let Some(outcomes) = outcomes(engine, Some(binding), staged_points, &mut passing)? else {
+            continue;
+        };
+        for (name, change) in outcomes.by_outcome() {
+            if matches!(change, Some((_, true))) {
+                continue;
+            }
+            let next = implied_binding(engine, binding.id, name, staged_points)?;
+            if next.id == of {
+                return Err(StorageError::Serialization(format!(
+                    "label {of} implies itself through label {}",
+                    binding.id
+                )));
+            }
+            if implied.contains(&next.id) {
+                continue;
+            }
+            held.grow(PER_CARRIED as u64)?;
+            implied.insert(next.id);
+            if !go_on(next.id) {
+                return Ok(implied);
+            }
+            queue.push(next);
+        }
+    }
+    Ok(implied)
+}
+
+/// The binding of `name`, which the definition of label `by` implies: a label
+/// implied has an identity.
+fn implied_binding(
+    engine: &StorageEngine,
+    by: LabelId,
+    name: &str,
+    staged_points: StagedPoints<'_>,
+) -> StorageResult<LabelBinding> {
+    current_binding(engine, name, staged_points)?
+        .filter(|b| b.live_id().is_some())
+        .ok_or_else(|| {
+            StorageError::Serialization(format!(
+                "label {by} implies :{name}, which has no identity"
+            ))
+        })
 }
 
 /// Whether some interpretation of `schema` asks of the types implying it what
@@ -430,6 +547,23 @@ impl Implying<'_> {
         &self,
         mut judge: impl FnMut(&LabelSchema) -> Option<String>,
     ) -> StorageResult<Option<String>> {
+        self.find_type(|child| {
+            let identity = identity_record(self.engine, self.staged_points, child)?;
+            let name = identity_name(child, &identity)?;
+            // A record is written and removed with the definition that states
+            // it. One without the other is a commit still being applied.
+            let child =
+                definition(self.engine, name, self.staged_points)?.ok_or(StorageError::Conflict)?;
+            Ok(judge(&child))
+        })
+    }
+
+    /// What `judge` answers for the first of them it answers for, given by
+    /// identity alone.
+    fn find_type<T>(
+        &self,
+        mut judge: impl FnMut(LabelId) -> StorageResult<Option<T>>,
+    ) -> StorageResult<Option<T>> {
         let prefix = implied_by_prefix(self.parent);
         // The attempt's own records, and then the stored ones it leaves.
         let staged = self
@@ -441,7 +575,7 @@ impl Implying<'_> {
             .take_while(|((part, key), _)| *part == Partition::Schema && key.starts_with(&prefix));
         for ((_, key), value) in staged {
             if value.is_some()
-                && let Some(found) = self.judged(key, &mut judge)?
+                && let Some(found) = judge(self.implying(key)?)?
             {
                 return Ok(Some(found));
             }
@@ -454,34 +588,26 @@ impl Implying<'_> {
             {
                 continue;
             }
-            if let Some(found) = self.judged(&key, &mut judge)? {
+            if let Some(found) = judge(self.implying(&key)?)? {
                 return Ok(Some(found));
             }
         }
         Ok(None)
     }
 
-    /// What `judge` finds in the type the record at `key` names.
-    fn judged(
-        &self,
-        key: &[u8],
-        judge: &mut impl FnMut(&LabelSchema) -> Option<String>,
-    ) -> StorageResult<Option<String>> {
+    /// The type the record at `key` names.
+    fn implying(&self, key: &[u8]) -> StorageResult<LabelId> {
         if let Some(budget) = self.budget {
             budget.check()?;
         }
-        let Some((_, child)) = decode_implied_by_key(key) else {
-            return Err(StorageError::Serialization(format!(
-                "a reverse implication record of label {} has a key of {} bytes",
-                self.parent,
-                key.len()
-            )));
-        };
-        let name = Closures::new(self.engine, self.staged_points).name_of(child)?;
-        // A record is written and removed with the definition that states it.
-        // One without the other is a commit still being applied.
-        let child =
-            definition(self.engine, &name, self.staged_points)?.ok_or(StorageError::Conflict)?;
-        Ok(judge(&child))
+        decode_implied_by_key(key)
+            .map(|(_, child)| child)
+            .ok_or_else(|| {
+                StorageError::Serialization(format!(
+                    "a reverse implication record of label {} has a key of {} bytes",
+                    self.parent,
+                    key.len()
+                ))
+            })
     }
 }

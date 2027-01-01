@@ -616,6 +616,19 @@ impl<'a> LocalSchemaStore<'a> {
             .record_condition(Partition::Schema, &encode_label_current_revision_key(name))?)
     }
 
+    /// The revision of the definition label `name` has now, zero for none.
+    /// Read past every view: a commit in flight holds a view below changes
+    /// already made.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, or a binding that does not decode.
+    pub fn latest_label_revision(&self, name: &str) -> StoreResult<u64> {
+        Ok(self
+            .binding(name)?
+            .map_or(0, |binding| binding.declared_revision()))
+    }
+
     /// The commit that last changed the definition of edge type `name`, as
     /// [`Self::label_changed_at`].
     ///
@@ -1499,6 +1512,41 @@ fn is_implied_txn(txn: &Transaction, parent: LabelId, budget: &QueryBudget) -> S
     Ok(implied)
 }
 
+/// Read the reverse implications of label `parent` as `txn` sees them, its
+/// own staged ones included, into `into`; `held` pays for the room they take.
+fn read_implying_types(
+    txn: &Transaction,
+    parent: LabelId,
+    budget: &QueryBudget,
+    into: &mut Vec<(LabelId, ImplicationState)>,
+    held: &mut MemoryCharge<'_>,
+) -> StoreResult<()> {
+    txn.prefix_for_each(
+        Partition::Schema,
+        &implied_by_prefix(parent),
+        budget,
+        |key, value| {
+            let record = decode_implied_by_key(key)
+                .and_then(|(_, child)| Some((child, ImplicationState::decode(value)?)))
+                .ok_or_else(|| StoreError::Decode {
+                    kind: "reverse implication",
+                    message: format!(
+                        "a record of label {parent} has a key of {} and a value of {} bytes",
+                        key.len(),
+                        value.len()
+                    ),
+                })?;
+            if into.len() == into.capacity() {
+                let more = into.len().max(4);
+                held.grow((more * core::mem::size_of_val(&record)) as u64)?;
+                into.reserve_exact(more);
+            }
+            into.push(record);
+            Ok::<_, StoreError>(())
+        },
+    )
+}
+
 /// Stage the reverse implications of label `from` under `to` instead. The
 /// list read first is charged to `budget` while it is held, the staged
 /// records until `budget` is let go.
@@ -1510,30 +1558,7 @@ fn move_implying_types(
 ) -> StoreResult<()> {
     let mut held = budget.empty_charge();
     let mut moving: Vec<(LabelId, ImplicationState)> = Vec::new();
-    txn.prefix_for_each(
-        Partition::Schema,
-        &implied_by_prefix(from),
-        budget,
-        |key, value| {
-            let record = decode_implied_by_key(key)
-                .and_then(|(_, child)| Some((child, ImplicationState::decode(value)?)))
-                .ok_or_else(|| StoreError::Decode {
-                    kind: "reverse implication",
-                    message: format!(
-                        "a record of label {from} has a key of {} and a value of {} bytes",
-                        key.len(),
-                        value.len()
-                    ),
-                })?;
-            if moving.len() == moving.capacity() {
-                let more = moving.len().max(4);
-                held.grow((more * core::mem::size_of_val(&record)) as u64)?;
-                moving.reserve_exact(more);
-            }
-            moving.push(record);
-            Ok::<_, StoreError>(())
-        },
-    )?;
+    read_implying_types(txn, from, budget, &mut moving, &mut held)?;
     let before = txn.write_budget();
     txn.charge_writes_to(Some(std::sync::Arc::clone(budget)));
     for (child, state) in moving {
@@ -1736,6 +1761,42 @@ impl LocalSchemaStore<'_> {
                     });
                 };
                 if reached.insert(child) {
+                    pending.push(child);
+                }
+            }
+        }
+        Ok(reached.into_iter().collect())
+    }
+
+    /// [`Self::implying_types_at`] of the one label, as `txn` sees the
+    /// catalog, and held to it: the commit is refused when a type has joined
+    /// or left the set since the view, a label no type implied included. What
+    /// is read is charged to `budget`, the answer until the query ends.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, a reverse implication record that is not one, or
+    /// the budget's refusal.
+    pub fn implying_types_txn(
+        &self,
+        txn: &mut Transaction,
+        label: LabelId,
+        budget: &QueryBudget,
+    ) -> StoreResult<Vec<LabelId>> {
+        // One entry of the set, with what its tree keeps beside it.
+        const PER_TYPE: usize = 4 * core::mem::size_of::<LabelId>();
+        let mut held = budget.empty_charge();
+        let mut direct: Vec<(LabelId, ImplicationState)> = Vec::new();
+        let mut reached: std::collections::BTreeSet<LabelId> = [label].into();
+        let mut pending: Vec<LabelId> = vec![label];
+        while let Some(parent) = pending.pop() {
+            claim_implying_types_complete(txn, parent);
+            direct.clear();
+            read_implying_types(txn, parent, budget, &mut direct, &mut held)?;
+            for &(child, _) in &direct {
+                if !reached.contains(&child) {
+                    budget.reserve(PER_TYPE as u64)?.keep_until_query_ends();
+                    reached.insert(child);
                     pending.push(child);
                 }
             }

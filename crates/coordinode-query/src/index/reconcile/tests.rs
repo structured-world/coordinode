@@ -1,4 +1,5 @@
 use super::*;
+use crate::index::overlap::ChangeScope;
 use coordinode_core::namespace::NamespaceId;
 use coordinode_core::txn::timestamp::{Timestamp, TimestampOracle};
 use coordinode_core::txn::write_concern::WriteConcern;
@@ -82,6 +83,7 @@ fn a_change_waits_for_the_previous_one_to_be_folded() {
         &mut direct(&engine),
         GenerationId::from_raw(2_000),
         &[(thing, "Thing".to_string())],
+        &ChangeScope::default(),
     );
 
     match refused {
@@ -434,8 +436,14 @@ impl Proposed {
         schemas
             .publish_candidate_txn(&mut txn, &schema)
             .expect("publish the candidate");
-        propose_parts_txn(&engine, &mut txn, operation, &[(thing, "Thing".into())])
-            .expect("propose the parts");
+        propose_parts_txn(
+            &engine,
+            &mut txn,
+            operation,
+            &[(thing, "Thing".into())],
+            &ChangeScope::default(),
+        )
+        .expect("propose the parts");
         commit(&mut txn).expect("commit the candidate");
         drop(txn);
         Self {
@@ -809,6 +817,7 @@ fn a_change_is_proposed_on_indexes_folded_since_they_were_listed() {
         &mut txn,
         change,
         &[(thing, "Thing".to_string())],
+        &ChangeScope::default(),
     )
     .expect("propose");
     commit(&mut txn).expect("nothing changed since the indexes were read");
@@ -823,6 +832,45 @@ fn a_change_is_proposed_on_indexes_folded_since_they_were_listed() {
             "{def:?}"
         );
     }
+}
+
+/// The list of the concluded changes a publication has judged is paid for
+/// before it grows: a budget that only the listed indexes fit is refused
+/// there. Bug prevented: the list grew out of the budget's sight.
+#[test]
+fn the_changes_a_publication_judges_are_paid_for() {
+    use coordinode_core::budget::QueryBudget;
+
+    let (unfolded, holder) = Unfolded::above(unknown);
+    holder.end();
+    let thing = unfolded.label("Thing");
+    let listing = QueryBudget::new(u64::MAX);
+    let listed = LocalIndexStore::new(&unfolded.engine)
+        .definitions_where(|_| true, &listing)
+        .expect("list");
+    assert_eq!(listed.len(), 1, "the lookup alone");
+    let propose = |limit: u64| {
+        let mut txn = unfolded.begin();
+        txn.charge_writes_to(Some(std::sync::Arc::new(QueryBudget::new(limit))));
+        propose_parts_txn(
+            &unfolded.engine,
+            &mut txn,
+            GenerationId::from_raw(2_000),
+            &[(thing, "Thing".to_string())],
+            &ChangeScope::default(),
+        )
+    };
+
+    let refused = propose(listing.memory_peak());
+    assert!(
+        matches!(&refused, Err(StoreError::Budget(_))),
+        "{refused:?}"
+    );
+    let judged = propose(u64::MAX);
+    assert!(
+        matches!(&judged, Err(StoreError::PartsNotFolded { label, .. }) if *label == thing),
+        "{judged:?}"
+    );
 }
 
 /// A fold taking back the parts of one label leaves a change proposed on
@@ -841,6 +889,7 @@ fn a_proposed_change_stands_on_the_fold_of_another_label() {
         &mut txn,
         change,
         &[(other, "Other".to_string())],
+        &ChangeScope::default(),
     )
     .expect("propose");
 
@@ -893,6 +942,7 @@ fn a_proposed_change_is_refused_by_another_change_of_its_index() {
                 &mut txn,
                 GenerationId::from_raw(2_000),
                 &[(thing, "Thing".to_string())],
+                &ChangeScope::default(),
             )
             .expect("propose");
             match &change {
