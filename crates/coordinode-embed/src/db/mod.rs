@@ -2839,7 +2839,8 @@ impl Database {
     pub fn execute_sql(&self, query: &str) -> Result<Vec<Row>, DatabaseError> {
         let deadline = self.statement_deadline(Instant::now(), None, None);
         let prepared = self.prepare_sql(query)?;
-        self.run_sql(&prepared, deadline, HandBack::Nothing)
+        self.run_sql(&prepared, None, deadline, HandBack::Nothing)
+            .map(|result| result.rows)
     }
 
     /// Parse and lower `query`, or find it already lowered: what a server
@@ -2867,9 +2868,10 @@ impl Database {
     }
 
     /// Run `statement` for a server that admitted it: it ends at `deadline`,
-    /// whatever the database's own statement timeout. The rows of one that
-    /// changed the schema are given once the next statement can use it
-    /// ([`Answered::when_in_view`]).
+    /// whatever the database's own statement timeout. It reads a view holding
+    /// every commit through `after_ts`, when given, waiting for one within
+    /// that time. The answer of one that changed the schema is given once the
+    /// next statement can use it ([`Answered::when_in_view`]).
     ///
     /// # Errors
     ///
@@ -2878,11 +2880,13 @@ impl Database {
     pub fn execute_admitted_sql(
         &self,
         statement: &PreparedSql,
+        after_ts: Option<u64>,
         deadline: Option<Instant>,
-    ) -> Result<AdmittedRun<Answered<Vec<Row>>>, DatabaseError> {
+    ) -> Result<AdmittedRun<Answered<CypherResult>>, DatabaseError> {
         let (mut unapplied, mut in_view) = (None, None);
-        let rows = self.run_sql(
+        let result = self.run_sql(
             statement,
+            after_ts,
             deadline,
             HandBack::Locked {
                 unapplied: &mut unapplied,
@@ -2891,17 +2895,19 @@ impl Database {
         )?;
         Ok(match unapplied {
             Some(_) => AdmittedRun::AdmitAgain(()),
-            None => AdmittedRun::Done(Answered::new(rows, in_view)),
+            None => AdmittedRun::Done(Answered::new(result, in_view)),
         })
     }
 
     fn run_sql(
         &self,
         statement: &PreparedSql,
+        after_ts: Option<u64>,
         deadline: Option<Instant>,
         hand_back: HandBack<'_>,
-    ) -> Result<Vec<Row>, DatabaseError> {
+    ) -> Result<CypherResult, DatabaseError> {
         let mut session = self.capture_session();
+        session.causal.after_ts = after_ts;
         session.budget = statement_budget(self.query_memory_limit, deadline, None);
         self.run_cached(
             &statement.cached,
@@ -2913,7 +2919,7 @@ impl Database {
             None,
             hand_back,
         )
-        .map(|(rows, _, _)| rows)
+        .map(|(rows, write_stats, _)| CypherResult { rows, write_stats })
     }
 
     /// Execute a Cypher query with bound parameters.

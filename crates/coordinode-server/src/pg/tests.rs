@@ -977,6 +977,13 @@ async fn a_simple_query_waits_out_transient_lag_within_its_timeout() {
             other
                 .simple_query("SET statement_timeout TO 0; INSERT INTO Lag (id) VALUES (2)")
                 .await
+                .expect("the ordinary write runs");
+            // Read where it was written: another connection may be answered
+            // from a view below an earlier commit still landing.
+            other
+                .simple_query("SELECT id FROM Lag WHERE id = 2")
+                .await
+                .expect("select")
         })
     };
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -986,18 +993,89 @@ async fn a_simple_query_waits_out_transient_lag_within_its_timeout() {
     );
     release.send(()).expect("release");
     holder.join().expect("holder");
-    tokio::time::timeout(std::time::Duration::from_secs(20), writer)
+    let read = tokio::time::timeout(std::time::Duration::from_secs(20), writer)
         .await
         .expect("it lands once the apply resumes")
-        .expect("task")
-        .expect("the ordinary write runs");
-    let rows = data_rows(
-        &client
-            .simple_query("SELECT id FROM Lag WHERE id = 2")
+        .expect("task");
+    assert_eq!(data_rows(&read).len(), 1, "the ordinary write landed");
+    node.shutdown().await.expect("shutdown");
+}
+
+/// A connection reads what it wrote: a `SELECT` after its own acknowledged
+/// `INSERT` waits, within its statement timeout, for an earlier-stamped commit
+/// still landing that keeps the row out of every complete view. Another
+/// connection, which wrote nothing, is answered from the view there is. On a
+/// standalone node and on a member of a group alike.
+/// Bug prevented: the connection did not carry its commit to its next
+/// statement, which then answered without the row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_reads_its_own_write_behind_an_earlier_commit() {
+    use tokio_postgres::error::SqlState;
+
+    const READ: &str = "SELECT id FROM Own WHERE id = 1";
+    let slots =
+        || coordinode_embed::replication::routing::CheckedRoutingLimits::default().command_slots();
+
+    let dir = TempDir::new().expect("temp dir");
+    let standalone = Arc::new(RwLock::new(Database::open(dir.path()).expect("open db")));
+    let (member, node, _member_dir) =
+        crate::services::cypher::tests::raft_statement_executor().await;
+    let served = [
+        (
+            "standalone",
+            Arc::clone(&standalone),
+            listen(standalone, slots()).await,
+        ),
+        (
+            "member",
+            member.database().clone(),
+            listen_timed(member.database().clone(), slots(), member).await,
+        ),
+    ];
+    for (mode, database, port) in served {
+        let writer = client(port, coordinode_core::namespace::DEFAULT_NAMESPACE).await;
+        let other = client(port, coordinode_core::namespace::DEFAULT_NAMESPACE).await;
+        writer
+            .simple_query("CREATE TABLE Own (id BIGINT PRIMARY KEY)")
             .await
-            .expect("select"),
-    );
-    assert_eq!(rows.len(), 1, "the ordinary write landed");
+            .expect("create");
+
+        let engine = database.read().engine_shared();
+        let oracle = engine.oracle().expect("an oracle");
+        let (_, landing) = engine
+            .pending_commits()
+            .admit_allocated(|| oracle.next().as_raw(), Vec::new(), Vec::new(), None)
+            .expect("hold an earlier commit in flight");
+        writer
+            .simple_query("INSERT INTO Own (id) VALUES (1)")
+            .await
+            .expect("insert");
+
+        writer
+            .simple_query("SET statement_timeout TO 300")
+            .await
+            .expect("set");
+        let waited = writer.simple_query(READ).await;
+        assert_eq!(
+            waited.as_ref().err().and_then(|e| e.code()),
+            Some(&SqlState::QUERY_CANCELED),
+            "{mode}: no view holds the row yet: {waited:?}"
+        );
+        other
+            .simple_query("SET statement_timeout TO 300")
+            .await
+            .expect("set");
+        let rows = other.simple_query(READ).await.expect("waits for nothing");
+        assert_eq!(data_rows(&rows).len(), 0, "{mode}: the view there is");
+
+        drop(landing);
+        writer
+            .simple_query("SET statement_timeout TO 0")
+            .await
+            .expect("no limit");
+        let rows = writer.simple_query(READ).await.expect("select");
+        assert_eq!(data_rows(&rows).len(), 1, "{mode}: its own row");
+    }
     node.shutdown().await.expect("shutdown");
 }
 
