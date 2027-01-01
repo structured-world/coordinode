@@ -108,9 +108,8 @@ fn a_store_reads_its_blocks_through_the_ring() {
     let engine = StorageEngine::open(&config).expect("reopen");
     let before = kernel_rings();
     let full_size: Vec<_> = before.iter().filter(|(_, ring)| ring.0 >= 256).collect();
-    let [(ring, (_, completed_before))] = full_size[..] else {
-        panic!("not one full-size ring of the store: {before:?}");
-    };
+    assert_eq!(full_size.len(), 1, "the store's full-size ring: {before:?}");
+    let (ring, (_, completed_before)) = full_size[0];
     // Far enough apart to lie in different blocks.
     let asked: Vec<u32> = (0..4096).step_by(256).collect();
     let keys: Vec<Vec<u8>> = asked.iter().map(|&i| key(i)).collect();
