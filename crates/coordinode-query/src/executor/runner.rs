@@ -25690,9 +25690,23 @@ fn execute_alter_node_type_implies(
             // move with it, by the same labels. Every other label's postings
             // and entries stay put.
             let affected = implication_delta(&store, txn, label, next.implies(), &wanted)?;
+            // They are the ones it moves whatever becomes of the changes
+            // still being certified: one that could make them others refuses
+            // this one.
+            let scope = crate::index::overlap::admit_changes_txn(
+                engine,
+                txn,
+                &[crate::index::overlap::ImpliesChange {
+                    label,
+                    before: next.implies(),
+                    after: &wanted,
+                    at_commit: false,
+                }],
+                &|name| (name == label).then_some(&next),
+            )?;
             let indexes = LocalIndexStore::new(engine);
             let op = indexes.allocate_generation_txn(txn)?;
-            crate::index::reconcile::propose_parts_txn(engine, txn, op, &affected)?;
+            crate::index::reconcile::propose_parts_txn(engine, txn, op, &affected, &scope)?;
             // The facts stay in force; the candidate is the implication.
             next.schema_revision = next_revision(&next)?;
             next.set_candidate(LabelCandidate {
@@ -25986,6 +26000,31 @@ fn execute_create_node_type(
         true,
         &|_| None,
     )?;
+    if !schema.implies().is_empty() {
+        // The name may have been implied before this first definition of it.
+        crate::executor::label_kinds::admit_first_implication(
+            ctx.engine,
+            &mut ctx.txn,
+            &schema,
+            &|label| {
+                (label == name).then(|| crate::executor::label_kinds::Defined {
+                    implies: schema.implies(),
+                    first: true,
+                })
+            },
+        )?;
+        crate::index::overlap::admit_changes_txn(
+            ctx.engine,
+            &mut ctx.txn,
+            &[crate::index::overlap::ImpliesChange {
+                label: name,
+                before: &[],
+                after: schema.implies(),
+                at_commit: true,
+            }],
+            &|label| (label == name).then_some(&schema),
+        )?;
+    }
 
     // Persist new schema + current-revision pointer atomically.
     ctx.save_current_label_schema(&schema)?;

@@ -1019,6 +1019,7 @@ fn allocated_by_a_change_of_task(engine: &StorageEngine, oracle: &TimestampOracl
             &mut txn,
             coordinode_modality::index_def::GenerationId::from_raw(10_000),
             &[(label, "Task".to_string())],
+            &coordinode_query::index::overlap::ChangeScope::default(),
         )
     });
     proposed.expect("proposed");

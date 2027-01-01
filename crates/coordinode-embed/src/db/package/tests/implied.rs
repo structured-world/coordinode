@@ -274,9 +274,12 @@ fn a_label_changed_under_a_pending_implication_still_fits_it() {
 #[test]
 fn implications_still_being_proved_close_no_cycle() {
     let (mut db, _dir) = open();
-    for name in ["Draft", "Issue", "Story"] {
-        db.execute_cypher(&format!("CREATE NODE TYPE {name} WITH (title: STRING)"))
-            .expect(name);
+    for ddl in [
+        "CREATE NODE TYPE Draft WITH (title: STRING)",
+        "CREATE NODE TYPE Story WITH (title: STRING)",
+        "CREATE NODE TYPE Issue IMPLIES (Story) WITH (title: STRING)",
+    ] {
+        db.execute_cypher(ddl).expect(ddl);
     }
     let older = db.begin_catalog_txn();
     occupy_the_only_seat(&db);
@@ -318,28 +321,16 @@ fn implications_still_being_proved_close_no_cycle() {
         );
         assert_eq!(recorded(&db), pending, "{child} to {parent}");
     };
-    // Before `Issue` has a change of its own pending, which would refuse any
-    // other of it first.
     refused_as_cycle("Issue", "Draft");
-    let two = publish(&db, vec![implying("Issue", "Story")]).expect("a chain is no cycle");
-    let pending = recorded(&db);
-    assert_eq!(pending.len(), 2);
-    assert!(
-        pending
-            .values()
-            .all(|state| matches!(state, ImplicationState::Candidate(_))),
-        "{pending:?}"
-    );
+    // Through what `Issue` implies in force already.
     refused_as_cycle("Story", "Draft");
 
     let operation = one.report.objects[0].operation.expect("certified");
     assert!(db.cancel_index_build(operation).expect("cancel"));
     let closes_no_more = publish(&db, vec![implying("Story", "Draft")]).expect("withdrawn");
     drop(older);
-    for published in [&two, &closes_no_more] {
-        let readiness = db.await_schema(published, WAIT).expect("await");
-        assert!(readiness.all_ready(), "{readiness:?}");
-    }
+    let readiness = db.await_schema(&closes_no_more, WAIT).expect("await");
+    assert!(readiness.all_ready(), "{readiness:?}");
     assert!(user_named(&db, "Draft").implies().is_empty());
     assert_eq!(user_named(&db, "Story").implies(), ["Draft"]);
     assert_recorded_as_defined(&db, "in force");
@@ -1007,8 +998,8 @@ fn a_change_of_an_implication_reads_only_what_is_linked_to_it() {
         assert_beside("activation", &activated, &unrelated);
         assert_eq!(
             enumerated(&db, &activated),
-            ["Sub", "Task"],
-            "only the types that move with Task"
+            ["Reminder", "Sub", "Task"],
+            "only the types that move with Task, and those implying the new type"
         );
         assert_recorded_as_defined(&db, "in force");
 

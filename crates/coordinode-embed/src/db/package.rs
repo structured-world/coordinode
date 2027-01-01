@@ -722,6 +722,7 @@ impl Database {
         // judged with every one of them in place at once: they are put in
         // force together, so their moves are one change.
         let affected = moved_labels(&store, txn, &staged)?;
+        let scope = self.admit_implications(txn, &staged)?;
 
         let changes = staged.values().any(|l| l.dirty) || !edge_writes.is_empty();
         if !changes {
@@ -761,6 +762,7 @@ impl Database {
                 txn,
                 operation,
                 &affected,
+                &scope,
             )?;
         }
         let mut certifications = Vec::new();
@@ -817,6 +819,61 @@ impl Database {
             )?;
         }
         Ok(())
+    }
+
+    /// Hold what the package makes its types imply, judged as one change,
+    /// against the changes of other publications not concluded yet, and what
+    /// its new types imply from its commit on against the stored nodes of the
+    /// types that implied their names before. The answer is what the parts of
+    /// concluded changes are held to.
+    fn admit_implications(
+        &self,
+        txn: &mut Transaction<'_>,
+        staged: &BTreeMap<String, StagedLabel>,
+    ) -> Result<coordinode_query::index::overlap::ChangeScope, StagingRefusal> {
+        use coordinode_query::index::overlap::ImpliesChange;
+        // A label the package keeps as it is is read in the transaction, as
+        // one it does not name.
+        let own = |name: &str| staged.get(name).filter(|l| l.dirty).map(|l| &l.schema);
+        let defined = |name: &str| {
+            staged.get(name).filter(|l| l.dirty).map(|l| {
+                coordinode_query::executor::label_kinds::Defined {
+                    implies: l.schema.implies(),
+                    first: l.read_revision.is_none(),
+                }
+            })
+        };
+        let mut changes = Vec::new();
+        for (name, label) in staged.iter().filter(|(_, l)| l.dirty) {
+            let in_force = label.schema.implies();
+            let new = label.read_revision.is_none();
+            if new {
+                coordinode_query::executor::label_kinds::admit_first_implication(
+                    &self.engine,
+                    txn,
+                    &label.schema,
+                    &defined,
+                )
+                .map_err(DatabaseError::from)?;
+            }
+            let (before, after): (&[String], &[String]) = match &label.implies_change {
+                Some(after) => (in_force, after),
+                None if new => (&[], in_force),
+                None => continue,
+            };
+            changes.push(ImpliesChange {
+                label: name,
+                before,
+                after,
+                at_commit: label.implies_change.is_none(),
+            });
+        }
+        Ok(coordinode_query::index::overlap::admit_changes_txn(
+            &self.engine,
+            txn,
+            &changes,
+            &own,
+        )?)
     }
 
     /// Stage the indexes the package's constraints own, each object taking

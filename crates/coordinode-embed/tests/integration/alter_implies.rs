@@ -25,13 +25,13 @@ fn with_things(mut db: Database) -> Database {
     db
 }
 
-fn count(db: &mut Database, query: &str) -> usize {
+pub(super) fn count(db: &mut Database, query: &str) -> usize {
     db.execute_cypher(query)
         .unwrap_or_else(|e| panic!("{query}: {e}"))
         .len()
 }
 
-fn refused(db: &mut Database, query: &str) -> String {
+pub(super) fn refused(db: &mut Database, query: &str) -> String {
     match db.execute_cypher(query) {
         Ok(rows) => panic!("{query} was accepted: {rows:?}"),
         Err(e) => e.to_string(),
@@ -199,7 +199,7 @@ fn folded(db: &Database) -> bool {
 /// a fold is background work, which a slow shared CI host runs late. The
 /// failure names the change waited for and what is left, read in the same
 /// look that found it unfolded.
-fn await_folded_after(db: &Database, change: &str) {
+pub(super) fn await_folded_after(db: &Database, change: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let left = unfolded(db);
@@ -315,14 +315,14 @@ fn a_change_follows_one_whose_fold_was_held_back() {
 
 /// A commit in flight, admitted between the proof of the next change and the
 /// write that puts it in force: it holds the fold of that change back.
-struct Held {
+pub(super) struct Held {
     end: std::sync::mpsc::Sender<()>,
     thread: std::thread::JoinHandle<()>,
 }
 
 impl Held {
     /// Run `change` with the commit admitted under its conclusion.
-    fn under(db: &Database, change: &str) -> Self {
+    pub(super) fn under(db: &Database, change: &str) -> Self {
         use std::sync::mpsc::channel;
 
         let engine = db.engine_shared();
@@ -351,7 +351,7 @@ impl Held {
         held
     }
 
-    fn end(self) {
+    pub(super) fn end(self) {
         self.end.send(()).expect("the holder waits");
         self.thread.join().expect("the commit ends");
     }
@@ -499,7 +499,7 @@ fn a_count_the_fold_lands_in_counts_every_carrier_once() {
 }
 
 /// Told when the next change to wait for a fold has parked.
-fn next_fold_wait() -> std::sync::mpsc::Receiver<()> {
+pub(super) fn next_fold_wait() -> std::sync::mpsc::Receiver<()> {
     let (parked, waits) = std::sync::mpsc::channel();
     *coordinode_query::index::lifecycle::ON_FOLD_WAIT.lock() =
         Some(Box::new(move || parked.send(()).unwrap_or_default()));
@@ -507,10 +507,10 @@ fn next_fold_wait() -> std::sync::mpsc::Receiver<()> {
 }
 
 /// How long a test waits for a change to park before it fails.
-const PARKS_WITHIN: std::time::Duration = std::time::Duration::from_secs(20);
+pub(super) const PARKS_WITHIN: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Run `query` on a handle other statements use at the same time.
-fn run(
+pub(super) fn run(
     db: &Database,
     query: &str,
 ) -> Result<Vec<coordinode_query::executor::row::Row>, coordinode_embed::DatabaseError> {
@@ -809,7 +809,7 @@ fn counts_agree_with_scans_across_every_transition() {
 }
 
 /// Run `statement` in its own transaction and return its commit timestamp.
-fn commit(db: &mut Database, statement: &str) -> u64 {
+pub(super) fn commit(db: &mut Database, statement: &str) -> u64 {
     let tx = db.begin_transaction().expect("begin");
     db.execute_in_transaction(tx, statement, None)
         .unwrap_or_else(|e| panic!("{statement}: {e}"));
