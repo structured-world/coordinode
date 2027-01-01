@@ -109,6 +109,8 @@ let rows = client
     .await?;
 ```
 
+**A PostgreSQL connection is one causal session too.** The server keeps the largest receipt of each connection and bounds its later statements by it, since a PostgreSQL client cannot pass one along: a `SELECT` finds what the same connection inserted, waiting within its `statement_timeout` when an earlier commit is still landing. Another connection is another session and is not bound by it, so with a connection pool, run a read that must see a write on the connection that wrote.
+
 **Carrying the dependency to another session.** Independent clients are independent sessions. When one must see what another wrote or read (a job handed to another process, a CDC consumer passing work on), the first hands over its bookmark and the second adopts it; the bookmark of a session that only read carries the state it observed, never a later point:
 
 ```rust

@@ -35,6 +35,7 @@ use pgwire::api::{ClientInfo, PgWireServerHandlers, Type};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::tokio::process_socket;
 
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -70,6 +71,10 @@ struct PgBackend {
     /// The statement timeout this connection set; `None` for the server's.
     // no-std: spin::Mutex; taken once per statement.
     statement_timeout: parking_lot::Mutex<Option<StatementTimeout>>,
+    /// The latest commit this connection wrote or read, 0 before any. Its
+    /// next statement reads a view holding it: a PostgreSQL client has no way
+    /// to name such a bound itself.
+    observed_ts: AtomicU64,
 }
 
 impl PgBackend {
@@ -85,6 +90,7 @@ impl PgBackend {
             slots,
             executor,
             statement_timeout: parking_lot::Mutex::new(None),
+            observed_ts: AtomicU64::new(0),
         }
     }
 
@@ -408,19 +414,23 @@ impl PgBackend {
                     SlotWaitEnd::Closed => DatabaseError::MemberBusy,
                 })
             })?;
-        let rows = loop {
+        // The protocol runs a connection's statements one after another, so
+        // the bound is published by the same task that reads it here.
+        let observed = self.observed_ts.load(Ordering::Relaxed);
+        let after_ts = (observed > 0).then_some(observed);
+        let result = loop {
             let ran = crate::services::blocking(|| {
                 let ran = crate::services::read_by(database, deadline)?
-                    .execute_admitted_sql(&prepared, deadline)?;
+                    .execute_admitted_sql(&prepared, after_ts, deadline)?;
                 // The database is unlocked again: the wait holds up nobody.
                 Ok(match ran {
-                    AdmittedRun::Done(rows) => AdmittedRun::Done(rows.when_in_view(deadline)?),
+                    AdmittedRun::Done(result) => AdmittedRun::Done(result.when_in_view(deadline)?),
                     AdmittedRun::AdmitAgain(()) => AdmittedRun::AdmitAgain(()),
                 })
             })
             .map_err(refused)?;
             match ran {
-                AdmittedRun::Done(rows) => break rows,
+                AdmittedRun::Done(result) => break result,
                 // The lead moved under it before it proposed anything.
                 AdmittedRun::AdmitAgain(()) => self
                     .databases
@@ -429,10 +439,19 @@ impl PgBackend {
                     .map_err(refused)?,
             }
         };
+        let stats = &result.write_stats;
+        let receipt = crate::services::causal::receipt(
+            stats.commit_ts,
+            stats.applied_index,
+            stats.read_ts,
+            self.executor.history(),
+        );
+        self.observed_ts
+            .fetch_max(receipt.operation_time, Ordering::Relaxed);
         if prepared.writes() {
             return Ok(Response::Execution(command_tag(statement)));
         }
-        query_response(&rows).map_err(wire_error)
+        query_response(&result.rows).map_err(wire_error)
     }
 
     /// Apply a statement about the connection's statement timeout.
