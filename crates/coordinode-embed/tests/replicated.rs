@@ -2619,6 +2619,35 @@ async fn followers_reach_the_leader(members: &[ReplicatedDatabase]) {
     }
 }
 
+/// Move the lead to member `to`. A transfer an election overtook is asked for
+/// again, of the member the whole group now follows: on a loaded machine the
+/// group may elect another one before the chosen one stands.
+async fn hand_over(members: &[ReplicatedDatabase], to: u64) {
+    let followed = || {
+        let leader = members[0].leader()?;
+        members
+            .iter()
+            .all(|m| m.leader() == Some(leader))
+            .then_some(leader)
+    };
+    loop {
+        wait_until("the group follows one leader", || followed().is_some()).await;
+        // Asked again: the lead may have moved since the wait ended.
+        let Some(leader) = followed() else { continue };
+        if leader == to {
+            return;
+        }
+        let leading = members.iter().find(|m| m.node_id() == leader).unwrap();
+        match leading.transfer_leadership(to).await {
+            Ok(())
+            | Err(ReplicationError::Consensus(
+                coordinode_raft::cluster::RaftNodeError::TransferSuperseded { .. },
+            )) => {}
+            Err(other) => panic!("handing over from {leader} to {to}: {other}"),
+        }
+    }
+}
+
 /// The namespace every member of these groups serves: the one the founder's
 /// single store created.
 const NAMESPACE: &str = coordinode_core::namespace::DEFAULT_NAMESPACE;
@@ -4584,22 +4613,14 @@ async fn a_routed_transaction_ends_with_its_lead_and_stays_ended() {
             .await
             .expect("written through follower 2");
 
-        members[0].transfer_leadership(3).await.unwrap();
-        wait_until("member 2 follows the new leader", || {
-            members[1].leader() == Some(3)
-        })
-        .await;
+        hand_over(&members, 3).await;
         let gone = run_in(&members[1], id, "RETURN 1 AS one").await;
         assert!(
             matches!(gone, Err(DatabaseError::UnknownTransaction(t)) if t == id),
             "the new leader never held it, got {gone:?}"
         );
 
-        members[2].transfer_leadership(1).await.unwrap();
-        wait_until("member 2 follows member 1 again", || {
-            members[1].leader() == Some(1)
-        })
-        .await;
+        hand_over(&members, 1).await;
         let still = members[1]
             .ingress()
             .commit(commit_of(id), Placement::Anywhere)
