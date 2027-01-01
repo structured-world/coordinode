@@ -3259,20 +3259,15 @@ impl Database {
     /// here so far, the one it met among them. Until one can, every run would
     /// read below that commit and be refused again. What holds the views back
     /// is a commit in flight stamped before it, however slow, or on a member
-    /// just elected a log that has not closed past it. A session that waits
-    /// for nothing runs again on the view there is.
+    /// just elected a log that has not closed past it. A commit stamped later
+    /// holds nothing up. `false` for a session that waits for nothing, when
+    /// no such view is there yet.
     ///
     /// # Errors
     ///
     /// As [`Self::await_view_holding`].
-    fn await_applied_in_view(&self, session: &QuerySession) -> Result<(), DatabaseError> {
-        // No log: the latest timestamp given out is at or above every commit
-        // landed.
-        let applied = self
-            .engine
-            .applied_commit_ceiling()
-            .unwrap_or_else(|| self.oracle.current().as_raw());
-        self.await_view_holding(applied, session).map(drop)
+    fn await_applied_in_view(&self, session: &QuerySession) -> Result<bool, DatabaseError> {
+        self.await_view_holding(self.engine.landed_commit_ceiling()?, session)
     }
 
     /// The view (exclusive) of a read that names no time, pinned: the latest
@@ -4860,8 +4855,13 @@ impl Database {
                 }) if run.reexecutable.get() && attempt < self.autocommit_attempts.get() => {
                     #[cfg(feature = "stage-timing")]
                     let retrying = Instant::now();
-                    tracing::debug!(attempt, %reason, "auto-commit statement refused at commit; running it again");
-                    self.await_applied_in_view(run.session)?;
+                    tracing::debug!(attempt, %reason, "auto-commit statement refused at commit");
+                    if !self.await_applied_in_view(run.session)? {
+                        return Err(DatabaseError::TransactionConflict {
+                            transaction: None,
+                            message: reason,
+                        });
+                    }
                     pause_before_rerun(&run.session.budget, backoff)?;
                     #[cfg(feature = "stage-timing")]
                     coordinode_storage::stage_timing::record("embed.retry", retrying);
