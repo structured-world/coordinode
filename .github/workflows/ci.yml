@@ -38,11 +38,18 @@ jobs:
   fmt:
     name: Format
     runs-on: ubuntu-latest
+    # Rust, protoc, mold and the cargo tools ready in one image, for the jobs
+    # that only compile or check. Jobs that run the database's tests build them
+    # in the same image and run them on the runner itself
+    # (scripts/ci/nextest.sh): in a container they would run as root and
+    # without io_uring, and test less.
+    container: &rust-ci
+      image: ghcr.io/structured-world/rust-ci:stable
+    defaults: &bash
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
       # Workspace members only: `--all` also walks path dependencies, which
       # takes in the vendored openraft sources kept in their upstream style.
       - name: Check formatting
@@ -51,9 +58,10 @@ jobs:
   parser:
     name: Generated parser
     runs-on: ubuntu-latest
+    container: *rust-ci
+    defaults: *bash
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
       - name: The committed parser matches the grammar
         run: cargo run --locked --manifest-path tools/pest-codegen/Cargo.toml -- --check
       - name: No parser generator in the product's build
@@ -73,14 +81,8 @@ jobs:
     permissions: &stop-after-failure
       contents: read
       actions: read
-    # Rust, protoc and mold ready in one image, for the jobs that only
-    # compile. Jobs that run tests stay on the runner itself: in a container
-    # they would run as root and without io_uring, and test less.
-    container: &rust-ci
-      image: ghcr.io/structured-world/rust-ci:stable
-    defaults: &bash
-      run:
-        shell: bash
+    container: *rust-ci
+    defaults: *bash
     steps:
       - uses: actions/checkout@v4
         with:
@@ -106,7 +108,6 @@ jobs:
     # surface in rustdoc, which no other job runs.
     runs-on: ubuntu-latest
     permissions: *stop-after-failure
-    # See the `clippy` job.
     container: *rust-ci
     defaults: *bash
     steps:
@@ -146,22 +147,6 @@ jobs:
       # Again after the minutes making room takes: the run may have failed.
       - uses: ./.github/actions/stop-after-failure
         if: steps.room.outputs.removed == 'true'
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          # The coverage run reads its profiles with llvm-profdata and llvm-cov.
-          components: llvm-tools-preview
-      - name: Install protobuf compiler and mold
-        # The protos import google/protobuf/*.proto, which ship with the
-        # headers package, not with protoc itself.
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q protobuf-compiler libprotobuf-dev mold
-          echo "protoc: $(protoc --version)"
-          mold --version
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
-      - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
       - name: Instrument the build for coverage
         # Every later cargo step builds into the one target directory with
         # coverage instrumentation, so the workspace compiles once and the
@@ -169,14 +154,18 @@ jobs:
         # paths are recorded relative to the workspace root, since the
         # analysis reads the report from a checkout in another directory.
         run: |
-          env_lines="$(cargo llvm-cov show-env --remap-path-prefix)"
-          eval "$(cargo llvm-cov show-env --sh --remap-path-prefix)"
+          env_lines="$(scripts/ci/in-image.sh cargo llvm-cov show-env --remap-path-prefix)"
+          eval "$(scripts/ci/in-image.sh cargo llvm-cov show-env --sh --remap-path-prefix)"
           while IFS='=' read -r name _; do
             printf '%s=%s\n' "$name" "${!name}" >> "$GITHUB_ENV"
           done <<< "$env_lines"
       # After the instrumentation, whose flags are part of the cache's key:
       # the external crates it holds were built with them.
       - uses: Swatinem/rust-cache@v2
+        with: &built-in-image
+          # Keyed by the image's compiler, which builds them.
+          cmd-format: scripts/ci/in-image.sh {0}
+          cache-bin: "false"
       - name: Run unit + integration tests (nextest)
         # A hosted runner's few cores, slowed further by the coverage
         # instrumentation, can starve Raft heartbeats and trigger spurious
@@ -187,18 +176,20 @@ jobs:
         # binary beside the test binaries, where the harness finds it.
         env:
           COORDINODE_TEST_RAFT_GENEROUS_TIMEOUTS: "1"
-        run: cargo nextest run --fail-fast --locked --all-features --workspace --partition count:${{ matrix.shard }}/3
+        run: >-
+          scripts/ci/nextest.sh --locked --all-features --workspace
+          -- --fail-fast --partition count:${{ matrix.shard }}/3
       - name: Run doc tests
         # Once, in the first part. The doc tests link the instrumented
         # libraries, so they carry the profiling runtime too.
         if: matrix.shard == 1
         env:
           RUSTDOCFLAGS: "-C instrument-coverage"
-        run: cargo test --locked --doc --all-features
+        run: scripts/ci/in-image.sh cargo test --locked --doc --all-features
       - name: Write the coverage report
         # Each part reports what its tests covered; the code analysis reads
         # the three reports together.
-        run: cargo llvm-cov report --lcov --output-path lcov-${{ matrix.shard }}.info
+        run: scripts/ci/in-image.sh cargo llvm-cov report --lcov --output-path lcov-${{ matrix.shard }}.info
       - name: Keep the coverage report for the code analysis
         uses: actions/upload-artifact@v4
         with:
@@ -270,20 +261,14 @@ jobs:
       # See the `test` job.
       - uses: ./.github/actions/stop-after-failure
         if: steps.room.outputs.removed == 'true'
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install protobuf compiler and mold
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q protobuf-compiler libprotobuf-dev mold
       - uses: Swatinem/rust-cache@v2
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
+        with: *built-in-image
       - name: Every case the common gate leaves out (nextest)
         # nextest refuses an empty selection, so a part with nothing to run
         # fails rather than passes.
         run: >-
-          cargo nextest run --fail-fast --locked --all-features --workspace
-          --ignore-default-filter -E 'not default()'
+          scripts/ci/nextest.sh --locked --all-features --workspace
+          -- --fail-fast --ignore-default-filter -E 'not default()'
           --partition count:${{ matrix.shard }}/4
 
   release-ignored:
@@ -299,27 +284,21 @@ jobs:
         with:
           submodules: recursive
       - uses: ./.github/actions/stop-after-failure
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install protobuf compiler and mold
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q protobuf-compiler libprotobuf-dev mold
       - uses: Swatinem/rust-cache@v2
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
+        with: *built-in-image
       - name: Mid-scale HNSW recall (nextest)
         # Named, so a rename leaves the selection empty and fails the job.
         run: >-
-          cargo nextest run --fail-fast --locked --all-features -p coordinode-vector
-          --run-ignored only -E 'test(=hnsw::tests::recall_mid_scale_l2_10k)'
+          scripts/ci/nextest.sh --locked --all-features -p coordinode-vector
+          -- --fail-fast --run-ignored only -E 'test(=hnsw::tests::recall_mid_scale_l2_10k)'
       - name: Columnar rows across a build without columnar support (nextest)
         # Every other job builds all features. A selection each, so a rename
         # of either test fails the job.
         run: |
           no_columnar() {
-            cargo nextest run --fail-fast --locked -p coordinode-storage --lib \
+            scripts/ci/nextest.sh --locked -p coordinode-storage --lib \
               --no-default-features --features lz4,zstd \
-              --ignore-default-filter --no-tests fail -E "test(=$1)"
+              -- --fail-fast --ignore-default-filter --no-tests fail -E "test(=$1)"
           }
           no_columnar engine::closed_sets::tests::what_is_recorded_of_a_table_outlives_a_build_that_opens_none
           no_columnar engine::core::oplog_journal_recovery_tests::purged_journal::a_columnar_row_this_build_cannot_apply_keeps_its_journal_entry
@@ -433,18 +412,12 @@ jobs:
         with:
           submodules: recursive
       - uses: ./.github/actions/stop-after-failure
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install protobuf compiler and mold
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q protobuf-compiler libprotobuf-dev mold
       - uses: Swatinem/rust-cache@v2
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
+        with: *built-in-image
       - name: Every case the common gate leaves out (nextest)
         run: >-
-          cargo nextest run --fail-fast --locked -p coordinode-embed ${{ matrix.features }}
-          --ignore-default-filter -E 'not default()'
+          scripts/ci/nextest.sh --locked -p coordinode-embed ${{ matrix.features }}
+          -- --fail-fast --ignore-default-filter -E 'not default()'
 
   test-result:
     name: Test
@@ -620,26 +593,14 @@ jobs:
         with:
           submodules: recursive
       - uses: ./.github/actions/stop-after-failure
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install protobuf compiler and mold (skip if present)
-        run: |
-          missing=()
-          command -v protoc >/dev/null 2>&1 || missing+=(protobuf-compiler libprotobuf-dev)
-          command -v mold >/dev/null 2>&1 || missing+=(mold)
-          if [ "${#missing[@]}" -gt 0 ]; then
-            sudo apt-get update && sudo apt-get install -y "${missing[@]}"
-          fi
-          echo "protoc: $(protoc --version)"
-          mold --version
       - uses: Swatinem/rust-cache@v2
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
+        with: *built-in-image
       - name: Nothing of replication in the dependency tree
-        run: scripts/embedded-without-replication.sh
+        run: scripts/ci/in-image.sh scripts/embedded-without-replication.sh
       - name: Clippy without replication
-        run: cargo clippy -p coordinode-embed --all-targets -- -D warnings
+        run: scripts/ci/in-image.sh cargo clippy -p coordinode-embed --all-targets -- -D warnings
       - name: Tests without replication (nextest)
-        run: cargo nextest run --fail-fast -p coordinode-embed
+        run: scripts/ci/nextest.sh -p coordinode-embed -- --fail-fast
 
   embedded-without-tenancy:
     name: Embedded library without tenancy
@@ -657,28 +618,20 @@ jobs:
         with:
           submodules: recursive
       - uses: ./.github/actions/stop-after-failure
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install protobuf compiler and mold (skip if present)
-        run: |
-          missing=()
-          command -v protoc >/dev/null 2>&1 || missing+=(protobuf-compiler libprotobuf-dev)
-          command -v mold >/dev/null 2>&1 || missing+=(mold)
-          if [ "${#missing[@]}" -gt 0 ]; then
-            sudo apt-get update && sudo apt-get install -y "${missing[@]}"
-          fi
-          echo "protoc: $(protoc --version)"
-          mold --version
       - uses: Swatinem/rust-cache@v2
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
+        with: *built-in-image
       - name: No access control in the build
-        run: scripts/embedded-without-tenancy.sh
+        run: scripts/ci/in-image.sh scripts/embedded-without-tenancy.sh
       - name: Clippy without tenancy
-        run: cargo clippy -p coordinode-embed --no-default-features --all-targets -- -D warnings
+        run: >-
+          scripts/ci/in-image.sh cargo clippy -p coordinode-embed --no-default-features
+          --all-targets -- -D warnings
       - name: Clippy without tenancy, with replication
-        run: cargo clippy -p coordinode-embed --no-default-features --features replication --all-targets -- -D warnings
+        run: >-
+          scripts/ci/in-image.sh cargo clippy -p coordinode-embed --no-default-features
+          --features replication --all-targets -- -D warnings
       - name: Tests without tenancy (nextest)
-        run: cargo nextest run --fail-fast -p coordinode-embed --no-default-features
+        run: scripts/ci/nextest.sh -p coordinode-embed --no-default-features -- --fail-fast
 
   build:
     name: Build
@@ -690,7 +643,6 @@ jobs:
     env:
       # See the `test` job: linked with mold.
       RUSTFLAGS: "-D warnings -C linker-features=-lld -C link-arg=-fuse-ld=mold"
-    # See the `clippy` job.
     container: *rust-ci
     defaults: *bash
     steps:
@@ -713,11 +665,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    container: *rust-ci
+    defaults: *bash
     steps:
       - uses: actions/checkout@v7
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-audit
       # The job's own status is the result: no separate check run to create
       # and update, so the Checks API cannot fail a clean audit.
       - name: Audit dependencies
@@ -728,11 +679,10 @@ jobs:
     runs-on: ubuntu-latest
     env:
       CARGO_TARGET_DIR: target/crypto-provider
+    container: *rust-ci
+    defaults: *bash
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: thumbv7em-none-eabihf
       - name: Check the provider with std
         run: cargo check --manifest-path tests/fixtures/crypto-provider/Cargo.toml --features std,tls12
       - name: Check allocation-only on a bare-metal target
@@ -749,19 +699,13 @@ jobs:
     permissions: *stop-after-failure
     env:
       CARGO_TARGET_DIR: target/rust-client-consumer
+    container: *rust-ci
+    defaults: *bash
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
       - uses: ./.github/actions/stop-after-failure
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install protobuf compiler (skip if present)
-        run: |
-          if command -v protoc >/dev/null 2>&1; then
-            echo "protoc already installed: $(protoc --version)"
-          else
-            sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev
-          fi
       # The example takes the client by its registry version, as an
       # application does. This job builds it against the client source of the
       # commit under test, which generates the bindings from the proto
@@ -781,7 +725,10 @@ jobs:
             exit 1
           fi
       - name: Record the tested revisions
+        # The checkout belongs to the runner's account, the container's is
+        # root: git reads it only once told to.
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           echo "source: $(git rev-parse HEAD)"
           echo "proto submodule: $(git ls-tree HEAD proto)"
       - name: Clean the build output
@@ -791,8 +738,9 @@ jobs:
   deny:
     name: License Check
     runs-on: ubuntu-latest
+    container: *rust-ci
+    defaults: *bash
     steps:
       - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          arguments: --all-features
+      - name: Check licences, advisories, bans and sources
+        run: cargo deny --all-features check

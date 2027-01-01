@@ -1,0 +1,161 @@
+name: One build for the Linux test parts
+
+# A measurement, not a gate: the Linux test parts each building the workspace
+# against one build they all run, on one commit and from one cache.
+
+on:
+  push:
+    branches: ["exp/#142-one-build"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings -C linker-features=-lld -C link-arg=-fuse-ld=mold"
+
+jobs:
+  # Fills the cache of external crates both arrangements start from.
+  cache:
+    name: Cache
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/make-room
+      - name: Instrument the build for coverage
+        run: |
+          env_lines="$(scripts/ci/in-image.sh cargo llvm-cov show-env --remap-path-prefix)"
+          eval "$(scripts/ci/in-image.sh cargo llvm-cov show-env --sh --remap-path-prefix)"
+          while IFS='=' read -r name _; do
+            printf '%s=%s\n' "$name" "${!name}" >> "$GITHUB_ENV"
+          done <<< "$env_lines"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cmd-format: scripts/ci/in-image.sh {0}
+          cache-bin: "false"
+          shared-key: one-build
+          save-if: ${{ github.job == 'cache' }}
+      - name: Build the tests
+        run: >-
+          scripts/ci/in-image.sh cargo nextest list --list-type binaries-only
+          --locked --all-features --workspace > /dev/null
+
+  each:
+    name: Each part builds (${{ matrix.shard }}/3)
+    needs: cache
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/make-room
+      - name: Instrument the build for coverage
+        run: |
+          env_lines="$(scripts/ci/in-image.sh cargo llvm-cov show-env --remap-path-prefix)"
+          eval "$(scripts/ci/in-image.sh cargo llvm-cov show-env --sh --remap-path-prefix)"
+          while IFS='=' read -r name _; do
+            printf '%s=%s\n' "$name" "${!name}" >> "$GITHUB_ENV"
+          done <<< "$env_lines"
+      - uses: Swatinem/rust-cache@v2
+        with: &same-cache
+          cmd-format: scripts/ci/in-image.sh {0}
+          cache-bin: "false"
+          shared-key: one-build
+          save-if: "false"
+      - name: Build and run the tests
+        env:
+          COORDINODE_TEST_RAFT_GENEROUS_TIMEOUTS: "1"
+        run: >-
+          scripts/ci/nextest.sh --locked --all-features --workspace
+          -- --partition count:${{ matrix.shard }}/3
+      - name: Write the coverage report
+        run: scripts/ci/in-image.sh cargo llvm-cov report --lcov --output-path lcov-${{ matrix.shard }}.info
+      - uses: actions/upload-artifact@v4
+        with:
+          name: each-lcov-${{ matrix.shard }}
+          path: lcov-${{ matrix.shard }}.info
+          retention-days: 7
+
+  once:
+    name: One build
+    needs: cache
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/make-room
+      - name: Instrument the build for coverage
+        run: |
+          env_lines="$(scripts/ci/in-image.sh cargo llvm-cov show-env --remap-path-prefix)"
+          eval "$(scripts/ci/in-image.sh cargo llvm-cov show-env --sh --remap-path-prefix)"
+          mkdir -p parts
+          while IFS='=' read -r name _; do
+            printf '%s=%s\n' "$name" "${!name}" | tee -a parts/coverage.env >> "$GITHUB_ENV"
+          done <<< "$env_lines"
+      - uses: Swatinem/rust-cache@v2
+        with: *same-cache
+      - name: Build the tests
+        run: >-
+          scripts/ci/in-image.sh cargo nextest list --list-type binaries-only
+          --locked --all-features --workspace > /dev/null
+      - name: Pack them
+        run: |
+          scripts/ci/in-image.sh cargo nextest archive --locked --all-features --workspace \
+            --archive-file parts/tests.tar.zst
+          scripts/ci/in-image.sh cat /opt/rust/bin/cargo-nextest > parts/cargo-nextest
+          ls -l parts
+          du -sh target
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-tests
+          path: parts
+          # Packed already.
+          compression-level: 0
+          retention-days: 1
+
+  run:
+    name: Runs the one build (${{ matrix.shard }}/3)
+    needs: once
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-tests
+          path: parts
+      - name: Collect coverage as the build does
+        run: |
+          df -h "$GITHUB_WORKSPACE"
+          chmod +x parts/cargo-nextest
+          cat parts/coverage.env >> "$GITHUB_ENV"
+      - name: Run the tests
+        # Unpacked where they were built: the tests know that path.
+        env:
+          COORDINODE_TEST_RAFT_GENEROUS_TIMEOUTS: "1"
+        run: |
+          parts/cargo-nextest nextest run --archive-file parts/tests.tar.zst \
+            --extract-to "$GITHUB_WORKSPACE" --extract-overwrite \
+            --partition count:${{ matrix.shard }}/3
+      - name: Write the coverage report
+        run: >-
+          scripts/ci/in-image.sh cargo llvm-cov report --lcov
+          --nextest-archive-file parts/tests.tar.zst
+          --output-path lcov-${{ matrix.shard }}.info
+      - uses: actions/upload-artifact@v4
+        with:
+          name: once-lcov-${{ matrix.shard }}
+          path: lcov-${{ matrix.shard }}.info
+          retention-days: 7
