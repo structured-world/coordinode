@@ -19,10 +19,10 @@ use coordinode_core::schema::label_id::{
 };
 use coordinode_core::schema::labels::{direct_implication_conflict, implication_cycle};
 use coordinode_core::txn::invariant::{ClaimPredicate, ClaimScope, ClaimSet};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
-    Closures, StagedPoints, Verdict, current_binding, identity_name, identity_record, is_node_row,
+    StagedPoints, Verdict, current_binding, identity_name, identity_record, is_node_row,
     label_body, staged_schema_read, stored_binding,
 };
 use crate::engine::core::StorageEngine;
@@ -315,14 +315,7 @@ pub(super) fn carried<'b>(
                 continue;
             };
             for (name, _) in outcomes.by_outcome() {
-                let implied = current_binding(engine, name, staged_points)?
-                    .filter(|b| b.live_id().is_some())
-                    .ok_or_else(|| {
-                        StorageError::Serialization(format!(
-                            "label {} implies :{name}, which has no identity",
-                            binding.id
-                        ))
-                    })?;
+                let implied = implied_binding(engine, binding.id, name, staged_points)?;
                 if !labels.contains_key(&implied.id) {
                     pay(labels.len())?;
                 }
@@ -379,21 +372,22 @@ pub(super) fn implying_types_unchanged(
 /// The types are found through the reverse implications committed now. One
 /// the attempt itself declares has no stored node its own claim does not
 /// answer for. A change of the set beside the attempt reads the definition
-/// of `label`, which keeps the two apart. `paid` pays for the answer.
+/// of `label`, which keeps the two apart. `paid` pays for the answer, with
+/// room in it for `label`; what each type implies is let go of before the
+/// next one's is gathered.
 pub(super) fn types_gaining_labels(
     engine: &StorageEngine,
     label: LabelId,
     staged_points: StagedPoints<'_>,
-    budget: Option<&QueryBudget>,
-    paid: &mut Option<MemoryCharge<'_>>,
+    budget: &QueryBudget,
+    paid: &mut MemoryCharge<'_>,
 ) -> StorageResult<Vec<LabelId>> {
     // In the set, and in the two lists: each of them, as it doubles, beside
     // the one it outgrew.
     const PER_TYPE: u64 = (4 * (size_of::<LabelId>() + 1) + 2 * 4 * size_of::<LabelId>()) as u64;
     let nothing = WriteBuffer::new();
-    let mut before = Closures::new(engine, &nothing);
-    let mut after = Closures::new(engine, staged_points);
-    let mut seen: rustc_hash::FxHashSet<LabelId> = [label].into_iter().collect();
+    paid.grow(FIRST_CARRIED as u64 + PER_TYPE)?;
+    let mut seen: FxHashSet<LabelId> = [label].into_iter().collect();
     let mut pending = vec![label];
     let mut gaining = Vec::new();
     while let Some(parent) = pending.pop() {
@@ -401,24 +395,21 @@ pub(super) fn types_gaining_labels(
             engine,
             staged_points: &nothing,
             parent,
-            budget,
+            budget: Some(budget),
         };
         implying.find_type(|child| {
             if !seen.contains(&child) {
-                if let Some(paid) = paid.as_mut() {
-                    paid.grow(PER_TYPE)?;
-                }
+                paid.grow(PER_TYPE)?;
                 seen.insert(child);
                 pending.push(child);
-                // A candidate's implication is in neither closure: its own
-                // proof answers for the nodes it moves.
-                let carried = before.implied(child)?;
-                if after
-                    .implied(child)?
-                    .as_slice()
-                    .iter()
-                    .any(|implied| !carried.contains(*implied))
-                {
+                let mut held = budget.empty_charge();
+                let carried = implied_in_force(engine, child, &nothing, &mut held, |_| true)?;
+                let mut gains = false;
+                implied_in_force(engine, child, staged_points, &mut held, |implied| {
+                    gains = !carried.contains(&implied);
+                    !gains
+                })?;
+                if gains {
                     gaining.push(child);
                 }
             }
@@ -426,6 +417,76 @@ pub(super) fn types_gaining_labels(
         })?;
     }
     Ok(gaining)
+}
+
+/// The labels type `of` implies in force, over any number of definitions, as
+/// the attempt leaves them: all of them, or those met until `go_on`, asked
+/// about each once, answers no. What a candidate would change is left out:
+/// its own proof answers for the nodes it moves. `held` pays for the set and
+/// for going through the definitions, each read for its implied names alone.
+fn implied_in_force(
+    engine: &StorageEngine,
+    of: LabelId,
+    staged_points: StagedPoints<'_>,
+    held: &mut MemoryCharge<'_>,
+    mut go_on: impl FnMut(LabelId) -> bool,
+) -> StorageResult<FxHashSet<LabelId>> {
+    let mut implied: FxHashSet<LabelId> = FxHashSet::default();
+    let identity = identity_record(engine, staged_points, of)?;
+    // A name of another label by now defines nothing for this one.
+    let Some(own) = current_binding(engine, identity_name(of, &identity)?, staged_points)?
+        .filter(|b| b.live_id() == Some(of))
+    else {
+        return Ok(implied);
+    };
+    held.grow(FIRST_CARRIED as u64)?;
+    let mut queue = vec![own];
+    let mut passing = held.empty_like();
+    while let Some(binding) = queue.pop() {
+        passing.shrink(passing.bytes());
+        let Some(outcomes) = outcomes(engine, Some(binding), staged_points, &mut passing)? else {
+            continue;
+        };
+        for (name, change) in outcomes.by_outcome() {
+            if matches!(change, Some((_, true))) {
+                continue;
+            }
+            let next = implied_binding(engine, binding.id, name, staged_points)?;
+            if next.id == of {
+                return Err(StorageError::Serialization(format!(
+                    "label {of} implies itself through label {}",
+                    binding.id
+                )));
+            }
+            if implied.contains(&next.id) {
+                continue;
+            }
+            held.grow(PER_CARRIED as u64)?;
+            implied.insert(next.id);
+            if !go_on(next.id) {
+                return Ok(implied);
+            }
+            queue.push(next);
+        }
+    }
+    Ok(implied)
+}
+
+/// The binding of `name`, which the definition of label `by` implies: a label
+/// implied has an identity.
+fn implied_binding(
+    engine: &StorageEngine,
+    by: LabelId,
+    name: &str,
+    staged_points: StagedPoints<'_>,
+) -> StorageResult<LabelBinding> {
+    current_binding(engine, name, staged_points)?
+        .filter(|b| b.live_id().is_some())
+        .ok_or_else(|| {
+            StorageError::Serialization(format!(
+                "label {by} implies :{name}, which has no identity"
+            ))
+        })
 }
 
 /// Whether some interpretation of `schema` asks of the types implying it what

@@ -834,6 +834,45 @@ fn a_change_is_proposed_on_indexes_folded_since_they_were_listed() {
     }
 }
 
+/// The list of the concluded changes a publication has judged is paid for
+/// before it grows: a budget that only the listed indexes fit is refused
+/// there. Bug prevented: the list grew out of the budget's sight.
+#[test]
+fn the_changes_a_publication_judges_are_paid_for() {
+    use coordinode_core::budget::QueryBudget;
+
+    let (unfolded, holder) = Unfolded::above(unknown);
+    holder.end();
+    let thing = unfolded.label("Thing");
+    let listing = QueryBudget::new(u64::MAX);
+    let listed = LocalIndexStore::new(&unfolded.engine)
+        .definitions_where(|_| true, &listing)
+        .expect("list");
+    assert_eq!(listed.len(), 1, "the lookup alone");
+    let propose = |limit: u64| {
+        let mut txn = unfolded.begin();
+        txn.charge_writes_to(Some(std::sync::Arc::new(QueryBudget::new(limit))));
+        propose_parts_txn(
+            &unfolded.engine,
+            &mut txn,
+            GenerationId::from_raw(2_000),
+            &[(thing, "Thing".to_string())],
+            &ChangeScope::default(),
+        )
+    };
+
+    let refused = propose(listing.memory_peak());
+    assert!(
+        matches!(&refused, Err(StoreError::Budget(_))),
+        "{refused:?}"
+    );
+    let judged = propose(u64::MAX);
+    assert!(
+        matches!(&judged, Err(StoreError::PartsNotFolded { label, .. }) if *label == thing),
+        "{judged:?}"
+    );
+}
+
 /// A fold taking back the parts of one label leaves a change proposed on
 /// another label in the same lookup to commit: the parts folded are gone and
 /// the proposed ones stand. Bug prevented: the change lost its commit to the

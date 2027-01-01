@@ -1311,6 +1311,84 @@ fn a_first_implication_is_held_to_the_nodes_of_the_types_below() {
     }
 }
 
+/// What the types below a first definition imply is paid for before it is
+/// gathered and let go of type by type: one that does not fit is the budget's
+/// refusal, and a chain of types takes memory in proportion to its length.
+/// Bug prevented: every type's whole closure was kept beside all the others,
+/// out of the budget's sight.
+#[test]
+fn what_the_types_below_imply_is_paid_for_and_let_go() {
+    use coordinode_core::budget::QueryBudget;
+    use coordinode_core::schema::definition::encode_label_current_revision_key;
+    use coordinode_core::schema::label_id::{BindingState, LabelBinding};
+
+    // The peak of defining `Asset`, implied by the last of `chain` types, each
+    // implying the one before it, the first of them `wide` others besides.
+    let peak = |chain: usize, wide: usize, limit: u64| {
+        let (engine, _d) = engine();
+        store_label_schema(&engine, &implying("Owner", &[], 1));
+        let others: Vec<String> = (0..wide).map(|at| format!("Other{at}")).collect();
+        for other in &others {
+            store_label_schema(&engine, &implying(other, &[], 1));
+        }
+        let mut below = "Asset".to_string();
+        for at in 0..chain {
+            let name = format!("Type{at}");
+            let mut implies = vec![below.as_str()];
+            if at == 0 {
+                implies.extend(others.iter().map(String::as_str));
+            }
+            store_label_schema(&engine, &implying(&name, &implies, 1));
+            record_implication(&engine, &below, &name);
+            below = name;
+        }
+        let binding = LabelBinding {
+            id: bind(&engine, "Asset"),
+            revision: 1,
+            state: BindingState::Declared,
+        };
+        let points = BTreeMap::from([
+            (
+                (Partition::Schema, body_key(&engine, "Asset", 1)),
+                Some(
+                    implying("Asset", &["Owner"], 1)
+                        .to_msgpack()
+                        .expect("encode"),
+                ),
+            ),
+            (
+                (
+                    Partition::Schema,
+                    encode_label_current_revision_key("Asset"),
+                ),
+                Some(binding.encode().to_vec()),
+            ),
+            staged_implication(&engine, "Owner", "Asset"),
+        ]);
+        let claim = schema_claim("Asset", ClaimPredicate::SchemaActivated { revision: 1 });
+        let budget = QueryBudget::new(limit);
+        let verdict = Evaluation::new(&engine, &[], &points, engine.snapshot())
+            .with_budget(Some(&budget))
+            .decide(&claim);
+        assert_eq!(budget.memory_used(), 0, "all of it is given back");
+        verdict.map(|verdict| {
+            assert_eq!(verdict, Verdict::Holds, "no node is stored");
+            budget.memory_peak()
+        })
+    };
+
+    let [alone, wide] = [0, 400].map(|others| peak(1, others, u64::MAX).expect("decide"));
+    let held = (400 * size_of::<coordinode_core::schema::label_id::LabelId>()) as u64;
+    assert!(wide >= alone + held, "{alone} and then {wide}");
+    let refused = peak(1, 400, alone + held);
+    assert!(
+        matches!(&refused, Err(StorageError::Budget(_))),
+        "{refused:?}"
+    );
+    let [short, long] = [40, 160].map(|types| peak(types, 0, u64::MAX).expect("decide"));
+    assert!(long < 6 * short, "{short} for 40 types and {long} for 160");
+}
+
 /// `name` implying `implies`, at `revision`.
 fn implying(
     name: &str,

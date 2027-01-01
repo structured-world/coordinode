@@ -861,10 +861,13 @@ pub fn propose_parts_txn(
     // for `scope`; one concluded before it left its parts in this listing,
     // unless they are folded. Each change is judged once per label.
     let mut judged: Vec<(GenerationId, LabelId)> = Vec::new();
+    let mut held = budget.get().empty_charge();
     for part in on_affected.iter().flat_map(|def| &def.selection) {
         let change = (part.operation, part.label);
         if part.state != PartState::Proposed && !judged.contains(&change) {
             budget.get().work(1 + judged.len() as u64)?;
+            // Four times its size for a list that doubles.
+            held.grow(4 * size_of::<(GenerationId, LabelId)>() as u64)?;
             judged.push(change);
             scope.admit_beside(engine, txn, part)?;
         }

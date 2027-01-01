@@ -72,7 +72,9 @@ fn assert_carriers(db: &mut Database, label: &str, wanted: &[&str], all: &[&str]
         .expect("count");
     assert_eq!(
         counted[0].get("c"),
-        Some(&Value::Int(wanted.len() as i64)),
+        Some(&Value::Int(
+            i64::try_from(wanted.len()).expect("a handful of nodes")
+        )),
         "{what}: the counter of :{label}"
     );
     for title in all {

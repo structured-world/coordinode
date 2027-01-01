@@ -1300,13 +1300,16 @@ fn label_schema_admits_stored_nodes(
         && let Some(binding) = current_binding(engine, label, staged_points)?
         && let Some(id) = binding.live_id()
     {
-        let mut paid = budget.map(coordinode_core::budget::QueryBudget::empty_charge);
+        let unlimited = coordinode_core::budget::QueryBudget::new(u64::MAX);
+        let budget = budget.unwrap_or(&unlimited);
+        let mut paid = budget.empty_charge();
         let mut types = if implies_other {
             implication::types_gaining_labels(engine, id, staged_points, budget, &mut paid)?
         } else {
             Vec::new()
         };
         types.push(id);
+        types.sort_unstable();
         if first_node_typed_by(engine, &types, staged_points)?.is_some() {
             return Ok(Verdict::Broken);
         }
@@ -1749,8 +1752,8 @@ pub fn first_label_schema_violation(
     Ok(None)
 }
 
-/// The first stored node whose type is one of `types`; `None` when they type
-/// none. What a declaration that no stored node of a type may predate asks:
+/// The first stored node whose type is one of `types`, given in id order;
+/// `None` when they type none. What a declaration that no stored node of a type may predate asks:
 /// an auxiliary label types no node, and the nodes of a type gain implied
 /// labels only through the reconciliation that covers them. One pass over
 /// the stored nodes, however many types there are.
@@ -1768,10 +1771,13 @@ pub fn first_node_typed_by(
 ) -> StorageResult<Option<NodeId>> {
     use coordinode_core::graph::node::NodeRecord;
 
+    debug_assert!(types.is_sorted(), "{types:?}");
     let breaks = |bytes: &[u8]| -> StorageResult<bool> {
         let labels = NodeRecord::labels_from_msgpack(bytes)
             .map_err(|e| crate::error::StorageError::Serialization(format!("node labels: {e}")))?;
-        Ok(labels.first().is_some_and(|label| types.contains(label)))
+        Ok(labels
+            .first()
+            .is_some_and(|label| types.binary_search(label).is_ok()))
     };
 
     for part in NODE_ROW_PARTITIONS {
