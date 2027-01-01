@@ -38,11 +38,17 @@ jobs:
   fmt:
     name: Format
     runs-on: ubuntu-latest
+    # Rust, protoc, mold and the cargo tools ready in one image, for the jobs
+    # that only compile or check. Jobs that run the database's tests stay on
+    # the runner itself: in a container they would run as root and without
+    # io_uring, and test less.
+    container: &rust-ci
+      image: ghcr.io/structured-world/rust-ci:stable
+    defaults: &bash
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
       # Workspace members only: `--all` also walks path dependencies, which
       # takes in the vendored openraft sources kept in their upstream style.
       - name: Check formatting
@@ -51,9 +57,10 @@ jobs:
   parser:
     name: Generated parser
     runs-on: ubuntu-latest
+    container: *rust-ci
+    defaults: *bash
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
       - name: The committed parser matches the grammar
         run: cargo run --locked --manifest-path tools/pest-codegen/Cargo.toml -- --check
       - name: No parser generator in the product's build
@@ -73,14 +80,8 @@ jobs:
     permissions: &stop-after-failure
       contents: read
       actions: read
-    # Rust, protoc and mold ready in one image, for the jobs that only
-    # compile. Jobs that run tests stay on the runner itself: in a container
-    # they would run as root and without io_uring, and test less.
-    container: &rust-ci
-      image: ghcr.io/structured-world/rust-ci:stable
-    defaults: &bash
-      run:
-        shell: bash
+    container: *rust-ci
+    defaults: *bash
     steps:
       - uses: actions/checkout@v4
         with:
@@ -106,7 +107,6 @@ jobs:
     # surface in rustdoc, which no other job runs.
     runs-on: ubuntu-latest
     permissions: *stop-after-failure
-    # See the `clippy` job.
     container: *rust-ci
     defaults: *bash
     steps:
@@ -690,7 +690,6 @@ jobs:
     env:
       # See the `test` job: linked with mold.
       RUSTFLAGS: "-D warnings -C linker-features=-lld -C link-arg=-fuse-ld=mold"
-    # See the `clippy` job.
     container: *rust-ci
     defaults: *bash
     steps:
@@ -713,11 +712,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    container: *rust-ci
+    defaults: *bash
     steps:
       - uses: actions/checkout@v7
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-audit
       # The job's own status is the result: no separate check run to create
       # and update, so the Checks API cannot fail a clean audit.
       - name: Audit dependencies
@@ -728,11 +726,10 @@ jobs:
     runs-on: ubuntu-latest
     env:
       CARGO_TARGET_DIR: target/crypto-provider
+    container: *rust-ci
+    defaults: *bash
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: thumbv7em-none-eabihf
       - name: Check the provider with std
         run: cargo check --manifest-path tests/fixtures/crypto-provider/Cargo.toml --features std,tls12
       - name: Check allocation-only on a bare-metal target
@@ -749,19 +746,13 @@ jobs:
     permissions: *stop-after-failure
     env:
       CARGO_TARGET_DIR: target/rust-client-consumer
+    container: *rust-ci
+    defaults: *bash
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
       - uses: ./.github/actions/stop-after-failure
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install protobuf compiler (skip if present)
-        run: |
-          if command -v protoc >/dev/null 2>&1; then
-            echo "protoc already installed: $(protoc --version)"
-          else
-            sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev
-          fi
       # The example takes the client by its registry version, as an
       # application does. This job builds it against the client source of the
       # commit under test, which generates the bindings from the proto
@@ -781,7 +772,10 @@ jobs:
             exit 1
           fi
       - name: Record the tested revisions
+        # The checkout belongs to the runner's account, the container's is
+        # root: git reads it only once told to.
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           echo "source: $(git rev-parse HEAD)"
           echo "proto submodule: $(git ls-tree HEAD proto)"
       - name: Clean the build output
@@ -791,8 +785,9 @@ jobs:
   deny:
     name: License Check
     runs-on: ubuntu-latest
+    container: *rust-ci
+    defaults: *bash
     steps:
       - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          arguments: --all-features
+      - name: Check licences, advisories, bans and sources
+        run: cargo deny --all-features check
