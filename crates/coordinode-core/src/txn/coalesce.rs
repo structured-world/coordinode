@@ -22,24 +22,66 @@ use super::proposal::{DerivedIndexWork, DerivedSource, Mutation};
 /// deletes (a 2-3 key range tombstone is not worth its read cost).
 pub const DEFAULT_MIN_RUN: usize = 4;
 
-/// The immediate same-length byte successor of `key` (big-endian + 1, same
-/// length). `None` when every byte is `0xFF` (successor needs an extra byte).
-fn same_len_successor(key: &[u8]) -> Option<Vec<u8>> {
-    let mut out = key.to_vec();
-    for byte in out.iter_mut().rev() {
-        if *byte == 0xFF {
-            *byte = 0x00;
-        } else {
-            *byte += 1;
-            return Some(out);
-        }
-    }
-    None
+/// Turn `key` into its immediate same-length byte successor (big-endian + 1).
+/// False, with `key` as it was, when every byte is `0xFF` (the successor
+/// needs an extra byte).
+fn advance(key: &mut [u8]) -> bool {
+    let Some(at) = key.iter().rposition(|byte| *byte != 0xFF) else {
+        return false;
+    };
+    key[at] += 1;
+    key[at + 1..].fill(0x00);
+    true
 }
 
 /// Is `b` the immediate same-length successor of `a`?
 fn is_adjacent(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && same_len_successor(a).is_some_and(|s| s == b)
+    let Some(at) = a.iter().rposition(|byte| *byte != 0xFF) else {
+        return false;
+    };
+    a.len() == b.len()
+        && b[at] == a[at] + 1
+        && a[..at] == b[..at]
+        && b[at + 1..].iter().all(|byte| *byte == 0x00)
+}
+
+/// The position after the run of deletes of consecutive keys in one partition
+/// that starts at `start`; the one after `start` for any other mutation.
+fn run_end(mutations: &[Mutation], start: usize) -> usize {
+    let mut end = start + 1;
+    if let Mutation::Delete { partition, key } = &mutations[start] {
+        let mut last = key;
+        while let Some(Mutation::Delete {
+            partition: next_partition,
+            key: next,
+        }) = mutations.get(end)
+            && next_partition == partition
+            && is_adjacent(last, next)
+        {
+            last = next;
+            end += 1;
+        }
+    }
+    end
+}
+
+/// The range covering exactly the keys `run` deletes, made of its first and
+/// last key. `None`, with `run` as it was, when the last key has no
+/// same-length successor to end the range with.
+fn range_of(run: &mut [Mutation]) -> Option<Mutation> {
+    let [
+        Mutation::Delete { partition, key },
+        ..,
+        Mutation::Delete { key: last, .. },
+    ] = run
+    else {
+        return None;
+    };
+    advance(last).then(|| Mutation::RemoveRange {
+        partition: *partition,
+        start: core::mem::take(key),
+        end: core::mem::take(last),
+    })
 }
 
 /// Coalesce a proposal's mutations: dense runs of point deletes within a
@@ -51,78 +93,42 @@ fn is_adjacent(a: &[u8], b: &[u8]) -> bool {
 /// among themselves and the proposal's apply order is preserved. DERIVED work
 /// that names a record by its position is renumbered to that record's new
 /// position.
-pub fn coalesce_delete_mutations(mutations: Vec<Mutation>, min_run: usize) -> Vec<Mutation> {
+///
+/// What is kept is moved into its place, never copied: a unit holds every
+/// record it writes whole.
+pub fn coalesce_delete_mutations(mut mutations: Vec<Mutation>, min_run: usize) -> Vec<Mutation> {
     let min_run = min_run.max(2);
-    let mut out = Vec::with_capacity(mutations.len());
     // For each folded run, the input position after it and the positions
     // removed up to there; empty unless a run folds.
     let mut folded: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0;
-    while i < mutations.len() {
-        // Only a Delete can start a run.
-        let Mutation::Delete { partition, key } = &mutations[i] else {
-            let mut kept = mutations[i].clone();
-            if let Mutation::Derive(DerivedIndexWork {
-                new: DerivedSource::UnitRecord(ordinal),
-                ..
-            }) = &mut kept
-            {
-                *ordinal = renumbered(*ordinal, &folded);
-            }
-            out.push(kept);
-            i += 1;
-            continue;
-        };
-        let part = *partition;
-
-        // Extend while the next mutation is a Delete in the same partition whose
-        // key is the immediate successor of the previous key.
-        let mut j = i + 1;
-        let mut prev_key = key.as_slice();
-        while j < mutations.len() {
-            let Mutation::Delete {
-                partition: np,
-                key: nk,
-            } = &mutations[j]
-            else {
-                break;
-            };
-            if *np != part || !is_adjacent(prev_key, nk) {
-                break;
-            }
-            prev_key = nk;
-            j += 1;
-        }
-
-        let run_len = j - i;
-        let last_key = match &mutations[j - 1] {
-            Mutation::Delete { key, .. } => key.clone(),
-            _ => unreachable!("run members are all Delete"),
-        };
-        if run_len >= min_run {
-            match same_len_successor(&last_key) {
-                Some(end) => {
-                    let start = match &mutations[i] {
-                        Mutation::Delete { key, .. } => key.clone(),
-                        _ => unreachable!("run head is Delete"),
-                    };
-                    out.push(Mutation::RemoveRange {
-                        partition: part,
-                        start,
-                        end,
-                    });
-                    let removed = folded.last().map_or(0, |&(_, r)| r) + run_len - 1;
-                    folded.push((j, removed));
-                }
-                // All-0xFF tail: no same-length end bound — keep as point deletes.
-                None => out.extend(mutations[i..j].iter().cloned()),
-            }
+    // Those before `kept` are the output so far; the ones from there to `at`
+    // are what folded runs left.
+    let (mut kept, mut at) = (0, 0);
+    while at < mutations.len() {
+        let end = run_end(&mutations, at);
+        if end - at >= min_run
+            && let Some(range) = range_of(&mut mutations[at..end])
+        {
+            mutations[kept] = range;
+            kept += 1;
+            folded.push((end, end - kept));
         } else {
-            out.extend(mutations[i..j].iter().cloned());
+            for from in at..end {
+                if let Mutation::Derive(DerivedIndexWork {
+                    new: DerivedSource::UnitRecord(ordinal),
+                    ..
+                }) = &mut mutations[from]
+                {
+                    *ordinal = renumbered(*ordinal, &folded);
+                }
+                mutations.swap(kept, from);
+                kept += 1;
+            }
         }
-        i = j;
+        at = end;
     }
-    out
+    mutations.truncate(kept);
+    mutations
 }
 
 /// The output position of the input position `ordinal`, given the runs
