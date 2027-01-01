@@ -33,11 +33,11 @@ fn snapshot_inspector_borrows_the_lsm_value_without_copying() {
     );
 }
 
-/// The io_uring rings this process has open: the entries of each submission
-/// queue and the operations the kernel has completed on it, as the kernel
-/// itself reports them (`/proc/self/fdinfo`).
+/// The io_uring rings this process has open, by descriptor: the entries of
+/// each submission queue and the operations the kernel has completed on it, as
+/// the kernel itself reports them (`/proc/self/fdinfo`).
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
-fn kernel_rings() -> Vec<(u64, u64)> {
+fn kernel_rings() -> std::collections::BTreeMap<std::ffi::OsString, (u64, u64)> {
     let field = |info: &str, name: &str| -> Option<u64> {
         let line = info.lines().find_map(|line| line.strip_prefix(name))?;
         let value = line.trim();
@@ -47,7 +47,7 @@ fn kernel_rings() -> Vec<(u64, u64)> {
         }
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let mut rings = Vec::new();
+    let mut rings = std::collections::BTreeMap::new();
     for fd in std::fs::read_dir("/proc/self/fd").expect("descriptors") {
         let fd = fd.expect("descriptor");
         // The listing's own descriptor is closed by the time it is read here.
@@ -70,7 +70,7 @@ fn kernel_rings() -> Vec<(u64, u64)> {
             assert!(std::time::Instant::now() < deadline, "no queues: {info}");
             std::thread::yield_now();
         };
-        rings.push(ring);
+        rings.insert(fd.file_name(), ring);
     }
     rings
 }
@@ -84,13 +84,15 @@ fn kernel_rings() -> Vec<(u64, u64)> {
 #[test]
 fn a_store_reads_its_blocks_through_the_ring() {
     let dir = TempDir::new().expect("failed to create temp dir");
-    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+    let mut config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
         "default",
         dir.path(),
         Media::Hdd,
         Durability::Durable,
         Tier::Warm,
     )]);
+    // No reads on the ring but the test's own.
+    config.compaction_workers = 0;
     let key = |i: u32| format!("node:{i:08}").into_bytes();
     let value = |i: u32| i.to_le_bytes().repeat(64);
     {
@@ -105,22 +107,24 @@ fn a_store_reads_its_blocks_through_the_ring() {
 
     let engine = StorageEngine::open(&config).expect("reopen");
     let before = kernel_rings();
-    assert!(
-        before.iter().any(|&(entries, _)| entries >= 256),
-        "the store opened on no full-size ring: {before:?}"
-    );
+    let full_size: Vec<_> = before.iter().filter(|(_, ring)| ring.0 >= 256).collect();
+    let [(ring, (_, completed_before))] = full_size[..] else {
+        panic!("not one full-size ring of the store: {before:?}");
+    };
     // Far enough apart to lie in different blocks.
     let asked: Vec<u32> = (0..4096).step_by(256).collect();
     let keys: Vec<Vec<u8>> = asked.iter().map(|&i| key(i)).collect();
     let keys: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
     let got = engine.multi_get(Partition::Node, &keys).expect("read");
+    assert_eq!(got.len(), asked.len(), "an answer for every key");
     for (&i, got) in asked.iter().zip(&got) {
         assert_eq!(got.as_deref(), Some(&value(i)[..]), "row {i}");
     }
-    let completed = |rings: &[(u64, u64)]| rings.iter().map(|&(_, done)| done).sum::<u64>();
     let after = kernel_rings();
     assert!(
-        completed(&after) > completed(&before),
+        after
+            .get(ring)
+            .is_some_and(|(_, completed)| completed > completed_before),
         "the blocks were read past the ring: {before:?}, then {after:?}"
     );
 }
