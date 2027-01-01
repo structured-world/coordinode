@@ -11943,6 +11943,25 @@ impl StorageEngine {
             .is_some_and(|highest| highest >= since_seqno))
     }
 
+    /// At or above every commit this handle's views can show that landed here:
+    /// on a member the highest the group's log brought, else the latest
+    /// timestamp a record of its trees has. A commit in flight that wrote
+    /// nothing yet, and one refused, do not count.
+    ///
+    /// # Errors
+    ///
+    /// A partition's tree is not open.
+    pub fn landed_commit_ceiling(&self) -> StorageResult<u64> {
+        if let Some(applied) = self.applied_commit_ceiling() {
+            return Ok(applied);
+        }
+        let mut latest = 0;
+        for &part in Partition::all() {
+            latest = latest.max(self.tree(part)?.get_highest_seqno().unwrap_or(0));
+        }
+        Ok(latest)
+    }
+
     /// The members added to the adjacency lists of `range` at or after
     /// `since_seqno` (inclusive), as they were written: whether one is still
     /// a member is for the caller to read. Lists the store has folded

@@ -616,6 +616,10 @@ pub struct Transaction<'a> {
     /// The patterns this attempt found no node of and creates one for
     /// ([`Self::depend_on_absence`]).
     sought_absent: Vec<SoughtMatch>,
+    /// What [`TransactionState::buffered_bytes`] counts, changed with the
+    /// buffers it counts, in a transaction that keeps it
+    /// ([`TransactionState::keep_buffered_size`]).
+    held_bytes: Option<usize>,
     /// Whether the statement running now reads for update.
     reading_for_update: bool,
     /// The schema generation as it stood when this attempt began. Every claim
@@ -820,6 +824,8 @@ pub struct TransactionState {
     protected_reads: rustc_hash::FxHashMap<(Partition, Vec<u8>), StorageSnapshot>,
     /// Parked for the same reason as the claims.
     sought_absent: Vec<SoughtMatch>,
+    /// Parked with the buffers it is the size of.
+    held_bytes: Option<usize>,
     /// Whether the next statement reads for update
     /// ([`TransactionState::read_for_update`]).
     reading_for_update: bool,
@@ -871,6 +877,9 @@ const STAGED_WRITE: usize =
 const STAGED_ROW: usize = core::mem::size_of::<(Vec<u8>, Vec<u8>)>() + core::mem::size_of::<u64>();
 /// Bytes one staged adjacency operand holds beside its key.
 const STAGED_ADJ: usize = core::mem::size_of::<(Vec<u8>, AdjOp)>();
+/// Bytes one staged adjacency operand counts for beside its key in
+/// [`TransactionState::buffered_bytes`]: the member it adds or removes.
+const ADJ_OPERAND: usize = core::mem::size_of::<u64>();
 /// Bytes one staged node delta holds beside its key and operand.
 const STAGED_DELTA: usize = core::mem::size_of::<(Vec<u8>, Vec<u8>)>();
 /// Bytes one staged counter holds beside its key.
@@ -975,13 +984,23 @@ impl TransactionState {
     /// interactive transaction caps this against a configured ceiling so a
     /// client that buffers without committing cannot grow leader memory
     /// unbounded.
+    ///
+    /// Read at once in a transaction that keeps it
+    /// ([`Self::keep_buffered_size`]), counted from the buffers in any other.
     pub fn buffered_bytes(&self) -> usize {
+        if let Some(held) = self.held_bytes {
+            return held;
+        }
         let writes: usize = self
             .write_buffer
             .iter()
             .map(|((_, k), v)| k.len() + v.as_ref().map_or(0, Vec::len))
             .sum();
-        let adj_ops: usize = self.merge_adj_ops.iter().map(|(k, _)| k.len() + 8).sum();
+        let adj_ops: usize = self
+            .merge_adj_ops
+            .iter()
+            .map(|(k, _)| k.len() + ADJ_OPERAND)
+            .sum();
         let node_deltas: usize = self
             .merge_node_deltas
             .iter()
@@ -1003,6 +1022,15 @@ impl TransactionState {
         #[cfg(not(feature = "columnar"))]
         let table_rows = 0;
         writes + adj_ops + node_deltas + protected + sought + table_rows
+    }
+
+    /// Keep [`Self::buffered_bytes`] as the buffers change, from here to the
+    /// commit, through every parking and resumption. For a transaction whose
+    /// size is asked after each statement: counting it from the buffers would
+    /// cost a point read as much as everything written before it. One whose
+    /// size nobody asks keeps none.
+    pub fn keep_buffered_size(&mut self) {
+        self.held_bytes = Some(self.buffered_bytes());
     }
 }
 
@@ -1145,6 +1173,7 @@ impl<'a> Transaction<'a> {
             accepted_writes: Vec::new(),
             protected_reads: rustc_hash::FxHashMap::default(),
             sought_absent: Vec::new(),
+            held_bytes: None,
             reading_for_update: false,
             schema_generation: engine.schema_generation(),
             schema_changed: false,
@@ -1455,6 +1484,7 @@ impl<'a> Transaction<'a> {
             accepted_writes: self.accepted_writes,
             protected_reads: self.protected_reads,
             sought_absent: self.sought_absent,
+            held_bytes: self.held_bytes,
             reading_for_update: self.reading_for_update,
             schema_generation: self.schema_generation,
             schema_changed: self.schema_changed,
@@ -1500,6 +1530,7 @@ impl<'a> Transaction<'a> {
             accepted_writes: std::mem::take(&mut self.accepted_writes),
             protected_reads: std::mem::take(&mut self.protected_reads),
             sought_absent: std::mem::take(&mut self.sought_absent),
+            held_bytes: self.held_bytes.take(),
             reading_for_update: self.reading_for_update,
             schema_generation: self.schema_generation,
             schema_changed: std::mem::take(&mut self.schema_changed),
@@ -1553,6 +1584,7 @@ impl<'a> Transaction<'a> {
             accepted_writes: state.accepted_writes,
             protected_reads: state.protected_reads,
             sought_absent: state.sought_absent,
+            held_bytes: state.held_bytes,
             reading_for_update: state.reading_for_update,
             schema_generation: state.schema_generation,
             schema_changed: state.schema_changed,
@@ -1605,13 +1637,22 @@ impl<'a> Transaction<'a> {
         value: Vec<u8>,
     ) -> StorageResult<()> {
         self.admit_staged(STAGED_ROW + key.len() + value.len())?;
-        self.tables.stage_row(
+        let (key_len, value_len) = (key.len(), value.len());
+        let replaced = self.tables.stage_row(
             self.engine,
             self.read_ts.as_raw(),
             (table, label),
             key,
             value,
-        )
+        )?;
+        if let Some(held) = &mut self.held_bytes {
+            *held += value_len;
+            match replaced {
+                None => *held += key_len,
+                Some(replaced) => *held -= replaced.len(),
+            }
+        }
+        Ok(())
     }
 
     /// The rows of the `STORAGE COLUMNAR` table `table`, declared as `label`
@@ -1699,8 +1740,12 @@ impl<'a> Transaction<'a> {
     /// cannot be removed.
     #[cfg(feature = "columnar")]
     pub fn drop_table_tree(&mut self, table: &str) -> StorageResult<()> {
-        self.tables
-            .drop_table(self.engine, table, &self.write_buffer)?;
+        self.tables.drop_table(
+            self.engine,
+            table,
+            &self.write_buffer,
+            self.held_bytes.as_mut(),
+        )?;
         if self.oracle.is_none() {
             self.tables.settle(self.engine);
         }
@@ -1785,6 +1830,7 @@ impl<'a> Transaction<'a> {
             .validate_from
             .or(self.snapshot)
             .unwrap_or_else(|| self.read_ts.as_raw());
+        let len = key.len();
         match self.protected_reads.entry((part, key)) {
             Entry::Occupied(mut earliest) => {
                 let earliest = earliest.get_mut();
@@ -1793,6 +1839,9 @@ impl<'a> Transaction<'a> {
             }
             Entry::Vacant(entry) => {
                 entry.insert(from);
+                if let Some(held) = &mut self.held_bytes {
+                    *held += len + size_of::<StorageSnapshot>();
+                }
                 true
             }
         }
@@ -1893,11 +1942,25 @@ impl<'a> Transaction<'a> {
     pub fn put(&mut self, part: Partition, key: &[u8], value: &[u8]) -> StorageResult<()> {
         if self.oracle.is_some() {
             self.admit_staged(STAGED_WRITE + key.len() + value.len())?;
-            self.write_buffer
-                .insert((part, key.to_vec()), Some(value.to_vec()));
+            self.buffer_write(part, key, Some(value.to_vec()));
             Ok(())
         } else {
             self.engine.put(part, key, value)
+        }
+    }
+
+    /// Buffer `value`, or a tombstone, under `key` of `part`, in place of what
+    /// is buffered there.
+    fn buffer_write(&mut self, part: Partition, key: &[u8], value: Option<Vec<u8>>) {
+        let value_len = value.as_ref().map_or(0, Vec::len);
+        let replaced = self.write_buffer.insert((part, key.to_vec()), value);
+        if let Some(held) = &mut self.held_bytes {
+            *held += value_len;
+            match replaced {
+                None => *held += key.len(),
+                // The key was counted with what it held until now.
+                Some(replaced) => *held -= replaced.map_or(0, |value| value.len()),
+            }
         }
     }
 
@@ -1957,7 +2020,7 @@ impl<'a> Transaction<'a> {
     pub fn delete(&mut self, part: Partition, key: &[u8]) -> StorageResult<()> {
         if self.oracle.is_some() {
             self.admit_staged(STAGED_WRITE + key.len())?;
-            self.write_buffer.insert((part, key.to_vec()), None);
+            self.buffer_write(part, key, None);
             Ok(())
         } else {
             self.engine.delete(part, key)
@@ -2498,22 +2561,9 @@ impl<'a> Transaction<'a> {
     }
 
     /// Borrow the buffered writes (for the commit path's read-only scan +
-    /// CDC pre-image collection). See [`Self::write_buffer_mut`] to drain.
+    /// CDC pre-image collection).
     pub fn write_buffer(&self) -> &WriteBuffer {
         &self.write_buffer
-    }
-
-    /// Mutable access to the buffered writes for the commit path
-    /// (drain / clear). Transitional: the commit path itself moves into this
-    /// type in a follow-on increment.
-    pub fn write_buffer_mut(&mut self) -> &mut WriteBuffer {
-        &mut self.write_buffer
-    }
-
-    /// Take the buffered writes, leaving the buffer empty. The commit path
-    /// drains this and applies each `(partition, key) -> value | tombstone`.
-    pub fn take_write_buffer(&mut self) -> WriteBuffer {
-        std::mem::take(&mut self.write_buffer)
     }
 
     /// The buffered writes of `part` whose keys start with `prefix`, in key
@@ -2621,6 +2671,9 @@ impl<'a> Transaction<'a> {
         if self.admit_staged(STAGED_ADJ + adj_key.len()).is_err() {
             return;
         }
+        if let Some(held) = &mut self.held_bytes {
+            *held += adj_key.len() + ADJ_OPERAND;
+        }
         self.merge_adj_ops.push((adj_key.to_vec(), AdjOp::Add(uid)));
     }
 
@@ -2629,6 +2682,9 @@ impl<'a> Transaction<'a> {
     pub fn merge_adj_remove(&mut self, adj_key: &[u8], uid: u64) {
         if self.admit_staged(STAGED_ADJ + adj_key.len()).is_err() {
             return;
+        }
+        if let Some(held) = &mut self.held_bytes {
+            *held += adj_key.len() + ADJ_OPERAND;
         }
         self.merge_adj_ops
             .push((adj_key.to_vec(), AdjOp::Remove(uid)));
@@ -3198,7 +3254,11 @@ impl<'a> Transaction<'a> {
         pattern: SoughtMatch,
     ) -> Result<(), coordinode_core::budget::BudgetStop> {
         // A size of memory that exists fits in usize.
-        self.admit_staged(pattern.held_bytes() as usize)?;
+        let held = pattern.held_bytes() as usize;
+        self.admit_staged(held)?;
+        if let Some(held_bytes) = &mut self.held_bytes {
+            *held_bytes += held;
+        }
         self.sought_absent.push(pattern);
         Ok(())
     }
@@ -3605,6 +3665,9 @@ impl<'a> Transaction<'a> {
         {
             return Ok(());
         }
+        if let Some(held) = &mut self.held_bytes {
+            *held += node_key.len() + operand.len();
+        }
         self.merge_node_deltas.push((node_key, operand));
         Ok(())
     }
@@ -3720,29 +3783,31 @@ impl<'a> Transaction<'a> {
         &self.merge_node_deltas
     }
 
-    /// Mutable access to buffered node merge operands (materialisation removes
-    /// the deltas it has folded).
-    pub fn node_deltas_mut(&mut self) -> &mut Vec<(Vec<u8>, Vec<u8>)> {
-        &mut self.merge_node_deltas
-    }
-
-    /// Take the buffered adjacency operands, leaving the buffer empty and the
-    /// order intact.
-    pub fn take_merge_adj_ops(&mut self) -> Vec<(Vec<u8>, AdjOp)> {
-        std::mem::take(&mut self.merge_adj_ops)
-    }
-
-    /// Take the buffered node merge operands, leaving the buffer empty.
-    pub fn take_node_deltas(&mut self) -> Vec<(Vec<u8>, Vec<u8>)> {
-        std::mem::take(&mut self.merge_node_deltas)
+    /// Drop the buffered merge operands of the node at `node_key`: its record
+    /// is written with them folded in.
+    pub fn drop_node_deltas(&mut self, node_key: &[u8]) {
+        let held = &mut self.held_bytes;
+        self.merge_node_deltas.retain(|(key, operand)| {
+            let kept = key.as_slice() != node_key;
+            if !kept && let Some(held) = held {
+                *held -= key.len() + operand.len();
+            }
+            kept
+        });
     }
 
     /// Drop any buffered adjacency adds/removes for `adj_key`. Used when a
     /// node-delete cascade tombstones the posting list — pending merge
     /// operands must not resurrect it.
     pub fn drop_adj_merges(&mut self, adj_key: &[u8]) {
-        self.merge_adj_ops
-            .retain(|(key, _)| key.as_slice() != adj_key);
+        let held = &mut self.held_bytes;
+        self.merge_adj_ops.retain(|(key, _)| {
+            let kept = key.as_slice() != adj_key;
+            if !kept && let Some(held) = held {
+                *held -= key.len() + ADJ_OPERAND;
+            }
+            kept
+        });
     }
 
     /// Base adjacency point read: reads `Partition::Adj` at the adjacency
@@ -3824,6 +3889,9 @@ impl<'a> Transaction<'a> {
         ctx: &CommitContext<'_>,
         judge: Option<&mut Judge<'_, 'a>>,
     ) -> Result<CommitOutcome, CommitError> {
+        // Its last statement is done: nobody asks the size again, and the
+        // commit folds and rebases what is buffered.
+        self.held_bytes = None;
         let mut handed_over = false;
         let outcome = self.commit_writes(ctx, judge, &mut handed_over);
         // The table trees follow the outcome while the set of them is still
@@ -5632,3 +5700,7 @@ mod tests;
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod effects_tests;
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod size_tests;

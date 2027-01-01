@@ -211,11 +211,7 @@ async fn idle_install_cut_at(
     engine.persist().expect("persist");
     let deployment = Arc::clone(engine.deployment());
     let idle = deployment.namespace_id("idle").expect("the namespace");
-    // The first pass finds it used since the one before.
-    for _ in 0..2 {
-        deployment.close_idle_namespaces().expect("close");
-    }
-    assert!(!deployment.namespace_is_open(idle));
+    close_idle(&engine, idle);
     apply_entries(&mut sm, entries[2..5].to_vec()).await;
     engine.fold_raft_coverage(3, 6, &through(5), |_| false);
     engine.persist().expect("persist");
