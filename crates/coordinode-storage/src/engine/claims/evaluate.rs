@@ -529,9 +529,13 @@ impl<'a> Evaluation<'a> {
                 ClaimScope::LabelSchema { label, .. },
                 ClaimPredicate::SchemaActivated { revision },
             ) => match implication::agrees(engine, label, *revision, staged_points, self.budget)? {
-                Verdict::Holds => {
-                    label_schema_admits_stored_nodes(engine, label, *revision, staged_points)
-                }
+                Verdict::Holds => label_schema_admits_stored_nodes(
+                    engine,
+                    label,
+                    *revision,
+                    staged_points,
+                    self.budget,
+                ),
                 refused => Ok(refused),
             },
 
@@ -1271,6 +1275,7 @@ fn label_schema_admits_stored_nodes(
     label: &str,
     revision: u64,
     staged_points: StagedPoints<'_>,
+    budget: Option<&coordinode_core::budget::QueryBudget>,
 ) -> StorageResult<Verdict> {
     // Removing the schema admits everything.
     if revision == 0 {
@@ -1285,15 +1290,29 @@ fn label_schema_admits_stored_nodes(
     // auxiliary label as its type. A type that has stored nodes cannot come
     // to imply labels either: their lookup postings and index entries would
     // be missing until reconciled, which only an ALTER of the implication
-    // performs. Checked here, at the commit, so a writer storing a node of
-    // the type while the declaration was prepared is seen. A revision keeping
-    // the implication in force changes nobody's membership.
-    if (schema.is_auxiliary() || changes_implication(engine, &schema)?)
+    // performs. Nor can the nodes of a type implying it come to carry more
+    // through it, which a name implied before it was declared would let them.
+    // Checked here, at the commit, so a writer storing a node of such a type
+    // while the declaration was prepared is seen. A revision keeping the
+    // implication in force changes nobody's membership.
+    let implies_other = changes_implication(engine, &schema)?;
+    if (schema.is_auxiliary() || implies_other)
         && let Some(binding) = current_binding(engine, label, staged_points)?
         && let Some(id) = binding.live_id()
-        && first_node_typed_by(engine, id, staged_points)?.is_some()
     {
-        return Ok(Verdict::Broken);
+        let unlimited = coordinode_core::budget::QueryBudget::new(u64::MAX);
+        let budget = budget.unwrap_or(&unlimited);
+        let mut paid = budget.empty_charge();
+        let mut types = if implies_other {
+            implication::types_gaining_labels(engine, id, staged_points, budget, &mut paid)?
+        } else {
+            Vec::new()
+        };
+        types.push(id);
+        types.sort_unstable();
+        if first_node_typed_by(engine, &types, staged_points)?.is_some() {
+            return Ok(Verdict::Broken);
+        }
     }
     Ok(
         match first_label_schema_violation(engine, &schema, staged_points)? {
@@ -1733,10 +1752,11 @@ pub fn first_label_schema_violation(
     Ok(None)
 }
 
-/// The first stored node whose type is `label`; `None` when it types none.
-/// What a declaration that no stored node of the type may predate asks: an
-/// auxiliary label types no node, and a type gains implied labels only
-/// through the reconciliation that covers its nodes.
+/// The first stored node whose type is one of `types`, given in id order;
+/// `None` when they type none. What a declaration that no stored node of a type may predate asks:
+/// an auxiliary label types no node, and the nodes of a type gain implied
+/// labels only through the reconciliation that covers them. One pass over
+/// the stored nodes, however many types there are.
 ///
 /// Only labels are decoded. `staged_points` are the asking attempt's own
 /// writes and replace what is stored under their keys.
@@ -1746,15 +1766,18 @@ pub fn first_label_schema_violation(
 /// A stored record's labels do not decode.
 pub fn first_node_typed_by(
     engine: &StorageEngine,
-    label: coordinode_core::schema::label_id::LabelId,
+    types: &[coordinode_core::schema::label_id::LabelId],
     staged_points: StagedPoints<'_>,
 ) -> StorageResult<Option<NodeId>> {
     use coordinode_core::graph::node::NodeRecord;
 
+    debug_assert!(types.is_sorted(), "{types:?}");
     let breaks = |bytes: &[u8]| -> StorageResult<bool> {
         let labels = NodeRecord::labels_from_msgpack(bytes)
             .map_err(|e| crate::error::StorageError::Serialization(format!("node labels: {e}")))?;
-        Ok(labels.first() == Some(&label))
+        Ok(labels
+            .first()
+            .is_some_and(|label| types.binary_search(label).is_ok()))
     };
 
     for part in NODE_ROW_PARTITIONS {
