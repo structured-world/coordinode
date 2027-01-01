@@ -9,11 +9,11 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
-# A release PR's revision gives way to the next one; see CI.
+# A pull request's revision gives way to its next one; see CI.
 concurrency:
   group: >-
-    ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-plz-')
-    && format('release-pr-hnsw-{0}', github.event.pull_request.number)
+    ${{ github.event_name == 'pull_request'
+    && format('pr-hnsw-{0}', github.event.pull_request.number)
     || format('hnsw-{0}', github.run_id) }}
   cancel-in-progress: true
 
