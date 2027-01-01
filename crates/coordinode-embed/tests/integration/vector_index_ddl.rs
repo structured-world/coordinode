@@ -17,6 +17,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use coordinode_core::graph::types::Value;
+use coordinode_core::txn::read_concern::{ReadConcern, ReadConcernLevel, Readiness};
 use coordinode_embed::Database;
 
 fn open_db() -> (Database, tempfile::TempDir) {
@@ -128,12 +129,32 @@ impl HeldCoverage {
     }
 }
 
+/// The bound of a statement over every write acknowledged by now.
+fn over_writes(db: &Database) -> ReadConcern {
+    ReadConcern {
+        level: ReadConcernLevel::Majority,
+        after_ts: Some(db.causal_receipt()),
+        ..ReadConcern::default()
+    }
+}
+
+/// Run `query` over every write acknowledged before it. A statement without a
+/// bound may stand on a view below a commit still in flight, an index build's
+/// among them, and leave out writes acknowledged after that one began.
+fn after_writes(
+    db: &Database,
+    query: &str,
+) -> Result<Vec<std::collections::BTreeMap<String, Value>>, DatabaseError> {
+    db.execute_cypher_shared(query, None, None, Some(&over_writes(db)), None)
+        .map(|result| result.rows)
+}
+
 fn embed_id(db: &mut Database, name: &str) -> coordinode_core::graph::node::NodeId {
-    let rows = db
-        .execute_cypher(&format!(
-            "MATCH (n:Embed {{name: '{name}'}}) RETURN id(n) AS id"
-        ))
-        .expect("id");
+    let rows = after_writes(
+        db,
+        &format!("MATCH (n:Embed {{name: '{name}'}}) RETURN id(n) AS id"),
+    )
+    .expect("id");
     match rows[0].get("id") {
         Some(Value::Int(id)) => coordinode_core::graph::node::NodeId::from_raw(*id as u64),
         other => panic!("no id for {name}: {other:?}"),
@@ -155,7 +176,7 @@ fn nearest(db: &mut Database, k: usize) -> Vec<(String, f64)> {
             .any(|line| line.trim_start().starts_with("HnswScan(")),
         "not the index path:\n{plan}"
     );
-    db.execute_cypher(&query)
+    after_writes(db, &query)
         .expect("search")
         .into_iter()
         .map(|row| {
@@ -197,10 +218,12 @@ fn an_index_search_answers_unfolded_writes_from_the_store() {
     let (moved, doomed) = (embed_id(&mut db, "moved"), embed_id(&mut db, "doomed"));
 
     let held = HeldCoverage::hold(&db, 1024);
-    db.execute_cypher("MATCH (n:Embed {name: 'moved'}) SET n.vec = [0.0, 0.0, 1.0]")
-        .expect("move");
-    db.execute_cypher("MATCH (n:Embed {name: 'doomed'}) DETACH DELETE n")
-        .expect("delete");
+    after_writes(
+        &db,
+        "MATCH (n:Embed {name: 'moved'}) SET n.vec = [0.0, 0.0, 1.0]",
+    )
+    .expect("move");
+    after_writes(&db, "MATCH (n:Embed {name: 'doomed'}) DETACH DELETE n").expect("delete");
     db.execute_cypher("CREATE (:Embed {name: 'fresh', vec: [0.9, 0.0, 0.0]})")
         .expect("create fresh");
     held.await_worker(&db);
@@ -238,6 +261,41 @@ fn an_index_search_for_no_rows_answers_an_empty_page() {
     assert!(nearest(&mut db, 0).is_empty());
 }
 
+/// An ordinary read leaves out a write acknowledged before it while an
+/// earlier commit is in flight; the same read bounded by that write is not
+/// ready until both are complete, and then finds it.
+#[test]
+fn a_read_bounded_by_a_write_finds_it_past_an_earlier_commit_in_flight() {
+    let (mut db, _dir) = open_db();
+    db.execute_cypher("CREATE (:Embed {name: 'first'})")
+        .expect("seed");
+    let pending = std::sync::Arc::clone(db.engine().pending_commits());
+    let oracle = db.engine().oracle().expect("the store's clock");
+    let (_, earlier) = pending
+        .admit_allocated(|| oracle.next().as_raw(), Vec::new(), Vec::new(), None)
+        .expect("an earlier commit in flight");
+    db.execute_cypher("CREATE (:Embed {name: 'moved'})")
+        .expect("create");
+    let seek = "MATCH (n:Embed {name: 'moved'}) RETURN id(n) AS id";
+    let unbounded = db.execute_cypher(seek).expect("an ordinary read");
+    assert!(unbounded.is_empty(), "the view stands below both commits");
+
+    // Refused rather than waited for, so no timing decides what this shows.
+    let immediate = ReadConcern {
+        readiness: Readiness::Immediate,
+        ..over_writes(&db)
+    };
+    let refused = db.execute_cypher_shared(seek, None, None, Some(&immediate), None);
+    assert!(
+        matches!(refused, Err(DatabaseError::ReadNotReady { .. })),
+        "the bound needs both commits: {refused:?}"
+    );
+
+    drop(earlier);
+    let bounded = after_writes(&db, seek).expect("bounded by the write");
+    assert_eq!(bounded.len(), 1);
+}
+
 /// A filtered top-k over enough rows to use the index answers the rows of
 /// nodes written since the index's position by their exact distance, not by
 /// what the graph holds for them.
@@ -256,8 +314,11 @@ fn a_filtered_top_k_ranks_unfolded_writes_by_their_rows() {
         .expect("create moved");
     let moved = embed_id(&mut db, "moved");
     let held = HeldCoverage::hold(&db, 4096);
-    db.execute_cypher("MATCH (n:Embed {name: 'moved'}) SET n.vec = [0.0, 0.0, 1.0]")
-        .expect("move");
+    after_writes(
+        &db,
+        "MATCH (n:Embed {name: 'moved'}) SET n.vec = [0.0, 0.0, 1.0]",
+    )
+    .expect("move");
     db.execute_cypher("CREATE (:Embed {name: 'fresh', kind: 'k', vec: [0.9, 0.0, 0.0]})")
         .expect("create fresh");
     held.await_worker(&db);
@@ -265,13 +326,13 @@ fn a_filtered_top_k_ranks_unfolded_writes_by_their_rows() {
         .on_vectors_written("Embed", "vec", vec![(moved, vec![1.0, 0.0, 0.0])])
         .unwrap();
 
-    let rows = db
-        .execute_cypher(
-            "MATCH (n:Embed) WHERE n.kind = 'k' \
-             WITH n, vector_distance(n.vec, [1.0, 0.0, 0.0]) AS d \
-             ORDER BY d LIMIT 3 RETURN n.name AS name",
-        )
-        .expect("search");
+    let rows = after_writes(
+        &db,
+        "MATCH (n:Embed) WHERE n.kind = 'k' \
+         WITH n, vector_distance(n.vec, [1.0, 0.0, 0.0]) AS d \
+         ORDER BY d LIMIT 3 RETURN n.name AS name",
+    )
+    .expect("search");
     let found: Vec<String> = rows
         .into_iter()
         .filter_map(|row| match row.get("name") {
@@ -817,8 +878,11 @@ fn a_transaction_ranks_at_its_own_snapshot() {
     await_folded(&db);
 
     let tx = db.begin_transaction().expect("begin");
-    db.execute_cypher("MATCH (n:Embed {name: 'near'}) SET n.vec = [0.0, 0.0, 5.0]")
-        .expect("move near away after the snapshot");
+    after_writes(
+        &db,
+        "MATCH (n:Embed {name: 'near'}) SET n.vec = [0.0, 0.0, 5.0]",
+    )
+    .expect("move near away after the snapshot");
     db.execute_cypher("CREATE (:Embed {name: 'late', vec: [0.9, 0.0, 0.0]})")
         .expect("create late after the snapshot");
     // The index now holds both later commits.
@@ -831,7 +895,7 @@ fn a_transaction_ranks_at_its_own_snapshot() {
         other => panic!("name: {other:?}"),
     };
     assert_eq!(
-        first(db.execute_cypher(query).expect("search now")),
+        first(after_writes(&db, query).expect("search now")),
         "late",
         "the current read"
     );
@@ -1107,8 +1171,11 @@ fn an_unknown_delta_ranks_from_the_store_alone() {
 
     // A queue of one: the second write is dropped, so the delta is unknown.
     let held = HeldCoverage::hold(&db, 1);
-    db.execute_cypher("MATCH (n:Embed {name: 'moved'}) SET n.vec = [0.0, 0.0, 1.0]")
-        .expect("move");
+    after_writes(
+        &db,
+        "MATCH (n:Embed {name: 'moved'}) SET n.vec = [0.0, 0.0, 1.0]",
+    )
+    .expect("move");
     db.execute_cypher("CREATE (:Embed {name: 'fresh', vec: [0.9, 0.0, 0.0]})")
         .expect("create fresh");
     held.await_worker(&db);
@@ -1586,13 +1653,13 @@ fn a_rolled_back_vector_change_does_not_reach_the_index() {
     .expect("set in transaction");
     db.rollback_transaction(tx).expect("rollback");
 
-    let rows = db
-        .execute_cypher(
-            "MATCH (n:Doc) \
-             WITH *, vector_distance(n.emb, [0.0, 1.0, 0.0]) AS d \
-             ORDER BY d ASC LIMIT 1 RETURN n.name AS name",
-        )
-        .expect("search");
+    let rows = after_writes(
+        &db,
+        "MATCH (n:Doc) \
+         WITH *, vector_distance(n.emb, [0.0, 1.0, 0.0]) AS d \
+         ORDER BY d ASC LIMIT 1 RETURN n.name AS name",
+    )
+    .expect("search");
     assert_eq!(
         rows.first().and_then(|r| r.get("name")),
         Some(&Value::String("y".into())),
@@ -2213,13 +2280,13 @@ fn create_vector_index_backfills_and_search_finds_nodes() {
 
     // Query should return the closest vector to [1,0,0].
     // Use WHERE filter pattern — nearest to [1,0,0] has similarity > 0.9.
-    let rows = db
-        .execute_cypher(
-            "MATCH (n:Item) \
-             WHERE vector_similarity(n.embedding, [1.0, 0.0, 0.0]) > 0.9 \
-             RETURN n.embedding AS vec",
-        )
-        .expect("vector search");
+    let rows = after_writes(
+        &db,
+        "MATCH (n:Item) \
+         WHERE vector_similarity(n.embedding, [1.0, 0.0, 0.0]) > 0.9 \
+         RETURN n.embedding AS vec",
+    )
+    .expect("vector search");
 
     assert_eq!(
         rows.len(),
@@ -2261,15 +2328,15 @@ fn vector_search_executes_after_create_index() {
 
     // Nearest to [4.9, 0, 0]: rank=4 ([5.0, 0, 0]) has smallest distance.
     // Project rank alias in WITH alongside the distance (VectorTopK Pattern B).
-    let rows = db
-        .execute_cypher(
-            "MATCH (n:Item) \
-             WITH n.rank AS rank, vector_distance(n.embedding, [4.9, 0.0, 0.0]) AS dist \
-             ORDER BY dist \
-             LIMIT 1 \
-             RETURN rank",
-        )
-        .expect("vector search");
+    let rows = after_writes(
+        &db,
+        "MATCH (n:Item) \
+         WITH n.rank AS rank, vector_distance(n.embedding, [4.9, 0.0, 0.0]) AS dist \
+         ORDER BY dist \
+         LIMIT 1 \
+         RETURN rank",
+    )
+    .expect("vector search");
 
     assert_eq!(rows.len(), 1);
     assert_eq!(
@@ -2508,16 +2575,19 @@ fn set_updates_vector_index() {
         .expect("create node");
 
     // Update embedding to be close to [0, 1, 0].
-    db.execute_cypher("MATCH (n:Item {name: 'A'}) SET n.embedding = [0.1, 0.99, 0.0]")
-        .expect("set embedding");
+    after_writes(
+        &db,
+        "MATCH (n:Item {name: 'A'}) SET n.embedding = [0.1, 0.99, 0.0]",
+    )
+    .expect("set embedding");
 
     // Query for vector near [0, 1, 0] — should find the updated node.
-    let rows = db
-        .execute_cypher(
-            "MATCH (n:Item) WHERE vector_similarity(n.embedding, [0.0, 1.0, 0.0]) > 0.9 \
-             RETURN n.name AS name",
-        )
-        .expect("search after SET");
+    let rows = after_writes(
+        &db,
+        "MATCH (n:Item) WHERE vector_similarity(n.embedding, [0.0, 1.0, 0.0]) > 0.9 \
+         RETURN n.name AS name",
+    )
+    .expect("search after SET");
 
     assert_eq!(rows.len(), 1, "updated node should be found near [0,1,0]");
     assert_eq!(
@@ -2542,25 +2612,16 @@ fn delete_node_removes_from_vector_index() {
         .expect("create node");
 
     // Verify the node is found before deletion.
-    let before = db
-        .execute_cypher(
-            "MATCH (n:Item) WHERE vector_similarity(n.embedding, [1.0, 0.0, 0.0]) > 0.9 \
-             RETURN n.name AS name",
-        )
-        .expect("search before delete");
+    let search = "MATCH (n:Item) WHERE vector_similarity(n.embedding, [1.0, 0.0, 0.0]) > 0.9 \
+                  RETURN n.name AS name";
+    let before = after_writes(&db, search).expect("search before delete");
     assert_eq!(before.len(), 1, "node should be found before deletion");
 
     // Delete the node.
-    db.execute_cypher("MATCH (n:Item {name: 'target'}) DETACH DELETE n")
-        .expect("detach delete");
+    after_writes(&db, "MATCH (n:Item {name: 'target'}) DETACH DELETE n").expect("detach delete");
 
     // After deletion, vector search should return no results.
-    let after = db
-        .execute_cypher(
-            "MATCH (n:Item) WHERE vector_similarity(n.embedding, [1.0, 0.0, 0.0]) > 0.9 \
-             RETURN n.name AS name",
-        )
-        .expect("search after delete");
+    let after = after_writes(&db, search).expect("search after delete");
     assert_eq!(
         after.len(),
         0,
@@ -2677,12 +2738,12 @@ fn vector_search_executes_correctly_after_reopen() {
 /// the order answered, with the distance the query computed and whether the
 /// graph gave the node, or the store for a write the graph does not hold.
 fn two_nearest_ids(db: &mut Database) -> Vec<(coordinode_core::graph::node::NodeId, f64, bool)> {
-    let rows = db
-        .execute_cypher(
-            "MATCH (n:Embed) WITH n, vector_distance(n.vec, [1.0, 0.0, 0.0]) AS d \
-             ORDER BY d LIMIT 2 RETURN id(n) AS id, d",
-        )
-        .expect("search");
+    let rows = after_writes(
+        db,
+        "MATCH (n:Embed) WITH n, vector_distance(n.vec, [1.0, 0.0, 0.0]) AS d \
+         ORDER BY d LIMIT 2 RETURN id(n) AS id, d",
+    )
+    .expect("search");
     let from_graph = coordinode_query::executor::runner::take_index_answer()
         .expect("this search is answered by the index");
     rows.into_iter()
@@ -2724,8 +2785,11 @@ fn a_vector_replaced_after_a_reopen_ranks_where_it_is_now() {
         // nothing is ever sent, so the wait ends with the sender.
         let (release, released) = std::sync::mpsc::channel::<()>();
         *BEFORE_FOLD.lock() = Some(Box::new(move || assert!(released.recv().is_err())));
-        db.execute_cypher("MATCH (n:Embed {name: 'a'}) SET n.vec = [1.0, 0.0, 2.0]")
-            .expect("replace the vector");
+        after_writes(
+            &db,
+            "MATCH (n:Embed {name: 'a'}) SET n.vec = [1.0, 0.0, 2.0]",
+        )
+        .expect("replace the vector");
         assert_eq!(
             two_nearest_ids(&mut db),
             [(b, 1.0, true), (a, 2.0, false)],
@@ -3016,13 +3080,13 @@ fn online_during_build_default_block_waits_for_backfill() {
     )
     .expect("create vector index");
 
-    let rows = db
-        .execute_cypher(
-            "MATCH (n:Item) \
-             WHERE vector_similarity(n.embedding, [1.0, 0.0, 0.0]) > 0.9 \
-             RETURN n.embedding AS vec",
-        )
-        .expect("search waits for backfill, then returns the row");
+    let rows = after_writes(
+        &db,
+        "MATCH (n:Item) \
+         WHERE vector_similarity(n.embedding, [1.0, 0.0, 0.0]) > 0.9 \
+         RETURN n.embedding AS vec",
+    )
+    .expect("search waits for backfill, then returns the row");
     assert_eq!(rows.len(), 1);
 }
 
@@ -3091,7 +3155,7 @@ fn a_member_build_never_writes_the_replicated_definition() {
             .record_version(Partition::Schema, &key)
             .expect("version");
         // The search waits for this member's build.
-        assert_eq!(db.execute_cypher(search).expect("search").len(), 1);
+        assert_eq!(after_writes(&db, search).expect("search").len(), 1);
         assert_eq!(
             db.engine()
                 .record_version(Partition::Schema, &key)
@@ -3185,11 +3249,7 @@ fn refused(
 }
 
 fn embed_count(db: &mut Database) -> i64 {
-    match db
-        .execute_cypher("MATCH (n:Embed) RETURN count(n) AS c")
-        .expect("count")[0]
-        .get("c")
-    {
+    match after_writes(db, "MATCH (n:Embed) RETURN count(n) AS c").expect("count")[0].get("c") {
         Some(Value::Int(c)) => *c,
         other => panic!("count: {other:?}"),
     }
@@ -3227,15 +3287,18 @@ fn a_write_the_vector_index_cannot_take_is_refused_before_it_commits() {
     );
     // A SET onto an existing node, which keeps its admitted vector.
     assert_eq!(
-        refused(db.execute_cypher("MATCH (n:Embed {name: 'ok'}) SET n.vec = [0.0, 0.0, 0.0]")),
+        refused(after_writes(
+            &db,
+            "MATCH (n:Embed {name: 'ok'}) SET n.vec = [0.0, 0.0, 0.0]"
+        )),
         VectorDomainError::ZeroVectorCosine
     );
     assert_eq!(embed_count(&mut db), 1, "no refused write landed");
-    let rows = db
-        .execute_cypher(
-            "MATCH (n:Embed {name: 'ok'}) RETURN vector_similarity(n.vec, [1.0, 0.0, 0.0]) AS s",
-        )
-        .expect("read back");
+    let rows = after_writes(
+        &db,
+        "MATCH (n:Embed {name: 'ok'}) RETURN vector_similarity(n.vec, [1.0, 0.0, 0.0]) AS s",
+    )
+    .expect("read back");
     assert_eq!(rows[0].get("s"), Some(&Value::Float(1.0)));
 
     // A label without a vector index stores a zero vector: only cosine
@@ -3265,19 +3328,22 @@ fn a_changed_vector_is_held_to_the_index_of_an_auxiliary_label() {
         ))
         .unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(
-            refused(db.execute_cypher(&format!(
-                "MATCH (n:Item {{name: '{name}'}}) SET n.vec = [1.0, 0.0, 0.0]"
-            ))),
+            refused(after_writes(
+                &db,
+                &format!("MATCH (n:Item {{name: '{name}'}}) SET n.vec = [1.0, 0.0, 0.0]")
+            )),
             VectorDomainError::DimensionMismatch { left: 3, right: 2 },
             "{name}"
         );
         // A query of the index's dimension measures the vector it kept.
-        let rows = db
-            .execute_cypher(&format!(
+        let rows = after_writes(
+            &db,
+            &format!(
                 "MATCH (n:Item {{name: '{name}'}}) \
                  RETURN vector_distance(n.vec, [1.0, 0.0]) AS d"
-            ))
-            .expect("read back");
+            ),
+        )
+        .expect("read back");
         assert_eq!(rows[0].get("d"), Some(&Value::Float(0.0)), "{name}");
     }
 }
@@ -3878,8 +3944,7 @@ fn the_dimension_of_stored_vectors_outlasts_them() {
     db.execute_cypher(UNDECLARED).expect("create l2 index");
     await_folded(&db);
     assert_eq!(dimension_taken(&db), Some(2), "by the build");
-    db.execute_cypher("MATCH (n:Embed) DELETE n")
-        .expect("the last vector goes");
+    after_writes(&db, "MATCH (n:Embed) DELETE n").expect("the last vector goes");
     drop(db);
 
     let mut db = Database::open(tmp.path()).expect("reopen");
@@ -3917,8 +3982,7 @@ fn a_create_over_vectors_of_two_dimensions_is_withdrawn() {
     assert!(!db.vector_index_registry().has_index("Embed", "vec"));
     db.execute_cypher("CREATE (:Embed {vec: [1.0, 0.0, 0.0, 0.0]})")
         .expect("no index holds it");
-    db.execute_cypher("MATCH (n:Embed) DELETE n")
-        .expect("delete them");
+    after_writes(&db, "MATCH (n:Embed) DELETE n").expect("delete them");
     db.create_vector_index("l2_idx", "Embed", "vec", config())
         .expect("the name is free");
 }
