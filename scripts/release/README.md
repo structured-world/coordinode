@@ -25,6 +25,13 @@ no compile step), with one dependency, `smol-toml`, installed by
 `npm ci --prefix scripts/release`. `node --test` in `scripts/release` runs their
 tests.
 
+The changelog template in `.release-plz.toml` is tested by what release-plz
+writes from it: `changelog_render.test.ts` versions a throwaway repository of a
+few crates and compares the entries. A breaking entry carries the text of its
+`BREAKING CHANGE:` footer as an item under it, so the footer is written for
+whoever upgrades. The test is skipped where release-plz is not installed, except
+in CI, which installs it.
+
 `pr_config.ts` derives an ignored configuration for release-PR calculation.
 Before a library's first upload, it uses the existing coordinated Git baseline
 with publishing disabled in that calculation only. A published library retains

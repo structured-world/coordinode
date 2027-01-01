@@ -19,6 +19,9 @@ runs:
     - uses: actions/setup-node@v7
       with:
         node-version: current
+    # The release scripts' tests render the changelog with it.
+    - name: Install release-plz
+      uses: structured-world/ci-images/release-plz@main
     - name: Prepare archives and qualify their external consumer
       shell: bash
       env:

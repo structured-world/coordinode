@@ -62,10 +62,14 @@ This PR was generated with [release-plz](https://github.com/release-plz/release-
 """
 
 [changelog]
-# The upstream default body with one change: the version header is
+# The upstream default body with two changes. The version header is
 # `## v<version> - <date>`, the shape the release workflow extracts the GitHub
-# release notes by. The blank first line is part of the layout: it separates
-# the entry from what precedes it in the file.
+# release notes by. And a breaking entry says what breaks: the text of its
+# `BREAKING CHANGE:` footer, wrapped lines joined, as an item of its own under
+# it. Without a footer that text is the title again and is not repeated. The
+# link to a merged pull request is part of the message: release-plz makes it
+# from the `(#N)` a squash leaves in the title. The blank first line is part of
+# the layout: it separates the entry from what precedes it in the file.
 body = """
 
 ## v{{ version }} - {{ timestamp | date(format="%Y-%m-%d") }}
@@ -77,6 +81,8 @@ body = """
 - *({{commit.scope}})* {% if commit.breaking %}[**breaking**] {% endif %}{{ commit.message }}
 {% else -%}
 - {% if commit.breaking %}[**breaking**] {% endif %}{{ commit.message }}
+{% endif -%}
+{% if commit.breaking and commit.breaking_description and commit.breaking_description != commit.message %}  - {{ commit.breaking_description | trim | split(pat="\n") | join(sep=" ") }}
 {% endif -%}
 {% endfor -%}
 {% endfor %}"""
