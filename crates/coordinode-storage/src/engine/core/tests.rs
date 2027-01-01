@@ -105,11 +105,21 @@ fn a_store_reads_its_blocks_through_the_ring() {
         engine.persist().expect("persist");
     }
 
+    // The storage library keeps a ring of its own for the whole process, which
+    // the store does not read through: the store's is the one it opens.
+    let closed = kernel_rings();
     let engine = StorageEngine::open(&config).expect("reopen");
     let before = kernel_rings();
-    let full_size: Vec<_> = before.iter().filter(|(_, ring)| ring.0 >= 256).collect();
-    assert_eq!(full_size.len(), 1, "the store's full-size ring: {before:?}");
-    let (ring, (_, completed_before)) = full_size[0];
+    let opened: Vec<_> = before
+        .iter()
+        .filter(|(fd, ring)| ring.0 >= 256 && !closed.contains_key(*fd))
+        .collect();
+    assert_eq!(
+        opened.len(),
+        1,
+        "the store's full-size ring: {closed:?} closed, {before:?} open"
+    );
+    let (ring, (_, completed_before)) = opened[0];
     // Far enough apart to lie in different blocks.
     let asked: Vec<u32> = (0..4096).step_by(256).collect();
     let keys: Vec<Vec<u8>> = asked.iter().map(|&i| key(i)).collect();
