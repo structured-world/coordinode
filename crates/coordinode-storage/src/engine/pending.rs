@@ -1208,19 +1208,15 @@ impl PendingCommits {
     /// Whether this member has a view, and its log brings no commit at or
     /// below `bound` any more but those in flight here: past the settled
     /// view, or through what it appended while it led.
-    pub fn is_settled_above(&self, bound: u64) -> bool {
-        // The settled view answers most askers without the lock.
-        self.settled_view() > bound || self.is_settled_above_in(&self.inner.lock(), bound)
-    }
-
     fn is_settled_above_in(&self, table: &Table, bound: u64) -> bool {
         self.log_view(table).is_some_and(|view| view > bound)
     }
 
     /// Whether a view of `scope` on a member applying a group's log holds
-    /// every commit at or below `bound`: [`Self::is_settled_above`] it, and
-    /// none the view can see in flight there.
+    /// every commit at or below `bound`: its log brings no more of them, and
+    /// none the view can see is in flight there.
     pub fn is_whole_above(&self, bound: u64, scope: ViewScope) -> bool {
+        // The settled view answers most askers without the lock.
         self.settled_view() > bound || self.is_whole_above_in(&self.inner.lock(), bound, scope)
     }
 
@@ -1228,8 +1224,9 @@ impl PendingCommits {
         self.is_settled_above_in(table, bound) && Self::first_at(table, bound, scope).is_none()
     }
 
-    /// Ready once [`Self::is_settled_above`] `bound`. Holds no thread while
-    /// it waits; its caller bounds the wait.
+    /// Ready once this member has a view and its log brings no commit at or
+    /// below `bound` but those in flight here. Holds no thread while it waits;
+    /// its caller bounds the wait.
     pub fn settled_above(self: &Arc<Self>, bound: u64) -> PendingWait {
         self.wait_until(Until::SettledAbove(bound))
     }

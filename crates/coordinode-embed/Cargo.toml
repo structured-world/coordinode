@@ -249,6 +249,11 @@ harness = false
 name = "write_cost"
 harness = false
 
+# A statement of an interactive transaction as the transaction grows.
+[[bench]]
+name = "transaction_growth"
+harness = false
+
 # A command routed to the leader against the same command run there.
 [[bench]]
 name = "routing"

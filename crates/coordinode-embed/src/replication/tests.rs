@@ -231,6 +231,47 @@ async fn a_member_reopened_before_its_log_closed_a_commit_shows_it() {
     db.shutdown().await.unwrap();
 }
 
+/// On a leader, two writes of one node by one caller, one after the other, are
+/// both taken while a slow commit stamped before them is in flight: the second
+/// waits for a view that holds the first.
+/// Bug prevented: it waited for the log alone, spent its runs while the slow
+/// commit held every view below the first write, and answered a conflict.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leaders_write_outwaits_a_slow_commit_below_the_one_before_it() {
+    use coordinode_core::graph::node::{NodeId, encode_node_key};
+    use coordinode_storage::engine::partition::Partition;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = ReplicatedDatabase::open(&storage(dir.path()), MemberOptions::new(1), None)
+        .await
+        .unwrap();
+    written(&db, "CREATE (:Round {k: 0})");
+    let engine = Arc::clone(&db.member.engine);
+    let elsewhere = encode_node_key(0, NodeId::from_raw(u64::MAX >> 16));
+    let (_ts, slow) = engine
+        .pending_commits()
+        .admit_allocated(
+            || db.member.oracle.next().as_raw(),
+            Vec::new(),
+            vec![(engine.tree_id(Partition::Node), elsewhere)],
+            None,
+        )
+        .unwrap();
+    let last = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            // Several times what six doubling retries from 2 ms wait.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            drop(slow);
+        });
+        written(&db, "MATCH (r:Round) SET r.k = r.k + 1");
+        written(&db, "MATCH (r:Round) SET r.k = r.k + 1")
+    });
+    drop(engine);
+    let kept: Vec<i64> = rounds(&db, Some(last)).iter().map(|(k, _)| *k).collect();
+    assert_eq!(kept, [2], "both writes stand");
+    db.shutdown().await.unwrap();
+}
+
 /// The `Round` nodes of `db`, by `k` with the id of each, in the view of
 /// [`read`].
 fn rounds(db: &ReplicatedDatabase, after_ts: Option<u64>) -> Vec<(i64, i64)> {

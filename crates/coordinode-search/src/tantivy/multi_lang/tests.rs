@@ -545,10 +545,14 @@ fn scores(
     hits
 }
 
+/// An index of `docs` at `idx` under `dir`. Not at `dir` itself, which the
+/// creation would remove first: for that moment the name of a temporary
+/// directory is free, and another test process may take it.
 fn fresh(dir: &std::path::Path, docs: &[(u64, &str)]) -> MultiLanguageTextIndex {
+    let dir = dir.join("idx");
     let config = MultiLangConfig::with_default_language("english");
     let mut idx =
-        MultiLanguageTextIndex::create_scratch(dir, 15_000_000, config, Default::default())
+        MultiLanguageTextIndex::create_scratch(&dir, 15_000_000, config, Default::default())
             .unwrap();
     let docs: Vec<_> = docs
         .iter()
@@ -678,8 +682,8 @@ fn merged_and_reopened_segments_keep_the_final_statistics() {
 
     drop(rewritten);
     let config = MultiLangConfig::with_default_language("english");
-    let reopened =
-        MultiLanguageTextIndex::open_or_create(dirs.0.path(), 15_000_000, config).unwrap();
+    let path = dirs.0.path().join("idx");
+    let reopened = MultiLanguageTextIndex::open_or_create(&path, 15_000_000, config).unwrap();
     for (query, expected) in queries.iter().zip(&expected) {
         assert_same_scores(
             &scores(&reopened, query, &PendingDocuments::none()),
@@ -1268,7 +1272,7 @@ fn the_mean_length_alone_reorders_the_same_matches() {
         let dir = tempfile::tempdir().unwrap();
         let config = MultiLangConfig::with_default_language("none");
         let mut idx = MultiLanguageTextIndex::create_scratch(
-            dir.path(),
+            &dir.path().join("idx"),
             15_000_000,
             config,
             Default::default(),
@@ -1473,7 +1477,7 @@ fn each_interpretation_ranks_as_its_own_index() {
     let retired = (3, "rust graph");
     let gained = (4, "graph graph store");
     let mut both = MultiLanguageTextIndex::create_scratch(
-        dirs.0.path(),
+        &dirs.0.path().join("idx"),
         15_000_000,
         MultiLangConfig::with_default_language("english"),
         Default::default(),
@@ -1513,7 +1517,7 @@ fn each_interpretation_ranks_as_its_own_index() {
 fn a_superseded_node_of_the_left_out_scope_is_not_taken_out_twice() {
     let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let mut both = MultiLanguageTextIndex::create_scratch(
-        dirs.0.path(),
+        &dirs.0.path().join("idx"),
         15_000_000,
         MultiLangConfig::with_default_language("english"),
         Default::default(),
@@ -1570,7 +1574,7 @@ fn a_settled_change_ranks_as_the_interpretation_it_keeps() {
     ] {
         let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let mut idx = MultiLanguageTextIndex::create_scratch(
-            dirs.0.path(),
+            &dirs.0.path().join("idx"),
             15_000_000,
             MultiLangConfig::with_default_language("english"),
             Default::default(),
@@ -1972,7 +1976,7 @@ fn a_view_answers_from_its_own_commit() {
 fn a_document_moved_between_scopes_is_counted_once() {
     let dir = tempfile::tempdir().unwrap();
     let mut idx = MultiLanguageTextIndex::create_scratch(
-        dir.path(),
+        &dir.path().join("idx"),
         15_000_000,
         MultiLangConfig::with_default_language("english"),
         Default::default(),
