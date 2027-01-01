@@ -4,7 +4,7 @@
 use super::*;
 use crate::engine::config::StorageConfig;
 use crate::engine::partition::Partition;
-use crate::engine::transaction::{CommitContext, CommitError, Transaction};
+use crate::engine::transaction::{CommitContext, CommitError, Transaction, TransactionState};
 use coordinode_core::budget::{BudgetStop, DEFAULT_QUERY_MEMORY_LIMIT, QueryBudget};
 use coordinode_core::schema::definition::{
     LabelSchema, PlacementPolicy, StorageLayout, encode_label_current_revision_key,
@@ -47,19 +47,27 @@ fn label(id: u32) -> LabelId {
 }
 
 fn bind(txn: &mut Transaction<'_>, id: u32, state: BindingState) {
+    bind_named(txn, "Trade", id, state);
+}
+
+fn bind_named(txn: &mut Transaction<'_>, table: &str, id: u32, state: BindingState) {
     let binding = LabelBinding {
         id: label(id),
         revision: 1,
         state,
     };
-    let key = encode_label_current_revision_key("Trade");
+    let key = encode_label_current_revision_key(table);
     txn.put(Partition::Schema, &key, &binding.encode())
         .expect("bind");
 }
 
 /// Declare `Trade` as `id` in `txn`, its tree with it.
 fn create(txn: &mut Transaction<'_>, id: u32) {
-    let mut schema = LabelSchema::new("Trade", PlacementPolicy::NodeId);
+    create_named(txn, "Trade", id);
+}
+
+fn create_named(txn: &mut Transaction<'_>, table: &str, id: u32) {
+    let mut schema = LabelSchema::new(table, PlacementPolicy::NodeId);
     schema.set_storage_layout(StorageLayout::Columnar);
     let body = schema.to_msgpack().expect("encode");
     txn.put(
@@ -68,8 +76,8 @@ fn create(txn: &mut Transaction<'_>, id: u32) {
         &body,
     )
     .expect("define");
-    bind(txn, id, BindingState::Declared);
-    txn.create_table_tree("Trade").expect("create");
+    bind_named(txn, table, id, BindingState::Declared);
+    txn.create_table_tree(table).expect("create");
 }
 
 fn stage(txn: &mut Transaction<'_>, id: u32, key: &[u8], value: &[u8]) -> StorageResult<()> {
@@ -214,6 +222,64 @@ fn a_drop_takes_the_rows_staged_before_it() {
             assert!(engine.columnar_table_tree(&second).is_none());
         }
     }
+}
+
+/// Staged rows count in the size of the transaction holding them, each key
+/// once with the value it holds now, until their table is dropped; the size
+/// is parked with them. The rows of another table stay counted. A size kept
+/// as the rows change and one counted from them are the same.
+#[test]
+fn staged_rows_count_until_their_table_is_dropped() {
+    let (engine, oracle, _dir) = store();
+    with_table(&engine, &oracle);
+    let mut declare = begin(&engine, &oracle);
+    create_named(&mut declare, "Quote", 3);
+    commit(declare).expect("commit");
+
+    assert_rows_counted(&engine, &oracle, begin(&engine, &oracle).into_state());
+    let mut keeping = begin(&engine, &oracle).into_state();
+    keeping.keep_buffered_size();
+    assert_rows_counted(&engine, &oracle, keeping);
+}
+
+fn assert_rows_counted(
+    engine: &StorageEngine,
+    oracle: &TimestampOracle,
+    mut state: TransactionState,
+) {
+    for (key, value, size) in [
+        (b"k", b"value".as_slice(), 6),
+        (b"l", b"", 7),
+        (b"k", b"longer value", 14),
+        (b"k", b"v", 3),
+    ] {
+        let mut txn = Transaction::resume(engine, Some(oracle), state);
+        stage(&mut txn, 1, key, value).expect("stage");
+        state = txn.into_state();
+        assert_eq!(state.buffered_bytes(), size);
+    }
+
+    let mut txn = Transaction::resume(engine, Some(oracle), state);
+    let refused = stage(&mut txn, 2, b"k", b"v").expect_err("no such tree");
+    assert!(matches!(refused, StorageError::TableTreeMissing { .. }));
+    txn.put_table_row(("Quote", label(3)), b"key".to_vec(), b"kept".to_vec())
+        .expect("stage");
+    let state = txn.into_state();
+    assert_eq!(
+        state.buffered_bytes(),
+        3 + 7,
+        "a refused row is not counted"
+    );
+
+    let retire = |state: TransactionState| {
+        let mut txn = Transaction::resume(engine, Some(oracle), state);
+        bind(&mut txn, 1, BindingState::Retired);
+        txn.drop_table_tree("Trade").expect("drop");
+        txn.into_state()
+    };
+    // The same drop in a transaction holding no rows leaves its own writes.
+    let own = retire(begin(engine, oracle).into_state()).buffered_bytes();
+    assert_eq!(retire(state).buffered_bytes(), own + 7);
 }
 
 /// A transaction without a clock writes its rows when it commits, durable
