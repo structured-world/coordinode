@@ -87,6 +87,7 @@ test("release-plz writes what breaks and links each pull request once", { skip: 
       "feat(api)!: replace the key (#11)",
       "The body of the change.",
       "BREAKING CHANGE: callers pass the new key\nand drop the old one.",
+      "Closes #7",
     );
     commit(["first"], "feat!: remove the old flag (#12)");
     commit(["second"], "fix: keep the order (#13)");
@@ -98,11 +99,11 @@ test("release-plz writes what breaks and links each pull request once", { skip: 
       stdio: ["ignore", "inherit", "inherit"],
     });
 
-    const key = `- *(api)* [**breaking**] replace the key ([#11](${PULL}/11))\n  - callers pass the new key and drop the old one.`;
+    const key = `- *(api)* [**breaking**] replace the key ([#11](${PULL}/11)): callers pass the new key and drop the old one.`;
     const flag = `- [**breaking**] remove the old flag ([#12](${PULL}/12))`;
     const order = `- keep the order ([#13](${PULL}/13))`;
     const file = "- *(store)* close the file";
-    const start = "- [**breaking**] start faster\n  - the cache directory moves.";
+    const start = "- [**breaking**] start faster: the cache directory moves.";
     const expected: Record<string, string[]> = {
       [SERVER]: [key, flag, order, file, start],
       first: [key, flag],
@@ -111,9 +112,9 @@ test("release-plz writes what breaks and links each pull request once", { skip: 
     };
     for (const crate of CRATES) {
       const text = readFileSync(join(root, changelogPath(crate)), "utf8");
-      // An entry with the items nested under it. Order within a group is
-      // release-plz's own.
-      const entries = text.match(/^- .*(?:\n {2}- .*)*/gm) ?? [];
+      // An entry is one line: everything but headings and blank lines is
+      // compared. Order within a group is release-plz's own.
+      const entries = text.split("\n").filter((line) => line !== "" && !line.startsWith("#"));
       assert.deepEqual(entries.sort(), [...expected[crate], "- an entry of the last release"].sort(), `${crate}:\n${text}`);
     }
     assert.match(
