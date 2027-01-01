@@ -13,6 +13,10 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings -C linker-features=-lld -C link-arg=-fuse-ld=mold"
+  # Line tables serve backtraces only: a panic names its place and the coverage
+  # report its lines without them.
+  CARGO_PROFILE_DEV_DEBUG: "none"
+  CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG: "none"
 
 jobs:
   # Fills the cache of external crates both arrangements start from.
@@ -152,7 +156,6 @@ jobs:
       - name: Write the coverage report
         run: >-
           scripts/ci/in-image.sh cargo llvm-cov report --lcov
-          --nextest-archive-file parts/tests.tar.zst
           --output-path lcov-${{ matrix.shard }}.info
       - uses: actions/upload-artifact@v4
         with:
