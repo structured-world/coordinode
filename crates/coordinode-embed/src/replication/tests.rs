@@ -24,7 +24,9 @@ fn written(db: &ReplicatedDatabase, query: &str) -> u64 {
         .write()
         .execute_cypher_full(query, None, None, None, None)
         .unwrap();
-    written.commit_ts().expect("the write committed")
+    written
+        .commit_ts()
+        .unwrap_or_else(|| panic!("{query}: committed nothing"))
 }
 
 /// The rows of `query` in the view a read takes that names no time, or in one
@@ -245,7 +247,11 @@ async fn a_leaders_write_outwaits_a_slow_commit_below_the_one_before_it() {
     let db = ReplicatedDatabase::open(&storage(dir.path()), MemberOptions::new(1), None)
         .await
         .unwrap();
-    written(&db, "CREATE (:Round {k: 0})");
+    let created = written(&db, "CREATE (:Round {k: 0})");
+    // The writes below name no bound, so they start only once the node is in
+    // every view to come: see [`read`].
+    let seen = rounds(&db, Some(created));
+    assert_eq!(seen.len(), 1, "the node is in view: {seen:?}");
     let engine = Arc::clone(&db.member.engine);
     let elsewhere = encode_node_key(0, NodeId::from_raw(u64::MAX >> 16));
     let (_ts, slow) = engine
