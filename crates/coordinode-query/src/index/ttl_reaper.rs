@@ -544,7 +544,7 @@ fn discover_ttl_targets(
 /// the view, the list holds every type the view can hold.
 fn list_edge_types(engine: &StorageEngine) -> Result<Vec<String>, String> {
     LocalSchemaStore::new(engine)
-        .list_edge_type_names()
+        .list_edge_type_names(None)
         .map_err(|e| format!("edge type scan error: {e}"))
 }
 
@@ -1129,12 +1129,15 @@ fn stage_detach(
     edge_types: &[String],
 ) -> Result<(), String> {
     let edges = LocalEdgeStore;
+    // The reaper's own work, which no statement's memory limits.
+    let budget = coordinode_core::budget::QueryBudget::new(u64::MAX);
     for edge_type in edge_types {
         for forward in [true, false] {
+            let mut held = budget.empty_charge();
             let posting = if forward {
-                edges.posting_fwd(txn, edge_type, node)
+                edges.posting_fwd(txn, edge_type, node, &mut held)
             } else {
-                edges.posting_rev(txn, edge_type, node)
+                edges.posting_rev(txn, edge_type, node, &mut held)
             }
             .map_err(|e| e.to_string())?;
             let Some(posting) = posting else {
@@ -1151,7 +1154,7 @@ fn stage_detach(
                     (peer, node)
                 };
                 edges
-                    .delete_pair_instances(txn, edge_type, source, target)
+                    .delete_pair_instances(txn, edge_type, source, target, &budget)
                     .map_err(|e| e.to_string())?;
             }
             edges

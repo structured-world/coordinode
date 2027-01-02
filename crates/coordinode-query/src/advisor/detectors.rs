@@ -562,7 +562,11 @@ fn format_var_list(vars: &[String]) -> String {
     if vars.is_empty() {
         "?".to_string()
     } else {
-        vars.join(", ")
+        let written: Vec<_> = vars
+            .iter()
+            .map(|v| crate::plan::names::as_written(v))
+            .collect();
+        written.join(", ")
     }
 }
 

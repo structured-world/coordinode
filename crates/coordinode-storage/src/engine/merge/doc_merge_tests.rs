@@ -668,10 +668,8 @@ fn doc_merge_remove_property_idempotent() {
 // ── Extra-delta batching (batch rmpv round-trips) ────────────────────────
 
 #[test]
-fn doc_merge_multiple_extra_deltas_batched_same_result() {
-    // Multiple consecutive Extra-targeting deltas must produce the same
-    // result whether applied one at a time (old code) or via the batching
-    // path (new code). Tests that extra_doc accumulation is correct.
+fn doc_merge_consecutive_deltas_of_one_extra_property_add_up() {
+    // Each of several deltas in a row changes what the one before it left.
     let op = DocumentMerge;
 
     let initial = make_rmpv_map(vec![("x", rmpv::Value::Integer(0.into()))]);
@@ -726,9 +724,8 @@ fn doc_merge_multiple_extra_deltas_batched_same_result() {
 
 #[test]
 fn doc_merge_mixed_extra_and_propfield_deltas() {
-    // Mixed Extra and PropField deltas. PropField must apply correctly
-    // regardless of pending extra_doc state (they don't interact — PropField
-    // operates on rec.props, not rec.extra / extra_doc accumulator).
+    // Deltas of declared and undeclared properties in turn: neither kind
+    // loses what the other wrote.
     let op = DocumentMerge;
 
     // Field 7 stores a Document-typed property (PropField target requires Document).
@@ -796,9 +793,8 @@ fn doc_merge_mixed_extra_and_propfield_deltas() {
 
 #[test]
 fn doc_merge_setpath_then_remove_property_extra() {
-    // SetPath (Extra) followed by RemoveProperty (Extra) — the removal must
-    // be applied AFTER the set. Both deltas are applied to the same extra_doc
-    // accumulator so ordering is preserved.
+    // A path set in a property that the next delta removes: the removal comes
+    // after the set, and the property is gone.
     let op = DocumentMerge;
 
     let initial = make_rmpv_map(vec![
@@ -928,12 +924,87 @@ fn doc_merge_set_property_after_an_extra_path_set() {
     );
 }
 
+/// A path set in one undeclared property leaves the others as they are stored,
+/// whether they were there before or set by an earlier delta, and a property
+/// set twice is what the last of the two that applies makes it. Bug
+/// prevented: the path took every undeclared property through a document that
+/// has no timestamp, and `seen` came back null.
 #[test]
-fn doc_merge_base_reset_flushes_extra_doc() {
-    // When a PREFIX_NODE_RECORD operand appears mid-stream (base reset),
-    // the pending extra_doc must be flushed into the previous record before
-    // the reset, then the new base starts fresh. This tests the flush-before-reset
-    // invariant in DocumentMerge::merge.
+fn doc_merge_extra_path_set_keeps_the_types_of_other_properties() {
+    use coordinode_core::budget::QueryBudget;
+    let path_set = |value: i64| DocDelta::SetPath {
+        target: PathTarget::Extra,
+        path: vec!["meta".into(), "a".into()],
+        value: value.into(),
+    };
+    let set = |name: &str, value: Value| DocDelta::SetProperty {
+        target: PathTarget::Extra,
+        key: Some(name.into()),
+        value,
+    };
+    let empty = make_record_with_doc("meta", make_rmpv_map(vec![]));
+    let mut typed = empty.clone();
+    let others = [
+        ("seen", Value::Timestamp(9)),
+        ("place", Value::Vector(vec![0.5; 3])),
+        ("raw", Value::Blob(vec![1, 2])),
+        ("list", Value::Array(vec![Value::Timestamp(1)])),
+        (
+            "map",
+            Value::Map([("t".into(), Value::Timestamp(2))].into()),
+        ),
+    ];
+    for (name, value) in &others {
+        typed.set_extra(*name, value.clone());
+    }
+    let sets: Vec<DocDelta> = others
+        .iter()
+        .map(|(name, value)| set(name, value.clone()))
+        .collect();
+    let after = |last: DocDelta| [sets.as_slice(), &[last]].concat();
+    let before = [&[path_set(1)], sets.as_slice()].concat();
+    let one = Value::Document(make_rmpv_map(vec![("a", 1.into())]));
+    for (what, base, deltas, meta) in [
+        ("stored", &typed, vec![path_set(1)], &one),
+        ("set before", &empty, after(path_set(1)), &one),
+        ("set after", &empty, before, &one),
+        // Nothing is written below a value that is no document.
+        (
+            "set whole, then below",
+            &typed,
+            vec![set("meta", Value::Timestamp(5)), path_set(1)],
+            &Value::Timestamp(5),
+        ),
+        (
+            "set below, then whole",
+            &typed,
+            vec![path_set(1), set("meta", Value::Int(7))],
+            &Value::Int(7),
+        ),
+    ] {
+        let operands: Vec<Vec<u8>> = deltas.iter().map(|d| d.encode().expect("encode")).collect();
+        let operands: Vec<&[u8]> = operands.iter().map(Vec::as_slice).collect();
+        let folded = DocumentMerge
+            .fold(Some(&encode_rec(base)), &operands)
+            .expect("merge");
+        let folded = decode_node_record(&folded).expect("decode");
+        let budget = QueryBudget::new(1 << 20);
+        let mut charge = budget.reserve(base.held_bytes()).expect("room");
+        let mut rebuilt = base.clone();
+        super::apply_doc_deltas_charged(&mut rebuilt, &deltas, &mut charge).expect("room");
+        for (how, record) in [("folded", folded), ("rebuilt", rebuilt)] {
+            assert_eq!(record.get_extra("meta"), Some(meta), "{what}, {how}");
+            for (name, value) in &others {
+                assert_eq!(record.get_extra(name), Some(value), "{what}, {how}");
+            }
+        }
+    }
+}
+
+#[test]
+fn doc_merge_a_whole_record_replaces_what_deltas_before_it_made() {
+    // A record among the operands is the new base: nothing of the one before
+    // it, or of the deltas applied to that one, is left.
     let op = DocumentMerge;
 
     // First base: node with "score" = 0 in extra.
@@ -1011,4 +1082,370 @@ fn an_operand_of_release_0_10_is_refused_not_applied() {
     assert!(NodeRecord::labels_from_msgpack(&old).is_err());
     // The same bytes under this build's mark are applied.
     op.fold(Some(&base), &[&now]).expect("merge");
+}
+
+/// A list of `len` numbers with room for no more.
+fn full_list(len: i64) -> rmpv::Value {
+    rmpv::Value::Array((0..len).map(rmpv::Value::from).collect())
+}
+
+fn list_room(rec: &NodeRecord) -> usize {
+    match rec.get(1) {
+        Some(Value::Document(rmpv::Value::Map(entries))) => match &entries[0].1 {
+            rmpv::Value::Array(items) => items.capacity(),
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Deltas applied under a charge make the record they make without one, and
+/// the charge ends at what the record holds: every kind of delta, on what
+/// stands there and where nothing does, declared and by name.
+#[test]
+fn deltas_applied_under_a_charge_make_the_same_record() {
+    use coordinode_core::budget::QueryBudget;
+    let path = |fields: &[&str]| -> Vec<String> { fields.iter().map(|f| (*f).into()).collect() };
+    let mut deltas = Vec::new();
+    for (target, below) in [
+        (PathTarget::PropField(1), path(&[])),
+        (PathTarget::PropField(2), path(&[])),
+        (PathTarget::PropField(9), path(&[])),
+        (PathTarget::Extra, path(&["doc"])),
+        (PathTarget::Extra, path(&["fresh"])),
+    ] {
+        let at = |field: &str| [below.clone(), path(&[field])].concat();
+        for value in [
+            rmpv::Value::from(1),
+            rmpv::Value::from("some text"),
+            full_list(9),
+        ] {
+            deltas.extend([
+                DocDelta::SetPath {
+                    target: target.clone(),
+                    path: at("made"),
+                    value: value.clone(),
+                },
+                DocDelta::ArrayPush {
+                    target: target.clone(),
+                    path: at("list"),
+                    value: value.clone(),
+                },
+                DocDelta::ArrayAddToSet {
+                    target: target.clone(),
+                    path: at("list"),
+                    value: value.clone(),
+                },
+                DocDelta::ArrayPull {
+                    target: target.clone(),
+                    path: at("list"),
+                    value,
+                },
+            ]);
+        }
+        deltas.push(DocDelta::Increment {
+            target: target.clone(),
+            path: at("count"),
+            amount: 1.5,
+        });
+        deltas.push(DocDelta::DeletePath {
+            target: target.clone(),
+            path: at("made"),
+        });
+        deltas.push(DocDelta::SetPath {
+            target,
+            path: below,
+            value: rmpv::Value::from("plain"),
+        });
+    }
+    for field in 10..30 {
+        deltas.push(DocDelta::SetProperty {
+            target: PathTarget::PropField(field),
+            key: None,
+            value: Value::String("whole".into()),
+        });
+        deltas.push(DocDelta::SetProperty {
+            target: PathTarget::Extra,
+            key: Some(format!("name{field}")),
+            value: Value::Int(1),
+        });
+    }
+    deltas.push(DocDelta::RemoveProperty {
+        target: PathTarget::PropField(12),
+        key: None,
+    });
+    deltas.push(DocDelta::RemoveProperty {
+        target: PathTarget::Extra,
+        key: Some("name12".into()),
+    });
+
+    let mut base = make_record_with_doc("doc", make_rmpv_map(vec![("list", full_list(8))]));
+    base.set(
+        1,
+        Value::Document(make_rmpv_map(vec![("list", full_list(8))])),
+    );
+    base.set(2, Value::Vector(vec![0.5; 9]));
+    let apply = |deltas: &[DocDelta]| {
+        let mut plain = base.clone();
+        super::apply_doc_deltas_to_record(&mut plain, deltas);
+        let budget = QueryBudget::new(1 << 20);
+        let mut charge = budget.empty_charge();
+        let mut paid = base.clone();
+        charge.grow(paid.held_bytes()).expect("room");
+        super::apply_doc_deltas_charged(&mut paid, deltas, &mut charge).expect("room");
+        assert_eq!(paid, plain, "{deltas:?}");
+        assert_eq!(charge.bytes(), paid.held_bytes(), "{deltas:?}");
+        drop(charge);
+        assert_eq!(budget.memory_used(), 0);
+    };
+    for delta in &deltas {
+        apply(core::slice::from_ref(delta));
+    }
+    apply(&deltas);
+}
+
+/// Room for the value and not for the list it is pushed to is a refusal
+/// before the list grows, not after. Bug prevented: the value alone was
+/// charged first, and the doubled list once it had been made.
+#[test]
+fn a_full_list_is_not_grown_without_room_for_it() {
+    use coordinode_core::budget::{BudgetStop, QueryBudget};
+    let mut rec = NodeRecord::new(TYPE);
+    rec.set(
+        1,
+        Value::Document(make_rmpv_map(vec![("list", full_list(64))])),
+    );
+    let push = [DocDelta::ArrayPush {
+        target: PathTarget::PropField(1),
+        path: vec!["list".into()],
+        value: rmpv::Value::from("z"),
+    }];
+    let held = rec.held_bytes();
+    let doubled = 128 * core::mem::size_of::<rmpv::Value>() as u64;
+    let value = push[0].value_bytes();
+
+    let short = QueryBudget::new(held + value + doubled - 1);
+    let mut charge = short.empty_charge();
+    charge.grow(held).expect("room for the record");
+    let refused = super::apply_doc_deltas_charged(&mut rec, &push, &mut charge);
+    assert!(
+        matches!(refused, Err(BudgetStop::Memory { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(list_room(&rec), 64, "the list grew before it was refused");
+    assert_eq!(rec.held_bytes(), held);
+
+    let enough = QueryBudget::new(held + value + doubled);
+    let mut charge = enough.empty_charge();
+    charge.grow(held).expect("room for the record");
+    super::apply_doc_deltas_charged(&mut rec, &push, &mut charge).expect("room to grow");
+    assert_eq!(list_room(&rec), 128);
+    assert_eq!(charge.bytes(), rec.held_bytes());
+}
+
+/// The table of a record's properties is paid for before it doubles too.
+#[test]
+fn a_full_table_of_properties_is_not_grown_without_room_for_it() {
+    use coordinode_core::budget::{BudgetStop, QueryBudget};
+    let mut rec = NodeRecord::new(TYPE);
+    let mut field = 0;
+    while field == 0 || rec.props.len() < rec.props.capacity() {
+        field += 1;
+        rec.set(field, Value::Int(1));
+    }
+    let room = rec.props.capacity();
+    let budget = QueryBudget::new(rec.held_bytes() + 64);
+    let mut charge = budget.empty_charge();
+    charge.grow(rec.held_bytes()).expect("room for the record");
+    let set = [DocDelta::SetProperty {
+        target: PathTarget::PropField(field + 1),
+        key: None,
+        value: Value::Int(2),
+    }];
+    let refused = super::apply_doc_deltas_charged(&mut rec, &set, &mut charge);
+    assert!(
+        matches!(refused, Err(BudgetStop::Memory { .. })),
+        "{refused:?}"
+    );
+    assert_eq!((rec.props.len(), rec.props.capacity()), (room, room));
+}
+
+/// Bytes a table with room for `room` entries of `T` takes at least: its
+/// slots, a power of two of them, and their control bytes.
+fn table_at_least<T>(room: usize) -> u64 {
+    let slots = match room {
+        0 => 0,
+        1..4 => 4,
+        4..8 => 8,
+        _ => (room * 8 / 7).next_power_of_two(),
+    };
+    (slots * (core::mem::size_of::<T>() + 1)) as u64
+}
+
+/// The deltas that give a record its property number `at`, declared and by
+/// name.
+fn new_property(at: u32) -> [DocDelta; 2] {
+    [
+        DocDelta::SetProperty {
+            target: PathTarget::PropField(at),
+            key: None,
+            value: Value::Int(1),
+        },
+        DocDelta::SetProperty {
+            target: PathTarget::Extra,
+            key: Some(format!("{at:04}")),
+            value: Value::Int(1),
+        },
+    ]
+}
+
+/// The first property of a record is refused where the three entries its
+/// table is said to have room for fit, and the four slots it allocates do
+/// not. Bug prevented: slots were counted by the room they give, and a key
+/// beside its value without the padding between them.
+#[test]
+fn the_first_property_is_not_set_without_room_for_its_table() {
+    use coordinode_core::budget::{BudgetStop, QueryBudget};
+    let slots = [
+        table_at_least::<(u32, Value)>(1),
+        table_at_least::<(String, Value)>(1) + 4,
+    ];
+    for (delta, table) in new_property(1).into_iter().zip(slots) {
+        let mut rec = NodeRecord::new(TYPE);
+        let limit = rec.held_bytes() + delta.value_bytes() + table - 1;
+        let budget = QueryBudget::new(limit);
+        let mut charge = budget.empty_charge();
+        charge.grow(rec.held_bytes()).expect("room for the record");
+        let delta = core::slice::from_ref(&delta);
+        let refused = super::apply_doc_deltas_charged(&mut rec, delta, &mut charge);
+        assert!(
+            matches!(refused, Err(BudgetStop::Memory { .. })),
+            "{delta:?}: {refused:?}"
+        );
+        assert_eq!(rec.props.capacity(), 0);
+        assert!(rec.extra.is_none());
+    }
+}
+
+/// At every size a table of properties moves to a larger one, both are paid
+/// for while they are both there, and the larger one for as long as it is.
+#[test]
+fn both_tables_of_properties_are_paid_for_while_one_moves() {
+    use coordinode_core::budget::QueryBudget;
+    let mut rec = NodeRecord::new(TYPE);
+    for at in 0..120 {
+        for delta in new_property(at) {
+            let tables = |rec: &NodeRecord| {
+                let extra = rec.extra.as_ref().map_or(0, |extra| extra.capacity());
+                (
+                    table_at_least::<(u32, Value)>(rec.props.capacity()),
+                    table_at_least::<(String, Value)>(extra),
+                )
+            };
+            let budget = QueryBudget::new(1 << 30);
+            let mut charge = budget.empty_charge();
+            charge.grow(rec.held_bytes()).expect("room");
+            let before = tables(&rec);
+            super::apply_doc_deltas_charged(&mut rec, &[delta], &mut charge).expect("room");
+            let after = tables(&rec);
+            let mut both = after.0 + after.1;
+            for (old, new) in [(before.0, after.0), (before.1, after.1)] {
+                if old != new {
+                    both += old;
+                }
+            }
+            assert!(budget.memory_peak() >= both, "property {at}");
+            assert!(charge.bytes() >= after.0 + after.1, "property {at}");
+        }
+    }
+}
+
+/// A path set in one undeclared property takes what that property needs,
+/// however large the others are.
+#[test]
+fn one_undeclared_property_is_changed_without_a_copy_of_the_others() {
+    use coordinode_core::budget::QueryBudget;
+    let mut rec = make_record_with_doc("meta", make_rmpv_map(vec![("a", 1.into())]));
+    rec.set_extra("text", Value::String("t".repeat(1 << 20)));
+    let held = rec.held_bytes();
+    let change = [DocDelta::SetPath {
+        target: PathTarget::Extra,
+        path: vec!["meta".into(), "a".into()],
+        value: rmpv::Value::from(2),
+    }];
+    let budget = QueryBudget::new(held + 1024);
+    let mut charge = budget.reserve(held).expect("room");
+    super::apply_doc_deltas_charged(&mut rec, &change, &mut charge).expect("room");
+    let meta = Value::Document(make_rmpv_map(vec![("a", 2.into())]));
+    assert_eq!(rec.get_extra("meta"), Some(&meta));
+    assert_eq!(charge.bytes(), rec.held_bytes());
+}
+
+/// Many deltas of one record are left where the query is stopped. Bug
+/// prevented: they were applied to the last one, whatever became of it.
+#[test]
+fn deltas_of_one_record_stop_midway() {
+    use coordinode_core::budget::{BudgetStop, QueryBudget};
+    use core::sync::atomic::{AtomicU64, Ordering};
+    // The time is how often it was asked for.
+    static CHECKS: AtomicU64 = AtomicU64::new(0);
+    fn clock() -> u64 {
+        CHECKS.fetch_add(1, Ordering::Relaxed)
+    }
+    const DELTAS: u32 = 5000;
+    let deltas: Vec<DocDelta> = (0..DELTAS).map(|at| new_property(at)[0].clone()).collect();
+    let mut rec = NodeRecord::new(TYPE);
+    let budget = QueryBudget::new(1 << 30).with_deadline(1, clock);
+    let mut charge = budget.reserve(rec.held_bytes()).expect("room");
+    let stopped = super::apply_doc_deltas_charged(&mut rec, &deltas, &mut charge);
+    assert_eq!(stopped, Err(BudgetStop::Deadline));
+    let applied = rec.props.len();
+    assert!(0 < applied && applied < DELTAS as usize, "{applied}");
+}
+
+/// A projected record is the whole one, folded, seen through the properties
+/// asked for. A large property beside them costs nothing, in the record or in
+/// a delta; one asked for is paid for, and refused past the budget.
+#[test]
+fn a_projection_under_deltas_is_the_folded_record_without_the_rest() {
+    use super::{DeltaOperandError, project_node_charged};
+    use coordinode_core::budget::QueryBudget;
+    let big = || Value::String("b".repeat(1 << 20));
+    let mut record = NodeRecord::new(TYPE);
+    record.set(1, Value::Int(10));
+    record.set(2, big());
+    record.set_extra("name", Value::String("ada".into()));
+    record.set_extra("body", big());
+    let set = |target, key: Option<&str>, value| {
+        let key = key.map(str::to_string);
+        DocDelta::SetProperty { target, key, value }
+            .encode()
+            .expect("encode")
+    };
+    let deltas = [
+        set(PathTarget::PropField(1), None, Value::Int(20)),
+        set(PathTarget::PropField(2), None, big()),
+        set(PathTarget::Extra, Some("body"), big()),
+        set(
+            PathTarget::Extra,
+            Some("name"),
+            Value::String("grace".into()),
+        ),
+    ];
+    let project = |fields: &[u32], names: &[&str], limit: u64| {
+        let budget = QueryBudget::new(limit);
+        let mut charge = budget.empty_charge();
+        let operands = deltas.iter().map(Vec::as_slice);
+        project_node_charged(&encode_rec(&record), operands, (fields, names), &mut charge)
+    };
+    let seen = project(&[1], &["name"], 16 << 10).expect("within the budget");
+    assert_eq!(seen.props.get(&1), Some(&Value::Int(20)));
+    assert_eq!(seen.props.len(), 1);
+    let extra = seen.extra.expect("the name");
+    assert_eq!(extra.get("name"), Some(&Value::String("grace".into())));
+    assert_eq!(extra.len(), 1);
+    assert!(matches!(
+        project(&[2], &[], 16 << 10),
+        Err(DeltaOperandError::Budget(_))
+    ));
 }

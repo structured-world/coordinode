@@ -460,7 +460,7 @@ fn a_range_repair_of_the_records_cut_short_is_finished_by_the_next_open() {
     let tree = engine.tree(Partition::Deployment).expect("the records");
     tree.insert(
         &back[..],
-        crate::engine::revision::stored(Partition::Deployment, back, b"old", 1).as_ref(),
+        crate::engine::revision::stored(Partition::Deployment, back, b"old", 1).expect("stored"),
         engine.next_seqno(),
     );
     engine.persist().expect("persist");

@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use coordinode_core::budget::{BudgetStop, MemoryCharge};
 use coordinode_core::graph::node::{NodeId, ValidSpan};
 use coordinode_core::graph::types::Value;
 use coordinode_core::index::derive::EntryOwner;
@@ -19,6 +20,7 @@ use coordinode_storage::error::StorageError;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::definition::{GenerationId, IndexDefinition, IndexId, IndexType, Integrity, Mismatch};
+use crate::executor::row::push_charged;
 use coordinode_modality::index_def::IntegrityState;
 
 /// Registry of active indexes.
@@ -910,53 +912,56 @@ impl IndexRegistry {
     }
 
     /// This member's copies of the B-tree and label lookup generations it
-    /// serves, uses or found unfit, in generation order.
-    pub fn local_copies(&self, engine: &StorageEngine) -> Vec<LocalCopyStatus> {
-        let serving: FxHashMap<GenerationId, (IndexId, bool)> = self
-            .indexes
-            .read()
-            .by_id
-            .values()
-            .filter(|r| matches!(r.def.index_type, IndexType::BTree | IndexType::Labels))
-            .map(|r| {
-                (
-                    r.def.generation,
-                    (r.def.id, r.def.index_type == IndexType::Labels),
-                )
-            })
-            .collect();
+    /// serves, uses or found unfit, in generation order. The list is charged
+    /// to `paid` before it grows.
+    ///
+    /// # Errors
+    ///
+    /// The budget refuses the list.
+    pub(crate) fn local_copies(
+        &self,
+        engine: &StorageEngine,
+        paid: &mut MemoryCharge<'_>,
+    ) -> Result<Vec<LocalCopyStatus>, BudgetStop> {
+        let listed = |generation, index, builtin| LocalCopyStatus {
+            generation,
+            index,
+            builtin,
+            installation: None,
+            guarded: false,
+            unfit: false,
+            mark_stored: false,
+        };
+        let mut copies = Vec::new();
+        for r in self.indexes.read().by_id.values() {
+            if matches!(r.def.index_type, IndexType::BTree | IndexType::Labels) {
+                let builtin = r.def.index_type == IndexType::Labels;
+                let copy = listed(r.def.generation, Some(r.def.id), builtin);
+                push_charged(&mut copies, copy, paid)?;
+            }
+        }
         let view = self.integrity.lock();
-        let mut generations: Vec<GenerationId> = serving
-            .keys()
-            .copied()
-            .chain(view.local.keys().copied())
-            .chain(view.armed.iter().map(|c| c.generation))
-            .collect();
-        generations.sort_unstable();
-        generations.dedup();
-        generations
-            .into_iter()
-            .map(|generation| {
-                let installation = engine.installation_of(generation);
-                let mark = view.local.get(&generation);
-                LocalCopyStatus {
+        let armed = view.armed.iter().map(|c| c.generation);
+        for generation in view.local.keys().copied().chain(armed) {
+            push_charged(&mut copies, listed(generation, None, false), paid)?;
+        }
+        // The entry naming its index first, so it is the one kept.
+        copies.sort_unstable_by_key(|c| (c.generation, c.index.is_none()));
+        copies.dedup_by_key(|c| c.generation);
+        for copy in &mut copies {
+            let generation = copy.generation;
+            copy.installation = engine.installation_of(generation);
+            copy.guarded = copy.installation.is_some_and(|installation| {
+                view.armed.contains(&LocalCopy {
                     generation,
-                    index: serving.get(&generation).map(|(id, _)| *id),
-                    builtin: serving
-                        .get(&generation)
-                        .is_some_and(|(_, builtin)| *builtin),
                     installation,
-                    guarded: installation.is_some_and(|installation| {
-                        view.armed.contains(&LocalCopy {
-                            generation,
-                            installation,
-                        })
-                    }),
-                    unfit: mark.is_some(),
-                    mark_stored: mark.is_some_and(|m| m.state == MarkState::Stored),
-                }
-            })
-            .collect()
+                })
+            });
+            let mark = view.local.get(&generation);
+            copy.unfit = mark.is_some();
+            copy.mark_stored = mark.is_some_and(|m| m.state == MarkState::Stored);
+        }
+        Ok(copies)
     }
 
     /// This member's findings against its copies as they stand in this
@@ -1246,7 +1251,7 @@ impl IndexRegistry {
     pub fn register_published(
         &self,
         engine: &StorageEngine,
-        index: IndexDefinition,
+        index: IndexId,
     ) -> Result<(), StorageError> {
         // Read under the lock a DROP's `unregister` takes after its commit:
         // a DROP committed before this read leaves no record and the index
@@ -1254,10 +1259,10 @@ impl IndexRegistry {
         let mut indexes = self.indexes.write();
         // The definition registered is the one stored now, with its own
         // version, both from one stored value: another executor may have
-        // changed the index since `index` was published, and the late
+        // changed the index since it was published, and the published
         // definition must not take the later version.
         let stored = LocalIndexStore::new(engine)
-            .definition_versioned(index.id)
+            .definition_versioned(index)
             .map_err(|e| match e {
                 StoreError::Storage(e) => e,
                 other => StorageError::Serialization(other.to_string()),
@@ -1972,11 +1977,21 @@ pub fn record_lookup<'r>(
     record: &'r coordinode_core::graph::node::NodeRecord,
     interner: &'r coordinode_core::graph::intern::FieldInterner,
 ) -> impl Fn(&str) -> Option<Value> + 'r {
+    let lent = record_lending(record, interner);
+    move |name| lent(name).cloned()
+}
+
+/// [`record_lookup`] of a reader that keeps no value: each is lent where the
+/// record holds it.
+pub(crate) fn record_lending<'r>(
+    record: &'r coordinode_core::graph::node::NodeRecord,
+    interner: &'r coordinode_core::graph::intern::FieldInterner,
+) -> impl Fn(&str) -> Option<&'r Value> + 'r {
     move |name| {
         interner
             .lookup(name)
-            .and_then(|field| record.get(field).cloned())
-            .or_else(|| record.get_extra(name).cloned())
+            .and_then(|field| record.get(field))
+            .or_else(|| record.get_extra(name))
     }
 }
 
@@ -2132,7 +2147,9 @@ fn stage_scoped(
         && let (Some(part), Some(values), Some(during)) = (index.selection.first(), &new, during)
     {
         let node_id = NodeId::from_raw(owner.node_id);
-        let store = LocalIndexStore::new(staging.engine);
+        let budget = coordinode_modality::index::WriteBudget::of(txn);
+        let mut held = budget.get().empty_charge();
+        let tuples = coordinode_modality::index::charged_tuples(values, &mut held)?;
         // The scopes read below are read at this attempt's view: a holder
         // another attempt commits in one of them meanwhile is not seen
         // there, and its entry key is not this one's. Both advance the
@@ -2159,19 +2176,23 @@ fn stage_scoped(
         }
         for (other, candidate) in views.into_iter().filter(|(s, _)| *s != scope) {
             let other = scoped(index, other);
-            if let Some(holder) = store.unique_conflict(txn, &other, values, node_id)?
-                && holds_values_as(
+            let mut found = held.empty_like();
+            let mut owners = other_owners(txn, &other, &tuples, node_id, &mut found)?;
+            owners.dedup_by_key(|(owner, _)| *owner);
+            for (holder, _) in owners {
+                let backing = held_over(
                     staging.engine,
                     txn,
                     staging.shard_id,
                     &other,
                     staging.field_of,
                     holder,
-                    values,
-                    (candidate, during),
-                )?
-            {
-                return Err(UniqueViolation::new(index, values, holder).into());
+                    (&tuples, candidate),
+                )?;
+                if matches!(backing, Backing::Over(over) if over.overlaps(&during)) {
+                    let holder = NodeId::from_raw(holder.node_id);
+                    return Err(UniqueViolation::new(index, values, holder).into());
+                }
             }
         }
     }
@@ -2260,34 +2281,41 @@ fn stage(
         // stale must not hide a real holder behind it.
         let budget = coordinode_modality::index::WriteBudget::of(txn);
         let mut others = budget.get().empty_charge();
-        for holder in other_holders(&store, txn, index, values, node_id, &mut others)? {
-            let holds = |at: ValidSpan| {
-                holds_values_as(
-                    staging.engine,
-                    txn,
-                    staging.shard_id,
-                    index,
-                    staging.field_of,
-                    holder,
-                    values,
-                    (candidate, at),
-                )
-            };
-            // A version of a temporal node is decided at the commit, over
-            // the valid time every owner states as the attempt leaves it:
-            // an owner the attempt ends later, in the same transaction, is
-            // not one here.
-            if during == ValidSpan::ALWAYS && holds(during)? {
-                return Err(UniqueViolation::new(index, values, holder).into());
-            }
-            // A version holding the value outside this owner's valid time
-            // is a holder, not a wrong entry.
-            if holds(ValidSpan::ALWAYS)? {
+        let tuples = coordinode_modality::index::charged_tuples(values, &mut others)?;
+        let owners = other_owners(txn, index, &tuples, node_id, &mut others)?;
+        for entries in owners.chunk_by(|one, other| one.0 == other.0) {
+            let holder = entries[0].0;
+            let backing = held_over(
+                staging.engine,
+                txn,
+                staging.shard_id,
+                index,
+                staging.field_of,
+                holder,
+                (&tuples, candidate),
+            )?;
+            if backing != Backing::Missing {
+                // A version of a temporal node is decided at the commit, over
+                // the valid time every owner states as the attempt leaves it:
+                // an owner the attempt ends later, in the same transaction,
+                // is not one here.
+                if during == ValidSpan::ALWAYS && matches!(backing, Backing::Over(_)) {
+                    let holder = NodeId::from_raw(holder.node_id);
+                    return Err(UniqueViolation::new(index, values, holder).into());
+                }
                 continue;
             }
             if let Some((registry, _)) = staging.registry {
-                let mut found = others.empty_like();
-                for stale in stale_entries(txn, index, values, holder, &mut found)? {
+                for &(_, at) in entries {
+                    let _copied = budget
+                        .get()
+                        .reserve(tuples[at].len() as u64)
+                        .map_err(StoreError::Budget)?;
+                    let stale = Mismatch::Extra {
+                        node: holder.node_id,
+                        valid_from: holder.valid_from,
+                        tuple: tuples[at].clone(),
+                    };
                     registry.report_mismatch(staging.engine, index, stale);
                 }
             }
@@ -2316,108 +2344,147 @@ fn stage(
     Ok(written)
 }
 
-/// The nodes other than `node_id` with an entry under a tuple of `values` in
-/// `index`, as `txn` sees them, each once. Each growth of the list returned
-/// is charged to `kept`, which the caller keeps as long as the list; the
-/// tuples and the holders of each are charged only while they are looked at.
-fn other_holders(
-    store: &LocalIndexStore<'_>,
+/// The owners other than the node `node_id` with an entry under one of
+/// `tuples` in `index`, as `txn` sees them, each with the place of its tuple;
+/// the entries of one owner follow one another. The entries are streamed, not
+/// copied; each growth of the list returned is charged to `kept`, which the
+/// caller keeps as long as the list.
+fn other_owners(
     txn: &Transaction,
     index: &IndexDefinition,
-    values: &[Value],
+    tuples: &[Vec<u8>],
     node_id: NodeId,
-    kept: &mut coordinode_core::budget::MemoryCharge<'_>,
-) -> Result<Vec<NodeId>, StoreError> {
-    let mut held = kept.empty_like();
-    let mut out: Vec<NodeId> = Vec::new();
-    for tuple in coordinode_modality::index::charged_tuples(values, &mut held)? {
-        let mut found = held.empty_like();
-        for holder in store.holders(txn, index, &tuple, &mut found)? {
-            if holder != node_id && !out.contains(&holder) {
-                if out.len() == out.capacity() {
-                    let more = out.len().max(4);
-                    // Bytes of memory about to exist: fits in u64.
-                    kept.grow((more * core::mem::size_of::<NodeId>()) as u64)?;
-                    out.reserve_exact(more);
-                }
-                out.push(holder);
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// The entries `holder` has under the tuples of `values` in `index`, as
-/// `txn` sees them, each as the extra entry it is once the holder's record
-/// was found not to hold the value. The entries are streamed, not copied;
-/// each one returned is charged to `kept`, which the caller keeps as long as
-/// the list, before it is taken.
-fn stale_entries(
-    txn: &Transaction,
-    index: &IndexDefinition,
-    values: &[Value],
-    holder: NodeId,
-    kept: &mut coordinode_core::budget::MemoryCharge<'_>,
-) -> Result<Vec<Mismatch>, StoreError> {
-    use coordinode_core::index::encoding::{decode_entry, entry_value_prefix};
+    kept: &mut MemoryCharge<'_>,
+) -> Result<Vec<(EntryOwner, usize)>, StoreError> {
+    use coordinode_core::index::encoding::{
+        decode_entry, entry_value_prefix, entry_value_prefix_bytes,
+    };
     let budget = coordinode_modality::index::WriteBudget::of(txn);
-    let mut held = kept.empty_like();
-    let mut out = Vec::new();
-    for tuple in coordinode_modality::index::charged_tuples(values, &mut held)? {
-        let prefix = entry_value_prefix(index.generation, &tuple);
+    let mut out: Vec<(EntryOwner, usize)> = Vec::new();
+    for (at, tuple) in tuples.iter().enumerate() {
+        // The value's prefix, and the copies the scan makes of it: where the
+        // transaction's own entries begin, the stored form and the two ends
+        // of its range.
+        let prefix = entry_value_prefix_bytes(tuple) as u64;
+        let _scanning = budget.get().reserve(5 * prefix)?;
         txn.prefix_for_each(
             coordinode_storage::engine::partition::Partition::Idx,
-            &prefix,
+            &entry_value_prefix(index.generation, tuple),
             budget.get(),
             |key, _| -> Result<(), StoreError> {
                 if let Some((node, valid_from)) = decode_entry(index.generation, key)
-                    && node == holder.as_raw()
+                    && node != node_id.as_raw()
                 {
-                    // The entry and its slot, the list growing to twice its
-                    // length at most: bytes of memory about to exist.
-                    kept.grow((core::mem::size_of::<Mismatch>() + tuple.len()) as u64 * 2)?;
-                    out.push(Mismatch::Extra {
-                        node,
+                    let owner = EntryOwner {
+                        node_id: node,
                         valid_from,
-                        tuple: tuple.clone(),
-                    });
+                    };
+                    push_charged(&mut out, (owner, at), kept)?;
                 }
                 Ok(())
             },
         )?;
     }
+    out.sort_unstable_by_key(|(owner, at)| (owner.node_id, owner.valid_from, *at));
     Ok(out)
 }
 
-/// Whether the node `holder` of shard `shard_id` holds one of the entries
-/// `values` take in `index`, as `txn` sees its record: the node's own
-/// record, or any version of a temporal node, since a temporal node keeps
-/// the values of its history. Checked against the index's own
-/// interpretation (its label, sparse and partial rules, each list element),
-/// not against any query.
+/// What an owner's record says of an entry naming it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Backing {
+    /// The owner is gone or does not hold the value: the entry is wrong.
+    Missing,
+    /// The record of a deletion carries the value: the entry belongs to it,
+    /// and it holds the value at no instant.
+    Never,
+    /// The owner holds the value over this time.
+    Over(ValidSpan),
+}
+
+/// The valid time over which `owner`, a node of shard `shard_id` or one
+/// version of a temporal one, holds one of the entries `tuples` in `index`,
+/// as `txn` sees its record. Checked
+/// against the index's own interpretation (its label, sparse and partial
+/// rules, each list element), not against any query, with the label judged
+/// under the candidates published (`candidate`) instead of the facts in
+/// force: what an entry found in a part only the candidate reads is checked
+/// against. Of the record only what decides that is read, and paid for by the
+/// write budget of `txn` while it is compared.
 ///
 /// # Errors
 ///
-/// A storage failure or an undecodable record.
-pub fn holds_values(
+/// A storage failure, the budget's refusal or an undecodable record.
+pub(crate) fn held_over(
     engine: &StorageEngine,
     txn: &Transaction,
     shard_id: u16,
     index: &IndexDefinition,
     field_of: FieldOf<'_>,
-    holder: NodeId,
-    values: &[Value],
-) -> Result<bool, StoreError> {
-    holds_values_as(
-        engine,
+    owner: EntryOwner,
+    (tuples, candidate): (&[Vec<u8>], bool),
+) -> Result<Backing, StoreError> {
+    use crate::index::membership::CatalogMembership;
+    use coordinode_core::graph::node::{VersionBounds, node_write_key};
+    let budget = coordinode_modality::index::WriteBudget::of(txn);
+    let mut held = budget.get().empty_charge();
+    let bounding = owner.valid_from.map_or((None, None), |_| {
+        (field_of("valid_to"), field_of("__deleted__"))
+    });
+    // The indexed properties, the filter's and the two bounds.
+    let wanted = index.properties.len() + 3;
+    held.grow(
+        (wanted * (core::mem::size_of::<&str>() + core::mem::size_of::<u32>())
+            + index.interpretation_bytes()) as u64,
+    )?;
+    let mut names: Vec<&str> = Vec::with_capacity(wanted);
+    names.extend(index.properties.iter().map(String::as_str));
+    names.extend(index.filter.as_ref().map(|f| f.property()));
+    let mut fields: Vec<u32> = Vec::with_capacity(wanted);
+    fields.extend(names.iter().filter_map(|name| field_of(name)));
+    fields.extend([bounding.0, bounding.1].into_iter().flatten());
+
+    let key = node_write_key(shard_id, NodeId::from_raw(owner.node_id), owner.valid_from);
+    let read = coordinode_modality::LocalNodeStore::project_charged(
         txn,
-        shard_id,
-        index,
-        field_of,
-        holder,
-        values,
-        (false, ValidSpan::ALWAYS),
-    )
+        &key,
+        (&fields, &names),
+        &mut held,
+    )?;
+    let Some(record) = read else {
+        return Ok(Backing::Missing);
+    };
+    // The owner's labels are judged under the catalog of the view its
+    // record is read at: a catalog read anywhere else may miss a change of
+    // what a type implies that the record's view holds, or hold one it
+    // does not. A transaction straight on the engine reads the latest.
+    let mut membership = match (txn.snapshot(), candidate) {
+        (Some(at), true) => CatalogMembership::candidates_at(engine, at),
+        (Some(at), false) => CatalogMembership::at(engine, at),
+        (None, true) => CatalogMembership::candidates(engine),
+        (None, false) => CatalogMembership::current(engine),
+    };
+    if !membership.carries_named(&record, &index.label)? {
+        return Ok(Backing::Missing);
+    }
+    // The values compared are copies of the record's.
+    held.grow(record.held_bytes())?;
+    let Some(values) = index.interpretation(field_of).record_membership(&record) else {
+        return Ok(Backing::Missing);
+    };
+    let holds = coordinode_modality::index::charged_tuples(&values, &mut held)?
+        .iter()
+        .any(|tuple| tuples.contains(tuple));
+    if !holds {
+        return Ok(Backing::Missing);
+    }
+    let over = match owner.valid_from {
+        None => Some(ValidSpan::ALWAYS),
+        Some(valid_from) => ValidSpan::of_version(
+            valid_from,
+            VersionBounds::of(&record, bounding.0, bounding.1),
+        ),
+    };
+    Ok(over.map_or(Backing::Never, Backing::Over))
 }
 
 /// The valid time over which `owner` holds the values `value_of` reads: an
@@ -2441,76 +2508,6 @@ pub(crate) fn owner_span(
             _ => None,
         },
     })
-}
-
-/// [`holds_values`] with the label judged under the candidates published
-/// (`candidate`) instead of the facts in force, what an entry found in a
-/// part only the candidate reads is checked against, and only at an instant
-/// of `during`: a version of a temporal node holds its values over its own
-/// valid time, so one holding them only outside `during` does not.
-///
-/// # Errors
-///
-/// As [`holds_values`].
-#[allow(clippy::too_many_arguments)]
-pub fn holds_values_as(
-    engine: &StorageEngine,
-    txn: &Transaction,
-    shard_id: u16,
-    index: &IndexDefinition,
-    field_of: FieldOf<'_>,
-    holder: NodeId,
-    values: &[Value],
-    (candidate, during): (bool, ValidSpan),
-) -> Result<bool, StoreError> {
-    use coordinode_modality::{LocalNodeStore, NodeStore as _};
-    // The tuples wanted are charged while this check runs; those of each
-    // record read, only while that record is compared.
-    let budget = coordinode_modality::index::WriteBudget::of(txn);
-    let mut wanting = budget.get().empty_charge();
-    // Sorted and distinct, as every expansion gives them.
-    let wanted = coordinode_modality::index::charged_tuples(values, &mut wanting)?;
-    let interpretation = index.interpretation(field_of);
-    // The holder's labels are judged under the catalog of the view its
-    // record is read at: a catalog read anywhere else may miss a change of
-    // what a type implies that the record's view holds, or hold one it
-    // does not. A transaction straight on the engine reads the latest.
-    use crate::index::membership::CatalogMembership;
-    let mut membership = match (txn.snapshot(), candidate) {
-        (Some(at), true) => CatalogMembership::candidates_at(engine, at),
-        (Some(at), false) => CatalogMembership::at(engine, at),
-        (None, true) => CatalogMembership::candidates(engine),
-        (None, false) => CatalogMembership::current(engine),
-    };
-    let mut holds = |record: &coordinode_core::graph::node::NodeRecord| {
-        if !membership.carries_named(record, &index.label)? {
-            return Ok::<_, StoreError>(false);
-        }
-        let Some(held) = interpretation.record_membership(record) else {
-            return Ok(false);
-        };
-        let mut compared = budget.get().empty_charge();
-        Ok(
-            coordinode_modality::index::charged_tuples(&held, &mut compared)?
-                .iter()
-                .any(|t| wanted.binary_search(t).is_ok()),
-        )
-    };
-    if let Some(record) = LocalNodeStore.get(txn, shard_id, holder)?
-        && holds(&record)?
-    {
-        return Ok(true);
-    }
-    let (valid_to, deleted) = (field_of("valid_to"), field_of("__deleted__"));
-    for (valid_from, record) in LocalNodeStore.versions(txn, shard_id, holder)? {
-        let bounds = coordinode_core::graph::node::VersionBounds::of(&record, valid_to, deleted);
-        if ValidSpan::of_version(valid_from, bounds).is_some_and(|held| held.overlaps(&during))
-            && holds(&record)?
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 impl Default for IndexRegistry {

@@ -81,14 +81,14 @@ impl<'t> ContentWriter<'t> {
     /// The write fails.
     pub fn write(&mut self, key: &[u8], value: &[u8], revision: Option<u64>) -> StorageResult<()> {
         let revision = revision.unwrap_or(revision::UNKNOWN);
-        let stored = revision::stored(self.partition, key, value, revision);
+        let stored = revision::stored(self.partition, key, value, revision)?;
         match &mut self.replacing {
             Some(content) => {
                 // Beside the old tree the new files take only what admitted
                 // writes leave. For the write alone: what else runs while the
                 // rows are given commits as usual.
                 let _maintenance = MaintenanceScope::enter();
-                content.write(key, stored.as_ref())?;
+                content.write(key, stored)?;
             }
             None => self.engine.put_stored(self.partition, key, &stored)?,
         }

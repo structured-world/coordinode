@@ -569,6 +569,72 @@ fn a_page_charges_its_blocks_and_stops_where_the_budget_ends() {
     assert_eq!(seen, expected, "every row once, in key order");
 }
 
+/// A page read within a part of a query's budget, whose query already holds
+/// most of its limit, is cut to what the query has left: every row comes once
+/// over the pages, what they took goes back to the query, and with no room
+/// for one row the refusal names what the query holds. Bug prevented: the
+/// room was the limit less what the part itself held, so the scan and the
+/// block asked for memory the query had spent and a page that fitted was
+/// refused.
+#[test]
+fn a_page_within_a_part_is_cut_to_what_the_query_has_left() {
+    use coordinode_core::budget::{BudgetStop, QueryBudget};
+    const LIMIT: u64 = 4 << 20;
+    const LEFT: u64 = 128 << 10;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = open(&dir);
+    let rows = crate::engine::scope::store_unit((0..100u32).map(|i| Mutation::Put {
+        partition: PartitionId::Counter,
+        key: format!("counter:{i:04}").into_bytes(),
+        value: vec![7; 1000],
+    }));
+    engine
+        .commit_logged(&rows, engine.next_seqno(), Journal::Journal)
+        .expect("rows");
+    let cut = cut(&engine);
+
+    let query = std::sync::Arc::new(QueryBudget::new(LIMIT));
+    let mut held = query.reserve(LIMIT - LEFT).expect("within the limit");
+    let part = query.part();
+    let mut seen = Vec::new();
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let (page, charge) = engine
+            .cut_page(&cut, after.as_deref(), 1000, &part)
+            .expect("a page within what is left");
+        assert_eq!(query.memory_used(), held.bytes() + charge.bytes());
+        let Some(last) = page.last_key() else { break };
+        assert!(
+            page.blocks.iter().all(|b| b.capacity() < super::ROW_BLOCK),
+            "no room for a whole block"
+        );
+        seen.extend(page.iter().map(|(k, _)| k.to_vec()));
+        after = Some(last.to_vec());
+    }
+    let expected: Vec<Vec<u8>> = (0..100u32)
+        .map(|i| format!("counter:{i:04}").into_bytes())
+        .collect();
+    assert_eq!(seen, expected, "every row once, in key order");
+    assert_eq!(query.memory_used(), held.bytes(), "the pages' room is back");
+
+    held.grow(LEFT - 512).expect("left");
+    let refused = engine.cut_page(&cut, None, 1000, &part);
+    assert!(
+        matches!(
+            &refused,
+            Err(crate::error::StorageError::Budget(BudgetStop::Memory { used, limit: LIMIT, .. }))
+                if *used == LIMIT - 512
+        ),
+        "{:?}",
+        refused.err()
+    );
+    assert_eq!(
+        query.memory_used(),
+        held.bytes(),
+        "refused with nothing held"
+    );
+}
+
 /// Units carry only their changes inside the scope; an effect outside it
 /// is dropped, and a raw row write inside it, which carries no commit
 /// timestamp of its own, is refused rather than skipped.

@@ -108,6 +108,67 @@ fn top_by_impact_ranking() {
     );
 }
 
+/// Equal entries come in the order the registry holds them, whichever of them
+/// are asked for, and what is paid for is what the answer holds.
+#[test]
+fn equal_entries_keep_the_registrys_order() {
+    let reg = QueryRegistry::new();
+    let src = SourceContext::new("src/api.rs", 42, "handle")
+        .with_app("app")
+        .with_version("1.0");
+    let plan = |query: &str| {
+        use crate::frontend::QueryFrontend as _;
+        crate::frontend::CypherFrontend::new()
+            .parse(query)
+            .expect("parse")
+            .plan
+    };
+    for fingerprint in 0..300 {
+        reg.record_run(fingerprint, "RETURN 1", 10, &plan("RETURN 1"), Some(&src));
+    }
+    let held: Vec<u64> = reg.inner.lock().unwrap().entries.keys().copied().collect();
+
+    for ranking in [
+        Ranking::Count,
+        Ranking::Latency { min_p99_us: 0 },
+        Ranking::Impact,
+    ] {
+        let Ok((all, paid)) = reg.top(300, ranking, |_| true, Ok::<_, core::convert::Infallible>);
+        let order: Vec<u64> = all.iter().map(|s| s.fingerprint).collect();
+        assert_eq!(order, held, "{ranking:?}");
+        assert_eq!(
+            paid,
+            all.iter().map(QueryStats::held_bytes).sum::<u64>(),
+            "{ranking:?}"
+        );
+
+        let Ok((odd, _)) = reg.top(
+            7,
+            ranking,
+            |fingerprint| fingerprint % 2 == 1,
+            Ok::<_, core::convert::Infallible>,
+        );
+        let first: Vec<u64> = held
+            .iter()
+            .copied()
+            .filter(|f| f % 2 == 1)
+            .take(7)
+            .collect();
+        assert_eq!(
+            odd.iter().map(|s| s.fingerprint).collect::<Vec<_>>(),
+            first,
+            "{ranking:?}"
+        );
+    }
+    let Ok((none, _)) = reg.top(
+        0,
+        Ranking::Count,
+        |_| true,
+        Ok::<_, core::convert::Infallible>,
+    );
+    assert!(none.is_empty());
+}
+
 /// reset clears all entries and counters.
 #[test]
 fn reset_clears_everything() {

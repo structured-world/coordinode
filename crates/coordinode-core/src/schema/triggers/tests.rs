@@ -67,6 +67,19 @@ fn trigger_schema_serde_roundtrip() {
     let bytes = rmp_serde::to_vec(&s).expect("encode");
     let back: TriggerSchema = rmp_serde::from_slice(&bytes).expect("decode");
     assert_eq!(s, back);
+
+    // Read alone, whether it fires is what the whole trigger says.
+    assert!(TriggerSchema::enabled_from_msgpack(&bytes).expect("enabled"));
+    let off = TriggerSchema {
+        enabled: false,
+        on_error: None,
+        cascade_limit: None,
+        ..s
+    };
+    let bytes = rmp_serde::to_vec(&off).expect("encode");
+    assert!(!TriggerSchema::enabled_from_msgpack(&bytes).expect("disabled"));
+    let cut = &bytes[..bytes.len() - 1];
+    assert!(TriggerSchema::enabled_from_msgpack(cut).is_err(), "cut off");
 }
 
 #[test]
@@ -139,6 +152,37 @@ fn pending_event_serde_roundtrip() {
     let bytes = rmp_serde::to_vec(&ev).expect("encode");
     let back: PendingTriggerEvent = rmp_serde::from_slice(&bytes).expect("decode");
     assert_eq!(ev, back);
+}
+
+/// An event queued over borrowed parameters is read back as the event it
+/// stands for, first due at once, and takes the bytes it told; its key takes
+/// the length told as well.
+#[test]
+fn a_queued_event_decodes_as_a_pending_one() {
+    let params = BTreeMap::from([
+        ("event".to_string(), Value::String("CREATE".into())),
+        ("before".to_string(), Value::Null),
+        (
+            "after".to_string(),
+            Value::Map(BTreeMap::from([("n".to_string(), Value::Int(1 << 40))])),
+        ),
+    ]);
+    let queued = QueuedTriggerEvent::new("audit", &params, 3, 1_700_000_000_000);
+    let len = queued.encoded_len().expect("a length");
+    let bytes = queued.to_msgpack_sized(len).expect("encode");
+    assert_eq!((bytes.len(), bytes.capacity()), (len, len));
+    let back: PendingTriggerEvent = rmp_serde::from_slice(&bytes).expect("decode");
+    let expected = PendingTriggerEvent {
+        trigger_name: "audit".into(),
+        params: params.clone(),
+        attempt: 0,
+        generation: 3,
+        first_seen_us: 1_700_000_000_000,
+        next_attempt_us: 0,
+    };
+    assert_eq!(back, expected);
+    let key = encode_trigger_pending_key("audit", u64::MAX);
+    assert_eq!(key.len(), trigger_pending_key_len("audit"));
 }
 
 #[test]

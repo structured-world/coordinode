@@ -930,6 +930,59 @@ fn a_claim_set_keeps_one_of_each_and_grows_only_into_its_room() {
     assert_eq!(claims.room_for(0), 0);
 }
 
+/// A claim on a label's definition is found by the namespace and the name it
+/// is of, with nothing built of them, and no other claim is taken for it: one
+/// that differs in any part, or one whose key merely falls together with it.
+#[test]
+fn a_claim_on_a_label_schema_is_found_from_its_parts() {
+    use crate::namespace::NamespaceId;
+    let (here, there) = (NamespaceId::from_raw(1), NamespaceId::from_raw(2));
+    let read = |revision| ClaimPredicate::SchemaRead { revision };
+    let mut claims = ClaimSet::new();
+    assert!(!claims.holds_label_schema(here, "Thing", &read(1), GEN));
+    let scope = ClaimScope::LabelSchema {
+        namespace: here,
+        label: "Thing".into(),
+    };
+    claims.insert(Claim::new(scope, read(1), GEN));
+    assert!(claims.holds_label_schema(here, "Thing", &read(1), GEN));
+    for (what, held) in [
+        (
+            "a namespace",
+            claims.holds_label_schema(there, "Thing", &read(1), GEN),
+        ),
+        (
+            "a label",
+            claims.holds_label_schema(here, "Other", &read(1), GEN),
+        ),
+        (
+            "a revision",
+            claims.holds_label_schema(here, "Thing", &read(2), GEN),
+        ),
+        (
+            "a predicate",
+            claims.holds_label_schema(
+                here,
+                "Thing",
+                &ClaimPredicate::CandidateAdmits { revision: 1 },
+                GEN,
+            ),
+        ),
+        (
+            "a generation",
+            claims.holds_label_schema(here, "Thing", &read(1), GEN + 1),
+        ),
+    ] {
+        assert!(!held, "another one of {what}");
+    }
+
+    // Another label whose key is the same is told apart by its name.
+    let slots = claims.by_scope[&label_schema_key(here, "Thing")].clone();
+    let collides = label_schema_key(here, "Other");
+    claims.by_scope.insert(collides, slots);
+    assert!(!claims.holds_label_schema(here, "Other", &read(1), GEN));
+}
+
 /// Two attempts creating a match of one pattern each did not find exclude each
 /// other; one of another pattern, or of the same pattern in another
 /// namespace, is no concern of theirs.

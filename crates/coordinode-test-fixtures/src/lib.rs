@@ -74,7 +74,9 @@ pub use kill::{CHILD_KILL_SIGNAL, die_killed, ended_by_kill};
 pub use pki::{TestPki, serve_member_listener, serve_member_port, serve_peers_until};
 pub use silent_peer::SilentPeer;
 
-use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
+use coordinode_storage::engine::config::{
+    Durability, EndpointConfig, FlushPolicy, Media, StorageConfig, Tier,
+};
 use coordinode_storage::engine::core::StorageEngine;
 
 /// The filesystem operations [`PowerRig`] can fail, for crates that do not
@@ -205,11 +207,32 @@ pub fn engine_for_disk() -> EngineFixture {
 /// that want to force memory regardless of env var (e.g. tests that
 /// would be unbearably slow on disk for irrelevant reasons).
 pub fn engine_for_memory() -> EngineFixture {
+    memory_engine(|_| ())
+}
+
+/// [`engine_for_memory`] whose writes stay in the memtables until the engine
+/// is asked to `persist` them: neither a commit nor time flushes
+/// them. A read of what was written then takes no block, so what it allocates
+/// depends neither on the block cache nor on compaction. For tests that
+/// measure what the reader itself holds.
+///
+/// # Panics
+///
+/// As [`engine_for_memory`].
+pub fn engine_unflushed() -> EngineFixture {
+    memory_engine(|config| {
+        config.flush_policy = FlushPolicy::Manual;
+        config.max_memtable_age_secs = 0;
+    })
+}
+
+/// An engine on `MemFs` with its configuration changed by `configure`.
+fn memory_engine(configure: impl FnOnce(&mut StorageConfig)) -> EngineFixture {
     // Virtual path under MemFs root. The path doesn't have to exist
     // on the host FS — MemFs maintains its own tree under this root.
     let virtual_path = PathBuf::from("/coordinode-test-memory");
     let fs = Arc::new(lsm_tree::fs::MemFs::new());
-    let cfg = StorageConfig::with_endpoints_no_persistence(vec![EndpointConfig::new(
+    let mut cfg = StorageConfig::with_endpoints_no_persistence(vec![EndpointConfig::new(
         "default-memfs",
         &virtual_path,
         Media::Ram,
@@ -217,6 +240,7 @@ pub fn engine_for_memory() -> EngineFixture {
         Tier::Memory,
     )])
     .with_fs(Arc::clone(&fs) as Arc<dyn lsm_tree::fs::Fs>);
+    configure(&mut cfg);
     let engine = Arc::new(StorageEngine::open(&cfg).expect("open memory engine"));
     let scratch = tempfile::TempDir::new().expect("create scratch tempdir");
     EngineFixture {

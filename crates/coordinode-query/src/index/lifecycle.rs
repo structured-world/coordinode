@@ -22,9 +22,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use coordinode_core::budget::{MemoryCharge, QueryBudget};
 use coordinode_core::graph::intern::FieldInterner;
 use coordinode_core::txn::proposal::{ProposalIdGenerator, ProposalPipeline};
 use coordinode_core::txn::timestamp::{Timestamp, TimestampOracle};
+use coordinode_core::wait::{Changes, wait_past};
 use coordinode_modality::{
     BuildFailure, BuildState, IndexBuildRecord, IndexStore as _, LocalIndexStore, StoreError,
     takes_first_dimension,
@@ -245,7 +247,8 @@ struct Shared {
     /// start.
     config: parking_lot::RwLock<IndexBuildConfig>,
     slots: parking_lot::Mutex<FxHashMap<GenerationId, Slot>>,
-    finished: parking_lot::Condvar,
+    /// Moves once a slot of an executor that ended says how.
+    finished: Changes,
     /// Builds executing now, bounded by `config.max_running`.
     running: parking_lot::Mutex<usize>,
     vacancy: parking_lot::Condvar,
@@ -265,8 +268,8 @@ struct Shared {
     folding: folding::FoldRequests,
     /// Where an executor of this process stands with each check it holds.
     checks: parking_lot::Mutex<FxHashMap<GenerationId, integrity::CheckSlot>>,
-    /// Signalled, under `checks`, when a check here reaches its outcome.
-    check_done: parking_lot::Condvar,
+    /// Moves once `checks` says how a check here ended.
+    check_done: Changes,
     /// When this process last asked for the periodic check of every index.
     last_sweep: parking_lot::Mutex<Option<Instant>>,
     /// Checks waiting for the next shared pass, which reads the records once
@@ -283,7 +286,6 @@ struct Shared {
 
 mod certify;
 mod folding;
-pub(crate) use folding::wake_on_cancel;
 mod integrity;
 mod vector;
 pub use integrity::{CheckOutcome, CheckRequestError, CheckStatus};
@@ -375,8 +377,8 @@ fn on_fold_wait() {
 }
 
 /// The step a test runs when a waiter for an operation this service runs
-/// parks, taken by the next one to: under the lock its outcome is told
-/// through, so what the test does once told finds the waiter waiting.
+/// is about to park, taken by the next one to: past the mark its wait starts
+/// from, so what the test does once told ends that wait.
 #[cfg(any(test, feature = "test-hooks"))]
 pub static ON_OPERATION_WAIT: parking_lot::Mutex<Option<ProofHook>> = parking_lot::Mutex::new(None);
 
@@ -421,11 +423,6 @@ pub(crate) fn fold_stops_after(emptied: bool) -> bool {
         .lock()
         .as_mut()
         .is_some_and(|hook| hook(emptied))
-}
-
-/// Whether the caller of a wait was cancelled.
-fn given_up(cancelled: Option<&coordinode_core::budget::Thrown<'_>>) -> bool {
-    cancelled.is_some_and(coordinode_core::budget::Thrown::is_thrown)
 }
 
 /// Fills the replacement of one of this member's index copies from a peer's
@@ -486,7 +483,8 @@ pub struct IndexBuildConfig {
     /// places in the indexes, while the change is proved.
     pub reconcile_page: usize,
     /// Index entries one commit moves back into an index's own entries
-    /// once such a change concluded.
+    /// once such a change concluded, each part of the change it drops from
+    /// the index counted as one more.
     pub fold_page: usize,
     /// Bytes one commit of placement or folding may hold: the writes it
     /// stages and the rows it reads. A page that does not fit is halved and
@@ -502,7 +500,7 @@ pub const DEFAULT_MAINTENANCE_PAGE_BYTES: u64 = 64 * 1024 * 1024;
 /// by default.
 pub const DEFAULT_RECONCILE_PAGE: usize = 512;
 
-/// Index entries one fold commit moves by default.
+/// Index entries one fold commit moves, and parts it drops, by default.
 pub const DEFAULT_FOLD_PAGE: usize = 512;
 
 /// The most stored node rows a write reads by default to prove a value
@@ -637,13 +635,19 @@ pub struct BuildIndex {
 }
 
 impl BuildIndex {
-    /// How inspection names the index `def`.
-    pub fn of(def: &IndexDefinition) -> Self {
-        Self {
-            name: def.name.clone(),
-            label: def.label.clone(),
-            builtin: def.index_type == super::IndexType::Labels,
-        }
+    /// How inspection names the index `id`, while its definition exists: the
+    /// names of the definition read, charged with it to `held`.
+    fn read(
+        store: &LocalIndexStore<'_>,
+        id: super::definition::IndexId,
+        held: &mut MemoryCharge<'_>,
+    ) -> Result<Option<Self>, StoreError> {
+        let def = store.definition_for_placement(id, held)?;
+        Ok(def.map(|def| Self {
+            name: def.descriptor.name,
+            label: def.descriptor.label,
+            builtin: def.descriptor.index_type == super::IndexType::Labels,
+        }))
     }
 }
 
@@ -751,8 +755,61 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "panic in the build executor".to_string())
 }
 
-/// How often a waiter whose executor lost the build looks at the record.
+/// How often a waiter whose executor lost the build looks at the record: a
+/// member learns of what another one commits by reading it. Its own end and
+/// its statement's stop wake it in between.
 const LOST_POLL: Duration = Duration::from_millis(20);
+
+/// When a wait for an outcome reached elsewhere ends without it.
+#[derive(Clone, Copy)]
+struct WaitEnd<'q> {
+    /// The end the caller set.
+    at: Option<Instant>,
+    /// The statement that waits, when one does: its cancellation or its
+    /// deadline ends the wait, and nothing else.
+    statement: Option<&'q QueryBudget>,
+}
+
+impl<'q> WaitEnd<'q> {
+    /// The end of a wait of `timeout` from now (`None`: no end of its own).
+    ///
+    /// # Errors
+    ///
+    /// The clock cannot represent the end.
+    fn after(
+        timeout: Option<Duration>,
+        statement: Option<&'q QueryBudget>,
+    ) -> Result<Self, StoreError> {
+        let at = timeout.map(end_of_wait).transpose()?;
+        Ok(Self { at, statement })
+    }
+
+    /// Whether the caller's end has come. Asked once the outcome was looked
+    /// for: one already reached is told first.
+    ///
+    /// # Errors
+    ///
+    /// The statement was cancelled or its deadline has passed.
+    fn come(&self) -> Result<bool, StoreError> {
+        if let Some(statement) = self.statement {
+            statement.check()?;
+        }
+        Ok(self.at.is_some_and(|at| Instant::now() >= at))
+    }
+
+    /// Sleep until one of `watched` changes, this end comes or the statement
+    /// is stopped.
+    fn wait(&self, watched: &[(&Changes, u64)]) {
+        wait_past(watched, self.at, self.statement);
+    }
+
+    /// Sleep before the next look at a record another executor writes,
+    /// unless this end or the statement's comes first.
+    fn rest(&self) {
+        let look = Instant::now().checked_add(LOST_POLL);
+        wait_past(&[], self.at.into_iter().chain(look).min(), self.statement);
+    }
+}
 
 /// A token for one take of a build, never handed out twice: unique within
 /// this process by the counter, and across processes (a member that died, or
@@ -795,7 +852,7 @@ impl IndexBuildService {
                 env,
                 config: parking_lot::RwLock::new(config.normalized()),
                 slots: parking_lot::Mutex::new(FxHashMap::default()),
-                finished: parking_lot::Condvar::new(),
+                finished: Changes::default(),
                 running: parking_lot::Mutex::new(0),
                 vacancy: parking_lot::Condvar::new(),
                 phases: parking_lot::Mutex::new(FxHashMap::default()),
@@ -804,7 +861,7 @@ impl IndexBuildService {
                 executors: parking_lot::Mutex::new(Vec::new()),
                 folding: folding::FoldRequests::default(),
                 checks: parking_lot::Mutex::new(FxHashMap::default()),
-                check_done: parking_lot::Condvar::new(),
+                check_done: Changes::default(),
                 last_sweep: parking_lot::Mutex::new(None),
                 check_queue: parking_lot::Mutex::new(integrity::CheckQueue::default()),
                 local_checks: parking_lot::Mutex::new(rustc_hash::FxHashSet::default()),
@@ -960,6 +1017,8 @@ impl IndexBuildService {
             }
             Err(e) => {
                 self.shared.slots.lock().remove(&generation);
+                // One that found it running meanwhile looks at the record.
+                self.shared.finished.changed();
                 Err(format!("start the build executor: {e}"))
             }
         }
@@ -978,8 +1037,24 @@ impl IndexBuildService {
         generation: GenerationId,
         timeout: Option<Duration>,
     ) -> Result<Option<IndexBuildOutcome>, StoreError> {
-        let deadline = timeout.map(end_of_wait).transpose()?;
-        self.wait_until(generation, deadline, None)
+        self.wait_to(generation, WaitEnd::after(timeout, None)?)
+    }
+
+    /// [`Self::wait`] of the statement `statement` pays for: its
+    /// cancellation or its deadline ends the wait too. An outcome already
+    /// reached is returned to a stopped statement as well, and the build goes
+    /// on without one that left. Nothing of the build is charged to it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::wait`]; [`StoreError::Budget`] when the statement was stopped.
+    pub(crate) fn wait_within(
+        &self,
+        generation: GenerationId,
+        timeout: Option<Duration>,
+        statement: &QueryBudget,
+    ) -> Result<Option<IndexBuildOutcome>, StoreError> {
+        self.wait_to(generation, WaitEnd::after(timeout, Some(statement))?)
     }
 
     /// When the wait of a statement starting now ends
@@ -1031,64 +1106,53 @@ impl IndexBuildService {
     }
 
     /// [`Self::wait`] up to `deadline` (`None`: until it has an outcome), a
-    /// caller's proven end: several waits within one budget share it. Ended
-    /// as well once `cancelled` resolves, the build going on: at once for a
-    /// build this service runs, at the next look at the record, some
-    /// milliseconds later, for one it does not.
+    /// caller's proven end: several waits within one budget share it. The
+    /// cancellation and the deadline of `statement` end it too, the build
+    /// going on.
     ///
     /// # Errors
     ///
-    /// [`BudgetStop::Cancelled`] for a caller cancelled before the build had
-    /// an outcome; the build record could not be read.
-    ///
-    /// [`BudgetStop::Cancelled`]: coordinode_core::budget::BudgetStop::Cancelled
+    /// [`StoreError::Budget`] when `statement` was stopped before the build
+    /// had an outcome; the build record could not be read.
     pub fn wait_until(
         &self,
         generation: GenerationId,
         deadline: Option<Instant>,
-        mut cancelled: Option<coordinode_core::budget::Thrown<'_>>,
+        statement: Option<&QueryBudget>,
     ) -> Result<Option<IndexBuildOutcome>, StoreError> {
-        if let Some(cancelled) = &mut cancelled {
-            wake_on_cancel(&self.shared, cancelled, |shared| {
-                let _parked = shared.slots.lock();
-                shared.finished.notify_all();
-            });
-        }
-        let mut slots = self.shared.slots.lock();
+        let end = WaitEnd {
+            at: deadline,
+            statement,
+        };
+        self.wait_to(generation, end)
+    }
+
+    /// The outcome of the build of `generation`, waited for up to `end`.
+    fn wait_to(
+        &self,
+        generation: GenerationId,
+        end: WaitEnd<'_>,
+    ) -> Result<Option<IndexBuildOutcome>, StoreError> {
+        let finished = &self.shared.finished;
         loop {
-            #[cfg(any(test, feature = "test-hooks"))]
-            if matches!(slots.get(&generation), Some(Slot::Running { .. })) {
-                on_operation_wait();
-            }
-            match slots.get(&generation) {
+            // Before the slot is read: an executor ending after that ends
+            // the wait below.
+            let seen = finished.seen();
+            match self.shared.slots.lock().get(&generation) {
                 Some(Slot::Done(outcome)) => return Ok(Some(outcome.clone())),
-                Some(Slot::Running { .. }) if given_up(cancelled.as_ref()) => {
-                    return Err(StoreError::Budget(
-                        coordinode_core::budget::BudgetStop::Cancelled,
-                    ));
-                }
-                Some(Slot::Running { .. }) => match deadline {
-                    Some(at) => {
-                        if coordinode_core::blocking::may_block(|| {
-                            self.shared.finished.wait_until(&mut slots, at)
-                        })
-                        .timed_out()
-                        {
-                            return Ok(None);
-                        }
-                    }
-                    None => coordinode_core::blocking::may_block(|| {
-                        self.shared.finished.wait(&mut slots);
-                    }),
-                },
+                Some(Slot::Running { .. }) => {}
                 // Another executor finishes it, or no executor of this
                 // process has it: the record answers.
-                Some(Slot::Lost) | None => {
-                    drop(slots);
-                    return self.follow_record(generation, deadline, cancelled.as_ref());
-                }
+                Some(Slot::Lost) | None => break,
             }
+            #[cfg(any(test, feature = "test-hooks"))]
+            on_operation_wait();
+            if end.come()? {
+                return Ok(None);
+            }
+            end.wait(&[(finished, seen)]);
         }
+        self.follow_record(generation, end)
     }
 
     /// The outcome an executor of this process reached for the build of
@@ -1097,23 +1161,31 @@ impl IndexBuildService {
     /// another executor took it over. Unlike [`Self::wait`], it does not
     /// follow the record.
     pub fn wait_here(&self, generation: GenerationId) -> Option<IndexBuildOutcome> {
-        let mut slots = self.shared.slots.lock();
+        let finished = &self.shared.finished;
         loop {
-            match slots.get(&generation) {
+            let seen = finished.seen();
+            match self.shared.slots.lock().get(&generation) {
                 Some(Slot::Done(outcome)) => return Some(outcome.clone()),
-                Some(Slot::Running { .. }) => self.shared.finished.wait(&mut slots),
+                Some(Slot::Running { .. }) => {}
                 Some(Slot::Lost) | None => return None,
             }
+            wait_past(&[(finished, seen)], None, None);
         }
     }
 
+    /// How many waits for a build of this process are asleep now, for a test
+    /// acting once a statement has begun to wait.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn waiting(&self) -> usize {
+        self.shared.finished.waiting()
+    }
+
     /// Wait on the record of `generation` until it carries an outcome, up to
-    /// `deadline` and while `cancelled` has not resolved.
+    /// `end`.
     fn follow_record(
         &self,
         generation: GenerationId,
-        deadline: Option<Instant>,
-        cancelled: Option<&coordinode_core::budget::Thrown<'_>>,
+        end: WaitEnd<'_>,
     ) -> Result<Option<IndexBuildOutcome>, StoreError> {
         let store = LocalIndexStore::new(self.shared.env.engine());
         loop {
@@ -1129,20 +1201,10 @@ impl IndexBuildService {
             if outcome.is_some() {
                 return Ok(outcome);
             }
-            if given_up(cancelled) {
-                return Err(StoreError::Budget(
-                    coordinode_core::budget::BudgetStop::Cancelled,
-                ));
-            }
-            let Some(at) = deadline else {
-                coordinode_core::blocking::may_block(|| std::thread::sleep(LOST_POLL));
-                continue;
-            };
-            let now = Instant::now();
-            if now >= at {
+            if end.come()? {
                 return Ok(None);
             }
-            coordinode_core::blocking::may_block(|| std::thread::sleep(LOST_POLL.min(at - now)));
+            end.rest();
         }
     }
 
@@ -1344,7 +1406,7 @@ impl IndexBuildService {
                 match (committed, published) {
                     (Ok(()), Some(def)) => {
                         env.registry()
-                            .register_published(env.engine(), def.clone())
+                            .register_published(env.engine(), def.id)
                             .map_err(|e| e.to_string())?;
                         // Registered before this boundary: a transaction
                         // opened after it maintains the lookup.
@@ -1385,26 +1447,67 @@ impl IndexBuildService {
     ///
     /// The records could not be read.
     pub fn builds(&self) -> Result<Vec<BuildStatus>, StoreError> {
-        let store = LocalIndexStore::new(self.shared.env.engine());
-        let records = store.list_builds()?;
-        let mut phases = self.shared.phases.lock().clone();
-        let mut out = Vec::with_capacity(records.len() + phases.len());
-        for record in records {
-            out.push(BuildStatus {
-                generation: record.generation,
-                phase: phases.remove(&record.generation),
-                index: index_of(&store, &record)?,
-                record: Some(record),
-            });
-        }
-        out.extend(phases.into_iter().map(|(generation, phase)| BuildStatus {
-            generation,
-            record: None,
-            phase: Some(phase),
-            index: None,
-        }));
-        out.sort_by_key(|s| s.generation);
+        let budget = QueryBudget::new(u64::MAX);
+        let mut out = Vec::new();
+        self.visit_builds(&budget.empty_charge(), |status| {
+            out.push(status);
+            Ok::<_, StoreError>(())
+        })?;
         Ok(out)
+    }
+
+    /// The builds [`Self::builds`] lists, in generation order, handed to
+    /// `visit` one at a time. What the listing holds is charged to the budget
+    /// of `within` before it is allocated and returned with it; what a
+    /// visitor keeps it pays for itself.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::builds`]; [`StoreError::Budget`] when the budget refuses;
+    /// whatever `visit` refuses with.
+    pub(crate) fn visit_builds<E: From<StoreError>>(
+        &self,
+        within: &MemoryCharge<'_>,
+        mut visit: impl FnMut(BuildStatus) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let store = LocalIndexStore::new(self.shared.env.engine());
+        // The builds running here, to place those without a record among the
+        // recorded ones. Where each stands is read when it is shown.
+        let mut held = within.empty_like();
+        let mut here = {
+            let phases = self.shared.phases.lock();
+            held.grow((phases.len() * core::mem::size_of::<GenerationId>()) as u64)
+                .map_err(StoreError::from)?;
+            let mut here = Vec::with_capacity(phases.len());
+            here.extend(phases.keys().copied());
+            here
+        };
+        here.sort_unstable();
+        let mut here = here.into_iter().peekable();
+        let phase_of = |generation| self.shared.phases.lock().get(&generation).copied();
+        let unrecorded = |generation| {
+            // A build that ended meanwhile left nothing to show.
+            phase_of(generation).map(|phase| BuildStatus {
+                generation,
+                record: None,
+                phase: Some(phase),
+                index: None,
+            })
+        };
+        store.visit_builds(within, |record| {
+            while let Some(earlier) = here.next_if(|g| *g < record.generation) {
+                unrecorded(earlier).map_or(Ok(()), &mut visit)?;
+            }
+            here.next_if_eq(&record.generation);
+            let mut shown = within.empty_like();
+            visit(BuildStatus {
+                generation: record.generation,
+                phase: phase_of(record.generation),
+                index: BuildIndex::read(&store, record.index, &mut shown)?,
+                record: Some(record),
+            })
+        })?;
+        here.filter_map(unrecorded).try_for_each(visit)
     }
 
     /// The build of `generation` as [`Self::builds`] shows it, after waiting
@@ -1420,17 +1523,35 @@ impl IndexBuildService {
         generation: GenerationId,
         wait: Duration,
     ) -> Result<Option<BuildStatus>, StoreError> {
+        let budget = QueryBudget::new(u64::MAX);
+        self.status_within(generation, wait, &mut budget.empty_charge())
+    }
+
+    /// [`Self::status`] charged to `held` before it is read: `held` is kept
+    /// as long as the status is, and the wait ends with the statement it
+    /// belongs to.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::status`]; [`StoreError::Budget`] when it does not fit, or the
+    /// statement was stopped while it waited.
+    pub(crate) fn status_within(
+        &self,
+        generation: GenerationId,
+        wait: Duration,
+        held: &mut MemoryCharge<'_>,
+    ) -> Result<Option<BuildStatus>, StoreError> {
         if !wait.is_zero() {
-            self.wait(generation, Some(wait))?;
+            self.wait_within(generation, Some(wait), held.budget())?;
         }
         let store = LocalIndexStore::new(self.shared.env.engine());
-        let record = store.load_build(generation)?.map(|(record, _)| record);
+        let record = store.build_within(generation, held)?;
         let phase = self.shared.phases.lock().get(&generation).copied();
         if record.is_none() && phase.is_none() {
             return Ok(None);
         }
         let index = match &record {
-            Some(record) => index_of(&store, record)?,
+            Some(record) => BuildIndex::read(&store, record.index, held)?,
             None => None,
         };
         Ok(Some(BuildStatus {
@@ -1456,26 +1577,44 @@ impl IndexBuildService {
         view: coordinode_storage::engine::StorageSnapshot,
         generation: GenerationId,
     ) -> Result<Option<Vec<coordinode_modality::DuplicateRepairRecord>>, StoreError> {
+        let budget = QueryBudget::new(u64::MAX);
+        let mut repairs = Vec::new();
+        let known =
+            self.visit_repairs_at(view, generation, &mut budget.empty_charge(), |repair, _| {
+                repairs.push(repair);
+                Ok::<_, StoreError>(())
+            })?;
+        Ok(known.then_some(repairs))
+    }
+
+    /// The repairs [`Self::repairs_at`] lists, handed to `visit` one at a
+    /// time, each charged to `paid` before it is read. Returns whether the
+    /// view knows the build.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::repairs_at`]; [`StoreError::Budget`] when a record does not
+    /// fit; whatever `visit` refuses with.
+    pub(crate) fn visit_repairs_at<E: From<StoreError>>(
+        &self,
+        view: coordinode_storage::engine::StorageSnapshot,
+        generation: GenerationId,
+        paid: &mut MemoryCharge<'_>,
+        visit: impl FnMut(
+            coordinode_modality::DuplicateRepairRecord,
+            &mut MemoryCharge<'_>,
+        ) -> Result<(), E>,
+    ) -> Result<bool, E> {
         let store = LocalIndexStore::new(self.shared.env.engine());
         if store.has_build_at(view, generation)? {
-            return store.list_repairs_at(view, generation).map(Some);
+            store.visit_repairs_at(view, generation, paid, visit)?;
+            return Ok(true);
         }
-        let local = matches!(
+        Ok(matches!(
             self.shared.slots.lock().get(&generation),
             Some(Slot::Running { local: true, .. })
-        );
-        Ok(local.then(Vec::new))
+        ))
     }
-}
-
-/// The index `record` builds, while its definition exists.
-fn index_of(
-    store: &LocalIndexStore<'_>,
-    record: &IndexBuildRecord,
-) -> Result<Option<BuildIndex>, StoreError> {
-    Ok(store
-        .load_definition(record.index)?
-        .map(|d| BuildIndex::of(&d)))
 }
 
 /// What an executor took: the definition it fills, which every page and the
@@ -1527,7 +1666,7 @@ impl Shared {
         self.phases.lock().remove(&generation);
         self.covered.lock().remove(&generation);
         self.slots.lock().insert(generation, slot);
-        self.finished.notify_all();
+        self.finished.changed();
     }
 
     /// Take the build of `generation`, fill its generation and publish the
@@ -1776,7 +1915,7 @@ impl Shared {
                 // to the building one while the proof below is flushed.
                 let revision = env.registry().local_revision(generation);
                 env.registry()
-                    .register_published(env.engine(), def.clone())
+                    .register_published(env.engine(), def.id)
                     .map_err(|e| e.to_string())?;
                 // A completed build proves this member's copy: built from the
                 // records, with every write since maintaining it. A transfer
@@ -2219,13 +2358,8 @@ fn settle_registry(
     }
     match on_failure {
         BuildFailure::Withdraw => env.registry().unregister(def.id),
-        BuildFailure::Keep => {
-            let mut failed = def;
-            failed.state = IndexState::Failed {
-                reason: reason.to_string(),
-            };
-            env.registry().register_published(env.engine(), failed)?;
-        }
+        // As stored: failed, with the reason.
+        BuildFailure::Keep => env.registry().register_published(env.engine(), def.id)?,
     }
     Ok(())
 }

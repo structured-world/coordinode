@@ -118,6 +118,10 @@ fn an_early_unreserved_transient_is_caught_behind_a_larger_kept_tail() {
         .over
         .expect("the early transient is over the reservation");
     assert_eq!((over, reserved), (MIB, 0));
+    // For an owner the reservation pays for as well, the tail counts too.
+    assert_eq!(held.whole, 8 * MIB);
+    let (_, over, reserved) = held.whole_over.expect("the tail is over it");
+    assert_eq!((over, reserved), (8 * MIB, 0));
 }
 
 /// Of what the work made, the part given back afterwards is told from the part

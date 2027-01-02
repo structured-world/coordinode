@@ -71,6 +71,37 @@ fn a_finished_check_reports_its_record() {
     );
 }
 
+/// The wait for a check of an index ends with its statement as well, and a
+/// check already over is told to a stopped one.
+#[test]
+fn a_stopped_statement_leaves_the_check_it_waits_for() {
+    use crate::index::lifecycle::test_env::TestEnv;
+    use crate::index::lifecycle::tests::{assert_stopped, stopped_while_waiting};
+
+    const ADMISSION: u64 = 1;
+    let builds = TestEnv::open().service(2);
+    let generation = GenerationId::from_raw(7);
+    let mut slot = CheckSlot::default();
+    slot.ask(ADMISSION);
+    builds.shared.checks.lock().insert(generation, slot);
+    assert_stopped(&stopped_while_waiting(|budget| {
+        let end = Instant::now() + Duration::from_secs(20);
+        builds.wait_check_until(generation, Some(end), Some(budget))
+    }));
+
+    if let Some(slot) = builds.shared.checks.lock().get_mut(&generation) {
+        slot.end(ADMISSION, &Executed::Outcome(CheckOutcome::Cancelled));
+    }
+    let stopped = QueryBudget::new(u64::MAX);
+    stopped.cancel();
+    assert_eq!(
+        builds
+            .wait_check_until(generation, Some(Instant::now()), Some(&stopped))
+            .expect("an outcome is known"),
+        Some(CheckOutcome::Cancelled)
+    );
+}
+
 /// Cancelled and failed checks report as such.
 #[test]
 fn cancelled_and_failed_checks() {

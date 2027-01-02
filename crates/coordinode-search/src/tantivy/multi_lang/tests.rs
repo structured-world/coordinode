@@ -2010,3 +2010,73 @@ fn a_document_moved_between_scopes_is_counted_once() {
         .collect();
     assert_eq!(ids, [1, 2]);
 }
+
+/// Counts the work of a search and cancels it past `left` units.
+struct CancelledAfter {
+    left: u64,
+    done: u64,
+}
+
+impl Meter for CancelledAfter {
+    type Stop = BudgetStop;
+
+    fn work(&mut self, units: u64) -> Result<(), BudgetStop> {
+        self.done += units;
+        if self.done > self.left {
+            return Err(BudgetStop::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn scratch(&mut self, _bytes: u64) -> Result<(), BudgetStop> {
+        Ok(())
+    }
+}
+
+/// A search over one short text replacing a long indexed one is cancelled
+/// while the words of the long one are taken out of the statistics, and one
+/// left to finish ranks as the index of the final texts. Bug prevented: a
+/// document was one unit of work however long, so nothing stopped the search
+/// until all its words were copied, sorted and counted.
+#[test]
+fn taking_a_long_text_out_of_the_statistics_is_cancelled() {
+    const WORDS: u64 = 20_000;
+    let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    // Every word twice, and one the texts share, to be counted once each.
+    let long: String = (0..WORDS / 2)
+        .map(|word| format!("word{word} rust word{word} "))
+        .collect();
+    let behind = fresh(
+        dirs.0.path(),
+        &[(1, &long), (2, "rust graph"), (3, "word7 graph")],
+    );
+    let pending = behind
+        .pending(Some(&[1]), &[(1, props(&[("body", "rust engine")]))])
+        .unwrap();
+    let search = |left: u64| {
+        let mut meter = CancelledAfter { left, done: 0 };
+        let found = behind.find(terms("rust"), Matches::All, &pending, None, &mut meter);
+        (found, meter.done)
+    };
+
+    let (found, whole) = search(u64::MAX);
+    assert_eq!(found.unwrap().len(), 2);
+    assert!(whole >= WORDS, "the words of the text are work: {whole}");
+    let (stopped, done) = search(WORDS / 2);
+    assert!(
+        matches!(stopped, Err(TextSearchError::Budget(BudgetStop::Cancelled))),
+        "{stopped:?}"
+    );
+    assert_eq!(done, WORDS / 2 + 1, "stopped at the word it was told to");
+
+    let built = fresh(
+        dirs.1.path(),
+        &[(1, "rust engine"), (2, "rust graph"), (3, "word7 graph")],
+    );
+    for query in ["rust", "graph", "word7", "word8", "engine"] {
+        assert_same_scores(
+            &scores(&behind, query, &pending),
+            &scores(&built, query, &PendingDocuments::none()),
+        );
+    }
+}

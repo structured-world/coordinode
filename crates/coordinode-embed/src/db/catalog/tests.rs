@@ -1,5 +1,5 @@
 use super::*;
-use crate::db::package::Existing;
+use crate::db::package::{Declarations, Existing};
 use coordinode_core::schema::definition::{PropertyDef, PropertyType, SchemaMode};
 use coordinode_query::executor::runner::CatalogObject;
 
@@ -222,9 +222,10 @@ fn a_replacement_racing_a_constraint_creation_does_not_lose_it() {
     let staged = db
         .stage_declarations(
             &mut txn,
-            vec![(replacement, Existing::Replace)],
-            Vec::new(),
-            Vec::new(),
+            &Declarations {
+                labels: vec![(replacement, Existing::Replace)],
+                ..Declarations::default()
+            },
         )
         .expect("stage the replacement");
     // NOT NULL: a uniqueness constraint's backfill would wait for the staged
@@ -257,9 +258,10 @@ fn a_replacement_racing_a_constraint_drop_does_not_bring_it_back() {
     let staged = db
         .stage_declarations(
             &mut txn,
-            vec![(replacement, Existing::Replace)],
-            Vec::new(),
-            Vec::new(),
+            &Declarations {
+                labels: vec![(replacement, Existing::Replace)],
+                ..Declarations::default()
+            },
         )
         .expect("stage the replacement");
     assert_eq!(

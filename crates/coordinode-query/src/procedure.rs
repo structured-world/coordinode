@@ -19,9 +19,12 @@ use core::fmt;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use coordinode_core::budget::{BudgetStop, MemoryCharge};
 use coordinode_core::graph::types::Value;
 
+use crate::executor::evaluated::Evaluated;
 use crate::executor::runner::{ExecutionContext, ExecutionError};
+use crate::executor::text_functions::Measured;
 use crate::planner::logical::YieldColumn;
 
 /// What a procedure touches, which decides where it may run.
@@ -101,22 +104,20 @@ impl ValueType {
             (Self::String, v @ Value::String(_)) => Ok(v),
             (Self::Map, v @ Value::Map(_)) => Ok(v),
             (Self::Path, v @ Value::Path(_)) => Ok(v),
-            (Self::List(inner), Value::Array(items)) => {
-                let mut coerced = Vec::with_capacity(items.len());
-                let mut items = items.into_iter();
-                while let Some(item) = items.next() {
-                    match inner.coerce(item) {
-                        Ok(v) => coerced.push(v),
+            // In the list's own slots: converting an element allocates nothing.
+            (Self::List(inner), Value::Array(mut items)) => {
+                for item in &mut items {
+                    match inner.coerce(core::mem::replace(item, Value::Null)) {
+                        Ok(v) => *item = v,
                         Err(bad) => {
                             // Hand the list back whole, so the caller can
                             // name what it was given.
-                            coerced.push(bad);
-                            coerced.extend(items);
-                            return Err(Value::Array(coerced));
+                            *item = bad;
+                            return Err(Value::Array(items));
                         }
                     }
                 }
-                Ok(Value::Array(coerced))
+                Ok(Value::Array(items))
             }
             (_, v) => Err(v),
         }
@@ -302,16 +303,95 @@ pub trait Procedure: Send + Sync {
     /// defaults filled in and values coerced to the declared types. Each
     /// returned row holds one value per output, in output order.
     ///
-    /// The procedure runs within the statement's budget, `ctx.budget`: it
-    /// counts the work that grows with its data and reserves what it holds
-    /// before allocating it, so a deadline, a cancellation or the memory
-    /// limit stops it. The call and the rows it returns are charged by the
-    /// caller.
+    /// The procedure runs within `ctx.budget`: it counts the work that grows
+    /// with its data and reserves what it holds before allocating it, so a
+    /// deadline, a cancellation or the memory limit stops it.
+    ///
+    /// The rows it returns it leaves paid for: before allocating them it
+    /// charges the budget with [`rows_bytes`], what their values allocate
+    /// ([`Value::held_bytes`] past the value itself) included, and keeps that charge
+    /// with [`ExecutionContext::hold`] or [`MemoryCharge::keep_until_query_ends`].
+    /// The caller takes the charge over with the rows and returns whatever
+    /// else the call kept. Rows the call did not pay for refuse the statement
+    /// with [`ExecutionError::ChargeTransfer`].
     fn call(
         &self,
         ctx: &mut ExecutionContext<'_>,
         args: Vec<Value>,
     ) -> Result<Vec<Vec<Value>>, ExecutionError>;
+}
+
+/// What a list of `rows` returned rows takes, allocated for exactly that many:
+/// each row holds `width` values, and its values allocate `beside` bytes
+/// themselves. `None` when that is more than a `u64` counts: no memory holds
+/// it, and a procedure whose arguments ask for it refuses them before it
+/// allocates anything.
+pub fn rows_bytes(rows: usize, width: usize, beside: u64) -> Option<u64> {
+    let slots = (width as u64).checked_mul(core::mem::size_of::<Value>() as u64)?;
+    let row = slots
+        .checked_add(core::mem::size_of::<Vec<Value>>() as u64)?
+        .checked_add(beside)?;
+    (rows as u64).checked_mul(row)
+}
+
+/// [`rows_bytes`] of rows that each show one thing already in memory, before
+/// what their values allocate: a signature's width times a count memory holds
+/// fits in a `u64`.
+pub(crate) fn listed_rows_bytes(rows: usize, width: usize) -> u64 {
+    let row = core::mem::size_of::<Vec<Value>>() + width * core::mem::size_of::<Value>();
+    rows as u64 * row as u64
+}
+
+/// What the slots of one row of `width` values take, for a list that is
+/// charged as it grows.
+pub(crate) fn slots_bytes(width: usize) -> u64 {
+    (width * core::mem::size_of::<Value>()) as u64
+}
+
+/// What `value` allocates beyond its own slot: what moves with it when the
+/// slot stays behind.
+pub(crate) fn beyond_slot(value: &Value) -> u64 {
+    value.held_bytes() - core::mem::size_of::<Value>() as u64
+}
+
+/// What a returned row allocates: its slots, the unused ones included, and
+/// what its values do.
+pub(crate) fn row_bytes(row: &Vec<Value>) -> u64 {
+    (row.capacity() * core::mem::size_of::<Value>()) as u64
+        + row.iter().map(beyond_slot).sum::<u64>()
+}
+
+/// A copy of `text`, charged to `paid` before it is made.
+pub(crate) fn text_value(text: &str, paid: &mut MemoryCharge<'_>) -> Result<Value, BudgetStop> {
+    paid.grow(text.len() as u64)?;
+    Ok(Value::String(text.to_owned()))
+}
+
+/// [`shown_text`] as a value.
+pub(crate) fn shown_value(
+    shown: impl fmt::Display,
+    paid: &mut MemoryCharge<'_>,
+) -> Result<Value, ExecutionError> {
+    shown_text(shown, paid).map(Value::String)
+}
+
+/// `shown` as text, measured first, so that exactly what it takes is charged
+/// to `paid` before it is allocated.
+pub(crate) fn shown_text(
+    shown: impl fmt::Display,
+    paid: &mut MemoryCharge<'_>,
+) -> Result<String, ExecutionError> {
+    use core::fmt::Write as _;
+
+    let unwritable =
+        |_: fmt::Error| ExecutionError::Unsupported("a value refuses to be shown as text".into());
+
+    let mut length = Measured::default();
+    write!(length, "{shown}").map_err(unwritable)?;
+    paid.grow(length.0 as u64)?;
+    let mut text = String::with_capacity(length.0);
+    write!(text, "{shown}").map_err(unwritable)?;
+    Ok(text)
 }
 
 /// A refused procedure call or registration. The call ran nothing.
@@ -470,32 +550,39 @@ impl fmt::Debug for ProcedureRegistry {
     }
 }
 
-/// Match a call's arguments to the signature: refuse surplus and missing
-/// ones, fill defaults, and coerce each to its declared type.
-pub(crate) fn bind_arguments(
-    signature: &ProcedureSignature,
-    args: Vec<Value>,
-) -> Result<Vec<Value>, ProcedureError> {
-    if args.len() > signature.inputs.len() {
+/// Match a call's `given` arguments to the signature: refuse surplus and
+/// missing ones, fill defaults, and coerce each to its declared type. The one
+/// at a place comes from `argument`, asked in order; the list and everything
+/// its values allocate are charged to `paid` before they are made.
+pub(crate) fn bind_arguments<'v, 'b>(
+    signature: &'v ProcedureSignature,
+    given: usize,
+    mut argument: impl FnMut(usize) -> Result<Evaluated<'v, 'b>, ExecutionError>,
+    paid: &mut MemoryCharge<'b>,
+) -> Result<Vec<Value>, ExecutionError> {
+    if given > signature.inputs.len() {
         return Err(ProcedureError::TooManyArguments {
             procedure: signature.name.clone(),
             declared: signature.inputs.len(),
-            given: args.len(),
-        });
+            given,
+        }
+        .into());
     }
-    let mut given = args.into_iter();
+    paid.grow(slots_bytes(signature.inputs.len()))?;
     let mut bound = Vec::with_capacity(signature.inputs.len());
-    for input in &signature.inputs {
-        let value = match (given.next(), &input.default) {
-            (Some(value), _) => value,
-            (None, Some(default)) => default.clone(),
-            (None, None) => {
+    for (at, input) in signature.inputs.iter().enumerate() {
+        let value = match &input.default {
+            _ if at < given => argument(at)?,
+            Some(default) => Evaluated::Borrowed(default),
+            None => {
                 return Err(ProcedureError::MissingArgument {
                     procedure: signature.name.clone(),
                     argument: input.name.clone(),
-                });
+                }
+                .into());
             }
         };
+        let value = value.into_value(paid)?;
         let value = input
             .ty
             .coerce(value)
@@ -510,36 +597,89 @@ pub(crate) fn bind_arguments(
     Ok(bound)
 }
 
-/// Which output columns a call binds, and under which variables: the
-/// positions in each returned row paired with the variable names.
-pub(crate) fn bind_yields(
-    signature: &ProcedureSignature,
-    yields: Option<&[YieldColumn]>,
+/// One output column a call binds to a variable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct YieldBinding<'y> {
+    /// The column's place in each returned row.
+    pub(crate) at: usize,
+    /// The variable, as the statement or the signature names it.
+    pub(crate) variable: &'y str,
+    /// Whether no later binding reads the column, so this one takes its value
+    /// instead of a copy.
+    pub(crate) takes: bool,
+    /// Whether it is a node, and a later clause has to know that.
+    pub(crate) tells_node: bool,
+    /// Whether a later expression asks for a part of it.
+    pub(crate) asked: bool,
+    /// Whether a later clause changes it.
+    pub(crate) changed: bool,
+}
+
+/// Which output columns a call binds, and under which variables. The list is
+/// charged to `paid` before it is made; its names stay where they are written.
+pub(crate) fn bind_yields<'y>(
+    signature: &'y ProcedureSignature,
+    yields: Option<&'y [YieldColumn]>,
     standalone: bool,
-) -> Result<Vec<(usize, String)>, ProcedureError> {
-    match yields {
-        Some(columns) => columns
-            .iter()
-            .map(|y| {
-                signature
-                    .output_index(&y.column)
-                    .map(|i| (i, y.variable.clone()))
-                    .ok_or_else(|| ProcedureError::UnknownOutput {
-                        procedure: signature.name.clone(),
-                        column: y.column.clone(),
-                    })
-            })
-            .collect(),
-        None if standalone || signature.outputs.is_empty() => Ok(signature
-            .outputs
-            .iter()
-            .enumerate()
-            .map(|(i, o)| (i, o.name.clone()))
-            .collect()),
-        None => Err(ProcedureError::YieldRequired {
-            procedure: signature.name.clone(),
-        }),
+    paid: &mut MemoryCharge<'_>,
+) -> Result<Vec<YieldBinding<'y>>, ExecutionError> {
+    // Lists as long as ones the statement or the signature already holds, so
+    // their sizes fit in a u64.
+    let room = |count: usize| (count * core::mem::size_of::<YieldBinding<'y>>()) as u64;
+    let Some(columns) = yields else {
+        if !standalone && !signature.outputs.is_empty() {
+            return Err(ProcedureError::YieldRequired {
+                procedure: signature.name.clone(),
+            }
+            .into());
+        }
+        paid.grow(room(signature.outputs.len()))?;
+        let mut bindings = Vec::with_capacity(signature.outputs.len());
+        bindings.extend(
+            signature
+                .outputs
+                .iter()
+                .enumerate()
+                .map(|(at, output)| YieldBinding {
+                    at,
+                    variable: &output.name,
+                    takes: true,
+                    tells_node: false,
+                    asked: false,
+                    changed: false,
+                }),
+        );
+        return Ok(bindings);
+    };
+    paid.grow(room(columns.len()))?;
+    let mut bindings = Vec::with_capacity(columns.len());
+    for y in columns {
+        let at =
+            signature
+                .output_index(&y.column)
+                .ok_or_else(|| ProcedureError::UnknownOutput {
+                    procedure: signature.name.clone(),
+                    column: y.column.clone(),
+                })?;
+        bindings.push(YieldBinding {
+            at,
+            variable: &y.variable,
+            takes: false,
+            tells_node: y.told && signature.outputs[at].ty == ValueType::Node,
+            asked: y.asked,
+            changed: y.changed,
+        });
     }
+    // Last first, the first binding met of a column is its last one.
+    let outputs = signature.outputs.len() as u64;
+    paid.grow(outputs)?;
+    let mut taken = vec![false; signature.outputs.len()];
+    for binding in bindings.iter_mut().rev() {
+        binding.takes = !core::mem::replace(&mut taken[binding.at], true);
+    }
+    drop(taken);
+    paid.shrink(outputs);
+    Ok(bindings)
 }
 
 /// The Cypher type name of a value, for argument errors.

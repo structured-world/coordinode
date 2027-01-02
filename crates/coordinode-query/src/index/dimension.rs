@@ -14,7 +14,7 @@
 //! ([`LocalIndexStore::proposed_dimension`]), and the commit putting the
 //! change in force fixes the dimension, or the change is refused.
 
-use core::time::Duration;
+use std::time::Instant;
 
 use coordinode_core::graph::node::NodeId;
 use coordinode_core::txn::invariant::ClaimScope;
@@ -27,7 +27,6 @@ use coordinode_storage::engine::transaction::Transaction;
 use coordinode_vector::hnsw::VectorDomainError;
 
 use super::membership::carriers_in_force;
-use super::selection::HeldChanges;
 use super::vector_registry::{
     CatalogDimension, CommittedVectors, FirstVector, GainedNode, VectorIndexRegistry,
 };
@@ -256,17 +255,13 @@ fn settle(
         // that takes no dimension too, and an executor that fails without one
         // says so. Only a look of the maintainer that failed is asked for
         // again, once it is due.
-        let mut wait = changes.ask_again().unwrap_or(Duration::MAX);
-        let mut cancelled = None;
+        let due = changes
+            .ask_again()
+            .and_then(|left| Instant::now().checked_add(left));
         if let Some(budget) = &budget {
             budget.check().map_err(ExecutionError::Budget)?;
-            if let Some(left) = budget.time_left() {
-                wait = wait.min(left);
-            }
-            let cancelled = cancelled.insert(budget.cancelled());
-            super::lifecycle::wake_on_cancel(changes, cancelled, HeldChanges::wake);
         }
-        changes.wait_past(seen, wait, cancelled.as_ref());
+        changes.wait_past(seen, None, due, budget.as_deref());
     }
 }
 

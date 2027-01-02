@@ -133,12 +133,11 @@ impl EncryptedIndex {
         budget: &coordinode_core::budget::QueryBudget,
     ) -> Result<Vec<u64>, SseError> {
         let prefix = self.token_prefix(query_token);
-        let mut node_ids = Vec::new();
         let mut held = budget.empty_charge();
+        let mut node_ids = Vec::new();
         txn.prefix_for_each(Partition::Idx, &prefix, budget, |key, _value| {
             if let Some(node_id) = self.extract_node_id(key) {
-                held.grow(core::mem::size_of::<u64>() as u64)?;
-                node_ids.push(node_id);
+                coordinode_core::budget::push_charged(&mut node_ids, node_id, &mut held)?;
             }
             Ok::<(), SseError>(())
         })?;

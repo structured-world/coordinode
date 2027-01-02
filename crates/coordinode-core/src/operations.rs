@@ -17,13 +17,14 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::txn::command::TimeoutOutcome;
+use crate::budget::{BudgetStop, MemoryCharge};
+use crate::txn::command::{TimeoutOutcome, TransactionId};
 
 /// One open interactive transaction held by this node.
 #[derive(Debug, Clone)]
 pub struct TransactionSnapshot {
-    /// The transaction's ID, rendered as the client carries it.
-    pub transaction: String,
+    /// The transaction, as its client names it.
+    pub transaction: TransactionId,
     /// What ends it when it stays idle past the idle timeout.
     pub timeout_outcome: TimeoutOutcome,
     /// Milliseconds since the transaction was begun.
@@ -38,17 +39,16 @@ pub struct TransactionSnapshot {
 /// One live client session (connection) on this node.
 #[derive(Debug, Clone)]
 pub struct SessionSnapshot {
-    /// Node-local session identifier.
-    pub session_id: String,
+    /// Node-local session number, shown as `s-<number>`.
+    pub session_id: u64,
     /// Remote peer address, or empty if the binding did not supply one.
     pub peer: String,
     /// Milliseconds since the session was opened.
     pub age_ms: u64,
     /// Requests currently executing on this session.
     pub in_flight: u64,
-    /// Handles of the transactions this session has sent commands for and
-    /// not seen end, rendered as in [`TransactionSnapshot::transaction`].
-    pub attached: Vec<String>,
+    /// The transactions this session has sent commands for and not seen end.
+    pub attached: Vec<TransactionId>,
 }
 
 /// How a live change stream's batches reach its client.
@@ -156,6 +156,11 @@ impl IntrospectionScope {
 /// Read side of the live session registry, injected into the query executor so
 /// `SHOW SESSIONS` / `SHOW TRANSACTIONS` / `SHOW CHANGE STREAMS` can render a
 /// snapshot without the query layer depending on the session layer.
+///
+/// A snapshot is made within the budget of the statement that reads it: `paid`
+/// is charged for the list and for what its entries allocate before either is
+/// made, and the entries count as the statement's work. What a refused
+/// snapshot charged is the caller's to return, by dropping `paid`.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot report this node's sessions",
     label = "needs `OperationsView`",
@@ -164,17 +169,29 @@ impl IntrospectionScope {
 pub trait OperationsView: Send + Sync {
     /// Snapshot every live session on this node, newest activity first is not
     /// guaranteed; callers that need an order sort the result.
-    fn sessions(&self) -> Vec<SessionSnapshot>;
+    ///
+    /// # Errors
+    ///
+    /// The refusal of the budget `paid` belongs to.
+    fn sessions(&self, paid: &mut MemoryCharge<'_>) -> Result<Vec<SessionSnapshot>, BudgetStop>;
 
     /// Snapshot every live change-stream delivery on this node, of either
     /// transport; no order is guaranteed. None for a host without streams.
-    fn change_streams(&self) -> Vec<ChangeStreamSnapshot> {
-        Vec::new()
+    ///
+    /// # Errors
+    ///
+    /// The refusal of the budget `_paid` belongs to.
+    fn change_streams(
+        &self,
+        _paid: &mut MemoryCharge<'_>,
+    ) -> Result<Vec<ChangeStreamSnapshot>, BudgetStop> {
+        Ok(Vec::new())
     }
 }
 
 /// Read side of the open interactive transactions this node holds as their
-/// owner, attached to a session or not.
+/// owner, attached to a session or not. The snapshot is paid for as those of
+/// [`OperationsView`].
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot report this node's open transactions",
     label = "needs `TransactionsView`",
@@ -182,5 +199,12 @@ pub trait OperationsView: Send + Sync {
 )]
 pub trait TransactionsView: Send + Sync {
     /// Snapshot every open transaction; no order is guaranteed.
-    fn transactions(&self) -> Vec<TransactionSnapshot>;
+    ///
+    /// # Errors
+    ///
+    /// The refusal of the budget `paid` belongs to.
+    fn transactions(
+        &self,
+        paid: &mut MemoryCharge<'_>,
+    ) -> Result<Vec<TransactionSnapshot>, BudgetStop>;
 }

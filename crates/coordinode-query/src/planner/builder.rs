@@ -4,18 +4,24 @@
 //! Each clause modifies the "current working set" by wrapping the previous
 //! operator in a new one.
 
+use std::borrow::Cow;
+
 use super::cypher_types;
 use super::logical::{
-    AggregateItem, LogicalOp, LogicalPlan, ProjectItem, ScoreCondition, YieldColumn,
-    is_computed_key,
+    AggregateItem, GroupKey, LogicalOp, LogicalPlan, ProjectItem, ScoreCondition, YieldColumn,
 };
 use super::repeats::{RepeatGuard, repeat_guards};
+use super::subquery_reads::{holds_subquery, names_read, reads_variable};
+use super::substitution::{Replacement, Substitution};
 use crate::cypher::ast::{
     BinaryOperator, CallYield, Clause, Direction, Expr, MapProjectionItem, MatchClause,
     NodePattern, Pattern, PatternElement, Query, RelationshipPattern, ReturnClause, ReturnItem,
     WithClause,
 };
+use crate::executor::runner::UNNAMED_MARK;
 use crate::function::AggregateFn;
+use crate::plan::expr::Elements;
+use crate::plan::origin::NodeNames;
 use coordinode_core::graph::types::{Value, VectorConsistencyMode};
 use coordinode_cypher::syntax::Consistency;
 
@@ -166,8 +172,13 @@ pub enum PlanError {
 
 /// Build the optimized logical root for a single query branch (one clause
 /// sequence). Shared by the leading query and each `UNION` branch. Returns the
-/// optimized root plus any `AS OF TIMESTAMP` snapshot expression found.
-fn build_branch_root(clauses: &[Clause]) -> Result<(LogicalOp, Option<Expr>), PlanError> {
+/// optimized root plus any `AS OF TIMESTAMP` snapshot expression found. The
+/// rows of a branch a client is `answered` with have their columns named as
+/// the statement writes them.
+fn build_branch_root(
+    clauses: &[Clause],
+    answered: bool,
+) -> Result<(LogicalOp, Option<Expr>), PlanError> {
     if clauses.is_empty() {
         return Err(PlanError::EmptyQuery);
     }
@@ -193,6 +204,11 @@ fn build_branch_root(clauses: &[Clause]) -> Result<(LogicalOp, Option<Expr>), Pl
         *standalone = matches!(**input, LogicalOp::Empty);
     }
 
+    let mut over = Vec::new();
+    if answered {
+        (root, over) = name_answer(root)?;
+    }
+
     // Optimization pass: detect edge vector patterns and select strategy
     let root = optimize_edge_vector_search(root);
 
@@ -215,16 +231,40 @@ fn build_branch_root(clauses: &[Clause]) -> Result<(LogicalOp, Option<Expr>), Pl
     super::text_searches::bind_predicates(&mut root)?;
     super::text_searches::bind_scores(&mut root)?;
 
+    if !over.is_empty() {
+        root = LogicalOp::Project {
+            input: Box::new(root),
+            items: over,
+            distinct: false,
+            asked_revisions: None,
+        };
+    }
     Ok((root, snapshot_ts))
 }
 
 /// Build a logical plan from a validated Cypher AST.
 pub fn build_logical_plan(query: &Query) -> Result<LogicalPlan, PlanError> {
+    let mut plan = build_plan(&super::statement_names::as_planned(query), true)?;
+    if super::elements::tell_elements(&mut plan) {
+        super::passed_on::tell_unread(&mut plan.root);
+    }
+    Ok(plan)
+}
+
+/// [`build_logical_plan`] for a subquery of a statement: what its lists hold
+/// may come from the statement around it, whose plan tells it.
+pub(crate) fn build_subquery_plan(query: &Query) -> Result<LogicalPlan, PlanError> {
+    build_plan(query, false)
+}
+
+/// The plan of `query`, whose rows a client is `answered` with or an
+/// expression reads.
+fn build_plan(query: &Query, answered: bool) -> Result<LogicalPlan, PlanError> {
     if query.clauses.is_empty() {
         return Err(PlanError::EmptyQuery);
     }
 
-    let (mut root, mut snapshot_ts) = build_branch_root(&query.clauses)?;
+    let (mut root, mut snapshot_ts) = build_branch_root(&query.clauses, answered)?;
 
     // UNION / UNION ALL: build each subsequent branch independently and wrap
     // all branches in a Union node. A plain `UNION` anywhere de-duplicates the
@@ -234,7 +274,7 @@ pub fn build_logical_plan(query: &Query) -> Result<LogicalPlan, PlanError> {
         let mut inputs = vec![root];
         let mut all = true;
         for branch in &query.unions {
-            let (branch_root, branch_snapshot) = build_branch_root(&branch.clauses)?;
+            let (branch_root, branch_snapshot) = build_branch_root(&branch.clauses, answered)?;
             if !branch.all {
                 all = false;
             }
@@ -526,9 +566,160 @@ fn bound_start(pattern: &Pattern, bound: &[String], conditions: &[Expr]) -> Opti
             collect_expr_variables(value)
                 .iter()
                 .any(|v| before.contains(&v))
+                || subquery_reads(value, |name| before.iter().any(|v| *v == name)).is_some()
         })
     });
     (!reads_before).then_some(at)
+}
+
+/// The variable a subquery in `expr` reads among those `is_asked` holds for,
+/// if it does. What cannot be lowered is told where the plan is made of it.
+fn subquery_reads(expr: &Expr, is_asked: impl Fn(&str) -> bool) -> Option<String> {
+    if matches!(
+        expr,
+        Expr::Literal(_) | Expr::Parameter(_) | Expr::Variable(_)
+    ) {
+        return None;
+    }
+    let lowered = super::lower_expr(expr).ok()?;
+    if !holds_subquery(&lowered) {
+        return None;
+    }
+    let read = names_read(&lowered).into_iter().find(|name| is_asked(name));
+    read.map(str::to_owned)
+}
+
+/// `patterns` with each property whose subquery reads what they bind only
+/// with its element, or after it, taken out and asked for in `conditions`
+/// instead: `(n {k: COUNT { (n)-->() }})` is `(n) WHERE n.k = COUNT { ... }`.
+/// An element the statement gives no name gets one it cannot write. A
+/// relationship is bound in one step with the node it leads to, so the
+/// properties of neither read it. `known` names what the rows around bind
+/// already.
+///
+/// With them the names of the paths such conditions ask of.
+fn defer_subqueries<'p>(
+    patterns: &'p [Pattern],
+    known: &[String],
+    conditions: &mut Vec<Expr>,
+) -> (Cow<'p, [Pattern]>, Vec<Route>) {
+    let mut ahead = collect_pattern_variables(patterns);
+    ahead.extend(patterns.iter().filter_map(|p| p.path_variable.clone()));
+    ahead.retain(|name| !known.contains(name));
+    let mut unnamed = (0..)
+        .map(|n: usize| format!("{UNNAMED_MARK}{n}"))
+        .filter(|name| !known.contains(name));
+    let mut routes = Vec::new();
+    let mut patterns = Cow::Borrowed(patterns);
+    for at in 0..patterns.len() {
+        // The relationship of the step the next node ends.
+        let mut crossed: Option<String> = None;
+        for element in 0..patterns[at].elements.len() {
+            let is_ahead = |name: &str| ahead.iter().any(|v| v == name);
+            let reads_ahead =
+                |(_, value): &(String, Expr)| subquery_reads(value, is_ahead).is_some();
+            let (own, properties, is_node) = match &patterns[at].elements[element] {
+                PatternElement::Node(np) => (np.variable.clone(), &np.properties, true),
+                // A shortest path binds no relationship to ask of.
+                PatternElement::Relationship(_) if patterns[at].shortest_path => continue,
+                PatternElement::Relationship(rp) => (rp.variable.clone(), &rp.properties, false),
+            };
+            if properties.iter().any(reads_ahead) {
+                let pattern = &mut patterns.to_mut()[at];
+                // The path of a pattern of one relationship is its own.
+                let mut name = match pattern.elements.len() {
+                    3 => pattern.path_variable.clone(),
+                    _ => None,
+                };
+                let asked = &mut pattern.elements[element];
+                conditions.extend(take_reading_ahead(asked, &mut name, is_ahead, &mut unnamed));
+                if let Some(name) = name.filter(|_| !is_node) {
+                    routes.push(Route {
+                        pattern: at,
+                        step: element / 2,
+                        name,
+                    });
+                }
+            }
+            if is_node {
+                let bound = [own, crossed.take()];
+                ahead.retain(|name| !bound.iter().flatten().any(|v| v == name));
+            } else {
+                crossed = own;
+            }
+        }
+        if let Some(path) = patterns[at].path_variable.clone() {
+            ahead.retain(|name| *name != path);
+        }
+    }
+    (patterns, routes)
+}
+
+/// The name of the path one step of a pattern alone walks. No statement
+/// writes one: the planner does, to ask something of every relationship of
+/// the step.
+struct Route {
+    /// The pattern, by its place in the clause.
+    pattern: usize,
+    /// The relationship, by its place among those of the pattern.
+    step: usize,
+    name: String,
+}
+
+/// Take from `element` the properties whose subquery reads a name `is_ahead`
+/// holds for, each as the condition that asks for the same. An element with no
+/// name is given one of `unnamed`. A relationship of several hops is asked of
+/// by the name of its `route` instead, given one the same way: its own is of
+/// the last hop alone.
+fn take_reading_ahead(
+    element: &mut PatternElement,
+    route: &mut Option<String>,
+    is_ahead: impl Fn(&str) -> bool,
+    unnamed: &mut impl Iterator<Item = String>,
+) -> Vec<Expr> {
+    let (own, properties, several) = match element {
+        PatternElement::Node(np) => (&mut np.variable, &mut np.properties, false),
+        PatternElement::Relationship(rp) if rp.length.is_some() => {
+            (route, &mut rp.properties, true)
+        }
+        PatternElement::Relationship(rp) => (&mut rp.variable, &mut rp.properties, false),
+    };
+    let (taken, kept) = core::mem::take(properties)
+        .into_iter()
+        .partition::<Vec<_>, _>(|(_, value)| subquery_reads(value, &is_ahead).is_some());
+    *properties = kept;
+    if own.is_none() {
+        *own = unnamed.next();
+    }
+    let Some(own) = own else {
+        return Vec::new();
+    };
+    let has = |of: &str, property: String, value: Expr| Expr::BinaryOp {
+        left: Box::new(Expr::PropertyAccess {
+            expr: Box::new(Expr::Variable(of.to_owned())),
+            property,
+        }),
+        op: BinaryOperator::Eq,
+        right: Box::new(value),
+    };
+    let asked = taken.into_iter().map(|(property, value)| {
+        if !several {
+            return has(own, property, value);
+        }
+        // Every relationship walked is to have the property.
+        let one = format!("{own}```");
+        Expr::ListPredicate {
+            kind: crate::cypher::ListPredicateKind::All,
+            pred: Box::new(has(&one, property, value)),
+            var: one,
+            list: Box::new(Expr::FunctionCall {
+                name: "relationships".to_owned(),
+                args: vec![Expr::Variable(own.clone())],
+                distinct: false,
+            }),
+        }
+    });
+    asked.collect()
 }
 
 /// Whether `pattern` can be walked on from rows that bind `bound`: a walk
@@ -646,6 +837,8 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
                 input: Box::new(input),
                 expr: super::lower_expr(&uc.expr)?,
                 variable: uc.variable.clone(),
+                elements: Elements::VALUES,
+                unread_above: Vec::new(),
                 asked_revisions: None,
             })
         }
@@ -683,31 +876,34 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
         }
         Clause::Create(cc) => build_create_op(current, &cc.patterns),
         Clause::Merge(mc) => {
-            let scan = build_pattern_scan(&mc.pattern, 0)?;
+            let scan = build_pattern_scan(&mc.pattern, 0, &|_| None)?;
             let merge_op = LogicalOp::Merge {
                 pattern: Box::new(scan),
                 on_match: lower_set_items(&mc.on_match)?,
                 on_create: lower_set_items(&mc.on_create)?,
                 multi: false,
+                nodes: NodeNames::default(),
             };
             Ok(beside(current, merge_op))
         }
         Clause::MergeMany(mc) => {
-            let scan = build_pattern_scan(&mc.pattern, 0)?;
+            let scan = build_pattern_scan(&mc.pattern, 0, &|_| None)?;
             let merge_op = LogicalOp::Merge {
                 pattern: Box::new(scan),
                 on_match: lower_set_items(&mc.on_match)?,
                 on_create: lower_set_items(&mc.on_create)?,
                 multi: true,
+                nodes: NodeNames::default(),
             };
             Ok(beside(current, merge_op))
         }
         Clause::Upsert(uc) => {
-            let scan = build_pattern_scan(&uc.pattern, 0)?;
+            let scan = build_pattern_scan(&uc.pattern, 0, &|_| None)?;
             let upsert_op = LogicalOp::Upsert {
                 pattern: Box::new(scan),
                 on_match: lower_set_items(&uc.on_match)?,
                 on_create: Box::new(build_create_op(None, &uc.on_create)?),
+                nodes: NodeNames::default(),
             };
             Ok(beside(current, upsert_op))
         }
@@ -728,6 +924,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
                 input: Box::new(input),
                 variables,
                 detach: dc.detach,
+                nodes: NodeNames::default(),
             })
         }
         Clause::MergeNodes(mn) => {
@@ -741,6 +938,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
                 transfer_edges: mn.transfer_edges.as_ref().map(lower_transfer_endpoints),
                 duplicate: lower_merge_dup_strategy(&mn.duplicate),
                 transfer_edge_properties: mn.transfer_edge_properties,
+                nodes: NodeNames::default(),
             })
         }
         Clause::CloneNode(cn) => {
@@ -753,6 +951,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
                 with_properties: cn.with_properties,
                 set_items: lower_set_items(&cn.set_items)?,
                 as_of: cn.as_of.as_ref().map(super::lower_expr).transpose()?,
+                nodes: NodeNames::default(),
             })
         }
         Clause::RedirectEdges(re) => {
@@ -763,6 +962,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
                 target: re.target.clone(),
                 edge_types: re.edge_types.clone(),
                 direction: lower_redirect_direction(re.direction),
+                nodes: NodeNames::default(),
             })
         }
         Clause::RetypeNode(rn) => {
@@ -773,6 +973,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
                 label: rn.label.clone(),
                 set_items: lower_set_items(&rn.set_items)?,
                 remove_items: rn.remove_items.iter().map(lower_remove_item).collect(),
+                nodes: NodeNames::default(),
             })
         }
         Clause::Set(items, violation_mode) => {
@@ -781,6 +982,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
                 input: Box::new(input),
                 items: lower_set_items(items)?,
                 violation_mode: lower_violation_mode(violation_mode),
+                nodes: NodeNames::default(),
             })
         }
         Clause::Remove(items) => {
@@ -788,6 +990,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
             Ok(LogicalOp::RemoveOp {
                 input: Box::new(input),
                 items: items.iter().map(lower_remove_item).collect(),
+                nodes: NodeNames::default(),
             })
         }
         Clause::Foreach(fc) => {
@@ -797,6 +1000,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
                 input: Box::new(input),
                 variable: fc.variable.clone(),
                 list: super::lower_expr(&fc.list)?,
+                elements: Elements::VALUES,
                 body: Box::new(body),
             })
         }
@@ -824,6 +1028,9 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
                             .map(|item| YieldColumn {
                                 column: item.name.clone(),
                                 variable: item.binding().to_string(),
+                                asked: false,
+                                changed: false,
+                                told: false,
                             })
                             .collect(),
                     ),
@@ -1067,6 +1274,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
                 edge_direction: lower_edge_from_source(dd.edge_direction),
                 edge_variable: dd.edge_variable.clone(),
                 transfer: dd.transfer.as_ref().map(lower_transfer_spec).transpose()?,
+                nodes: NodeNames::default(),
             })
         }
     }
@@ -1379,20 +1587,24 @@ pub fn optimize_index_selection(
             on_match,
             on_create,
             multi,
+            nodes,
         } => LogicalOp::Merge {
             pattern: Box::new(optimize_index_selection(*pattern, registry)),
             on_match,
             on_create,
             multi,
+            nodes,
         },
         LogicalOp::Upsert {
             pattern,
             on_match,
             on_create,
+            nodes,
         } => LogicalOp::Upsert {
             pattern: Box::new(optimize_index_selection(*pattern, registry)),
             on_match,
             on_create,
+            nodes,
         },
         // Every other operator: the rewrite applies to each of its inputs,
         // writes included, so a MATCH feeding a SET, REMOVE or DELETE finds
@@ -1844,25 +2056,12 @@ fn try_index_rewrite(
 }
 
 /// True if `expr` references `var` (as `Variable(var)`, `Variable("var.prop")`,
-/// or a property access on `var`). Rejects self-referential equality
+/// or a property access on `var`), in a subquery it holds as well. Rejects self-referential equality
 /// (`a.x = a.y`) from index point-lookup rewriting while allowing literals,
 /// parameters, and correlated outer references.
 pub(crate) fn expr_references_var(expr: &crate::plan::expr::Expr, var: &str) -> bool {
-    use crate::plan::expr::Expr as PExpr;
-    match expr {
-        PExpr::Variable(name) => {
-            name == var || name.strip_prefix(var).is_some_and(|s| s.starts_with('.'))
-        }
-        PExpr::Property { base, .. } => expr_references_var(base, var),
-        PExpr::Unary { operand, .. } => expr_references_var(operand, var),
-        PExpr::Binary { left, right, .. } => {
-            expr_references_var(left, var) || expr_references_var(right, var)
-        }
-        PExpr::Call { args, .. } | PExpr::List(args) => {
-            args.iter().any(|e| expr_references_var(e, var))
-        }
-        _ => false,
-    }
+    let read = names_read(expr);
+    read.iter().any(|name| reads_variable(name, var))
 }
 
 /// Extract a property name from an expression that references `variable.property`.
@@ -2074,6 +2273,7 @@ pub fn apply_node_count_from_counter(op: LogicalOp, eligible: &dyn Fn(&str) -> b
         input,
         group_by,
         aggregates,
+        ..
     } = &op
     else {
         return op;
@@ -2925,10 +3125,12 @@ fn optimize_edge_vector_search(op: LogicalOp) -> LogicalOp {
             input,
             group_by,
             aggregates,
+            kinds,
         } => LogicalOp::Aggregate {
             input: Box::new(optimize_edge_vector_search(*input)),
             group_by,
             aggregates,
+            kinds,
         },
         LogicalOp::Sort { input, items } => LogicalOp::Sort {
             input: Box::new(optimize_edge_vector_search(*input)),
@@ -3064,10 +3266,12 @@ fn descend_optimize_top_k(op: LogicalOp) -> LogicalOp {
             input,
             group_by,
             aggregates,
+            kinds,
         } => LogicalOp::Aggregate {
             input: Box::new(optimize_vector_top_k(*input)),
             group_by,
             aggregates,
+            kinds,
         },
         LogicalOp::Sort { input, items } => LogicalOp::Sort {
             input: Box::new(optimize_vector_top_k(*input)),
@@ -3085,11 +3289,15 @@ fn descend_optimize_top_k(op: LogicalOp) -> LogicalOp {
             input,
             expr,
             variable,
+            elements,
+            unread_above,
             asked_revisions,
         } => LogicalOp::Unwind {
             input: Box::new(optimize_vector_top_k(*input)),
             expr,
             variable,
+            elements,
+            unread_above,
             asked_revisions,
         },
         LogicalOp::ProcedureCall {
@@ -3298,10 +3506,22 @@ fn top_k_by_alias(
     // from vectors its rows no longer have.
     let ranked = items
         .iter()
-        .position(|it| it.alias.as_deref() == Some(alias) && it.group_key.is_none())
+        .position(|it| it.alias.as_deref() == Some(alias) && it.slot.is_none())
         .and_then(|idx| Some((idx, match_vector_distance_call(&items[idx].expr)?)))
-        .filter(|(_, (_, _, function))| is_valid_direction(function, ascending));
-    let Some((idx, (vector_expr, query_vector, function))) = ranked else {
+        .filter(|(_, (_, _, function))| is_valid_direction(function, ascending))
+        .and_then(|(idx, call)| {
+            // VectorTopK adds the distance to the rows the items then read, in
+            // a column apart from what these bind. A `*` passes it on, which
+            // only the alias itself may be.
+            let mut columns = GroupColumns(collect_op_variables(&proj_input));
+            items.iter().for_each(|item| columns.keep_read(&item.expr));
+            let column = columns.give(alias);
+            let star = items
+                .iter()
+                .any(|item| matches!(item.expr, crate::plan::expr::Expr::Star));
+            (column == alias || !star).then_some((idx, call, column))
+        });
+    let Some((idx, (vector_expr, query_vector, function), column)) = ranked else {
         return Err(Box::new(LogicalOp::Project {
             input: proj_input,
             items,
@@ -3310,16 +3530,7 @@ fn top_k_by_alias(
         }));
     };
 
-    // Remove the vector_distance item from the Project items; VectorTopK
-    // writes the alias directly into result rows. The other items stay in a
-    // replacement Project, with the alias as a passthrough so downstream
-    // operators see it.
-    items.remove(idx);
-    items.push(ProjectItem {
-        expr: crate::plan::expr::Expr::Variable(alias.to_string()),
-        alias: Some(alias.to_string()),
-        group_key: None,
-    });
+    items[idx].slot = Some(column.clone());
     Ok(LogicalOp::Project {
         input: Box::new(LogicalOp::VectorTopK {
             input: proj_input,
@@ -3327,7 +3538,7 @@ fn top_k_by_alias(
             query_vector,
             function,
             k,
-            distance_alias: Some(alias.to_string()),
+            distance_alias: Some(column),
             hnsw_index: None,
             predicate: None,
         }),
@@ -3391,8 +3602,22 @@ fn project_preserves_vector_expr(
     false
 }
 
-/// Match `vector_distance(<vector_expr>, <query_vector>)` function call whose
-/// query is the same for every row: a top k evaluates it once.
+/// Whether `expr` has one value for every row: it reads no variable, runs no
+/// subquery and calls no function, any of which may answer each row anew.
+fn is_one_for_every_row(expr: &crate::plan::expr::Expr) -> bool {
+    use crate::plan::expr::{Expr as PExpr, ExprChildRef};
+    if matches!(expr, PExpr::Variable(_) | PExpr::Star | PExpr::Call { .. }) {
+        return false;
+    }
+    let each = expr.try_for_each_child(&mut |child| match child {
+        ExprChildRef::Expr(child) if is_one_for_every_row(child) => Ok(()),
+        ExprChildRef::Expr(_) | ExprChildRef::Plan(_) => Err(()),
+    });
+    each.is_ok()
+}
+
+/// Match `vector_distance(<vector_expr>, <query_vector>)` function call, its
+/// query one for every row: a ranking compares all of them to one vector.
 /// Returns `(vector_expr, query_vector, function_name)` if matched.
 fn match_vector_distance_call(
     expr: &crate::plan::expr::Expr,
@@ -3403,7 +3628,7 @@ fn match_vector_distance_call(
             "vector_distance" | "vector_similarity" | "vector_dot" | "vector_manhattan"
         )
         && let [vector, query] = args.as_slice()
-        && is_same_for_every_row(query)
+        && is_one_for_every_row(query)
     {
         return Some((vector.clone(), query.clone(), name.clone()));
     }
@@ -3411,7 +3636,7 @@ fn match_vector_distance_call(
 }
 
 /// Match a `maxsim_score(doc_expr, query_expr)` call shape used by the
-/// MaxSimTopK rewrite, its query the same for every row. Returns
+/// MaxSimTopK rewrite, its query one for every row. Returns
 /// `(doc_expr, query_expr)` when the call matches; otherwise `None`.
 fn match_maxsim_score_call(
     expr: &crate::plan::expr::Expr,
@@ -3419,31 +3644,11 @@ fn match_maxsim_score_call(
     if let crate::plan::expr::Expr::Call { name, args, .. } = expr
         && name == "maxsim_score"
         && let [doc, query] = args.as_slice()
-        && is_same_for_every_row(query)
+        && is_one_for_every_row(query)
     {
         return Some((doc.clone(), query.clone()));
     }
     None
-}
-
-/// Whether `expr` is made of literals and parameters alone. A call may answer
-/// each row anew (`rand()`), so none is taken for the same.
-fn is_same_for_every_row(expr: &crate::plan::expr::Expr) -> bool {
-    use crate::plan::expr::Expr as PExpr;
-    match expr {
-        PExpr::Literal(_) | PExpr::Parameter(_) => true,
-        PExpr::List(items) => items.iter().all(is_same_for_every_row),
-        PExpr::Map(fields) => fields.iter().all(|(_, v)| is_same_for_every_row(v)),
-        PExpr::Property { base, .. } => is_same_for_every_row(base),
-        PExpr::Unary { operand, .. } => is_same_for_every_row(operand),
-        PExpr::Binary {
-            left: a, right: b, ..
-        }
-        | PExpr::Subscript { base: a, index: b } => {
-            is_same_for_every_row(a) && is_same_for_every_row(b)
-        }
-        _ => false,
-    }
 }
 
 /// Validate that the ORDER BY direction matches the metric semantics.
@@ -3497,7 +3702,19 @@ fn build_match_op(
 ) -> Result<LogicalOp, PlanError> {
     let mut conditions = mc.where_clause.as_ref().map_or_else(Vec::new, flatten_and);
     let follows = current.is_some();
-    for pattern in &mc.patterns {
+    let known = [
+        around,
+        &current.as_ref().map_or_else(Vec::new, collect_op_variables),
+    ]
+    .concat();
+    let (patterns, routes) = defer_subqueries(&mc.patterns, &known, &mut conditions);
+    let clause_binds = collect_pattern_variables(&patterns);
+    for (place, pattern) in patterns.iter().enumerate() {
+        let route_of = |step: usize| {
+            let mut own = routes.iter().filter(|route| route.pattern == place);
+            own.find(|route| route.step == step)
+                .map(|route| route.name.clone())
+        };
         let here = current.as_ref().map_or_else(Vec::new, collect_op_variables);
         if walks_on_from(pattern, &here) {
             let names_bound = |element: &PatternElement| {
@@ -3510,20 +3727,29 @@ fn build_match_op(
                     continue;
                 }
             } else if let Some(at) = bound_start(pattern, &here, &conditions) {
-                current = Some(build_pattern_chain(pattern, at, current)?);
+                current = Some(build_pattern_chain(pattern, at, current, &route_of)?);
                 continue;
             }
         }
         let bound = [around, &here].concat();
         let start = bound_start(pattern, &bound, &conditions).unwrap_or(0);
-        let mut found = build_pattern_scan(pattern, start)?;
+        let mut found = build_pattern_scan(pattern, start, &route_of)?;
         // What a condition asks of this pattern alone is asked before its
         // rows join the others.
         if follows {
             let named = collect_pattern_variables(std::slice::from_ref(pattern));
             let (own, others) = conditions.into_iter().partition::<Vec<_>, _>(|condition| {
                 let read = collect_expr_variables(condition);
-                !read.is_empty() && read.iter().all(|v| named.contains(v))
+                // A subquery may read what another pattern of the clause binds,
+                // beside which it can only be asked once both are found.
+                let elsewhere = |name: &str| {
+                    clause_binds.iter().any(|v| v == name)
+                        && !named.iter().any(|v| v == name)
+                        && !here.iter().any(|v| v == name)
+                };
+                !read.is_empty()
+                    && read.iter().all(|v| named.contains(v))
+                    && subquery_reads(condition, elsewhere).is_none()
             });
             conditions = others;
             if !own.is_empty() {
@@ -3532,7 +3758,7 @@ fn build_match_op(
         }
         current = Some(beside(current, found));
     }
-    let plan = current.filter(|_| !mc.patterns.is_empty());
+    let plan = current.filter(|_| !patterns.is_empty());
     let plan = plan.ok_or(PlanError::EmptyPattern)?;
     // Decomposed into a VectorFilter, TextFilter, Filter pipeline.
     if conditions.is_empty() {
@@ -3620,15 +3846,19 @@ fn build_shortest_path(
 }
 
 /// Build the plan that finds `pattern` by itself, walked from its element
-/// `at`, a node.
-fn build_pattern_scan(pattern: &Pattern, at: usize) -> Result<LogicalOp, PlanError> {
+/// `at`, a node. `route_of` is as [`build_pattern_chain`] has it.
+fn build_pattern_scan(
+    pattern: &Pattern,
+    at: usize,
+    route_of: &dyn Fn(usize) -> Option<String>,
+) -> Result<LogicalOp, PlanError> {
     if pattern.elements.is_empty() {
         return Err(PlanError::EmptyPattern);
     }
     if pattern.shortest_path {
         return build_shortest_path(pattern, None, &[]);
     }
-    build_pattern_chain(pattern, at, None)
+    build_pattern_chain(pattern, at, None, route_of)
 }
 
 /// Whether `np` says no more of a node than its name.
@@ -3641,10 +3871,14 @@ fn is_bare(np: &NodePattern) -> bool {
 ///
 /// The rows of `base` bind the node already. One the pattern says more of is
 /// read again and joined to them by its name.
+///
+/// `route_of` names the path of the relationship at a place of the pattern,
+/// when a condition asks of it.
 fn build_pattern_chain(
     pattern: &Pattern,
     at: usize,
     base: Option<LogicalOp>,
+    route_of: &dyn Fn(usize) -> Option<String>,
 ) -> Result<LogicalOp, PlanError> {
     let (before, rest) = pattern.elements.split_at(at);
     let Some((PatternElement::Node(start), after)) = rest.split_first() else {
@@ -3683,27 +3917,28 @@ fn build_pattern_chain(
     let mut steps = steps.into_iter().zip(repeat_guards(&written));
 
     let mut source = start.variable.as_ref();
-    for (((_, rel), target), guard) in steps.by_ref().take(forward) {
+    for (((place, rel), target), guard) in steps.by_ref().take(forward) {
         let step = (rel, lower_direction(rel.direction), guard);
-        current = build_step(current, source, step, target)?;
+        current = build_step(current, source, step, target, route_of(place))?;
         source = target.variable.as_ref();
     }
     source = start.variable.as_ref();
-    for (((_, rel), target), guard) in steps {
+    for (((place, rel), target), guard) in steps {
         let backward = match rel.direction {
             Direction::Outgoing => Direction::Incoming,
             Direction::Incoming => Direction::Outgoing,
             Direction::Both => Direction::Both,
         };
         let step = (rel, lower_direction(backward), guard);
-        current = build_step(current, source, step, target)?;
+        current = build_step(current, source, step, target, route_of(place))?;
         source = target.variable.as_ref();
     }
 
     // Named path on a single-relationship pattern (`p = (a)-[:R*]->(b)` or a
     // one-hop `p = (a)-[:R]->(b)`): bind the route on the lone Traverse so the
     // executor reconstructs it. Multi-relationship linear named paths are not
-    // yet projected (the path would have to span multiple Traverse ops).
+    // yet projected (the path would have to span multiple Traverse ops). A
+    // route the planner asks something of is named so already.
     if let Some(pv) = &pattern.path_variable
         && pattern.elements.len() == 3
         && let LogicalOp::Traverse { path_variable, .. } = &mut current
@@ -3714,12 +3949,13 @@ fn build_pattern_chain(
 }
 
 /// One step of a walk: from the node `source` names across `rel`, in the
-/// direction given, to `target`.
+/// direction given, to `target`; its path is bound to `route`.
 fn build_step(
     input: LogicalOp,
     source: Option<&String>,
     (rel, direction, repeat_guard): (&RelationshipPattern, crate::plan::Direction, RepeatGuard),
     target: &NodePattern,
+    route: Option<String>,
 ) -> Result<LogicalOp, PlanError> {
     Ok(LogicalOp::Traverse {
         input: Box::new(input),
@@ -3733,25 +3969,67 @@ fn build_step(
         target_filters: lower_property_filters(&target.properties)?,
         edge_filters: lower_property_filters(&rel.properties)?,
         temporal_filter: None,
-        path_variable: None,
+        path_variable: route,
         repeat_guard,
     })
 }
 
-/// Add what `item` gives to the keys of a grouping, and return the column
-/// that projects it from the grouping's rows.
-fn group_by_item(
-    item: &ReturnItem,
-    group_by: &mut Vec<crate::plan::expr::Expr>,
-) -> Result<ProjectItem, PlanError> {
-    let expr = super::lower_expr(&item.expr)?;
-    let group_key = is_computed_key(&expr).then_some(group_by.len());
-    group_by.push(expr.clone());
-    Ok(ProjectItem {
-        expr,
-        alias: item.alias.clone(),
-        group_key,
-    })
+/// The columns of the rows an aggregation makes, each given to one key or
+/// aggregate. Only the projection above reads them.
+#[derive(Default)]
+struct GroupColumns(Vec<String>);
+
+impl GroupColumns {
+    /// Takes the columns `key` keeps, when it is one that names them.
+    fn keep(&mut self, key: &crate::plan::expr::Expr) {
+        use crate::plan::expr::Expr as PExpr;
+        match key {
+            PExpr::Variable(name) => self.0.push(name.clone()),
+            PExpr::Property { base, key } => {
+                if let PExpr::Variable(name) = base.as_ref() {
+                    self.0.push(format!("{name}.{key}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Takes the names `expr` reads of its row.
+    fn keep_read(&mut self, expr: &crate::plan::expr::Expr) {
+        use crate::plan::expr::{Expr as PExpr, ExprChildRef};
+        if let PExpr::Variable(name) = expr {
+            self.0.push(name.clone());
+        }
+        let walked = expr.try_for_each_child(&mut |child| {
+            if let ExprChildRef::Expr(child) = child {
+                self.keep_read(child);
+            }
+            Ok::<_, core::convert::Infallible>(())
+        });
+        match walked {
+            Ok(()) => {}
+        }
+    }
+
+    /// A column for what is `wanted` as one: that name, or, where another
+    /// column has it, the first free one with underscores before it. An entity's columns
+    /// are under its name, so a name below or above another is not free.
+    fn give(&mut self, wanted: &str) -> String {
+        let within = |name: &str, of: &str| {
+            name.strip_prefix(of)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        };
+        let mut name = wanted.to_owned();
+        while self
+            .0
+            .iter()
+            .any(|taken| within(taken, &name) || within(&name, taken))
+        {
+            crate::plan::names::set_apart(&mut name);
+        }
+        self.0.push(name.clone());
+        name
+    }
 }
 
 /// The aggregate a call of `function`, written `name`, computes into `column`.
@@ -3760,7 +4038,7 @@ fn aggregate_item(
     name: &str,
     args: &[Expr],
     distinct: bool,
-    column: &str,
+    column: String,
 ) -> Result<AggregateItem, PlanError> {
     let (arg, percentile) = match (function, args) {
         (AggregateFn::Count, [rows @ Expr::Star]) => (rows, None),
@@ -3783,7 +4061,7 @@ fn aggregate_item(
         function: name.to_owned(),
         arg,
         distinct,
-        alias: Some(column.to_owned()),
+        alias: Some(column),
         percentile_expr,
     })
 }
@@ -3819,71 +4097,94 @@ fn percentile_argument(
     }
 }
 
-/// Build a RETURN clause into Project (or Aggregate + Project).
-fn build_return_op(input: LogicalOp, rc: &ReturnClause) -> Result<LogicalOp, PlanError> {
-    // Check if any return items contain aggregation functions
-    let has_aggregates = rc.items.iter().any(|item| is_aggregate_expr(&item.expr));
-
-    if has_aggregates {
-        // Split items into group-by keys and aggregates
-        let mut group_by = Vec::new();
-        let mut aggregates = Vec::new();
-        let mut project_items = Vec::new();
-
-        for item in &rc.items {
-            if let Expr::FunctionCall {
-                name,
-                args,
-                distinct,
-            } = &item.expr
-                && let Some(function) = AggregateFn::resolve(name)
-            {
-                // Use alias or function name as the column key
-                let agg_col = item.alias.clone().unwrap_or_else(|| name.clone());
-                aggregates.push(aggregate_item(function, name, args, *distinct, &agg_col)?);
-                // Project references the pre-computed aggregate column
-                project_items.push(ProjectItem {
-                    expr: crate::plan::expr::Expr::Variable(agg_col),
-                    alias: item.alias.clone(),
-                    group_key: None,
-                });
-            } else {
-                project_items.push(group_by_item(item, &mut group_by)?);
-            }
-        }
-
-        let agg_op = LogicalOp::Aggregate {
-            input: Box::new(input),
-            group_by,
-            aggregates,
-        };
-
-        Ok(LogicalOp::Project {
-            input: Box::new(agg_op),
-            items: project_items,
-            distinct: rc.distinct,
-            asked_revisions: None,
-        })
-    } else {
-        let items: Vec<ProjectItem> = rc
-            .items
+/// Build the items of a RETURN or a WITH into Project, over an Aggregate when
+/// one of them aggregates.
+fn build_projection(
+    input: LogicalOp,
+    items: &[ReturnItem],
+    distinct: bool,
+) -> Result<LogicalOp, PlanError> {
+    if !items.iter().any(|item| is_aggregate_expr(&item.expr)) {
+        let items = items
             .iter()
-            .map(|i| {
+            .map(|item| {
                 Ok(ProjectItem {
-                    expr: super::lower_expr(&i.expr)?,
-                    alias: i.alias.clone(),
-                    group_key: None,
+                    expr: super::lower_expr(&item.expr)?,
+                    alias: item.alias.clone(),
+                    kinds: None,
+                    slot: None,
                 })
             })
             .collect::<Result<Vec<_>, PlanError>>()?;
-
-        Ok(LogicalOp::Project {
+        return Ok(LogicalOp::Project {
             input: Box::new(input),
             items,
-            distinct: rc.distinct,
+            distinct,
             asked_revisions: None,
-        })
+        });
     }
+
+    // Every item that does not aggregate is a key. Those that keep their
+    // columns come first: the others are named apart from them.
+    let mut columns = GroupColumns::default();
+    let mut group_by = Vec::new();
+    for item in items.iter().filter(|item| !is_aggregate_expr(&item.expr)) {
+        let expr = super::lower_expr(&item.expr)?;
+        columns.keep(&expr);
+        group_by.push(GroupKey { expr, column: None });
+    }
+    let mut keys = group_by.iter_mut();
+    let mut aggregates = Vec::new();
+    let mut projected = Vec::with_capacity(items.len());
+    for item in items {
+        if let Expr::FunctionCall {
+            name,
+            args,
+            distinct,
+        } = &item.expr
+            && let Some(function) = AggregateFn::resolve(name)
+        {
+            let named = item.alias.as_ref().unwrap_or(name);
+            let column = columns.give(named);
+            projected.push(ProjectItem {
+                expr: crate::plan::expr::Expr::Variable(column.clone()),
+                alias: match column == *named {
+                    true => item.alias.clone(),
+                    false => Some(named.clone()),
+                },
+                kinds: None,
+                slot: None,
+            });
+            aggregates.push(aggregate_item(function, name, args, *distinct, column)?);
+        } else if let Some(key) = keys.next() {
+            if !key.expr.names_a_column() && key.expr != crate::plan::expr::Expr::Star {
+                key.column = Some(columns.give(item.alias.as_deref().unwrap_or("key")));
+            }
+            projected.push(ProjectItem {
+                expr: key.expr.clone(),
+                alias: item.alias.clone(),
+                kinds: None,
+                slot: key.column.clone(),
+            });
+        }
+    }
+
+    Ok(LogicalOp::Project {
+        input: Box::new(LogicalOp::Aggregate {
+            input: Box::new(input),
+            group_by,
+            aggregates,
+            kinds: Vec::new(),
+        }),
+        items: projected,
+        distinct,
+        asked_revisions: None,
+    })
+}
+
+/// Build a RETURN clause.
+fn build_return_op(input: LogicalOp, rc: &ReturnClause) -> Result<LogicalOp, PlanError> {
+    build_projection(input, &rc.items, rc.distinct)
 }
 
 /// Order the rows of `input` by `items`.
@@ -3911,6 +4212,11 @@ fn build_order_by(
             items,
         });
     };
+    let projected = reading_as_projected(&columns);
+    let items = items
+        .into_iter()
+        .map(|key| replaced_in(key, &projected))
+        .collect::<Result<Vec<_>, PlanError>>()?;
     let outputs = ProjectionOutputs::of(&columns);
     let dropped = items.iter().find_map(|item| {
         // Only a row-preserving projection can add a private sort column.
@@ -3940,22 +4246,17 @@ fn build_order_by(
             } else {
                 "an aggregation"
             },
-            variable,
+            variable: crate::plan::names::as_written(&variable).into_owned(),
         });
     }
     // A projection has a handful of columns: a slice is the lookup.
-    let aliases: Vec<(&str, &crate::plan::expr::Expr)> = columns
+    let aliases = columns
         .iter()
-        .filter_map(|c| c.alias.as_deref().map(|a| (a, &c.expr)))
-        .collect();
+        .filter_map(|c| c.alias.as_deref().map(|a| (a, Cow::Borrowed(&c.expr))));
+    let replaced = reading_below(aliases, repeatable);
     let items = items
         .into_iter()
-        .map(|item| {
-            Ok(crate::plan::SortItem {
-                expr: substitute_aliases(item.expr, &aliases, &mut Vec::new())?,
-                ascending: item.ascending,
-            })
-        })
+        .map(|key| replaced_in(key, &replaced))
         .collect::<Result<Vec<_>, PlanError>>()?;
     Ok(LogicalOp::Project {
         input: Box::new(LogicalOp::Sort {
@@ -3966,6 +4267,358 @@ fn build_order_by(
         distinct,
         asked_revisions,
     })
+}
+
+/// The column a projection makes of `expr`, named `alias` where it is, as the
+/// statement writes it.
+pub(crate) fn output_name(expr: &crate::plan::expr::Expr, alias: Option<&str>) -> String {
+    use crate::executor::runner::DisplayName;
+    use crate::plan::names;
+    match alias {
+        Some(alias) => names::as_written(alias).into_owned(),
+        None if names::holds_dotted(expr) => {
+            let mut written = expr.clone();
+            names::for_each_in_expr(&mut written, &mut names::spell);
+            DisplayName(&written).to_string()
+        }
+        None => DisplayName(expr).to_string(),
+    }
+}
+
+/// `root` with the columns of its rows named as the statement writes them, and
+/// the items of a projection to put over it where that takes one more. As it
+/// was, with none, when no name is of a variable written with a dot.
+///
+/// That projection goes over the plan once everything else is in it: what is
+/// computed and in which order is settled below, and it moves the values.
+fn name_answer(root: LogicalOp) -> Result<(LogicalOp, Vec<ProjectItem>), PlanError> {
+    Ok(match root {
+        LogicalOp::Limit { input, count } => {
+            let (input, over) = name_answer(*input)?;
+            let input = Box::new(input);
+            (LogicalOp::Limit { input, count }, over)
+        }
+        LogicalOp::Skip { input, count } => {
+            let (input, over) = name_answer(*input)?;
+            let input = Box::new(input);
+            (LogicalOp::Skip { input, count }, over)
+        }
+        LogicalOp::Project {
+            input,
+            items,
+            distinct,
+            asked_revisions,
+        } => {
+            let apart = gives_apart(&items, &input);
+            // A `*` passes on what a row has, to be named after.
+            let over = match apart && passes_all(&items) {
+                true => given_by(&items, &input),
+                false => Vec::new(),
+            };
+            let items = match apart && over.is_empty() {
+                true => as_written(items),
+                false => items,
+            };
+            let project = LogicalOp::Project {
+                input,
+                items,
+                distinct,
+                asked_revisions,
+            };
+            (project, over)
+        }
+        LogicalOp::Sort { input, items: keys } => match *input {
+            LogicalOp::Project {
+                input,
+                items,
+                distinct,
+                // Nobody asks before the plan is whole.
+                asked_revisions: _,
+            } => name_ordered(input, items, distinct, keys)?,
+            other => name_bound(LogicalOp::Sort {
+                input: Box::new(other),
+                items: keys,
+            }),
+        },
+        other => name_bound(other),
+    })
+}
+
+/// [`name_answer`] of the projection of `below` to `items` in the order of
+/// `keys`.
+///
+/// A key tells the property `r.n` from the column written `r.n`, and a row
+/// named as written does not. So the rows are put in order before they are
+/// named: below the projection, or, where only it has the value of a key,
+/// takes equal rows once or passes on all there is, between it and another
+/// that names what it gives.
+fn name_ordered(
+    below: Box<LogicalOp>,
+    items: Vec<ProjectItem>,
+    distinct: bool,
+    keys: Vec<crate::plan::SortItem>,
+) -> Result<(LogicalOp, Vec<ProjectItem>), PlanError> {
+    let apart = gives_apart(&items, &below);
+    if apart
+        && !distinct
+        && !passes_all(&items)
+        && let Some(keys) = keys_below(&keys, &items)
+    {
+        let project = LogicalOp::Project {
+            input: Box::new(LogicalOp::Sort {
+                input: below,
+                items: keys,
+            }),
+            items: as_written(items),
+            distinct,
+            asked_revisions: None,
+        };
+        return Ok((project, Vec::new()));
+    }
+    let over = match apart {
+        true => given_by(&items, &below),
+        false => Vec::new(),
+    };
+    let sort = LogicalOp::Sort {
+        input: Box::new(LogicalOp::Project {
+            input: below,
+            items,
+            distinct,
+            asked_revisions: None,
+        }),
+        items: keys,
+    };
+    Ok((sort, over))
+}
+
+/// [`name_answer`] of `root`, which answers with the variables it binds.
+fn name_bound(root: LogicalOp) -> (LogicalOp, Vec<ProjectItem>) {
+    let items = answered_variables(&root);
+    let items = variable_items(items);
+    match items.iter().any(is_named_apart) {
+        true => (root, as_written(items)),
+        false => (root, Vec::new()),
+    }
+}
+
+/// What a `*` over the rows of `op` passes on: the variables the statement
+/// names, not the elements its patterns give no name.
+fn items_of_all(op: &LogicalOp) -> Vec<ProjectItem> {
+    let mut names = answered_variables(op);
+    names.retain(|name| !name.is_empty() && !name.starts_with(UNNAMED_MARK));
+    variable_items(names)
+}
+
+/// An item for each of `names`, variables rows may bind, passing it on where
+/// one does.
+fn variable_items(mut names: Vec<String>) -> Vec<ProjectItem> {
+    names.sort_unstable();
+    names.dedup();
+    let item = |name: String| ProjectItem {
+        slot: Some(name.clone()),
+        expr: crate::plan::expr::Expr::Variable(name),
+        alias: None,
+        kinds: None,
+    };
+    names.into_iter().map(item).collect()
+}
+
+/// Whether `item` makes a column the statement writes otherwise than the plan.
+fn is_named_apart(item: &ProjectItem) -> bool {
+    use crate::plan::expr::Expr as PExpr;
+    match (&item.alias, &item.expr) {
+        (Some(alias), _) => crate::plan::names::is_dotted(alias),
+        (None, PExpr::Star | PExpr::Call { .. }) => false,
+        (None, expr) => crate::plan::names::holds_dotted(expr),
+    }
+}
+
+/// Names the column of `item` as the statement writes it.
+fn name_as_written(item: &mut ProjectItem) {
+    if is_named_apart(item) {
+        item.alias = Some(output_name(&item.expr, item.alias.as_deref()));
+    }
+}
+
+/// The variable or alias written with a dot that `item` gives.
+fn dotted_name(item: &ProjectItem) -> Option<&str> {
+    let name = match (&item.alias, &item.expr) {
+        (Some(name), _) | (None, crate::plan::expr::Expr::Variable(name)) => name,
+        _ => return None,
+    };
+    crate::plan::names::is_dotted(name).then_some(name)
+}
+
+/// Where `item` stands among those of an answer: a name the statement gives
+/// wins over a property passed on under the same, so it comes after it. The
+/// property is of a shorter name.
+fn rank_in_answer(item: &ProjectItem) -> usize {
+    dotted_name(item).map_or(0, str::len)
+}
+
+/// Whether the projection of `below` to `items` makes a column the statement
+/// writes otherwise than the plan.
+fn gives_apart(items: &[ProjectItem], below: &LogicalOp) -> bool {
+    items.iter().any(is_named_apart)
+        || (passes_all(items) && items_of_all(below).iter().any(is_named_apart))
+}
+
+/// Whether one of `items` is a `*`.
+fn passes_all(items: &[ProjectItem]) -> bool {
+    items
+        .iter()
+        .any(|item| item.expr == crate::plan::expr::Expr::Star)
+}
+
+/// `items` with their columns named as the statement writes them, in the order
+/// an answer has them.
+fn as_written(mut items: Vec<ProjectItem>) -> Vec<ProjectItem> {
+    items.sort_by_key(rank_in_answer);
+    items.iter_mut().for_each(name_as_written);
+    items
+}
+
+/// The items passing on, as an answer has them, what a projection of `below`
+/// to `items` gives: for a `*` one for each variable there is.
+fn given_by(items: &[ProjectItem], below: &LogicalOp) -> Vec<ProjectItem> {
+    let mut answer = Vec::with_capacity(items.len());
+    for item in items {
+        match item.expr {
+            crate::plan::expr::Expr::Star => answer.extend(items_of_all(below)),
+            _ => answer.push(item.clone()),
+        }
+    }
+    answer.sort_by_key(rank_in_answer);
+    answer.into_iter().map(given_on).collect()
+}
+
+/// The item giving the column a projection made of `item` on, named as the
+/// statement writes it.
+fn given_on(item: ProjectItem) -> ProjectItem {
+    use crate::plan::expr::Expr as PExpr;
+    let alias = is_named_apart(&item).then(|| output_name(&item.expr, item.alias.as_deref()));
+    let slot = match (&item.alias, &item.expr) {
+        (None, PExpr::Variable(name)) if item.slot.is_some() => Some(name.clone()),
+        _ => None,
+    };
+    let expr = match (item.alias, item.expr) {
+        (Some(column), _) => PExpr::Variable(column),
+        (None, expr) if expr.names_a_column() => expr,
+        // It is there already, and not computed again.
+        (None, expr) => PExpr::Variable(crate::executor::runner::DisplayName(&expr).to_string()),
+    };
+    ProjectItem {
+        expr,
+        alias,
+        kinds: None,
+        slot,
+    }
+}
+
+/// `keys` over the rows a projection of `columns` is made of, or `None` when
+/// one has a value only the projection gives: one computed there, and not
+/// again for the order, or a column a subquery reads.
+fn keys_below(
+    keys: &[crate::plan::SortItem],
+    columns: &[ProjectItem],
+) -> Option<Vec<crate::plan::SortItem>> {
+    use crate::plan::expr::Expr as PExpr;
+    let aliases = columns.iter().filter_map(|column| {
+        let value = match &column.slot {
+            Some(slot) => Cow::Owned(PExpr::Variable(slot.clone())),
+            None => Cow::Borrowed(&column.expr),
+        };
+        column.alias.as_deref().map(|alias| (alias, value))
+    });
+    let replaced = reading_below(aliases, |value| {
+        value.names_a_column() || matches!(value, PExpr::Literal(_) | PExpr::Parameter(_))
+    });
+    let made_above = |name: &str| {
+        name == "doc_score"
+            || FusionScalar::from_name(name).is_some()
+            || AggregateFn::resolve(name).is_some()
+    };
+    let mut below = Vec::with_capacity(keys.len());
+    for key in keys {
+        let mut key = key.clone();
+        let mut asks = false;
+        key.expr.for_each_subplan_mut(&mut |_| asks = true);
+        if asks {
+            let mut read = false;
+            crate::plan::names::for_each_in_expr(&mut key.expr, &mut |name| {
+                let names = |column: &ProjectItem| column.alias.as_deref() == Some(&**name);
+                read |= columns.iter().any(names);
+            });
+            if read {
+                return None;
+            }
+        }
+        replaced.make_in(&mut key.expr).ok()?;
+        if neutral_expr_contains_call(&key.expr, &made_above) {
+            return None;
+        }
+        below.push(key);
+    }
+    Some(below)
+}
+
+/// Has a key read a property from the column of `columns` that gives it under
+/// its own spelling: `n.age` where that is projected under the quoted name
+/// `n.age`.
+fn reading_as_projected(columns: &[ProjectItem]) -> Substitution<'static> {
+    use crate::plan::expr::Expr as PExpr;
+    let as_spelled = |column: &ProjectItem| {
+        let PExpr::Property { base, key } = &column.expr else {
+            return None;
+        };
+        let PExpr::Variable(variable) = &**base else {
+            return None;
+        };
+        let alias = column.alias.as_ref()?;
+        let written = crate::plan::names::as_written(alias);
+        let property = written.strip_prefix(variable.as_str())?.strip_prefix('.')?;
+        (property == key).then(|| Replacement {
+            read: column.expr.clone(),
+            by: Cow::Owned(PExpr::Variable(alias.clone())),
+            movable: true,
+        })
+    };
+    Substitution {
+        replacements: columns.iter().filter_map(as_spelled).collect(),
+        // Its rows have the columns too.
+        in_collected: true,
+    }
+}
+
+/// Has a key read what the aliases of a projection name, so it evaluates
+/// before the projection. `movable` tells which may be evaluated there.
+fn reading_below<'a>(
+    aliases: impl Iterator<Item = (&'a str, Cow<'a, crate::plan::expr::Expr>)>,
+    movable: impl Fn(&crate::plan::expr::Expr) -> bool,
+) -> Substitution<'a> {
+    let replacements = aliases.map(|(alias, value)| Replacement {
+        read: crate::plan::expr::Expr::Variable(alias.to_owned()),
+        movable: movable(&value),
+        by: value,
+    });
+    Substitution {
+        replacements: replacements.collect(),
+        in_collected: false,
+    }
+}
+
+/// `key` with `replaced`, or the refusal of a column that cannot be evaluated
+/// again.
+fn replaced_in(
+    mut key: crate::plan::SortItem,
+    replaced: &Substitution<'_>,
+) -> Result<crate::plan::SortItem, PlanError> {
+    replaced
+        .make_in(&mut key.expr)
+        .map_err(|column| PlanError::OrderByColumnNotRepeatable {
+            column: crate::plan::names::as_written(&column).into_owned(),
+        })?;
+    Ok(key)
 }
 
 /// What the rows of a projection hold, for resolving an ORDER BY key over
@@ -4035,6 +4688,7 @@ impl<'a> ProjectionOutputs<'a> {
                 list,
                 filter,
                 map,
+                ..
             } => self.first_unresolved(list, bound).or_else(|| {
                 bound.push(var.clone());
                 let found = filter
@@ -4061,6 +4715,7 @@ impl<'a> ProjectionOutputs<'a> {
                 var,
                 list,
                 step,
+                ..
             } => self
                 .first_unresolved(init, bound)
                 .or_else(|| self.first_unresolved(list, bound))
@@ -4096,14 +4751,17 @@ impl<'a> ProjectionOutputs<'a> {
     }
 }
 
-/// `predicate`, a condition on the rows a projection of `items` gives, as the
-/// same condition on the row each is projected from. `None` unless every name
-/// it reads is passed on as it is, or stands for a bare variable, or for a
-/// property of one that the condition reads as a value.
-pub(crate) fn before_projection(
-    predicate: &crate::plan::expr::Expr,
+/// Says `predicate`, a condition on the rows a projection of `items` gives, as
+/// the same condition on the row each is projected from. `None` unless every
+/// name it reads is passed on as it is, or stands for a bare variable, or for a
+/// property of one that the condition reads as a value; and when `paid` cannot
+/// cover the literals of a condition that is copied to be said anew. Planning
+/// passes none: no run pays for a plan.
+pub(crate) fn say_before_projection(
+    predicate: &mut Cow<'_, crate::plan::expr::Expr>,
     items: &[ProjectItem],
-) -> Option<crate::plan::expr::Expr> {
+    paid: Option<&mut coordinode_core::budget::MemoryCharge<'_>>,
+) -> Option<()> {
     use crate::plan::expr::Expr as PExpr;
     // A `*` after a name may take the name back.
     if items.iter().skip(1).any(|item| item.expr == PExpr::Star)
@@ -4142,13 +4800,22 @@ pub(crate) fn before_projection(
             .is_some_and(|(_, expr)| !matches!(expr, PExpr::Variable(same) if same == name))
     };
     if !read.iter().any(is_renamed) {
-        return Some(predicate.clone());
+        return Some(());
     }
     // A condition with variables of its own is left to the filter.
     if binds_locals(predicate) {
         return None;
     }
-    substitute_aliases(predicate.clone(), &given, &mut Vec::new()).ok()
+    if let (Cow::Borrowed(predicate), Some(paid)) = (&*predicate, paid) {
+        paid.grow(predicate.literal_bytes()).ok()?;
+    }
+    let given = given
+        .into_iter()
+        .map(|(alias, expr)| (alias, Cow::Borrowed(expr)));
+    // What is put in is a variable or a property of one.
+    reading_below(given, |_| true)
+        .make_in(predicate.to_mut())
+        .ok()
 }
 
 /// Whether `expr` holds an expression with variables of its own.
@@ -4197,285 +4864,25 @@ pub(crate) fn for_each_child(
     expr: &crate::plan::expr::Expr,
     mut f: impl FnMut(&crate::plan::expr::Expr),
 ) {
-    use crate::plan::expr::{Expr as PExpr, MapProjItem};
-    match expr {
-        PExpr::Property { base, .. } => f(base),
-        PExpr::Binary { left, right, .. } => {
-            f(left);
-            f(right);
-        }
-        PExpr::Unary { operand, .. }
-        | PExpr::IsNull { operand, .. }
-        | PExpr::IsTyped { operand, .. } => f(operand),
-        PExpr::Call { args, .. } | PExpr::List(args) => args.iter().for_each(f),
-        PExpr::Map(entries) => entries.iter().for_each(|(_, e)| f(e)),
-        PExpr::MapProjection { base, items } => {
-            f(base);
-            for item in items {
-                if let MapProjItem::Computed(_, e) = item {
-                    f(e);
-                }
-            }
-        }
-        PExpr::In { item, list } => {
-            f(item);
-            f(list);
-        }
-        PExpr::StringMatch { value, pattern, .. } => {
-            f(value);
-            f(pattern);
-        }
-        PExpr::Case {
-            operand,
-            branches,
-            otherwise,
-        } => {
-            if let Some(op) = operand {
-                f(op);
-            }
-            for (cond, result) in branches {
-                f(cond);
-                f(result);
-            }
-            if let Some(e) = otherwise {
-                f(e);
-            }
-        }
-        PExpr::Subscript { base, index } => {
-            f(base);
-            f(index);
-        }
-        PExpr::Slice { base, start, end } => {
-            f(base);
-            start.iter().chain(end.iter()).for_each(|e| f(e));
-        }
-        PExpr::Literal(_)
-        | PExpr::Parameter(_)
-        | PExpr::Variable(_)
-        | PExpr::Star
-        | PExpr::ListComprehension { .. }
-        | PExpr::ListQuantifier { .. }
-        | PExpr::Reduce { .. }
-        | PExpr::ExistsSubplan(_)
-        | PExpr::CountSubplan(_)
-        | PExpr::CollectSubplan { .. }
-        | PExpr::PatternComprehension { .. } => {}
+    use crate::plan::expr::{Expr as PExpr, ExprChildRef};
+    if matches!(
+        expr,
+        PExpr::ListComprehension { .. }
+            | PExpr::ListQuantifier { .. }
+            | PExpr::Reduce { .. }
+            | PExpr::ExistsSubplan(_)
+            | PExpr::CountSubplan(_)
+            | PExpr::CollectSubplan { .. }
+            | PExpr::PatternComprehension { .. }
+    ) {
+        return;
     }
-}
-
-/// `expr` with each projection alias it reads replaced by the expression
-/// the alias names, so it evaluates before the projection. A variable of a
-/// list expression hides an alias of its name, and is written under another
-/// one where an expression put in may read a variable of its own
-/// ([`bind_local`]); `bound` holds those in scope, the innermost last, each
-/// with the name it is written under. An alias whose expression would not
-/// give the same value when evaluated again is refused.
-fn substitute_aliases(
-    expr: crate::plan::expr::Expr,
-    aliases: &[(&str, &crate::plan::expr::Expr)],
-    bound: &mut Vec<(String, String)>,
-) -> Result<crate::plan::expr::Expr, PlanError> {
-    use crate::plan::expr::{Expr as PExpr, MapProjItem};
-    let sub = |e: Box<PExpr>, bound: &mut Vec<(String, String)>| -> Result<Box<PExpr>, PlanError> {
-        Ok(Box::new(substitute_aliases(*e, aliases, bound)?))
-    };
-    Ok(match expr {
-        PExpr::Variable(name) => {
-            if let Some((_, written)) = bound.iter().rev().find(|(local, _)| *local == name) {
-                return Ok(PExpr::Variable(written.clone()));
-            }
-            match aliases
-                .iter()
-                .find_map(|(alias, named)| (*alias == name).then_some(*named))
-            {
-                Some(named) => {
-                    if !repeatable(named) {
-                        return Err(PlanError::OrderByColumnNotRepeatable { column: name });
-                    }
-                    (*named).clone()
-                }
-                None => PExpr::Variable(name),
-            }
+    let Ok(()) = expr.try_for_each_child(&mut |child| {
+        if let ExprChildRef::Expr(child) = child {
+            f(child);
         }
-        PExpr::Property { base, key } => PExpr::Property {
-            base: sub(base, bound)?,
-            key,
-        },
-        PExpr::Binary { left, op, right } => PExpr::Binary {
-            left: sub(left, bound)?,
-            op,
-            right: sub(right, bound)?,
-        },
-        PExpr::Unary { op, operand } => PExpr::Unary {
-            op,
-            operand: sub(operand, bound)?,
-        },
-        PExpr::Call {
-            name,
-            args,
-            distinct,
-        } => PExpr::Call {
-            name,
-            args: args
-                .into_iter()
-                .map(|a| substitute_aliases(a, aliases, bound))
-                .collect::<Result<_, _>>()?,
-            distinct,
-        },
-        PExpr::List(items) => PExpr::List(
-            items
-                .into_iter()
-                .map(|a| substitute_aliases(a, aliases, bound))
-                .collect::<Result<_, _>>()?,
-        ),
-        PExpr::Map(entries) => PExpr::Map(
-            entries
-                .into_iter()
-                .map(|(k, v)| Ok((k, substitute_aliases(v, aliases, bound)?)))
-                .collect::<Result<_, PlanError>>()?,
-        ),
-        PExpr::MapProjection { base, items } => PExpr::MapProjection {
-            base: sub(base, bound)?,
-            items: items
-                .into_iter()
-                .map(|item| {
-                    Ok(match item {
-                        MapProjItem::Computed(k, v) => {
-                            MapProjItem::Computed(k, substitute_aliases(v, aliases, bound)?)
-                        }
-                        other => other,
-                    })
-                })
-                .collect::<Result<_, PlanError>>()?,
-        },
-        PExpr::In { item, list } => PExpr::In {
-            item: sub(item, bound)?,
-            list: sub(list, bound)?,
-        },
-        PExpr::IsNull { operand, negated } => PExpr::IsNull {
-            operand: sub(operand, bound)?,
-            negated,
-        },
-        PExpr::IsTyped {
-            operand,
-            type_name,
-            negated,
-        } => PExpr::IsTyped {
-            operand: sub(operand, bound)?,
-            type_name,
-            negated,
-        },
-        PExpr::StringMatch { value, op, pattern } => PExpr::StringMatch {
-            value: sub(value, bound)?,
-            op,
-            pattern: sub(pattern, bound)?,
-        },
-        PExpr::Case {
-            operand,
-            branches,
-            otherwise,
-        } => PExpr::Case {
-            operand: operand.map(|o| sub(o, bound)).transpose()?,
-            branches: branches
-                .into_iter()
-                .map(|(c, r)| {
-                    Ok((
-                        substitute_aliases(c, aliases, bound)?,
-                        substitute_aliases(r, aliases, bound)?,
-                    ))
-                })
-                .collect::<Result<_, PlanError>>()?,
-            otherwise: otherwise.map(|o| sub(o, bound)).transpose()?,
-        },
-        PExpr::Subscript { base, index } => PExpr::Subscript {
-            base: sub(base, bound)?,
-            index: sub(index, bound)?,
-        },
-        PExpr::Slice { base, start, end } => PExpr::Slice {
-            base: sub(base, bound)?,
-            start: start.map(|s| sub(s, bound)).transpose()?,
-            end: end.map(|e| sub(e, bound)).transpose()?,
-        },
-        PExpr::ListComprehension {
-            var,
-            list,
-            filter,
-            map,
-        } => {
-            let list = sub(list, bound)?;
-            let var = bind_local(var, aliases, bound);
-            let filter = filter.map(|f| sub(f, bound)).transpose();
-            let map = map.map(|m| sub(m, bound)).transpose();
-            bound.pop();
-            PExpr::ListComprehension {
-                var,
-                list,
-                filter: filter?,
-                map: map?,
-            }
-        }
-        PExpr::ListQuantifier {
-            kind,
-            var,
-            list,
-            predicate,
-        } => {
-            let list = sub(list, bound)?;
-            let var = bind_local(var, aliases, bound);
-            let predicate = sub(predicate, bound);
-            bound.pop();
-            PExpr::ListQuantifier {
-                kind,
-                var,
-                list,
-                predicate: predicate?,
-            }
-        }
-        PExpr::Reduce {
-            acc,
-            init,
-            var,
-            list,
-            step,
-        } => {
-            let init = sub(init, bound)?;
-            let list = sub(list, bound)?;
-            let acc = bind_local(acc, aliases, bound);
-            let var = bind_local(var, aliases, bound);
-            let step = sub(step, bound);
-            bound.truncate(bound.len() - 2);
-            PExpr::Reduce {
-                acc,
-                init,
-                var,
-                list,
-                step: step?,
-            }
-        }
-        other => other,
-    })
-}
-
-/// Bring the variable `name` of a list expression into scope: the name to
-/// write it under. That is its own, unless an expression of `aliases` reads a
-/// variable called that, which it would hide; then it is one no identifier can
-/// spell (a quoted one ends at a backtick), and no other in scope has.
-fn bind_local(
-    name: String,
-    aliases: &[(&str, &crate::plan::expr::Expr)],
-    bound: &mut Vec<(String, String)>,
-) -> String {
-    let mut read = Vec::new();
-    for (_, named) in aliases {
-        crate::executor::runner::collect_expr_vars(named, &mut read);
-    }
-    let written = if read.contains(&name) {
-        format!("``local{}", bound.len())
-    } else {
-        name.clone()
-    };
-    bound.push((name, written.clone()));
-    written
+        Ok::<(), core::convert::Infallible>(())
+    });
 }
 
 /// Whether evaluating `expr` again over the same row gives the value the
@@ -4525,65 +4932,7 @@ pub(crate) fn repeatable(expr: &crate::plan::expr::Expr) -> bool {
 
 /// Build a WITH clause into Project (scope barrier).
 fn build_with_op(input: LogicalOp, wc: &WithClause) -> Result<LogicalOp, PlanError> {
-    let has_aggregates = wc.items.iter().any(|item| is_aggregate_expr(&item.expr));
-
-    let mut result = if has_aggregates {
-        let mut group_by = Vec::new();
-        let mut aggregates = Vec::new();
-        let mut project_items = Vec::new();
-
-        for item in &wc.items {
-            if let Expr::FunctionCall {
-                name,
-                args,
-                distinct,
-            } = &item.expr
-                && let Some(function) = AggregateFn::resolve(name)
-            {
-                let agg_col = item.alias.clone().unwrap_or_else(|| name.clone());
-                aggregates.push(aggregate_item(function, name, args, *distinct, &agg_col)?);
-                project_items.push(ProjectItem {
-                    expr: crate::plan::expr::Expr::Variable(agg_col),
-                    alias: item.alias.clone(),
-                    group_key: None,
-                });
-            } else {
-                project_items.push(group_by_item(item, &mut group_by)?);
-            }
-        }
-
-        let agg_op = LogicalOp::Aggregate {
-            input: Box::new(input),
-            group_by,
-            aggregates,
-        };
-
-        LogicalOp::Project {
-            input: Box::new(agg_op),
-            items: project_items,
-            distinct: wc.distinct,
-            asked_revisions: None,
-        }
-    } else {
-        let items: Vec<ProjectItem> = wc
-            .items
-            .iter()
-            .map(|i| {
-                Ok(ProjectItem {
-                    expr: super::lower_expr(&i.expr)?,
-                    alias: i.alias.clone(),
-                    group_key: None,
-                })
-            })
-            .collect::<Result<Vec<_>, PlanError>>()?;
-
-        LogicalOp::Project {
-            input: Box::new(input),
-            items,
-            distinct: wc.distinct,
-            asked_revisions: None,
-        }
-    };
+    let mut result = build_projection(input, &wc.items, wc.distinct)?;
 
     // Apply WHERE filter after WITH
     if let Some(ref pred) = wc.where_clause {
@@ -4601,8 +4950,8 @@ fn build_with_op(input: LogicalOp, wc: &WithClause) -> Result<LogicalOp, PlanErr
 ///
 /// A path node written without a variable still has to be addressable by the
 /// relationships beside it, and distinctly from the other anonymous nodes of
-/// the same path, so it gets a name no identifier can spell: a quoted one ends
-/// at a backtick. A lone anonymous node has nobody referring to it and keeps
+/// the same path, so it gets one of an unnamed element, which no identifier
+/// can spell: a quoted one ends at a backtick. A lone anonymous node has nobody referring to it and keeps
 /// the executor's default.
 fn node_column(elements: &[PatternElement], pattern_idx: usize, at: usize) -> Option<String> {
     let PatternElement::Node(np) = elements.get(at)? else {
@@ -4610,7 +4959,7 @@ fn node_column(elements: &[PatternElement], pattern_idx: usize, at: usize) -> Op
     };
     match &np.variable {
         Some(v) => Some(v.clone()),
-        None if elements.len() > 1 => Some(format!("``node{pattern_idx}_{at}")),
+        None if elements.len() > 1 => Some(format!("{UNNAMED_MARK}node{pattern_idx}_{at}")),
         None => None,
     }
 }
@@ -4729,9 +5078,9 @@ fn try_extract_vector_filter(expr: &Expr, input: LogicalOp) -> Option<LogicalOp>
     let [vector_expr, query_vector] = args.as_slice() else {
         return None;
     };
-    // VectorFilter is optimized for constant query vectors (HNSW index scan).
-    // When both args are row property references (variable-vs-variable comparison),
-    // fall through to generic Filter which correctly evaluates both from the row.
+    // VectorFilter takes a constant query vector. When both args are row property
+    // references (variable-vs-variable comparison), fall through to generic Filter
+    // which correctly evaluates both from the row.
     let query_is_constant = matches!(
         query_vector,
         Expr::Literal(_) | Expr::Parameter(_) | Expr::List(_)
@@ -4739,11 +5088,16 @@ fn try_extract_vector_filter(expr: &Expr, input: LogicalOp) -> Option<LogicalOp>
     if !is_vector_fn || !query_is_constant {
         return None;
     }
+    // One that holds a subquery is answered from the graph, as a Filter does.
+    let query_vector = super::lower_expr(query_vector).ok()?;
+    if holds_subquery(&query_vector) {
+        return None;
+    }
 
     Some(LogicalOp::VectorFilter {
         input: Box::new(input),
         vector_expr: super::lower_expr(vector_expr).ok()?,
-        query_vector: super::lower_expr(query_vector).ok()?,
+        query_vector,
         function: name.clone(),
         condition: ScoreCondition {
             comparison: super::expr_lower::lower_binop(comparison),
@@ -4894,7 +5248,23 @@ fn collect_pattern_variables(patterns: &[Pattern]) -> Vec<String> {
 ///
 /// The scope a later clause sees, at the planner level (operates on
 /// LogicalOp, not during execution).
-fn collect_op_variables(op: &LogicalOp) -> Vec<String> {
+pub(super) fn collect_op_variables(op: &LogicalOp) -> Vec<String> {
+    op_variables(op, false)
+}
+
+/// The variables the rows of `op` may have when they are the answer: those
+/// [`collect_op_variables`] gives, which clauses are joined on, and those a
+/// clause changing the graph makes. A row of an UPSERT has the ones of the
+/// branch it took, so they are not all bound.
+fn answered_variables(op: &LogicalOp) -> Vec<String> {
+    op_variables(op, true)
+}
+
+/// [`answered_variables`] or [`collect_op_variables`] of `op`.
+fn op_variables(op: &LogicalOp, answered: bool) -> Vec<String> {
+    let below = |op: &LogicalOp| op_variables(op, answered);
+    // The column of a node created without a name.
+    let unnamed = || answered.then(|| crate::executor::runner::ANONYMOUS_NODE_BINDING.to_owned());
     match op {
         LogicalOp::NodeScan { variable, .. } | LogicalOp::IndexScan { variable, .. } => {
             vec![variable.clone()]
@@ -4909,7 +5279,7 @@ fn collect_op_variables(op: &LogicalOp) -> Vec<String> {
             path_variable,
             ..
         } => {
-            let mut vars = collect_op_variables(input);
+            let mut vars = below(input);
             vars.push(target_variable.clone());
             vars.extend(edge_variable.iter().chain(path_variable).cloned());
             vars
@@ -4919,7 +5289,7 @@ fn collect_op_variables(op: &LogicalOp) -> Vec<String> {
             path_variable,
             ..
         } => {
-            let mut vars = collect_op_variables(input);
+            let mut vars = below(input);
             vars.push(path_variable.clone());
             vars
         }
@@ -4929,7 +5299,7 @@ fn collect_op_variables(op: &LogicalOp) -> Vec<String> {
             edge_variable,
             ..
         } => {
-            let mut vars = collect_op_variables(input);
+            let mut vars = below(input);
             vars.push(target_variable.clone());
             vars.extend(edge_variable.clone());
             vars
@@ -4937,22 +5307,55 @@ fn collect_op_variables(op: &LogicalOp) -> Vec<String> {
         LogicalOp::CreateNode {
             input, variable, ..
         } => {
-            let mut vars = input.as_deref().map_or_else(Vec::new, collect_op_variables);
-            vars.extend(variable.clone());
+            let mut vars = input.as_deref().map_or_else(Vec::new, below);
+            vars.extend(variable.clone().or_else(unnamed));
             vars
         }
         LogicalOp::CreateEdge {
             input, variable, ..
         } => {
-            let mut vars = collect_op_variables(input);
+            let mut vars = below(input);
             vars.extend(variable.clone());
             vars
         }
-        LogicalOp::Merge { pattern, .. } => collect_op_variables(pattern),
+        LogicalOp::Merge { pattern, .. } => below(pattern),
+        LogicalOp::Upsert {
+            pattern, on_create, ..
+        } if answered => {
+            let mut vars = below(pattern);
+            vars.extend(below(on_create));
+            vars
+        }
+        LogicalOp::MergeNodes { input, target, .. }
+        | LogicalOp::CloneNode { input, target, .. }
+            if answered =>
+        {
+            let mut vars = below(input);
+            vars.push(target.clone());
+            vars
+        }
+        LogicalOp::DetachDocument {
+            input,
+            target_variable,
+            edge_variable,
+            ..
+        } if answered => {
+            let mut vars = below(input);
+            vars.push(target_variable.clone());
+            vars.extend(edge_variable.clone());
+            vars
+        }
+        LogicalOp::RetypeNode { input, .. }
+        | LogicalOp::RedirectEdges { input, .. }
+        | LogicalOp::AttachDocument { input, .. }
+            if answered =>
+        {
+            below(input)
+        }
         // What the body returns joins the row it ran for; a body that returns
         // nothing leaves the row as it was.
         LogicalOp::CallSubquery { input, body, .. } => {
-            let mut vars = collect_op_variables(input);
+            let mut vars = below(input);
             let mut returned = &**body;
             while let LogicalOp::Sort { input, .. }
             | LogicalOp::Limit { input, .. }
@@ -4961,7 +5364,7 @@ fn collect_op_variables(op: &LogicalOp) -> Vec<String> {
                 returned = input;
             }
             if matches!(returned, LogicalOp::Project { .. }) {
-                vars.extend(collect_op_variables(returned));
+                vars.extend(below(returned));
             }
             vars
         }
@@ -4978,7 +5381,7 @@ fn collect_op_variables(op: &LogicalOp) -> Vec<String> {
                     Some(a) => vars.push(a.clone()),
                     None => match &item.expr {
                         crate::plan::expr::Expr::Variable(v) => vars.push(v.clone()),
-                        crate::plan::expr::Expr::Star => vars.extend(collect_op_variables(input)),
+                        crate::plan::expr::Expr::Star => vars.extend(below(input)),
                         _ => {}
                     },
                 }
@@ -5001,21 +5404,21 @@ fn collect_op_variables(op: &LogicalOp) -> Vec<String> {
         | LogicalOp::Update { input, .. }
         | LogicalOp::RemoveOp { input, .. }
         | LogicalOp::Delete { input, .. }
-        | LogicalOp::Foreach { input, .. } => collect_op_variables(input),
+        | LogicalOp::Foreach { input, .. } => below(input),
         LogicalOp::CartesianProduct { left, right } | LogicalOp::LeftOuterJoin { left, right } => {
-            let mut vars = collect_op_variables(left);
-            vars.extend(collect_op_variables(right));
+            let mut vars = below(left);
+            vars.extend(below(right));
             vars
         }
         LogicalOp::Unwind {
             input, variable, ..
         } => {
-            let mut vars = collect_op_variables(input);
+            let mut vars = below(input);
             vars.push(variable.clone());
             vars
         }
         LogicalOp::ProcedureCall { input, yields, .. } => {
-            let mut vars = collect_op_variables(input);
+            let mut vars = below(input);
             vars.extend(yields.iter().flatten().map(|y| y.variable.clone()));
             vars
         }
@@ -5826,9 +6229,10 @@ fn validate_rrf_placement(op: &LogicalOp) -> Result<(), PlanError> {
             input,
             group_by,
             aggregates,
+            ..
         } => {
             for e in group_by {
-                if neutral_expr_contains_call(e, &|n| FusionScalar::from_name(n).is_some()) {
+                if neutral_expr_contains_call(&e.expr, &|n| FusionScalar::from_name(n).is_some()) {
                     return Err(PlanError::RrfScoreIllegalPosition {
                         location: "GROUP BY key".to_string(),
                     });
@@ -6014,7 +6418,8 @@ fn ensure_rrf_passthrough(op: LogicalOp) -> LogicalOp {
                 items.push(ProjectItem {
                     expr: crate::plan::expr::Expr::Variable("__rrf_score__".to_string()),
                     alias: Some("__rrf_score__".to_string()),
-                    group_key: None,
+                    kinds: None,
+                    slot: None,
                 });
             }
             LogicalOp::Project {
@@ -6274,9 +6679,10 @@ fn validate_doc_placement(op: &LogicalOp) -> Result<(), PlanError> {
             input,
             group_by,
             aggregates,
+            ..
         } => {
             for e in group_by {
-                if neutral_expr_contains_call(e, &|n| n == "doc_score") {
+                if neutral_expr_contains_call(&e.expr, &|n| n == "doc_score") {
                     return Err(PlanError::DocScoreIllegalPosition {
                         location: "GROUP BY key".to_string(),
                     });
@@ -6425,7 +6831,8 @@ fn ensure_doc_passthrough(op: LogicalOp) -> LogicalOp {
                 items.push(ProjectItem {
                     expr: crate::plan::expr::Expr::Variable("__doc_score__".to_string()),
                     alias: Some("__doc_score__".to_string()),
-                    group_key: None,
+                    kinds: None,
+                    slot: None,
                 });
             }
             LogicalOp::Project {

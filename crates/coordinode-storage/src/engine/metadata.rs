@@ -14,8 +14,9 @@
 //! nothing but the records earlier commands wrote, and a record it would
 //! write again already holds the same value.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
+use coordinode_core::budget::{BatchedWork, MemoryCharge, tree_bytes};
 use coordinode_core::graph::intern::{
     DictionaryError, FIELD_ID_KEY_PREFIX, FIELD_NAME_KEY_PREFIX, FieldInterner, decode_field_id,
     decode_field_id_key, encode_field_id, field_id_key, field_name_key, validate_registration,
@@ -786,6 +787,23 @@ pub fn load_field_dictionary_at(
     dictionary_from(|prefix| engine.snapshot_prefix_iter(&snapshot, Partition::Schema, prefix))
 }
 
+/// The id `name` is bound to as the dictionary stands, read alone; `None`
+/// for a name no record has carried.
+///
+/// # Errors
+///
+/// A storage failure, or a binding that holds no id.
+pub fn field_id(engine: &StorageEngine, name: &str) -> StorageResult<Option<u32>> {
+    let key = coordinode_core::graph::intern::field_name_key(name);
+    let Some(value) = engine.get(Partition::Schema, &key)? else {
+        return Ok(None);
+    };
+    let id = decode_field_id(&value).ok_or_else(|| {
+        DictionaryError::Malformed(format!("the binding record of {name:?} holds no id"))
+    })?;
+    Ok(Some(id))
+}
+
 /// The dictionary the Schema records `scan` yields hold, checked record
 /// against record.
 fn dictionary_from(
@@ -991,22 +1009,53 @@ pub fn edge_type_known(engine: &StorageEngine, name: &str) -> StorageResult<bool
 /// known, so a list read after a view was taken names the type of every
 /// relationship the view holds.
 ///
+/// Given `paid`, a statement's, it pays for each name before it is copied,
+/// and its budget ends the reading.
+///
 /// # Errors
 ///
-/// A catalog read failure.
-pub fn edge_type_names(engine: &StorageEngine) -> StorageResult<Vec<String>> {
-    let mut names: Vec<String> = Vec::new();
+/// A catalog read failure, or the budget's refusal.
+pub fn edge_type_names(
+    engine: &StorageEngine,
+    mut paid: Option<&mut MemoryCharge<'_>>,
+) -> StorageResult<Vec<String>> {
+    let mut visited = paid.as_ref().map(|paid| BatchedWork::new(paid.budget()));
+    // A type has a record for its name and one for each revision of its
+    // definition: its name goes to its place with the first of them.
+    let mut found: BTreeSet<String> = BTreeSet::new();
     for guard in engine.prefix_scan(Partition::Schema, EDGE_TYPE_RECORDS_KEY_PREFIX)? {
-        let (key, _) = guard.into_inner()?;
-        // The revisions of one definition are beside each other.
+        let key = guard.key()?;
+        if let Some(visited) = &mut visited {
+            visited.add(1)?;
+        }
         if let Some(name) = decode_edge_type_record_name(&key)
-            && names.last().is_none_or(|last| last != name)
+            && !found.contains(name)
         {
-            names.push(name.to_owned());
+            if let Some(paid) = &mut paid {
+                let places = tree_bytes::<String, ()>(found.len() + 1);
+                let more = places - tree_bytes::<String, ()>(found.len());
+                paid.grow(more + name.len() as u64)?;
+            }
+            found.insert(name.to_owned());
         }
     }
-    names.sort_unstable();
-    names.dedup();
+    let count = found.len();
+    if let Some(paid) = &mut paid {
+        paid.grow((count * size_of::<String>()) as u64)?;
+    }
+    let mut names = Vec::with_capacity(count);
+    for name in found {
+        if let Some(visited) = &mut visited {
+            visited.add(1)?;
+        }
+        names.push(name);
+    }
+    if let Some(visited) = visited {
+        visited.hand_over()?;
+    }
+    if let Some(paid) = paid {
+        paid.shrink(tree_bytes::<String, ()>(count));
+    }
     Ok(names)
 }
 

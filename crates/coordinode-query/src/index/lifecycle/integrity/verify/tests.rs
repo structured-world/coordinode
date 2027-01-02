@@ -77,7 +77,7 @@ fn built(env: &Arc<TestEnv>, descriptor: IndexDescriptor) -> IndexDefinition {
     // opened before its index.
     drop(txn);
     env.registry
-        .register_published(&env.engine, def.clone())
+        .register_published(&env.engine, def.id)
         .expect("register");
     let builds = env.service(1);
     builds.submit(def.generation).expect("submit");

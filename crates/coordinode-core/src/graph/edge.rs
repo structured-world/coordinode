@@ -19,7 +19,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::node::{NodeId, PropertyValue, skip_msgpack_value};
+use super::node::{NodeId, PropertyValue, skip_property_value};
 use crate::schema::definition::PropertyType;
 
 // -- Key encoding --
@@ -78,73 +78,64 @@ pub fn decode_edge_type_name(in_key: &[u8]) -> Option<Cow<'_, str>> {
     String::from_utf8(name).ok().map(Cow::Owned)
 }
 
-/// Write a forward adjacency key into `buf`, clearing it first.
-///
-/// Use this in tight loops to avoid repeated heap allocations:
-/// ```no_run
-/// # use coordinode_core::graph::edge::write_adj_key_forward;
-/// # use coordinode_core::graph::node::NodeId;
-/// let mut buf = Vec::with_capacity(64);
-/// write_adj_key_forward("KNOWS", NodeId::from_raw(42), &mut buf);
-/// // use buf as &[u8]
-/// ```
-pub fn write_adj_key_forward(edge_type: &str, source_id: NodeId, buf: &mut Vec<u8>) {
-    buf.clear();
-    buf.reserve(4 + edge_type.len() + 5 + 8);
-    buf.extend_from_slice(b"adj:");
-    push_edge_type(buf, edge_type);
-    buf.extend_from_slice(b":out:");
-    buf.extend_from_slice(&source_id.as_raw().to_be_bytes());
+/// The type a key of an adjacency list or of a relationship's record names, as
+/// the key holds it: two keys name one type when these bytes are the same.
+/// [`decode_edge_type_name`] reads the name.
+pub fn edge_type_in_key(key: &[u8]) -> Option<&[u8]> {
+    let rest = key
+        .strip_prefix(b"adj:")
+        .or_else(|| key.strip_prefix(b"edgeprop:"))?;
+    let end = rest.iter().position(|&b| b == b':')?;
+    Some(&rest[..end])
 }
 
-/// Write a reverse adjacency key into `buf`, clearing it first.
-///
-/// Use this in tight loops to avoid repeated heap allocations:
-/// ```no_run
-/// # use coordinode_core::graph::edge::write_adj_key_reverse;
-/// # use coordinode_core::graph::node::NodeId;
-/// let mut buf = Vec::with_capacity(64);
-/// write_adj_key_reverse("KNOWS", NodeId::from_raw(99), &mut buf);
-/// // use buf as &[u8]
-/// ```
-pub fn write_adj_key_reverse(edge_type: &str, target_id: NodeId, buf: &mut Vec<u8>) {
-    buf.clear();
-    buf.reserve(4 + edge_type.len() + 4 + 8);
-    buf.extend_from_slice(b"adj:");
-    push_edge_type(buf, edge_type);
-    buf.extend_from_slice(b":in:");
-    buf.extend_from_slice(&target_id.as_raw().to_be_bytes());
+/// What stands between the type and the node in an adjacency key.
+fn adj_side(direction: AdjDirection) -> &'static [u8] {
+    match direction {
+        AdjDirection::Out => b":out:",
+        AdjDirection::In => b":in:",
+    }
 }
 
-/// Encode a forward adjacency key: `adj:<edge_type>:out:<source_id BE>`.
-///
-/// Allocates a new `Vec<u8>`. In tight traversal loops, prefer [`write_adj_key_forward`]
-/// with a reused buffer to avoid repeated allocations.
+/// Append the key of the adjacency list of `node` on one side of `edge_type`
+/// to `out`, for a caller that makes many in one buffer: `adj:<edge_type>`,
+/// `:out:` or `:in:`, and the node's id, big-endian.
+pub fn push_adj_key(out: &mut Vec<u8>, edge_type: &str, node: NodeId, direction: AdjDirection) {
+    out.extend_from_slice(b"adj:");
+    push_edge_type(out, edge_type);
+    out.extend_from_slice(adj_side(direction));
+    out.extend_from_slice(&node.as_raw().to_be_bytes());
+}
+
+/// The length of every key [`push_adj_key`] makes for one side of
+/// `edge_type`.
+pub fn adj_key_len(edge_type: &str, direction: AdjDirection) -> usize {
+    4 + edge_type_key_len(edge_type) + adj_side(direction).len() + 8
+}
+
+fn encode_adj_key(edge_type: &str, node: NodeId, direction: AdjDirection) -> Vec<u8> {
+    let mut key = Vec::with_capacity(adj_key_len(edge_type, direction));
+    push_adj_key(&mut key, edge_type, node, direction);
+    key
+}
+
+/// Encode a forward adjacency key: `adj:<edge_type>:out:<source_id BE>`, in a
+/// buffer of its own ([`push_adj_key`] makes one in the caller's).
 pub fn encode_adj_key_forward(edge_type: &str, source_id: NodeId) -> Vec<u8> {
-    let mut key = Vec::new();
-    write_adj_key_forward(edge_type, source_id, &mut key);
-    key
+    encode_adj_key(edge_type, source_id, AdjDirection::Out)
 }
 
-/// Encode a reverse adjacency key: `adj:<edge_type>:in:<target_id BE>`.
-///
-/// Allocates a new `Vec<u8>`. In tight traversal loops, prefer [`write_adj_key_reverse`]
-/// with a reused buffer to avoid repeated allocations.
+/// Encode a reverse adjacency key: `adj:<edge_type>:in:<target_id BE>`, as
+/// [`encode_adj_key_forward`] does.
 pub fn encode_adj_key_reverse(edge_type: &str, target_id: NodeId) -> Vec<u8> {
-    let mut key = Vec::new();
-    write_adj_key_reverse(edge_type, target_id, &mut key);
-    key
+    encode_adj_key(edge_type, target_id, AdjDirection::In)
 }
 
 /// What the adjacency keys of every node on one side of `edge_type` begin
 /// with: `adj:<edge_type>:out:` or `adj:<edge_type>:in:`. The node's id
 /// follows it.
 pub fn adj_key_prefix(edge_type: &str, direction: AdjDirection) -> Vec<u8> {
-    let node = NodeId::from_raw(0);
-    let mut prefix = match direction {
-        AdjDirection::Out => encode_adj_key_forward(edge_type, node),
-        AdjDirection::In => encode_adj_key_reverse(edge_type, node),
-    };
+    let mut prefix = encode_adj_key(edge_type, NodeId::from_raw(0), direction);
     prefix.truncate(prefix.len() - size_of::<u64>());
     prefix
 }
@@ -159,14 +150,11 @@ pub fn encode_adj_split_key(
     node_id: NodeId,
     start_uid: u64,
 ) -> Vec<u8> {
-    let dir_str = match direction {
-        AdjDirection::Out => ":out:",
-        AdjDirection::In => ":in:",
-    };
-    let mut key = Vec::with_capacity(10 + edge_type.len() + dir_str.len() + 8 + 8);
+    let side = adj_side(direction);
+    let mut key = Vec::with_capacity(10 + edge_type_key_len(edge_type) + side.len() + 8 + 1 + 8);
     key.extend_from_slice(b"adj_split:");
     push_edge_type(&mut key, edge_type);
-    key.extend_from_slice(dir_str.as_bytes());
+    key.extend_from_slice(side);
     key.extend_from_slice(&node_id.as_raw().to_be_bytes());
     key.push(b':');
     key.extend_from_slice(&start_uid.to_be_bytes());
@@ -189,14 +177,53 @@ pub fn edgeprop_key_type(key: &[u8]) -> Option<Cow<'_, str>> {
 /// keyed by the specific edge `(type, source, target)`. This allows updating
 /// edge properties without rewriting the entire posting list.
 pub fn encode_edgeprop_key(edge_type: &str, source_id: NodeId, target_id: NodeId) -> Vec<u8> {
-    let mut key = Vec::with_capacity(9 + edge_type.len() + 1 + 8 + 1 + 8);
-    key.extend_from_slice(b"edgeprop:");
-    push_edge_type(&mut key, edge_type);
-    key.push(b':');
-    key.extend_from_slice(&source_id.as_raw().to_be_bytes());
-    key.push(b':');
-    key.extend_from_slice(&target_id.as_raw().to_be_bytes());
+    let mut key = Vec::with_capacity(edgeprop_key_len(edge_type));
+    push_edgeprop_key(&mut key, edge_type, source_id, target_id);
     key
+}
+
+/// The length of every key [`encode_edgeprop_key`] makes for `edge_type`.
+pub fn edgeprop_key_len(edge_type: &str) -> usize {
+    9 + edge_type_key_len(edge_type) + 1 + 8 + 1 + 8
+}
+
+/// Append the key [`encode_edgeprop_key`] gives to `out`, for a caller that
+/// makes many in one buffer.
+pub fn push_edgeprop_key(out: &mut Vec<u8>, edge_type: &str, source_id: NodeId, target_id: NodeId) {
+    push_edgeprop_type(out, edge_type);
+    push_edgeprop_ends(out, source_id, target_id);
+}
+
+/// Append what the keys of every edge property record of `edge_type` start
+/// with. [`push_edgeprop_ends`] goes after it.
+pub fn push_edgeprop_type(out: &mut Vec<u8>, edge_type: &str) {
+    out.extend_from_slice(b"edgeprop:");
+    push_edge_type(out, edge_type);
+    out.push(b':');
+}
+
+/// Append the pair of nodes to a key that names its type already.
+pub fn push_edgeprop_ends(out: &mut Vec<u8>, source_id: NodeId, target_id: NodeId) {
+    out.extend_from_slice(&source_id.as_raw().to_be_bytes());
+    out.push(b':');
+    out.extend_from_slice(&target_id.as_raw().to_be_bytes());
+}
+
+/// Append what `discriminator` tells the edge apart by to a key that names its
+/// pair already: nothing for a value [`discriminated_edgeprop_key_len`] gives
+/// no length for.
+pub fn push_edgeprop_discriminator(out: &mut Vec<u8>, discriminator: &PropertyValue) {
+    if let Some(suffix) = discriminator_suffix(discriminator) {
+        out.push(b':');
+        out.extend_from_slice(suffix.as_bytes());
+    }
+}
+
+/// Append the version starting at `valid_from_ms` to a key that names its pair
+/// already.
+pub fn push_edgeprop_version(out: &mut Vec<u8>, valid_from_ms: i64) {
+    out.push(b':');
+    out.extend_from_slice(&encode_valid_from_sortable(valid_from_ms));
 }
 
 /// Decode an edge property key into its components.
@@ -267,16 +294,8 @@ pub fn encode_temporal_edgeprop_key(
     target_id: NodeId,
     valid_from_ms: i64,
 ) -> Vec<u8> {
-    let mut key = Vec::with_capacity(9 + edge_type.len() + 1 + 8 + 1 + 8 + 1 + 8);
-    key.extend_from_slice(b"edgeprop:");
-    push_edge_type(&mut key, edge_type);
-    key.push(b':');
-    key.extend_from_slice(&source_id.as_raw().to_be_bytes());
-    key.push(b':');
-    key.extend_from_slice(&target_id.as_raw().to_be_bytes());
-    key.push(b':');
-    key.extend_from_slice(&encode_valid_from_sortable(valid_from_ms));
-    key
+    let start = encode_valid_from_sortable(valid_from_ms);
+    encode_edgeprop_instance_key(edge_type, source_id, target_id, &start)
 }
 
 /// Decode a temporal edge property key into `(edge_type, src, tgt, valid_from)`.
@@ -350,21 +369,15 @@ pub fn encode_edgeprop_instance_key(
     key
 }
 
-/// Exclusive upper bound for a prefix scan that collects every version with
-/// `valid_from <= upper_ms`. Suffix encodes `upper_ms + 1` in the sortable form
-/// so the bound itself doesn't include `upper_ms + 1` but does include all
-/// values `<= upper_ms`.
-///
-/// Saturates at `i64::MAX`: if asked for an unbounded scan, the caller should
-/// instead use `temporal_edgeprop_pair_prefix` plus the LSM range's natural end.
-pub fn valid_from_upper_bound_key(
-    edge_type: &str,
-    source_id: NodeId,
-    target_id: NodeId,
-    upper_ms: i64,
-) -> Vec<u8> {
-    let bound = upper_ms.saturating_add(1);
-    encode_temporal_edgeprop_key(edge_type, source_id, target_id, bound)
+/// Append to a key that names its pair the exclusive end of its versions
+/// starting no later than `upper_ms`, or of all its records when that is
+/// `None` or leaves out no version.
+pub fn push_edgeprop_versions_end(out: &mut Vec<u8>, upper_ms: Option<i64>) {
+    match upper_ms.and_then(|upper| upper.checked_add(1)) {
+        Some(after) => push_edgeprop_version(out, after),
+        // Next after the separator every one of them has there.
+        None => out.push(b':' + 1),
+    }
 }
 
 // -- Discriminated edge property keys --
@@ -654,12 +667,88 @@ impl Default for EdgeProperties {
 pub fn encode_edge_props(
     props: &[(u32, PropertyValue)],
 ) -> Result<Vec<u8>, rmp_serde::encode::Error> {
-    // BTreeMap gives ascending-by-field_id order and last-wins dedup in one
-    // pass; the typical edge carries 1–5 facets, so the cost is negligible.
-    let ordered: std::collections::BTreeMap<u32, &PropertyValue> =
-        props.iter().map(|(k, v)| (*k, v)).collect();
-    let pairs: Vec<(u32, &PropertyValue)> = ordered.into_iter().collect();
-    rmp_serde::to_vec(&pairs)
+    rmp_serde::to_vec(&CanonicalEdgeProps::of(props))
+}
+
+/// An edge's properties as [`encode_edge_props`] writes them, for a writer
+/// that pays for the bytes before it makes them.
+pub struct CanonicalEdgeProps<'p> {
+    props: &'p [(u32, PropertyValue)],
+    /// Which of them are written, in what order, unless it is all of them as
+    /// they stand.
+    order: Option<Vec<usize>>,
+}
+
+impl<'p> CanonicalEdgeProps<'p> {
+    fn stand_in_order(props: &[(u32, PropertyValue)]) -> bool {
+        props.is_sorted_by(|a, b| a.0 < b.0)
+    }
+
+    /// Bytes [`Self::of`] takes to order `props`: none when they are.
+    pub fn sorting_bytes(props: &[(u32, PropertyValue)]) -> u64 {
+        if Self::stand_in_order(props) {
+            return 0;
+        }
+        core::mem::size_of_val(props) as u64 / core::mem::size_of::<(u32, PropertyValue)>() as u64
+            * core::mem::size_of::<usize>() as u64
+    }
+
+    /// `props` in the order they are written.
+    pub fn of(props: &'p [(u32, PropertyValue)]) -> Self {
+        let order = (!Self::stand_in_order(props)).then(|| {
+            let mut order: Vec<usize> = (0..props.len()).collect();
+            order.sort_unstable_by_key(|&at| (props[at].0, at));
+            // The last value given to a field is the one it has.
+            order.dedup_by(|later, kept| {
+                let same = props[*later].0 == props[*kept].0;
+                if same {
+                    *kept = *later;
+                }
+                same
+            });
+            order
+        });
+        Self { props, order }
+    }
+
+    /// The bytes they take encoded.
+    ///
+    /// # Errors
+    ///
+    /// A value that does not encode.
+    pub fn encoded_len(&self) -> Result<usize, rmp_serde::encode::Error> {
+        let mut told = crate::graph::doc_delta::EncodedLen(0);
+        rmp_serde::encode::write(&mut told, self)?;
+        Ok(told.0)
+    }
+
+    /// Encode them into a buffer of `len` bytes, which [`Self::encoded_len`]
+    /// told.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::encoded_len`].
+    pub fn to_msgpack_sized(&self, len: usize) -> Result<Vec<u8>, rmp_serde::encode::Error> {
+        let mut bytes = Vec::with_capacity(len);
+        rmp_serde::encode::write(&mut bytes, self)?;
+        Ok(bytes)
+    }
+}
+
+impl Serialize for CanonicalEdgeProps<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.order {
+            None => serializer.collect_seq(self.props),
+            Some(order) => serializer.collect_seq(order.iter().map(|&at| &self.props[at])),
+        }
+    }
+}
+
+/// What a decoded list of edge properties allocates.
+pub fn edge_props_held_bytes(props: &Vec<(u32, PropertyValue)>) -> u64 {
+    let slots = props.capacity() * core::mem::size_of::<(u32, PropertyValue)>();
+    let values = props.iter().map(|(_, value)| value.allocated_bytes());
+    slots as u64 + values.sum::<u64>()
 }
 
 /// Decode an edge-property facet set from the canonical wire format.
@@ -679,9 +768,13 @@ pub fn decode_edge_props(
 ///
 /// `bytes` are no list of properties, or end before what they declare.
 pub fn edge_props_decode_bound(bytes: &[u8]) -> Result<usize, rmp_serde::decode::Error> {
+    /// The decoder makes room at once for as many as told, up to this many
+    /// bytes of them.
+    const AT_ONCE: usize = 1 << 20;
     let stored = stored_edge_props(bytes)?;
-    // A list longer than its decoder preallocates for grows by doubling.
-    let list = 2 * stored.len() * core::mem::size_of::<(u32, PropertyValue)>();
+    let slots = stored.len() * core::mem::size_of::<(u32, PropertyValue)>();
+    // Past that it doubles, the list it moves from still there.
+    let list = if slots <= AT_ONCE { slots } else { 3 * slots };
     stored
         .map(|p| p.map(|p| p.decode_bound))
         .try_fold(list, |sum, bound| Ok(sum + bound?))
@@ -743,7 +836,7 @@ pub fn stored_edge_props(
         let field =
             rmp::decode::read_int::<u32, _>(&mut rest).map_err(|e| syntax("property id", &e))?;
         let from = rest;
-        let decode_bound = skip_msgpack_value(&mut rest).map_err(|e| syntax("property", &e))?;
+        let decode_bound = skip_property_value(&mut rest).map_err(|e| syntax("property", &e))?;
         Ok(StoredEdgeProp {
             field,
             decode_bound,
@@ -895,9 +988,33 @@ impl PostingList {
 
     /// Deserialize from compact binary format (group-varint UidPack encoding).
     pub fn from_bytes(data: &[u8]) -> Result<Self, rmp_serde::decode::Error> {
-        let pack: super::codec::UidPack = rmp_serde::from_slice(data)?;
-        let uids = super::codec::decode_uids(&pack);
-        Ok(Self { uids })
+        Ok(Self::from_pack(&super::codec::UidPack::from_slice(data)?))
+    }
+
+    /// The list `pack` holds, in a list of exactly its
+    /// [`total_uids`](super::codec::UidPack::total_uids).
+    pub fn from_pack(pack: &super::codec::UidPack) -> Self {
+        Self {
+            uids: super::codec::decode_uids(pack),
+        }
+    }
+
+    /// [`Self::insert`], `charge` paying for the list where it has to grow.
+    ///
+    /// # Errors
+    ///
+    /// The budget's refusal; the list stays as it was.
+    pub fn insert_charged(
+        &mut self,
+        uid: u64,
+        charge: &mut crate::budget::MemoryCharge<'_>,
+    ) -> Result<bool, crate::budget::BudgetStop> {
+        let Err(at) = self.uids.binary_search(&uid) else {
+            return Ok(false);
+        };
+        crate::budget::reserve_charged(&mut self.uids, 1, charge)?;
+        self.uids.insert(at, uid);
+        Ok(true)
     }
 }
 

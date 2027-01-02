@@ -33,6 +33,8 @@ static LIVE: AtomicU64 = AtomicU64::new(OFF << BYTE_BITS);
 static PEAK: AtomicU64 = AtomicU64::new(OFF << BYTE_BITS);
 /// Bytes the counted group allocated, freed or not.
 static SAMPLE_ALLOCATED: AtomicU64 = AtomicU64::new(0);
+/// Allocations the counted group made.
+static SAMPLE_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 
 struct Peaks;
 
@@ -56,6 +58,7 @@ impl AllocationTracker for Peaks {
             ) {
                 Ok(_) => {
                     SAMPLE_ALLOCATED.fetch_add(size, Ordering::Relaxed);
+                    SAMPLE_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
                     let live = (state & BYTES) + size;
                     debug_assert!(live <= BYTES, "a sample held past the counter's range");
                     // Groups are numbered upward, so a later sample's word
@@ -121,6 +124,7 @@ pub fn peak_of<T>(f: impl FnOnce() -> T) -> (T, u64) {
         "allocation groups are numbered upward"
     );
     SAMPLE_ALLOCATED.store(0, Ordering::Release);
+    SAMPLE_ALLOCATIONS.store(0, Ordering::Release);
     LIVE.store(group << BYTE_BITS, Ordering::Release);
     let value = {
         let _counted = token.enter();
@@ -136,4 +140,11 @@ pub fn peak_of<T>(f: impl FnOnce() -> T) -> (T, u64) {
 #[allow(dead_code)]
 pub fn sample_allocated() -> u64 {
     SAMPLE_ALLOCATED.load(Ordering::Acquire)
+}
+
+/// The allocations the last [`peak_of`] sample made on its thread.
+// Included by binaries that read only the peak.
+#[allow(dead_code)]
+pub fn sample_allocations() -> u64 {
+    SAMPLE_ALLOCATIONS.load(Ordering::Acquire)
 }

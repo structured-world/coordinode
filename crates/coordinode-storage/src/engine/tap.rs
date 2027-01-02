@@ -144,7 +144,7 @@ impl WriteTaps {
     /// Record one tree's group of an applied batch: its keys, or a
     /// replacement when the group carries a range tombstone.
     #[inline]
-    pub(crate) fn applied(&self, tree: TreeId, group: &[&Mutation]) {
+    pub(crate) fn applied(&self, tree: TreeId, group: &[&Mutation<'_>]) {
         fence(Ordering::SeqCst);
         if self.open.load(Ordering::Relaxed) == 0 {
             return;
@@ -161,7 +161,7 @@ impl WriteTaps {
             group.iter().filter_map(|m| match m {
                 Mutation::Put { key, .. }
                 | Mutation::Delete { key, .. }
-                | Mutation::Merge { key, .. } => Some(key.as_slice()),
+                | Mutation::Merge { key, .. } => Some(key.as_ref()),
                 Mutation::RemoveRange { .. } => None,
             }),
         );

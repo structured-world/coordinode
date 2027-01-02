@@ -59,6 +59,42 @@ pub struct TriggerSchema {
     pub created_at_hlc_us: u64,
 }
 
+impl TriggerSchema {
+    /// Whether the trigger encoded in `data` is firing, every other field
+    /// skipped unread: nothing is allocated, however long its body is.
+    ///
+    /// # Errors
+    ///
+    /// The bytes are not an encoded trigger.
+    pub fn enabled_from_msgpack(data: &[u8]) -> Result<bool, rmp_serde::decode::Error> {
+        rmp_serde::from_slice(data).map(|view: EnabledView| view.enabled)
+    }
+}
+
+/// [`TriggerSchema`] as encoded, every field but `enabled` skipped.
+#[derive(Deserialize)]
+struct EnabledView {
+    #[serde(rename = "name")]
+    _name: serde::de::IgnoredAny,
+    #[serde(rename = "target")]
+    _target: serde::de::IgnoredAny,
+    #[serde(rename = "events")]
+    _events: serde::de::IgnoredAny,
+    #[serde(rename = "timing")]
+    _timing: serde::de::IgnoredAny,
+    #[serde(rename = "body_source")]
+    _body_source: serde::de::IgnoredAny,
+    #[serde(rename = "cascade_limit")]
+    _cascade_limit: serde::de::IgnoredAny,
+    #[serde(rename = "cascade_fanout")]
+    _cascade_fanout: serde::de::IgnoredAny,
+    #[serde(rename = "on_error")]
+    _on_error: serde::de::IgnoredAny,
+    enabled: bool,
+    #[serde(rename = "created_at_hlc_us")]
+    _created_at_hlc_us: serde::de::IgnoredAny,
+}
+
 /// Target filter — node label or edge type. The struct-variant shape (with
 /// a single `name` field per variant) is intentional: `rmp_serde` does not
 /// support tagged newtype variants, but it does support tagged struct
@@ -220,6 +256,57 @@ pub struct PendingTriggerEvent {
     pub next_attempt_us: u64,
 }
 
+/// A [`PendingTriggerEvent`] as it is first queued, over a name and parameters
+/// its writer holds: it encodes to what decodes as that event, no attempt
+/// spent and due at once, without a copy of either.
+#[derive(Debug, Serialize)]
+pub struct QueuedTriggerEvent<'a, P> {
+    trigger_name: &'a str,
+    params: &'a P,
+    attempt: u32,
+    generation: u32,
+    first_seen_us: u64,
+    next_attempt_us: u64,
+}
+
+impl<'a, P: Serialize> QueuedTriggerEvent<'a, P> {
+    /// The event of trigger `trigger_name` with `params`, a map of values by
+    /// name, in async cascade `generation`, first queued at `first_seen_us`.
+    pub fn new(trigger_name: &'a str, params: &'a P, generation: u32, first_seen_us: u64) -> Self {
+        Self {
+            trigger_name,
+            params,
+            attempt: 0,
+            generation,
+            first_seen_us,
+            next_attempt_us: 0,
+        }
+    }
+
+    /// The bytes it takes encoded, told without encoding.
+    ///
+    /// # Errors
+    ///
+    /// A parameter that does not encode.
+    pub fn encoded_len(&self) -> Result<usize, rmp_serde::encode::Error> {
+        let mut told = crate::graph::doc_delta::EncodedLen(0);
+        rmp_serde::encode::write(&mut told, self)?;
+        Ok(told.0)
+    }
+
+    /// Encode it into a buffer of `len` bytes, which [`Self::encoded_len`]
+    /// told.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::encoded_len`].
+    pub fn to_msgpack_sized(&self, len: usize) -> Result<Vec<u8>, rmp_serde::encode::Error> {
+        let mut bytes = Vec::with_capacity(len);
+        rmp_serde::encode::write(&mut bytes, self)?;
+        Ok(bytes)
+    }
+}
+
 /// A dead-lettered AFTER COMMIT trigger firing — retries exhausted, or a
 /// `DEAD_LETTER` / `PROPAGATE` policy on a committed transaction, or a cascade
 /// overflow. Inspectable via `SHOW TRIGGER FAILURES`.
@@ -242,12 +329,18 @@ pub struct FailedTriggerEvent {
     pub cascade_overflow: bool,
 }
 
+/// Bytes of the key [`encode_trigger_pending_key`] makes for trigger `name`:
+/// the family, the name, a colon and the stamp.
+pub fn trigger_pending_key_len(name: &str) -> usize {
+    16 + name.len() + 1 + 8
+}
+
 /// Encode the key for a queued AFTER COMMIT event:
 /// `trigger_pending:<name>:<seq_be>`. `seq` is a monotonic HLC microsecond
 /// stamp assigned at enqueue; the big-endian suffix keeps queue order =
 /// enqueue order within a trigger when scanned by prefix.
 pub fn encode_trigger_pending_key(name: &str, seq: u64) -> Vec<u8> {
-    let mut key = Vec::with_capacity(16 + name.len() + 1 + 8);
+    let mut key = Vec::with_capacity(trigger_pending_key_len(name));
     key.extend_from_slice(b"trigger_pending:");
     key.extend_from_slice(name.as_bytes());
     key.push(b':');

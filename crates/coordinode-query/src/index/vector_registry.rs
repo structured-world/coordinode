@@ -241,6 +241,12 @@ impl Serving {
         })
     }
 
+    /// The turns of the graph's health, for a read waiting for it; `None`
+    /// for a graph that is not being built.
+    pub(crate) fn turned(&self) -> Option<&coordinode_core::wait::Changes> {
+        self.health.as_deref().map(HealthSignal::turned)
+    }
+
     /// What a read does while the graph is being filled, by the definition
     /// the graph was registered with; `None` when there is no index.
     pub(crate) fn policy(&self) -> Option<OnlineDuringBuild> {
@@ -745,7 +751,8 @@ pub struct VectorIndexRegistry {
     /// begun under one record never finishes under another.
     revisions: std::sync::atomic::AtomicU64,
     /// Moves whenever a record in [`Self::selections`] changes, or one in
-    /// [`Self::dimensions`] that a commit may be waiting for.
+    /// [`Self::dimensions`] that a commit may be waiting for, and once an
+    /// index registered, replaced or removed is seen so by every reader.
     /// Shared with the builds the registry starts, which outlive its borrow.
     held_changes: Arc<crate::index::selection::HeldChanges>,
     /// What the catalog said of each index declared without a dimension that
@@ -1153,6 +1160,8 @@ impl VectorIndexRegistry {
         let claim = self.claim_entries(&[&def], None, |_| {});
         let health = HealthSignal::new_rebuilding();
         self.publish(&mut definitions, def, (Layout::Whole(hnsw), tier), health);
+        drop(definitions);
+        self.held_changes.changed();
         Some(claim)
     }
 
@@ -1162,7 +1171,8 @@ impl VectorIndexRegistry {
     /// `definitions` is the registry's own table, write-locked by the caller:
     /// a reader taking a graph with its signal ([`Self::serving`]) holds it
     /// too, and finds the index before this one or this one, never the graph
-    /// of one with the signal of the other.
+    /// of one with the signal of the other. Once the lock is let go the caller
+    /// tells [`Self::held_changes`].
     fn publish(
         &self,
         definitions: &mut HashMap<VectorIndexKey, IndexDefinition>,
@@ -1211,9 +1221,8 @@ impl VectorIndexRegistry {
         let id = def.id;
         if let Some(previous) = definitions.insert(key, def)
             && previous.id != id
-            && self.forget_dimension(previous.id)
         {
-            self.held_changes.changed();
+            self.forget_dimension(previous.id);
         }
     }
 
@@ -1229,6 +1238,8 @@ impl VectorIndexRegistry {
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         self.publish(&mut definitions, def, layout, health);
+        drop(definitions);
+        self.held_changes.changed();
     }
 
     /// Take the indexes of `defs` over for a build run by the caller on its
@@ -1574,11 +1585,9 @@ impl VectorIndexRegistry {
             .definitions
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        let waited_for = self.remove(&mut definitions, &key);
+        self.remove(&mut definitions, &key);
         drop(definitions);
-        if waited_for {
-            self.held_changes.changed();
-        }
+        self.held_changes.changed();
     }
 
     /// [`Self::unregister`] the index `id`, whatever it is registered under:
@@ -1593,15 +1602,13 @@ impl VectorIndexRegistry {
             .iter()
             .find(|(_, def)| def.id == id)
             .map(|(key, _)| key.clone());
-        let waited_for = match &key {
+        match &key {
             Some(key) => self.remove(&mut definitions, key),
             // Followed, and its registration never came.
             None => self.forget_dimension(id),
-        };
-        drop(definitions);
-        if waited_for {
-            self.held_changes.changed();
         }
+        drop(definitions);
+        self.held_changes.changed();
         key.is_some()
     }
 
@@ -1625,13 +1632,14 @@ impl VectorIndexRegistry {
     }
 
     /// Take the index under `key` out of every table, `definitions` being
-    /// write-locked by the caller. Returns whether a commit may be waiting
-    /// for its dimension, to be woken once the lock is let go.
+    /// write-locked by the caller, who tells [`Self::held_changes`] once the
+    /// lock is let go: a commit may be waiting for its dimension, and a read
+    /// for the graph.
     fn remove(
         &self,
         definitions: &mut HashMap<VectorIndexKey, IndexDefinition>,
         key: &VectorIndexKey,
-    ) -> bool {
+    ) {
         self.forget_selection(key);
         self.take_tier(key, None);
         self.indexes
@@ -1646,19 +1654,17 @@ impl VectorIndexRegistry {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(key);
-        definitions
-            .remove(key)
-            .is_some_and(|def| self.forget_dimension(def.id))
+        if let Some(def) = definitions.remove(key) {
+            self.forget_dimension(def.id);
+        }
     }
 
-    /// Follow the dimension of the index `id` no more. Returns whether it was
-    /// followed.
-    fn forget_dimension(&self, id: IndexId) -> bool {
+    /// Follow the dimension of the index `id` no more.
+    fn forget_dimension(&self, id: IndexId) {
         self.dimensions
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id)
-            .is_some()
+            .remove(&id);
     }
 
     /// Get a handle to the HNSW index for a (label, property) pair.

@@ -183,6 +183,77 @@ fn map_equality_ignores_key_order_inside_listed_maps_and_keeps_list_order() {
     }
 }
 
+/// A stored map equals the parameter map inside a list or a map built around
+/// both as it does on its own, after a reopen: under `=` and not under `<>`,
+/// as a member asked for with `IN` and as the value a CASE looks for, the
+/// parameter given as a map or as a document with its keys the other way
+/// round. Another map, and the list around it in another order, are unequal
+/// everywhere. Bug prevented: `n.meta = $m` held while `[n.meta] = [$m]` and
+/// `n.meta IN [$m]` did not.
+#[test]
+fn a_stored_map_equals_the_parameter_inside_a_new_list_or_map() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let mut db = Database::open(dir.path()).expect("open");
+        db.execute_cypher("CREATE NODE TYPE Holder WITH (meta: MAP)")
+            .expect("declare");
+        db.execute_cypher("CREATE (:Holder {meta: {b: 'x', a: 1}})")
+            .expect("create");
+    }
+    let mut db = Database::open(dir.path()).expect("reopen");
+    let mut answers = |value: Value| -> Vec<Option<Value>> {
+        [
+            "n.meta = $m",
+            "[n.meta] = [$m]",
+            "{v: n.meta} = {v: $m}",
+            "[{v: n.meta}] = [{v: $m}]",
+            "[n.meta, 1] = [$m, 1]",
+            "n.meta IN [0, $m]",
+            "CASE n.meta WHEN $m THEN true ELSE false END",
+            "NOT n.meta <> $m",
+            "NOT [n.meta] <> [$m]",
+            "NOT {v: n.meta} <> {v: $m}",
+        ]
+        .into_iter()
+        .map(|asked| {
+            let statement = format!("MATCH (n:Holder) RETURN {asked} AS same");
+            let mut rows = db
+                .execute_cypher_with_params(&statement, params(value.clone()))
+                .expect("compare");
+            assert_eq!(rows.len(), 1, "{asked}");
+            rows.remove(0).remove("same")
+        })
+        .collect()
+    };
+    let document = |a: i64| {
+        Value::Document(rmpv::Value::Map(vec![
+            ("b".into(), "x".into()),
+            ("a".into(), a.into()),
+        ]))
+    };
+    for equal in [fields(), document(1)] {
+        let same = answers(equal.clone());
+        assert_eq!(same, vec![Some(Value::Bool(true)); same.len()], "{equal:?}");
+    }
+    let other = Value::Map(BTreeMap::from([("a".to_string(), Value::Int(1))]));
+    for unequal in [other, document(2)] {
+        let same = answers(unequal.clone());
+        assert_eq!(
+            same,
+            vec![Some(Value::Bool(false)); same.len()],
+            "{unequal:?}"
+        );
+    }
+    // The list built around them goes by position.
+    let rows = db
+        .execute_cypher_with_params(
+            "MATCH (n:Holder) RETURN [n.meta, 1] = [1, $m] AS same",
+            params(fields()),
+        )
+        .expect("compare");
+    assert_eq!(rows[0].get("same"), Some(&Value::Bool(false)));
+}
+
 /// A DOCUMENT property takes the same map and equals it as a parameter.
 #[test]
 fn a_document_property_equals_the_map_it_was_written_from() {

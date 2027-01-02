@@ -1613,10 +1613,11 @@ fn a_fold_never_brings_back_a_posting_a_writer_removed() {
         assert!(lookup.conclude_parts(operation, PartState::InForce));
 
         let mut fold = Transaction::begin(engine, Some(&oracle), oracle.next());
-        assert!(
+        assert_eq!(
             store
                 .move_scope_page_txn(&mut fold, gained, lookup.generation, 16)
                 .unwrap(),
+            Some(1),
             "one posting, moved in one page"
         );
         let mut writer = Transaction::begin(engine, Some(&oracle), oracle.next());

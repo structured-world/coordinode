@@ -106,15 +106,19 @@ Sorts the result. Supports multiple sort keys, ASC (default) and DESC.
 RETURN n.name ORDER BY n.name
 RETURN n.name, n.age ORDER BY n.age DESC, n.name ASC
 RETURN n.name ORDER BY n.age                -- a variable the projection drops
+RETURN n, n.total AS `n.age` ORDER BY n.age    -- the property
+RETURN n, n.total AS `n.age` ORDER BY `n.age`  -- the alias
 ```
 
 A key can read the projection's columns and aliases, and any variable bound
-before the `RETURN` or `WITH` it follows. After `DISTINCT` or an aggregation
-only the projected columns exist: ordering by anything else is refused with
-an error naming the variable. Ordering by a `rand()` / `randomUUID()` /
-`timestamp()` / `now()` alias together with a variable the projection drops is
-refused too, since that value would be computed a second time. Equal keys keep
-no defined order unless a later key decides it.
+before the `RETURN` or `WITH` it follows. An unquoted `n.age` is always the
+property; an alias with a dot in it is read quoted, as it is given. After
+`DISTINCT` or an aggregation only the projected columns exist: ordering by
+anything else is refused with an error naming the variable. Ordering by a
+`rand()` / `randomUUID()` / `timestamp()` / `now()` alias together with a
+variable the projection drops is refused too, since that value would be
+computed a second time. Equal keys keep no defined order unless a later key
+decides it.
 
 #### SKIP and LIMIT ✅
 
@@ -292,6 +296,17 @@ SET n += {name: 'Alice', age: 30}         -- merge (add/update, no delete)
 SET n = {name: 'Alice'}                   -- replace all properties
 SET n:Premium                             -- add an auxiliary label
 SET n.updated = now() ON VIOLATION SKIP   -- skip nodes that violate schema
+```
+
+Items are applied in the order they are written, and an item sees what the ones before it set in its row: `SET n.a = 1, n.b = n.a + 1` stores `2` in `n.b`. A node the row binds under two names shows the change under both: after `MATCH (a:P {k: 1}), (b:P {k: 1})`, `SET a.n = 1, b.n = b.n + 1` stores `2`. A subquery in an item (`COUNT { ... }`, `EXISTS { ... }`, `COLLECT { ... }`) reads the graph, and the row it is given, as they were before the clause, for every row. With `s.tens` at `1` and items numbered 1 and 2:
+
+```cypher
+MATCH (s:Sum)
+SET s.tens = 10,
+    s.outside = s.tens,                                            // 10
+    s.inside = COUNT { MATCH (x:Item) WHERE x.i <= s.tens }        // 1
+WITH s
+RETURN COUNT { MATCH (x:Item) WHERE x.i <= s.tens }                // 2
 ```
 
 A label added with `SET` must be auxiliary or implied by the node's type: a node keeps one type label ([label kinds](#label-kinds-type-implied-and-auxiliary-labels--)).
@@ -538,7 +553,7 @@ CREATE EDGE TYPE CITES WITH (
 
 **Temporal-node mutation semantics** (all routes through the close-current + open-new dance, see [Temporal Edges → Writing temporal nodes](./temporal-edges.md#writing-temporal-nodes)):
 
-- `SET n.<flat>` / `SET n.<nested.path>` / `SET n += {...}` / `SET n = {...}` / `SET doc_push(...)` / `doc_pull` / `doc_add_to_set` / `doc_inc` — close+open. Multi-item SET in one clause = one new version.
+- `SET n.<flat>` / `SET n.<nested.path>` / `SET n += {...}` / `SET n = {...}` / `SET doc_push(...)` / `doc_pull` / `doc_add_to_set` / `doc_inc`: close+open. Multi-item SET in one clause = one new version, whichever names its rows bind the node by. A later row or clause of the statement that changes the version matched again changes the version already opened.
 - `SET n.valid_to = …` — in-place close, no new version. `SET n.valid_from = …` — rejected.
 - `REMOVE n.<flat>` / `REMOVE n.<nested.path>` / `REMOVE n:Label` — close+open with the property/label dropped. `REMOVE n.valid_from` / `REMOVE n.valid_to` — rejected.
 - `DELETE n` — positive bitemporal tombstone (`__deleted__: true` at `valid_from = NOW`); current open version closed; history preserved.
@@ -1068,6 +1083,10 @@ CREATE TEXT INDEX article_idx ON :Article {
 DROP TEXT INDEX doc_body
 ```
 
+The statement returns once this member has indexed the stored texts. A call
+whose deadline passes, or that is cancelled, before then ends with that error;
+the index it published stays, and its build goes on.
+
 `LANGUAGE OVERRIDE` declares the property a node names the language of its
 `auto_detect` texts by, `_language` by default. See
 [which language a text is read in](./extensions#supported-languages).
@@ -1193,6 +1212,12 @@ its own commit, while reads and writes go on. It returns `label`,
 stored states it moved. A statement stopped partway leaves a history that
 still reads the same; running it again completes the move and moves only what
 is left. Running it with the layout already in force moves nothing.
+
+The history of one node is held in memory while it moves, within the
+statement's `query_memory_limit`; a batch ends early rather than exceed it, and
+its memory is free for the next. A node whose history does not fit stops the
+statement with `EXCEEDS_MEMORY_BUDGET`: the batches before it stay moved, and
+the statement repeated with a higher limit moves the rest.
 
 Only a `TEMPORAL` node type has a history layout: a label without a
 definition, a type that is not temporal and a layout of another name are

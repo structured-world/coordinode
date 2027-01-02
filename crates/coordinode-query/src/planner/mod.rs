@@ -6,11 +6,16 @@
 
 pub mod builder;
 pub(crate) mod cypher_types;
+mod elements;
 pub mod expr_lower;
 pub mod logical;
+mod passed_on;
 pub mod push_down;
 pub mod record_revisions;
 pub mod repeats;
+pub(crate) mod statement_names;
+pub(crate) mod subquery_reads;
+mod substitution;
 pub mod text_searches;
 
 pub use builder::{

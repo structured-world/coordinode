@@ -3,6 +3,7 @@
 //! the catalog the pass reads, so a pass over many nodes reads no catalog
 //! and walks no implication per node.
 
+use coordinode_core::budget::BatchedWork;
 use coordinode_core::graph::node::NodeRecord;
 use coordinode_core::schema::label_id::LabelId;
 use coordinode_core::schema::labels::{ImpliedCache, LabelFacts, Membership};
@@ -399,13 +400,20 @@ impl<'a> CatalogMembership<'a> {
             (4 * n + 3) * core::mem::size_of::<LabelId>() + 2 * core::mem::size_of::<usize>(),
         )?;
         let mut implies = Vec::with_capacity(n);
+        let mut bound = self.budget.map(BatchedWork::new);
         for implied in &facts.implies {
+            if let Some(bound) = &mut bound {
+                bound.add(1)?;
+            }
             let Some(implied_id) = self.label_id(implied)? else {
                 return Err(StoreError::Invariant(format!(
                     ":{name} implies :{implied}, which has no identity"
                 )));
             };
             implies.push(implied_id);
+        }
+        if let Some(bound) = bound {
+            bound.hand_over()?;
         }
         drop(read);
         Ok(LabelFacts {
@@ -433,24 +441,32 @@ impl<'a> CatalogMembership<'a> {
         &'r mut self,
         stored: &'r [LabelId],
     ) -> Result<Membership<'r>, StoreError> {
-        if let Some(&primary) = stored.first() {
-            if self.implied.implied(primary).is_none() {
-                // The compiled type's entry three times over with its control
-                // byte, as a hash map holds it; its labels are charged as the
-                // walk reads them.
-                self.charge(
-                    3 * (core::mem::size_of::<(
-                        LabelId,
-                        coordinode_core::schema::labels::ImpliedLabels,
-                    )>() + 1),
-                )?;
-            }
+        if let Some(&primary) = stored.first()
+            && self.implied.implied(primary).is_none()
+        {
+            // The compiled type's entry three times over with its control
+            // byte, as a hash map holds it; its labels are charged as the
+            // walk reads them.
+            self.charge(
+                3 * (core::mem::size_of::<(
+                    LabelId,
+                    coordinode_core::schema::labels::ImpliedLabels,
+                )>() + 1),
+            )?;
+            let mut walked = self.budget.map(BatchedWork::new);
             let mut implied = core::mem::take(&mut self.implied);
-            let compiled = implied.compile(primary, |id| self.facts(id));
+            let compiled = implied.compile(
+                primary,
+                |id| self.facts(id),
+                |units| Ok(walked.as_mut().map_or(Ok(()), |walked| walked.add(units))?),
+            );
             self.implied = implied;
             compiled?.map_err(|e| {
                 StoreError::Invariant(format!("labels imply one another in a cycle: {e:?}"))
             })?;
+            if let Some(walked) = walked {
+                walked.hand_over()?;
+            }
         }
         Ok(self
             .implied

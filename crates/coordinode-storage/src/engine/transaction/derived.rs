@@ -88,6 +88,11 @@ impl DerivedLedger {
         self.keys.contains(key)
     }
 
+    /// How many operations [`Self::seal`] appends at most.
+    pub(crate) fn len(&self) -> usize {
+        self.changes.len()
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.changes.is_empty()
     }

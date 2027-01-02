@@ -21,6 +21,7 @@
 //! - No writes from the batch are visible after restart
 //! - The retained oplog / Raft log ensures consistency
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -141,19 +142,20 @@ pub fn local_record_bytes(key_len: u64, value_len: u64) -> u64 {
 
 /// A mutation to be applied in a write batch. `set` is the place in the
 /// batch's [`WriteBatch::sets`] of the set whose tree it writes; a partition
-/// only the deployment holds goes to the system set's whatever the set.
+/// only the deployment holds goes to the system set's whatever the set. Its
+/// bytes are the batch's own, or lent by the unit it applies.
 #[derive(Debug)]
-pub(crate) enum Mutation {
+pub(crate) enum Mutation<'b> {
     Put {
         set: u8,
         partition: Partition,
-        key: Vec<u8>,
-        value: Vec<u8>,
+        key: Cow<'b, [u8]>,
+        value: Cow<'b, [u8]>,
     },
     Delete {
         set: u8,
         partition: Partition,
-        key: Vec<u8>,
+        key: Cow<'b, [u8]>,
     },
     /// Merge operand for partitions with a registered merge operator (e.g., Adj).
     ///
@@ -163,19 +165,19 @@ pub(crate) enum Mutation {
     Merge {
         set: u8,
         partition: Partition,
-        key: Vec<u8>,
-        operand: Vec<u8>,
+        key: Cow<'b, [u8]>,
+        operand: Cow<'b, [u8]>,
     },
     /// One MVCC range tombstone over the half-open key range `[start, end)`.
     RemoveRange {
         set: u8,
         partition: Partition,
-        start: Vec<u8>,
-        end: Vec<u8>,
+        start: Cow<'b, [u8]>,
+        end: Cow<'b, [u8]>,
     },
 }
 
-impl Mutation {
+impl Mutation<'_> {
     /// The tree this mutation targets: its set's place and its partition.
     fn target(&self) -> (u8, Partition) {
         match self {
@@ -217,7 +219,7 @@ pub struct WriteBatch<'a> {
     sets: smallvec::SmallVec<[Arc<SetTrees>; 2]>,
     /// The place in `sets` of the set staged writes go to.
     current: u8,
-    mutations: Vec<Mutation>,
+    mutations: Vec<Mutation<'a>>,
 }
 
 impl<'a> WriteBatch<'a> {
@@ -284,6 +286,16 @@ impl<'a> WriteBatch<'a> {
         key: impl Into<Vec<u8>>,
         value: impl Into<Vec<u8>>,
     ) {
+        self.stage_put(partition, key.into(), value.into());
+    }
+
+    /// [`Self::put`] of a key and a value the batch may borrow.
+    pub(crate) fn stage_put(
+        &mut self,
+        partition: Partition,
+        key: impl Into<Cow<'a, [u8]>>,
+        value: impl Into<Cow<'a, [u8]>>,
+    ) {
         self.mutations.push(Mutation::Put {
             set: self.current(),
             partition,
@@ -294,6 +306,11 @@ impl<'a> WriteBatch<'a> {
 
     /// Stage a delete operation.
     pub fn delete(&mut self, partition: Partition, key: impl Into<Vec<u8>>) {
+        self.stage_delete(partition, key.into());
+    }
+
+    /// [`Self::delete`] of a key the batch may borrow.
+    pub(crate) fn stage_delete(&mut self, partition: Partition, key: impl Into<Cow<'a, [u8]>>) {
         self.mutations.push(Mutation::Delete {
             set: self.current(),
             partition,
@@ -315,6 +332,16 @@ impl<'a> WriteBatch<'a> {
         key: impl Into<Vec<u8>>,
         operand: impl Into<Vec<u8>>,
     ) {
+        self.stage_merge(partition, key.into(), operand.into());
+    }
+
+    /// [`Self::merge`] of a key and an operand the batch may borrow.
+    pub(crate) fn stage_merge(
+        &mut self,
+        partition: Partition,
+        key: impl Into<Cow<'a, [u8]>>,
+        operand: impl Into<Cow<'a, [u8]>>,
+    ) {
         self.mutations.push(Mutation::Merge {
             set: self.current(),
             partition,
@@ -329,6 +356,16 @@ impl<'a> WriteBatch<'a> {
         partition: Partition,
         start: impl Into<Vec<u8>>,
         end: impl Into<Vec<u8>>,
+    ) {
+        self.stage_remove_range(partition, start.into(), end.into());
+    }
+
+    /// [`Self::remove_range`] of bounds the batch may borrow.
+    pub(crate) fn stage_remove_range(
+        &mut self,
+        partition: Partition,
+        start: impl Into<Cow<'a, [u8]>>,
+        end: impl Into<Cow<'a, [u8]>>,
     ) {
         self.mutations.push(Mutation::RemoveRange {
             set: self.current(),
@@ -434,7 +471,7 @@ impl<'a> WriteBatch<'a> {
         // staged. A partition only the deployment holds lands in the system
         // set's tree whatever set staged it, so its group is keyed by place 0
         // of no set in particular.
-        let mut groups: HashMap<(u8, Partition), Vec<&Mutation>> =
+        let mut groups: HashMap<(u8, Partition), Vec<&Mutation<'_>>> =
             HashMap::with_capacity(Partition::all().len());
         for m in mutations {
             let (set, part) = m.target();
@@ -501,7 +538,7 @@ fn apply_group(
     engine: &Deployment,
     set: &SetTrees,
     part: Partition,
-    group: &[&Mutation],
+    group: &[&Mutation<'_>],
     seqno: lsm_tree::SeqNo,
     cover: Option<coverage::Mark>,
 ) -> StorageResult<()> {
@@ -516,10 +553,14 @@ fn apply_group(
     for mutation in group {
         match mutation {
             Mutation::Put { key, value, .. } => {
-                let value = crate::engine::revision::stored(part, key, value, seqno);
-                batch.insert(addressing.point(key)?, value.as_ref());
-                if let Some(staging) = addressing.staging_point(key) {
-                    batch.insert(staging, value.as_ref());
+                let value = crate::engine::revision::stored(part, key, value, seqno)?;
+                let point = lsm_tree::UserKey::from(addressing.point(key)?);
+                match addressing.staging_point(key) {
+                    Some(staging) => {
+                        batch.insert(point, value.clone());
+                        batch.insert(staging, value);
+                    }
+                    None => batch.insert(point, value),
                 }
             }
             Mutation::Delete { key, .. } => {
@@ -529,10 +570,14 @@ fn apply_group(
                 }
             }
             Mutation::Merge { key, operand, .. } => {
-                let operand = crate::engine::revision::stored(part, key, operand, seqno);
-                batch.merge(addressing.point(key)?, operand.as_ref());
-                if let Some(staging) = addressing.staging_point(key) {
-                    batch.merge(staging, operand.as_ref());
+                let operand = crate::engine::revision::stored(part, key, operand, seqno)?;
+                let point = lsm_tree::UserKey::from(addressing.point(key)?);
+                match addressing.staging_point(key) {
+                    Some(staging) => {
+                        batch.merge(point, operand.clone());
+                        batch.merge(staging, operand);
+                    }
+                    None => batch.merge(point, operand),
                 }
             }
             Mutation::RemoveRange { start, end, .. } => {

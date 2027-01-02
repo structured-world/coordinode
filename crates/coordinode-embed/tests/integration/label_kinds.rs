@@ -204,6 +204,44 @@ fn a_new_temporal_version_keeps_one_type() {
     assert!(err.contains("two type labels"), "{err}");
 }
 
+/// A temporal node is found by an auxiliary label its version valid now has,
+/// and not by one only an earlier version had: the version without the label
+/// ends the one with it, though no row is made of it.
+#[test]
+fn a_temporal_node_is_found_by_the_labels_it_has_now() {
+    let mut db = goals();
+    db.execute_cypher("CREATE NODE TYPE Emp TEMPORAL WITH (name: STRING, valid_from: INT)")
+        .expect("temporal type");
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_micros() as i64
+        - 1_000_000;
+    db.execute_cypher(&format!(
+        "CREATE (:Emp:Policy {{name: 'left', valid_from: {since}}}), \
+         (:Emp {{name: 'came', valid_from: {since}}}), \
+         (:Emp:Policy {{name: 'stayed', valid_from: {since}}})"
+    ))
+    .expect("temporal nodes");
+    db.execute_cypher("MATCH (n:Emp {name: 'left'}) REMOVE n:Policy")
+        .expect("the label left");
+    db.execute_cypher("MATCH (n:Emp {name: 'came'}) SET n:Policy")
+        .expect("the label came");
+    for pattern in ["n:Policy", "n:Emp:Policy"] {
+        let rows = db
+            .execute_cypher(&format!(
+                "MATCH ({pattern}) RETURN n.name AS name ORDER BY name"
+            ))
+            .expect(pattern);
+        let names: Vec<_> = rows.iter().map(|row| row.get("name").cloned()).collect();
+        assert_eq!(
+            names,
+            ["came", "stayed"].map(|name| Some(Value::String(name.into()))),
+            "{pattern}"
+        );
+    }
+}
+
 /// What a declaration may say is checked when it is made.
 #[test]
 fn declarations_are_checked() {

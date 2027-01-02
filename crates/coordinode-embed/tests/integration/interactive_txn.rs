@@ -6,6 +6,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use coordinode_core::graph::types::Value;
 use coordinode_embed::Database;
 use std::time::Duration;
 
@@ -74,6 +75,217 @@ fn read_your_own_writes_within_transaction() {
         .expect("read own write");
     assert_eq!(rows.len(), 1, "read-your-own-writes within the transaction");
     db.commit_transaction(tx).expect("commit");
+}
+
+/// A match from a hub reads what an earlier statement of its transaction
+/// changed in a target that was there before, or in the relationship to it,
+/// whether one reader builds the rows or several, and nobody else does. The
+/// match is the first read after the change. Bug prevented: several readers
+/// took the stored records and none of what the transaction had pending.
+#[test]
+fn a_match_over_many_targets_sees_the_pending_change_of_its_transaction() {
+    const TARGETS: i64 = 6;
+    const CHANGED: i64 = 3;
+    let mut db = open_db();
+    // Large enough that a change inside the document is kept as a change.
+    let text = Value::String("x".repeat(8192));
+    db.execute_cypher_with_params(
+        &format!(
+            "CREATE (h:Hub) WITH h UNWIND range(1, {TARGETS}) AS i \
+             CREATE (h)-[:LINKS {{weight: 1}}]->\
+             (:Target {{idx: i, seen: 0, body: {{count: 1}}, text: $text}})"
+        ),
+        std::collections::HashMap::from([("text".to_string(), text)]),
+    )
+    .expect("a hub and its targets");
+
+    // What a target shows: `seen`, `body.count`, and the relationship's weight.
+    let rows = |changed: [i64; 3]| -> Vec<Vec<Value>> {
+        let shown = |i| if i == CHANGED { changed } else { [0, 1, 1] };
+        (1..=TARGETS)
+            .map(|i| {
+                core::iter::once(i)
+                    .chain(shown(i))
+                    .map(Value::Int)
+                    .collect()
+            })
+            .collect()
+    };
+    let shown = |rows: &[coordinode_query::executor::row::Row]| -> Vec<Vec<Value>> {
+        let names = ["idx", "seen", "count", "weight"];
+        rows.iter()
+            .map(|row| names.map(|name| row.get(name).cloned().expect(name)).into())
+            .collect()
+    };
+    let read = "MATCH (h:Hub)-[r:LINKS]->(t:Target) \
+                RETURN t.idx AS idx, t.seen AS seen, t.body.count AS count, \
+                r.weight AS weight ORDER BY idx";
+    let stored = rows([0, 1, 1]);
+    let target = format!("MATCH (t:Target {{idx: {CHANGED}}})");
+    let changes = [
+        (format!("{target} SET t.seen = 7"), rows([7, 1, 1])),
+        (
+            format!("{target} SET doc_inc(t.body.count, 1)"),
+            rows([0, 2, 1]),
+        ),
+        (
+            format!("MATCH (:Hub)-[r:LINKS]->(:Target {{idx: {CHANGED}}}) SET r.weight = 9"),
+            rows([0, 1, 9]),
+        ),
+    ];
+    // Every way is tried before any is judged: a failure tells which of them
+    // miss the change.
+    let mut missed = Vec::new();
+    for (readers, threshold) in [("one reader", usize::MAX), ("several readers", 1)] {
+        db.set_adaptive_parallel_threshold(threshold);
+        for (change, changed) in &changes {
+            let tx = db.begin_transaction().expect("begin");
+            db.execute_in_transaction(tx, change, None).expect(change);
+            let own = db.execute_in_transaction(tx, read, None).expect(read);
+            let outside = db.execute_cypher(read).expect("a read beside it");
+            db.rollback_transaction(tx).expect("rollback");
+            let after = db.execute_cypher(read).expect("a read after it");
+            assert_eq!(shown(&outside), stored, "{readers}, beside: {change}");
+            assert_eq!(shown(&after), stored, "{readers}, rolled back: {change}");
+            let own = shown(&own);
+            if own != *changed {
+                missed.push((readers, change, own));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "the change is not seen: {missed:#?}");
+}
+
+/// A statement reads the document change an earlier one of its transaction
+/// left pending, whichever way it finds the node, and nobody else does before
+/// the commit. Each way is the first statement after the one change: a second
+/// change, or another read, could stage the record whole for it. Bugs
+/// prevented: a scan and an index lookup read the record as stored; a node was
+/// looked for by the value a pending change took from it.
+#[test]
+fn every_read_sees_the_pending_change_of_its_transaction() {
+    // A text index keeps files.
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut db = Database::open(dir.path()).expect("open db");
+    for index in [
+        "CREATE INDEX by_key ON :Doc(key)",
+        "CREATE TEXT INDEX by_text ON :Doc(text)",
+        r#"CREATE VECTOR INDEX by_vec ON :Doc(vec) OPTIONS {metric: "l2"}"#,
+    ] {
+        db.execute_cypher(index).expect(index);
+    }
+    // Large enough that a change of one property is kept as a change.
+    let text = Value::String(format!("needle {}", "x".repeat(8192)));
+    db.execute_cypher_with_params(
+        "CREATE (:Doc {key: 'a', text: $text, vec: [1.0, 0.0], body: {count: 1}, seen: 0})",
+        std::collections::HashMap::from([("text".to_string(), text)]),
+    )
+    .expect("a document");
+    let returned = "RETURN n.body.count AS count, n.seen AS seen, n.key AS key";
+    // Those that do not name the key.
+    let others = [
+        format!("MATCH (n:Doc) {returned}"),
+        format!("MATCH (n) {returned}"),
+        format!("MATCH (n:Doc) WHERE text_match(n.text, 'needle') {returned}"),
+        format!(
+            "MATCH (n:Doc) WITH n, vector_distance(n.vec, [1.0, 0.0]) AS d \
+             ORDER BY d LIMIT 1 {returned}"
+        ),
+        format!(
+            "MATCH (n:Doc) {returned}, \
+             rrf_score([n.vec, n.text], {{vector: [1.0, 0.0], text: 'needle'}}) AS s \
+             ORDER BY s DESC"
+        ),
+    ];
+    let by_key = |key: &str| {
+        [
+            format!("MATCH (n:Doc {{key: '{key}'}}) {returned}"),
+            format!("UNWIND ['{key}', 'none'] AS k MATCH (n:Doc {{key: k}}) {returned}"),
+        ]
+    };
+    let row = |count: i64, seen: i64, key: &str| {
+        vec![(
+            Value::Int(count),
+            Value::Int(seen),
+            Value::String(key.to_string()),
+        )]
+    };
+    let shown = |rows: Vec<coordinode_query::executor::row::Row>| -> Vec<(Value, Value, Value)> {
+        let of = |row: &coordinode_query::executor::row::Row, name: &str| {
+            row.get(name).cloned().expect("a returned column")
+        };
+        rows.iter()
+            .map(|row| (of(row, "count"), of(row, "seen"), of(row, "key")))
+            .collect()
+    };
+    let stored = row(1, 0, "a");
+    for (change, changed, key) in [
+        ("SET doc_inc(n.body.count, 1)", row(2, 0, "a"), "a"),
+        ("SET n.seen = 7", row(1, 7, "a"), "a"),
+        ("SET n.key = 'c'", row(1, 0, "c"), "c"),
+    ] {
+        let change = format!("MATCH (n:Doc) {change}");
+        let gone = if key == "a" { "c" } else { "a" };
+        let found = others.iter().cloned().chain(by_key(key));
+        let reads = found.map(|read| (read, &changed)).chain(
+            by_key(gone)
+                .into_iter()
+                .map(|read| (read, const { &Vec::new() })),
+        );
+        for (read, expected) in reads {
+            let tx = db.begin_transaction().expect("begin");
+            db.execute_in_transaction(tx, &change, None).expect(&change);
+            let own = db.execute_in_transaction(tx, &read, None).expect(&read);
+            assert_eq!(&shown(own), expected, "{change}, then {read}");
+            let outside = db.execute_cypher(&format!("MATCH (n:Doc) {returned}"));
+            assert_eq!(shown(outside.expect("a scan")), stored, "before the commit");
+            db.rollback_transaction(tx).expect("rollback");
+        }
+    }
+
+    // The changes of several statements land as one record.
+    let tx = db.begin_transaction().expect("begin");
+    for change in [
+        "MATCH (n:Doc) SET doc_inc(n.body.count, 1)",
+        "MATCH (n:Doc) SET n.key = 'c'",
+        "MATCH (n:Doc {key: 'c'}) SET doc_inc(n.body.count, 1)",
+    ] {
+        db.execute_in_transaction(tx, change, None).expect(change);
+    }
+    db.commit_transaction(tx).expect("commit");
+    for read in by_key("c") {
+        let rows = db.execute_cypher(&read).expect(&read);
+        assert_eq!(shown(rows), row(3, 0, "c"), "{read}");
+    }
+}
+
+/// The nodes a transaction has written keep their place among the others in a
+/// scan of their label, a LIMIT included.
+#[test]
+fn a_label_scan_keeps_its_order_over_its_own_writes() {
+    let mut db = open_db();
+    for id in 1..=5 {
+        db.execute_cypher(&format!("CREATE (:Doc {{id: {id}}})"))
+            .expect("a node");
+    }
+    let ids = |rows: Vec<coordinode_query::executor::row::Row>| -> Vec<Value> {
+        rows.iter()
+            .map(|row| row.get("id").cloned().expect("an id"))
+            .collect()
+    };
+    let all = "MATCH (n:Doc) RETURN n.id AS id";
+    let some = "MATCH (n:Doc) RETURN n.id AS id LIMIT 3";
+    let stored = ids(db.execute_cypher(all).expect(all));
+    assert_eq!(stored.len(), 5);
+
+    let tx = db.begin_transaction().expect("begin");
+    let write = "MATCH (n:Doc) WHERE n.id = 1 OR n.id = 3 SET n.own = 1";
+    db.execute_in_transaction(tx, write, None).expect(write);
+    let read = db.execute_in_transaction(tx, all, None).expect(all);
+    assert_eq!(ids(read), stored);
+    let read = db.execute_in_transaction(tx, some, None).expect(some);
+    assert_eq!(ids(read), stored[..3]);
+    db.rollback_transaction(tx).expect("rollback");
 }
 
 #[test]

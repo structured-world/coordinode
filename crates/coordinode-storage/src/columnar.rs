@@ -21,7 +21,9 @@ use coordinode_core::schema::label_id::LabelId;
 use lsm_tree::config::{ColumnEncoding, ColumnEncodingPolicy};
 use lsm_tree::fs::Fs;
 use lsm_tree::rate_limiter::RateLimiter;
-use lsm_tree::table::columnar::{ColumnBatch, column_batch_to_entries, entries_to_column_batch};
+use lsm_tree::table::columnar::{
+    Column, ColumnBatch, TypeTag, column_batch_to_entries, entries_to_column_batch,
+};
 use lsm_tree::{AnyTree, Cache, CapacityPool, Config, InternalValue, ValueType, WriteBufferBudget};
 
 use crate::engine::coverage::{self, Domain};
@@ -125,9 +127,10 @@ pub(crate) fn replace_columnar_rows(
     Ok(())
 }
 
-/// Decode a stored column batch back into its `(key, value)` rows. Used by the
-/// readback path and tests; the projected scan operator decodes only the
-/// columns it needs instead.
+/// Decode a stored column batch back into its `(key, value)` rows, each a copy
+/// the caller owns. A reader that only visits the rows takes them out of the
+/// batch as views into it instead
+/// ([`column_batch_into_entries`](lsm_tree::table::columnar::column_batch_into_entries)).
 ///
 /// # Errors
 ///
@@ -138,6 +141,31 @@ pub fn columnar_batch_rows(batch: &ColumnBatch) -> StorageResult<Vec<(Vec<u8>, V
         .into_iter()
         .map(|e| (e.key.user_key.to_vec(), e.value.to_vec()))
         .collect())
+}
+
+/// The most that `batch` and its rows, taken out of it by
+/// [`column_batch_into_entries`](lsm_tree::table::columnar::column_batch_into_entries),
+/// hold at any moment: the columns, which every key and every value kept whole
+/// is a view into, and a slot for each row. Values kept in any other way are
+/// rebuilt: beside their columns there are then the rebuilt ones, each its
+/// cells and a presence bitmap, and the buffer the last of them is put
+/// together in, no larger than all of them. A variable cell's length takes no
+/// more than its offset in the column did.
+pub(crate) fn batch_room(batch: &ColumnBatch) -> u64 {
+    let size = |columns: &[Column]| -> u64 {
+        columns
+            .iter()
+            .map(|c| (c.data.len() + c.validity.as_ref().map_or(0, Vec::len)) as u64)
+            .sum()
+    };
+    let rows = u64::from(batch.row_count);
+    let rebuilt = match batch.columns.as_slice() {
+        [_, _, _, value] if value.type_tag == TypeTag::Bytes && value.validity.is_none() => 0,
+        [_, _, _, values @ ..] => size(values) + rows * values.len().div_ceil(8) as u64,
+        // Malformed: no row comes out of it.
+        _ => 0,
+    };
+    size(&batch.columns) + 2 * rebuilt + rows * core::mem::size_of::<InternalValue>() as u64
 }
 
 pub(crate) use crate::engine::scope::TABLES_DIR;

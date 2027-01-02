@@ -1,14 +1,15 @@
 //! The revisions of the records a statement's nodes were read from, carried
 //! in its rows from the read of each value to `recordVersion`.
 
-use coordinode_core::budget::{MemoryCharge, QueryBudget};
+use coordinode_core::budget::{BudgetStop, MemoryCharge, QueryBudget};
 use coordinode_core::graph::node::NodeId;
 use coordinode_core::graph::types::Value;
 use coordinode_modality::LocalNodeStore;
 use coordinode_storage::engine::{KeepRevision, Revision, UNKNOWN_REVISION};
 
 use super::eval::EvalError;
-use super::row::{Row, key_entry_bytes, property};
+use super::evaluated::{Evaluated, Scope};
+use super::row::{ColumnsToAdd, Row, property};
 use super::runner::{ExecutionContext, ExecutionError};
 use crate::function::ScalarFn;
 use crate::plan::expr::Expr;
@@ -17,10 +18,10 @@ use crate::planner::record_revisions::AskedRevisions;
 
 /// What every revision column's name starts with, followed by the variable.
 /// No name of a statement holds a backtick, quoted or not, so this is none
-/// of its variables, properties, aliases or renderings; nor is it a binding
-/// the planner names itself (an unnamed node or relationship, a computed
-/// key), whatever the variable is called: no such name holds a colon.
-const MARK: &str = "``version:";
+/// of its variables, properties, aliases or renderings; nor is it the origin
+/// or the kinds kept beside a value, or a binding the planner names itself:
+/// after the backticks they start with, none has this name and one more.
+const MARK: &str = "`version`";
 
 /// The column holding the revision of the node bound to `variable`.
 pub(crate) fn column(variable: &str) -> String {
@@ -30,9 +31,26 @@ pub(crate) fn column(variable: &str) -> String {
     name
 }
 
+/// The variable whose node's revision the column `name` holds, when it is such
+/// a column.
+pub(crate) fn variable_of(name: &str) -> Option<&str> {
+    name.strip_prefix(MARK)
+}
+
 /// Whether `name` is the column of a revision.
 pub(crate) fn is_column(name: &str) -> bool {
-    name.starts_with(MARK)
+    variable_of(name).is_some()
+}
+
+/// The column of `variable`'s revision: a revision, or NULL for a plain value,
+/// allocates nothing itself.
+fn column_to_add(variable: &str) -> ColumnsToAdd {
+    ColumnsToAdd::one((MARK.len() + variable.len()) as u64)
+}
+
+/// What that column takes in a row of `len` columns, at most.
+fn column_growth(len: usize, variable: &str) -> u64 {
+    column_to_add(variable).growth_of(len)
 }
 
 /// What a read keeps of a node's revision and puts in the node's row:
@@ -44,14 +62,12 @@ pub(crate) fn is_column(name: &str) -> bool {
     note = "pass `()` for a node whose revision nobody asked for, `Revision` for one that is asked"
 )]
 pub(crate) trait RowRevision: KeepRevision + Send + Sync {
-    /// Put it in `row`, whose node is bound to `variable`, charging `charge`
-    /// for the column before it is made.
-    fn bind(
-        self,
-        row: &mut Row,
-        variable: &str,
-        charge: &mut MemoryCharge<'_>,
-    ) -> Result<(), ExecutionError>;
+    /// The column [`Self::put`] adds to a row binding a node to `variable`.
+    fn to_add(variable: &str) -> ColumnsToAdd;
+
+    /// Put it in `row`, whose node is bound to `variable`. The caller pays for
+    /// the column [`Self::to_add`] tells of.
+    fn put(self, row: &mut Row, variable: &str);
 
     /// What a value proved to have no single revision keeps.
     fn unknown() -> Self {
@@ -61,38 +77,53 @@ pub(crate) trait RowRevision: KeepRevision + Send + Sync {
 
 impl RowRevision for () {
     #[inline]
-    fn bind(self, _: &mut Row, _: &str, _: &mut MemoryCharge<'_>) -> Result<(), ExecutionError> {
-        Ok(())
+    fn to_add(_: &str) -> ColumnsToAdd {
+        ColumnsToAdd::default()
     }
+
+    #[inline]
+    fn put(self, _: &mut Row, _: &str) {}
 }
 
 impl RowRevision for Revision {
-    fn bind(
-        self,
-        row: &mut Row,
-        variable: &str,
-        charge: &mut MemoryCharge<'_>,
-    ) -> Result<(), ExecutionError> {
+    fn to_add(variable: &str) -> ColumnsToAdd {
+        column_to_add(variable)
+    }
+
+    fn put(self, row: &mut Row, variable: &str) {
         // The timestamp's bits: every u64 is an i64 the same way.
-        let value = Value::Int(self.0.cast_signed());
-        charge.grow(key_entry_bytes(MARK.len() + variable.len()) + value.held_bytes())?;
-        row.insert(column(variable), value);
-        Ok(())
+        row.insert(column(variable), Value::Int(self.0.cast_signed()));
     }
 }
 
-/// Copy the revision `from` was read with to the name `to` in `out`.
-pub(crate) fn pass_on(row: &Row, from: &str, out: &mut Row, to: &str) {
+/// Copy the revision `from` was read with to the name `to` in `out`, charging
+/// `charge` for the column before it is made.
+pub(crate) fn pass_on(
+    row: &Row,
+    from: &str,
+    out: &mut Row,
+    to: &str,
+    charge: &mut MemoryCharge<'_>,
+) -> Result<(), BudgetStop> {
     if let Some(revision) = row.get(&column(from)) {
+        charge.grow(column_growth(out.len(), to))?;
         out.insert(column(to), revision.clone());
     }
+    Ok(())
 }
 
 /// Say that `name` is bound to a plain value in `row`, whatever node the name
 /// was before: the columns read with that node may still be there, and answer
-/// neither for the value nor for its being a node.
-pub(crate) fn bind_value(row: &mut Row, name: &str) {
+/// neither for the value nor for its being a node. `charge` pays for the
+/// column before it is made.
+pub(crate) fn bind_value(
+    row: &mut Row,
+    name: &str,
+    charge: &mut MemoryCharge<'_>,
+) -> Result<(), BudgetStop> {
+    charge.grow(column_growth(row.len(), name))?;
     row.insert(column(name), Value::Null);
+    Ok(())
 }
 
 /// [`bind_value`] in each of `rows`, an operator's finished output, charged
@@ -102,12 +133,12 @@ pub(crate) fn bind_values(
     name: &str,
     ctx: &ExecutionContext<'_>,
 ) -> Result<(), ExecutionError> {
-    let added = key_entry_bytes(MARK.len() + name.len()) + Value::Null.held_bytes();
     ctx.budget.work(rows.len() as u64)?;
-    ctx.hold(rows.len() as u64 * added)?;
+    let mut held = ctx.budget.empty_charge();
     for row in rows {
-        bind_value(row, name);
+        bind_value(row, name, &mut held)?;
     }
+    held.keep_until_query_ends();
     Ok(())
 }
 
@@ -128,10 +159,10 @@ pub(crate) fn bind_created(
 
 /// What becomes of the revisions of a projection's input.
 pub(crate) struct ProjectedRevisions<'p> {
-    /// The names it gives that are asked for a revision, each with the node
-    /// it names bare; `None` for any other value. A name given twice is the
-    /// last one's, as its column is.
-    names: Vec<(&'p str, Option<&'p str>)>,
+    /// The names it gives that are asked for a revision, each with the
+    /// revision's column of the node it names bare; `None` for any other
+    /// value. A name given twice is the last one's, as its column is.
+    names: Vec<(&'p str, Option<String>)>,
     /// The revision columns a copied `*` brings that nobody asks for past the
     /// projection.
     dropped: Vec<String>,
@@ -147,7 +178,7 @@ impl<'p> ProjectedRevisions<'p> {
         above: Option<&AskedRevisions>,
     ) -> Self {
         let is_asked = |name: &str| above.is_some_and(|asked| asked.of(name));
-        let mut names: Vec<(&str, Option<&str>)> = Vec::new();
+        let mut names: Vec<(&str, Option<String>)> = Vec::new();
         let mut copies_all = false;
         for item in given {
             let Some((name, node)) = item else {
@@ -157,6 +188,7 @@ impl<'p> ProjectedRevisions<'p> {
             if !is_asked(name) {
                 continue;
             }
+            let node = node.map(column);
             match names.iter_mut().find(|(earlier, _)| *earlier == name) {
                 Some(earlier) => earlier.1 = node,
                 None => names.push((name, node)),
@@ -172,28 +204,55 @@ impl<'p> ProjectedRevisions<'p> {
         Self { names, dropped }
     }
 
-    /// Give each name in `out`, projected from `row`, the revision of its own
-    /// value, and none of the node a copied `*` left under the name.
-    pub(crate) fn carry(&self, row: &Row, out: &mut Row) {
+    /// Read into `found` the revision of each name's own value in `row`,
+    /// before the projection moves the columns of `row` out: NULL for a plain
+    /// value, `None` for a node without one.
+    pub(crate) fn read(&self, row: &Row, found: &mut Vec<Option<Value>>) {
+        found.clear();
+        found.extend(self.names.iter().map(|(_, node)| match node {
+            None => Some(Value::Null),
+            Some(node) => row.get(node).cloned(),
+        }));
+    }
+
+    /// Give each name in the projected `out` the revision [`Self::read`]
+    /// `found` for it, and none of the node a copied `*` left under the name.
+    /// `charge` pays for each column before it is made.
+    pub(crate) fn give(
+        &self,
+        found: &mut Vec<Option<Value>>,
+        out: &mut Row,
+        charge: &mut MemoryCharge<'_>,
+    ) -> Result<(), BudgetStop> {
         for column in &self.dropped {
             out.remove(column);
         }
-        for (name, node) in &self.names {
-            match node {
-                None => bind_value(out, name),
-                Some(node) => {
-                    out.remove(&column(name));
-                    pass_on(row, node, out, name);
+        for ((name, _), revision) in self.names.iter().zip(found.drain(..)) {
+            let named = column(name);
+            match revision {
+                None => {
+                    out.remove(&named);
+                }
+                Some(revision) => {
+                    charge.grow(column_growth(out.len(), name))?;
+                    out.insert(named, revision);
                 }
             }
         }
+        Ok(())
     }
 }
 
 /// Say in `outer`, before the columns of the subquery's row `inner` are added
 /// to it, what each name bound by `inner` without a revision is: a node with
 /// none to prove, or a plain value. One it keeps comes over with its columns.
-pub(crate) fn shadow(outer: &mut Row, inner: &Row, asked: &AskedRevisions) {
+/// `charge` pays for each column before it is made.
+pub(crate) fn shadow(
+    outer: &mut Row,
+    inner: &Row,
+    asked: &AskedRevisions,
+    charge: &mut MemoryCharge<'_>,
+) -> Result<(), BudgetStop> {
     for name in asked.variables() {
         let revision = column(name);
         if !inner.contains_key(name) || inner.contains_key(&revision) {
@@ -203,8 +262,10 @@ pub(crate) fn shadow(outer: &mut Row, inner: &Row, asked: &AskedRevisions) {
             Some(_) => Value::Int(UNKNOWN_REVISION.cast_signed()),
             None => Value::Null,
         };
+        charge.grow(column_growth(outer.len(), name))?;
         outer.insert(revision, state);
     }
+    Ok(())
 }
 
 /// Add to `names` the revision columns `expr` reads: a row lent to its
@@ -245,12 +306,6 @@ pub(crate) fn add_read_columns(expr: &Expr, names: &mut Vec<String>) {
         }
         other => for_each_child(other, |child| add_read_columns(child, names)),
     }
-}
-
-/// Take every revision column out of `row`: an answer has only what the
-/// statement returns.
-pub(crate) fn drop_columns(row: &mut Row) {
-    row.retain(|name, _| !is_column(name));
 }
 
 /// Leave every node of `rows` this transaction has written without a
@@ -306,22 +361,35 @@ pub(crate) fn forget_written(
 ///
 /// [`EvalError::RevisionUnavailable`] for a node whose value has no committed
 /// revision or none that can be proved, [`EvalError::NotANode`] for an
-/// argument that is no node.
-pub(crate) fn record_version(
+/// argument that is no node; [`EvalError::Budget`] when `budget` does not
+/// cover the bytes.
+pub(crate) fn record_version<'v, 'b>(
     variable: Option<&str>,
     argument: Option<&Value>,
-    row: &Row,
-) -> Result<Value, EvalError> {
+    scope: Scope<'v>,
+    budget: &'b QueryBudget,
+) -> Result<Evaluated<'v, 'b>, EvalError> {
     const NOT_A_NODE: EvalError = EvalError::NotANode("recordVersion");
     let variable = match argument {
-        Some(Value::Null) => return Ok(Value::Null),
+        Some(Value::Null) => return Ok(Evaluated::NULL),
         // A bound node is its id beside the columns read with it.
         Some(Value::Int(_)) => variable.ok_or(NOT_A_NODE)?,
         _ => return Err(NOT_A_NODE),
     };
-    match row.get(&column(variable)) {
+    // A list variable is an element, whatever the row binds to its name.
+    if scope.local_entry(variable).is_some() {
+        return Err(NOT_A_NODE);
+    }
+    let revision = {
+        let _name = budget.reserve((MARK.len() + variable.len()) as u64)?;
+        scope.row_column(&column(variable))
+    };
+    match revision {
         Some(Value::Int(bits)) if bits.cast_unsigned() != UNKNOWN_REVISION => {
-            Ok(Value::Binary(bits.cast_unsigned().to_be_bytes().to_vec()))
+            let token = bits.cast_unsigned().to_be_bytes();
+            Ok(Evaluated::made_within(token.len() as u64, budget, || {
+                Value::Binary(token.to_vec())
+            })?)
         }
         // The name went from a node to a value.
         Some(Value::Null) => Err(NOT_A_NODE),
@@ -329,7 +397,7 @@ pub(crate) fn record_version(
         // Every row of a node names its label: one without a revision was
         // made by this statement, or read from where no single commit wrote
         // it.
-        None if property(row, variable, "__label__").is_some() => {
+        None if scope.column(variable, "__label__").is_some() => {
             Err(EvalError::RevisionUnavailable)
         }
         None => Err(NOT_A_NODE),

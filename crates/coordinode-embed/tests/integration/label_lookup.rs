@@ -628,8 +628,7 @@ fn a_scan_before_the_lookup_is_ready_reads_the_records() {
 
 /// A context broker's mount lookup, as it issues it: the few mounts of one
 /// machine among a store whose bulk is indexed file segments. It reads the
-/// mounts alone, so a statement whose memory limit the segments would break
-/// answers.
+/// mounts alone, whatever is stored beside them.
 #[test]
 fn a_mount_lookup_beside_large_segments_reads_only_mounts() {
     let (mut db, _dir) = open_db();
@@ -654,8 +653,7 @@ fn a_mount_lookup_beside_large_segments_reads_only_mounts() {
         )
         .expect("mount");
     }
-    // Each segment alone is past the statement's limit: a scan that read one
-    // would be refused.
+    // Each segment alone is past the statement's limit.
     let text = "fn segment() {} ".repeat(128 << 10);
     for i in 0..4 {
         db.execute_cypher(&format!("CREATE (:Segment {{i: {i}, text: '{text}'}})"))
@@ -664,6 +662,7 @@ fn a_mount_lookup_beside_large_segments_reads_only_mounts() {
     db.set_query_memory_limit(1 << 20).expect("limit");
     let mut params = std::collections::HashMap::new();
     params.insert("machine_id".to_string(), Value::String("m1".into()));
+    let before = db.engine().node_reads();
     let rows = db
         .execute_cypher_with_params(
             "MATCH (m:ProjectMount {machine_id: $machine_id}) \
@@ -671,6 +670,9 @@ fn a_mount_lookup_beside_large_segments_reads_only_mounts() {
             params,
         )
         .expect("mount lookup");
+    let reads = db.engine().node_reads().since(before);
+    let records = reads.gets + reads.batched_keys + reads.scanned;
+    assert_eq!(records, 3, "not the mounts alone: {reads:?}");
     let mut projects: Vec<String> = rows
         .iter()
         .map(|row| match row.get("project_id") {
@@ -680,14 +682,6 @@ fn a_mount_lookup_beside_large_segments_reads_only_mounts() {
         .collect();
     projects.sort();
     assert_eq!(projects, ["p1", "p2"]);
-    // The same rows found by reading every node are refused.
-    assert!(
-        db.execute_cypher(
-            "MATCH (m) WHERE 'ProjectMount' IN labels(m) AND m.machine_id = 'm1' \
-             RETURN m.project_id AS project_id"
-        )
-        .is_err()
-    );
 }
 
 /// EXPLAIN names the lookup a label scan reads.

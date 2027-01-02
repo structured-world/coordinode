@@ -119,6 +119,34 @@ fn another_pattern_crosses_the_relationship_again() {
     }
 }
 
+/// What the hops of a pattern tell each other takes nothing from a list of
+/// nodes the row holds, whatever the list is called: its elements are nodes
+/// after the pattern as before it. Bug prevented: a list called `crossed` came
+/// out of a pattern of several hops as plain ids.
+#[test]
+fn a_list_of_nodes_goes_through_a_pattern_whatever_it_is_called() {
+    let (mut db, _dir) = open(&GRAPH);
+    for threshold in [1_000_000, 1] {
+        db.set_adaptive_parallel_threshold(threshold);
+        for name in ["crossed", "`crossed`", "met"] {
+            for hops in [
+                "(a)-[:R]->(b:P)-[:R]->(c:P)",
+                "(a)-[:R]-(b:P)-[:R]-(c:P)",
+                "(a)-[:R*1..2]-(b:P)-[:R]-(c:P)",
+            ] {
+                let query = format!(
+                    "MATCH (a:P {{n: 1}}) WITH a, collect(a) AS {name} MATCH {hops} \
+                     WITH c, head({name}) AS first RETURN c.n AS c, first.n AS first"
+                );
+                let rows = run(&mut db, &query);
+                assert_eq!(rows.len(), 1, "{query}: {rows:?}");
+                let found = (number(&rows[0], "c"), number(&rows[0], "first"));
+                assert_eq!(found, (3, 1), "{query} at {threshold}");
+            }
+        }
+    }
+}
+
 /// The relationships a pair has of a discriminated type are each crossed
 /// once: two hops that the same one alone satisfies have no match. The
 /// versions of a temporal one are one relationship.

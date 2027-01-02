@@ -1,6 +1,7 @@
 use super::*;
 use crate::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
 use crate::engine::transaction::{CommitContext, CommitError};
+use coordinode_core::budget::{BudgetStop, CHECK_EVERY};
 use coordinode_core::graph::cardinality::{CardinalityBound, IncidentCount};
 use coordinode_core::schema::definition::{
     EdgeTypeSchema, PropertyDef, PropertyType, encode_edge_type_current_revision_key,
@@ -308,7 +309,16 @@ fn counts_are_evidence_only_after_the_rebuild_covers_them() {
     declare(&f, false, std::slice::from_ref(&d));
     let none = FxHashMap::default();
     assert_eq!(
-        kept_count(&f.engine, node(1), OWNS, d.direction, d.measure, &none).unwrap(),
+        kept_count(
+            &f.engine,
+            node(1),
+            OWNS,
+            d.direction,
+            d.measure,
+            &none,
+            None
+        )
+        .unwrap(),
         None,
         "an uncovered count is never read, however it got there"
     );
@@ -324,7 +334,16 @@ fn counts_are_evidence_only_after_the_rebuild_covers_them() {
         }
     );
     assert_eq!(
-        kept_count(&f.engine, node(1), OWNS, d.direction, d.measure, &none).unwrap(),
+        kept_count(
+            &f.engine,
+            node(1),
+            OWNS,
+            d.direction,
+            d.measure,
+            &none,
+            None
+        )
+        .unwrap(),
         Some(Ok(2))
     );
 
@@ -690,18 +709,12 @@ fn a_posting_written_whole_counts_the_pairs_it_changes() {
     .unwrap();
     commit(&mut t).unwrap();
 
-    let reverse = |target: u64| {
-        committed_posting(&f.engine, &encode_adj_key_reverse(OWNS, node(target)))
-            .unwrap()
-            .as_slice()
-            .to_vec()
+    let stored = |key: Vec<u8>| {
+        let (_, list) = committed_posting(&f.engine, &key, None).unwrap();
+        list.into_uids()
     };
-    assert_eq!(
-        committed_posting(&f.engine, &encode_adj_key_forward(OWNS, node(1)))
-            .unwrap()
-            .as_slice(),
-        &[2, 4]
-    );
+    let reverse = |target: u64| stored(encode_adj_key_reverse(OWNS, node(target)));
+    assert_eq!(stored(encode_adj_key_forward(OWNS, node(1))), [2, 4]);
     assert_eq!(reverse(2), vec![1], "the kept neighbour's side");
     assert_eq!(reverse(3), Vec::<u64>::new(), "the one left");
     assert_eq!(reverse(4), vec![1], "the one added");
@@ -739,7 +752,8 @@ fn counts_survive_a_reopen() {
             OWNS,
             Direction::Incoming,
             CardinalityMeasure::DistinctNeighbours,
-            &none
+            &none,
+            None
         )
         .unwrap(),
         Some(Ok(2))
@@ -889,7 +903,16 @@ fn a_count_of_the_wrong_width_is_an_error() {
         .put(Partition::Counter, &d.counter_key(node(1)), &[1, 2, 3])
         .unwrap();
     let none = FxHashMap::default();
-    assert!(kept_count(&f.engine, node(1), OWNS, d.direction, d.measure, &none).is_err());
+    let read = kept_count(
+        &f.engine,
+        node(1),
+        OWNS,
+        d.direction,
+        d.measure,
+        &none,
+        None,
+    );
+    assert!(read.is_err());
 }
 
 /// A discriminated pair adjacent with no instance behind it has no count to
@@ -1182,7 +1205,7 @@ fn concurrent_first_edges_under_one_upper_bound_land_once() {
     assert_eq!(landed, 1);
     assert_eq!(kept(&f, &d), BTreeMap::from([(node(1), 1)]));
     let none = BTreeMap::new();
-    let stored = enumerated_count(&f.engine, node(1), OWNS, d.direction, &[], &none)
+    let stored = enumerated_count(&f.engine, node(1), OWNS, d.direction, &[], &none, None)
         .unwrap()
         .unwrap();
     assert_eq!(stored.of(d.measure), 1);
@@ -1352,7 +1375,7 @@ fn differential(discriminated: bool) {
             for d in &ds {
                 for (n, count) in model.counts(d) {
                     let counted: IncidentCount =
-                        enumerated_count(&f.engine, n, OWNS, d.direction, &[], &none)
+                        enumerated_count(&f.engine, n, OWNS, d.direction, &[], &none, None)
                             .unwrap()
                             .unwrap();
                     proptest::prop_assert_eq!(counted.of(d.measure) as i64, count);
@@ -1375,4 +1398,367 @@ fn discriminated_counts_follow_the_set_model() {
 #[test]
 fn single_edge_counts_follow_the_set_model() {
     differential(false);
+}
+
+/// Store the posting of the targets of `source` as `targets`, by itself.
+fn store_targets(f: &Fixture, source: u64, targets: std::ops::Range<u64>) {
+    let list = PostingList::from_sorted(targets.collect());
+    f.engine
+        .put(
+            Partition::Adj,
+            &encode_adj_key_forward(OWNS, node(source)),
+            &list.to_bytes().unwrap(),
+        )
+        .unwrap();
+}
+
+/// A commit that drops a large posting of a counted type keeps its members
+/// and the pairs they make within what the statement may hold: with less it
+/// is refused as the budget's stop, a cancelled one as that, and nothing it
+/// wrote stands either way. With enough it lands.
+#[test]
+fn a_commit_dropping_a_large_posting_is_held_to_the_budget() {
+    const TARGETS: u64 = 5_000;
+    let f = fixture();
+    let ds = all_descriptors();
+    declare(&f, false, &ds);
+    store_targets(&f, 1, 10..10 + TARGETS);
+    let key = encode_adj_key_forward(OWNS, node(1));
+
+    let drop_under = |budget: QueryBudget| {
+        let mut t = txn(&f);
+        t.charge_writes_to(Some(Arc::new(budget)));
+        t.delete(Partition::Adj, &key).unwrap();
+        commit(&mut t)
+    };
+    // Less than the ids of the members take, and far more than the one write.
+    let refused = drop_under(QueryBudget::new(TARGETS * 8 / 2));
+    assert!(
+        matches!(refused, Err(CommitError::Budget(BudgetStop::Memory { .. }))),
+        "{refused:?}"
+    );
+    assert!(f.engine.get(Partition::Adj, &key).unwrap().is_some());
+
+    let cancelled = Arc::new(QueryBudget::new(u64::MAX));
+    let mut t = txn(&f);
+    t.charge_writes_to(Some(Arc::clone(&cancelled)));
+    t.delete(Partition::Adj, &key).unwrap();
+    cancelled.cancel();
+    let stopped = commit(&mut t);
+    assert!(
+        matches!(stopped, Err(CommitError::Budget(BudgetStop::Cancelled))),
+        "{stopped:?}"
+    );
+    drop(t);
+    assert!(f.engine.get(Partition::Adj, &key).unwrap().is_some());
+
+    drop_under(QueryBudget::new(64 << 20)).unwrap();
+    assert!(f.engine.get(Partition::Adj, &key).unwrap().is_none());
+}
+
+/// What a plan holds of a large posting is paid for while it holds it and
+/// given back with it, and a cancelled plan ends within a batch of members
+/// rather than at the end of the posting.
+#[test]
+fn a_plan_pays_for_the_pairs_it_holds() {
+    const TARGETS: u64 = 5_000;
+    let f = fixture();
+    declare(&f, false, &all_descriptors());
+    store_targets(&f, 1, 10..10 + TARGETS);
+    let dropped = BTreeMap::from([(
+        (Partition::Adj, encode_adj_key_forward(OWNS, node(1))),
+        None,
+    )]);
+    let types = touched_types(&[], &dropped, None).unwrap();
+
+    let budget = QueryBudget::new(u64::MAX);
+    let counts = plan(&f.engine, &types, &[], &dropped, Some(&budget)).unwrap();
+    assert_eq!(counts.pairs.len() as u64, TARGETS);
+    let places = (size_of::<CountedPair>() + size_of::<PairWrites>()) as u64;
+    assert!(budget.memory_used() >= TARGETS * (8 + places));
+    assert!(budget.work_done() >= TARGETS);
+    let (claims, names) = counts.claims_room();
+    assert_eq!(claims, counts.claims(1).count());
+    assert!(names >= claims * OWNS.len());
+    drop(counts);
+    assert_eq!(budget.memory_used(), 0);
+
+    let cancelled = QueryBudget::new(u64::MAX);
+    cancelled.cancel();
+    let stopped = plan(&f.engine, &types, &[], &dropped, Some(&cancelled));
+    assert!(
+        matches!(stopped, Err(StorageError::Budget(BudgetStop::Cancelled))),
+        "{stopped:?}"
+    );
+    assert!(cancelled.work_done() <= 2 * CHECK_EVERY);
+    assert_eq!(cancelled.memory_used(), 0);
+}
+
+/// The types of a commit are each found once, in the order first touched,
+/// however many there are, and looking for them counts every write: it ends
+/// with its statement and keeps only the list.
+/// Bug prevented: each write was compared with every type found so far, and
+/// nothing stopped that.
+#[test]
+fn many_types_are_each_found_once_within_the_budget() {
+    const WRITES: u64 = 4 * CHECK_EVERY;
+    let none = BTreeMap::new();
+    for types in [1, FEW_TYPES as u64, FEW_TYPES as u64 + 1, WRITES / 2] {
+        let name = |at: u64| format!("T{:05}", at % types);
+        let staged: Vec<_> = (0..WRITES)
+            .map(|at| (encode_adj_key_forward(&name(at), node(at)), AdjOp::Add(1)))
+            .collect();
+        let budget = QueryBudget::new(u64::MAX);
+        let touched = touched_types(&staged, &none, Some(&budget)).unwrap();
+        let found: Vec<&str> = touched.list.iter().map(AsRef::as_ref).collect();
+        assert_eq!(found, (0..types).map(name).collect::<Vec<_>>());
+        assert_eq!(budget.work_done(), WRITES, "{types} types");
+        // Of the list's places, and a key to look one of them up by.
+        let places = touched.list.capacity() * size_of::<TouchedType<'_>>();
+        let kept = budget.memory_used() - places as u64;
+        assert!(kept <= 1 << 10, "{types} types: {kept} beside the list");
+        drop(touched);
+        assert_eq!(budget.memory_used(), 0);
+
+        let cancelled = QueryBudget::new(u64::MAX);
+        cancelled.cancel();
+        let stopped = touched_types(&staged, &none, Some(&cancelled));
+        assert!(
+            matches!(stopped, Err(StorageError::Budget(BudgetStop::Cancelled))),
+            "{stopped:?}"
+        );
+        assert!(cancelled.work_done() <= 2 * CHECK_EVERY);
+        assert_eq!(cancelled.memory_used(), 0);
+    }
+}
+
+/// The types of a commit are found among its writes of relationships alone,
+/// whatever else it writes on either side of them: operands first, then the
+/// postings, then the records, in key order, each looked at counting once.
+#[test]
+fn types_are_found_among_the_writes_of_relationships() {
+    const OTHERS: u64 = 3 * CHECK_EVERY;
+    let mut points: BTreeMap<_, _> = (0..OTHERS)
+        .flat_map(|n| {
+            let key = n.to_be_bytes().to_vec();
+            [Partition::Node, Partition::Schema].map(|part| ((part, key.clone()), None))
+        })
+        .collect();
+    let looked = QueryBudget::new(u64::MAX);
+    let touched = touched_types(&[], &points, Some(&looked)).unwrap();
+    assert!(touched.list.is_empty());
+    assert_eq!(looked.work_done(), 0);
+
+    points.insert((Partition::Adj, encode_adj_key_forward("B", node(1))), None);
+    points.insert((Partition::Adj, encode_adj_key_forward("C", node(1))), None);
+    points.insert(
+        (
+            Partition::EdgeProp,
+            temporal_edgeprop_pair_prefix("A", node(1), node(2)),
+        ),
+        None,
+    );
+    let staged = [(encode_adj_key_forward("D", node(1)), AdjOp::Add(1))];
+    let touched = touched_types(&staged, &points, Some(&looked)).unwrap();
+    let found: Vec<&str> = touched.list.iter().map(AsRef::as_ref).collect();
+    assert_eq!(found, ["D", "B", "C", "A"]);
+    assert_eq!(looked.work_done(), 4);
+}
+
+/// The changes to the counts are paid for with the whole of their keys,
+/// whatever of the type's name is escaped in them, before each is made: with
+/// room for the plan alone they are refused, and all of it is given back.
+#[test]
+fn the_changes_to_the_counts_are_paid_for_before_they_are_made() {
+    const TARGETS: u64 = 16;
+    let f = fixture();
+    let name = "A:".repeat(2_000);
+    let mut schema = EdgeTypeSchema::new(&name);
+    schema.resolve_identity(None).unwrap();
+    for d in all_descriptors() {
+        schema
+            .declare_cardinality(CardinalityDescriptor {
+                edge_type: name.clone(),
+                ..d
+            })
+            .unwrap();
+    }
+    f.engine
+        .put(
+            Partition::Schema,
+            &encode_cardinality_profile_key(&name),
+            &schema.cardinality_profile().unwrap().to_msgpack().unwrap(),
+        )
+        .unwrap();
+    let staged: Vec<_> = (10..10 + TARGETS)
+        .flat_map(|target| {
+            [
+                (encode_adj_key_forward(&name, node(1)), AdjOp::Add(target)),
+                (encode_adj_key_reverse(&name, node(target)), AdjOp::Add(1)),
+            ]
+        })
+        .collect();
+    let none = BTreeMap::new();
+
+    let budget = QueryBudget::new(u64::MAX);
+    let types = touched_types(&staged, &none, Some(&budget)).unwrap();
+    assert_eq!(types.list.len(), 1);
+    // The list, the name of its own and a key to look it up by.
+    let listed = budget.memory_used();
+    assert!(listed >= (name.len() + edge_type_key_len(&name)) as u64);
+    let mut counts = plan(&f.engine, &types, &staged, &none, Some(&budget)).unwrap();
+    drop(types);
+    let planned = budget.memory_used();
+    // The name beside the type, and in each constraint of its profile.
+    assert!(planned >= 5 * name.len() as u64);
+    counts
+        .derive_changes(&f.engine, &none, Some(&budget))
+        .unwrap()
+        .unwrap();
+    // Two of the one source, two of each target.
+    let changes = counts.changes();
+    assert_eq!(changes.len() as u64, 2 + 2 * TARGETS);
+    let keys: usize = changes.keys().map(Vec::capacity).sum();
+    assert!(budget.memory_used() >= planned + keys as u64);
+    drop(counts);
+    assert_eq!(budget.memory_used(), 0);
+
+    // Room for the plan and for half of the keys.
+    let short = QueryBudget::new(planned + listed + keys as u64 / 2);
+    let types = touched_types(&staged, &none, Some(&short)).unwrap();
+    let mut counts = plan(&f.engine, &types, &staged, &none, Some(&short)).unwrap();
+    drop(types);
+    let refused = counts.derive_changes(&f.engine, &none, Some(&short));
+    assert!(
+        matches!(
+            refused,
+            Err(StorageError::Budget(BudgetStop::Memory { .. }))
+        ),
+        "{refused:?}"
+    );
+    drop(counts);
+    assert_eq!(short.memory_used(), 0);
+}
+
+/// A commit that writes no counted type is not walked for a count: the plan
+/// is empty and does no work for the writes.
+#[test]
+fn a_write_of_an_uncounted_type_costs_the_plan_nothing() {
+    let f = fixture();
+    let staged: Vec<_> = (0..3 * CHECK_EVERY)
+        .map(|target| (encode_adj_key_forward("KNOWS", node(1)), AdjOp::Add(target)))
+        .collect();
+    let none = BTreeMap::new();
+    let budget = QueryBudget::new(u64::MAX);
+    let types = touched_types(&staged, &none, None).unwrap();
+    let counts = plan(&f.engine, &types, &staged, &none, Some(&budget)).unwrap();
+    assert!(counts.is_empty());
+    assert_eq!(budget.work_done(), 0);
+    assert_eq!(budget.memory_peak(), 0);
+}
+
+/// The stored instances of a pair and the staged writes of it are counted
+/// beside each other as a set of identities would be: an instance written
+/// again is one, a removed one is gone, a new one comes wherever its key
+/// falls, and removing one that is not there changes nothing. Neither list is
+/// held for it, and a cancelled count ends within a batch.
+#[test]
+fn the_instances_of_a_pair_are_counted_as_they_are_walked() {
+    const STORED: u64 = 6_000;
+    let f = fixture();
+    declare(&f, true, &all_descriptors());
+    let key = |n: u64| instance_key(1, 2, &n.to_be_bytes());
+    // The stored instances stand at the even places from ten on.
+    let mut held = BTreeSet::new();
+    for n in (10..10 + STORED).step_by(2) {
+        f.engine
+            .put(Partition::EdgeProp, &key(n), b"facets")
+            .unwrap();
+        held.insert(n);
+    }
+    // Before the first one, between them, over them and past the last.
+    let mut staged = BTreeMap::new();
+    let mut left = held.clone();
+    for n in (0..20 + STORED).step_by(3) {
+        let written = n % 4 != 0;
+        staged.insert(
+            (Partition::EdgeProp, key(n)),
+            written.then(|| b"facets".to_vec()),
+        );
+        if written {
+            left.insert(n);
+        } else {
+            left.remove(&n);
+        }
+    }
+    // Another pair's instance is none of this one's.
+    staged.insert(
+        (Partition::EdgeProp, instance_key(1, 3, b"k")),
+        Some(b"facets".to_vec()),
+    );
+    let prefix = temporal_edgeprop_pair_prefix(OWNS, node(1), node(2));
+
+    let budget = QueryBudget::new(u64::MAX);
+    let mut visited = Some(BatchedWork::new(&budget));
+    let counted = pair_entries(&f.engine, &prefix, &staged, &mut visited).unwrap();
+    hand_over(visited).unwrap();
+    assert_eq!(
+        counted,
+        PairChange {
+            before: held.len() as u64,
+            after: left.len() as u64
+        }
+    );
+    assert!(budget.work_done() >= held.len() as u64);
+    assert_eq!(budget.memory_peak(), 0);
+
+    let cancelled = QueryBudget::new(u64::MAX);
+    cancelled.cancel();
+    let mut visited = Some(BatchedWork::new(&cancelled));
+    let stopped = pair_entries(&f.engine, &prefix, &staged, &mut visited);
+    assert!(
+        matches!(stopped, Err(StorageError::Budget(BudgetStop::Cancelled))),
+        "{stopped:?}"
+    );
+}
+
+/// A scope counted by reading its edges is read within the budget: the count
+/// is the same with one and without, too little room refuses it, and what it
+/// read is given back.
+#[test]
+fn an_enumerated_scope_is_held_to_the_budget() {
+    const TARGETS: u64 = 5_000;
+    let f = fixture();
+    declare(&f, false, &all_descriptors());
+    store_targets(&f, 1, 10..10 + TARGETS);
+    // One more staged, one stored staged away.
+    let forward = encode_adj_key_forward(OWNS, node(1));
+    let staged = [
+        (forward.clone(), AdjOp::Add(5)),
+        (forward, AdjOp::Remove(10)),
+    ];
+    let none = BTreeMap::new();
+    let count = |budget: Option<&QueryBudget>| {
+        let direction = Direction::Outgoing;
+        enumerated_count(&f.engine, node(1), OWNS, direction, &staged, &none, budget)
+    };
+    let whole = Some(IncidentCount {
+        instances: TARGETS,
+        neighbours: TARGETS,
+    });
+    assert_eq!(count(None).unwrap(), whole);
+    let enough = QueryBudget::new(1 << 20);
+    assert_eq!(count(Some(&enough)).unwrap(), whole);
+    assert!(enough.memory_peak() >= TARGETS * 8);
+    assert_eq!(enough.memory_used(), 0);
+    let short = QueryBudget::new(TARGETS * 8 / 2);
+    let refused = count(Some(&short));
+    assert!(
+        matches!(
+            refused,
+            Err(StorageError::Budget(BudgetStop::Memory { .. }))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(short.memory_used(), 0);
 }

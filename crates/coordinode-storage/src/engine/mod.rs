@@ -39,6 +39,7 @@ pub mod metadata;
 pub mod metered_fs;
 pub(crate) mod namespace_reaper;
 pub(crate) mod node_copies;
+pub mod node_deltas;
 #[cfg(any(test, feature = "test-faults"))]
 pub mod node_reads;
 pub mod open_sets;
@@ -69,7 +70,6 @@ pub mod transaction;
 pub mod tree_set;
 pub(crate) mod unsynced_fs;
 pub mod vector_keys;
-pub(crate) mod wait;
 
 pub use compaction::CompactionStrategyKind;
 

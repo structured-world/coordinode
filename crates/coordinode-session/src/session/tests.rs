@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 
+use coordinode_core::budget::{DEFAULT_QUERY_MEMORY_LIMIT, QueryBudget};
 use coordinode_core::graph::node::NodeId;
 use coordinode_core::graph::types::Value;
-use coordinode_core::operations::OperationsView;
+use coordinode_core::operations::{OperationsView, SessionSnapshot};
 use coordinode_core::txn::command::{ExpectedVersion, StatementTimeout, TimeoutOutcome};
 use coordinode_core::txn::timestamp::Timestamp;
 use coordinode_core::txn::transaction::CommitReceipt;
@@ -1784,8 +1785,6 @@ async fn a_commit_waiting_for_its_turn_ends_with_its_cancel_or_its_time() {
 /// first and only it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelled_statements_waiting_for_their_turn_leave_nothing_behind() {
-    use coordinode_core::operations::OperationsView;
-
     let (gated, _rolled_back) = Gated::new();
     let _opens = OpensGate(Arc::clone(&gated));
     let two = SlotCount::new(2).expect("slots");
@@ -1799,7 +1798,7 @@ async fn cancelled_statements_waiting_for_their_turn_leave_nothing_behind() {
     let (op_tx, op_rx) = mpsc::channel(64);
     let (ev_tx, mut ev_rx) = mpsc::channel(64);
     let run = tokio::spawn(manager.open("test".into()).run(op_rx, ev_tx));
-    let in_flight = || registry.sessions().first().map_or(0, |s| s.in_flight);
+    let in_flight = || in_flight_of(&registry);
     async fn until(what: &str, done: impl Fn() -> bool) {
         let met = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !done() {
@@ -1883,8 +1882,16 @@ async fn eventually(what: &str, done: impl Fn() -> bool) {
     assert!(met.is_ok(), "{what}");
 }
 
+/// The sessions the registry lists.
+fn listed(registry: &SessionRegistry) -> Vec<SessionSnapshot> {
+    let budget = QueryBudget::new(DEFAULT_QUERY_MEMORY_LIMIT);
+    registry
+        .sessions(&mut budget.empty_charge())
+        .expect("room for the listing")
+}
+
 fn in_flight_of(registry: &SessionRegistry) -> u64 {
-    registry.sessions().first().map_or(0, |s| s.in_flight)
+    listed(registry).first().map_or(0, |s| s.in_flight)
 }
 
 fn is_error(event: &SessionEvent, code: ErrorCode) -> bool {
@@ -2113,7 +2120,7 @@ async fn an_unread_session_that_closes_leaves_nothing_behind() {
         in_flight_of(&registry) == 1 && slots.available() == 2
     })
     .await;
-    assert_eq!(registry.sessions().len(), 1, "the session is still open");
+    assert_eq!(listed(&registry).len(), 1, "the session is still open");
     assert!(gated.order.lock().is_empty(), "nothing else ran");
 
     gated.gate.add_permits(1);
@@ -2121,7 +2128,7 @@ async fn an_unread_session_that_closes_leaves_nothing_behind() {
         in_flight_of(&registry) == 0 && slots.available() == 3
     })
     .await;
-    assert_eq!(registry.sessions().len(), 1, "the session is still open");
+    assert_eq!(listed(&registry).len(), 1, "the session is still open");
     assert_eq!(gated.order.lock().as_slice(), ["held first"]);
 
     drop(op_tx);
@@ -2205,14 +2212,12 @@ async fn a_step_given_up_passes_its_place_to_the_one_before_it() {
 /// them runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn statements_waiting_for_their_turn_end_when_the_stream_closes() {
-    use coordinode_core::operations::OperationsView;
-
     let (op_tx, ev_rx, slots, gated, run, registry) = three_in_one_transaction().await;
     let _opens = OpensGate(Arc::clone(&gated));
 
     drop(ev_rx);
     // Nothing of them stays behind waiting for the first.
-    let in_flight = || registry.sessions().first().map_or(0, |s| s.in_flight);
+    let in_flight = || in_flight_of(&registry);
     let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while in_flight() != 1 {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -2568,7 +2573,7 @@ async fn closing_the_stream_detaches_its_transactions() {
         "{:?}",
         recording.calls()
     );
-    assert!(registry.sessions().is_empty(), "the session is gone");
+    assert!(listed(&registry).is_empty(), "the session is gone");
 }
 
 /// A session's attachments follow its commands: begun and used transactions
@@ -2603,7 +2608,11 @@ async fn attachments_follow_the_commands_a_session_sends() {
     answer(2, statement("in-begun", Some(begun))).await;
     answer(3, statement("used", Some(txid(42)))).await;
     let attached = |registry: &SessionRegistry| {
-        let mut attached = registry.sessions()[0].attached.clone();
+        let mut attached: Vec<String> = listed(registry)[0]
+            .attached
+            .iter()
+            .map(ToString::to_string)
+            .collect();
         attached.sort();
         attached
     };

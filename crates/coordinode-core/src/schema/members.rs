@@ -11,6 +11,9 @@ use core::cmp::Ordering;
 
 use rmpv::Value;
 
+use crate::budget::{Meter, Unmetered, put_in_order, sort_bytes, sort_metered};
+use crate::graph::types::document_copied_bytes_metered;
+
 /// What a document breaks of the unordered members declared for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemberError {
@@ -28,6 +31,9 @@ pub enum MemberError {
     },
 }
 
+/// The fields of a map, each its name and its value.
+type Fields = [(Value, Value)];
+
 /// The declared paths still leading somewhere below the value in hand, each
 /// cut down to what remains of it.
 pub(crate) type Remaining<'p, S> = Vec<&'p [S]>;
@@ -37,23 +43,30 @@ pub(crate) fn ends_here<S>(paths: &[&[S]]) -> bool {
     paths.iter().any(|p| p.is_empty())
 }
 
-/// The paths that go on below the value in hand.
+/// The paths that go on below the value in hand. Takes no more memory than
+/// `paths`.
 pub(crate) fn below<'p, S>(paths: &[&'p [S]]) -> Remaining<'p, S> {
-    paths.iter().copied().filter(|p| !p.is_empty()).collect()
+    listed(paths.iter().copied().filter(|p| !p.is_empty()))
 }
 
-/// The paths that go on through field `key`, without it.
+/// The paths that go on through field `key`, without it. Takes no more memory
+/// than `paths`.
 pub(crate) fn through<'p, S: AsRef<str>>(paths: &[&'p [S]], key: &Value) -> Remaining<'p, S> {
     let Some(key) = key.as_str() else {
         return Vec::new();
     };
-    paths
-        .iter()
-        .filter_map(|p| match p.split_first() {
-            Some((first, rest)) if first.as_ref() == key => Some(rest),
-            _ => None,
-        })
-        .collect()
+    listed(paths.iter().filter_map(|p| match p.split_first() {
+        Some((first, rest)) if first.as_ref() == key => Some(rest),
+        _ => None,
+    }))
+}
+
+/// A list with room for `paths` alone: one grown as they come takes more, and
+/// one with room for all there may be is made for none.
+fn listed<'p, S: 'p>(paths: impl Iterator<Item = &'p [S]> + Clone) -> Remaining<'p, S> {
+    let mut list = Vec::with_capacity(paths.clone().count());
+    list.extend(paths);
+    list
 }
 
 /// The kinds of value, in the order values of different kinds sort in. Every
@@ -133,221 +146,439 @@ fn number_order(a: Number, b: Number) -> Ordering {
 /// A total order of values, by kind and then by content: lists element by
 /// element, maps pair by pair as they stand. Two values are the same value
 /// exactly when it calls them equal, once their maps and declared lists
-/// stand in this order ([`canonical`]).
-fn order(a: &Value, b: &Value) -> Ordering {
+/// stand in this order ([`canonical`]). Each pair of values compared is a unit
+/// of work of `meter`.
+fn order<M: Meter>(a: &Value, b: &Value, meter: &mut M) -> Result<Ordering, M::Stop> {
+    meter.work(1)?;
     if let (Some(a), Some(b)) = (number(a), number(b)) {
-        return number_order(a, b);
+        return Ok(number_order(a, b));
     }
-    match (a, b) {
+    Ok(match (a, b) {
         (Value::Boolean(a), Value::Boolean(b)) => a.cmp(b),
         (Value::String(a), Value::String(b)) => a.as_bytes().cmp(b.as_bytes()),
         (Value::Binary(a), Value::Binary(b)) => a.cmp(b),
-        (Value::Array(a), Value::Array(b)) => a
-            .iter()
-            .zip(b)
-            .map(|(a, b)| order(a, b))
-            .find(|o| o.is_ne())
-            .unwrap_or_else(|| a.len().cmp(&b.len())),
-        (Value::Map(a), Value::Map(b)) => a
-            .iter()
-            .zip(b)
-            .map(|((ak, av), (bk, bv))| order(ak, bk).then_with(|| order(av, bv)))
-            .find(|o| o.is_ne())
-            .unwrap_or_else(|| a.len().cmp(&b.len())),
+        (Value::Array(a), Value::Array(b)) => {
+            for (a, b) in a.iter().zip(b) {
+                let order = order(a, b, meter)?;
+                if order.is_ne() {
+                    return Ok(order);
+                }
+            }
+            a.len().cmp(&b.len())
+        }
+        (Value::Map(a), Value::Map(b)) => {
+            for ((a_key, a), (b_key, b)) in a.iter().zip(b) {
+                let mut found = order(a_key, b_key, meter)?;
+                if found.is_eq() {
+                    found = order(a, b, meter)?;
+                }
+                if found.is_ne() {
+                    return Ok(found);
+                }
+            }
+            a.len().cmp(&b.len())
+        }
         (Value::Ext(at, a), Value::Ext(bt, b)) => at.cmp(bt).then_with(|| a.cmp(b)),
         _ => rank(a).cmp(&rank(b)),
-    }
+    })
+}
+
+/// A copy of `value` as it stands, `meter` paying for all of it outside the
+/// value itself, each value in it a unit of its work before any is copied.
+fn copied<M: Meter>(value: &Value, meter: &mut M) -> Result<Value, M::Stop> {
+    let bytes = document_copied_bytes_metered(value, meter)?;
+    // The slot of the value is of the list it goes into.
+    meter.scratch(bytes - size_of::<Value>() as u64)?;
+    Ok(value.clone())
 }
 
 /// `value` with every map's fields and every declared list's members in
-/// [`order`]: the one form all values that are the same value share.
-fn canonical<S: AsRef<str>>(value: &Value, paths: &[&[S]]) -> Value {
+/// [`order`]: the one form all values that are the same value share. `meter`
+/// goes on paying for the copy, except the slot of the value itself.
+fn canonical<S: AsRef<str>, M: Meter>(
+    value: &Value,
+    paths: &[&[S]],
+    meter: &mut M,
+) -> Result<Value, M::Stop> {
     match value {
         Value::Map(fields) => {
-            let mut fields: Vec<(Value, Value)> = fields
-                .iter()
-                .map(|(key, value)| (key.clone(), canonical(value, &through(paths, key))))
-                .collect();
-            fields.sort_by(|(a, _), (b, _)| order(a, b));
-            Value::Map(fields)
+            meter.work(1)?;
+            let before = meter.held();
+            // One list of the paths going on at a time, no longer than this.
+            meter.scratch(size_of_val(paths) as u64)?;
+            let fields = by_name(fields, meter)?;
+            let aside = meter.held() - before;
+            meter.scratch(size_of::<(Value, Value)>() as u64 * fields.len() as u64)?;
+            let mut copy = Vec::with_capacity(fields.len());
+            for (key, value) in fields {
+                let value = canonical(value, &through(paths, key), meter)?;
+                copy.push((copied(key, meter)?, value));
+            }
+            let kept = meter.held() - before - aside;
+            meter.settle(before, kept)?;
+            Ok(Value::Map(copy))
         }
         Value::Array(items) => {
+            meter.work(1)?;
+            let before = meter.held();
+            meter.scratch(size_of_val(paths) as u64)?;
+            let aside = meter.held() - before;
             let inner = below(paths);
-            let mut items: Vec<Value> = items.iter().map(|i| canonical(i, &inner)).collect();
-            if ends_here(paths) {
-                items.sort_by(order);
-            }
-            Value::Array(items)
+            let copy = if ends_here(paths) {
+                members_in_order(items, &inner, meter)?
+            } else {
+                canonical_items(items, &inner, meter)?
+            };
+            let kept = meter.held() - before - aside;
+            meter.settle(before, kept)?;
+            Ok(Value::Array(copy))
         }
-        other => other.clone(),
+        other => copied(other, meter),
     }
+}
+
+/// The [`canonical`] form of each of `items`, which `meter` goes on paying
+/// for.
+fn canonical_items<S: AsRef<str>, M: Meter>(
+    items: &[Value],
+    inner: &[&[S]],
+    meter: &mut M,
+) -> Result<Vec<Value>, M::Stop> {
+    meter.scratch(size_of_val(items) as u64)?;
+    let mut copy = Vec::with_capacity(items.len());
+    for item in items {
+        copy.push(canonical(item, inner, meter)?);
+    }
+    Ok(copy)
+}
+
+/// The members `items` of a declared list, each in its [`canonical`] form, in
+/// [`order`]. `meter` goes on paying for them.
+fn members_in_order<S: AsRef<str>, M: Meter>(
+    items: &[Value],
+    inner: &[&[S]],
+    meter: &mut M,
+) -> Result<Vec<Value>, M::Stop> {
+    let mut members = canonical_items(items, inner, meter)?;
+    let before = meter.held();
+    let mut order = places_in_order(0..members.len(), |at| &members[at], meter)?;
+    put_in_order(&mut members, &mut order, meter)?;
+    drop(order);
+    meter.settle(before, 0)?;
+    Ok(members)
+}
+
+/// The numbers `places` in the [`order`] of the values `at` finds there. The
+/// numbers stay paid for by `meter`, the room they were sorted in does not.
+fn places_in_order<'v, M: Meter>(
+    places: core::ops::Range<usize>,
+    at: impl Fn(usize) -> &'v Value,
+    meter: &mut M,
+) -> Result<Vec<usize>, M::Stop> {
+    let count = places.len();
+    meter.scratch((count * size_of::<usize>()) as u64)?;
+    let before = meter.held();
+    meter.scratch(sort_bytes::<usize>(count))?;
+    let mut places: Vec<usize> = places.collect();
+    sort_metered(&mut places, meter, |&x, &y, meter| {
+        order(at(x), at(y), meter)
+    })?;
+    meter.settle(before, 0)?;
+    Ok(places)
 }
 
 /// Whether `a` and `b` are the same document under the unordered members
 /// `sets` declares: the fields of a map by name, the members of a declared
 /// list as a whole whatever their order, any other list by position.
-pub fn same_document<S: AsRef<str>>(a: &Value, b: &Value, sets: &[&[S]]) -> bool {
-    same(a, b, sets)
-}
-
-fn same<S: AsRef<str>>(a: &Value, b: &Value, paths: &[&[S]]) -> bool {
-    match (a, b) {
+///
+/// Nothing is copied but the members of a declared list that stand in another
+/// order. `meter` counts the values compared and pays for what the comparison
+/// allocates before it does; none of that is held when it returns.
+///
+/// # Errors
+///
+/// What `meter` stopped the comparison with.
+pub fn same_document<S: AsRef<str>, M: Meter>(
+    a: &Value,
+    b: &Value,
+    sets: &[&[S]],
+    meter: &mut M,
+) -> Result<bool, M::Stop> {
+    let before = meter.held();
+    let same = match (a, b) {
         (Value::Map(left), Value::Map(right)) => {
-            left.len() == right.len() && same_fields(left, right, paths)
+            meter.work(1)?;
+            left.len() == right.len() && same_fields(left, right, sets, meter)?
         }
         (Value::Array(left), Value::Array(right)) => {
-            if left.len() != right.len() {
-                return false;
-            }
-            let inner = below(paths);
-            let in_place = || left.iter().zip(right).all(|(l, r)| same(l, r, &inner));
-            if !ends_here(paths) {
-                return in_place();
-            }
-            // Members in the same order are the common case and need no copy.
-            in_place() || {
-                let sorted = |items: &[Value]| {
-                    let mut items: Vec<Value> =
-                        items.iter().map(|i| canonical(i, &inner)).collect();
-                    items.sort_by(order);
-                    items
-                };
-                let (left, right) = (sorted(left), sorted(right));
-                left.iter().zip(&right).all(|(l, r)| order(l, r).is_eq())
-            }
+            meter.work(1)?;
+            left.len() == right.len() && same_items(left, right, sets, meter)?
         }
-        _ => order(a, b).is_eq(),
+        _ => return Ok(order(a, b, meter)?.is_eq()),
+    };
+    meter.settle(before, 0)?;
+    Ok(same)
+}
+
+/// Whether two lists of one length are the same list. What it allocates stays
+/// paid for by `meter`.
+fn same_items<S: AsRef<str>, M: Meter>(
+    left: &[Value],
+    right: &[Value],
+    paths: &[&[S]],
+    meter: &mut M,
+) -> Result<bool, M::Stop> {
+    meter.scratch(size_of_val(paths) as u64)?;
+    let inner = below(paths);
+    // Members in the same order are the common case and need no copy.
+    let mut in_place = true;
+    for (l, r) in left.iter().zip(right) {
+        if !same_document(l, r, &inner, meter)? {
+            in_place = false;
+            break;
+        }
     }
+    if in_place || !ends_here(paths) {
+        return Ok(in_place);
+    }
+    let left = members_in_order(left, &inner, meter)?;
+    let right = members_in_order(right, &inner, meter)?;
+    same_order(&left, &right, meter)
+}
+
+/// Whether two lists in their [`canonical`] form are the same one.
+fn same_order<M: Meter>(left: &[Value], right: &[Value], meter: &mut M) -> Result<bool, M::Stop> {
+    for (l, r) in left.iter().zip(right) {
+        if order(l, r, meter)?.is_ne() {
+            return Ok(false);
+        }
+    }
+    Ok(left.len() == right.len())
+}
+
+/// How many fields of two maps, from the first on, stand under the same
+/// names.
+fn aligned<M: Meter>(
+    left: &[(Value, Value)],
+    right: &[(Value, Value)],
+    meter: &mut M,
+) -> Result<usize, M::Stop> {
+    let mut count = 0;
+    for ((l, _), (r, _)) in left.iter().zip(right) {
+        if order(l, r, meter)?.is_ne() {
+            break;
+        }
+        count += 1;
+    }
+    Ok(count)
 }
 
 /// Whether two maps of one length hold the same fields. Fields standing in
 /// the same order are compared in place; from the first that does not, both
-/// maps are read in the order of their names.
-fn same_fields<S: AsRef<str>>(
+/// maps are read in the order of their names. What it allocates stays paid
+/// for by `meter`.
+fn same_fields<S: AsRef<str>, M: Meter>(
     left: &[(Value, Value)],
     right: &[(Value, Value)],
     paths: &[&[S]],
-) -> bool {
-    let pair = |(lk, lv): &(Value, Value), (rk, rv): &(Value, Value)| {
-        order(lk, rk).is_eq() && same(lv, rv, &through(paths, lk))
-    };
-    let aligned = left
-        .iter()
-        .zip(right)
-        .take_while(|((lk, _), (rk, _))| order(lk, rk).is_eq())
-        .count();
-    if !left
-        .iter()
-        .zip(right)
-        .take(aligned)
-        .all(|(l, r)| pair(l, r))
-    {
-        return false;
+    meter: &mut M,
+) -> Result<bool, M::Stop> {
+    // One list of the paths going on at a time, no longer than this.
+    meter.scratch(size_of_val(paths) as u64)?;
+    let aligned = aligned(left, right, meter)?;
+    let (in_place, left) = left.split_at(aligned);
+    let (beside, right) = right.split_at(aligned);
+    for ((key, l), (_, r)) in in_place.iter().zip(beside) {
+        if !same_document(l, r, &through(paths, key), meter)? {
+            return Ok(false);
+        }
     }
-    if aligned == left.len() {
-        return true;
+    if left.is_empty() {
+        return Ok(true);
     }
-    let (left, right) = (by_name(&left[aligned..]), by_name(&right[aligned..]));
-    left.iter().zip(&right).all(|(l, r)| pair(l, r))
+    let (left, right) = (by_name(left, meter)?, by_name(right, meter)?);
+    for ((l_key, l), (r_key, r)) in left.into_iter().zip(right) {
+        if order(l_key, r_key, meter)?.is_ne()
+            || !same_document(l, r, &through(paths, l_key), meter)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// `value` made ready to be compared many times under `sets`: every
 /// declared list holds its members in the one order all equal lists share,
 /// each member in its canonical form; everything else stands as it was. A
 /// comparison against it ([`same_prepared`]) then orders only the other
-/// side.
-pub fn prepare<S: AsRef<str>>(value: &Value, sets: &[&[S]]) -> Value {
+/// side. `meter` pays for the copy, except the slot of the value itself, and
+/// for what making it takes besides.
+///
+/// # Errors
+///
+/// What `meter` stopped with.
+pub fn prepare<S: AsRef<str>, M: Meter>(
+    value: &Value,
+    sets: &[&[S]],
+    meter: &mut M,
+) -> Result<Value, M::Stop> {
     if sets.is_empty() {
-        return value.clone();
+        return copied(value, meter);
     }
-    match value {
-        Value::Map(fields) => Value::Map(
-            fields
-                .iter()
-                .map(|(key, value)| (key.clone(), prepare(value, &through(sets, key))))
-                .collect(),
-        ),
+    let before = meter.held();
+    // One list of the paths going on at a time, no longer than this.
+    meter.scratch(size_of_val(sets) as u64)?;
+    let aside = meter.held() - before;
+    let prepared = match value {
+        Value::Map(fields) => {
+            meter.scratch(size_of_val(&fields[..]) as u64)?;
+            let mut copy = Vec::with_capacity(fields.len());
+            for (key, value) in fields {
+                let value = prepare(value, &through(sets, key), meter)?;
+                copy.push((copied(key, meter)?, value));
+            }
+            Value::Map(copy)
+        }
         Value::Array(items) => {
             let inner = below(sets);
-            if ends_here(sets) {
-                let mut items: Vec<Value> = items.iter().map(|i| canonical(i, &inner)).collect();
-                items.sort_by(order);
-                Value::Array(items)
+            Value::Array(if ends_here(sets) {
+                members_in_order(items, &inner, meter)?
             } else {
-                Value::Array(items.iter().map(|i| prepare(i, &inner)).collect())
-            }
+                meter.scratch(size_of_val(&items[..]) as u64)?;
+                let mut copy = Vec::with_capacity(items.len());
+                for item in items {
+                    copy.push(prepare(item, &inner, meter)?);
+                }
+                copy
+            })
         }
-        other => other.clone(),
-    }
+        other => copied(other, meter)?,
+    };
+    let kept = meter.held() - before - aside;
+    meter.settle(before, kept)?;
+    Ok(prepared)
 }
 
 /// [`same_document`] of `a` and `b`, with `prepared` being `b` as
 /// [`prepare`] made it under the same `sets`: where a declared list of `a`
 /// stands in another order than `b`'s, only `a`'s members are ordered.
-pub fn same_prepared<S: AsRef<str>>(a: &Value, b: &Value, prepared: &Value, sets: &[&[S]]) -> bool {
+///
+/// # Errors
+///
+/// What `meter` stopped the comparison with.
+pub fn same_prepared<S: AsRef<str>, M: Meter>(
+    a: &Value,
+    b: &Value,
+    prepared: &Value,
+    sets: &[&[S]],
+    meter: &mut M,
+) -> Result<bool, M::Stop> {
     if sets.is_empty() {
-        return same(a, b, sets);
+        return same_document(a, b, sets, meter);
     }
-    match (a, b, prepared) {
+    let before = meter.held();
+    let same = match (a, b, prepared) {
         (Value::Map(left), Value::Map(right), Value::Map(ready)) => {
-            if left.len() != right.len() || right.len() != ready.len() {
-                return false;
-            }
-            // `prepare` keeps the fields of a map where they stood.
-            let pair = |(lk, lv): &(Value, Value), at: usize| {
-                order(lk, &right[at].0).is_eq()
-                    && same_prepared(lv, &right[at].1, &ready[at].1, &through(sets, lk))
-            };
-            let aligned = left
-                .iter()
-                .zip(right)
-                .take_while(|((lk, _), (rk, _))| order(lk, rk).is_eq())
-                .count();
-            if !left
-                .iter()
-                .take(aligned)
-                .enumerate()
-                .all(|(at, l)| pair(l, at))
-            {
-                return false;
-            }
-            if aligned == left.len() {
-                return true;
-            }
-            let mut theirs: Vec<usize> = (aligned..right.len()).collect();
-            theirs.sort_by(|x, y| order(&right[*x].0, &right[*y].0));
-            by_name(&left[aligned..])
-                .into_iter()
-                .zip(theirs)
-                .all(|(l, at)| pair(l, at))
+            meter.work(1)?;
+            left.len() == right.len()
+                && right.len() == ready.len()
+                && same_prepared_fields(left, (right, ready), sets, meter)?
         }
         (Value::Array(left), Value::Array(right), Value::Array(ready)) => {
-            if left.len() != right.len() || right.len() != ready.len() {
-                return false;
-            }
-            let inner = below(sets);
-            if !ends_here(sets) {
-                return left
-                    .iter()
-                    .zip(right)
-                    .zip(ready)
-                    .all(|((l, r), p)| same_prepared(l, r, p, &inner));
-            }
-            left.iter().zip(right).all(|(l, r)| same(l, r, &inner)) || {
-                let mut ours: Vec<Value> = left.iter().map(|i| canonical(i, &inner)).collect();
-                ours.sort_by(order);
-                ours.iter().zip(ready).all(|(l, r)| order(l, r).is_eq())
-            }
+            meter.work(1)?;
+            left.len() == right.len()
+                && right.len() == ready.len()
+                && same_prepared_items(left, (right, ready), sets, meter)?
         }
-        _ => same(a, b, sets),
-    }
+        _ => return same_document(a, b, sets, meter),
+    };
+    meter.settle(before, 0)?;
+    Ok(same)
 }
 
-/// The fields of a map, in the order of their names.
-fn by_name(fields: &[(Value, Value)]) -> Vec<&(Value, Value)> {
+/// [`same_fields`] against a map prepared as `ready`. What it allocates stays
+/// paid for by `meter`.
+fn same_prepared_fields<S: AsRef<str>, M: Meter>(
+    left: &[(Value, Value)],
+    (right, ready): (&Fields, &Fields),
+    sets: &[&[S]],
+    meter: &mut M,
+) -> Result<bool, M::Stop> {
+    meter.scratch(size_of_val(sets) as u64)?;
+    let aligned = aligned(left, right, meter)?;
+    // `prepare` keeps the fields of a map where they stood.
+    for (at, (key, value)) in left[..aligned].iter().enumerate() {
+        let sets = through(sets, key);
+        if !same_prepared(value, &right[at].1, &ready[at].1, &sets, meter)? {
+            return Ok(false);
+        }
+    }
+    if aligned == left.len() {
+        return Ok(true);
+    }
+    let ours = by_name(&left[aligned..], meter)?;
+    let theirs = places_in_order(aligned..right.len(), |at| &right[at].0, meter)?;
+    for ((key, value), at) in ours.into_iter().zip(theirs) {
+        if order(key, &right[at].0, meter)?.is_ne()
+            || !same_prepared(
+                value,
+                &right[at].1,
+                &ready[at].1,
+                &through(sets, key),
+                meter,
+            )?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// [`same_items`] against a list prepared as `ready`. What it allocates stays
+/// paid for by `meter`.
+fn same_prepared_items<S: AsRef<str>, M: Meter>(
+    left: &[Value],
+    (right, ready): (&[Value], &[Value]),
+    sets: &[&[S]],
+    meter: &mut M,
+) -> Result<bool, M::Stop> {
+    meter.scratch(size_of_val(sets) as u64)?;
+    let inner = below(sets);
+    let declared = ends_here(sets);
+    let mut in_place = true;
+    for ((l, r), ready) in left.iter().zip(right).zip(ready) {
+        // The members of a declared list stand elsewhere in `ready`.
+        let same = if declared {
+            same_document(l, r, &inner, meter)?
+        } else {
+            same_prepared(l, r, ready, &inner, meter)?
+        };
+        if !same {
+            in_place = false;
+            break;
+        }
+    }
+    if in_place || !declared {
+        return Ok(in_place);
+    }
+    same_order(&members_in_order(left, &inner, meter)?, ready, meter)
+}
+
+/// The fields of a map, in the order of their names. The list of them stays
+/// paid for by `meter`, the room it was sorted in does not.
+fn by_name<'v, M: Meter>(
+    fields: &'v [(Value, Value)],
+    meter: &mut M,
+) -> Result<Vec<&'v (Value, Value)>, M::Stop> {
+    meter.scratch((fields.len() * size_of::<&(Value, Value)>()) as u64)?;
+    let before = meter.held();
+    meter.scratch(sort_bytes::<&(Value, Value)>(fields.len()))?;
     let mut fields: Vec<&(Value, Value)> = fields.iter().collect();
-    fields.sort_by(|(a, _), (b, _)| order(a, b));
-    fields
+    sort_metered(&mut fields, meter, |(a, _), (b, _), meter| {
+        order(a, b, meter)
+    })?;
+    meter.settle(before, 0)?;
+    Ok(fields)
 }
 
 /// Check `value` against the unordered members `sets` declares: every
@@ -372,10 +603,12 @@ fn check<'v, S: AsRef<str>>(
     if ends_here(paths) {
         match value {
             Value::Array(items) => {
-                let mut members: Vec<Value> = items.iter().map(|i| canonical(i, &inner)).collect();
-                members.sort_by(order);
-                if members.windows(2).any(|w| order(&w[0], &w[1]).is_eq()) {
-                    return Err(MemberError::Repeated { path: at.join(".") });
+                let Ok(members) = members_in_order(items, &inner, &mut Unmetered);
+                for pair in members.windows(2) {
+                    let Ok(order) = order(&pair[0], &pair[1], &mut Unmetered);
+                    if order.is_eq() {
+                        return Err(MemberError::Repeated { path: at.join(".") });
+                    }
                 }
             }
             Value::Nil => {}

@@ -20,3 +20,4 @@ pub mod operations;
 pub mod schema;
 pub mod txn;
 pub mod version;
+pub mod wait;

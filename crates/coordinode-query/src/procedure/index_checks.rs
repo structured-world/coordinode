@@ -12,11 +12,14 @@
 use core::time::Duration;
 use std::sync::Arc;
 
+use coordinode_core::budget::{BatchedWork, BudgetStop, MemoryCharge};
 use coordinode_core::graph::types::Value;
 
 use super::{
     FieldSignature, Procedure, ProcedureError, ProcedureMode, ProcedureSignature, ValueType,
+    listed_rows_bytes, slots_bytes, text_value,
 };
+use crate::executor::row::push_charged;
 use crate::executor::runner::{ExecutionContext, ExecutionError, operation_value};
 use crate::index::{
     CheckState, CheckStatus, GenerationId, IndexId, IndexSelector, Integrity, Mismatch,
@@ -149,6 +152,16 @@ impl Procedure for IndexCheckProcedure {
         let builds = ctx.index_builds.ok_or_else(|| {
             ExecutionError::Unsupported("index maintenance is not available here".into())
         })?;
+        let width = self.signature.outputs.len();
+        let budget = Arc::clone(&ctx.budget);
+        let one_row = |status: &CheckStatus| {
+            let mut paid = budget.reserve(listed_rows_bytes(1, width))?;
+            let row = status_row(status, &mut paid)?;
+            paid.keep_until_query_ends();
+            Ok(vec![row])
+        };
+        // Holds the status a row is made from until the row is.
+        let mut read = budget.empty_charge();
         match self.kind {
             Kind::Start => {
                 let def = selector_arg(name, args.first())?
@@ -157,23 +170,37 @@ impl Procedure for IndexCheckProcedure {
                 let operation = builds
                     .request_check(def.id)
                     .map_err(|e| ExecutionError::Unsupported(e.to_string()))?;
-                Ok(vec![status_row(&status_of(builds, name, operation)?)])
+                one_row(&status_of(builds, name, operation, &mut read)?)
             }
-            Kind::List => Ok(builds.checks()?.iter().map(status_row).collect()),
+            Kind::List => {
+                let mut work = BatchedWork::new(&ctx.budget);
+                let mut paid = ctx.budget.empty_charge();
+                let mut rows = Vec::new();
+                builds.visit_checks(&ctx.budget.empty_charge(), |status| {
+                    work.add(1)?;
+                    paid.grow(slots_bytes(width))?;
+                    let row = status_row(&status, &mut paid)?;
+                    push_charged(&mut rows, row, &mut paid)?;
+                    Ok::<_, ExecutionError>(())
+                })?;
+                work.finish()?;
+                paid.keep_until_query_ends();
+                Ok(rows)
+            }
             Kind::Inspect => {
                 let operation = operation_arg(name, args.first())?;
                 let wait = wait_arg(name, args.get(1))?;
                 // The columns show the check the catalog holds by then: the one
                 // waited for, or another admitted since.
                 ctx.await_called_check(builds, operation, wait)?;
-                Ok(vec![status_row(&status_of(builds, name, operation)?)])
+                one_row(&status_of(builds, name, operation, &mut read)?)
             }
             Kind::Cancel => {
                 let operation = operation_arg(name, args.first())?;
                 builds
                     .cancel_check(operation)
                     .map_err(ExecutionError::Unsupported)?;
-                Ok(vec![status_row(&status_of(builds, name, operation)?)])
+                one_row(&status_of(builds, name, operation, &mut read)?)
             }
             Kind::Reindex => {
                 let def = selector_arg(name, args.first())?
@@ -188,10 +215,17 @@ impl Procedure for IndexCheckProcedure {
                     .into());
                 }
                 let wait = wait_arg(name, args.get(1))?;
-                let def = builds.rebuild(def).map_err(ExecutionError::Unsupported)?;
-                ctx.await_called_build(builds, def.generation, wait)?;
+                // Before the rebuild is admitted, which a refusal of the
+                // answer could not take back.
+                ctx.hold(listed_rows_bytes(1, width) + super::index_builds::LONGEST_STATE)?;
+                // No definition is held through the wait.
+                let operation = builds
+                    .rebuild(def)
+                    .map_err(ExecutionError::Unsupported)?
+                    .generation;
+                ctx.await_called_build(builds, operation, wait)?;
                 let state = builds
-                    .status(def.generation, Duration::ZERO)?
+                    .status_within(operation, Duration::ZERO, &mut read)?
                     .and_then(|s| s.record)
                     .map_or("ACCEPTED", |r| match r.state {
                         crate::index::BuildState::Accepted => "ACCEPTED",
@@ -201,7 +235,7 @@ impl Procedure for IndexCheckProcedure {
                         crate::index::BuildState::Cancelled => "CANCELLED",
                     });
                 Ok(vec![vec![
-                    Value::Int(operation_value(def.generation)),
+                    Value::Int(operation_value(operation)),
                     Value::String(state.into()),
                 ]])
             }
@@ -210,50 +244,50 @@ impl Procedure for IndexCheckProcedure {
                     ExecutionError::Unsupported("index maintenance is not available here".into())
                 })?;
                 let int = |n: u64| Value::Int(i64::try_from(n).unwrap_or(i64::MAX));
-                Ok(registry
-                    .local_copies(ctx.engine)
-                    .into_iter()
-                    .map(|copy| {
-                        vec![
-                            Value::Int(operation_value(copy.generation)),
-                            copy.index
-                                .map_or(Value::Null, |id| Value::Int(index_value(id))),
-                            Value::Bool(copy.builtin),
-                            copy.installation.map_or(Value::Null, int),
-                            Value::Bool(copy.guarded),
-                            Value::Bool(copy.unfit),
-                            Value::Bool(copy.mark_stored),
-                            Value::Bool(builds.local_check_running(copy.generation)),
-                        ]
-                    })
-                    .collect())
+                let mut listed = budget.empty_charge();
+                let copies = registry.local_copies(ctx.engine, &mut listed)?;
+                ctx.hold(listed_rows_bytes(copies.len(), width))?;
+                let mut rows = Vec::with_capacity(copies.len());
+                for copy in &copies {
+                    rows.push(vec![
+                        Value::Int(operation_value(copy.generation)),
+                        copy.index
+                            .map_or(Value::Null, |id| Value::Int(index_value(id))),
+                        Value::Bool(copy.builtin),
+                        copy.installation.map_or(Value::Null, int),
+                        Value::Bool(copy.guarded),
+                        Value::Bool(copy.unfit),
+                        Value::Bool(copy.mark_stored),
+                        Value::Bool(builds.local_check_running(copy.generation)),
+                    ]);
+                }
+                Ok(rows)
             }
         }
     }
 }
 
-/// The check `operation` as inspection shows it.
+/// The check `operation` as inspection shows it, charged to `read`.
 fn status_of(
     builds: &crate::index::IndexBuildService,
     procedure: &str,
     operation: GenerationId,
+    read: &mut MemoryCharge<'_>,
 ) -> Result<CheckStatus, ExecutionError> {
-    builds
-        .checks()?
-        .into_iter()
-        .find(|s| s.generation == operation)
-        .ok_or_else(|| {
-            invalid(
-                procedure,
-                "operation",
-                format!("no index check has operation {}", operation.as_raw()),
-            )
-            .into()
-        })
+    let status = builds.check_status_within(operation, read)?;
+    status.ok_or_else(|| {
+        invalid(
+            procedure,
+            "operation",
+            format!("no index check has operation {}", operation.as_raw()),
+        )
+        .into()
+    })
 }
 
-/// One check as the status columns show it.
-fn status_row(status: &CheckStatus) -> Vec<Value> {
+/// One check as the status columns show it. The texts are charged to `paid`,
+/// which has paid for the row.
+fn status_row(status: &CheckStatus, paid: &mut MemoryCharge<'_>) -> Result<Vec<Value>, BudgetStop> {
     let record = &status.record;
     let check = record.check.as_ref();
     let int = |n: u64| Value::Int(i64::try_from(n).unwrap_or(i64::MAX));
@@ -262,29 +296,24 @@ fn status_row(status: &CheckStatus) -> Vec<Value> {
         .iter()
         .filter(|m| matches!(m, Mismatch::SourceDuplicate { .. }))
         .count();
-    vec![
+    let integrity = match record.integrity {
+        Integrity::Unchecked => "UNCHECKED",
+        Integrity::Suspect => "SUSPECT",
+        Integrity::Verified => "VERIFIED",
+    };
+    let state = check.map(|c| match c.state {
+        CheckState::Accepted => "ACCEPTED",
+        CheckState::Running { .. } => "RUNNING",
+        CheckState::Done => "DONE",
+        CheckState::Failed { .. } => "FAILED",
+        CheckState::Cancelled => "CANCELLED",
+    });
+    let mut text = |text: Option<&str>| text.map_or(Ok(Value::Null), |text| text_value(text, paid));
+    Ok(vec![
         Value::Int(operation_value(status.generation)),
         Value::Int(index_value(record.index)),
-        Value::String(
-            match record.integrity {
-                Integrity::Unchecked => "UNCHECKED",
-                Integrity::Suspect => "SUSPECT",
-                Integrity::Verified => "VERIFIED",
-            }
-            .into(),
-        ),
-        check.map_or(Value::Null, |c| {
-            Value::String(
-                match c.state {
-                    CheckState::Accepted => "ACCEPTED",
-                    CheckState::Running { .. } => "RUNNING",
-                    CheckState::Done => "DONE",
-                    CheckState::Failed { .. } => "FAILED",
-                    CheckState::Cancelled => "CANCELLED",
-                }
-                .into(),
-            )
-        }),
+        text(Some(integrity))?,
+        text(state)?,
         check.map_or(Value::Null, |c| int(u64::from(c.passes))),
         check.map_or(Value::Null, |c| int(c.checked)),
         check.map_or(Value::Null, |c| int(c.mismatches)),
@@ -293,8 +322,8 @@ fn status_row(status: &CheckStatus) -> Vec<Value> {
         check
             .and_then(|c| c.rebuilt_into)
             .map_or(Value::Null, |g| Value::Int(operation_value(g))),
-        status.failure.clone().map_or(Value::Null, Value::String),
-    ]
+        text(status.failure.as_deref())?,
+    ])
 }
 
 /// An index identity as a query value.

@@ -3012,8 +3012,10 @@ impl StorageEngine {
     /// The rows of the table `table`, declared as `label` in the reader's
     /// view, that [`Self::columnar_scan`] of its tree would return, handed to
     /// `visit` in key order one engine batch at a time and never collected
-    /// beyond a batch. Each batch's rows are charged to `budget` while they are visited, and
-    /// each row counts one unit of its work. A transaction reads through
+    /// beyond a batch. A row written whole, as a table's rows are, is lent
+    /// from the batch it came in, not copied; the batch is charged to `budget`
+    /// before its rows are taken and while they are visited, and each row
+    /// counts one unit of its work. A transaction reads through
     /// [`Transaction::table_for_each`](crate::engine::transaction::Transaction::table_for_each),
     /// which adds the rows it staged itself.
     ///
@@ -3034,7 +3036,9 @@ impl StorageEngine {
     where
         E: From<StorageError> + From<coordinode_core::budget::BudgetStop>,
     {
-        use lsm_tree::table::columnar::{COL_SEQNO, COL_USER_KEY, COL_VALUE, COL_VALUE_TYPE};
+        use lsm_tree::table::columnar::{
+            COL_SEQNO, COL_USER_KEY, COL_VALUE, COL_VALUE_TYPE, column_batch_into_entries,
+        };
 
         let tree = self
             .columnar()?
@@ -3052,20 +3056,21 @@ impl StorageEngine {
             .map_err(StorageError::from)?
         {
             let batch = batch.map_err(StorageError::from)?;
-            // A batch holds the engine's fixed row count; its decoded rows
-            // are charged before any of them is handed on.
-            let rows = crate::columnar::columnar_batch_rows(&batch)?;
-            let _batch = budget.reserve(
-                rows.iter()
-                    .map(|(key, value)| (key.capacity() + value.capacity()) as u64)
-                    .sum(),
-            )?;
-            for (key, value) in &rows {
+            // The engine made the batch within its own bound
+            // (`columnar_scan_budget`) and hands it over here. It is the
+            // reader's from now on, paid for before anything is made of it
+            // and until the last row, a view into it, is gone: the charge is
+            // declared first, so it is dropped last.
+            let _batch = budget.reserve(crate::columnar::batch_room(&batch))?;
+            // What is rebuilt is paid for above, so its count is not read.
+            let rows = column_batch_into_entries(batch, &mut 0).map_err(StorageError::from)?;
+            for row in &rows {
+                let key = &row.key.user_key;
                 if coverage::is_reserved(key) {
                     continue;
                 }
                 budget.work(1)?;
-                visit(key, value)?;
+                visit(key, &row.value)?;
             }
         }
         Ok(())
@@ -5754,7 +5759,7 @@ impl StorageEngine {
     ) -> StorageResult<()> {
         match op {
             OplogOp::Insert { key, value, .. } => {
-                let stored = crate::engine::revision::stored(partition, key, value, revision);
+                let stored = crate::engine::revision::stored(partition, key, value, revision)?;
                 self.put_stored(partition, key, &stored)
             }
             OplogOp::Delete { key, .. } => self.delete(partition, key),
@@ -7308,20 +7313,15 @@ impl StorageEngine {
             _ => Bound::Included(prefix),
         };
         let hi = cut.scope.end().map_or(Bound::Unbounded, Bound::Excluded);
-        let mut page = crate::engine::fixed_cut::CutRows::default();
         let mut charge = budget.empty_charge();
+        let mut page = crate::engine::fixed_cut::CutRows::default();
         let refused = || {
-            StorageError::Budget(coordinode_core::budget::BudgetStop::Memory {
-                requested: 0,
-                used: budget.memory_used(),
-                limit: budget.memory_limit(),
-            })
+            // What did not fit is not known: a scan's next row.
+            StorageError::Budget(budget.out_of_memory(0))
         };
         // What the scan holds while the page is read, for the tree's runs as
         // they stand and the longest row the page can then still take.
-        debug_assert!(budget.memory_used() <= budget.memory_limit());
-        // A budget refuses every reservation past its limit.
-        let room = budget.memory_limit() - budget.memory_used();
+        let room = budget.memory_left();
         let Some((scan, longest)) = self.scan_room(cut.scope.partition(), room)? else {
             return Err(refused());
         };
@@ -8763,9 +8763,9 @@ impl Deployment {
             let mut batch = lsm_tree::WriteBatch::with_capacity(1);
             batch.insert(
                 key,
-                crate::engine::revision::stored(part, key, value, seqno).as_ref(),
+                crate::engine::revision::stored(part, key, value, seqno)?,
             );
-            batch
+            Ok(batch)
         })
     }
 
@@ -8779,7 +8779,7 @@ impl Deployment {
         self.system_write(part, key, key.len() as u64, |_| {
             let mut batch = lsm_tree::WriteBatch::with_capacity(1);
             batch.remove(key);
-            batch
+            Ok(batch)
         })
     }
 
@@ -8790,7 +8790,7 @@ impl Deployment {
         part: Partition,
         key: &[u8],
         bytes: u64,
-        build: impl FnOnce(lsm_tree::SeqNo) -> lsm_tree::WriteBatch,
+        build: impl FnOnce(lsm_tree::SeqNo) -> StorageResult<lsm_tree::WriteBatch>,
     ) -> StorageResult<()> {
         let tree = self.system_tree(part)?;
         let _admitted =
@@ -8798,7 +8798,7 @@ impl Deployment {
         // Held until the data is in: no complete snapshot may cover its seqno
         // before.
         let (seqno, _landing) = self.pending_commits.admit_direct(|| self.next_seqno());
-        let (added, memtable) = tree.apply_batch(build(seqno), seqno)?;
+        let (added, memtable) = tree.apply_batch(build(seqno)?, seqno)?;
         self.coordinator
             .flush_trigger()
             .wrote(tree, part, added, memtable);
@@ -9485,12 +9485,51 @@ impl StorageEngine {
         self.get_latest_with(part, key, || self.coordinator.current_seqno())
     }
 
+    /// The latest value of `key` in `part`, handed to `inspect` where the
+    /// tree holds it instead of copied out: what [`Self::with_snapshot_value`]
+    /// is to a snapshot read. As there, the tiered cache is passed by: a hit
+    /// in it is a copy read from its file.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::get`].
+    pub fn with_latest_value<R>(
+        &self,
+        part: Partition,
+        key: &[u8],
+        inspect: impl FnOnce(Option<&[u8]>) -> R,
+    ) -> StorageResult<R> {
+        self.with_latest_from(part, key, || self.coordinator.current_seqno(), inspect)
+    }
+
+    /// [`Self::with_latest_value`] reading the latest seqno from `latest`.
+    fn with_latest_from<R>(
+        &self,
+        part: Partition,
+        key: &[u8],
+        latest: impl FnMut() -> lsm_tree::SeqNo,
+        inspect: impl FnOnce(Option<&[u8]>) -> R,
+    ) -> StorageResult<R> {
+        let value = self.latest_stored(part, key, latest)?;
+        let payload = match &value {
+            Some(stored) if crate::engine::revision::stamped(part, key) => {
+                Some(crate::engine::revision::payload_of(stored)?)
+            }
+            Some(stored) => Some(&stored[..]),
+            None => None,
+        };
+        if payload.is_some() {
+            self.access_tracker.record(self.tree_id(part), key);
+        }
+        Ok(inspect(payload))
+    }
+
     /// [`Self::get`] reading the latest seqno from `latest`.
     fn get_latest_with(
         &self,
         part: Partition,
         key: &[u8],
-        mut latest: impl FnMut() -> lsm_tree::SeqNo,
+        latest: impl FnMut() -> lsm_tree::SeqNo,
     ) -> StorageResult<Option<bytes::Bytes>> {
         // Check tiered cache first. A miss takes the key's ticket before the
         // tree read, so the value is cached only if no write was invalidated
@@ -9509,15 +9548,38 @@ impl StorageEngine {
         };
 
         // Fall through to LSM storage.
+        let value = self.latest_stored(part, key, latest)?;
+
+        match crate::engine::revision::user_bytes(part, key, value)? {
+            Some(bytes) => {
+                if let (Some(cache), Some(ticket)) = (&self.tiered_cache, ticket) {
+                    let weight = self.resolve_cache_weight(cache, part, &bytes);
+                    cache.fill(id, key, &bytes, weight, ticket);
+                }
+                self.access_tracker.record(id, key);
+                Ok(Some(bytes))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// The value the tree of `part` holds under `key` at the seqno `latest`
+    /// gives, its stamp included.
+    fn latest_stored(
+        &self,
+        part: Partition,
+        key: &[u8],
+        mut latest: impl FnMut() -> lsm_tree::SeqNo,
+    ) -> StorageResult<Option<lsm_tree::UserValue>> {
         let tree = self.tree(part)?;
         let mut seqno = latest();
-        let value = loop {
+        loop {
             let mut buf = Vec::new();
             let Some(stored) = self.stored_key(part, key, &mut buf) else {
                 return Ok(None);
             };
             match tree.get(stored, seqno) {
-                Ok(value) => break value,
+                Ok(value) => return Ok(value),
                 // The tree's content was replaced after the seqno was taken
                 // and no longer answers below the replacement. The latest is
                 // what was asked for, so the read takes it again, its key's
@@ -9539,18 +9601,6 @@ impl StorageEngine {
                 }
                 Err(e) => return Err(e.into()),
             }
-        };
-
-        match crate::engine::revision::user_bytes(part, key, value)? {
-            Some(bytes) => {
-                if let (Some(cache), Some(ticket)) = (&self.tiered_cache, ticket) {
-                    let weight = self.resolve_cache_weight(cache, part, &bytes);
-                    cache.fill(id, key, &bytes, weight, ticket);
-                }
-                self.access_tracker.record(id, key);
-                Ok(Some(bytes))
-            }
-            None => Ok(None),
         }
     }
 
@@ -9580,7 +9630,7 @@ impl StorageEngine {
 
     /// [`Self::multi_get`] handing each key's value to `each` as the store
     /// holds it, instead of copying it out: `each` gets the key's index and
-    /// its value or `None`, once per key, in no promised order, and keeps
+    /// its value or `None`, once per key, in the order of the keys, and keeps
     /// what it wants. A reader holding to a memory budget charges a value
     /// before it copies or decodes it. A value the tiered cache serves is the
     /// cache's; one read from the tree is a view into its block, copied only
@@ -9599,27 +9649,34 @@ impl StorageEngine {
         budget: Option<&coordinode_core::budget::QueryBudget>,
         mut each: impl FnMut(usize, Option<StoredValue<'_>>) -> Result<(), E>,
     ) -> Result<(), E> {
-        let ticket = match &self.tiered_cache {
-            Some(_) => core::mem::size_of::<crate::cache::tiered::FillTicket>(),
+        // What the cache answers waits for its turn among the keys the tree
+        // answers: a shared handle to the cache's own value, not a copy.
+        let cached = match &self.tiered_cache {
+            Some(_) => {
+                core::mem::size_of::<crate::cache::tiered::FillTicket>()
+                    + core::mem::size_of::<(usize, bytes::Bytes)>()
+            }
             None => 0,
         };
         let _scratch = reserve_slots(
             budget,
             keys.len(),
-            core::mem::size_of::<usize>() + core::mem::size_of::<&[u8]>() + ticket,
+            core::mem::size_of::<usize>() + core::mem::size_of::<&[u8]>() + cached,
         )?;
         // Split cache hits from misses; only the misses go to the tree, each
         // with its ticket taken before the read (see `get`). Each list holds
         // room for exactly the keys.
         let mut miss_idx: Vec<usize> = Vec::with_capacity(keys.len());
         let mut miss_keys: Vec<&[u8]> = Vec::with_capacity(keys.len());
-        let mut tickets = Vec::with_capacity(if ticket == 0 { 0 } else { keys.len() });
+        let from_cache = if cached == 0 { 0 } else { keys.len() };
+        let mut tickets = Vec::with_capacity(from_cache);
+        let mut hits: Vec<(usize, bytes::Bytes)> = Vec::with_capacity(from_cache);
         let id = self.tree_id(part);
         for (i, key) in keys.iter().enumerate() {
             if let Some(cache) = &self.tiered_cache {
                 if let Some(value) = cache.get(id, key) {
                     self.access_tracker.record(id, key);
-                    each(i, Some(StoredValue::Cached(&value)))?;
+                    hits.push((i, value));
                     continue;
                 }
                 tickets.push(cache.ticket(id, key));
@@ -9628,14 +9685,24 @@ impl StorageEngine {
             miss_keys.push(key);
         }
 
-        if miss_keys.is_empty() {
-            return Ok(());
-        }
+        // Before the values, to go after them; the cache alone needs none.
+        let mut lists = TreeReadLists {
+            paid: None,
+            while_reading: 0,
+        };
+        let values = if miss_keys.is_empty() {
+            Vec::new()
+        } else {
+            lists = TreeReadLists::reserve(budget, miss_keys.len())?;
+            self.stored_multi_get_stamped(part, &miss_keys, self.coordinator.current_seqno())?
+        };
+        lists.read();
 
-        let values =
-            self.stored_multi_get_stamped(part, &miss_keys, self.coordinator.current_seqno())?;
-
+        let mut hits = hits.into_iter().peekable();
         for (n, (slot, value)) in miss_idx.into_iter().zip(values).enumerate() {
+            while let Some((i, value)) = hits.next_if(|(i, _)| *i < slot) {
+                each(i, Some(StoredValue::Cached(&value)))?;
+            }
             let Some(stored) = value else {
                 each(slot, None)?;
                 continue;
@@ -9653,6 +9720,9 @@ impl StorageEngine {
                 }
                 _ => each(slot, Some(StoredValue::Tree(v, revision)))?,
             }
+        }
+        for (i, value) in hits {
+            each(i, Some(StoredValue::Cached(&value)))?;
         }
         Ok(())
     }
@@ -9750,13 +9820,16 @@ impl StorageEngine {
         let point = addressing.point(key)?.to_vec();
         let staging = addressing.staging_point(key).map(<[u8]>::to_vec);
         self.apply_single(part, |seqno| {
-            let value = crate::engine::revision::stored(part, key, value, seqno);
+            let value = crate::engine::revision::stored(part, key, value, seqno)?;
             let mut batch = lsm_tree::WriteBatch::with_capacity(3);
-            batch.insert(point.as_slice(), value.as_ref());
-            if let Some(staging) = &staging {
-                batch.insert(staging.as_slice(), value.as_ref());
+            match staging {
+                Some(staging) => {
+                    batch.insert(point, value.clone());
+                    batch.insert(staging, value);
+                }
+                None => batch.insert(point, value),
             }
-            batch
+            Ok(batch)
         })?;
         let id = self.tree_id(part);
         self.write_taps.wrote(id, [key]);
@@ -9812,7 +9885,7 @@ impl StorageEngine {
         if let Some(staging) = addressing.staging_point(key) {
             batch.insert(staging, stored);
         }
-        self.apply_single(part, |_| batch)?;
+        self.apply_single(part, |_| Ok(batch))?;
         let id = self.tree_id(part);
         self.write_taps.wrote(id, [key]);
         if let Some(cache) = &self.tiered_cache {
@@ -9848,7 +9921,7 @@ impl StorageEngine {
             return Ok(false);
         };
         let unknown =
-            crate::engine::revision::stored(part, key, &payload, crate::engine::revision::UNKNOWN);
+            crate::engine::revision::stored(part, key, &payload, crate::engine::revision::UNKNOWN)?;
         self.put_stored(part, key, &unknown)?;
         Ok(true)
     }
@@ -9858,13 +9931,13 @@ impl StorageEngine {
     fn apply_single(
         &self,
         part: Partition,
-        build: impl FnOnce(lsm_tree::SeqNo) -> lsm_tree::WriteBatch,
+        build: impl FnOnce(lsm_tree::SeqNo) -> StorageResult<lsm_tree::WriteBatch>,
     ) -> StorageResult<()> {
         let tree = self.tree(part)?;
         // Held until the data is in: no complete snapshot may cover its
         // seqno before.
         let (seqno, _landing) = self.pending_commits.admit_direct(|| self.next_seqno());
-        let (added, memtable) = tree.apply_batch(build(seqno), seqno)?;
+        let (added, memtable) = tree.apply_batch(build(seqno)?, seqno)?;
         self.coordinator
             .flush_trigger()
             .wrote(tree, part, added, memtable);
@@ -9930,7 +10003,7 @@ impl StorageEngine {
             if let Some(staging) = addressing.staging_point(key) {
                 batch.remove(staging);
             }
-            self.apply_single(part, |_| batch)?;
+            self.apply_single(part, |_| Ok(batch))?;
         }
         let id = self.tree_id(part);
         self.write_taps.wrote(id, [key]);
@@ -10006,13 +10079,16 @@ impl StorageEngine {
         let staging = addressing.staging_point(key).map(<[u8]>::to_vec);
         self.apply_single(part, |seqno| {
             let revision = revision.unwrap_or(seqno);
-            let operand = crate::engine::revision::stored(part, key, operand, revision);
+            let operand = crate::engine::revision::stored(part, key, operand, revision)?;
             let mut batch = lsm_tree::WriteBatch::with_capacity(3);
-            batch.merge(point.as_slice(), operand.as_ref());
-            if let Some(staging) = &staging {
-                batch.merge(staging.as_slice(), operand.as_ref());
+            match staging {
+                Some(staging) => {
+                    batch.merge(point, operand.clone());
+                    batch.merge(staging, operand);
+                }
+                None => batch.merge(point, operand),
             }
-            batch
+            Ok(batch)
         })?;
         let id = self.tree_id(part);
         self.write_taps.wrote(id, [key]);
@@ -10892,21 +10968,21 @@ impl Deployment {
                     if *partition == coordinode_core::txn::proposal::PartitionId::Schema {
                         tables.catalog_write(key, value);
                     }
-                    batch.put(Partition::from(*partition), key.clone(), value.clone());
+                    batch.stage_put(Partition::from(*partition), key, value);
                 }
                 Mutation::Delete { partition, key } => {
-                    batch.delete(Partition::from(*partition), key.clone());
+                    batch.stage_delete(Partition::from(*partition), key);
                 }
                 Mutation::Merge {
                     partition,
                     key,
                     operand,
-                } => batch.merge(Partition::from(*partition), key.clone(), operand.clone()),
+                } => batch.stage_merge(Partition::from(*partition), key, operand),
                 Mutation::RemoveRange {
                     partition,
                     start,
                     end,
-                } => batch.remove_range(Partition::from(*partition), start.clone(), end.clone()),
+                } => batch.stage_remove_range(Partition::from(*partition), start, end),
                 Mutation::Command(_) => {
                     return Err(StorageError::InvalidConfig(
                         "a metadata command reached the write batch undecided".into(),
@@ -12009,7 +12085,13 @@ impl StorageEngine {
 
         let part = Partition::Adj;
         let mut added = Vec::new();
+        let mut visited = paid
+            .as_ref()
+            .map(|paid| coordinode_core::budget::BatchedWork::new(paid.budget()));
         let mut collect = |ev: ScanSinceEvent| -> StorageResult<()> {
+            if let Some(visited) = &mut visited {
+                visited.add(1)?;
+            }
             let (key, written, commit_ts) = match ev {
                 ScanSinceEvent::Insert { key, value, seqno } => (key, value, seqno),
                 ScanSinceEvent::MergeOperand {
@@ -12082,6 +12164,9 @@ impl StorageEngine {
                 }
             }
         }
+        if let Some(visited) = visited {
+            visited.hand_over()?;
+        }
         Ok(added)
     }
 
@@ -12111,10 +12196,68 @@ impl StorageEngine {
         part: Partition,
         since_seqno: u64,
     ) -> StorageResult<Vec<Vec<u8>>> {
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        self.for_each_key_changed_since(part, since_seqno, |key| {
+            keys.push(key.to_vec());
+            Ok::<_, StorageError>(())
+        })?;
+        keys.sort_unstable();
+        keys.dedup();
+        Ok(keys)
+    }
+
+    /// [`Self::changed_keys_since`] for a statement: `paid` pays for each key
+    /// before it is copied, and its budget ends the scan. A key goes to its
+    /// place as it is met, once: nothing is left to order after the scan,
+    /// where a cancellation would have to wait for it.
+    pub(crate) fn changed_keys_since_within(
+        &self,
+        part: Partition,
+        since_seqno: u64,
+        mut paid: Option<&mut coordinode_core::budget::MemoryCharge<'_>>,
+    ) -> StorageResult<std::collections::BTreeSet<Vec<u8>>> {
+        use coordinode_core::budget::{BatchedWork, tree_bytes};
+
+        let mut visited = paid.as_ref().map(|paid| BatchedWork::new(paid.budget()));
+        let mut keys = std::collections::BTreeSet::new();
+        self.for_each_key_changed_since(part, since_seqno, |key| {
+            if let Some(visited) = &mut visited {
+                visited.add(1)?;
+            }
+            if keys.contains(key) {
+                return Ok(());
+            }
+            if let Some(paid) = &mut paid {
+                let places = tree_bytes::<Vec<u8>, ()>(keys.len() + 1);
+                let more = places - tree_bytes::<Vec<u8>, ()>(keys.len());
+                paid.grow(more + key.len() as u64)?;
+            }
+            keys.insert(key.to_vec());
+            Ok::<_, StorageError>(())
+        })?;
+        if let Some(visited) = visited {
+            visited.hand_over()?;
+        }
+        Ok(keys)
+    }
+
+    /// [`Self::changed_keys_since`] for a reader that keeps less than the
+    /// keys: `visit` sees each as it is met, once for every version of it
+    /// that is as recent, in no order it may rely on.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, or the first error of `visit`.
+    pub fn for_each_key_changed_since<E: From<StorageError>>(
+        &self,
+        part: Partition,
+        since_seqno: u64,
+        mut visit: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
         use lsm_tree::{AnyTree, ScanSinceEvent};
 
         if !self.may_have_changed_since(part, since_seqno)? {
-            return Ok(Vec::new());
+            return Ok(());
         }
         #[cfg(any(test, feature = "test-faults"))]
         CHANGE_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -12124,8 +12267,7 @@ impl StorageEngine {
             Partition::Idx => Some(self.installations()?.current()),
             _ => None,
         };
-        let mut keys: Vec<Vec<u8>> = Vec::new();
-        let mut collect = |ev: ScanSinceEvent| -> StorageResult<()> {
+        let mut show = |ev: ScanSinceEvent| -> Result<(), E> {
             match ev {
                 // A weak (single-delete) tombstone still means the key's
                 // history advanced past `since_seqno`; for a changed-keys
@@ -12136,16 +12278,17 @@ impl StorageEngine {
                 | ScanSinceEvent::MergeOperand { key, .. }
                 | ScanSinceEvent::PointTombstone { key, .. }
                 | ScanSinceEvent::WeakTombstone { key, .. } => {
-                    if !coverage::is_reserved(&key) {
-                        let mut key = key.to_vec();
-                        if let Some(bindings) = &bindings
-                            && let Some(generation) = bindings.logical(&key)?
-                        {
-                            crate::engine::installation::put_generation(&mut key, generation);
-                        }
-                        keys.push(key);
+                    if coverage::is_reserved(&key) {
+                        return Ok(());
                     }
-                    Ok(())
+                    if let Some(bindings) = &bindings
+                        && let Some(generation) = bindings.logical(&key)?
+                    {
+                        let mut key = key.to_vec();
+                        crate::engine::installation::put_generation(&mut key, generation);
+                        return visit(&key);
+                    }
+                    visit(&key)
                 }
                 // The coverage fold's tombstone lies wholly in the reserved
                 // namespace and touches no user key.
@@ -12160,7 +12303,8 @@ impl StorageEngine {
                 ScanSinceEvent::RangeTombstone { .. } => Err(StorageError::Io(
                     "range tombstone in scan_since_seqno: CoordiNode issues no range deletes"
                         .to_string(),
-                )),
+                )
+                .into()),
             }
         };
         match self.tree(part)? {
@@ -12168,20 +12312,18 @@ impl StorageEngine {
                 for ev in t.scan_since_seqno(since_seqno).map_err(|e| {
                     StorageError::Io(format!("scan_since_seqno {}: {e}", part.name()))
                 })? {
-                    collect(ev)?;
+                    show(ev)?;
                 }
             }
             AnyTree::Blob(bt) => {
                 for ev in bt.scan_since_seqno(since_seqno).map_err(|e| {
                     StorageError::Io(format!("scan_since_seqno {}: {e}", part.name()))
                 })? {
-                    collect(ev)?;
+                    show(ev)?;
                 }
             }
         }
-        keys.sort_unstable();
-        keys.dedup();
-        Ok(keys)
+        Ok(())
     }
 
     /// Scan key-value pairs visible at a specific sequence number.
@@ -13266,10 +13408,8 @@ impl StorageEngine {
     ///
     /// # Errors
     ///
-    /// A storage failure (a snapshot no longer retained among them), or what
-    /// `each` returns. Outside the index partition this read keeps nothing
-    /// aside for the keys; the index partition's translation of generation
-    /// keys keeps buffers `budget` does not charge.
+    /// A storage failure (a snapshot no longer retained among them), the
+    /// budget's refusal, or what `each` returns.
     pub fn snapshot_multi_get_each<
         E: From<StorageError> + From<coordinode_core::budget::BudgetStop>,
     >(
@@ -13277,14 +13417,17 @@ impl StorageEngine {
         snapshot: &lsm_tree::SeqNo,
         part: Partition,
         keys: &[&[u8]],
-        _budget: Option<&coordinode_core::budget::QueryBudget>,
+        budget: Option<&coordinode_core::budget::QueryBudget>,
         mut each: impl FnMut(usize, Option<StoredValue<'_>>) -> Result<(), E>,
     ) -> Result<(), E> {
         self.check_snapshot_retained(part, *snapshot)?;
         for key in keys {
             self.check_history_of(part, key, *snapshot)?;
         }
+        // Before the values, to go after them.
+        let mut lists = TreeReadLists::reserve(budget, keys.len())?;
         let values = self.stored_multi_get_stamped(part, keys, *snapshot)?;
+        lists.read();
         for (slot, (key, value)) in keys.iter().zip(&values).enumerate() {
             let Some(stored) = value else {
                 each(slot, None)?;
@@ -13463,21 +13606,21 @@ impl StorageEngine {
 
     /// A record's latest value together with its [`Self::record_version`],
     /// both read from one stored value, so both are of one write: what a
-    /// read-modify-write states as its condition.
+    /// read-modify-write states as its condition. The value is handed to
+    /// `read` where the store holds it, not copied.
     ///
     /// # Errors
     ///
     /// The errors of [`Self::record_version`].
-    pub fn get_versioned(
+    pub fn read_versioned<R>(
         &self,
         part: Partition,
         key: &[u8],
-    ) -> StorageResult<Option<(bytes::Bytes, lsm_tree::SeqNo)>> {
-        let Some(value) = self.get_versioned_at_rest(part, key)? else {
-            return Ok(None);
-        };
-        let (payload, revision) = Self::revision_of(part, &value)?;
-        Ok(Some((bytes::Bytes::copy_from_slice(payload), revision)))
+        read: impl FnOnce(Option<(&[u8], lsm_tree::SeqNo)>) -> R,
+    ) -> StorageResult<R> {
+        let value = self.get_versioned_at_rest(part, key)?;
+        let found = value.as_deref().map(|value| Self::revision_of(part, value));
+        Ok(read(found.transpose()?))
     }
 
     /// The condition a write on this record names, for the engine's own
@@ -13512,11 +13655,26 @@ impl StorageEngine {
         part: Partition,
         key: &[u8],
     ) -> StorageResult<Option<(bytes::Bytes, lsm_tree::SeqNo)>> {
-        let Some(value) = self.get_versioned_at_rest(part, key)? else {
-            return Ok(None);
-        };
-        let (payload, condition) = Self::condition_of(&value)?;
-        Ok(Some((bytes::Bytes::copy_from_slice(payload), condition)))
+        self.read_conditioned(part, key, |found| {
+            found.map(|(payload, condition)| (bytes::Bytes::copy_from_slice(payload), condition))
+        })
+    }
+
+    /// [`Self::get_conditioned`] handing the value to `read` where the store
+    /// holds it, not copied.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::record_condition`].
+    pub fn read_conditioned<R>(
+        &self,
+        part: Partition,
+        key: &[u8],
+        read: impl FnOnce(Option<(&[u8], lsm_tree::SeqNo)>) -> R,
+    ) -> StorageResult<R> {
+        let value = self.get_versioned_at_rest(part, key)?;
+        let found = value.as_deref().map(Self::condition_of).transpose()?;
+        Ok(read(found))
     }
 
     /// A stored record's payload and its revision, zero when not known.
@@ -14406,6 +14564,58 @@ pub(crate) fn reserve_slots(
     budget.reserve(bytes).map(Some)
 }
 
+/// The lists the tree keeps for the keys of one batched read, paid for by the
+/// batch. Not the blocks it reads: those are the cache's.
+struct TreeReadLists<'b> {
+    paid: Option<coordinode_core::budget::MemoryCharge<'b>>,
+    /// What of it the read alone needs.
+    while_reading: u64,
+}
+
+impl<'b> TreeReadLists<'b> {
+    /// Per key, the one it answers by, which lives on past the read.
+    const ANSWER: usize = core::mem::size_of::<Option<lsm_tree::UserValue>>();
+    /// Per key, the one the tree gathers them in.
+    const KEY: usize = core::mem::size_of::<&[u8]>();
+    /// Per key while more than [`Self::ONE_BY_ONE`] are read, at most: the
+    /// version found (its key and value, sequence number and kind) and its
+    /// places among those the memtables did not answer. An estimate from
+    /// above, not the tree's layout: a batch they answer whole takes less.
+    const READING: usize = core::mem::size_of::<(lsm_tree::UserKey, lsm_tree::UserValue)>()
+        + 2 * core::mem::size_of::<u64>()
+        + core::mem::size_of::<usize>()
+        + core::mem::size_of::<(usize, u64)>();
+    /// So many keys are looked up each on its own, with no such lists.
+    const ONE_BY_ONE: usize = 2;
+
+    /// Charge `budget`, when there is one, for those of `keys` keys.
+    fn reserve(
+        budget: Option<&'b coordinode_core::budget::QueryBudget>,
+        keys: usize,
+    ) -> Result<Self, coordinode_core::budget::BudgetStop> {
+        let batch = keys > Self::ONE_BY_ONE;
+        let slot = Self::ANSWER + Self::KEY + if batch { Self::READING } else { 0 };
+        let paid = reserve_slots(budget, keys, slot)?;
+        // The place of a key or two is not worth a step of its own: it is
+        // given back with the answers.
+        let reading = if batch { slot - Self::ANSWER } else { 0 };
+        Ok(Self {
+            paid,
+            // Less than what was just reserved.
+            while_reading: (keys * reading) as u64,
+        })
+    }
+
+    /// Give back what the read alone needed, now that it is over.
+    fn read(&mut self) {
+        if let Some(paid) = &mut self.paid
+            && self.while_reading > 0
+        {
+            paid.shrink(core::mem::take(&mut self.while_reading));
+        }
+    }
+}
+
 /// A value as the store holds it, handed to a reader that decides what to
 /// copy of it: the tiered cache's own, or a view into a block the tree read.
 /// Neither is the reader's memory; what the reader keeps, it copies.
@@ -14516,7 +14726,9 @@ fn load_or_init_partition_routing(
             batch.insert(
                 key.as_slice(),
                 crate::engine::revision::stored(Partition::Deployment, &key, &encoded, write_seqno)
-                    .as_ref(),
+                    .map_err(|e| {
+                        StorageError::Io(format!("encode routing for {}: {e}", partition.name()))
+                    })?,
             );
             lsm_tree::AbstractTree::apply_batch(records, batch, write_seqno).map_err(|e| {
                 StorageError::Io(format!("persist routing for {}: {e}", partition.name()))
@@ -14945,13 +15157,7 @@ impl LogRead<'_> {
                 Err(EntryOutcome::NoRoom) if self.taken > 0 => return Ok(false),
                 Err(EntryOutcome::NoRoom) => {
                     self.charge.shrink(self.reader);
-                    return Err(StorageError::Budget(
-                        coordinode_core::budget::BudgetStop::Memory {
-                            requested: 0,
-                            used: self.budget.memory_used(),
-                            limit: self.budget.memory_limit(),
-                        },
-                    ));
+                    return Err(StorageError::Budget(self.budget.out_of_memory(0)));
                 }
                 Err(EntryOutcome::Unreadable) => break,
                 Err(EntryOutcome::Failed(e)) => return Err(e),
@@ -14978,9 +15184,7 @@ impl LogRead<'_> {
         // The entry's working memory, taken before anything of it is read:
         // what the budget has left, its payload and its list of operations
         // out of it first. What is not spent returns.
-        debug_assert!(self.budget.memory_used() <= self.budget.memory_limit());
-        // A budget refuses every reservation past its limit.
-        let room = self.budget.memory_limit() - self.budget.memory_used();
+        let room = self.budget.memory_left();
         let envelope = ops
             .checked_mul(core::mem::size_of::<crate::oplog::OplogOpRef<'_>>() as u64)
             .and_then(|bytes| bytes.checked_add(len))

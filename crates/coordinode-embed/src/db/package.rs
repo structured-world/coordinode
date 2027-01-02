@@ -11,26 +11,30 @@
 //! commit and is awaited separately ([`Database::await_schema`]).
 
 use core::time::Duration;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use coordinode_core::access::PrincipalId;
+use coordinode_core::budget::{BudgetStop, MemoryCharge, QueryBudget, tree_bytes};
 use coordinode_core::schema::definition::{
     ConstraintKind, ConstraintState, EdgeTypeSchema, LabelCandidate, LabelSchema, PropertyDef,
     SchemaMode,
 };
+use coordinode_core::schema::labels::LabelReading;
+use coordinode_core::schema::names::{quoted, quoted_parts};
 use coordinode_core::txn::command::ActingContext;
 use coordinode_core::txn::operation::IntentDigest;
 use coordinode_modality::LabelCertificationRecord;
 use coordinode_modality::{LocalSchemaStore, SchemaStore as _, StoreError};
 use coordinode_query::executor::constraint_plan::{
-    ConstraintRequest, OwnedIndex, plan_constraint, stage_owned_index,
+    ConstraintRequest, OwnedIndex, constraint_name_parts, plan_constraint, stage_owned_index,
 };
 use coordinode_query::executor::runner::{CatalogObject, ExecutionError};
 use coordinode_query::index::GenerationId;
 use coordinode_query::index::definition::PartialFilter;
 use coordinode_storage::engine::transaction::Transaction;
 
-use super::catalog::{check_label_declaration, refused, resolve_edge_identity, unchanged_label};
+use super::catalog::{check_label_declaration, refused, resolve_edge_identity};
 use super::schema_calls::SchemaCalls;
 use super::{Database, DatabaseError, ViewHolding};
 
@@ -277,9 +281,9 @@ impl Declarations {
         check_package(&package)?;
         let operation = match options.operation {
             Some(descriptor) => {
-                let encoded = rmp_serde::to_vec(&package)
+                let intent = crate::operation::package_intent(&package)
                     .map_err(|e| DatabaseError::Other(format!("encode the schema package: {e}")))?;
-                Some((descriptor, crate::operation::package_intent(&encoded)))
+                Some((descriptor, intent))
             }
             None => None,
         };
@@ -345,6 +349,12 @@ impl From<DatabaseError> for StagingRefusal {
     }
 }
 
+impl From<BudgetStop> for StagingRefusal {
+    fn from(stop: BudgetStop) -> Self {
+        Self::Refused(stop.into())
+    }
+}
+
 impl From<StoreError> for StagingRefusal {
     fn from(refused: StoreError) -> Self {
         match refused {
@@ -381,12 +391,9 @@ struct StagedLabel {
     read_revision: Option<u64>,
     /// Whether the package writes a new revision of it.
     dirty: bool,
-    /// The facts in force before the package, when the declared ones could
-    /// refuse a stored node: they stay in force, and the declared ones are
-    /// published as a candidate to prove. Also set, to the facts unchanged,
-    /// when the package adds a presence or type constraint: the proof
-    /// covers it too.
-    proved_over: Option<(BTreeMap<String, PropertyDef>, SchemaMode)>,
+    /// The facts that stay in force while the declared ones, or a constraint,
+    /// are proved over the stored nodes; `None` when nothing is.
+    proved_over: Option<ProvedOver>,
     /// Whether the commit itself must check every stored node against the
     /// definition, as for a new node key, whose index build activates it
     /// and so cannot wait for a proof of its presence part.
@@ -400,19 +407,32 @@ struct StagedLabel {
     /// no facts, and for a new auxiliary label, whose kind takes effect with
     /// the commit or not at all.
     before: Option<(BTreeMap<String, PropertyDef>, SchemaMode)>,
+    /// Whether it was found to disagree with a label it implies, or a type
+    /// implying it, as they would be in force after the commit.
+    disagrees: core::cell::Cell<bool>,
+}
+
+/// Which facts of a staged label stay in force while its candidate is proved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProvedOver {
+    /// Those from before the package, [`StagedLabel::before`]: the declared
+    /// ones could refuse a stored node, or wait for another label's.
+    Before,
+    /// The declared ones: the package adds a presence or type constraint,
+    /// which the proof covers.
+    Declared,
 }
 
 impl StagedLabel {
-    /// The definition in force right after the package's commit: the declared
-    /// one, but for what waits for its proof.
-    fn in_force(&self) -> LabelSchema {
-        let mut schema = self.schema.clone();
-        schema.take_candidate();
-        if let Some((properties, mode)) = &self.proved_over {
-            schema.properties = properties.clone();
-            schema.mode = *mode;
+    /// The label as it is in force right after the package's commit: as
+    /// declared, but for what waits for its proof.
+    fn in_force(&self) -> LabelReading<'_> {
+        match (self.proved_over, &self.before) {
+            (Some(ProvedOver::Before), Some((properties, _))) => {
+                LabelReading::declaring(&self.schema, properties)
+            }
+            _ => LabelReading::in_force(&self.schema),
         }
-        schema
     }
 
     /// Leave the facts from before the package in force until the package's
@@ -420,34 +440,125 @@ impl StagedLabel {
     /// the commit. `false` when nothing of the declaration takes effect
     /// earlier already, or it cannot wait.
     fn hold_back(&mut self) -> bool {
-        let Some(before) = &self.before else {
+        let Some((properties, mode)) = &self.before else {
             return false;
         };
         let new = self.read_revision.is_none();
         let early_implies = new && !self.schema.implies().is_empty();
-        let early_facts = match &self.proved_over {
-            Some(kept) => kept != before,
-            None => (&self.schema.properties, self.schema.mode) != (&before.0, before.1),
-        };
+        let early_facts = self.proved_over != Some(ProvedOver::Before)
+            && (&self.schema.properties, self.schema.mode) != (properties, *mode);
         if !early_implies && !early_facts {
             return false;
         }
         if early_implies {
-            self.implies_change = Some(self.schema.implies().to_vec());
-            self.schema.set_implies(Vec::new());
+            self.implies_change = Some(self.schema.replace_implies(Vec::new()));
         }
-        self.proved_over = Some(before.clone());
+        self.proved_over = Some(ProvedOver::Before);
         true
     }
 
-    /// The definition as the package declares it, its implication included:
-    /// what its kind and its implication are admitted as.
-    fn declared(&self) -> LabelSchema {
-        let mut declared = self.schema.clone();
-        if let Some(implies) = &self.implies_change {
-            declared.set_implies(implies.clone());
+    /// Exchange what the type implies in force with what the package makes it
+    /// imply, when it changes that: `schema` then states the declaration in
+    /// full, and is back as it was once they are exchanged again.
+    fn exchange_implies(&mut self) {
+        if let Some(implies) = self.implies_change.take() {
+            self.implies_change = Some(self.schema.replace_implies(implies));
         }
-        declared
+    }
+}
+
+/// How many copies of a declared label's or edge type's name staging makes:
+/// what each object is reported, kept and certified under.
+const NAME_COPIES: u64 = 8;
+
+/// How many copies of a declared constraint staging makes, its names counted
+/// as often as the rest: the declaration, the request, the requirement
+/// compared and the one planned, the owned index, the object reported and the
+/// label it is certified under.
+const CONSTRAINT_COPIES: u64 = 12;
+
+/// What a name derived for an unnamed constraint adds to the names it is made
+/// of.
+const DERIVED_NAME: u64 = 64;
+
+impl PackageConstraint {
+    /// The name it is published under, piece by piece.
+    fn name_parts(&self) -> impl Iterator<Item = &str> + Clone {
+        constraint_name_parts(
+            self.name.as_deref(),
+            &self.label,
+            &self.properties,
+            &self.kind,
+        )
+    }
+
+    /// What this allocated beside its own place.
+    fn allocated_bytes(&self) -> u64 {
+        let Self {
+            name,
+            label,
+            properties,
+            kind,
+            scope,
+            on_duplicate_rename,
+        } = self;
+        let texts = properties
+            .iter()
+            .chain(name)
+            .chain(on_duplicate_rename)
+            .chain([label]);
+        (properties.capacity() * size_of::<String>()) as u64
+            + texts.map(|text| text.capacity() as u64).sum::<u64>()
+            + kind.allocated_bytes()
+            + scope.as_ref().map_or(0, PartialFilter::allocated_bytes)
+    }
+}
+
+impl Declarations {
+    /// The places staging them takes in the lists and maps it keeps, whatever
+    /// the declarations hold.
+    fn staged_places(&self) -> u64 {
+        type Declared = (
+            (PublishedObject, Option<String>),
+            (usize, OwnedIndex),
+            coordinode_query::index::IndexDefinition,
+            (String, GenerationId),
+            String,
+        );
+        let labels = self.labels.len() + self.constraints.len();
+        let declared = labels + self.edge_types.len();
+        (declared * size_of::<Declared>()) as u64
+            + (labels * size_of::<LabelSchema>()) as u64
+            + (self.edge_types.len() * size_of::<EdgeTypeSchema>()) as u64
+            + tree_bytes::<String, StagedLabel>(labels)
+    }
+
+    /// The names a publication binds before it stages anything, as the list
+    /// of them grows.
+    fn bound_names_bytes(&self) -> u64 {
+        let implied: usize = self.labels.iter().map(|(s, _)| s.implies().len()).sum();
+        let names = self.labels.len() + implied + self.constraints.len();
+        // The list doubles as it fills, beside the one it leaves.
+        (names * 3 * size_of::<&str>()) as u64
+    }
+}
+
+impl StagedPackage {
+    /// What the definitions and names this keeps allocated.
+    fn held_bytes(&self) -> u64 {
+        let named = |object: &PublishedObject| {
+            let label = object.label.as_ref().map_or(0, String::capacity);
+            (object.name.capacity() + label) as u64
+        };
+        let indexes = self.published.iter().map(|def| def.held_bytes());
+        self.objects.iter().map(named).sum::<u64>()
+            + self.labels.iter().map(LabelSchema::held_bytes).sum::<u64>()
+            + self
+                .edge_types
+                .iter()
+                .map(EdgeTypeSchema::held_bytes)
+                .sum::<u64>()
+            + indexes.sum::<u64>()
     }
 }
 
@@ -571,11 +682,16 @@ impl Database {
         if let Some((descriptor, intent)) = &declared.operation {
             self.admit_operation(principal.as_ref(), descriptor, intent)?;
         }
+        let names = budget.reserve(declared.bound_names_bytes())?;
         self.bind_declared_labels(
             principal.as_ref(),
             declared.labels.iter().map(|(schema, _)| schema),
             declared.constraints.iter().map(|c| c.label.as_str()),
         )?;
+        drop(names);
+        // The fold of an earlier change rewrites the definitions this one may
+        // add its parts to; an overlap with it is waited out by the caller.
+        let _folds = self.index_builds.hold_folds();
         let mut txn = self.begin_catalog_txn();
         txn.charge_writes_to(Some(budget));
         // The commit acts for the principal, checked where the log applies
@@ -583,14 +699,7 @@ impl Database {
         if let Some(principal) = principal {
             txn.act_as(principal);
         }
-        // Copied: staging turns the declarations into what the commit
-        // writes, and a refused attempt is staged again from them.
-        let staged = match self.stage_declarations(
-            &mut txn,
-            declared.labels.clone(),
-            declared.edge_types.clone(),
-            declared.constraints.clone(),
-        ) {
+        let staged = match self.stage_declarations(&mut txn, declared) {
             Ok(staged) => staged,
             Err(StagingRefusal::Refused(refused)) => return Err(refused),
             Err(StagingRefusal::Overlap(overlap)) => return Ok(Attempt::Overlaps(overlap)),
@@ -672,23 +781,57 @@ impl Database {
     /// declarations commits here; the namespace's built-in label lookup may,
     /// before the package first draws from the index allocator
     /// ([`Self::provision_label_lookup_before_allocation`]).
+    ///
+    /// The transaction's budget pays for everything staging holds before it
+    /// is taken, and for what it returns until the publication ends.
     pub(super) fn stage_declarations(
         &self,
         txn: &mut Transaction<'_>,
-        labels: Vec<(LabelSchema, Existing)>,
-        edge_types: Vec<(EdgeTypeSchema, Existing)>,
-        constraints: Vec<PackageConstraint>,
+        declared: &Declarations,
     ) -> Result<StagedPackage, StagingRefusal> {
+        let budget = coordinode_modality::index::WriteBudget::of(txn);
+        let mut paid = budget.get().empty_charge();
+        let places = declared.staged_places();
+        paid.grow(places)?;
+        let staged = self.stage_within(txn, declared, &mut paid)?;
+        // The definitions replaced and the copies staged from are gone.
+        let held = places + staged.held_bytes();
+        match paid.bytes().checked_sub(held) {
+            Some(gone) => paid.shrink(gone),
+            None => paid.grow(held - paid.bytes())?,
+        }
+        paid.keep_until_query_ends();
+        Ok(staged)
+    }
+
+    /// [`Self::stage_declarations`], `paid` covering the places of
+    /// [`Declarations::staged_places`] already.
+    fn stage_within(
+        &self,
+        txn: &mut Transaction<'_>,
+        declared: &Declarations,
+        paid: &mut MemoryCharge<'_>,
+    ) -> Result<StagedPackage, StagingRefusal> {
+        let Declarations {
+            labels,
+            edge_types,
+            constraints,
+            ..
+        } = declared;
         let store = LocalSchemaStore::new(&self.engine);
+        let budget = paid.budget();
         let declared = labels.len() + edge_types.len() + constraints.len();
         let mut objects = Vec::with_capacity(declared);
         // The label whose new revision each created or changed label or
         // constraint is published at, known once every label is staged.
         let mut revision_of: Vec<Option<String>> = Vec::with_capacity(declared);
 
+        // The declarations are copied: staging turns them into what the
+        // commit writes, and a refused attempt is staged again from them.
         let mut staged: BTreeMap<String, StagedLabel> = BTreeMap::new();
         for (schema, existing) in labels {
-            let (label, object) = stage_label(&store, txn, schema, existing)?;
+            paid.grow(schema.held_bytes() + NAME_COPIES * schema.name.len() as u64)?;
+            let (label, object) = stage_label(&store, txn, schema.clone(), *existing, paid)?;
             // A kept definition still moves to a new revision when the
             // package changes the label's constraints.
             revision_of.push(Some(object.name.clone()));
@@ -696,19 +839,22 @@ impl Database {
             staged.insert(label.schema.name.clone(), label);
         }
 
-        let mut edge_writes = Vec::new();
+        let mut edge_writes = Vec::with_capacity(edge_types.len());
         for (schema, existing) in edge_types {
-            let (write, object) = stage_edge_type(&store, txn, schema, existing)?;
+            paid.grow(schema.held_bytes() + NAME_COPIES * schema.name.len() as u64)?;
+            let (write, object) = stage_edge_type(&store, txn, schema.clone(), *existing, budget)?;
             revision_of.push(None);
             objects.push(object);
             edge_writes.extend(write);
         }
 
-        let mut owned_indexes: Vec<(usize, OwnedIndex)> = Vec::new();
+        let mut owned_indexes: Vec<(usize, OwnedIndex)> = Vec::with_capacity(constraints.len());
         for declaration in constraints {
-            let label = label_for_constraint(&store, txn, &mut staged, &declaration.label)?;
+            paid.grow(CONSTRAINT_COPIES * (declaration.allocated_bytes() + DERIVED_NAME))?;
+            let label = label_for_constraint(&store, txn, &mut staged, &declaration.label, paid)?;
             let holder = label.schema.name.clone();
-            let (object, owned) = self.stage_constraint(&store, txn, label, declaration)?;
+            let (object, owned) =
+                self.stage_constraint(&store, txn, label, declaration.clone(), paid)?;
             if let Some(owned) = owned {
                 owned_indexes.push((objects.len(), owned));
             }
@@ -716,12 +862,13 @@ impl Database {
             objects.push(object);
         }
 
-        self.admit_label_kinds(txn, &staged)?;
-        hold_back_mismatched(&mut staged);
+        self.admit_label_kinds(txn, &mut staged)?;
+        hold_back_mismatched(&mut staged, budget)?;
         // The labels whose carriers the package's implication changes move,
         // judged with every one of them in place at once: they are put in
         // force together, so their moves are one change.
-        let affected = moved_labels(&store, txn, &staged)?;
+        let mut moves = budget.empty_charge();
+        let affected = moved_labels(&store, txn, &staged, &mut moves)?;
         let scope = self.admit_implications(txn, &staged)?;
 
         let changes = staged.values().any(|l| l.dirty) || !edge_writes.is_empty();
@@ -765,9 +912,9 @@ impl Database {
                 &scope,
             )?;
         }
-        let mut certifications = Vec::new();
+        let mut certifications = Vec::with_capacity(staged.len());
         for label in staged.values_mut().filter(|l| l.dirty) {
-            if let Some(certified) = save_staged_label(&store, txn, label, operation)? {
+            if let Some(certified) = save_staged_label(&store, txn, label, operation, paid)? {
                 certifications.push(certified);
             }
         }
@@ -806,18 +953,20 @@ impl Database {
     fn admit_label_kinds(
         &self,
         txn: &mut Transaction<'_>,
-        staged: &BTreeMap<String, StagedLabel>,
+        staged: &mut BTreeMap<String, StagedLabel>,
     ) -> Result<(), DatabaseError> {
+        staged.values_mut().for_each(StagedLabel::exchange_implies);
         for label in staged.values().filter(|l| l.dirty) {
-            let declared = |name: &str| staged.get(name).map(StagedLabel::declared);
+            let declared = |name: &str| staged.get(name).map(|l| Cow::Borrowed(&l.schema));
             coordinode_query::executor::label_kinds::admit_label_kind(
                 &self.engine,
                 txn,
-                &label.declared(),
+                &label.schema,
                 label.read_revision.is_none(),
                 &declared,
             )?;
         }
+        staged.values_mut().for_each(StagedLabel::exchange_implies);
         Ok(())
     }
 
@@ -938,17 +1087,19 @@ impl Database {
                 in_view: in_force_ts.map(|at| self.view_holding(at)),
             });
         }
+        let budget = txn.write_budget();
         let in_force_ts = match self.commit_catalog_txn(txn) {
             Ok(committed) => committed.map(|ts| ts.as_raw()),
-            Err(refused) => return Err(self.name_refusing_node(refused, &labels)),
+            Err(refused) => {
+                return Err(self.name_refusing_node(refused, &labels, budget.as_deref()));
+            }
         };
         for def in published {
-            let generation = def.generation;
             self.index_registry
-                .register_published(&self.engine, def)
+                .register_published(&self.engine, def.id)
                 .map_err(ExecutionError::from)?;
             self.index_builds
-                .submit(generation)
+                .submit(def.generation)
                 .map_err(DatabaseError::Other)?;
         }
         let page_bytes = self.index_builds.config().maintenance_page_bytes;
@@ -1128,8 +1279,14 @@ impl Database {
     /// The error a refused publication reports: when the commit refused it
     /// because stored nodes break a definition it publishes, which node and
     /// why; any other refusal as it is. Only a refused publication looks
-    /// for the node, so an accepted one pays no second pass over the data.
-    fn name_refusing_node(&self, refused: DatabaseError, labels: &[LabelSchema]) -> DatabaseError {
+    /// for the node, so an accepted one pays no second pass over the data;
+    /// `budget`, the publication's, pays for looking and ends it.
+    fn name_refusing_node(
+        &self,
+        refused: DatabaseError,
+        labels: &[LabelSchema],
+        budget: Option<&coordinode_core::budget::QueryBudget>,
+    ) -> DatabaseError {
         if !matches!(
             refused,
             DatabaseError::InvariantRefused {
@@ -1145,6 +1302,7 @@ impl Database {
                 &self.engine,
                 schema,
                 &none,
+                budget,
             ) {
                 Ok(Some(violation)) => {
                     return ExecutionError::SchemaViolation(format!(
@@ -1173,6 +1331,7 @@ impl Database {
         txn: &mut Transaction<'_>,
         label: &mut StagedLabel,
         declaration: PackageConstraint,
+        paid: &mut MemoryCharge<'_>,
     ) -> Result<(PublishedObject, Option<OwnedIndex>), DatabaseError> {
         let request = ConstraintRequest {
             name: declaration.name,
@@ -1261,22 +1420,23 @@ impl Database {
                 // Proved over the stored nodes with the label, enforced on
                 // every write meanwhile.
                 planned.constraint.state = ConstraintState::Validating;
-                if label.proved_over.is_none() {
-                    label.proved_over = Some((label.schema.properties.clone(), label.schema.mode));
-                }
+                label.proved_over.get_or_insert(ProvedOver::Declared);
             }
         }
         store.claim_constraint_name_txn(txn, &name, &request.label)?;
-        label.schema.add_constraint(planned.constraint.clone());
+        let state = planned.constraint.state;
+        label
+            .schema
+            .add_constraint_within(planned.constraint, paid)?;
         label.dirty = true;
         Ok((
             PublishedObject {
                 object: CatalogObject::Constraint,
                 name,
-                label: Some(request.label.clone()),
+                label: Some(request.label),
                 disposition: Disposition::Created,
                 revision: 0,
-                state: Some(planned.constraint.state),
+                state: Some(state),
                 operation: None,
             },
             planned.owned_index,
@@ -1285,7 +1445,9 @@ impl Database {
 }
 
 /// Refuse a package too large to publish, or naming one object twice,
-/// before reading the catalog.
+/// before reading the catalog. No budget is open yet: names are compared in
+/// place, through at most [`MAX_SCHEMA_PACKAGE_DECLARATIONS`] references, and
+/// a refusal quotes them within bounds.
 fn check_package(package: &SchemaPackage) -> Result<(), DatabaseError> {
     if package.len() > MAX_SCHEMA_PACKAGE_DECLARATIONS {
         return Err(refused(format!(
@@ -1294,35 +1456,37 @@ fn check_package(package: &SchemaPackage) -> Result<(), DatabaseError> {
             package.len()
         )));
     }
-    let twice =
-        |kind: &str, name: &str| refused(format!("the package declares {kind} '{name}' twice"));
-    let mut seen = std::collections::BTreeSet::new();
+    let twice = |kind: &str, name: &dyn core::fmt::Display| {
+        refused(format!("the package declares {kind} '{name}' twice"))
+    };
+    let named = |d: &LabelDeclaration, e: &LabelDeclaration| d.schema.name.cmp(&e.schema.name);
+    if let Some(declaration) = declared_twice(&package.labels, named) {
+        return Err(twice("label", &quoted(&declaration.schema.name)));
+    }
     for declaration in &package.labels {
-        if !seen.insert(declaration.schema.name.as_str()) {
-            return Err(twice("label", &declaration.schema.name));
-        }
         check_label_declaration(&declaration.schema)?;
     }
-    seen.clear();
-    for declaration in &package.edge_types {
-        if !seen.insert(declaration.schema.name.as_str()) {
-            return Err(twice("edge type", &declaration.schema.name));
-        }
+    let named =
+        |d: &EdgeTypeDeclaration, e: &EdgeTypeDeclaration| d.schema.name.cmp(&e.schema.name);
+    if let Some(declaration) = declared_twice(&package.edge_types, named) {
+        return Err(twice("edge type", &quoted(&declaration.schema.name)));
     }
-    let mut names = std::collections::BTreeSet::new();
-    for declaration in &package.constraints {
-        let name = declaration.name.clone().unwrap_or_else(|| {
-            coordinode_query::executor::constraint_plan::derived_constraint_name(
-                &declaration.label,
-                &declaration.properties,
-                &declaration.kind,
-            )
-        });
-        if !names.insert(name.clone()) {
-            return Err(twice("constraint", &name));
-        }
+    let named = |d: &PackageConstraint, e: &PackageConstraint| {
+        let bytes = |c| PackageConstraint::name_parts(c).flat_map(str::bytes);
+        bytes(d).cmp(bytes(e))
+    };
+    if let Some(declaration) = declared_twice(&package.constraints, named) {
+        return Err(twice("constraint", &quoted_parts(declaration.name_parts())));
     }
     Ok(())
+}
+
+/// A declaration another of `declared` has the same name as, told by `order`.
+fn declared_twice<D>(declared: &[D], order: impl Fn(&D, &D) -> core::cmp::Ordering) -> Option<&D> {
+    let mut sorted: Vec<&D> = declared.iter().collect();
+    sorted.sort_unstable_by(|a, b| order(a, b));
+    let twice = sorted.windows(2).find(|w| order(w[0], w[1]).is_eq())?;
+    Some(twice[0])
 }
 
 /// Refuse a definition at revision `read` that `existing` does not let be
@@ -1354,15 +1518,17 @@ fn check_existing(
 }
 
 /// Stage label `schema` against the catalog `txn` reads, conditioning
-/// the commit on the label's definition still being the one read.
+/// the commit on the label's definition still being the one read, which
+/// `paid` covers.
 fn stage_label(
     store: &LocalSchemaStore<'_>,
     txn: &mut Transaction<'_>,
     mut schema: LabelSchema,
     existing: Existing,
+    paid: &mut MemoryCharge<'_>,
 ) -> Result<(StagedLabel, PublishedObject), DatabaseError> {
     let name = schema.name.clone();
-    let current = store.load_label_for_update_txn(txn, &name)?;
+    let current = store.load_label_for_update_txn(txn, &name, Some(paid))?;
     let object = |disposition, revision| PublishedObject {
         object: CatalogObject::Label,
         name: name.clone(),
@@ -1372,7 +1538,7 @@ fn stage_label(
         state: None,
         operation: None,
     };
-    let Some(current) = current else {
+    let Some(mut current) = current else {
         if let Existing::Change(expected) = existing {
             return Err(ExecutionError::CatalogRevisionMismatch {
                 object: CatalogObject::Label,
@@ -1391,16 +1557,17 @@ fn stage_label(
         // Until proved, the label is held to nothing more than it was
         // without a definition.
         let undeclared = || (BTreeMap::new(), SchemaMode::Flexible);
-        let proved_over = (!checked_at_commit && schema.facts_can_refuse_nodes()).then(undeclared);
+        let to_prove = !checked_at_commit && schema.facts_can_refuse_nodes();
         return Ok((
             StagedLabel {
                 before: (!schema.is_auxiliary()).then(undeclared),
                 schema,
                 read_revision: None,
                 dirty: true,
-                proved_over,
+                proved_over: to_prove.then_some(ProvedOver::Before),
                 checked_at_commit,
                 implies_change: None,
+                disagrees: Default::default(),
             },
             object(Disposition::Created, revision),
         ));
@@ -1408,10 +1575,7 @@ fn stage_label(
     let read = current.schema_revision;
     check_existing(CatalogObject::Label, &name, existing, read)?;
     // A candidate being proved is what the label is declared as.
-    let declared = current
-        .candidate_schema()
-        .unwrap_or_else(|| current.clone());
-    if !current.is_table() && unchanged_label(&schema, &declared) {
+    if !current.is_table() && current.is_declared_by(&schema) {
         let operation = current.candidate().map(|c| c.operation);
         let mut retained = object(Disposition::Retained, read);
         retained.operation = operation;
@@ -1424,6 +1588,7 @@ fn stage_label(
                 checked_at_commit: false,
                 implies_change: None,
                 before: None,
+                disagrees: Default::default(),
             },
             retained,
         ));
@@ -1456,9 +1621,8 @@ fn stage_label(
         )));
     }
     let implies_change = (current.implies() != schema.implies()).then(|| {
-        let declared = schema.implies().to_vec();
-        schema.set_implies(current.implies().to_vec());
-        declared
+        let in_force = current.replace_implies(Vec::new());
+        schema.replace_implies(in_force)
     });
     if let Some(candidate) = current.candidate() {
         return Err(refused(format!(
@@ -1467,8 +1631,6 @@ fn stage_label(
             candidate.operation.as_raw()
         )));
     }
-    schema.placement = current.placement.clone();
-    schema.shard_keys = current.shard_keys.clone();
     for constraint in current.constraints() {
         if let Some(conflict) = schema.constraint_conflict(constraint) {
             return Err(refused(format!(
@@ -1476,19 +1638,23 @@ fn stage_label(
                 constraint.name
             )));
         }
-        schema.add_constraint(constraint.clone());
     }
-    let before = (current.properties, current.mode);
-    let proved_over = schema.facts_can_refuse_nodes().then(|| before.clone());
+    debug_assert!(
+        schema.constraints().is_empty(),
+        "checked when it was declared"
+    );
+    schema.succeed(&mut current);
+    let to_prove = schema.facts_can_refuse_nodes();
     Ok((
         StagedLabel {
-            before: Some(before),
+            before: Some((current.properties, current.mode)),
             schema,
             read_revision: Some(read),
             dirty: true,
-            proved_over,
+            proved_over: to_prove.then_some(ProvedOver::Before),
             checked_at_commit: false,
             implies_change,
+            disagrees: Default::default(),
         },
         object(Disposition::Changed, read),
     ))
@@ -1503,75 +1669,35 @@ fn moved_labels(
     store: &LocalSchemaStore<'_>,
     txn: &mut Transaction<'_>,
     staged: &BTreeMap<String, StagedLabel>,
+    paid: &mut MemoryCharge<'_>,
 ) -> Result<Vec<(coordinode_core::schema::label_id::LabelId, String)>, DatabaseError> {
-    use coordinode_modality::SchemaStore as _;
-    let mut moved: BTreeMap<String, ()> = BTreeMap::new();
-    for (name, label) in staged {
-        let Some(after) = &label.implies_change else {
-            continue;
-        };
-        let before = closure(store, txn, staged, label.schema.implies(), false)?;
-        let after = closure(store, txn, staged, after, true)?;
-        for label in before.symmetric_difference(&after) {
-            if label != name {
-                moved.insert(label.clone(), ());
-            }
-        }
-    }
-    let mut named = Vec::with_capacity(moved.len());
-    for name in moved.into_keys() {
-        let id = store
-            .label_id_txn(txn, &name)?
-            .ok_or_else(|| refused(format!(":{name} is implied but has no identity")))?;
-        named.push((id, name));
-    }
-    named.sort_unstable_by_key(|(id, _)| *id);
-    Ok(named)
-}
-
-/// The labels `implies` reaches, transitively, each label read as the
-/// package declares it (`changed`: with the implication it changes to).
-fn closure(
-    store: &LocalSchemaStore<'_>,
-    txn: &mut Transaction<'_>,
-    staged: &BTreeMap<String, StagedLabel>,
-    implies: &[String],
-    changed: bool,
-) -> Result<std::collections::BTreeSet<String>, DatabaseError> {
-    use coordinode_modality::SchemaStore as _;
-    let mut reached = std::collections::BTreeSet::new();
-    let mut pending: Vec<String> = implies.to_vec();
-    while let Some(name) = pending.pop() {
-        if !reached.insert(name.clone()) {
-            continue;
-        }
-        let next = match staged.get(&name) {
-            Some(label) if changed && label.implies_change.is_some() => {
-                label.implies_change.clone().unwrap_or_default()
-            }
-            Some(label) => label.schema.implies().to_vec(),
-            None => store
-                .load_label_txn(txn, &name)?
-                .map(|s| s.implies().to_vec())
-                .unwrap_or_default(),
-        };
-        pending.extend(next);
-    }
-    Ok(reached)
+    use coordinode_query::executor::label_kinds::{ImpliesAround, moved_by_implications};
+    let changing = staged.iter().filter(|(_, l)| l.implies_change.is_some());
+    let around = |name: &str| {
+        let label = staged.get(name)?;
+        let before = label.schema.implies();
+        let after = label.implies_change.as_deref().unwrap_or(before);
+        Some(ImpliesAround { before, after })
+    };
+    let changing = changing.map(|(name, _)| name.as_str());
+    Ok(moved_by_implications(store, txn, changing, &around, paid)?)
 }
 
 /// Stage edge type `declaration` against the catalog `txn` reads,
 /// conditioning the commit on its definition still being the one read.
-/// Returns the definition to write, if any.
+/// Returns the definition to write, if any. `budget` pays for the one read
+/// while the two are compared.
 fn stage_edge_type(
     store: &LocalSchemaStore<'_>,
     txn: &mut Transaction<'_>,
     mut schema: EdgeTypeSchema,
     existing: Existing,
+    budget: &QueryBudget,
 ) -> Result<(Option<EdgeTypeSchema>, PublishedObject), DatabaseError> {
     resolve_edge_identity(&mut schema)?;
     let name = schema.name.clone();
-    let current = store.load_edge_type_for_update_txn(txn, &name)?;
+    let mut paid = budget.empty_charge();
+    let current = store.load_edge_type_for_update_txn(txn, &name, Some(&mut paid))?;
     let object = |disposition, revision| PublishedObject {
         object: CatalogObject::EdgeType,
         name: name.clone(),
@@ -1598,10 +1724,9 @@ fn stage_edge_type(
     };
     let read = current.schema_revision;
     check_existing(CatalogObject::EdgeType, &name, existing, read)?;
-    let mut carried = schema.clone();
-    carried.placement = current.placement;
-    carried.schema_revision = read;
-    if carried == current {
+    schema.placement = current.placement;
+    schema.schema_revision = read;
+    if schema == current {
         return Ok((None, object(Disposition::Retained, read)));
     }
     if existing == Existing::Ensure {
@@ -1622,7 +1747,6 @@ fn stage_edge_type(
             "what identifies an edge of type '{name}' is fixed when it is created"
         )));
     }
-    schema.placement = current.placement;
     schema.schema_revision = read
         .checked_add(1)
         .ok_or_else(|| refused(format!("edge type '{name}' has no schema revision left")))?;
@@ -1632,33 +1756,42 @@ fn stage_edge_type(
 
 /// The staged label a constraint declares on: one the package already
 /// staged, or the stored definition read for update, or, for a label
-/// without one, a FLEXIBLE definition staged as new.
+/// without one, a FLEXIBLE definition staged as new. `paid` covers the
+/// stored one.
 fn label_for_constraint<'s>(
     store: &LocalSchemaStore<'_>,
     txn: &mut Transaction<'_>,
     staged: &'s mut BTreeMap<String, StagedLabel>,
     name: &str,
+    paid: &mut MemoryCharge<'_>,
 ) -> Result<&'s mut StagedLabel, DatabaseError> {
     use std::collections::btree_map::Entry;
     Ok(match staged.entry(name.to_owned()) {
         Entry::Occupied(entry) => entry.into_mut(),
         Entry::Vacant(entry) => {
-            let current = store.load_label_for_update_txn(txn, name)?;
+            let current = store.load_label_for_update_txn(txn, name, Some(paid))?;
             let read_revision = current.as_ref().map(|s| s.schema_revision);
-            entry.insert(StagedLabel {
-                schema: current.unwrap_or_else(|| {
+            let schema = match current {
+                Some(current) => current,
+                None => {
                     // A label without a definition is enforced as FLEXIBLE;
-                    // the definition the constraint gives it keeps that.
+                    // the definition the constraint gives it keeps that. The
+                    // declaration paid for its name.
                     let mut s = LabelSchema::new_node_id(name);
                     s.set_mode(SchemaMode::Flexible);
+                    paid.grow(s.held_bytes())?;
                     s
-                }),
+                }
+            };
+            entry.insert(StagedLabel {
+                schema,
                 read_revision,
                 dirty: read_revision.is_none(),
                 proved_over: None,
                 checked_at_commit: false,
                 implies_change: None,
                 before: None,
+                disagrees: Default::default(),
             })
         }
     })
@@ -1668,35 +1801,32 @@ fn label_for_constraint<'s>(
 /// a type it implies, or one implying it, stays as it was until the package's
 /// certification ends, when the two disagree in between: they come into force
 /// together. What still disagrees after it, the commit refuses.
-fn hold_back_mismatched(staged: &mut BTreeMap<String, StagedLabel>) {
-    use coordinode_core::schema::labels::direct_implication_conflict;
-    let mut in_force: BTreeMap<String, LabelSchema> = staged
-        .iter()
-        .map(|(name, label)| (name.clone(), label.in_force()))
-        .collect();
+fn hold_back_mismatched(
+    staged: &mut BTreeMap<String, StagedLabel>,
+    budget: &QueryBudget,
+) -> Result<(), BudgetStop> {
     loop {
-        let mut mismatched = std::collections::BTreeSet::new();
-        for child in in_force.values() {
-            for parent in child.implies().iter().filter_map(|p| in_force.get(p)) {
-                if direct_implication_conflict(child, parent).is_some() {
-                    mismatched.insert(child.name.clone());
-                    mismatched.insert(parent.name.clone());
+        for child in staged.values() {
+            for parent in child.schema.implies() {
+                budget.work(1)?;
+                if let Some(parent) = staged.get(parent)
+                    && !child.in_force().agrees_with(parent.in_force())
+                {
+                    child.disagrees.set(true);
+                    parent.disagrees.set(true);
                 }
             }
         }
         // One held back can disagree with another that is not: again, until
         // none is. Each is held back once at most.
         let mut held = false;
-        for name in mismatched {
-            if let Some(label) = staged.get_mut(&name)
-                && label.hold_back()
-            {
-                in_force.insert(name, label.in_force());
-                held = true;
+        for label in staged.values_mut() {
+            if label.disagrees.take() {
+                held |= label.hold_back();
             }
         }
         if !held {
-            return;
+            return Ok(());
         }
     }
 }
@@ -1710,6 +1840,7 @@ fn save_staged_label(
     txn: &mut Transaction<'_>,
     label: &mut StagedLabel,
     operation: Option<GenerationId>,
+    paid: &mut MemoryCharge<'_>,
 ) -> Result<Option<(String, GenerationId)>, DatabaseError> {
     if let Some(read) = label.read_revision {
         label.schema.schema_revision = read.checked_add(1).ok_or_else(|| {
@@ -1728,12 +1859,15 @@ fn save_staged_label(
     if let Some(operation) = operation
         && (label.proved_over.is_some() || implies.is_some())
     {
-        let (declared, declared_mode) = match label.proved_over.take() {
-            Some((properties, mode)) => (
+        let (declared, declared_mode) = match (label.proved_over.take(), label.before.take()) {
+            (Some(ProvedOver::Before), Some((properties, mode))) => (
                 core::mem::replace(&mut label.schema.properties, properties),
                 core::mem::replace(&mut label.schema.mode, mode),
             ),
-            None => (label.schema.properties.clone(), label.schema.mode),
+            _ => {
+                paid.grow(label.schema.properties_bytes())?;
+                (label.schema.properties.clone(), label.schema.mode)
+            }
         };
         label.schema.set_candidate(LabelCandidate {
             properties: declared,

@@ -74,7 +74,9 @@ fn assert_only_a_surviving_row_has_a_revision(damaged: bool) {
                 Some((encode_f32_value(&[vector]).to_vec(), UNKNOWN_REVISION)),
                 "{when}, node {node}: nothing tells when it was written"
             );
-            let versioned = engine.get_versioned(Partition::VectorF32, &key(node));
+            let versioned = engine.read_versioned(Partition::VectorF32, &key(node), |found| {
+                found.map(|(value, version)| (value.to_vec(), version))
+            });
             assert!(
                 matches!(
                     versioned,

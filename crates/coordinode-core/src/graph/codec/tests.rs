@@ -547,3 +547,41 @@ fn streamvbyte_encode_speed_comparison() {
         iterations, leb_elapsed, svb_elapsed, speedup
     );
 }
+
+/// The head of a stored pack tells at least what reading it allocates, and
+/// little more; a head that is not a pack's is an error and not a size.
+#[test]
+fn a_stored_pack_tells_what_reading_it_takes() {
+    for uids in [
+        vec![],
+        vec![7],
+        (0..100_000).collect::<Vec<u64>>(),
+        (0..3_000).map(|i| i << 33).collect(),
+    ] {
+        let bytes = rmp_serde::to_vec(&encode_uids(&uids)).expect("serialize");
+        let bound = UidPack::decode_bound(&bytes).expect("a pack's head");
+        let pack = UidPack::from_slice(&bytes).expect("a pack");
+        let deltas: usize = pack.blocks.iter().map(|b| b.deltas.capacity()).sum();
+        let held = pack.blocks.capacity() * core::mem::size_of::<UidBlock>() + deltas;
+        assert!(
+            bound >= held as u64,
+            "{} uids: {bound} of {held}",
+            uids.len()
+        );
+        assert!(
+            bound <= (held + bytes.len()) as u64,
+            "{} uids: {bound} for {held}",
+            uids.len()
+        );
+        assert_eq!(pack.total_uids(), uids.len() as u64);
+    }
+    // No array, one cut off, and one of more blocks than bytes follow.
+    for head in [
+        &[][..],
+        &[0xc0],
+        &[0x92, 0x10],
+        &[0x92, 0x10, 0xdd, 0xff, 0xff, 0xff, 0xff],
+    ] {
+        assert!(UidPack::decode_bound(head).is_err(), "{head:?}");
+    }
+}

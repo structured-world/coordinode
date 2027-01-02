@@ -23,6 +23,7 @@ pub use coordinode_core::txn::operation::{
 };
 use sha2::{Digest as _, Sha256};
 
+use coordinode_core::graph::doc_delta::EncodedLen;
 use coordinode_core::graph::types::Value;
 use coordinode_core::group::DeploymentId;
 
@@ -157,11 +158,24 @@ pub(crate) fn statement_intent(
         hasher.update(name.as_bytes());
         // A value that cannot be encoded is refused before it runs, so the
         // fallback only keeps the digest defined.
-        let encoded = rmp_serde::to_vec(value).unwrap_or_default();
-        hasher.update((encoded.len() as u64).to_be_bytes());
-        hasher.update(&encoded);
+        if digest_encoded(&mut hasher, value).is_err() {
+            hasher.update(0u64.to_be_bytes());
+        }
     }
     IntentDigest(hasher.finalize().into())
+}
+
+/// Puts the length of `value` encoded and then the encoding through `hasher`,
+/// or nothing of one that cannot be encoded. The encoding is not held: it is
+/// as large as the value, and no budget is open yet.
+fn digest_encoded(
+    hasher: &mut Sha256,
+    value: &impl serde::Serialize,
+) -> Result<(), rmp_serde::encode::Error> {
+    let mut len = EncodedLen(0);
+    rmp_serde::encode::write(&mut len, value)?;
+    hasher.update((len.0 as u64).to_be_bytes());
+    rmp_serde::encode::write(&mut Digesting(hasher), value)
 }
 
 /// Domain separation of a schema package's intent digest.
@@ -170,12 +184,32 @@ const PACKAGE_INTENT_TAG: &[u8] = b"coordinode/operation/schema-package/v1";
 /// What a schema package means: its declarations as encoded, so two attempts
 /// of one publication carry the same intent and a different package under a
 /// reused number is told apart.
-pub(crate) fn package_intent(encoded: &[u8]) -> IntentDigest {
+///
+/// # Errors
+///
+/// `package` cannot be encoded.
+pub(crate) fn package_intent(
+    package: &impl serde::Serialize,
+) -> Result<IntentDigest, rmp_serde::encode::Error> {
     let mut hasher = Sha256::new();
     hasher.update(PACKAGE_INTENT_TAG);
-    hasher.update((encoded.len() as u64).to_be_bytes());
-    hasher.update(encoded);
-    IntentDigest(hasher.finalize().into())
+    digest_encoded(&mut hasher, package)?;
+    Ok(IntentDigest(hasher.finalize().into()))
+}
+
+/// Puts what is written to it through a digest.
+struct Digesting<'h>(&'h mut Sha256);
+
+// no-std: rmp_serde writes through std::io here; hash an encoder's own sink
+impl std::io::Write for Digesting<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The intent of a transaction's statements so far, `chain`, extended by

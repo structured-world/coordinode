@@ -2,6 +2,7 @@ use super::*;
 use lsm_tree::Config;
 use lsm_tree::SharedSequenceNumberGenerator;
 use lsm_tree::fs::SyncMode;
+use lsm_tree::table::columnar::column_batch_into_entries;
 
 /// The engine's defaults for the table trees under `roots` (the first the
 /// primary) on `fs`, syncing at `sync`.
@@ -36,6 +37,15 @@ fn open_columnar_tree() -> (tempfile::TempDir, AnyTree) {
     (dir, tree)
 }
 
+/// A batch of two rows, the second one's value too long to be kept inline.
+fn two_row_batch() -> ColumnBatch {
+    let entries = [
+        InternalValue::from_components(b"k1".to_vec(), b"v1".to_vec(), 0, ValueType::Value),
+        InternalValue::from_components(b"k2".to_vec(), vec![7u8; 4096], 0, ValueType::Value),
+    ];
+    entries_to_column_batch(&entries).unwrap()
+}
+
 #[test]
 fn batch_rows_round_trip_in_memory() {
     let entries = vec![
@@ -51,6 +61,66 @@ fn batch_rows_round_trip_in_memory() {
             (b"k2".to_vec(), b"v2".to_vec()),
         ]
     );
+}
+
+/// The rows taken out of a batch as a table's are written are those it was
+/// made of, a long value lent from the batch's own column, and the room asked
+/// for them is exactly the columns and the list of the rows.
+#[test]
+fn the_rows_of_a_batch_are_views_into_it() {
+    let batch = two_row_batch();
+    let columns: usize = batch.columns.iter().map(|c| c.data.len()).sum();
+    let values = batch.columns[3].data.clone();
+    let room = batch_room(&batch);
+
+    let mut rebuilt = 0;
+    let rows = column_batch_into_entries(batch, &mut rebuilt).unwrap();
+    assert_eq!(rebuilt, 0);
+
+    let read: Vec<(&[u8], &[u8])> = rows
+        .iter()
+        .map(|row| (&*row.key.user_key, &*row.value))
+        .collect();
+    assert_eq!(read, [(&b"k1"[..], &b"v1"[..]), (b"k2", &[7u8; 4096])]);
+    assert!(
+        values.as_ptr_range().contains(&rows[1].value.as_ptr()),
+        "the long value was copied out of its column"
+    );
+    let list = rows.capacity() * size_of::<InternalValue>();
+    assert_eq!(room, (columns + list) as u64);
+}
+
+/// The engine also takes batches whose values it has to rebuild for a reader,
+/// nullable or split into columns: the room asked for one covers the rebuilt
+/// values, and as much again to put one together, beside the columns they are
+/// rebuilt from.
+#[test]
+fn the_room_for_a_batch_covers_the_values_rebuilt_from_it() {
+    let mut nullable = two_row_batch();
+    nullable.columns[3].validity = Some(vec![0b11]);
+    let mut split = two_row_batch();
+    let mut second = split.columns[3].clone();
+    second.column_id += 1;
+    split.columns.push(second);
+    let mut split_nullable = split.clone();
+    split_nullable.columns[4].validity = Some(vec![0b10]);
+    for (batch, what) in [
+        (nullable, "nullable"),
+        (split, "split"),
+        (split_nullable, "split, nullable"),
+    ] {
+        let columns: usize = batch.columns.iter().map(|c| c.data.len()).sum();
+        let room = batch_room(&batch);
+        let mut rebuilt = 0;
+        let rows = column_batch_into_entries(batch, &mut rebuilt).unwrap();
+        assert_eq!(rows.len(), 2, "{what}");
+        assert!(rebuilt > 4096, "{what}: {rebuilt} bytes rebuilt");
+        let list = rows.capacity() * size_of::<InternalValue>();
+        assert!(
+            (columns + list + 2 * rebuilt) as u64 <= room,
+            "{what}: {columns} + {list} + 2 * {rebuilt} bytes in the room of {room}"
+        );
+    }
 }
 
 #[test]

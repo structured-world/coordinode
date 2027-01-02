@@ -107,8 +107,8 @@ impl VectorIndexRegistry {
         self.revisions.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// The changes of what the indexes hold, for a caller waiting for one
-    /// to hold an interpretation.
+    /// The changes of what the indexes hold and of which are registered, for
+    /// a caller waiting for one to hold an interpretation.
     pub fn held_changes(&self) -> &std::sync::Arc<crate::index::selection::HeldChanges> {
         &self.held_changes
     }
@@ -298,13 +298,14 @@ impl VectorIndexRegistry {
     }
 
     /// Forget what the index of `(label, property)` was filled with: a new
-    /// index under the key holds nothing recorded yet.
+    /// index under the key holds nothing recorded yet. The caller tells
+    /// [`Self::held_changes`] once the new index, or none, is in its place:
+    /// a waiter woken before that would look at the old one and sleep again.
     pub(super) fn forget_selection(&self, key: &VectorIndexKey) {
         self.selections
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(key);
-        self.held_changes.changed();
     }
 
     /// Begin keeping the members of `candidate` beside those of `base`, the

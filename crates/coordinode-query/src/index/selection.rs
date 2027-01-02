@@ -13,6 +13,8 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use coordinode_core::budget::QueryBudget;
+use coordinode_core::wait::{Changes, wait_past};
 use coordinode_search::tantivy::Scope;
 use coordinode_storage::engine::applied::AppliedNudge;
 
@@ -183,9 +185,9 @@ struct FailedLooks {
     ask_from: Option<std::time::Instant>,
 }
 
-/// The step a test runs when a caller waiting for an index parks, taken by
-/// the next one to: under the lock the changes are told through, so what the
-/// test does once told finds the caller waiting.
+/// The step a test runs when a caller waiting for an index is about to park,
+/// taken by the next one to: past the mark its wait starts from, so what the
+/// test does once told ends that wait.
 #[cfg(any(test, feature = "test-hooks"))]
 pub static ON_HELD_WAIT: parking_lot::Mutex<Option<super::lifecycle::ProofHook>> =
     parking_lot::Mutex::new(None);
@@ -208,8 +210,7 @@ fn on_held_wait() {
 /// again ([`Self::ask_again`]), and nothing looks while nobody waits.
 #[derive(Debug, Default)]
 pub struct HeldChanges {
-    count: parking_lot::Mutex<u64>,
-    changed: parking_lot::Condvar,
+    changes: Changes,
     /// The maintainer's last look failed, and nobody asked for another yet.
     look_failed: AtomicBool,
     failed_looks: parking_lot::Mutex<FailedLooks>,
@@ -278,43 +279,36 @@ impl HeldChanges {
 
     /// Record a change and wake every waiter.
     pub fn changed(&self) {
-        let mut count = self.count.lock();
-        // One per change of an index, far below u64::MAX.
-        *count += 1;
-        self.changed.notify_all();
+        self.changes.changed();
     }
 
     /// How many changes were recorded: the mark a wait starts from.
     pub fn seen(&self) -> u64 {
-        *self.count.lock()
+        self.changes.seen()
     }
 
-    /// Have every waiter look again with no change recorded: one of them was
-    /// cancelled.
-    pub(crate) fn wake(&self) {
-        let _count = self.count.lock();
-        self.changed.notify_all();
+    /// How many callers wait for a change now.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.changes.waiting()
     }
 
-    /// Wait until a change after `seen` is recorded, `limit` passed or the
-    /// waiter is woken by a cancellation; returns the count then. A waiter
-    /// whose `cancelled` was thrown does not wait.
-    pub fn wait_past(
+    /// Park until a change after `seen` is recorded, one of `also` past its
+    /// own mark, `until` comes, or `statement` is stopped
+    /// ([`coordinode_core::wait::wait_past`]): the caller looks again.
+    pub(crate) fn wait_past(
         &self,
         seen: u64,
-        limit: core::time::Duration,
-        cancelled: Option<&coordinode_core::budget::Thrown<'_>>,
-    ) -> u64 {
-        let mut count = self.count.lock();
-        // Read under the lock the wake takes: one thrown after this finds
-        // the waiter parked.
-        let given_up = cancelled.is_some_and(coordinode_core::budget::Thrown::is_thrown);
-        if *count == seen && !given_up {
-            #[cfg(any(test, feature = "test-hooks"))]
-            on_held_wait();
-            coordinode_core::blocking::may_block(|| self.changed.wait_for(&mut count, limit));
-        }
-        *count
+        also: Option<(&Changes, u64)>,
+        until: Option<std::time::Instant>,
+        statement: Option<&QueryBudget>,
+    ) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        on_held_wait();
+        let watched: smallvec::SmallVec<[_; 2]> = core::iter::once((&self.changes, seen))
+            .chain(also)
+            .collect();
+        wait_past(&watched, until, statement);
     }
 }
 

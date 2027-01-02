@@ -737,3 +737,95 @@ fn index_build_procedures_inspect_await_and_cancel() {
         IndexState::Ready
     );
 }
+
+/// CREATE TEXT INDEX waits for its build with no bound of its own; cancelled
+/// or out of time it ends with that, and the index it published is built
+/// without it. Bug prevented: the statement could not be stopped while its
+/// build waited for a seat.
+#[test]
+fn a_stopped_statement_leaves_its_text_index_to_be_built() {
+    use coordinode_core::budget::{BudgetStop, CancelFlag};
+    use coordinode_embed::DatabaseError;
+    use coordinode_embed::db::StatementOptions;
+
+    let (mut db, _dir) = open_db();
+    db.execute_cypher(
+        "CREATE (:User {email: 'c@x', bio: 'a needle', notes: 'a thread'}), \
+         (:User {email: 'd@x', bio: 'a pin', notes: 'a rope'})",
+    )
+    .expect("users with texts");
+    // The only seat is held by a build waiting for an older transaction.
+    db.set_index_build_config(IndexBuildConfig {
+        max_running: 1,
+        older_transactions_wait: Duration::from_secs(60),
+        statement_wait: Duration::from_millis(10),
+        ..db.index_build_config()
+    });
+    let older = db.begin_transaction().expect("begin");
+    create_index(&db, "CREATE INDEX user_email ON :User(email)").expect("left building");
+    await_held(&db, "user_email");
+    let phase = |name: &str| status_of(&db, name).and_then(|status| status.phase);
+
+    let cancel = CancelFlag::new();
+    let cancelled = std::thread::scope(|s| {
+        let created = s.spawn(|| {
+            let options = StatementOptions {
+                cancel: Some(cancel.clone()),
+                ..StatementOptions::default()
+            };
+            let create = "CREATE TEXT INDEX user_bio ON :User(bio)";
+            db.execute_cypher_shared_with(create, None, None, &options)
+        });
+        // Cancelled once it sleeps until its build ends and the build has
+        // come to wait for a seat, and not before.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while db.statements_waiting_for_builds() == 0
+            || phase("user_bio") != Some(BuildPhase::AwaitingSeat)
+        {
+            assert!(Instant::now() < deadline, "the statement never waited");
+            std::thread::yield_now();
+        }
+        assert!(!created.is_finished());
+        cancel.cancel();
+        created.join().expect("the statement")
+    });
+    assert!(
+        matches!(cancelled, Err(DatabaseError::Budget(BudgetStop::Cancelled))),
+        "{cancelled:?}"
+    );
+    let options = StatementOptions {
+        deadline: Some(Instant::now() + Duration::from_secs(1)),
+        ..StatementOptions::default()
+    };
+    // The language is named: that of two words is a guess otherwise.
+    let create = "CREATE TEXT INDEX user_notes ON :User { notes: { analyzer: \"english\" } } \
+                  DEFAULT LANGUAGE \"english\"";
+    let late = db.execute_cypher_shared_with(create, None, None, &options);
+    assert!(
+        matches!(late, Err(DatabaseError::Budget(BudgetStop::Deadline))),
+        "{late:?}"
+    );
+    for name in ["user_bio", "user_notes"] {
+        let left = phase(name);
+        assert_eq!(left, Some(BuildPhase::AwaitingSeat), "{name} goes on");
+    }
+
+    db.rollback_transaction(older)
+        .expect("end the older transaction");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    for name in ["user_email", "user_bio", "user_notes"] {
+        while status_of(&db, name).is_some_and(|status| status.phase.is_some()) {
+            assert!(Instant::now() < deadline, "{name} was never built");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    for (property, word) in [("bio", "needle"), ("notes", "thread")] {
+        let query = format!(
+            "MATCH (u:User) WHERE text_match(u.{property}, '{word}') RETURN u.email AS email"
+        );
+        let found = db.execute_cypher(&query).expect(&query);
+        let emails: Vec<_> = found.iter().map(|row| row.get("email")).collect();
+        assert_eq!(emails, [Some(&Value::String("c@x".into()))], "{query}");
+    }
+    assert_eq!(holders(&mut db, "c@x"), 1);
+}

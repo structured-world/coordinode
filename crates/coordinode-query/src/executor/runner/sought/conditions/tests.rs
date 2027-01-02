@@ -99,9 +99,10 @@ fn holds(
     let mut labels = LabelView::default();
     labels.learn_id("L", Some(label()));
     labels.learn_name(label(), "L".into());
-    let compiled = labels
-        .implied_mut()
-        .compile(label(), |_| Ok::<_, ()>(Default::default()));
+    let compiled =
+        labels
+            .implied_mut()
+            .compile(label(), |_| Ok::<_, ()>(Default::default()), |_| Ok(()));
     compiled.expect("facts").expect("no cycle");
     let elements: Vec<_> = records
         .iter()

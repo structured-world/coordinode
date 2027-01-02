@@ -248,7 +248,7 @@ fn an_entry_landing_as_the_watch_opens_is_waited_for_and_no_other() {
     let (settled, answer) = mpsc::channel();
     let waiting = std::thread::spawn(move || {
         let end = watch.settle(&budget());
-        let parks = crate::engine::wait::PARKS.with(std::cell::Cell::get);
+        let parks = coordinode_core::wait::parks();
         settled.send((end, parks)).expect("the test listens");
     });
     wait_registered(&position);

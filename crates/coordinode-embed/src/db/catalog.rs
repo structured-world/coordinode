@@ -14,6 +14,7 @@ use coordinode_core::graph::types::{Value, VectorConsistencyMode};
 use coordinode_core::schema::definition::{
     ConstraintKind, ConstraintState, EdgeTypeSchema, LabelSchema, NodeConstraint,
 };
+use coordinode_core::schema::names::quoted;
 use coordinode_core::txn::read_consistency::ReadConsistencyMode;
 use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
 use coordinode_query::executor::row::Row;
@@ -294,7 +295,7 @@ impl Database {
     /// The catalog could not be read.
     pub fn edge_type_names(&self) -> Result<Vec<String>, DatabaseError> {
         Ok(LocalSchemaStore::new(&self.engine)
-            .list_edge_type_names()
+            .list_edge_type_names(None)
             .map_err(ExecutionError::from)?)
     }
 
@@ -453,13 +454,17 @@ impl Database {
         hand_back: HandBack<'_>,
     ) -> Result<(Vec<Row>, WriteStats), DatabaseError> {
         let actor = self.statement_principal(options.actor.as_ref())?;
-        let plan = LogicalPlan {
+        let plan = Arc::new(LogicalPlan {
             root,
             snapshot_ts: None,
             vector_consistency: VectorConsistencyMode::Current,
             read_consistency: ReadConsistencyMode::default(),
-        };
-        let canonical = plan.explain();
+        });
+        let canonical: Arc<str> = plan.explain().into();
+        // The statement keeps it to its end, through every wait.
+        budget
+            .reserve(canonical.len() as u64)?
+            .keep_until_query_ends();
         let fingerprint = coordinode_query::advisor::fingerprint::fingerprint(&canonical);
         // A catalog change reads the current state: it neither uses nor
         // consumes a snapshot timestamp pinned for the next query.
@@ -477,15 +482,19 @@ impl Database {
         };
         self.run_plan(
             Statement {
-                plan,
+                // A catalog operation has no access path to choose.
+                plan: super::StatementPlan {
+                    own: None,
+                    kept: &plan,
+                },
                 canonical: &canonical,
                 fingerprint,
                 build_wait: None,
                 text_searches: None,
                 asked_revisions: None,
-                optimized: false,
+                optimized: true,
                 point: None,
-                advised: None,
+                advised: &mut None,
                 ran_before_us: 0,
             },
             super::Advice::Record(None),
@@ -599,26 +608,28 @@ pub(super) fn refused(reason: String) -> DatabaseError {
 }
 
 /// Refuse a label definition that is not a type definition alone: one
-/// declaring constraints, or a property the engine reserves.
+/// declaring constraints, or a property the engine reserves. Asked before a
+/// budget is open: nothing is copied, and a refusal quotes names within
+/// bounds.
 pub(super) fn check_label_declaration(schema: &LabelSchema) -> Result<(), DatabaseError> {
+    let label = quoted(&schema.name);
     if !schema.constraints().is_empty() {
         return Err(refused(format!(
-            "the definition of :{} declares constraints; a type definition carries none, \
-             create them with create_constraint",
-            schema.name
+            "the definition of :{label} declares constraints; a type definition carries none, \
+             create them with create_constraint"
         )));
     }
     if let Some(p) = schema.properties.values().find(|p| {
         coordinode_core::schema::definition::TEMPORAL_ENGINE_FIELDS.contains(&p.name.as_str())
     }) {
         return Err(refused(format!(
-            "property `{}` of :{} is reserved: the engine writes it into every version of a \
+            "property `{}` of :{label} is reserved: the engine writes it into every version of a \
              temporal node",
-            p.name, schema.name
+            p.name
         )));
     }
     if let Some(wrong) = schema.properties.values().find_map(|p| p.unordered_error()) {
-        return Err(refused(format!(":{}: {wrong}", schema.name)));
+        return Err(refused(format!(":{label}: {wrong}")));
     }
     check_property_nesting(&schema.name, &schema.properties)
 }
@@ -638,8 +649,9 @@ pub(super) fn check_property_nesting(
         .find(|p| p.property_type.array_nesting().0 > MAX_ARRAY_NESTING)
     {
         Some(p) => Err(refused(format!(
-            "property `{}` of {owner} nests arrays more than {MAX_ARRAY_NESTING} deep",
-            p.name
+            "property `{}` of {} nests arrays more than {MAX_ARRAY_NESTING} deep",
+            quoted(&p.name),
+            quoted(owner)
         ))),
         None => Ok(()),
     }
@@ -659,7 +671,8 @@ pub(super) fn resolve_edge_identity(schema: &mut EdgeTypeSchema) -> Result<(), D
         return Err(refused(format!(
             "property `{}` of edge type '{}' declares unordered members: only a property of a \
              label does",
-            p.name, schema.name
+            quoted(&p.name),
+            quoted(&schema.name)
         )));
     }
     if schema.discriminator().is_none() {
@@ -667,20 +680,6 @@ pub(super) fn resolve_edge_identity(schema: &mut EdgeTypeSchema) -> Result<(), D
     } else {
         schema.check_identity().map_err(refused)
     }
-}
-
-/// Whether replacing `current` with `schema` would publish `current` itself:
-/// `schema`, completed with what a replacement keeps from `current`
-/// (placement, shard keys, constraints and the revision), equals it.
-pub(super) fn unchanged_label(schema: &LabelSchema, current: &LabelSchema) -> bool {
-    let mut carried = schema.clone();
-    carried.placement = current.placement.clone();
-    carried.shard_keys = current.shard_keys.clone();
-    for constraint in current.constraints() {
-        carried.add_constraint(constraint.clone());
-    }
-    carried.schema_revision = current.schema_revision;
-    carried == *current
 }
 
 #[cfg(test)]

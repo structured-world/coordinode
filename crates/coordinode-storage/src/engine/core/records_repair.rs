@@ -290,7 +290,7 @@ impl StorageEngine {
             for key in &taken_out {
                 batch.remove(key.as_slice());
             }
-            batch
+            Ok(batch)
         })?;
         for key in rows.keys().chain(&taken_out) {
             self.write_taps.wrote(id, [key.as_slice()]);
@@ -337,8 +337,8 @@ fn follow(
     match op {
         OplogOp::Insert { key, value, .. } => {
             if ranges.iter().any(|(start, end)| key >= start && key < end) {
-                let stored = revision::stored(RECORDS, key, value, commit_ts);
-                rows.insert(key.clone(), stored.as_ref().to_vec());
+                let stored = revision::stored(RECORDS, key, value, commit_ts)?;
+                rows.insert(key.clone(), stored.to_vec());
             }
         }
         OplogOp::Delete { key, .. } => {

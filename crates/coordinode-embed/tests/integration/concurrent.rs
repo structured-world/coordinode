@@ -16,6 +16,7 @@ use coordinode_cypher::syntax::Value as Literal;
 use coordinode_query::cypher::ast::Expr;
 use coordinode_query::executor::runner::{ExecutionError, execute};
 use coordinode_query::plan::SetItem;
+use coordinode_query::plan::origin::NodeNames;
 use coordinode_query::planner::logical::{LogicalOp, LogicalPlan};
 use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
 use coordinode_storage::engine::core::StorageEngine;
@@ -32,6 +33,7 @@ fn upsert_plan(name: &str, age: i64) -> LogicalPlan {
         vector_consistency: coordinode_core::graph::types::VectorConsistencyMode::default(),
         read_consistency: coordinode_core::txn::read_consistency::ReadConsistencyMode::default(),
         root: LogicalOp::Upsert {
+            nodes: NodeNames::default(),
             pattern: Box::new(LogicalOp::NodeScan {
                 variable: "n".into(),
                 labels: vec!["User".into()],
@@ -100,7 +102,8 @@ fn read_user_age(
                     expr: Box::new(Expr::Variable("n".into())),
                     property: "age".into(),
                 }),
-                group_key: None,
+                kinds: None,
+                slot: None,
             }],
             distinct: false,
             asked_revisions: None,

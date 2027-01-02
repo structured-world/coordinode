@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use coordinode_core::budget::QueryBudget;
+use coordinode_core::budget::{BudgetStop, DEFAULT_QUERY_MEMORY_LIMIT, QueryBudget};
 use coordinode_core::graph::node::{NodeId, NodeRecord, encode_node_key};
 use coordinode_core::txn::proposal::{
     Mutation, PartitionId, ProposalIdGenerator, ProposalPipeline, RaftProposal, UnitEffects,
@@ -1036,13 +1036,21 @@ async fn a_large_transaction_goes_out_in_fragments_that_resume_inside_it() {
     assert_eq!(batch.units[0].first_ordinal, fragments[0].end_ordinal);
     assert_eq!(batch.units[0].events[0].ordinal, fragments[0].end_ordinal);
     // Its live listing: the batch taken stopped inside the transaction.
-    let listed = f
-        .service
-        .change_streams()
+    let listed = listed_streams(&f.service)
         .into_iter()
         .find(|s| s.consumer.as_deref() == Some("resumed"))
         .expect("the resumed stream is listed");
     assert!(listed.inside_unit, "{listed:?}");
+}
+
+/// The change streams the service lists, with the room they take.
+fn listed_streams(
+    service: &ChangeEventServiceImpl,
+) -> Vec<coordinode_core::operations::ChangeStreamSnapshot> {
+    let budget = QueryBudget::new(DEFAULT_QUERY_MEMORY_LIMIT);
+    service
+        .change_streams(&mut budget.empty_charge())
+        .expect("room for the listing")
 }
 
 /// A read that stops between two transactions of one log entry stopped
@@ -1154,7 +1162,15 @@ async fn a_batch_ending_between_two_units_of_an_entry_is_not_inside_one() {
         .await
         .expect("the first unit");
     assert_eq!(first.units.len(), 1, "{first:?}");
-    let listed = f.service.change_streams();
+    // A reader without room for the listing gets none of it.
+    let short = QueryBudget::new(8);
+    let refused = f.service.change_streams(&mut short.empty_charge());
+    assert!(
+        matches!(refused, Err(BudgetStop::Memory { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(short.memory_used(), 0);
+    let listed = listed_streams(&f.service);
     assert_eq!(listed.len(), 1, "{listed:?}");
     assert_eq!(listed[0].delivered, Some(0), "inside the entry: {listed:?}");
     assert!(

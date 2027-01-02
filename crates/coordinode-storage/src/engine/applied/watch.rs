@@ -113,7 +113,7 @@ impl AppliedWatch {
                 // Far below u64::MAX: one per wait.
                 queue.last_wait += 1;
                 let wait = queue.last_wait;
-                crate::engine::wait::park(
+                coordinode_core::wait::park(
                     &mut queue,
                     |queue, waker| {
                         queue.awaited.insert((seq, wait), waker);

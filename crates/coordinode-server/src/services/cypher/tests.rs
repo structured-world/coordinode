@@ -4012,6 +4012,63 @@ fn a_write_to_a_follower_is_a_redirect_with_the_leader_named() {
     assert!(details.retry_info().is_some());
 }
 
+/// A list a request gathers is held to the memory limit it names, in MiB: the
+/// same rows gathered as short texts are answered, as long ones refused with
+/// the typed reason and no part of the answer, and the next request is
+/// served.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gathered_list_is_held_to_the_request_memory_limit() {
+    use tonic_types::StatusExt;
+    const ROWS: usize = 256;
+    let (service, _dir) = test_service();
+    let run = |pad: usize, limit_mb: Option<u32>| {
+        let pad = "x".repeat(pad);
+        let request = named(query::ExecuteCypherRequest {
+            query: format!(
+                "UNWIND range(1, {ROWS}) AS i WITH collect(toString(i) + '{pad}') AS l \
+                 RETURN size(l[..10]) AS n"
+            ),
+            query_memory_limit_mb: limit_mb,
+            ..Default::default()
+        });
+        service.execute_cypher(request)
+    };
+    let answers = |response: query::ExecuteCypherResponse| {
+        assert_eq!(response.rows.len(), 1);
+        assert_eq!(
+            response.rows[0].values[0].value,
+            Some(common::property_value::Value::IntValue(10))
+        );
+    };
+    // Together twice the limit of 1 MiB.
+    let long = (2 << 20) / ROWS;
+
+    answers(run(1, Some(1)).await.expect("short").into_inner());
+    let refused = run(long, Some(1)).await.expect_err("long ones do not fit");
+    assert_eq!(
+        refused.code(),
+        tonic::Code::ResourceExhausted,
+        "{refused:?}"
+    );
+    let info = refused
+        .get_error_details()
+        .error_info()
+        .cloned()
+        .expect("ErrorInfo expected");
+    assert_eq!(info.reason, "EXCEEDS_MEMORY_BUDGET");
+    assert_eq!(
+        info.metadata.get("limit_bytes").map(String::as_str),
+        Some("1048576")
+    );
+    answers(run(1, Some(1)).await.expect("the next").into_inner());
+    answers(
+        run(long, None)
+            .await
+            .expect("within the default")
+            .into_inner(),
+    );
+}
+
 /// On a replicated member, a public request whose lookup goes through a
 /// wrong unique entry answers the real holder from the records within the
 /// memory limit the request names, far below the label's size.
@@ -6274,30 +6331,76 @@ fn a_unary_statement_left_waiting_for_a_thread_frees_its_slot() {
     });
 }
 
+/// `test.hold()`: says that it runs, holds the pool's thread until it is let
+/// go, and tells what its statement was then stopped by.
+struct Hold {
+    signature: coordinode_query::procedure::ProcedureSignature,
+    running: tokio::sync::mpsc::UnboundedSender<()>,
+    release: parking_lot::Mutex<std::sync::mpsc::Receiver<()>>,
+    stopped: tokio::sync::mpsc::UnboundedSender<Option<coordinode_core::budget::BudgetStop>>,
+}
+
+impl coordinode_query::procedure::Procedure for Hold {
+    fn signature(&self) -> &coordinode_query::procedure::ProcedureSignature {
+        &self.signature
+    }
+
+    fn call(
+        &self,
+        ctx: &mut coordinode_query::executor::runner::ExecutionContext<'_>,
+        _args: Vec<Value>,
+    ) -> Result<Vec<Vec<Value>>, coordinode_query::executor::runner::ExecutionError> {
+        self.running.send(()).expect("the test waits for the call");
+        self.release.lock().recv().expect("the test lets it go");
+        let stopped = ctx.budget.check().err();
+        self.stopped.send(stopped).expect("the test asks for it");
+        Ok(vec![vec![Value::Int(1)]])
+    }
+}
+
 /// A unary statement already running on the blocking pool when its client
 /// leaves keeps its command slot until it has stopped there, and stops on
 /// the cancel the call's end sends: the slot is not free the moment the
 /// client goes, and the write commits nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_running_unary_statement_keeps_its_slot_and_stops_when_its_client_leaves() {
+    use coordinode_query::procedure::{ProcedureMode, ProcedureSignature, ValueType};
     use coordinode_session::{CommandSlots, SlotCount};
+    const IN_TIME: std::time::Duration = std::time::Duration::from_secs(30);
 
     let dir = tempfile::tempdir().expect("tempdir");
     let database = Arc::new(RwLock::new(
         Database::open(dir.path()).expect("open database"),
     ));
+    let (running, mut on_running) = tokio::sync::mpsc::unbounded_channel();
+    let (stopped, mut on_stopped) = tokio::sync::mpsc::unbounded_channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let signature = ProcedureSignature::new("test.hold", ProcedureMode::Read, "Waits.")
+        .output("held", ValueType::Integer);
+    database
+        .write()
+        .register_procedure(Arc::new(Hold {
+            signature,
+            running,
+            release: parking_lot::Mutex::new(held),
+            stopped,
+        }))
+        .expect("register");
     let one = SlotCount::new(1).expect("one slot");
     let executor = crate::services::statement::StatementExecutor::new(Arc::clone(&database))
         .with_command_slots(CommandSlots::new(one, one, 4));
     let svc = CypherServiceImpl::from_executor(executor.clone());
     let call = tokio::spawn(async move {
         svc.execute_cypher(cypher_request(
-            "UNWIND range(1, 20000000) AS i CREATE (:Gone {i: i})",
+            "CREATE (n:Gone {i: 1}) WITH n CALL test.hold() YIELD held RETURN held",
         ))
         .await
     });
-    // Long enough for the statement to reach the pool and run there.
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    // The node is staged and the statement is on the pool.
+    tokio::time::timeout(IN_TIME, on_running.recv())
+        .await
+        .expect("the statement runs in time")
+        .expect("it runs");
     assert!(
         executor.command_slots().take().is_none(),
         "the running statement holds the member's one slot"
@@ -6312,7 +6415,13 @@ async fn a_running_unary_statement_keeps_its_slot_and_stops_when_its_client_leav
         executor.command_slots().take().is_none(),
         "the slot is held while the statement still runs on the pool"
     );
-    let freed = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+    release.send(()).expect("the statement waits");
+    let stop = tokio::time::timeout(IN_TIME, on_stopped.recv())
+        .await
+        .expect("the statement goes on in time")
+        .expect("it tells");
+    assert_eq!(stop, Some(coordinode_core::budget::BudgetStop::Cancelled));
+    let freed = tokio::time::timeout(IN_TIME, async {
         loop {
             if let Some(slot) = executor.command_slots().take() {
                 return slot;

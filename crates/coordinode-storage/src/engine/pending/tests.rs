@@ -1874,7 +1874,7 @@ fn a_waiting_admission_wakes_on_its_events_not_on_a_timer() {
                         Some(&budget),
                     )
                     .map(|(ts, _)| ts);
-                let parks = crate::engine::wait::PARKS.with(std::cell::Cell::get);
+                let parks = coordinode_core::wait::parks();
                 (outcome, parks, Instant::now())
             });
             std::thread::sleep(Duration::from_millis(600));
@@ -2130,7 +2130,7 @@ fn the_wait_for_the_holder_of_a_rule_ends_by_event_or_by_its_own_instant() {
         let (ended, parks) = std::thread::scope(|s| {
             let waiter = s.spawn(|| {
                 let ended = pending.await_rules(&rules, AdmissionWait::Refuse, Some(&budget));
-                (ended, crate::engine::wait::PARKS.with(std::cell::Cell::get))
+                (ended, coordinode_core::wait::parks())
             });
             std::thread::sleep(Duration::from_millis(300));
             assert!(!waiter.is_finished(), "the holder stands");

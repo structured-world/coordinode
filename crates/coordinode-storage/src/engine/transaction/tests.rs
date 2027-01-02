@@ -4,6 +4,30 @@ use coordinode_core::graph::edge::PostingList;
 use std::sync::Arc;
 use tempfile::TempDir;
 
+/// Bytes one slot of the staged adjacency operands takes.
+const STAGED_ADJ: usize = core::mem::size_of::<(Vec<u8>, AdjOp)>();
+/// Slots of the first allocation of such a list.
+const FIRST_SLOTS: usize = 4;
+
+/// Bytes the first node of the staged node deltas takes.
+fn first_delta_node() -> usize {
+    TreeRoom::default().growth::<Vec<u8>, Vec<u8>>(0)
+}
+
+/// The staged node deltas, each with its record's key.
+fn deltas_of(txn: &Transaction<'_>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let deltas = txn.node_deltas().iter();
+    deltas.map(|(k, op)| (k.to_vec(), op.to_vec())).collect()
+}
+
+/// Bytes the first node of the write buffer takes, and of the stamped records.
+fn first_nodes() -> (usize, usize) {
+    (
+        TreeRoom::default().growth::<StagedKey, Option<Vec<u8>>>(0),
+        TreeRoom::default().growth::<StagedKey, Vec<u8>>(0),
+    )
+}
+
 fn durable(dir: &TempDir) -> StorageConfig {
     StorageConfig::with_endpoints(vec![EndpointConfig::new(
         "default",
@@ -66,8 +90,81 @@ fn a_commit_that_was_in_flight_below_the_view_is_told_by_its_keys() {
     assert!(!in_flight(&whole, b"moved"), "past that view");
 }
 
-/// A batched read hands over each key once, the transaction's own writes and
-/// removals among them, with or without a snapshot, and has charged all it
+/// Without writes of its own to tell the keys apart by, a transaction reads a
+/// batch as its snapshot does: with the same answers, in the order of the
+/// keys and once for each, one asked again included, and with no more memory.
+/// Either is refused, before it hands a value over, a limit one byte short of
+/// what it takes. Bugs prevented: every read listed its keys once more; the
+/// lists the tree keeps for the keys were not paid for.
+#[test]
+fn a_transaction_that_wrote_nothing_reads_a_batch_as_its_snapshot_does() {
+    use coordinode_core::budget::QueryBudget;
+
+    let (engine, oracle, _dir) = test_engine();
+    for key in [b"a", b"b"] {
+        engine
+            .put(Partition::Node, key, b"stored")
+            .expect("a stored row");
+    }
+    let snapshot = engine.snapshot();
+    let read_at = Timestamp::from_raw(engine.snapshot());
+    let txn = Transaction::new(&engine, Some(&oracle), read_at, Some(snapshot));
+    type Seen = Vec<(usize, Option<Vec<u8>>)>;
+    let in_txn = |keys: &[&[u8]], budget: &QueryBudget, seen: &mut Seen| {
+        txn.multi_read_untracked_each(Partition::Node, keys, Some(budget), |slot, value| {
+            seen.push((slot, value.map(<[u8]>::to_vec)));
+            Ok::<(), StorageError>(())
+        })
+    };
+    let direct = |keys: &[&[u8]], budget: &QueryBudget, seen: &mut Seen| {
+        let part = Partition::Node;
+        engine.snapshot_multi_get_each(&snapshot, part, keys, Some(budget), |slot, value| {
+            seen.push((slot, value.map(|value| value.as_bytes().to_vec())));
+            Ok::<(), StorageError>(())
+        })
+    };
+    let stored = || Some(b"stored".to_vec());
+    let batches: [(&[&[u8]], Seen); 3] = [
+        (&[], vec![]),
+        // Looked up on its own, and as a batch.
+        (&[b"b"], vec![(0, stored())]),
+        (
+            &[b"b", b"absent", b"a", b"b"],
+            vec![(0, stored()), (1, None), (2, stored()), (3, stored())],
+        ),
+    ];
+    for (keys, expected) in batches {
+        let ample = [(); 2].map(|()| QueryBudget::new(u64::MAX));
+        let mut seen = [Seen::new(), Seen::new()];
+        in_txn(keys, &ample[0], &mut seen[0]).expect("in the transaction");
+        direct(keys, &ample[1], &mut seen[1]).expect("directly");
+        assert_eq!(seen, [expected.clone(), expected]);
+        let [taken, needed] = ample.map(|budget| budget.memory_peak());
+        assert_eq!(taken, needed, "{} keys", keys.len());
+        let answers = keys.len() * core::mem::size_of::<Option<lsm_tree::UserValue>>();
+        assert!(needed >= answers as u64, "{needed} of {answers} bytes paid");
+        if keys.is_empty() {
+            continue;
+        }
+        for read in [
+            &in_txn as &dyn Fn(&[&[u8]], &QueryBudget, &mut Seen) -> Result<(), StorageError>,
+            &direct,
+        ] {
+            let short = QueryBudget::new(needed - 1);
+            let mut seen = Seen::new();
+            let refused = read(keys, &short, &mut seen);
+            assert!(
+                matches!(refused, Err(StorageError::Budget(_))),
+                "{refused:?}"
+            );
+            assert_eq!((seen.len(), short.memory_used()), (0, 0));
+        }
+    }
+}
+
+/// A batched read hands over each key once and in their order, the
+/// transaction's own writes and removals among them, with or without a
+/// snapshot, and has charged all it
 /// needs by the first one: a reader that then takes the rest of the limit
 /// refuses nothing. Bug prevented: own writes handed over before the store
 /// was read, whose lists the limit then had no room for.
@@ -90,7 +187,7 @@ fn a_batched_read_charges_nothing_once_it_handed_a_value_over() {
 
         let budget = QueryBudget::new(64 << 10);
         let mut rest = budget.empty_charge();
-        let keys: [&[u8]; 4] = [b"b", b"c", b"a", b"absent"];
+        let keys: [&[u8]; 5] = [b"b", b"absent", b"c", b"a", b"b"];
         let mut seen: Vec<(usize, Option<Vec<u8>>)> = Vec::new();
         txn.multi_read_untracked_each(Partition::Node, &keys, Some(&budget), |slot, value| {
             rest.grow(budget.memory_limit() - budget.memory_used())?;
@@ -98,12 +195,12 @@ fn a_batched_read_charges_nothing_once_it_handed_a_value_over() {
             Ok::<(), StorageError>(())
         })
         .expect("nothing more is asked of the limit");
-        seen.sort();
         let expected = [
             (0, Some(b"own".to_vec())),
             (1, None),
-            (2, Some(b"stored".to_vec())),
-            (3, None),
+            (2, None),
+            (3, Some(b"stored".to_vec())),
+            (4, Some(b"own".to_vec())),
         ];
         assert_eq!(seen, expected, "read at {snapshot:?}");
     }
@@ -2357,7 +2454,7 @@ fn racing_first_histories_bind_one_domain() {
 }
 
 /// Keys recorded for a post-state check survive parking and are handed out
-/// once.
+/// once, each once and in order however often and when it was recorded.
 #[test]
 fn post_state_checks_survive_parking_and_are_taken_once() {
     let (engine, oracle, _d) = test_engine();
@@ -2366,9 +2463,7 @@ fn post_state_checks_survive_parking_and_are_taken_once() {
     txn.note_post_state_check(b"node:2");
     let mut txn = Transaction::resume(&engine, Some(&oracle), txn.into_state());
     txn.note_post_state_check(b"node:1");
-    let mut taken = txn.take_post_state_checks().unwrap();
-    taken.sort_unstable();
-    taken.dedup();
+    let taken = txn.take_post_state_checks().unwrap();
     assert_eq!(taken, vec![b"node:1".to_vec(), b"node:2".to_vec()]);
     assert!(txn.take_post_state_checks().unwrap().is_empty());
 }
@@ -2585,13 +2680,19 @@ fn a_repeated_judging_is_paid_for_and_holds_what_one_does() {
     let mut txn = mvcc_txn(&engine, &oracle);
     txn.charge_writes_to(Some(Arc::clone(&budget)));
     txn.note_label_schema_read("Doc", 0);
-    for id in 0..100 {
+    let rows = 100;
+    for id in 0..rows {
         txn.put(Partition::Node, format!("node:{id:03}").as_bytes(), b"v")
             .expect("staged");
     }
     txn.note_post_state_check(b"node:recorded");
     let doc = txn.label_schema_scope("Doc");
     let staged = budget.memory_used();
+    let places = |count: usize| (count * core::mem::size_of::<Vec<u8>>()) as u64;
+    // What the statement goes on paying for: all of it but the places the
+    // recorded key is moved from.
+    let kept = staged - places(txn.post_state_checks.capacity());
+    let written = (rows * "node:000".len()) as u64;
 
     engine.pending_commits().change_judging_rules(&doc);
     let mut rest = budget.empty_charge();
@@ -2606,15 +2707,100 @@ fn a_repeated_judging_is_paid_for_and_holds_what_one_does() {
     let keys = txn.take_post_state_checks().expect("there is room");
     assert_eq!(keys.len(), 101);
     assert!(keys.contains(&b"node:recorded".to_vec()));
-    let judged = budget.memory_used();
-    assert!(judged > staged, "the keys are paid for");
+    assert_eq!(budget.memory_used(), kept + places(rows + 1) + written);
+    // As its caller does, before the next judging gives their charge back.
+    drop(keys);
     for _ in 0..10 {
         engine.pending_commits().change_judging_rules(&doc);
-        assert_eq!(txn.take_post_state_checks().expect("room").len(), 100);
-        assert!(budget.memory_used() <= judged, "one judging's keys at most");
+        assert_eq!(txn.take_post_state_checks().expect("room").len(), rows);
+        assert_eq!(budget.memory_used(), kept + places(rows) + written);
     }
     drop(txn);
+    assert_eq!(budget.memory_used(), kept, "given back with the attempt");
+}
+
+/// A key joining those recorded where there is a place for it is paid for
+/// alone: with room for its bytes the judging runs, with a byte less it is
+/// refused. Charged for a whole new list, it was refused with room enough.
+#[test]
+fn a_key_with_a_place_for_it_is_paid_for_without_one() {
+    use coordinode_core::budget::{BudgetStop, QueryBudget};
+    let (engine, oracle, _d) = test_engine();
+    let budget = Arc::new(QueryBudget::new(1 << 20));
+    let mut txn = mvcc_txn(&engine, &oracle);
+    txn.charge_writes_to(Some(Arc::clone(&budget)));
+    txn.note_label_schema_read("Doc", 0);
+    let written = b"node:written";
+    txn.put(Partition::Node, written, b"v").expect("staged");
+    txn.note_post_state_check(b"node:recorded");
+    assert!(txn.post_state_checks.capacity() > 1, "a place is left");
+    let staged = budget.memory_used();
+    engine
+        .pending_commits()
+        .change_judging_rules(&txn.label_schema_scope("Doc"));
+
+    let bytes = written.len() as u64;
+    let mut rest = budget.empty_charge();
+    rest.grow(budget.memory_limit() - staged - bytes + 1)
+        .expect("the rest");
+    assert!(matches!(
+        txn.take_post_state_checks(),
+        Err(BudgetStop::Memory { .. })
+    ));
+    rest.shrink(1);
+    let keys = txn.take_post_state_checks().expect("room for the key");
+    assert_eq!(keys, [b"node:recorded".to_vec(), written.to_vec()]);
+    drop(keys);
+    drop(rest);
+    assert_eq!(budget.memory_used(), staged + bytes);
+    drop(txn);
     assert_eq!(budget.memory_used(), staged, "given back with the attempt");
+}
+
+/// Any number of keys recorded in any order is handed out in order and each
+/// once, whether they come sorted, reversed, mixed or all the same; and a
+/// statement stopped while they are put in order leaves them recorded, with
+/// what paid for them, for the next to take.
+#[test]
+fn many_recorded_keys_are_ordered_within_the_statement() {
+    use coordinode_core::budget::{BudgetStop, CancelFlag, QueryBudget};
+    const KEYS: usize = 20_000;
+    let (engine, oracle, _d) = test_engine();
+    let key = |n: usize| format!("node:{n:06}").into_bytes();
+    let expected: Vec<Vec<u8>> = (0..KEYS).map(key).collect();
+    // Coprime with the count: each key once, far from its neighbours.
+    let mixed = |n: usize| n * 7_919 % KEYS;
+    for (what, order, expected) in [
+        ("sorted", &(|n| n) as &dyn Fn(usize) -> usize, &expected[..]),
+        ("reversed", &|n| KEYS - 1 - n, &expected),
+        ("mixed", &mixed, &expected),
+        ("the same", &|_| 0, &expected[..1]),
+    ] {
+        let budget = Arc::new(QueryBudget::new(1 << 30));
+        let mut txn = mvcc_txn(&engine, &oracle);
+        txn.charge_writes_to(Some(budget));
+        for n in 0..KEYS {
+            txn.note_post_state_check(&key(order(n)));
+        }
+        assert_eq!(txn.take_post_state_checks().unwrap(), expected, "{what}");
+        assert!(txn.take_post_state_checks().unwrap().is_empty(), "{what}");
+    }
+
+    let cancel = CancelFlag::new();
+    let budget = Arc::new(QueryBudget::new(1 << 30).with_cancel(cancel.clone()));
+    let mut txn = mvcc_txn(&engine, &oracle);
+    txn.charge_writes_to(Some(Arc::clone(&budget)));
+    for n in 0..KEYS {
+        txn.note_post_state_check(&key(mixed(n)));
+    }
+    let recorded = budget.memory_used();
+    cancel.cancel();
+    assert_eq!(
+        txn.take_post_state_checks().unwrap_err(),
+        BudgetStop::Cancelled
+    );
+    assert_eq!(txn.post_state_checks.len(), KEYS, "they stay recorded");
+    assert_eq!(budget.memory_used(), recorded);
 }
 
 /// Of two transactions settling one rule the first to commit settles it: the
@@ -3123,7 +3309,7 @@ fn prefix_scan_paged_walks_the_prefix_in_keyset_pages() {
     let mut resume: Option<Vec<u8>> = None;
     loop {
         let page = txn
-            .prefix_scan_paged(Partition::Node, b"p:", resume.as_deref(), 2)
+            .prefix_scan_paged(&[Partition::Node], b"p:", resume.as_deref(), 2)
             .unwrap();
         all.extend(page.rows.clone());
         if page.exhausted {
@@ -3142,6 +3328,119 @@ fn prefix_scan_paged_walks_the_prefix_in_keyset_pages() {
     }
 }
 
+/// A page over two partitions gives their rows in one key order, at every
+/// size of a page, charged or not, and one of them alone gives its own. Bug
+/// prevented: each partition was read to a page of its own, and the two were
+/// merged into a third.
+#[test]
+fn a_page_of_two_partitions_is_in_one_key_order() {
+    use coordinode_core::budget::QueryBudget;
+    let (engine, oracle, _d) = test_engine();
+    let parts = [Partition::Schema, Partition::Idx];
+    for (part, key) in [
+        (0, b"p:a"),
+        (1, b"p:b"),
+        (1, b"p:c"),
+        (0, b"p:d"),
+        (1, b"p:e"),
+        (0, b"o:z"),
+        (1, b"q:a"),
+    ] {
+        engine.put(parts[part], key, key).unwrap();
+    }
+    let mut txn = Transaction::begin(
+        &engine,
+        Some(&oracle),
+        Timestamp::from_raw(engine.snapshot()),
+    );
+    let budget = QueryBudget::new(1 << 20);
+    let mut pages = |parts: &[Partition], limit: usize, charged: bool| {
+        let mut keys = Vec::new();
+        let mut resume: Option<Vec<u8>> = None;
+        loop {
+            let after = resume.as_deref();
+            let page = if charged {
+                let mut held = budget.empty_charge();
+                txn.prefix_scan_paged_charged(parts, b"p:", after, limit, &mut held)
+            } else {
+                txn.prefix_scan_paged(parts, b"p:", after, limit)
+            }
+            .unwrap();
+            assert!(page.rows.iter().all(|(key, value)| key == value));
+            keys.extend(page.rows.iter().map(|(key, _)| key[2]));
+            if page.exhausted {
+                assert!(page.rows.len() <= limit);
+                return keys;
+            }
+            assert_eq!(page.rows.len(), limit, "a page before the last is full");
+            assert_eq!(page.last_key.as_ref(), page.rows.last().map(|(key, _)| key));
+            resume = page.last_key;
+        }
+    };
+    for charged in [false, true] {
+        for limit in 1..=6 {
+            assert_eq!(pages(&parts, limit, charged), b"abcde", "{limit}");
+        }
+        assert_eq!(pages(&parts[1..], 2, charged), b"bce");
+    }
+
+    let page = txn.range_scan_paged(&parts, b"p:b", b"p:e", None, 2);
+    let page = page.unwrap();
+    let keys: Vec<_> = page.rows.iter().map(|(key, _)| key[2]).collect();
+    assert_eq!((keys, page.exhausted), (b"bc".to_vec(), false));
+    let page = txn.range_scan_paged(&parts, b"p:b", b"p:e", page.last_key.as_deref(), 2);
+    let page = page.unwrap();
+    let keys: Vec<_> = page.rows.iter().map(|(key, _)| key[2]).collect();
+    assert_eq!(
+        (keys, page.exhausted),
+        (b"d".to_vec(), true),
+        "e is the end"
+    );
+}
+
+/// The list of a page's rows is paid for whole while its rows move to a
+/// larger one, the old list beside the new. Bug prevented: only the slots
+/// added were asked for, so a page moved its rows into memory the budget did
+/// not have.
+#[test]
+fn a_page_pays_for_both_lists_while_its_rows_move() {
+    use coordinode_core::budget::{BudgetStop, QueryBudget};
+    let (engine, oracle, _d) = test_engine();
+    // One past the first four places.
+    for row in 0..5_u8 {
+        engine.put(Partition::Schema, &[b'p', row], &[row]).unwrap();
+    }
+    let mut txn = Transaction::begin(
+        &engine,
+        Some(&oracle),
+        Timestamp::from_raw(engine.snapshot()),
+    );
+    let mut read = |limit: usize| {
+        let budget = QueryBudget::new(limit as u64);
+        let mut held = budget.empty_charge();
+        let parts = &[Partition::Schema];
+        let page = txn.prefix_scan_paged_charged::<()>(parts, b"p", None, 8, &mut held);
+        (page, held.bytes(), budget.memory_peak())
+    };
+    let slot = core::mem::size_of::<(Vec<u8>, Vec<u8>)>();
+    // The key the read starts at stays paid for, as does the one it ends at.
+    let (from, row, key) = (1, 3, 2);
+    let moving = from + (4 + 8) * slot + 4 * row;
+    let (page, held, peak) = read(moving);
+    assert_eq!(page.unwrap().rows.len(), 5);
+    let kept = from + 8 * slot + 5 * row + key;
+    assert_eq!(held as usize, kept, "the list it is in");
+    assert_eq!(peak as usize, moving);
+    let (page, _, peak) = read(moving - 1);
+    assert!(
+        matches!(page, Err(StorageError::Budget(BudgetStop::Memory { .. }))),
+        "{:?}",
+        page.map(|page| page.rows)
+    );
+    let before = from + 4 * slot + 4 * row;
+    assert_eq!(peak as usize, before, "refused before the move");
+}
+
 #[test]
 fn prefix_scan_paged_empty_prefix_is_exhausted_with_no_last_key() {
     let (engine, oracle, _d) = test_engine();
@@ -3152,7 +3451,7 @@ fn prefix_scan_paged_empty_prefix_is_exhausted_with_no_last_key() {
         Timestamp::from_raw(engine.snapshot()),
     );
     let page = txn
-        .prefix_scan_paged(Partition::Node, b"p:", None, 10)
+        .prefix_scan_paged(&[Partition::Node], b"p:", None, 10)
         .unwrap();
     assert!(page.rows.is_empty());
     assert!(page.exhausted);
@@ -3171,7 +3470,7 @@ fn prefix_scan_paged_exact_limit_reports_exhausted() {
     );
     // Exactly `limit` matching rows: exhausted, no phantom extra page.
     let page = txn
-        .prefix_scan_paged(Partition::Node, b"p:", None, 2)
+        .prefix_scan_paged(&[Partition::Node], b"p:", None, 2)
         .unwrap();
     assert_eq!(page.rows.len(), 2);
     assert!(page.exhausted);
@@ -4186,9 +4485,13 @@ fn a_rebased_condition_stands_on_a_later_write_only_as_its_rebase_decides() {
         txn
     };
     let over_ready = || -> ConditionRebase {
-        Box::new(|standing: &[u8], staged: &[u8]| {
-            Ok((standing == b"ready" && staged == b"building+parts")
-                .then(|| b"ready+parts".to_vec()))
+        Box::new(|standing: &[u8], staged: &mut Vec<u8>| {
+            let stands = standing == b"ready" && staged == b"building+parts";
+            if stands {
+                staged.clear();
+                staged.extend_from_slice(b"ready+parts");
+            }
+            Ok(stands)
         })
     };
 
@@ -4244,7 +4547,7 @@ fn a_rebased_condition_stands_on_a_later_write_only_as_its_rebase_decides() {
     let read = version();
     let mut unreadable = staged(
         read,
-        Box::new(|_: &[u8], _: &[u8]| Err(StorageError::Serialization("unreadable".into()))),
+        Box::new(|_: &[u8], _: &mut Vec<u8>| Err(StorageError::Serialization("unreadable".into()))),
     );
     write(b"ready");
     assert!(
@@ -4343,4 +4646,211 @@ fn a_shard_scan_reads_above_only_a_commit_whose_one_effect_is_outside_it() {
         floor, commit_ts,
         "the scan read above a row outside it written beside a range removal"
     );
+}
+
+/// A delta whose bytes are paid for already is staged without a moment in
+/// which nothing pays for them, and without paying twice; one paid from
+/// another budget is paid by the transaction's own.
+#[test]
+fn a_paid_delta_is_staged_under_its_payment() {
+    use coordinode_core::budget::QueryBudget;
+    use coordinode_core::graph::node::{NodeId, encode_node_key};
+    let (engine, oracle, _d) = test_engine();
+    let key = encode_node_key(1, NodeId::from_raw(1));
+    let operand = vec![7_u8; 4096];
+    let slot = (first_delta_node() + NodeDeltas::key_bytes(&key)) as u64;
+    let held = operand.capacity() as u64;
+
+    // Room for the operand once.
+    let budget = Arc::new(QueryBudget::new(held + slot));
+    let mut txn = mvcc_txn(&engine, &oracle);
+    // The labels its node had are noted, and paid for, apart from it.
+    txn.note_node_basis(&key, Some(&[])).unwrap();
+    txn.charge_writes_to(Some(Arc::clone(&budget)));
+    let mut paid = budget.empty_charge();
+    paid.grow(held + slot).unwrap();
+    txn.push_paid_node_delta(key.clone(), operand.clone(), paid)
+        .unwrap();
+    assert_eq!(deltas_of(&txn), [(key.clone(), operand.clone())]);
+    assert_eq!(budget.memory_used(), held + slot);
+    assert_eq!(budget.memory_peak(), held + slot);
+
+    let other = QueryBudget::new(held);
+    let own = Arc::new(QueryBudget::new(held + slot));
+    let mut txn = mvcc_txn(&engine, &oracle);
+    txn.note_node_basis(&key, Some(&[])).unwrap();
+    txn.charge_writes_to(Some(Arc::clone(&own)));
+    let mut paid = other.empty_charge();
+    paid.grow(held).unwrap();
+    txn.push_paid_node_delta(key.clone(), operand.clone(), paid)
+        .unwrap();
+    assert_eq!(deltas_of(&txn), [(key, operand)]);
+    assert_eq!((own.memory_used(), other.memory_used()), (held + slot, 0));
+}
+
+/// A paid delta there is no room to stage is not staged, and the refusal is
+/// the commit's.
+#[test]
+fn a_paid_delta_without_room_beside_it_refuses_the_commit() {
+    use coordinode_core::budget::{BudgetStop, QueryBudget};
+    use coordinode_core::graph::node::{NodeId, encode_node_key};
+    let (engine, oracle, _d) = test_engine();
+    let operand = vec![7_u8; 4096];
+    let budget = Arc::new(QueryBudget::new(operand.capacity() as u64));
+    let mut txn = mvcc_txn(&engine, &oracle);
+    let key = encode_node_key(1, NodeId::from_raw(1));
+    txn.note_node_basis(&key, Some(&[])).unwrap();
+    txn.charge_writes_to(Some(Arc::clone(&budget)));
+    let mut paid = budget.empty_charge();
+    paid.grow(operand.capacity() as u64).unwrap();
+    txn.push_paid_node_delta(key, operand, paid).unwrap();
+    assert!(txn.node_deltas().is_empty());
+    assert_eq!(budget.memory_used(), 0, "a refused delta stays charged");
+    let write_concern = WriteConcern::default();
+    let refused = txn.commit(&CommitContext {
+        write_concern: &write_concern,
+        pipeline: None,
+        id_gen: None,
+    });
+    assert!(
+        matches!(refused, Err(CommitError::Budget(BudgetStop::Memory { .. }))),
+        "{refused:?}"
+    );
+}
+
+/// What a replaced or withdrawn write held is room for the whole statement
+/// again, whichever of its operators needs it next: a value replaced by a
+/// small one, a stamped record withdrawn, a delta and an adjacency operand
+/// dropped. Bug prevented: the room stayed with the transaction, for later
+/// writes only, and an operator after it was refused memory nobody held.
+#[test]
+fn a_replaced_write_gives_its_room_to_the_statement() {
+    use coordinode_core::budget::QueryBudget;
+    use coordinode_core::graph::node::{NodeId, encode_node_key};
+    const MIB: u64 = 1 << 20;
+    let (engine, oracle, _d) = test_engine();
+    let budget = Arc::new(QueryBudget::new(3 * MIB / 2));
+    let mut txn = mvcc_txn(&engine, &oracle);
+    txn.charge_writes_to(Some(Arc::clone(&budget)));
+    let large = vec![1_u8; MIB as usize];
+    let free = |what: &str| {
+        let room = budget.reserve(MIB);
+        assert!(room.is_ok(), "{what}: {} held", budget.memory_used());
+    };
+
+    txn.put(Partition::Schema, b"key", &large).unwrap();
+    assert!(budget.reserve(MIB).is_err(), "the value is held");
+    txn.put(Partition::Schema, b"key", &[2; 64]).unwrap();
+    assert_eq!(
+        budget.memory_used(),
+        (first_nodes().0 + b"key".len() + 64) as u64
+    );
+    free("replaced");
+
+    txn.put(Partition::Schema, b"key", &large).unwrap();
+    txn.delete(Partition::Schema, b"key").unwrap();
+    free("deleted");
+
+    txn.put_stamped(Partition::NodeHistory, b"h:1:a", &large)
+        .unwrap();
+    assert!(budget.reserve(MIB).is_err(), "the record is held");
+    txn.put_stamped(Partition::NodeHistory, b"h:1:a", &[])
+        .unwrap();
+    free("a stamped record replaced");
+    let before = budget.memory_used();
+    // The node the first record made has a place for this one.
+    txn.put_stamped(Partition::NodeHistory, b"h:1:b", &large)
+        .unwrap();
+    assert!(txn.unstage_stamped(Partition::NodeHistory, b"h:1:b"));
+    assert!(!txn.unstage_stamped(Partition::NodeHistory, b"h:1:b"));
+    assert_eq!(budget.memory_used(), before, "a stamped record withdrawn");
+
+    let node = encode_node_key(1, NodeId::from_raw(1));
+    // The labels the node had are noted once, whatever is dropped after.
+    txn.note_node_basis(&node, Some(&[])).unwrap();
+    let before = budget.memory_used();
+    for round in 0..3 {
+        txn.push_node_delta(node.clone(), large.clone()).unwrap();
+        txn.drop_node_deltas(&node);
+        assert!(txn.node_deltas().is_empty());
+        // The node they lie in is paid for once, however often it is filled.
+        let node = first_delta_node() as u64;
+        assert_eq!(budget.memory_used(), before + node, "round {round}");
+    }
+    free("a delta dropped");
+    let before = budget.memory_used();
+    for round in 0..3 {
+        txn.merge_adj_add(b"adj:A:1", 7);
+        txn.drop_adj_merges(b"adj:A:1");
+        let slots = (FIRST_SLOTS * STAGED_ADJ) as u64;
+        assert_eq!(budget.memory_used(), before + slots, "round {round}");
+    }
+    assert_eq!(txn.budget_refusal(), None);
+}
+
+/// A statement pays for what it staged itself, however often it or the
+/// statement before rewrote a key: what an earlier one staged was paid from
+/// its own budget, so replacing or withdrawing that gives nothing back, and
+/// rewriting its own writes needs no more than one more of them. Bug
+/// prevented: which statement paid was guessed from totals that counted every
+/// rewriting, so after many of them the next statement got nothing back.
+#[test]
+fn a_statement_is_given_back_only_what_it_paid_for() {
+    use coordinode_core::budget::QueryBudget;
+    let (engine, oracle, _d) = test_engine();
+    let value = vec![7_u8; 4096];
+    let size = (1 + value.len()) as u64;
+    let stamped = (stamped_key(b"s") + value.len()) as u64;
+    let nodes = (first_nodes().0 + first_nodes().1) as u64;
+    // The delta notes the labels its node had first, in a map of its own.
+    let noted = TreeRoom::default().growth::<Vec<u8>, LabelIds>(0) as u64 + 1;
+    let staged = first_delta_node() + NodeDeltas::key_bytes(&vec![b'n']) + value.len();
+    let delta = staged as u64 + noted;
+    // Telling the first key it writes makes the list of keys and its table,
+    // the second one's fits in them.
+    let table = coordinode_core::budget::table_bytes::<Vec<u8>>(1);
+    // Its writes lie in the node the first statement made.
+    let told = (FIRST_SLOTS * core::mem::size_of::<RewrittenKeys>() + 1) as u64 + table;
+
+    let first = Arc::new(QueryBudget::new(8 * size));
+    let mut txn = mvcc_txn(&engine, &oracle);
+    txn.charge_writes_to(Some(Arc::clone(&first)));
+    for _ in 0..100 {
+        txn.put(Partition::Schema, b"a", &value).unwrap();
+        txn.put_stamped(Partition::NodeHistory, b"s", &value)
+            .unwrap();
+        txn.put_stamped(Partition::NodeHistory, b"t", &value)
+            .unwrap();
+    }
+    txn.push_node_delta(vec![b'n'], value.clone()).unwrap();
+    assert_eq!(first.memory_used(), nodes + size + 2 * stamped + delta);
+    let mut txn = Transaction::resume(&engine, Some(&oracle), txn.into_state());
+
+    // Room for the writes held at the end and one more being made.
+    let second = Arc::new(QueryBudget::new(3 * size + told + 512));
+    txn.charge_writes_to(Some(Arc::clone(&second)));
+    for _ in 0..100 {
+        txn.put(Partition::Schema, b"b", &value).unwrap();
+        assert_eq!(second.memory_used(), size + told, "its own value once");
+    }
+    assert!(txn.unstage_stamped(Partition::NodeHistory, b"t"));
+    assert_eq!(second.memory_used(), size + told, "paid for by the first");
+    for _ in 0..100 {
+        txn.put(Partition::Schema, b"a", &value).unwrap();
+        assert_eq!(second.memory_used(), 2 * size + told + 1);
+    }
+    // Setting the same budget again forgets nothing it paid for.
+    txn.charge_writes_to(Some(Arc::clone(&second)));
+    txn.delete(Partition::Schema, b"b").unwrap();
+    let held = 2 * size + told + 1 - value.len() as u64;
+    assert_eq!(second.memory_used(), held);
+
+    // Of two deltas of one node only the second is its own, and it lies in a
+    // node the first statement paid for.
+    txn.push_node_delta(vec![b'n'], vec![1; 8]).unwrap();
+    txn.drop_node_deltas(b"n");
+    assert!(txn.node_deltas().is_empty());
+    assert_eq!(second.memory_used(), held);
+    assert_eq!(first.memory_used(), nodes + size + 2 * stamped + delta);
+    assert_eq!(txn.budget_refusal(), None);
 }

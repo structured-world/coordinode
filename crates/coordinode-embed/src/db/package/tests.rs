@@ -2042,7 +2042,7 @@ fn a_sibling_put_in_force_beside_a_definition_does_not_refuse_it() {
     // Asked of another transaction of the same view: a read in the
     // definition's own would be a dependency the product did not state.
     let task = LocalSchemaStore::new(db.engine())
-        .load_label_txn(&mut db.begin_catalog_txn(), "Task")
+        .load_label_txn(&mut db.begin_catalog_txn(), "Task", None)
         .expect("read Task")
         .expect("Task is declared");
     assert!(
@@ -2061,9 +2061,10 @@ fn a_sibling_put_in_force_beside_a_definition_does_not_refuse_it() {
     let staged = db
         .stage_declarations(
             &mut txn,
-            vec![(errand, super::Existing::Refuse)],
-            Vec::new(),
-            Vec::new(),
+            &super::Declarations {
+                labels: vec![(errand, super::Existing::Refuse)],
+                ..super::Declarations::default()
+            },
         )
         .unwrap_or_else(|_| panic!("the definition is not admitted"));
     // Another commit in flight below the definition's own, as the fold of
@@ -2227,17 +2228,18 @@ fn concurrent_publications_converge_or_conflict() {
 #[test]
 fn a_publication_staged_before_a_competing_commit_is_refused() {
     let (db, _dir) = open();
-    let declared = vec![(user(None), super::Existing::from(Intent::Ensure))];
+    let declared = super::Declarations {
+        labels: vec![(user(None), super::Existing::from(Intent::Ensure))],
+        ..super::Declarations::default()
+    };
     db.bind_declared_labels(
         None,
-        declared.iter().map(|(schema, _)| schema),
+        declared.labels.iter().map(|(schema, _)| schema),
         std::iter::empty(),
     )
     .expect("bind");
     let mut txn = db.begin_catalog_txn();
-    let staged = db
-        .stage_declarations(&mut txn, declared, Vec::new(), Vec::new())
-        .expect("stage");
+    let staged = db.stage_declarations(&mut txn, &declared).expect("stage");
 
     let competing = db
         .publish_schema(SchemaPackage {
@@ -2291,17 +2293,20 @@ async fn background_lookup_provisioning_does_not_refuse_a_lone_publication() {
     let mut strict = LabelSchema::new_node_id("SwEvent");
     strict.set_mode(SchemaMode::Strict);
     strict.add_property(PropertyDef::new("event_id", PropertyType::String));
-    let declared = vec![(strict, super::Existing::from(Intent::Ensure))];
+    let declared = super::Declarations {
+        labels: vec![(strict, super::Existing::from(Intent::Ensure))],
+        ..super::Declarations::default()
+    };
     session
         .bind_declared_labels(
             None,
-            declared.iter().map(|(schema, _)| schema),
+            declared.labels.iter().map(|(schema, _)| schema),
             std::iter::empty(),
         )
         .expect("bind");
     let mut txn = session.begin_catalog_txn();
     let staged = session
-        .stage_declarations(&mut txn, declared, Vec::new(), Vec::new())
+        .stage_declarations(&mut txn, &declared)
         .expect("stage");
     // The member's background work provisions the lookup now: after the
     // publication took its identities, before it commits.

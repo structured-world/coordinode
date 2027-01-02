@@ -16,8 +16,8 @@
 //! [`Transaction::commit`] through the node-partition merge path, so a
 //! set of document mutations lands atomically (or not at all). Reads in
 //! the same transaction surface the pending operands via
-//! [`NodeStore::get_raw_tracked`](crate::NodeStore::get_raw_tracked),
-//! which materialises buffered deltas before the OCC-tracked read.
+//! [`LocalNodeStore::read_charged`](crate::LocalNodeStore::read_charged),
+//! which materialises buffered deltas before it reads the record.
 //!
 //! ## What this store exposes
 //!

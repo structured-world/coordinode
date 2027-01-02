@@ -38,13 +38,12 @@ fn allocated_by<T>(f: impl FnOnce() -> T) -> (T, usize) {
     (value, stats.bytes_allocated + grown)
 }
 
-/// A row's column is found by one keyed lookup: a short name allocates
-/// nothing, a long one no more than [`column_lookup_bytes`] says, which a
-/// charged reader reserves first, however wide the row and whether or not
-/// the column is there.
+/// A row's column is found by one keyed lookup that allocates nothing, and so
+/// is charged nothing: however long its name, however wide the row and whether
+/// or not the column is there.
 #[test]
-fn a_column_lookup_allocates_what_it_is_charged() {
-    use coordinode_query::executor::row::{Row, column_lookup_bytes, property};
+fn a_column_lookup_allocates_nothing() {
+    use coordinode_query::executor::row::{Row, property};
     let long = "a".repeat(64 << 10);
     let mut row = Row::new();
     row.insert("n".to_string(), Value::Int(1));
@@ -61,13 +60,8 @@ fn a_column_lookup_allocates_what_it_is_charged() {
     ] {
         let (found, allocated) = least_allocated_by(|| property(&row, "n", name));
         assert_eq!(found, expected, "{}", name.len());
-        assert!(
-            allocated as u64 <= column_lookup_bytes("n", name),
-            "a name of {} bytes allocated {allocated}",
-            name.len()
-        );
+        assert_eq!(allocated, 0, "a name of {} bytes", name.len());
     }
-    assert_eq!(column_lookup_bytes("n", "b"), 0);
 }
 
 /// What `f` returns, and the fewest bytes allocated over a few calls of it:
@@ -105,6 +99,18 @@ fn engine() -> (
     (engine, oracle, dir)
 }
 
+/// Compact the records of `db`'s nodes and their histories, and start no
+/// compaction after it. One running in the background decompresses whole
+/// blocks, each as large as the version in it, which the process's count
+/// cannot tell from a version decoded by the query measured beside it.
+fn compact_for_good(db: &coordinode_embed::Database) {
+    db.engine().stop_starting_compactions();
+    for part in [Partition::Node, Partition::NodeHistory] {
+        // Waits for the one a worker already took, and leaves it nothing.
+        db.engine().force_compaction(part).unwrap();
+    }
+}
+
 /// Allocation besides the rows a page keeps: the iterator over the
 /// memtable, the bounds of the range, and what the engine's own threads
 /// allocate meanwhile. Far below the rows these reads are sized at.
@@ -130,8 +136,10 @@ fn a_page_refuses_a_row_before_copying_it() {
     );
     let budget = QueryBudget::new(16 * 1024);
 
-    let (refused, allocated) =
-        allocated_by(|| txn.prefix_scan_paged_charged(Partition::Node, b"p:", None, 8, &budget));
+    let mut held = budget.empty_charge();
+    let (refused, allocated) = allocated_by(|| {
+        txn.prefix_scan_paged_charged::<()>(&[Partition::Node], b"p:", None, 8, &mut held)
+    });
 
     assert!(
         matches!(refused, Err(StorageError::Budget(_))),
@@ -265,6 +273,7 @@ fn a_temporal_index_read_refuses_a_version_before_decoding_it() {
     let query = "MATCH (n:Emp {tag: 'find'}) RETURN n.tag AS tag";
     assert!(db.explain_cypher(query).unwrap().contains("IndexScan"));
     db.set_query_memory_limit(6 << 20).unwrap();
+    compact_for_good(&db);
 
     // What the tree's own read of the node rows allocates, decoding nothing:
     // the lower read, which hands each value over as it holds it.
@@ -330,14 +339,15 @@ fn one_large_temporal_node() -> (coordinode_embed::Database, i64) {
 
 /// A node read by its id holds the row it hands on for the statement: the
 /// row a temporal node's state builds carries its 4 MiB name, and a
-/// projection keeping two more copies of the name beside that row does not
-/// fit 10 MiB, so the read is refused, and the next statement runs with the
-/// whole budget again. A row left unpaid would let the projection fit.
+/// projection of the name three times, the last one moved out of that row,
+/// does not fit 10 MiB, so the read is refused, and the next statement runs
+/// with the whole budget again. A row left unpaid would let the two copies
+/// fit.
 #[test]
 fn a_node_read_by_id_holds_its_row_for_the_statement() {
     let (mut db, id) = one_large_temporal_node();
     let read = db.execute_cypher(&format!(
-        "MATCH (e:Emp) WHERE id(e) = {id} RETURN e.name AS n, e.name AS m"
+        "MATCH (e:Emp) WHERE id(e) = {id} RETURN e.name AS n, e.name AS m, e.name AS o"
     ));
     assert!(
         matches!(read, Err(coordinode_embed::DatabaseError::Budget(_))),
@@ -375,8 +385,9 @@ fn a_fitting_page_allocates_no_more_than_it_charged() {
     );
     let budget = QueryBudget::new(64 << 20);
 
+    let mut held = budget.empty_charge();
     let (page, allocated) = allocated_by(|| {
-        txn.prefix_scan_paged_charged(Partition::Node, b"p:", None, 25, &budget)
+        txn.prefix_scan_paged_charged::<()>(&[Partition::Node], b"p:", None, 25, &mut held)
             .unwrap()
     });
 
@@ -507,6 +518,20 @@ fn the_record_bound_covers_its_decode() {
             assert_record_bound(&record, &format!("shape {n}, extra {extra_too}"));
         }
     }
+    // Lists of numbers, past what a decoder makes room for at once too.
+    let lists = [
+        Value::Vector(vec![0.5; 300_000]),
+        Value::Binary(vec![9; 1_100_000]),
+        Value::MultiVector(vec![vec![0.5; 3]; 50_000]),
+        // Rows holding nothing still take their places.
+        Value::MultiVector(vec![vec![]; 10_000]),
+    ];
+    for (n, list) in lists.into_iter().enumerate() {
+        let mut record = NodeRecord::new(LabelId::new(1).unwrap());
+        record.set(1, list.clone());
+        record.set_extra("loose", list);
+        assert_record_bound(&record, &format!("list {n}"));
+    }
     // Small and edge records: no labels or one, no properties or one, empty
     // and one-element containers, a one-entry overflow map.
     let mut one = BTreeMap::new();
@@ -636,24 +661,22 @@ fn a_charged_batch_read_returns_what_the_unmetered_one_does() {
     for txn in [&snapshot, &latest] {
         let unmetered = LocalNodeStore.get_many(txn, 0, &ids).unwrap();
         let budget = QueryBudget::new(64 << 20);
-        let (records, charge) = LocalNodeStore
+        // Whole, so the records are freed before their charge.
+        let read = LocalNodeStore
             .get_many_charged(txn, 0, &ids, &budget)
             .unwrap();
-        assert_eq!(records, unmetered);
+        let (records, charge) = &read;
+        assert_eq!(*records, unmetered);
         assert_eq!(records[1], None, "no record for the missing id");
         assert_eq!(records[0], records[3], "the repeated id read twice");
         assert_eq!(
             charge.bytes(),
-            held_by(&records, records.capacity()),
+            held_by(records, records.capacity()),
             "it pays for what it returns"
         );
         assert_eq!(budget.memory_used(), charge.bytes());
-        drop(charge);
-        assert_eq!(
-            budget.memory_used(),
-            0,
-            "the charge goes back with its records"
-        );
+        drop(read);
+        assert_eq!(budget.memory_used(), 0, "nothing stays charged after it");
     }
 }
 
@@ -693,9 +716,11 @@ fn a_small_or_empty_batch_pays_for_the_room_its_list_holds() {
 
 /// What a batch read keeps aside for its keys is charged before it exists:
 /// twenty thousand ids with no record allocate no more than the budget's
-/// peak beside what the tree's own batched read allocates for them. The
-/// keys, their views and the read's lists of misses taken unpaid would pass
-/// the peak by more than a megabyte.
+/// peak beside what the tree's own batched read allocates for them past what
+/// that read is charged itself. The keys, their views and the read's lists of
+/// misses taken unpaid would pass the peak by more than a megabyte. What is
+/// measured is all that was allocated, not what was held at once: everything
+/// charged here is held together, so the two are the same.
 #[test]
 fn a_batch_read_charges_what_it_keeps_aside_for_its_keys() {
     use coordinode_core::graph::node::NodeId;
@@ -711,21 +736,30 @@ fn a_batch_read_charges_what_it_keeps_aside_for_its_keys() {
     let latest = Transaction::new(&engine, None, Timestamp::from_raw(engine.snapshot()), None);
     // What the tree's own batched read allocates for these keys, measured
     // through the engine's snapshot read, which keeps nothing aside of its
-    // own outside the index partition: the tree's per-key state and its
-    // list of results, the lower read's to account for.
+    // own outside the index partition. It is charged for the tree's lists,
+    // and a reader above it is charged for them in its own budget: only the
+    // rest is the tree's to account for.
     let keys: Vec<Vec<u8>> = ids
         .iter()
         .map(|id| LocalNodeStore::record_key(0, *id))
         .collect();
     let refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
     let snap = engine.snapshot();
+    let direct = QueryBudget::new(64 << 20);
     let ((), tree_read) = least_allocated_by(|| {
         engine
-            .snapshot_multi_get_each(&snap, Partition::Node, &refs, None, |_, _| {
+            .snapshot_multi_get_each(&snap, Partition::Node, &refs, Some(&direct), |_, _| {
                 Ok::<(), StorageError>(())
             })
             .unwrap();
     });
+    let direct = direct.memory_peak() as usize;
+    let answers = ids.len() * core::mem::size_of::<Option<lsm_tree::UserValue>>();
+    assert!(
+        (answers..=tree_read).contains(&direct),
+        "{direct} charged of {tree_read} allocated, {answers} for the answers"
+    );
+    let unpaid = tree_read - direct;
     for txn in [&snapshot, &latest] {
         let budget = QueryBudget::new(64 << 20);
         let (read, allocated) = least_allocated_by(|| {
@@ -736,8 +770,8 @@ fn a_batch_read_charges_what_it_keeps_aside_for_its_keys() {
         assert_eq!(read.unwrap(), ids.len());
         let peak = budget.memory_peak() as usize;
         assert!(
-            allocated <= peak + tree_read + BESIDE_THE_ROWS,
-            "{allocated} allocated, {peak} charged at most, {tree_read} by the tree's read"
+            allocated <= peak + unpaid + BESIDE_THE_ROWS,
+            "{allocated} allocated, {peak} charged at most, {unpaid} unpaid by the tree's read"
         );
     }
 }
@@ -1414,4 +1448,154 @@ fn the_labels_length_covers_their_decode() {
             "{count} labels: {allocated} allocated"
         );
     }
+}
+
+/// A node before and one after a temporal node of `versions` versions, each
+/// with a name ending in `body` characters more, the version's number first.
+fn a_history_between_two_nodes(versions: usize, body: usize) -> coordinode_embed::Database {
+    let mut db = coordinode_embed::Database::open_in_memory().unwrap();
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as i64
+        - 1_000_000;
+    let body = "b".repeat(body);
+    for statement in [
+        "CREATE NODE TYPE Emp TEMPORAL WITH (name: STRING, valid_from: INT, valid_to: INT)".into(),
+        "CREATE (:Plain {name: 'before'})".into(),
+        format!("CREATE (:Emp {{name: '1{body}', valid_from: {since}}})"),
+        "CREATE (:Plain {name: 'after'})".into(),
+    ] {
+        db.execute_cypher(&statement).unwrap();
+    }
+    for version in 2..=versions {
+        db.execute_cypher(&format!("MATCH (e:Emp) SET e.name = '{version}{body}'"))
+            .unwrap();
+    }
+    db
+}
+
+/// How many versions [`a_history_between_two_nodes`] stored, each read and
+/// none decoded.
+fn stored_versions(db: &coordinode_embed::Database) -> usize {
+    let snapshot = db.engine().snapshot();
+    db.engine()
+        .snapshot_prefix_iter(
+            &snapshot,
+            Partition::NodeHistory,
+            coordinode_core::graph::node::NODE_KEY_PREFIX,
+        )
+        .unwrap()
+        .fold(0, |read, guard| {
+            guard.into_inner().unwrap();
+            read + 1
+        })
+}
+
+/// The names a cursor over every node gives in pages of three stored rows,
+/// page by page, each page held to `limit`, and the most a page held.
+fn names_by_page(
+    db: &coordinode_embed::Database,
+    limit: u64,
+) -> Result<(Vec<Vec<String>>, u64), coordinode_embed::DatabaseError> {
+    let (mut pages, mut peak) = (Vec::new(), 0);
+    let (mut read_ts, mut resume) = (None, None);
+    loop {
+        let budget = std::sync::Arc::new(QueryBudget::new(limit));
+        let page = db.execute_cypher_paged_as(
+            None,
+            "MATCH (n) RETURN n.name AS name",
+            None,
+            read_ts,
+            None,
+            resume,
+            3,
+            Some(std::sync::Arc::clone(&budget)),
+        );
+        assert!(budget.memory_peak() <= limit);
+        let page = page?;
+        peak = peak.max(budget.memory_peak());
+        let name = |row: &coordinode_query::executor::row::Row| match row.get("name") {
+            Some(Value::String(name)) => name.clone(),
+            other => format!("{other:?}"),
+        };
+        pages.push(page.rows.iter().map(name).collect());
+        assert!(pages.len() < 10, "the pages never end");
+        if page.exhausted {
+            return Ok((pages, peak));
+        }
+        (read_ts, resume) = (Some(page.read_ts), page.last_key);
+    }
+}
+
+/// A cursor's page that ends inside a node's history reads that history to its
+/// end and goes on after it on the next page, in the room a history of a few
+/// versions takes, however long this one is and however small its versions are.
+/// Bug prevented: the versions of the node, or a list of their places, were
+/// kept until the last of them.
+#[test]
+fn a_page_ending_inside_a_history_takes_no_more_for_a_long_one() {
+    // The least a page of three rows ends inside of, after the row before it.
+    const FEW: usize = 3;
+    // Less than one large version, and than the places of the small ones.
+    const NO_MORE: u64 = 4 << 10;
+    for (many, body) in [(24, 256 << 10), (257, 0)] {
+        let [few_held, many_held] = [FEW, many].map(|versions| {
+            let db = a_history_between_two_nodes(versions, body);
+            assert_eq!(stored_versions(&db), versions);
+            let (pages, held) = names_by_page(&db, 1 << 30).expect("ample room");
+            let last = format!("{versions}{}", "b".repeat(body));
+            let expected = [vec!["before".to_string(), last], vec!["after".to_string()]];
+            assert!(pages == expected, "{versions} versions of {body} more");
+            held
+        });
+        assert!(
+            few_held >= body as u64,
+            "{few_held} held for a version of {body}"
+        );
+        assert!(
+            many_held <= few_held + NO_MORE,
+            "{few_held} held over {FEW} versions of {body} more, {many_held} over {many}"
+        );
+    }
+}
+
+/// The versions of a history past the end of a page are each paid for before
+/// they are decoded: the page's own rows are small and fit, and the version
+/// after them, the only large one, is what is refused. Bug prevented: a
+/// version read to the end of the history was decoded, then paid for.
+#[test]
+fn a_version_past_the_end_of_a_page_is_refused_before_decoding_it() {
+    use coordinode_core::budget::BudgetStop;
+    const BODY: usize = 4 * BESIDE_THE_ROWS;
+    // With the row before them, the small ones fill the page.
+    let mut db = a_history_between_two_nodes(2, 0);
+    let last = format!("3{}", "b".repeat(BODY));
+    db.execute_cypher(&format!("MATCH (e:Emp) SET e.name = '{last}'"))
+        .unwrap();
+    compact_for_good(&db);
+
+    let (pages, _) = names_by_page(&db, 1 << 30).expect("ample room");
+    let expected = [vec!["before".to_string(), last], vec!["after".to_string()]];
+    assert!(pages == expected, "the large version is the node's state");
+
+    // What the store's own read of the rows allocates.
+    let (versions, lower) = least_allocated_by(|| stored_versions(&db));
+    assert_eq!(versions, 3);
+    let limit = BODY as u64 / 2;
+    let (refused, allocated) = allocated_by(|| names_by_page(&db, limit));
+    assert!(
+        matches!(
+            refused,
+            Err(coordinode_embed::DatabaseError::Budget(
+                BudgetStop::Memory { requested, .. }
+            )) if requested >= BODY as u64
+        ),
+        "{:?}",
+        refused.map(|(pages, _)| pages.len())
+    );
+    assert!(
+        allocated < lower + BESIDE_THE_ROWS,
+        "{allocated} allocated, {lower} by the store's read"
+    );
 }

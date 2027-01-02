@@ -10,13 +10,17 @@
 //! Segment merging happens asynchronously in tantivy's background thread.
 
 mod corpus;
+mod expansion;
 pub mod multi_lang;
+mod near;
 mod paid;
+mod passage;
 pub mod pending;
 mod query_syntax;
 pub mod ranked;
 pub mod scratch_dir;
 pub mod segment_registry;
+mod stored_words;
 pub mod tokenize;
 pub mod validity;
 mod view;
@@ -27,15 +31,14 @@ use std::sync::RwLock;
 use tantivy::query::TermQuery;
 use tantivy::schema::{
     Field, IndexRecordOption, NumericOptions, OwnedValue, Schema, TextFieldIndexing, TextOptions,
-    document::Value as TantivyValue,
 };
-use tantivy::snippet::SnippetGenerator;
 use tantivy::tokenizer::{
     LowerCaser, PreTokenizedString, SimpleTokenizer, TextAnalyzer, Token, TokenFilter, Tokenizer,
 };
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, doc};
 
 use self::pending::{Matches, PendingDocuments};
+use self::ranked::NodeIds;
 use self::segment_registry::SegmentRegistry;
 
 /// Fast-field name storing each document's originating Raft proposal commit_ts.
@@ -266,7 +269,7 @@ pub struct TextIndex {
     writer: IndexWriter,
     reader: IndexReader,
     schema: Schema,
-    /// Schema field for the node ID (stored, not indexed).
+    /// Schema field for the node ID (indexed, and a column).
     node_id_field: Field,
     /// Schema field for the text body (indexed + stored).
     body_field: Field,
@@ -274,10 +277,12 @@ pub struct TextIndex {
     /// write that produced it. A document written without one carries no
     /// value, and [`TextIndex::search_at`] then refuses to answer.
     commit_ts_field: Field,
-    /// Stored-only tokens of a pre-tokenized body (see [`encode_tokens`]).
+    /// Stored-only words of a pre-tokenized body (see [`stored_words`]).
     tokens_field: Field,
     /// Indexed and stored [`Scope`] of each document.
     scope_field: Field,
+    /// The column of what each document takes as stored.
+    stored_bytes_field: Field,
     /// Per-segment `(min_ts, max_ts)` cache, reconciled after every reader
     /// reload. Used to partition segments on `search_at(T)` into fully-visible,
     /// fully-hidden, and straddle buckets.
@@ -348,7 +353,16 @@ struct Layout {
     commit_ts_field: Field,
     tokens_field: Field,
     scope_field: Field,
+    stored_bytes_field: Field,
 }
+
+/// Column holding each document's node id, which is also its term.
+const NODE_ID_FIELD: &str = "node_id";
+
+/// Column holding the bytes of each document's text and tokens as stored, so
+/// a search knows what reading one takes before it reads it. Every document
+/// has one, whichever way it is written.
+const STORED_BYTES_FIELD: &str = "stored_bytes";
 
 /// Field holding each document's [`Scope`].
 const SCOPE_FIELD: &str = "scope";
@@ -357,7 +371,8 @@ const SCOPE_FIELD: &str = "scope";
 /// scope.
 type LiveDocument = (Option<Vec<String>>, Scope);
 
-/// Stored-only field holding the tokens a pre-tokenized body was indexed with.
+/// Stored-only field holding the words a pre-tokenized body was indexed with
+/// and where in it they stand (see [`stored_words`]).
 const TOKENS_FIELD: &str = "tokens";
 
 /// Prefix of the commit payload naming the change the index follows.
@@ -378,50 +393,18 @@ fn decode_epoch(payload: &str) -> Result<u64, TextSearchError> {
         })
 }
 
-/// `tokens` as the bytes of [`TOKENS_FIELD`]: each token's UTF-8 length as a
-/// little-endian u32, then its bytes.
-fn encode_tokens(tokens: &[String]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(tokens.iter().map(|t| t.len() + 4).sum());
-    for token in tokens {
-        // A token is a word of a document field, far below 4 GiB.
-        out.extend_from_slice(&(token.len() as u32).to_le_bytes());
-        out.extend_from_slice(token.as_bytes());
-    }
-    out
-}
-
-/// The tokens [`encode_tokens`] wrote; `None` for bytes it did not write.
-fn decode_tokens(mut bytes: &[u8]) -> Option<Vec<String>> {
-    let mut tokens = Vec::new();
-    while !bytes.is_empty() {
-        let (len, rest) = bytes.split_first_chunk::<4>()?;
-        let len = usize::try_from(u32::from_le_bytes(*len)).ok()?;
-        if rest.len() < len {
-            return None;
-        }
-        let (token, rest) = rest.split_at(len);
-        tokens.push(String::from_utf8(token.to_vec()).ok()?);
-        bytes = rest;
-    }
-    Some(tokens)
-}
-
 impl Layout {
-    /// The layout of an index in `language`. With `node_id_column` node ids
-    /// are kept in a column beside the documents too, for an index created
-    /// with this very layout; a directory opened as it stands has whatever
-    /// it was created with.
-    fn new(language: Option<&str>, node_id_column: bool) -> Self {
+    /// The layout of an index in `language`.
+    fn new(language: Option<&str>) -> Self {
         let tokenizer_name = language
             .map(|l| format!("coordinode_{l}"))
             .unwrap_or_else(|| "default".to_string());
 
         let mut schema_builder = Schema::builder();
-        let mut node_id_opts = NumericOptions::default().set_indexed().set_stored();
-        if node_id_column {
-            node_id_opts = node_id_opts.set_fast();
-        }
-        let node_id_field = schema_builder.add_u64_field("node_id", node_id_opts);
+        // A column: a search reads the node ids of what it finds without the
+        // documents.
+        let node_id_opts = NumericOptions::default().set_indexed().set_fast();
+        let node_id_field = schema_builder.add_u64_field(NODE_ID_FIELD, node_id_opts);
 
         // Configure text field with per-language analyzer
         let text_indexing = TextFieldIndexing::default()
@@ -450,6 +433,8 @@ impl Layout {
             SCOPE_FIELD,
             NumericOptions::default().set_indexed().set_stored(),
         );
+        let stored_bytes_field =
+            schema_builder.add_u64_field(STORED_BYTES_FIELD, NumericOptions::default().set_fast());
         Self {
             tokenizer_name,
             schema: schema_builder.build(),
@@ -458,7 +443,22 @@ impl Layout {
             commit_ts_field,
             tokens_field,
             scope_field,
+            stored_bytes_field,
         }
+    }
+
+    /// Whether `schema` has the columns a search reads where this layout has
+    /// them.
+    fn has_columns_of(&self, schema: &Schema) -> bool {
+        [
+            (NODE_ID_FIELD, self.node_id_field),
+            (STORED_BYTES_FIELD, self.stored_bytes_field),
+        ]
+        .into_iter()
+        .all(|(name, field)| {
+            schema.get_field(name).is_ok_and(|held| held == field)
+                && schema.get_field_entry(field).is_fast()
+        })
     }
 }
 
@@ -468,14 +468,26 @@ impl TextIndex {
     /// `heap_size_bytes`: IndexWriter memory budget (default: 50MB).
     /// `language`: Optional language for stemming (e.g. "english", "russian", "ukrainian").
     ///   If None, uses simple tokenizer without stemming.
+    ///
+    /// # Errors
+    ///
+    /// [`TextSearchError::IndexCorrupted`] for an index created without the
+    /// columns a search reads.
     pub fn open_or_create(
         dir: &Path,
         heap_size_bytes: usize,
         language: Option<&str>,
     ) -> Result<Self, TextSearchError> {
-        let layout = Layout::new(language, false);
+        let layout = Layout::new(language);
         let index = if dir.join("meta.json").exists() {
-            Index::open_in_dir(dir)?
+            let index = Index::open_in_dir(dir)?;
+            if !layout.has_columns_of(&index.schema()) {
+                return Err(TextSearchError::IndexCorrupted(format!(
+                    "{} was created without the columns a search reads",
+                    dir.display()
+                )));
+            }
+            index
         } else {
             std::fs::create_dir_all(dir)
                 .map_err(|e| TextSearchError::IndexCorrupted(format!("cannot create dir: {e}")))?;
@@ -495,7 +507,7 @@ impl TextIndex {
         language: Option<&str>,
         footprints: coordinode_storage::engine::footprint::Footprints,
     ) -> Result<Self, TextSearchError> {
-        let layout = Layout::new(language, true);
+        let layout = Layout::new(language);
         if dir.exists() {
             if let Err(e) = std::fs::remove_dir_all(dir) {
                 // What the removal left on disk stays charged.
@@ -534,6 +546,7 @@ impl TextIndex {
             commit_ts_field,
             tokens_field,
             scope_field,
+            stored_bytes_field,
         } = layout;
 
         // Register language-specific tokenizer.
@@ -566,6 +579,7 @@ impl TextIndex {
             commit_ts_field,
             tokens_field,
             scope_field,
+            stored_bytes_field,
             registry: RwLock::new(SegmentRegistry::new()),
             corpus: None,
             aside: Aside::default(),
@@ -729,7 +743,7 @@ impl TextIndex {
             for doc_id in segment.doc_ids_alive() {
                 let doc: TantivyDocument =
                     searcher.doc(tantivy::DocAddress::new(ordinal, doc_id))?;
-                if let Some(tokens) = fields.stored_tokens(&doc) {
+                if let Some(tokens) = fields.stored_tokens(&doc)? {
                     counted.add(&tokens);
                     if let Some(scoped) = aside.of_mut(fields.stored_scope(&doc)) {
                         scoped.add(&tokens);
@@ -749,13 +763,15 @@ impl TextIndex {
             IndexRecordOption::Basic,
         );
         let addresses = searcher.search(&query, &tantivy::collector::DocSetCollector)?;
-        let mut members = Vec::with_capacity(addresses.len());
-        for address in addresses {
-            let doc: TantivyDocument = searcher.doc(address)?;
-            if let Some(id) = doc.get_first(self.node_id_field).and_then(|v| v.as_u64()) {
-                members.push(id);
-            }
-        }
+        let ids = searcher
+            .segment_readers()
+            .iter()
+            .map(NodeIds::of)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut members = addresses
+            .into_iter()
+            .map(|at| ids[at.segment_ord as usize].get(at.doc_id))
+            .collect::<Result<Vec<_>, _>>()?;
         members.sort_unstable();
         Ok(members)
     }
@@ -848,6 +864,7 @@ impl TextIndex {
                 let mut doc = doc!(
                     index.node_id_field => node_id,
                     index.body_field => text,
+                    index.stored_bytes_field => text.len() as u64,
                 );
                 if let Some(commit_ts) = commit_ts {
                     doc.add_u64(index.commit_ts_field, commit_ts);
@@ -915,7 +932,14 @@ impl TextIndex {
         query_str: &str,
         boost: Option<f32>,
     ) -> Result<Box<dyn tantivy::query::Query>, TextSearchError> {
-        view::parse_query(&self.index, self.body_field, query_str, boost, false)
+        view::parse_query(
+            &self.index,
+            self.body_field,
+            query_str,
+            boost,
+            false,
+            &mut coordinode_core::budget::Unmetered,
+        )
     }
 
     /// Search the index for documents matching a query string.
@@ -981,22 +1005,28 @@ impl TextIndex {
 
     /// Search with highlighted snippets and Levenshtein-1 fuzzy expansion.
     ///
-    /// Uses `set_field_fuzzy` on the QueryParser so every bare term in the query
-    /// automatically expands to its edit-1 neighbourhood. This is the correct way
-    /// to do fuzzy search in tantivy — NOT by appending `~1` to terms (which is
-    /// phrase-slop syntax, not fuzzy-term syntax).
+    /// Every bare term of the query stands for the words within one edit of
+    /// it, beside a `word*` prefix too. `~1` after a term is no part of this
+    /// syntax: there it is the slop of a phrase.
     pub fn search_with_highlights_fuzzy(
         &self,
         query_str: &str,
         limit: usize,
     ) -> Result<Vec<HighlightedResult>, TextSearchError> {
-        let query = view::parse_query(&self.index, self.body_field, query_str, None, true)?;
+        let query = view::parse_query(
+            &self.index,
+            self.body_field,
+            query_str,
+            None,
+            true,
+            &mut coordinode_core::budget::Unmetered,
+        )?;
         self.view()?.collect(
             &*query,
             Matches::Top(limit),
             &PendingDocuments::none(),
             None,
-            pending::Highlight::NearWords(query_str),
+            pending::Highlight::Query,
             &mut coordinode_core::budget::Unmetered,
         )
     }
@@ -1004,36 +1034,20 @@ impl TextIndex {
     /// Search with highlighted snippets of matching text.
     ///
     /// Returns results with HTML-tagged snippets showing where the query matched.
-    /// Uses tantivy's SnippetGenerator with BM25 scoring.
     pub fn search_with_highlights(
         &self,
         query_str: &str,
         limit: usize,
     ) -> Result<Vec<HighlightedResult>, TextSearchError> {
-        let searcher = self.searcher()?;
         let query = self.build_query(query_str, None)?;
-
-        let found = self
-            .read_fields()
-            .ranked_view(&searcher, &searcher, None)
-            .matches(
-                &*query,
-                Matches::Top(limit),
-                &mut coordinode_core::budget::Unmetered,
-            )?;
-        let snippet_gen = SnippetGenerator::create(&searcher, &*query, self.body_field)?;
-
-        let mut results = Vec::with_capacity(found.len());
-        for hit in found {
-            let doc: TantivyDocument = searcher.doc(hit.address)?;
-            results.push(HighlightedResult {
-                node_id: hit.node_id,
-                score: hit.score,
-                snippet_html: snippet_gen.snippet_from_doc(&doc).to_html(),
-            });
-        }
-
-        Ok(results)
+        self.view()?.collect(
+            &*query,
+            Matches::Top(limit),
+            &PendingDocuments::none(),
+            None,
+            pending::Highlight::Query,
+            &mut coordinode_core::budget::Unmetered,
+        )
     }
 
     /// Return the number of documents in the index.
@@ -1194,6 +1208,14 @@ impl TextIndex {
                 index.writer.delete_term(node_id_term);
 
                 let tokens = tokenize::tokenize_text(text, language);
+                // An index that counts its documents exactly takes the stored
+                // words of a removed one out of its counts, and does not count
+                // what is written here.
+                let words = match index.corpus {
+                    None => Some(stored_words::encode(&tokens)),
+                    Some(_) => None,
+                };
+                let stored_bytes = text.len() + words.as_ref().map_or(0, Vec::len);
                 let pretokenized = PreTokenizedString {
                     text: text.to_string(),
                     tokens,
@@ -1202,6 +1224,10 @@ impl TextIndex {
                 let mut doc = TantivyDocument::new();
                 doc.add_field_value(index.node_id_field, &OwnedValue::U64(node_id));
                 doc.add_field_value(index.body_field, &OwnedValue::PreTokStr(pretokenized));
+                if let Some(words) = words {
+                    doc.add_field_value(index.tokens_field, &OwnedValue::Bytes(words));
+                }
+                doc.add_u64(index.stored_bytes_field, stored_bytes as u64);
                 if let Some(commit_ts) = commit_ts {
                     doc.add_field_value(index.commit_ts_field, &OwnedValue::U64(commit_ts));
                 }
@@ -1227,7 +1253,13 @@ impl TextIndex {
         limit: usize,
         language: &str,
     ) -> Result<Vec<TextSearchResult>, TextSearchError> {
-        let Some(query) = view::language_query(self.body_field, query_str, language)? else {
+        let Some(query) = view::language_query(
+            self.body_field,
+            query_str,
+            language,
+            &mut coordinode_core::budget::Unmetered,
+        )?
+        else {
             return Ok(Vec::new());
         };
         Ok(self
@@ -1260,7 +1292,13 @@ impl TextIndex {
         query_str: &str,
         language: &str,
     ) -> Result<Vec<TextSearchResult>, TextSearchError> {
-        let Some(query) = view::language_query(self.body_field, query_str, language)? else {
+        let Some(query) = view::language_query(
+            self.body_field,
+            query_str,
+            language,
+            &mut coordinode_core::budget::Unmetered,
+        )?
+        else {
             return Ok(Vec::new());
         };
         Ok(self
@@ -1295,7 +1333,13 @@ impl TextIndex {
         limit: usize,
         language: &str,
     ) -> Result<Vec<HighlightedResult>, TextSearchError> {
-        let Some(query) = view::language_query(self.body_field, query_str, language)? else {
+        let Some(query) = view::language_query(
+            self.body_field,
+            query_str,
+            language,
+            &mut coordinode_core::budget::Unmetered,
+        )?
+        else {
             return Ok(Vec::new());
         };
         self.view()?.collect(
@@ -1364,106 +1408,6 @@ fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
     // A byte below 0xFF, so raising it cannot overflow.
     next[last] += 1;
     Some(next)
-}
-
-/// Extract `word*` prefix terms from a query string.
-///
-/// Returns (prefix_stems, remainder) where prefix_stems are the word parts
-/// without the trailing `*`, and remainder is the query string with prefix
-/// terms removed (for delegation to QueryParser or tokenization).
-///
-/// Rules:
-/// - `data*` → prefix "data", removed from remainder
-/// - `"exact phrase"` → not a prefix, kept in remainder
-/// - `data* AND rust` → prefix "data", remainder "AND rust"
-/// - `*` alone → ignored (empty prefix not useful)
-fn extract_prefix_terms(query_str: &str) -> (Vec<String>, String) {
-    let mut prefixes = Vec::new();
-    let mut remainder = String::with_capacity(query_str.len());
-    let mut in_quotes = false;
-
-    for token in query_str.split_whitespace() {
-        // Track quote state: skip prefix detection inside phrases.
-        let quote_count = token.chars().filter(|&c| c == '"').count();
-        if in_quotes {
-            remainder.push(' ');
-            remainder.push_str(token);
-            if quote_count % 2 == 1 {
-                in_quotes = false;
-            }
-            continue;
-        }
-
-        if quote_count % 2 == 1 {
-            in_quotes = true;
-            if !remainder.is_empty() {
-                remainder.push(' ');
-            }
-            remainder.push_str(token);
-            continue;
-        }
-
-        // Detect `word*` pattern: alphanumeric stem followed by `*`.
-        if token.ends_with('*') && token.len() > 1 {
-            let stem = &token[..token.len() - 1];
-            // Only treat as prefix if the stem is a plain word (no operators).
-            if stem.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                prefixes.push(stem.to_lowercase());
-                continue;
-            }
-        }
-
-        if !remainder.is_empty() {
-            remainder.push(' ');
-        }
-        remainder.push_str(token);
-    }
-
-    (prefixes, remainder)
-}
-
-/// Strip leading/trailing boolean operators (AND, OR, NOT) from a query string.
-///
-/// After extracting prefix terms, the remainder may start with a dangling
-/// boolean operator (e.g., `"AND engine"` from `"data* AND engine"`).
-/// tantivy's QueryParser rejects leading boolean operators as syntax errors.
-fn strip_leading_operators(query: &str) -> String {
-    let trimmed = query.trim();
-    let ops = ["AND ", "OR ", "NOT "];
-
-    let mut s = trimmed;
-    // Strip leading operators (may be nested: "AND OR engine")
-    loop {
-        let mut stripped = false;
-        for op in &ops {
-            if let Some(rest) = s.strip_prefix(op) {
-                s = rest.trim_start();
-                stripped = true;
-            }
-        }
-        if !stripped {
-            break;
-        }
-    }
-
-    // Strip trailing operators
-    let mut result = s.to_string();
-    loop {
-        let t = result.trim_end();
-        let mut stripped = false;
-        for op in &[" AND", " OR", " NOT"] {
-            if let Some(rest) = t.strip_suffix(op) {
-                result = rest.to_string();
-                stripped = true;
-                break;
-            }
-        }
-        if !stripped {
-            break;
-        }
-    }
-
-    result.trim().to_string()
 }
 
 #[cfg(test)]

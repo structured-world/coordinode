@@ -33,8 +33,10 @@ use coordinode_core::graph::node::{
     encode_temporal_node_key, temporal_node_id_prefix,
 };
 use coordinode_core::index::derive::EntryOwner;
+use coordinode_core::schema::label_id::LabelId;
 use coordinode_core::txn::invariant::{Claim, ClaimPredicate, ClaimScope};
 use coordinode_storage::engine::core::StorageEngine;
+use coordinode_storage::engine::node_deltas::NodeDeltas;
 use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::scope::TreeId;
 use coordinode_storage::engine::transaction::{PagedScan, Transaction};
@@ -129,30 +131,6 @@ pub trait NodeStore {
         coordinode_core::budget::MemoryCharge<'b>,
     )>;
 
-    /// Tracked raw read for the query-execution path: encode the key, apply
-    /// node-delta read-your-own-writes, then read the raw record bytes joining
-    /// the transaction's OCC read-set (in MVCC mode; direct mode tracks
-    /// nothing). Returns the raw MessagePack bytes — the query layer decodes
-    /// them (it owns the decode-error contract), while the store owns key
-    /// encoding + delta materialisation.
-    fn get_raw_tracked(
-        &self,
-        txn: &mut Transaction,
-        shard_id: u16,
-        node_id: NodeId,
-    ) -> StoreResult<Option<Vec<u8>>>;
-
-    /// OCC-tracked raw read of an exact temporal node version (25-byte key at
-    /// `valid_from_ms`). Returns raw bytes — the query layer decodes (keeps its
-    /// diagnostic contract). `None` when no row exists at that exact version.
-    fn get_temporal_raw_tracked(
-        &self,
-        txn: &mut Transaction,
-        shard_id: u16,
-        node_id: NodeId,
-        valid_from_ms: i64,
-    ) -> StoreResult<Option<Vec<u8>>>;
-
     /// Tombstone an exact temporal node version (25-byte key at `valid_from_ms`).
     /// The node's history keeps the removal in `layout`, the history layout
     /// of the node's type.
@@ -164,19 +142,6 @@ pub trait NodeStore {
         valid_from_ms: i64,
         layout: HistoryLayout,
     ) -> StoreResult<()>;
-
-    /// Untracked raw read (RYOW write-buffer → snapshot → engine): encode the
-    /// key and return the raw bytes WITHOUT joining the OCC read-set and
-    /// WITHOUT materialising pending deltas. For schema-introspection peeks
-    /// that must not affect conflict detection (the transaction must be pinned
-    /// to the statement snapshot — see the executor prelude's `sync_txn_state`).
-    /// The caller decodes (keeps its diagnostic contract).
-    fn peek_raw(
-        &self,
-        txn: &Transaction,
-        shard_id: u16,
-        node_id: NodeId,
-    ) -> StoreResult<Option<Vec<u8>>>;
 
     /// Write a non-temporal node record. Overwrites any prior body at
     /// the same key. Buffers on the transaction; applied at commit.
@@ -193,9 +158,12 @@ pub trait NodeStore {
     fn delete(&self, txn: &mut Transaction, shard_id: u16, node_id: NodeId) -> StoreResult<()>;
 
     /// Buffer a document-delta operand for `(shard, id)` (encodes the node
-    /// key; `operand` is a pre-built `DocDelta::encode()` blob). Applied via
-    /// [`LocalNodeStore::materialize_pending_deltas`] on the next read and
-    /// drained at commit — the `SET n.path = x` / `REMOVE n.path` write path.
+    /// key; `operand` is a pre-built `DocDelta::encode()` blob). It stays
+    /// pending until the commit, every reader of the transaction applying it
+    /// to the record it reads ([`LocalNodeStore::apply_own_deltas`]): the
+    /// `SET n.path = x` / `REMOVE n.path` write path.
+    /// `paid`, when given, pays for `operand` already
+    /// ([`Transaction::push_paid_node_delta`]).
     ///
     /// # Errors
     ///
@@ -207,6 +175,7 @@ pub trait NodeStore {
         shard_id: u16,
         node_id: NodeId,
         operand: Vec<u8>,
+        paid: Option<coordinode_core::budget::MemoryCharge<'_>>,
     ) -> StoreResult<()>;
 
     /// The key prefix that matches every node row in a shard. The query layer
@@ -216,18 +185,11 @@ pub trait NodeStore {
     /// The key prefix that matches every temporal version of one node id.
     fn version_prefix(&self, shard_id: u16, node_id: NodeId) -> Vec<u8>;
 
-    /// OCC-tracked prefix scan over `Partition::Node` for a store-built prefix
-    /// (from [`Self::shard_scan_prefix`] / [`Self::version_prefix`]). Returns
-    /// `(key, raw bytes)` with the transaction's write-buffer overlaid.
-    fn prefix_scan_tracked(
-        &self,
-        txn: &mut Transaction,
-        prefix: &[u8],
-    ) -> StoreResult<Vec<(Vec<u8>, Vec<u8>)>>;
-
-    /// The rows [`Self::prefix_scan_tracked`] returns, handed to `visit` one
-    /// at a time in key order and never collected, each charged to `budget`
-    /// while it is seen: the caller keeps, and pays for, what it retains.
+    /// The node rows under a store-built `prefix` (from
+    /// [`Self::shard_scan_prefix`] / [`Self::version_prefix`]) as `txn` sees
+    /// them, its own writes included, handed to `visit` one at a time in key
+    /// order and never collected, each charged to `budget` while it is seen:
+    /// the caller keeps, and pays for, what it retains.
     ///
     /// # Errors
     ///
@@ -246,7 +208,7 @@ pub trait NodeStore {
     /// OCC-tracked, keyset-resumed page of a prefix scan over `Partition::Node`:
     /// the memory-bounded source for a server-side cursor. Reads the committed
     /// snapshot only (no write-buffer overlay), so the cursor path uses it for
-    /// read queries and falls back to [`Self::prefix_scan_tracked`] otherwise.
+    /// read queries and falls back to [`Self::prefix_for_each`] otherwise.
     fn prefix_scan_paged_tracked(
         &self,
         txn: &mut Transaction,
@@ -269,9 +231,9 @@ pub trait NodeStore {
     /// A storage failure.
     fn condition_unchanged(&self, txn: &mut Transaction, keys: &[Vec<u8>]) -> StoreResult<bool>;
 
-    /// [`Self::prefix_scan_paged_tracked`] holding the page within
-    /// `budget`, every row and every growth of the page charged before it
-    /// is copied.
+    /// [`Self::prefix_scan_paged_tracked`] with every row and every
+    /// growth of the page paid by `held` before it is copied; the caller
+    /// keeps `held` for as long as it keeps the page.
     ///
     /// # Errors
     ///
@@ -282,7 +244,7 @@ pub trait NodeStore {
         prefix: &[u8],
         start_after: Option<&[u8]>,
         limit: usize,
-        budget: &coordinode_core::budget::QueryBudget,
+        held: &mut coordinode_core::budget::MemoryCharge<'_>,
     ) -> StoreResult<PagedScan>;
 
     /// Read the temporal version of a node valid at `at_ms`: returns
@@ -418,16 +380,17 @@ pub trait NodeStore {
         snapshot: lsm_tree::SeqNo,
     ) -> StoreResult<bool>;
 
-    /// Stateless typed parallel read. Decode while borrowing the selected
-    /// storage value, without copying its serialized payload. Return the key
-    /// so the caller can retain its OCC dependency independently of the value.
+    /// Stateless typed parallel read of the record `key` names. Decode while
+    /// borrowing the selected storage value, without copying its serialized
+    /// payload. `charge` pays for what the record holds past its own struct
+    /// before it is decoded.
     fn read_record_at_snapshot(
         &self,
         engine: &StorageEngine,
         snapshot: Option<lsm_tree::SeqNo>,
-        shard_id: u16,
-        node_id: NodeId,
-    ) -> StoreResult<(Vec<u8>, Option<NodeRecord>)>;
+        key: &crate::NodeRecordKey,
+        charge: &mut coordinode_core::budget::MemoryCharge<'_>,
+    ) -> StoreResult<Option<NodeRecord>>;
 
     /// Stateless raw read of a node record by its already-encoded key, at
     /// `snapshot` (latest when `None`), with no [`Transaction`]. Returns the
@@ -493,12 +456,15 @@ pub trait NodeStore {
     /// at or after storage seqno `since`, found from the stored version
     /// history in time proportional to those writes. A read at timestamp T
     /// passes T + 1: the result is every node whose state differs from the
-    /// snapshot at T, complete for any T still readable.
+    /// snapshot at T, complete for any T still readable. In ascending order;
+    /// `charge` pays for the list as it grows, and each write met counts one
+    /// unit of its budget's work.
     fn written_since(
         &self,
         engine: &StorageEngine,
         shard_id: u16,
         since: u64,
+        charge: &mut coordinode_core::budget::MemoryCharge<'_>,
     ) -> StoreResult<Vec<NodeId>>;
 
     /// Every version of temporal node `node_id`, as `(valid_from, record)` in
@@ -659,63 +625,22 @@ fn row_partitions(prefix: &[u8]) -> &'static [Partition] {
     }
 }
 
-/// Two key-ordered row lists as one, in key order. Node keys and version
-/// keys never coincide, so no row replaces another.
-fn merge_rows<V>(a: Vec<(Vec<u8>, V)>, b: Vec<(Vec<u8>, V)>) -> Vec<(Vec<u8>, V)> {
-    if b.is_empty() {
-        return a;
-    }
-    if a.is_empty() {
-        return b;
-    }
-    let mut out = Vec::with_capacity(a.len() + b.len());
-    let (mut a, mut b) = (a.into_iter().peekable(), b.into_iter().peekable());
-    loop {
-        let next = match (a.peek(), b.peek()) {
-            (Some((ka, _)), Some((kb, _))) => {
-                if ka <= kb {
-                    a.next()
-                } else {
-                    b.next()
-                }
-            }
-            (Some(_), None) => a.next(),
-            (None, Some(_)) => b.next(),
-            (None, None) => break,
-        };
-        out.extend(next);
-    }
-    out
+/// `page` without the copies of temporal nodes' states, which are no node
+/// rows. It still resumes after the last row read, a copy included.
+fn node_rows<S: KeepRevision>(mut page: PagedScan<S>) -> PagedScan<S> {
+    page.rows
+        .retain(|(_, value)| !is_node_copy(S::value(value)));
+    page
 }
 
-/// Pages of node rows from each of `parts`, read with `page` from the same
-/// resume point, as one page of at most `limit` in key order: the rows past
-/// the `limit` smallest are left for the page after it.
-fn merge_pages<S: KeepRevision>(
-    parts: &[Partition],
-    limit: usize,
-    mut page: impl FnMut(Partition) -> StoreResult<PagedScan<S>>,
-) -> StoreResult<PagedScan<S>> {
-    let mut rows = Vec::new();
-    let mut exhausted = true;
-    for &part in parts {
-        let read = page(part)?;
-        exhausted &= read.exhausted;
-        rows = merge_rows(rows, read.rows);
+/// `revision` of the stored record at `node_key`, unless the transaction has
+/// document `deltas` pending for it: the record they make has none yet.
+fn revision_under<S: KeepRevision>(deltas: &NodeDeltas, node_key: &[u8], revision: S) -> S {
+    if deltas.is_empty() || deltas.of(node_key).next().is_none() {
+        revision
+    } else {
+        S::keep(|| UNKNOWN_REVISION)
     }
-    if rows.len() > limit {
-        rows.truncate(limit);
-        exhausted = false;
-    }
-    // Resumed after the last row read, a copy of a temporal node's state
-    // included, which the page itself leaves out: it is no node row.
-    let last_key = rows.last().map(|(k, _)| k.clone());
-    rows.retain(|(_, value)| !is_node_copy(S::value(value)));
-    Ok(PagedScan {
-        rows,
-        last_key,
-        exhausted,
-    })
 }
 
 /// Two key-ordered fallible row streams as one, in key order.
@@ -853,6 +778,63 @@ impl LocalNodeStore {
         decoded.map(|(record, _)| record)
     }
 
+    /// Decode the stored record `bytes` under `charge`, which goes on holding
+    /// the bound of its decode, no less than what the record holds past its own
+    /// struct: for a reader that lets go of the record at once. One that keeps
+    /// it [settles](Self::settle_record) for what it holds.
+    ///
+    /// # Errors
+    ///
+    /// The budget's refusal, before the decode, or a record that does not
+    /// decode; the bound stays in `charge` then.
+    pub fn decode_record_bounded(
+        bytes: &[u8],
+        charge: &mut coordinode_core::budget::MemoryCharge<'_>,
+    ) -> StoreResult<NodeRecord> {
+        let (record, bound) = Self::decode_within(bytes, |bound| charge.grow(bound))?;
+        debug_assert!(
+            record.held_bytes() - core::mem::size_of::<NodeRecord>() as u64 <= bound,
+            "a node record holds more than its decode bound of {bound}"
+        );
+        Ok(record)
+    }
+
+    /// The record `bytes` holds and its decode's bound, which `reserve` has
+    /// taken before the decode.
+    fn decode_within(
+        bytes: &[u8],
+        reserve: impl FnOnce(u64) -> Result<(), coordinode_core::budget::BudgetStop>,
+    ) -> StoreResult<(NodeRecord, u64)> {
+        let bound = NodeRecord::decode_bound(bytes).map_err(|e| StoreError::Decode {
+            kind: "node record",
+            message: format!("{e}"),
+        })? as u64;
+        reserve(bound)?;
+        Ok((Self::decode_record(bytes)?, bound))
+    }
+
+    /// Return what `charge`, which pays for `record` alone, holds past what
+    /// `record` does beside its own struct.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Invariant`] when the record holds more than was charged:
+    /// a wrong bound, not memory to reserve after it was taken.
+    pub fn settle_record(
+        record: &NodeRecord,
+        charge: &mut coordinode_core::budget::MemoryCharge<'_>,
+    ) -> StoreResult<()> {
+        let held = record.held_bytes() - core::mem::size_of::<NodeRecord>() as u64;
+        let paid = charge.bytes();
+        if held > paid {
+            return Err(StoreError::Invariant(format!(
+                "a node record holds {held} bytes past the {paid} charged for it"
+            )));
+        }
+        charge.shrink(paid - held);
+        Ok(())
+    }
+
     /// Decode the stored record `bytes` once `reserve` has taken its decode's
     /// bound, and return it with what it holds of that past its own struct,
     /// never more: the rest of the bound is the caller's to let go of, all of
@@ -866,13 +848,7 @@ impl LocalNodeStore {
         bytes: &[u8],
         reserve: impl FnOnce(u64) -> Result<(), coordinode_core::budget::BudgetStop>,
     ) -> StoreResult<(NodeRecord, u64)> {
-        let bound = NodeRecord::decode_bound(bytes).map_err(|e| StoreError::Decode {
-            kind: "node record",
-            message: format!("{e}"),
-        })?;
-        let bound = bound as u64;
-        reserve(bound)?;
-        let record = Self::decode_record(bytes)?;
+        let (record, bound) = Self::decode_within(bytes, reserve)?;
         let held = record.held_bytes() - core::mem::size_of::<NodeRecord>() as u64;
         if held > bound {
             return Err(StoreError::Invariant(format!(
@@ -906,47 +882,37 @@ impl LocalNodeStore {
             if is_node_copy(value) {
                 return Ok(());
             }
-            visit(key, value, revision)
+            visit(key, value, revision_under(txn.node_deltas(), key, revision))
         })
     }
 
-    /// The page [`NodeStore::prefix_scan_paged_tracked`] reads, its rows
+    /// The page [`NodeStore::prefix_scan_paged_charged`] reads, its rows
     /// holding what `S` keeps of their revisions.
     ///
     /// # Errors
     ///
-    /// A storage failure.
+    /// As [`NodeStore::prefix_scan_paged_charged`].
     pub fn prefix_scan_paged_records<S: KeepRevision>(
         txn: &mut Transaction,
         prefix: &[u8],
         start_after: Option<&[u8]>,
         limit: usize,
+        held: &mut coordinode_core::budget::MemoryCharge<'_>,
     ) -> StoreResult<PagedScan<S>> {
-        merge_pages(row_partitions(prefix), limit, |part| {
-            Ok(txn.prefix_scan_paged_records(part, prefix, start_after, limit)?)
-        })
-    }
-
-    /// The record [`NodeStore::get_raw_tracked`] reads, as stored, with what
-    /// `S` keeps of its revision: the transaction's own changes to the node
-    /// are applied first, and a record they made has no revision yet.
-    ///
-    /// # Errors
-    ///
-    /// A storage failure, or a buffered change that does not decode.
-    pub fn get_raw_record<S: KeepRevision>(
-        txn: &mut Transaction,
-        shard_id: u16,
-        node_id: NodeId,
-    ) -> StoreResult<Option<(Vec<u8>, S)>> {
-        let key = encode_node_key(shard_id, node_id);
-        Self::materialize_pending_deltas(txn, &key)?;
-        // Reads are not tracked, as in [`Transaction::get`].
-        Ok(txn.read_record_with(Partition::Node, &key, |record| {
-            record
-                .filter(|(bytes, _)| !is_node_copy(bytes))
-                .map(|(bytes, revision)| (bytes.to_vec(), revision))
-        })?)
+        let parts = row_partitions(prefix);
+        let page = txn.prefix_scan_paged_charged(parts, prefix, start_after, limit, held)?;
+        let mut page = node_rows(page);
+        let deltas = txn.node_deltas();
+        if !deltas.is_empty() {
+            for (key, paged) in &mut page.rows {
+                // Told anew only for a record with changes pending, of which a
+                // page of a writing statement has few.
+                if deltas.of(key).next().is_some() {
+                    *paged = S::keep(|| UNKNOWN_REVISION).page(S::value(paged));
+                }
+            }
+        }
+        Ok(page)
     }
 
     /// [`NodeStore::get_many_charged`] with what `S` keeps of each record's
@@ -990,59 +956,68 @@ impl LocalNodeStore {
         let mut records = no_records(node_ids.len());
         // Each record's struct sits in the list charged above; its heap is
         // charged before it is decoded.
-        Self::for_each_record_of(txn, shard_id, node_ids, Some(budget), |slot, record| {
-            if let Some((bytes, revision)) = record {
-                let record = Self::decode_record_charged(bytes, &mut charge)?;
-                records[slot] = Some(keep(record, revision));
-            }
-            Ok::<(), StoreError>(())
-        })?;
+        Self::for_each_record_of(
+            txn,
+            shard_id,
+            node_ids,
+            Some(budget),
+            |slot, key, record| {
+                if let Some((bytes, revision)) = record {
+                    let mut record = Self::decode_record_charged(bytes, &mut charge)?;
+                    Self::apply_own_deltas(txn.node_deltas(), key, &mut record, &mut charge)?;
+                    records[slot] = Some(keep(record, revision));
+                }
+                Ok::<(), StoreError>(())
+            },
+        )?;
         Ok((records, charge))
     }
 
-    /// The record of `node_id` in `snapshot`, or the latest one without it,
-    /// with its key and what `S` keeps of its revision: what
-    /// [`NodeStore::read_record_at_snapshot`] reads. A record read without a
-    /// snapshot names no revision.
+    /// [`NodeStore::read_record_at_snapshot`] with what `S` keeps of the
+    /// record's revision; one read without a snapshot names none.
     ///
     /// # Errors
     ///
-    /// A storage failure, or a record that does not decode.
-    #[allow(clippy::type_complexity)]
+    /// As [`NodeStore::read_record_at_snapshot`].
     pub fn read_revised_at_snapshot<S: KeepRevision>(
         engine: &StorageEngine,
         snapshot: Option<lsm_tree::SeqNo>,
-        shard_id: u16,
-        node_id: NodeId,
-    ) -> StoreResult<(Vec<u8>, Option<(NodeRecord, S)>)> {
-        let key = encode_node_key(shard_id, node_id);
-        let record = match snapshot {
-            Some(snap) => {
-                engine.with_snapshot_record(&snap, Partition::Node, &key, |record| {
-                    record
-                        .filter(|(bytes, _)| !is_node_copy(bytes))
-                        .map(|(bytes, revision)| {
-                            Ok::<_, StoreError>((Self::decode_record(bytes)?, S::keep(|| revision)))
-                        })
-                        .transpose()
-                })??
-            }
-            None => {
-                let bytes = Self::ordinary(engine.get(Partition::Node, &key)?);
-                let record = bytes.as_deref().map(Self::decode_record).transpose()?;
-                record.map(|record| (record, S::keep(|| UNKNOWN_REVISION)))
-            }
+        key: &crate::NodeRecordKey,
+        charge: &mut coordinode_core::budget::MemoryCharge<'_>,
+    ) -> StoreResult<Option<(NodeRecord, S)>> {
+        let (part, key) = &key.at;
+        let mut decode = |record: Option<(&[u8], S)>| {
+            record
+                .filter(|(bytes, _)| !is_node_copy(bytes))
+                .map(|(bytes, revision)| {
+                    Ok((Self::decode_record_charged(bytes, charge)?, revision))
+                })
+                .transpose()
         };
-        Ok((key, record))
+        match snapshot {
+            Some(snap) => engine.with_snapshot_record(&snap, *part, key, |record| {
+                decode(record.map(|(bytes, revision)| (bytes, S::keep(|| revision))))
+            })?,
+            None => {
+                let bytes = engine.get(*part, key)?;
+                decode(
+                    bytes
+                        .as_deref()
+                        .map(|bytes| (bytes, S::keep(|| UNKNOWN_REVISION))),
+                )
+            }
+        }
     }
 
     /// Visit every node record of shard `shard_id` as `txn` sees them, its own
-    /// writes included, handing `visit` its id and its stored bytes where
-    /// they are held, never copied: a reader under a budget charges them
+    /// writes included, handing `visit` its id, its key and its stored bytes
+    /// where they are held, never copied: a reader under a budget charges them
     /// first, and the record before it decodes it with
-    /// [`Self::decode_record_charged`]. `work` is told of each row read, and
-    /// stops the scan with what it fails with. Beside the bytes comes what
-    /// `S` keeps of the record's revision.
+    /// [`Self::decode_record_charged`]. The document deltas pending for a
+    /// record are for `visit` to apply to it ([`Self::apply_own_deltas`]).
+    /// `work` is told of each row read, and stops the scan with what it fails
+    /// with. Beside the bytes comes what `S` keeps of the revision of the
+    /// record as the transaction sees it: none once it has deltas pending.
     ///
     /// # Errors
     ///
@@ -1051,7 +1026,7 @@ impl LocalNodeStore {
         txn: &Transaction,
         shard_id: u16,
         work: impl FnMut(u64) -> Result<(), coordinode_core::budget::BudgetStop>,
-        mut visit: impl FnMut(NodeId, &[u8], S) -> Result<(), E>,
+        mut visit: impl FnMut(NodeId, &[u8], &[u8], S) -> Result<(), E>,
     ) -> Result<(), E>
     where
         E: From<coordinode_storage::error::StorageError>
@@ -1063,17 +1038,21 @@ impl LocalNodeStore {
         txn.prefix_for_each_record(parts, &prefix, work, |key, value, revision| {
             match coordinode_core::graph::node::decode_node_key(key) {
                 // A copy of a temporal node's state is no node record.
-                Some((_, id)) if !is_node_copy(value) => visit(id, value, revision),
+                Some((_, id)) if !is_node_copy(value) => {
+                    let revision = revision_under(txn.node_deltas(), key, revision);
+                    visit(id, key, value, revision)
+                }
                 _ => Ok(()),
             }
         })
     }
 
     /// Read the records of `node_ids` in one batch, handing `each` the index
-    /// of every id with its stored bytes where the store holds them, never
-    /// copied, or `None` for one without a record of its own: once per id, in
-    /// no promised order. A reader that needs one record at a time decodes
-    /// and lets go of each there. Under `budget`, the keys and what the read
+    /// of every id with its key and its stored bytes where the store holds them,
+    /// never copied, or `None` for one without a record of its own: once per
+    /// id, in the order of `node_ids`. The document deltas pending for a
+    /// record are for `each` to apply to it ([`Self::apply_own_deltas`]). A
+    /// reader that needs one record at a time decodes and lets go of each there. Under `budget`, the keys and what the read
     /// keeps aside for them are charged before they exist and held until it
     /// returns; a record is for `each` to charge before it decodes it, with
     /// [`Self::decode_record_charged`].
@@ -1086,19 +1065,20 @@ impl LocalNodeStore {
         shard_id: u16,
         node_ids: &[NodeId],
         budget: Option<&coordinode_core::budget::QueryBudget>,
-        mut each: impl FnMut(usize, Option<&[u8]>) -> Result<(), E>,
+        mut each: impl FnMut(usize, &[u8], Option<&[u8]>) -> Result<(), E>,
     ) -> Result<(), E>
     where
         E: From<coordinode_storage::error::StorageError>
             + From<coordinode_core::budget::BudgetStop>,
     {
-        Self::for_each_record_of(txn, shard_id, node_ids, budget, |slot, record| {
-            each(slot, record.map(|(bytes, ())| bytes))
+        Self::for_each_record_of(txn, shard_id, node_ids, budget, |slot, key, record| {
+            each(slot, key, record.map(|(bytes, ())| bytes))
         })
     }
 
     /// [`Self::for_each_stored_of`] handing `each` what `S` keeps of every
-    /// record's revision beside its bytes.
+    /// record's revision beside its bytes, none for one with document deltas
+    /// pending.
     ///
     /// # Errors
     ///
@@ -1108,7 +1088,7 @@ impl LocalNodeStore {
         shard_id: u16,
         node_ids: &[NodeId],
         budget: Option<&coordinode_core::budget::QueryBudget>,
-        mut each: impl FnMut(usize, Option<(&[u8], S)>) -> Result<(), E>,
+        mut each: impl FnMut(usize, &[u8], Option<(&[u8], S)>) -> Result<(), E>,
     ) -> Result<(), E>
     where
         E: From<coordinode_storage::error::StorageError>
@@ -1141,8 +1121,12 @@ impl LocalNodeStore {
                 .map(<[u8; NODE_KEY_LEN]>::as_slice),
         );
         txn.multi_read_records_each(Partition::Node, &key_refs, budget, |slot, record| {
+            let key = key_refs[slot];
             // A copy of a temporal node's state is no node record.
-            each(slot, record.filter(|(bytes, _)| !is_node_copy(bytes)))
+            let record = record
+                .filter(|(bytes, _)| !is_node_copy(bytes))
+                .map(|(bytes, kept)| (bytes, revision_under(txn.node_deltas(), key, kept)));
+            each(slot, key, record)
         })
     }
 
@@ -1152,10 +1136,35 @@ impl LocalNodeStore {
         bytes.filter(|b| !is_node_copy(b.as_ref()))
     }
 
-    fn encode_record(record: &NodeRecord) -> StoreResult<Vec<u8>> {
-        record.to_msgpack().map_err(|e| StoreError::Decode {
+    fn not_encoded(e: impl core::fmt::Display) -> StoreError {
+        StoreError::Decode {
             kind: "node record",
             message: format!("encode: {e}"),
+        }
+    }
+
+    /// Stage `record` at `key` of `part`, its encoding paid for before it is
+    /// made.
+    fn put_record(
+        txn: &mut Transaction,
+        part: Partition,
+        key: &[u8],
+        record: &NodeRecord,
+    ) -> StoreResult<()> {
+        let failed = Self::not_encoded;
+        let sorting = record.sorting_bytes();
+        let budget = if sorting > 0 {
+            txn.write_budget()
+        } else {
+            None
+        };
+        let _sorting = match &budget {
+            Some(budget) => Some(budget.reserve(sorting as u64)?),
+            None => None,
+        };
+        let len = record.encoded_len().map_err(failed)?;
+        txn.put_encoded(part, key, len, |len| {
+            record.to_msgpack_sized(len).map_err(failed)
         })
     }
 
@@ -1182,7 +1191,9 @@ impl LocalNodeStore {
     /// the histories, and whether none is left past them. A node is of the
     /// type its states name (a temporal node never changes type); one whose
     /// every assertion is a removal names none and is passed over. Each
-    /// assertion read counts one unit of `budget`'s work.
+    /// assertion read counts one unit of work of `page`'s budget, and a large
+    /// state more. `page` pays for the nodes returned: the caller keeps it for as
+    /// long as it keeps them.
     ///
     /// # Errors
     ///
@@ -1195,7 +1206,7 @@ impl LocalNodeStore {
         label: coordinode_core::schema::label_id::LabelId,
         after: Option<NodeId>,
         limit: usize,
-        budget: &coordinode_core::budget::QueryBudget,
+        page: &mut coordinode_core::budget::MemoryCharge<'_>,
     ) -> StoreResult<(Vec<NodeId>, bool)> {
         let undecodable = |message: &str| StoreError::Decode {
             kind: "node history",
@@ -1219,6 +1230,7 @@ impl LocalNodeStore {
         if let Some(last) = end.last_mut() {
             *last = last.wrapping_add(1);
         }
+        let budget = page.budget();
         let mut reader = history::BlockReader::new(engine, view, budget);
         let mut found = Vec::new();
         // The node being read and whether its type is settled.
@@ -1245,10 +1257,22 @@ impl LocalNodeStore {
             if current.is_some_and(|(_, settled)| settled) {
                 continue;
             }
-            if let history::Asserted::State(_, record) =
-                reader.resolve(shard_id, id.node_id, id.valid_from, id.commit, &value)?
-            {
+            // Held only to see its type.
+            let mut held = budget.empty_charge();
+            if let history::Asserted::State(_, record) = reader.resolve(
+                shard_id,
+                id.node_id,
+                id.valid_from,
+                id.commit,
+                &value,
+                &mut held,
+            )? {
+                budget.work(held.bytes() >> 10)?;
                 if record.primary_label() == Some(label) {
+                    if found.capacity() == 0 {
+                        page.grow((limit * core::mem::size_of::<NodeId>()) as u64)?;
+                        found.reserve_exact(limit);
+                    }
                     found.push(id.node_id);
                 }
                 current = Some((id.node_id, true));
@@ -1356,22 +1380,23 @@ impl LocalNodeStore {
         let mut blocks = history::BlockReader::new(engine, view, budget);
         let mut flush =
             |assertion: coordinode_core::graph::node::AssertionId, value: &[u8]| -> Result<(), E> {
+                let mut held = budget.empty_charge();
                 match blocks.resolve(
                     assertion.shard_id,
                     assertion.node_id,
                     assertion.valid_from,
                     assertion.commit,
                     value,
+                    &mut held,
                 )? {
                     history::Asserted::State(bounds, record) => {
                         // A state is handed on encoded, as stored.
                         budget.work(1)?;
-                        visit(
-                            assertion.node_id,
-                            assertion.valid_from,
-                            bounds,
-                            &Self::encode_record(&record)?,
-                        )
+                        held.grow(record.sorting_bytes() as u64)?;
+                        let len = record.encoded_len().map_err(Self::not_encoded)?;
+                        held.grow(len as u64)?;
+                        let encoded = record.to_msgpack_sized(len).map_err(Self::not_encoded)?;
+                        visit(assertion.node_id, assertion.valid_from, bounds, &encoded)
                     }
                     history::Asserted::Removed => Ok(()),
                 }
@@ -1530,95 +1555,307 @@ impl LocalNodeStore {
     /// will be stored. A node-modality concern that the modality-agnostic
     /// [`Transaction`] does not own.
     pub fn materialize_pending_deltas(txn: &mut Transaction, node_key: &[u8]) -> StoreResult<()> {
-        if !txn.node_deltas().iter().any(|(k, _)| k == node_key) {
+        if txn.node_deltas().of(node_key).next().is_none() {
             return Ok(());
         }
-        // The current value is read untracked: this is an internal
-        // read-modify-write, not a user read joining the OCC set.
-        let Some(record) = Self::post_state(txn, node_key)? else {
+        // The record is held beside what the transaction stages, on the budget
+        // that pays for that.
+        let budget = txn.write_budget();
+        let mut held = budget.as_deref().map(|budget| budget.empty_charge());
+        let Some((record, _)) = Self::post_state(txn, node_key, held.as_mut())? else {
             return Ok(());
         };
         txn.drop_node_deltas(node_key);
-        let new_bytes = record.to_msgpack().map_err(|e| StoreError::Decode {
-            kind: "node record",
-            message: format!("RYOW encode: {e}"),
-        })?;
-        txn.put(Partition::Node, node_key, &new_bytes)?;
-        Ok(())
+        Self::put_record(txn, Partition::Node, node_key, &record)
+    }
+
+    /// The record at `node_key`, a node's own or a version of a temporal
+    /// one, as the transaction sees it, its pending document deltas applied
+    /// ([`Self::materialize_pending_deltas`]). It is decoded where its bytes
+    /// are held, and `charge` pays for what it holds past its own struct
+    /// before that exists.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, the budget's refusal, or a record or delta that
+    /// does not decode.
+    pub fn read_charged(
+        txn: &mut Transaction,
+        node_key: &[u8],
+        charge: &mut coordinode_core::budget::MemoryCharge<'_>,
+    ) -> StoreResult<Option<NodeRecord>> {
+        let read = Self::read_revised(txn, node_key, charge)?;
+        Ok(read.map(|(record, ())| record))
+    }
+
+    /// [`Self::read_charged`] with what `S` keeps of the record's revision: one
+    /// the transaction itself wrote has none yet.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read_charged`].
+    pub fn read_revised<S: KeepRevision>(
+        txn: &mut Transaction,
+        node_key: &[u8],
+        charge: &mut coordinode_core::budget::MemoryCharge<'_>,
+    ) -> StoreResult<Option<(NodeRecord, S)>> {
+        Self::materialize_pending_deltas(txn, node_key)?;
+        let part = Partition::of_node_row(node_key);
+        txn.read_record_with(part, node_key, |record| {
+            record
+                .filter(|(bytes, _)| !is_node_copy(bytes))
+                .map(|(bytes, revision)| {
+                    Ok((Self::decode_record_charged(bytes, charge)?, revision))
+                })
+                .transpose()
+        })?
+    }
+
+    /// [`Self::read_charged`] without the document deltas the transaction has
+    /// pending for the record, which stay pending: for a reader between the
+    /// changes of one statement.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read_charged`].
+    pub fn peek_charged(
+        txn: &Transaction,
+        node_key: &[u8],
+        charge: &mut coordinode_core::budget::MemoryCharge<'_>,
+    ) -> StoreResult<Option<NodeRecord>> {
+        let read = Self::decode_at(txn, node_key, Some(charge))?;
+        Ok(read.map(|(record, _)| record))
+    }
+
+    /// Whether `txn` itself wrote the record at `node_key`.
+    pub fn is_written_by(txn: &Transaction, node_key: &[u8]) -> bool {
+        let written = txn.buffered(Partition::of_node_row(node_key), node_key);
+        matches!(written, Some(Some(_)))
+    }
+
+    /// Whether `txn` itself deletes the record at `node_key`. Nothing stored
+    /// is read.
+    pub fn is_deleted_by(txn: &Transaction, node_key: &[u8]) -> bool {
+        let written = txn.buffered(Partition::of_node_row(node_key), node_key);
+        matches!(written, Some(None))
+    }
+
+    /// The labels the record at `node_key` stores, as the transaction sees
+    /// it; `None` when there is no record. No property is decoded or copied,
+    /// and pending document deltas, which change no label, stay pending.
+    /// `charge` pays for the list before it is made, and has to be kept while
+    /// it lives.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, the budget's refusal, or a record whose labels do
+    /// not decode.
+    pub fn labels_at(
+        txn: &Transaction,
+        node_key: &[u8],
+        charge: &mut coordinode_core::budget::MemoryCharge<'_>,
+    ) -> StoreResult<Option<Vec<LabelId>>> {
+        txn.read_with(Partition::of_node_row(node_key), node_key, |bytes| {
+            Self::ordinary(bytes)
+                .map(|bytes| Self::labels_charged(bytes, charge))
+                .transpose()
+        })?
+    }
+
+    /// The labels the node record `bytes` stores, paid by `charge` first.
+    fn labels_charged(
+        bytes: &[u8],
+        charge: &mut coordinode_core::budget::MemoryCharge<'_>,
+    ) -> StoreResult<Vec<LabelId>> {
+        coordinode_storage::engine::merge::node_labels_charged(bytes, charge)
+            .map_err(Self::unread_record)
+    }
+
+    /// A node record that could not be read, or the refusal of the budget to.
+    fn unread_record(e: coordinode_storage::engine::merge::DeltaOperandError) -> StoreError {
+        use coordinode_storage::engine::merge::DeltaOperandError;
+        match e {
+            DeltaOperandError::Budget(stop) => StoreError::Budget(stop),
+            e => StoreError::Decode {
+                kind: "node record",
+                message: e.to_string(),
+            },
+        }
+    }
+
+    /// The record at `node_key` as the transaction leaves it, its labels and
+    /// of its properties only `fields` and the undeclared `names`: the others
+    /// are passed over where they lie, whatever their size. Pending document
+    /// deltas are applied and stay pending. `charge` pays for what the record
+    /// holds past its own struct before it is made.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::peek_charged`].
+    pub fn project_charged(
+        txn: &Transaction,
+        node_key: &[u8],
+        (fields, names): (&[u32], &[&str]),
+        charge: &mut coordinode_core::budget::MemoryCharge<'_>,
+    ) -> StoreResult<Option<NodeRecord>> {
+        txn.read_with(Partition::of_node_row(node_key), node_key, |bytes| {
+            let Some(bytes) = Self::ordinary(bytes) else {
+                return Ok(None);
+            };
+            let labels = Self::labels_charged(bytes, charge)?;
+            let deltas = Some(txn.node_deltas());
+            Self::project_read((node_key, bytes), labels, deltas, (fields, names), charge).map(Some)
+        })?
+    }
+
+    /// [`Self::project_charged`] of a record its reader holds the bytes of:
+    /// `row` is its key and them, as the transaction sees them before
+    /// `deltas`, the document changes it has pending, those of other records
+    /// among them. `labels` are the ones the record stores, which `charge`
+    /// pays for already.
+    ///
+    /// # Errors
+    ///
+    /// The budget's refusal, or a record or delta that does not decode.
+    pub fn project_read(
+        (node_key, bytes): (&[u8], &[u8]),
+        labels: Vec<LabelId>,
+        deltas: Option<&NodeDeltas>,
+        (fields, names): (&[u32], &[&str]),
+        charge: &mut coordinode_core::budget::MemoryCharge<'_>,
+    ) -> StoreResult<NodeRecord> {
+        let own = deltas.into_iter().flat_map(|deltas| deltas.of(node_key));
+        let mut record = coordinode_storage::engine::merge::project_node_charged(
+            bytes,
+            own,
+            (fields, names),
+            charge,
+        )
+        .map_err(Self::unread_record)?;
+        record.labels = labels;
+        Ok(record)
+    }
+
+    /// The record at `node_key` as stored or buffered with its size there,
+    /// decoded where its bytes are held, what `charge` pays for when given.
+    fn decode_at(
+        txn: &Transaction,
+        node_key: &[u8],
+        charge: Option<&mut coordinode_core::budget::MemoryCharge<'_>>,
+    ) -> StoreResult<Option<(NodeRecord, usize)>> {
+        txn.read_with(Partition::of_node_row(node_key), node_key, |bytes| {
+            let Some(bytes) = Self::ordinary(bytes) else {
+                return Ok(None);
+            };
+            let record = match charge {
+                Some(charge) => Self::decode_record_charged(bytes, charge)?,
+                None => Self::decode_record(bytes)?,
+            };
+            Ok(Some((record, bytes.len())))
+        })?
     }
 
     /// The record at `node_key` as the transaction leaves it: its buffered
     /// or stored record with the transaction's pending document deltas
-    /// applied, staging nothing. `None` for a record the transaction deletes
-    /// or that does not exist and has no pending deltas.
-    ///
-    /// # Errors
-    ///
-    /// A storage failure, or a record or delta that does not decode.
-    pub fn post_state(txn: &Transaction, node_key: &[u8]) -> StoreResult<Option<NodeRecord>> {
-        let base = Self::ordinary(txn.read_untracked(Partition::of_node_row(node_key), node_key)?);
-        Self::fold_pending(txn, node_key, base)
-    }
-
-    /// [`Self::post_state`] through the transaction's tracked read: the read
-    /// joins the transaction's read set as any user read does, and the
-    /// pending deltas stay pending, so a writer that changes the record
-    /// with deltas can read it between them without folding them into a
-    /// whole write.
-    ///
-    /// # Errors
-    ///
-    /// A storage failure, or a record or delta that does not decode.
+    /// applied, staging nothing, so a writer that changes the record with
+    /// deltas can read it between them without folding them into a whole
+    /// write. `None` for a record the transaction deletes or that does not
+    /// exist and has no pending deltas.
     ///
     /// Also returns the size of the stored or buffered record the deltas
     /// apply to, which tells a writer whether rewriting the record whole is
-    /// cheap.
-    pub fn post_state_tracked(
-        txn: &mut Transaction,
-        node_key: &[u8],
-    ) -> StoreResult<Option<(NodeRecord, usize)>> {
-        let base = Self::ordinary(txn.get(Partition::of_node_row(node_key), node_key)?);
-        let size = base.as_ref().map_or(0, Vec::len);
-        Ok(Self::fold_pending(txn, node_key, base)?.map(|record| (record, size)))
-    }
-
-    /// `base` (the record as stored or buffered) with the transaction's
-    /// pending document deltas for `node_key` applied.
-    fn fold_pending(
+    /// cheap. `charge`, when given, pays for what the record holds past its
+    /// own struct, and for the deltas while they are applied, before either
+    /// exists.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, the budget's refusal, or a record or delta that
+    /// does not decode.
+    pub fn post_state(
         txn: &Transaction,
         node_key: &[u8],
-        base: Option<Vec<u8>>,
-    ) -> StoreResult<Option<NodeRecord>> {
-        use coordinode_core::graph::doc_delta::{DocDelta, PREFIX_DOC_DELTA};
-
-        let mut deltas = Vec::new();
-        for (_, operand) in txn.node_deltas().iter().filter(|(k, _)| k == node_key) {
-            let decoded = match operand.split_first() {
-                Some((&PREFIX_DOC_DELTA, body)) => {
-                    DocDelta::decode(body).map_err(|e| StoreError::Decode {
-                        kind: "document delta",
-                        message: e.to_string(),
-                    })?
-                }
-                _ => {
-                    return Err(StoreError::Decode {
-                        kind: "document delta",
-                        message: "operand without the document-delta prefix".to_string(),
-                    });
-                }
-            };
-            deltas.push(decoded);
-        }
-        let mut record = match base {
-            Some(bytes) => NodeRecord::from_msgpack(&bytes).map_err(|e| StoreError::Decode {
-                kind: "node record",
-                message: e.to_string(),
-            })?,
-            None if deltas.is_empty() => return Ok(None),
-            None => NodeRecord::with_labels(Vec::new()),
+        mut charge: Option<&mut coordinode_core::budget::MemoryCharge<'_>>,
+    ) -> StoreResult<Option<(NodeRecord, usize)>> {
+        let base = Self::decode_at(txn, node_key, charge.as_deref_mut())?;
+        let (mut record, size) = match base {
+            Some(base) => base,
+            None if txn.node_deltas().of(node_key).next().is_none() => return Ok(None),
+            None => (NodeRecord::with_labels(Vec::new()), 0),
         };
-        coordinode_storage::engine::merge::apply_doc_deltas_to_record(&mut record, &deltas);
-        Ok(Some(record))
+        match charge {
+            Some(charge) => {
+                Self::apply_own_deltas(txn.node_deltas(), node_key, &mut record, charge)?
+            }
+            None => Self::apply_own_deltas_unpaid(txn.node_deltas(), node_key, &mut record)?,
+        }
+        Ok(Some((record, size)))
+    }
+
+    /// Apply to `record`, decoded from the row at `node_key` as a transaction
+    /// sees it, the document deltas that transaction has pending for it among
+    /// its `deltas`, in the order they were staged: the record a reader of
+    /// the transaction sees. The deltas stay pending, and those of other
+    /// records are not looked at. `charge` pays for what `record` holds past
+    /// its own struct, before and after, and for the deltas while they are
+    /// applied, before any of it exists.
+    ///
+    /// # Errors
+    ///
+    /// The budget's refusal, or a delta that does not decode; `record` is not
+    /// to be used then.
+    pub fn apply_own_deltas(
+        deltas: &NodeDeltas,
+        node_key: &[u8],
+        record: &mut NodeRecord,
+        charge: &mut coordinode_core::budget::MemoryCharge<'_>,
+    ) -> StoreResult<()> {
+        if deltas.is_empty() {
+            return Ok(());
+        }
+        let own = deltas.of(node_key);
+        if own.clone().next().is_none() {
+            return Ok(());
+        }
+        Self::apply_pending_charged(record, own, charge)
+    }
+
+    /// [`Self::apply_own_deltas`] for a reader without a budget.
+    fn apply_own_deltas_unpaid(
+        deltas: &NodeDeltas,
+        node_key: &[u8],
+        record: &mut NodeRecord,
+    ) -> StoreResult<()> {
+        if deltas.is_empty() {
+            return Ok(());
+        }
+        let unlimited = coordinode_core::budget::QueryBudget::new(u64::MAX);
+        let heap = record.held_bytes() - core::mem::size_of::<NodeRecord>() as u64;
+        let mut charge = unlimited.reserve(heap)?;
+        Self::apply_own_deltas(deltas, node_key, record, &mut charge)
+    }
+
+    /// Apply the document deltas `operands` encode to `record`, what they add
+    /// to it paid by `charge`, which pays for the rest of it already.
+    fn apply_pending_charged<'o>(
+        record: &mut NodeRecord,
+        operands: impl Iterator<Item = &'o [u8]>,
+        charge: &mut coordinode_core::budget::MemoryCharge<'_>,
+    ) -> StoreResult<()> {
+        use coordinode_storage::engine::merge::{
+            DeltaOperandError, apply_doc_deltas_charged, decode_delta_operands,
+        };
+        // The deltas, until they are applied.
+        let mut held = charge.empty_like();
+        let deltas = decode_delta_operands(operands, &mut held).map_err(|e| match e {
+            DeltaOperandError::Budget(stop) => StoreError::Budget(stop),
+            e => StoreError::Decode {
+                kind: "document delta",
+                message: e.to_string(),
+            },
+        })?;
+        apply_doc_deltas_charged(record, &deltas, charge)?;
+        Ok(())
     }
 }
 
@@ -1630,10 +1867,11 @@ impl NodeStore for LocalNodeStore {
         node_id: NodeId,
     ) -> StoreResult<Option<NodeRecord>> {
         let key = encode_node_key(shard_id, node_id);
-        match Self::ordinary(txn.read_untracked(Partition::Node, &key)?) {
-            Some(bytes) => Self::decode_record(&bytes).map(Some),
-            None => Ok(None),
-        }
+        let Some((mut record, _)) = Self::decode_at(txn, &key, None)? else {
+            return Ok(None);
+        };
+        Self::apply_own_deltas_unpaid(txn.node_deltas(), &key, &mut record)?;
+        Ok(Some(record))
     }
 
     fn get_many(
@@ -1643,8 +1881,12 @@ impl NodeStore for LocalNodeStore {
         node_ids: &[NodeId],
     ) -> StoreResult<Vec<Option<NodeRecord>>> {
         let mut records = no_records(node_ids.len());
-        Self::for_each_stored_of(txn, shard_id, node_ids, None, |slot, bytes| {
-            records[slot] = bytes.map(Self::decode_record).transpose()?;
+        Self::for_each_stored_of(txn, shard_id, node_ids, None, |slot, key, bytes| {
+            if let Some(bytes) = bytes {
+                let mut record = Self::decode_record(bytes)?;
+                Self::apply_own_deltas_unpaid(txn.node_deltas(), key, &mut record)?;
+                records[slot] = Some(record);
+            }
             Ok::<(), StoreError>(())
         })?;
         Ok(records)
@@ -1661,37 +1903,6 @@ impl NodeStore for LocalNodeStore {
         coordinode_core::budget::MemoryCharge<'b>,
     )> {
         Self::collect_charged(txn, shard_id, node_ids, budget, |record, ()| record)
-    }
-
-    fn get_raw_tracked(
-        &self,
-        txn: &mut Transaction,
-        shard_id: u16,
-        node_id: NodeId,
-    ) -> StoreResult<Option<Vec<u8>>> {
-        let record = Self::get_raw_record(txn, shard_id, node_id)?;
-        Ok(record.map(|(bytes, ())| bytes))
-    }
-
-    fn peek_raw(
-        &self,
-        txn: &Transaction,
-        shard_id: u16,
-        node_id: NodeId,
-    ) -> StoreResult<Option<Vec<u8>>> {
-        let key = encode_node_key(shard_id, node_id);
-        Ok(Self::ordinary(txn.read_untracked(Partition::Node, &key)?))
-    }
-
-    fn get_temporal_raw_tracked(
-        &self,
-        txn: &mut Transaction,
-        shard_id: u16,
-        node_id: NodeId,
-        valid_from_ms: i64,
-    ) -> StoreResult<Option<Vec<u8>>> {
-        let key = encode_temporal_node_key(shard_id, node_id, valid_from_ms);
-        Ok(txn.get(Partition::NodeHistory, &key)?)
     }
 
     fn delete_temporal(
@@ -1711,7 +1922,7 @@ impl NodeStore for LocalNodeStore {
             shard_id,
             node_id,
             valid_from_ms,
-            history::Asserted::Removed,
+            history::Assertion::Removed,
             layout,
         )
     }
@@ -1724,13 +1935,11 @@ impl NodeStore for LocalNodeStore {
         record: &NodeRecord,
     ) -> StoreResult<()> {
         let key = encode_node_key(shard_id, node_id);
-        let body = Self::encode_record(record)?;
         // The labels the record replaces route the write to the subscribers
         // of those it gains or loses: bound here once, unless the writer
         // bound them already from its own read.
         txn.note_node_basis(&key, None)?;
-        txn.put(Partition::Node, &key, &body)?;
-        Ok(())
+        Self::put_record(txn, Partition::Node, &key, record)
     }
 
     fn delete(&self, txn: &mut Transaction, shard_id: u16, node_id: NodeId) -> StoreResult<()> {
@@ -1760,9 +1969,13 @@ impl NodeStore for LocalNodeStore {
         shard_id: u16,
         node_id: NodeId,
         operand: Vec<u8>,
+        paid: Option<coordinode_core::budget::MemoryCharge<'_>>,
     ) -> StoreResult<()> {
         let key = encode_node_key(shard_id, node_id);
-        txn.push_node_delta(key, operand)?;
+        match paid {
+            Some(paid) => txn.push_paid_node_delta(key, operand, paid)?,
+            None => txn.push_node_delta(key, operand)?,
+        }
         Ok(())
     }
 
@@ -1775,19 +1988,6 @@ impl NodeStore for LocalNodeStore {
 
     fn version_prefix(&self, shard_id: u16, node_id: NodeId) -> Vec<u8> {
         temporal_node_id_prefix(shard_id, node_id)
-    }
-
-    fn prefix_scan_tracked(
-        &self,
-        txn: &mut Transaction,
-        prefix: &[u8],
-    ) -> StoreResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        let mut rows = Vec::new();
-        for &part in row_partitions(prefix) {
-            rows = merge_rows(rows, txn.prefix_scan(part, prefix)?);
-        }
-        rows.retain(|(_, value)| !is_node_copy(value));
-        Ok(rows)
     }
 
     fn prefix_for_each<E>(
@@ -1818,7 +2018,9 @@ impl NodeStore for LocalNodeStore {
         start_after: Option<&[u8]>,
         limit: usize,
     ) -> StoreResult<PagedScan> {
-        Self::prefix_scan_paged_records(txn, prefix, start_after, limit)
+        let parts = row_partitions(prefix);
+        let page = txn.prefix_scan_paged(parts, prefix, start_after, limit)?;
+        Ok(node_rows(page))
     }
 
     fn prefix_scan_paged_charged(
@@ -1827,11 +2029,9 @@ impl NodeStore for LocalNodeStore {
         prefix: &[u8],
         start_after: Option<&[u8]>,
         limit: usize,
-        budget: &coordinode_core::budget::QueryBudget,
+        held: &mut coordinode_core::budget::MemoryCharge<'_>,
     ) -> StoreResult<PagedScan> {
-        merge_pages(row_partitions(prefix), limit, |part| {
-            Ok(txn.prefix_scan_paged_charged(part, prefix, start_after, limit, budget)?)
-        })
+        Self::prefix_scan_paged_records(txn, prefix, start_after, limit, held)
     }
 
     fn condition_unchanged(&self, txn: &mut Transaction, keys: &[Vec<u8>]) -> StoreResult<bool> {
@@ -1891,7 +2091,6 @@ impl NodeStore for LocalNodeStore {
         layout: HistoryLayout,
     ) -> StoreResult<()> {
         let key = encode_temporal_node_key(shard_id, node_id, valid_from_ms);
-        let body = Self::encode_record(record)?;
         // The canonical history keeps the version's whole state as this
         // commit leaves it, under the commit: a later commit stating the same
         // version adds its own assertion beside this one.
@@ -1900,14 +2099,13 @@ impl NodeStore for LocalNodeStore {
             shard_id,
             node_id,
             valid_from_ms,
-            history::Asserted::State(bounds, record.clone()),
+            history::Assertion::State(bounds, record),
             layout,
         )?;
         // As for a non-temporal record: the version's labels before. The
         // version's entry in the timeline holds its state as now known.
         txn.note_node_basis(&key, None)?;
-        txn.put(Partition::NodeHistory, &key, &body)?;
-        Ok(())
+        Self::put_record(txn, Partition::NodeHistory, &key, record)
     }
 
     fn timeline(
@@ -1987,11 +2185,11 @@ impl NodeStore for LocalNodeStore {
         &self,
         engine: &StorageEngine,
         snapshot: Option<lsm_tree::SeqNo>,
-        shard_id: u16,
-        node_id: NodeId,
-    ) -> StoreResult<(Vec<u8>, Option<NodeRecord>)> {
-        let (key, record) = Self::read_revised_at_snapshot(engine, snapshot, shard_id, node_id)?;
-        Ok((key, record.map(|(record, ())| record)))
+        key: &crate::NodeRecordKey,
+        charge: &mut coordinode_core::budget::MemoryCharge<'_>,
+    ) -> StoreResult<Option<NodeRecord>> {
+        let read = Self::read_revised_at_snapshot(engine, snapshot, key, charge)?;
+        Ok(read.map(|(record, ())| record))
     }
 
     fn read_raw_at_snapshot(
@@ -2045,20 +2243,26 @@ impl NodeStore for LocalNodeStore {
         engine: &StorageEngine,
         shard_id: u16,
         since: u64,
+        charge: &mut coordinode_core::budget::MemoryCharge<'_>,
     ) -> StoreResult<Vec<NodeId>> {
         // A temporal node's versions each have a key of their own: a write to
         // any of them changes the node.
         let mut nodes: Vec<NodeId> = Vec::new();
+        let mut work = coordinode_core::budget::BatchedWork::new(charge.budget());
         for part in [Partition::Node, Partition::NodeHistory] {
-            nodes.extend(
-                engine
-                    .changed_keys_since(part, since)?
-                    .iter()
-                    .filter_map(|key| coordinode_core::graph::node::decode_written_node(key))
-                    .filter(|(shard, _)| *shard == shard_id)
-                    .map(|(_, id)| id),
-            );
+            engine.for_each_key_changed_since(part, since, |key| -> StoreResult<()> {
+                work.add(1)?;
+                match coordinode_core::graph::node::decode_written_node(key) {
+                    // The versions of one node come one after the other.
+                    Some((shard, id)) if shard == shard_id && nodes.last() != Some(&id) => {
+                        coordinode_core::budget::push_charged(&mut nodes, id, charge)?;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })?;
         }
+        work.finish()?;
         nodes.sort_unstable();
         nodes.dedup();
         Ok(nodes)
@@ -2138,8 +2342,10 @@ impl NodeStore for LocalNodeStore {
     ) -> StoreResult<()> {
         // No budget to count to.
         let work = |_| Ok(());
-        Self::for_each_stored_in_shard(txn, shard_id, work, |node_id, bytes, ()| {
-            visit(node_id, Self::decode_record(bytes)?)
+        Self::for_each_stored_in_shard(txn, shard_id, work, |node_id, key, bytes, ()| {
+            let mut record = Self::decode_record(bytes)?;
+            Self::apply_own_deltas_unpaid(txn.node_deltas(), key, &mut record)?;
+            visit(node_id, record)
         })
     }
 
@@ -2185,9 +2391,8 @@ impl NodeStore for LocalNodeStore {
         // most 25 bytes, the prefix 8.
         let mut end = start.clone();
         end.extend_from_slice(&[0xFF; 32]);
-        let page = merge_pages(&[Partition::Node, Partition::NodeHistory], limit, |part| {
-            Ok(txn.range_scan_paged(part, &start, &end, after, limit)?)
-        })?;
+        let parts = &[Partition::Node, Partition::NodeHistory];
+        let page = node_rows(txn.range_scan_paged(parts, &start, &end, after, limit)?);
         let mut rows = Vec::with_capacity(page.rows.len());
         for (key, value) in &page.rows {
             let owner = match decode_node_key(key) {

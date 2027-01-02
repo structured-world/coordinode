@@ -37,9 +37,10 @@ replication = [
 ]
 # Test builds only: steps a test runs inside the index workers. Never
 # enabled in a release build.
-test-hooks = []
+test-hooks = ["coordinode-query/test-hooks"]
 # Bench builds only: the vector top-k bench counts each statement's
-# allocations instead of timing it under the system allocator.
+# allocations instead of timing it under the system allocator, and a database
+# keeps its last statement's budget for a bench to read.
 bench-alloc = []
 # Diagnostic builds only: the stages of a statement, recorded with the
 # storage engine's (see `coordinode-storage/stage-timing`).
@@ -244,6 +245,17 @@ harness = false
 [[bench]]
 name = "statement_cost_alloc"
 harness = false
+
+# Statements that collect, measure and slice lists.
+[[bench]]
+name = "expression_cost"
+harness = false
+
+# The memory of the same statements.
+[[bench]]
+name = "expression_cost_alloc"
+harness = false
+required-features = ["bench-alloc"]
 
 # What ordinary writes cost, through to a store at rest.
 [[bench]]

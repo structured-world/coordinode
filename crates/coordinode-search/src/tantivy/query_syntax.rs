@@ -16,16 +16,16 @@
 use core::iter::Peekable;
 use core::str::Chars;
 
+use coordinode_core::budget::Meter;
 use tantivy::Term;
-use tantivy::query::{
-    AllQuery, BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, PhraseQuery, Query, TermQuery,
-};
+use tantivy::query::{AllQuery, BooleanQuery, BoostQuery, Occur, PhraseQuery, Query, TermQuery};
 use tantivy::schema::{Field, IndexRecordOption};
+use tantivy::tokenizer::Token;
 
-use super::tokenize;
-
-/// The largest edit distance a fuzzy word accepts.
-const MAX_FUZZY_DISTANCE: u8 = 2;
+use super::TextSearchError;
+use super::expansion::Expansion;
+use super::near::MAX_EDITS;
+use super::tokenize::Tokens;
 
 /// A malformed query, with what is wrong in it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -62,20 +62,24 @@ enum Lexeme {
     Phrase(String),
 }
 
-/// The query for `text` over `field`, its words analyzed by `language`;
-/// `prefix` builds a query of the words starting with a stem. `None` when
-/// the query leaves nothing to search for (only stop words, say).
+/// The query for `text` over `field`, its words analyzed by `language`.
+/// `None` when the query leaves nothing to search for (only stop words,
+/// say).
 ///
 /// # Errors
 ///
 /// An unbalanced parenthesis or quote, an operator with nothing to apply
-/// to, or a malformed `~` or `^` modifier.
-pub(crate) fn build(
+/// to, or a malformed `~` or `^` modifier; or the stop of `meter`, which is
+/// told of every part and of what tokenizing takes.
+pub(crate) fn build<M: Meter>(
     text: &str,
     field: Field,
     language: &str,
-    prefix: &dyn Fn(&str) -> Box<dyn Query>,
-) -> Result<Option<Box<dyn Query>>, QuerySyntaxError> {
+    meter: &mut M,
+) -> Result<Option<Box<dyn Query>>, TextSearchError>
+where
+    TextSearchError: From<M::Stop>,
+{
     let lexemes = lex(text)?;
     if lexemes.is_empty() {
         return Ok(None);
@@ -86,16 +90,17 @@ pub(crate) fn build(
         return Err(QuerySyntaxError(format!(
             "unexpected {:?} after the query",
             parser.lexemes[parser.at]
-        )));
+        ))
+        .into());
     }
-    let builder = Builder {
+    let mut builder = Builder {
         field,
         language,
-        prefix,
+        tokens: Tokens::over(Vec::new(), meter),
     };
     Ok(match builder.query(&node)? {
         Some(Built::Positive(query)) => Some(query),
-        Some(Built::Negative(query)) => Some(all_but(query)),
+        Some(Built::Negative(query)) => Some(all_but(query, None)),
         None => None,
     })
 }
@@ -250,15 +255,15 @@ fn take_boost(text: &str) -> Result<(&str, Option<f32>), QuerySyntaxError> {
 fn word_node(word: &str) -> Result<Node, QuerySyntaxError> {
     let (word, boost) = take_boost(word)?;
     let (word, fuzzy) = match word.rsplit_once('~') {
-        Some((head, "")) => (head, Some(MAX_FUZZY_DISTANCE)),
+        Some((head, "")) => (head, Some(MAX_EDITS)),
         Some((head, distance)) => {
             let distance: u8 = distance
                 .parse()
                 .ok()
-                .filter(|d| *d <= MAX_FUZZY_DISTANCE)
+                .filter(|d| *d <= MAX_EDITS)
                 .ok_or_else(|| {
                     QuerySyntaxError(format!(
-                        "`~{distance}`: a fuzzy word takes a distance from 0 to {MAX_FUZZY_DISTANCE}"
+                        "`~{distance}`: a fuzzy word takes a distance from 0 to {MAX_EDITS}"
                     ))
                 })?;
             (head, Some(distance))
@@ -312,14 +317,16 @@ enum Built {
     Negative(Box<dyn Query>),
 }
 
-struct Builder<'a> {
+struct Builder<'a, M: Meter> {
     field: Field,
     language: &'a str,
-    prefix: &'a dyn Fn(&str) -> Box<dyn Query>,
+    /// The tokens of the word or phrase read last: one list for them all.
+    tokens: Tokens<'a, M>,
 }
 
-impl Builder<'_> {
-    fn query(&self, node: &Node) -> Result<Option<Built>, QuerySyntaxError> {
+impl<M: Meter> Builder<'_, M> {
+    fn query(&mut self, node: &Node) -> Result<Option<Built>, M::Stop> {
+        self.tokens.part()?;
         Ok(match node {
             Node::Word {
                 text,
@@ -327,10 +334,10 @@ impl Builder<'_> {
                 fuzzy,
                 boost,
             } => self
-                .word(text, *prefix, *fuzzy)
-                .map(|q| Built::Positive(boosted(q, *boost))),
+                .word(text, *prefix, *fuzzy, *boost)?
+                .map(Built::Positive),
             Node::Phrase { text, slop, boost } => self
-                .phrase(text, *slop)
+                .phrase(text, *slop)?
                 .map(|q| Built::Positive(boosted(q, *boost))),
             Node::Not(inner) => match self.query(inner)? {
                 Some(Built::Positive(q)) => Some(Built::Negative(q)),
@@ -345,7 +352,7 @@ impl Builder<'_> {
 
     /// `parts` combined with `occur`; an excluded part excludes from the
     /// whole group, as `a AND NOT b` and `a NOT b` both mean.
-    fn group(&self, parts: &[Node], occur: Occur) -> Result<Option<Built>, QuerySyntaxError> {
+    fn group(&mut self, parts: &[Node], occur: Occur) -> Result<Option<Built>, M::Stop> {
         let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
         let mut positive = 0usize;
         for part in parts {
@@ -375,68 +382,78 @@ impl Builder<'_> {
         Ok(Some(Built::Positive(Box::new(BooleanQuery::new(clauses)))))
     }
 
-    fn word(&self, text: &str, prefix: bool, fuzzy: Option<u8>) -> Option<Box<dyn Query>> {
+    /// A word that stands for many carries its weight itself: a search looks
+    /// those up where it can see them, and a weight around them hides them.
+    fn word(
+        &mut self,
+        text: &str,
+        prefix: bool,
+        fuzzy: Option<u8>,
+        boost: Option<f32>,
+    ) -> Result<Option<Box<dyn Query>>, M::Stop> {
+        let score = boost.unwrap_or(1.0);
         if prefix {
-            return Some((self.prefix)(&text.to_lowercase()));
+            let stem = text.to_lowercase();
+            let words = Expansion::starting_with(self.field, &stem, score);
+            return Ok(Some(Box::new(words)));
         }
         // A fuzzy word is lower-cased, not stemmed, as Lucene and
         // Elasticsearch leave multi-term queries unanalyzed: a stemmer cuts a
         // misspelled word where it would not cut the right one, which would
         // move it further from the stored form than the typo did.
-        let tokens = match fuzzy {
-            Some(_) => tokenize::tokenize_text(text, "none"),
-            None => tokenize::tokenize_text(text, self.language),
+        let language = match fuzzy {
+            Some(_) => "none",
+            None => self.language,
         };
-        match (fuzzy, tokens.as_slice()) {
+        let field = self.field;
+        Ok(match (fuzzy, self.tokenized(text, language)?) {
             (_, []) => None,
             (Some(distance), tokens) => {
                 let fuzzies: Vec<(Occur, Box<dyn Query>)> = tokens
                     .iter()
                     .map(|token| {
-                        let term = Term::from_field_text(self.field, &token.text);
-                        let query: Box<dyn Query> =
-                            Box::new(FuzzyTermQuery::new(term, distance, true));
-                        (Occur::Must, query)
+                        let words = Expansion::near(field, &token.text, distance, score);
+                        (Occur::Must, Box::new(words) as Box<dyn Query>)
                     })
                     .collect();
                 Some(single_or_all(fuzzies))
             }
             // A word the analyzer splits (a compound, a CJK run) is the
             // sequence of its parts.
-            (None, tokens) => Some(self.sequence(tokens, 0)),
-        }
+            (None, tokens) => Some(boosted(sequence(field, tokens, 0), boost)),
+        })
     }
 
-    fn phrase(&self, text: &str, slop: u32) -> Option<Box<dyn Query>> {
-        let tokens = tokenize::tokenize_text(text, self.language);
-        if tokens.is_empty() {
-            return None;
-        }
-        Some(self.sequence(&tokens, slop))
+    fn phrase(&mut self, text: &str, slop: u32) -> Result<Option<Box<dyn Query>>, M::Stop> {
+        let field = self.field;
+        let tokens = self.tokenized(text, self.language)?;
+        Ok((!tokens.is_empty()).then(|| sequence(field, tokens, slop)))
     }
 
-    /// The tokens in their order, `slop` positions apart at most; one token
-    /// is a term.
-    fn sequence(&self, tokens: &[tantivy::tokenizer::Token], slop: u32) -> Box<dyn Query> {
-        if let [token] = tokens {
-            let term = Term::from_field_text(self.field, &token.text);
-            return Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs));
-        }
-        // Positions grow along the text, so none is below the first.
-        let first = tokens[0].position;
-        let terms: Vec<(usize, Term)> = tokens
-            .iter()
-            .map(|t| {
-                (
-                    t.position - first,
-                    Term::from_field_text(self.field, &t.text),
-                )
-            })
-            .collect();
-        let mut phrase = PhraseQuery::new_with_offset(terms);
-        phrase.set_slop(slop);
-        Box::new(phrase)
+    /// The tokens of `text` by the pipeline of `language`.
+    fn tokenized(&mut self, text: &str, language: &str) -> Result<&[Token], M::Stop> {
+        self.tokens.list.clear();
+        self.tokens.add(text, language)?;
+        Ok(&self.tokens.list)
     }
+}
+
+/// The words of `tokens`, at least one, in their order in `field`, `slop`
+/// positions apart at most; one token is a term.
+fn sequence(field: Field, tokens: &[Token], slop: u32) -> Box<dyn Query> {
+    if let [token] = tokens {
+        let term = Term::from_field_text(field, &token.text);
+        return Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs));
+    }
+    // Positions grow along the text, so none is below the first.
+    let first = tokens[0].position;
+    let terms: Vec<(usize, Term)> = tokens
+        .iter()
+        .map(|t| (t.position - first, Term::from_field_text(field, &t.text)))
+        .collect();
+    let mut phrase = PhraseQuery::new_with_offset(terms);
+    phrase.set_slop(slop);
+    Box::new(phrase)
 }
 
 fn boosted(query: Box<dyn Query>, boost: Option<f32>) -> Box<dyn Query> {
@@ -453,10 +470,10 @@ fn single_or_all(mut clauses: Vec<(Occur, Box<dyn Query>)>) -> Box<dyn Query> {
     Box::new(BooleanQuery::new(clauses))
 }
 
-/// Every document except those `excluded` matches.
-fn all_but(excluded: Box<dyn Query>) -> Box<dyn Query> {
+/// Every document except those `excluded` matches, each scoring `boost`.
+pub(super) fn all_but(excluded: Box<dyn Query>, boost: Option<f32>) -> Box<dyn Query> {
     Box::new(BooleanQuery::new(vec![
-        (Occur::Must, Box::new(AllQuery) as Box<dyn Query>),
+        (Occur::Must, boosted(Box::new(AllQuery), boost)),
         (Occur::MustNot, excluded),
     ]))
 }

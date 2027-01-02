@@ -301,6 +301,61 @@ fn explain_shows_the_input_of_a_call() {
     assert!(plan[call..].contains("Unwind"), "{plan}");
 }
 
+/// A procedure that declares an output a node yields the node, which a later
+/// clause changes; the same number declared an integer is no node. Bug
+/// prevented: SET changed the node stored by a yielded number.
+#[test]
+fn a_yielded_node_is_changed_and_its_number_is_not() {
+    use coordinode_query::executor::runner::{ExecutionContext, ExecutionError};
+    use coordinode_query::procedure::{
+        FieldSignature, Procedure, ProcedureMode, ProcedureSignature, ValueType, rows_bytes,
+    };
+    use std::sync::Arc;
+
+    struct Same(ProcedureSignature);
+    impl Procedure for Same {
+        fn signature(&self) -> &ProcedureSignature {
+            &self.0
+        }
+        fn call(
+            &self,
+            ctx: &mut ExecutionContext<'_>,
+            args: Vec<Value>,
+        ) -> Result<Vec<Vec<Value>>, ExecutionError> {
+            if let Some(bytes) = rows_bytes(1, 2, 0) {
+                ctx.hold(bytes)?;
+            }
+            Ok(vec![vec![args[0].clone(), args[0].clone()]])
+        }
+    }
+
+    let mut db = Database::open_in_memory().expect("open");
+    db.register_procedure(Arc::new(Same(
+        ProcedureSignature::new("app.same", ProcedureMode::Read, "The node of an id.")
+            .input(FieldSignature::new("id", ValueType::Integer))
+            .output("node", ValueType::Node)
+            .output("number", ValueType::Integer),
+    )))
+    .expect("register");
+    db.execute_cypher("CREATE (n:Doc {k: 1})").expect("create");
+
+    for (changed, k) in [
+        ("YIELD number AS x SET x.k = 2", 1),
+        ("YIELD number AS x WITH x AS y SET y.k = 2", 1),
+        ("YIELD node AS x SET x.k = 3", 3),
+        ("YIELD node AS x WITH x AS y SET y.k = 4", 4),
+        ("YIELD node, number SET number.k = 5, node.k = 6", 6),
+    ] {
+        db.execute_cypher(&format!("MATCH (n:Doc) CALL app.same(id(n)) {changed}"))
+            .expect("change");
+        let rows = db
+            .execute_cypher("MATCH (n:Doc) RETURN n.k AS k")
+            .expect("read");
+        assert_eq!(rows.len(), 1, "{changed}");
+        assert_eq!(rows[0].get("k"), Some(&Value::Int(k)), "{changed}");
+    }
+}
+
 /// A procedure registered by an embedder is called, listed, and classed by
 /// its mode.
 #[test]
@@ -308,6 +363,7 @@ fn a_registered_procedure_is_callable_and_listed() {
     use coordinode_query::executor::runner::{ExecutionContext, ExecutionError};
     use coordinode_query::procedure::{
         FieldSignature, Procedure, ProcedureError, ProcedureMode, ProcedureSignature, ValueType,
+        rows_bytes,
     };
     use std::sync::Arc;
 
@@ -318,15 +374,28 @@ fn a_registered_procedure_is_callable_and_listed() {
         }
         fn call(
             &self,
-            _ctx: &mut ExecutionContext<'_>,
+            ctx: &mut ExecutionContext<'_>,
             args: Vec<Value>,
         ) -> Result<Vec<Vec<Value>>, ExecutionError> {
             let Value::Int(times) = args[1] else {
                 return Ok(Vec::new());
             };
-            Ok((0..times)
-                .map(|i| vec![args[0].clone(), Value::Int(i)])
-                .collect())
+            // Fewer than one is none.
+            let count = usize::try_from(times).unwrap_or(0);
+            // What each copy of the value allocates.
+            let copied = args[0].held_bytes() - size_of::<Value>() as u64;
+            let bytes =
+                rows_bytes(count, 2, copied).ok_or_else(|| ProcedureError::InvalidArgument {
+                    procedure: self.0.name.clone(),
+                    argument: "times".into(),
+                    reason: format!("{times} rows are more than memory holds"),
+                })?;
+            ctx.hold(bytes)?;
+            let mut rows = Vec::with_capacity(count);
+            for i in 0..times {
+                rows.push(vec![args[0].clone(), Value::Int(i)]);
+            }
+            Ok(rows)
         }
     }
 
@@ -352,6 +421,29 @@ fn a_registered_procedure_is_callable_and_listed() {
         .expect("call registered");
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|r| string_of(r, "value") == "x"));
+
+    // No rows, and more than are counted or held: by their number, and by
+    // what their values allocate.
+    for times in ["0", "-1", "-9223372036854775807 - 1"] {
+        let rows = db
+            .execute_cypher(&format!(
+                "CALL app.repeat('x', {times}) YIELD index RETURN index"
+            ))
+            .expect("none");
+        assert!(rows.is_empty(), "{times}: {rows:?}");
+    }
+    let long = "x".repeat(1 << 10);
+    for (value, times) in [("x", 1_i64 << 61), (long.as_str(), 1 << 54)] {
+        let refused = db
+            .execute_cypher(&format!(
+                "CALL app.repeat('{value}', {times}) YIELD index RETURN index"
+            ))
+            .expect_err("more than memory holds");
+        assert!(
+            refused.to_string().contains("more than memory holds"),
+            "{times}: {refused}"
+        );
+    }
 
     let listed = db
         .execute_cypher(

@@ -116,15 +116,23 @@ pub fn temporal_versions(
     // The shard an embedded database keeps its nodes in.
     const SHARD: u16 = 1;
     let interner = db.interner().expect("interner");
-    let mut txn = coordinode_storage::engine::transaction::Transaction::new(
+    let txn = coordinode_storage::engine::transaction::Transaction::new(
         db.engine(),
         None,
         Timestamp::ZERO,
         None,
     );
-    let scanned = LocalNodeStore
-        .prefix_scan_tracked(&mut txn, &LocalNodeStore.shard_scan_prefix(SHARD))
-        .expect("scan nodes");
+    let mut scanned = Vec::new();
+    LocalNodeStore::prefix_for_each_record(
+        &txn,
+        &LocalNodeStore.shard_scan_prefix(SHARD),
+        |_| Ok(()),
+        |key, value, ()| {
+            scanned.push((key.to_vec(), value.to_vec()));
+            Ok::<(), coordinode_storage::error::StorageError>(())
+        },
+    )
+    .expect("scan nodes");
     let mut out = Vec::new();
     let Some(label) = label_id(db.engine(), label) else {
         return out;
@@ -323,7 +331,7 @@ pub fn make_ctx_legacy<'a>(
         foreach_scope: None,
         feedback_cache: None,
         schema_label_cache: HashMap::new(),
-        label_schema_cache: HashMap::new(),
+        label_schema_cache: Default::default(),
         member_cache: Default::default(),
         final_projection: 0,
         index_scopes: Default::default(),
@@ -412,7 +420,7 @@ pub fn make_ctx_mvcc<'a>(
         foreach_scope: None,
         feedback_cache: None,
         schema_label_cache: HashMap::new(),
-        label_schema_cache: HashMap::new(),
+        label_schema_cache: Default::default(),
         member_cache: Default::default(),
         final_projection: 0,
         index_scopes: Default::default(),
@@ -502,7 +510,7 @@ pub fn make_ctx_with_pipeline<'a>(
         foreach_scope: None,
         feedback_cache: None,
         schema_label_cache: HashMap::new(),
-        label_schema_cache: HashMap::new(),
+        label_schema_cache: Default::default(),
         member_cache: Default::default(),
         final_projection: 0,
         index_scopes: Default::default(),

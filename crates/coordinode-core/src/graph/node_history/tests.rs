@@ -106,9 +106,8 @@ fn a_removal_and_a_deletion_stay_distinct() {
         valid_to: None,
         deleted: true,
     };
-    builder
-        .push_state(5, None, &record(1, "A"), deleted)
-        .unwrap();
+    let state = record(1, "A");
+    builder.push_state(5, None, &state, deleted).unwrap();
     builder.push_removed(9, None).unwrap();
     let bytes = builder.encode().unwrap();
     let block = HistoryBlock::decode(&bytes).unwrap();
@@ -127,10 +126,9 @@ fn a_removal_and_a_deletion_stay_distinct() {
 #[test]
 fn an_entry_names_its_commit_or_the_blocks_own() {
     let mut builder = BlockBuilder::new(BlockLimits::DEFAULT);
-    builder
-        .push_state(0, Some(42), &record(1, "A"), OPEN)
-        .unwrap();
-    builder.push_state(1, None, &record(2, "A"), OPEN).unwrap();
+    let states = [record(1, "A"), record(2, "A")];
+    builder.push_state(0, Some(42), &states[0], OPEN).unwrap();
+    builder.push_state(1, None, &states[1], OPEN).unwrap();
     let bytes = builder.encode().unwrap();
     let block = HistoryBlock::decode(&bytes).unwrap();
     assert_eq!(block.commit(0).unwrap(), Some(42));
@@ -146,8 +144,9 @@ fn the_builder_bounds_the_chain_of_changes() {
         ..BlockLimits::DEFAULT
     };
     let mut builder = BlockBuilder::new(limits);
-    for i in 0..7 {
-        builder.push_state(i, None, &record(i, "A"), OPEN).unwrap();
+    let states: Vec<_> = (0..7).map(|i| record(i, "A")).collect();
+    for (i, state) in (0..).zip(&states) {
+        builder.push_state(i, None, state, OPEN).unwrap();
     }
     let bytes = builder.encode().unwrap();
     let block = HistoryBlock::decode(&bytes).unwrap();
@@ -165,11 +164,12 @@ fn a_full_block_refuses_the_next_entry() {
         max_entries: 2,
         ..BlockLimits::DEFAULT
     };
+    let states = [record(1, "A"), record(2, "A"), record(3, "A")];
     let mut builder = BlockBuilder::new(limits);
-    builder.push_state(0, None, &record(1, "A"), OPEN).unwrap();
-    builder.push_state(1, None, &record(2, "A"), OPEN).unwrap();
+    builder.push_state(0, None, &states[0], OPEN).unwrap();
+    builder.push_state(1, None, &states[1], OPEN).unwrap();
     assert_eq!(
-        builder.push_state(2, None, &record(3, "A"), OPEN),
+        builder.push_state(2, None, &states[2], OPEN),
         Err(BlockError::Full)
     );
 
@@ -184,7 +184,7 @@ fn a_full_block_refuses_the_next_entry() {
     // nothing more fits beside it.
     builder.push_anchor(0, None, &big, OPEN).unwrap();
     assert_eq!(
-        builder.push_anchor(1, None, &record(1, "A"), OPEN),
+        builder.push_anchor(1, None, &states[0], OPEN),
         Err(BlockError::Full)
     );
 }
@@ -197,9 +197,10 @@ fn a_malformed_block_is_refused() {
     assert!(HistoryBlock::decode(&[]).is_err());
     assert!(HistoryBlock::decode(&[0xff, 0, 0]).is_err());
 
+    let states = [record(1, "A"), record(2, "A")];
     let mut builder = BlockBuilder::new(BlockLimits::DEFAULT);
-    builder.push_state(0, None, &record(1, "A"), OPEN).unwrap();
-    builder.push_state(1, None, &record(2, "A"), OPEN).unwrap();
+    builder.push_state(0, None, &states[0], OPEN).unwrap();
+    builder.push_state(1, None, &states[1], OPEN).unwrap();
     let mut bytes = builder.encode().unwrap();
     // Cut the block short: the last entry no longer decodes.
     bytes.truncate(bytes.len() - 3);
@@ -210,8 +211,9 @@ fn a_malformed_block_is_refused() {
         ..BlockLimits::DEFAULT
     };
     let mut builder = BlockBuilder::new(limits);
-    for i in 0..4 {
-        builder.push_state(i, None, &record(i, "A"), OPEN).unwrap();
+    let states: Vec<_> = (0..4).map(|i| record(i, "A")).collect();
+    for (i, state) in (0..).zip(&states) {
+        builder.push_state(i, None, state, OPEN).unwrap();
     }
     let bytes = builder.encode().unwrap();
     let block = HistoryBlock::decode(&bytes).unwrap();
@@ -238,18 +240,69 @@ fn a_record_delta_round_trips() {
     b.set(4, PropertyValue::Float(0.5));
     b.set_extra("other", PropertyValue::Int(6));
 
-    let delta = RecordDelta::between(&a, &b);
-    let encoded = delta.encode().unwrap();
-    let decoded = RecordDelta::decode(&encoded).unwrap();
-    assert_eq!(decoded.apply(a.clone()), b);
+    let stored = |from: &NodeRecord, to: &NodeRecord| {
+        let change = RecordChange::between(from, to);
+        let bytes = rmp_serde::to_vec(&change).unwrap();
+        assert_eq!(change.encoded_len().unwrap(), bytes.len());
+        RecordDelta::decode(&bytes).unwrap()
+    };
+    assert_eq!(stored(&a, &b).apply(a.clone()), b);
     // Identical records give an empty delta.
-    assert!(RecordDelta::between(&a, &a).is_empty());
+    assert_eq!(stored(&a, &a), RecordDelta::default());
     // Removing the last undeclared property leaves none, as the record
     // encodes when it never had one.
     let mut c = a.clone();
     c.extra = None;
-    let back = RecordDelta::between(&a, &c).apply(a.clone());
+    let back = stored(&a, &c).apply(a.clone());
     assert_eq!(back.extra, None);
+}
+
+/// A block takes no more than it says it will, and a state read back from it
+/// no more than its bound, whole or through a chain of changes: many new
+/// properties, declared or not, and long ones. Bytes cut short have no bound.
+#[test]
+fn a_block_and_its_states_stay_within_their_bounds() {
+    let mut states = vec![record(1, "A")];
+    // What no change repeats, so that each of them is smaller than its state.
+    states[0].set(3, PropertyValue::String("y".repeat(1000)));
+    for step in 1..6u32 {
+        let mut next = states[states.len() - 1].clone();
+        for field in 0..step * 40 {
+            next.set(100 * step + field, PropertyValue::Int(i64::from(field)));
+            next.set_extra(format!("p{step}_{field}"), PropertyValue::Bool(true));
+        }
+        next.set(1, PropertyValue::String("x".repeat(1000 * step as usize)));
+        next.remove(100 * step);
+        states.push(next);
+    }
+    let mut builder = BlockBuilder::new(BlockLimits::DEFAULT);
+    for (at, state) in (0..).zip(&states) {
+        builder.push_state(at, None, state, OPEN).unwrap();
+    }
+    let bytes = builder.encode().unwrap();
+    assert!(bytes.capacity() <= builder.bytes());
+    let block = HistoryBlock::decode(&bytes).unwrap();
+    assert_eq!(block.chain_len(5).unwrap(), 5);
+    for (entry, state) in (0..).zip(&states) {
+        let bound = block.state_bound(entry, BlockLimits::DEFAULT).unwrap() as u64;
+        let EntryState::State { record, .. } = block.state(entry, BlockLimits::DEFAULT).unwrap()
+        else {
+            panic!("entry {entry} came back removed");
+        };
+        assert_eq!(&record, state);
+        let held = record.held_bytes() - core::mem::size_of::<NodeRecord>() as u64;
+        assert!(held <= bound, "entry {entry}: {held} held of {bound}");
+    }
+    let change = rmp_serde::to_vec(&RecordChange::between(&states[0], &states[1])).unwrap();
+    for cut in 0..change.len() {
+        assert!(
+            matches!(
+                RecordDelta::decode_bound(&change[..cut]),
+                Err(BlockError::Record(_))
+            ),
+            "cut at {cut}"
+        );
+    }
 }
 
 /// The directory value names a block entry of its own commit's block or of
@@ -371,6 +424,7 @@ fn a_node_copy_covers_its_interval() {
         revision: 1,
         record: Vec::new(),
     };
+    let copy = copy.header();
     assert!(!copy.covers(9));
     assert!(copy.covers(10));
     assert!(copy.covers(19));
@@ -466,4 +520,26 @@ fn a_bounded_copy_encoding_matches_and_stops_at_its_bounds() {
     let (read, rest) = NodeCopyHeader::read(&plain).unwrap();
     assert_eq!(read, header);
     assert_eq!(rest, state.to_msgpack().unwrap().as_slice());
+}
+
+/// What decoding a block takes is told from its bytes alone, for the list of
+/// its entries as it is made; bytes too short for the entries they claim
+/// claim no more room than they could fill.
+#[test]
+fn a_block_tells_what_decoding_it_takes() {
+    let states: Vec<_> = (0..40).map(|rate| record(rate, "Oslo")).collect();
+    let mut builder = BlockBuilder::new(BlockLimits::DEFAULT);
+    for (at, state) in (0..).zip(&states) {
+        builder.push_state(at, None, state, ends(at + 1)).unwrap();
+    }
+    let bytes = builder.encode().unwrap();
+    let block = HistoryBlock::decode(&bytes).unwrap();
+    assert_eq!(
+        HistoryBlock::decode_takes(&bytes),
+        block.entries.capacity() * core::mem::size_of::<RawEntry<'_>>()
+    );
+    // The header alone claims forty entries and holds none.
+    assert_eq!(HistoryBlock::decode_takes(&bytes[..BLOCK_HEADER]), 0);
+    assert!(HistoryBlock::decode(&bytes[..BLOCK_HEADER]).is_err());
+    assert_eq!(HistoryBlock::decode_takes(&[]), 0);
 }

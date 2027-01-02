@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use coordinode_core::budget::{DEFAULT_QUERY_MEMORY_LIMIT, QueryBudget};
 #[cfg(feature = "tenancy")]
 use coordinode_core::txn::command::Principal;
 use coordinode_core::txn::read_concern::ReadConcernLevel;
@@ -1310,10 +1311,47 @@ fn a_causal_start_pins_no_earlier_than_its_bound() {
         matches!(refused, Err(DatabaseError::ReadNotReady { requested, .. }) if requested == u64::MAX - 1),
         "{refused:?}"
     );
+    let room = QueryBudget::new(DEFAULT_QUERY_MEMORY_LIMIT);
+    let open = db
+        .transactions_view()
+        .transactions(&mut room.empty_charge());
     assert!(
-        db.transactions_view().transactions().is_empty(),
+        open.expect("room").is_empty(),
         "a refused start opens nothing"
     );
+}
+
+/// Listing the open transactions is refused without room for the list, and
+/// the transactions go on.
+#[test]
+fn a_listing_of_transactions_is_paid_for() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(dir.path()).expect("open");
+    let mut opened: Vec<_> = (0..8)
+        .map(|_| db.begin_transaction().expect("begin"))
+        .collect();
+
+    let short = QueryBudget::new(8);
+    let refused = db
+        .transactions_view()
+        .transactions(&mut short.empty_charge());
+    assert!(
+        matches!(refused, Err(BudgetStop::Memory { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(short.memory_used(), 0);
+
+    let room = QueryBudget::new(DEFAULT_QUERY_MEMORY_LIMIT);
+    let mut paid = room.empty_charge();
+    let listed = db.transactions_view().transactions(&mut paid);
+    let listed = listed.expect("room");
+    let slots = listed.capacity() * core::mem::size_of::<TransactionSnapshot>();
+    assert_eq!(paid.bytes(), slots as u64);
+    let mut listed: Vec<_> = listed.iter().map(|t| t.transaction).collect();
+    listed.sort_by_key(TransactionId::to_bytes);
+    opened.sort_by_key(TransactionId::to_bytes);
+    assert_eq!(listed, opened);
+    db.rollback_transaction(opened[0]).expect("still open");
 }
 
 /// A host transaction that writes a node every concurrent writer guards (a

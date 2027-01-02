@@ -618,7 +618,7 @@ fn a_latest_read_across_a_replacement_reads_the_copy() {
     };
 
     let mut taken = None;
-    let read = engine.get_latest_with(Partition::Node, &key, || {
+    let latest = || {
         let seqno = engine.coordinator.current_seqno();
         // The replacement lands between the seqno taken and the tree read.
         if taken.is_none() {
@@ -628,11 +628,20 @@ fn a_latest_read_across_a_replacement_reads_the_copy() {
                 .expect("install");
         }
         seqno
+    };
+    // Lent from the tree where it is, which the read of a copy of it is
+    // built on too.
+    let lent = engine.with_latest_from(Partition::Node, &key, latest, |value| {
+        value.map(<[u8]>::to_vec)
     });
     assert_eq!(
-        read.expect("the latest value").as_deref(),
+        lent.expect("the latest value").as_deref(),
         Some(&b"after"[..]),
         "the copy's value"
+    );
+    assert_eq!(
+        engine.get(Partition::Node, &key).expect("get").as_deref(),
+        Some(&b"after"[..])
     );
     let taken = taken.expect("a seqno was taken");
     assert!(
@@ -650,6 +659,13 @@ fn a_latest_read_across_a_replacement_reads_the_copy() {
             Err(StorageError::SnapshotOutsideRetention { .. })
         ),
         "no progress, no second read"
+    );
+    assert!(
+        matches!(
+            engine.with_latest_from(Partition::Node, &key, || taken, |_| ()),
+            Err(StorageError::SnapshotOutsideRetention { .. })
+        ),
+        "nor one that lends the value"
     );
 }
 

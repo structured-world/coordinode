@@ -1264,8 +1264,7 @@ fn a_range_repair_of_the_records_writes_only_what_was_lost() {
         .clone();
     let stale = |value: &[u8]| {
         crate::engine::revision::stored(Partition::Deployment, b"catalog:x", value, 20)
-            .as_ref()
-            .to_vec()
+            .expect("stored")
     };
     records.insert(&b"catalog:x"[..], stale(b"before"), engine.next_seqno());
     records.remove(&b"catalog:y"[..], engine.next_seqno());

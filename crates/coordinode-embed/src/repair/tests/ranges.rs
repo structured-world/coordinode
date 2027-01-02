@@ -126,7 +126,9 @@ fn records(engine: &StorageEngine) -> Records {
         .map(|guard| {
             let (key, value) = guard.into_owned().expect("row");
             let (read, revision) = engine
-                .get_versioned(Partition::Node, &key)
+                .read_versioned(Partition::Node, &key, |found| {
+                    found.map(|(read, revision)| (read.to_vec(), revision))
+                })
                 .expect("get")
                 .expect("the scan gave it");
             assert_eq!(read[..], value[..], "one record, read two ways");

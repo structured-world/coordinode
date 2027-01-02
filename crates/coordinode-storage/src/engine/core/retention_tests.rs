@@ -641,10 +641,12 @@ fn a_versioned_read_of_a_record_older_than_the_horizon_answers() {
     );
 
     let (value, version) = engine
-        .get_versioned(Partition::Node, key)
+        .read_versioned(Partition::Node, key, |found| {
+            found.map(|(value, version)| (value.to_vec(), version))
+        })
         .expect("a read of the present is not a read in the past")
         .expect("the record is live");
-    assert_eq!(value.as_ref(), b"old");
+    assert_eq!(value, b"old");
     assert_eq!(
         engine
             .record_version(Partition::Node, key)

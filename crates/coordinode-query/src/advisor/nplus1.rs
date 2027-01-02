@@ -247,6 +247,11 @@ impl NPlus1Detector {
 
         for (key, entry) in &inner.entries {
             if entry.count() >= self.config.threshold {
+                let suggestion = Suggestion::new(
+                    SuggestionKind::BatchRewrite,
+                    Severity::Warning,
+                    self.explain(key, entry).to_string(),
+                );
                 alerts.push(NPlus1Alert {
                     fingerprint: key.fingerprint,
                     canonical_query: entry.canonical_query.clone(),
@@ -255,22 +260,47 @@ impl NPlus1Detector {
                     source_function: key.function.clone(),
                     call_count: entry.count(),
                     window_secs: self.config.window_secs,
-                    suggestion: Suggestion::new(
-                        SuggestionKind::BatchRewrite,
-                        Severity::Warning,
-                        format!(
-                            "N+1 query pattern: {} calls in {}s from {}:{}",
-                            entry.count(),
-                            self.config.window_secs,
-                            key.file,
-                            key.line,
-                        ),
-                    ),
+                    suggestion,
                 });
             }
         }
 
         alerts
+    }
+
+    /// Hands `each` the explanation of every active alert on `fingerprint`,
+    /// up to `at_most` of them, copying nothing.
+    ///
+    /// # Errors
+    ///
+    /// What `each` refuses with, which ends the walk.
+    pub(crate) fn explain_alerts<E>(
+        &self,
+        fingerprint: u64,
+        at_most: usize,
+        mut each: impl FnMut(&dyn core::fmt::Display) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner
+            .entries
+            .iter()
+            .filter(|(key, entry)| {
+                key.fingerprint == fingerprint && entry.count() >= self.config.threshold
+            })
+            .take(at_most)
+            .try_for_each(|(key, entry)| each(&self.explain(key, entry)))
+    }
+
+    /// Why `entry` is an alert, as a suggestion tells it.
+    fn explain(&self, key: &TrackingKey, entry: &WindowEntry) -> impl core::fmt::Display {
+        let (calls, window) = (entry.count(), self.config.window_secs);
+        core::fmt::from_fn(move |f| {
+            write!(
+                f,
+                "N+1 query pattern: {calls} calls in {window}s from {}:{}",
+                key.file, key.line,
+            )
+        })
     }
 
     /// Reset all tracking state.

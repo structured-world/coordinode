@@ -231,7 +231,7 @@ fn a_write_and_a_delta_of_one_node_route_by_the_labels_in_between() {
     let unit = db.unit(|t| {
         LocalNodeStore.put(t, 0, id(5), &relabelled).expect("put");
         LocalNodeStore
-            .buffer_node_delta(t, 0, id(5), operand.clone())
+            .buffer_node_delta(t, 0, id(5), operand.clone(), None)
             .expect("delta");
     });
     assert_eq!(
@@ -247,7 +247,7 @@ fn a_write_and_a_delta_of_one_node_route_by_the_labels_in_between() {
     let unit = db.unit(|t| {
         LocalNodeStore.put(t, 0, id(6), &relabelled).expect("put");
         LocalNodeStore
-            .buffer_node_delta(t, 0, id(6), operand.clone())
+            .buffer_node_delta(t, 0, id(6), operand.clone(), None)
             .expect("delta");
     });
     assert_eq!(

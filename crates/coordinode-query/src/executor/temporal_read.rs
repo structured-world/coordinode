@@ -43,6 +43,13 @@ pub(crate) struct TimelineFields {
     pub deleted: Option<u32>,
 }
 
+impl TimelineFields {
+    /// Whether `version` is a tombstone, as [`state_span`] reads it.
+    pub(crate) fn marks_deleted(self, version: &NodeRecord) -> bool {
+        VersionBounds::of(version, self.valid_to, self.deleted).deleted
+    }
+}
+
 /// The state at `at` of the timeline `versions`, given as `(valid_from,
 /// record)` in ascending `valid_from` order (the order their keys sort in).
 pub(crate) fn state_at<R: Borrow<NodeRecord>>(

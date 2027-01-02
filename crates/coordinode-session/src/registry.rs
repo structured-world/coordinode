@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::Instant; // no-std: caller-provided Clock trait
 
+use coordinode_core::budget::{BatchedWork, BudgetStop, MemoryCharge, reserve_charged};
 use coordinode_core::operations::{OperationsView, SessionSnapshot};
 use coordinode_core::txn::command::TransactionId;
 use parking_lot::RwLock;
@@ -95,19 +96,29 @@ impl SessionRegistry {
 }
 
 impl OperationsView for SessionRegistry {
-    fn sessions(&self) -> Vec<SessionSnapshot> {
+    fn sessions(&self, paid: &mut MemoryCharge<'_>) -> Result<Vec<SessionSnapshot>, BudgetStop> {
         let now = Instant::now();
-        self.sessions
-            .read()
-            .iter()
-            .map(|(id, e)| SessionSnapshot {
-                session_id: format!("s-{id}"),
-                peer: e.peer.clone(),
-                age_ms: now.duration_since(e.opened_at).as_millis() as u64,
-                in_flight: e.in_flight,
-                attached: e.attached.iter().map(ToString::to_string).collect(),
-            })
-            .collect()
+        let mut work = BatchedWork::new(paid.budget());
+        let sessions = self.sessions.read();
+        let mut listed = Vec::new();
+        reserve_charged(&mut listed, sessions.len(), paid)?;
+        for (&session_id, entry) in sessions.iter() {
+            work.add(1 + entry.attached.len() as u64)?;
+            let mut attached = Vec::new();
+            reserve_charged(&mut attached, entry.attached.len(), paid)?;
+            attached.extend(entry.attached.iter().copied());
+            paid.grow(entry.peer.len() as u64)?;
+            listed.push(SessionSnapshot {
+                session_id,
+                peer: entry.peer.clone(),
+                age_ms: now.duration_since(entry.opened_at).as_millis() as u64,
+                in_flight: entry.in_flight,
+                attached,
+            });
+        }
+        drop(sessions);
+        work.finish()?;
+        Ok(listed)
     }
 }
 

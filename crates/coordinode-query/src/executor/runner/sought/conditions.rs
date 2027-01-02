@@ -5,10 +5,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use coordinode_core::budget::{BudgetStop, MemoryCharge, QueryBudget};
+use coordinode_core::budget::{BudgetStop, MemoryCharge, QueryBudget, table_bytes};
 use coordinode_core::graph::intern::FieldInterner;
-use coordinode_core::graph::types::{Value, map_entry_bytes};
+use coordinode_core::graph::node::NodeRecord;
+use coordinode_core::graph::types::Value;
 use coordinode_core::schema::definition::LabelSchema;
+use coordinode_core::schema::label_id::LabelId;
 use coordinode_core::txn::sought::{
     SoughtCandidate, SoughtCondition, SoughtCrossed, SoughtElement, SoughtPart,
 };
@@ -16,16 +18,13 @@ use parking_lot::Mutex;
 
 use super::{Asked, Values, variable_of};
 use crate::executor::columns::NodeColumns;
-use crate::executor::eval_neutral::eval_neutral_in;
+use crate::executor::eval_neutral::evaluate;
 use crate::executor::members::Declared;
 use crate::executor::revisions::add_read_columns;
-use crate::executor::row::{
-    Row, column_entry_bytes, column_lookup_bytes, key_entry_bytes, property, row_held_bytes,
-};
+use crate::executor::row::{ColumnsToAdd, Row, columns_growth, property, row_of};
 use crate::executor::runner::{
-    ANONYMOUS_EDGE_BINDING, ExecutionError, NodeRowEnv, binding_columns, collect_expr_vars,
-    filter_lookup_bytes, insert_charged, insert_edge_endpoints, insert_edge_type, named_value,
-    node_row_from,
+    ANONYMOUS_EDGE_BINDING, EdgeBinding, ExecutionError, NodeRowEnv, binding_columns,
+    collect_expr_vars, list_bytes, named_value, node_row_from,
 };
 use crate::plan::expr::Expr;
 use crate::planner::builder::for_each_child;
@@ -110,8 +109,8 @@ pub(super) fn condition(
         let outer = names.iter().filter(|name| is_lent(name));
         outer.flat_map(|name| binding_columns(values.row, name))
     };
-    let copied: u64 = lent()
-        .map(|(column, value)| map_entry_bytes(column) + value.held_bytes())
+    let copied: ColumnsToAdd = lent()
+        .map(|(column, value)| ColumnsToAdd::one(column.len() as u64 + value.copied_bytes()))
         .sum();
     let named: usize = variables
         .iter()
@@ -119,11 +118,9 @@ pub(super) fn condition(
         .sum();
     // The names of the columns read are each in the expression.
     let fixed = size_of::<Judge>() + name.len() + 2 * named;
-    let held = 2 * super::expr_bytes(expr) + copied + fixed as u64;
+    let held = 2 * super::expr_bytes(expr) + copied.growth_of(0) + fixed as u64;
     building.grow(held)?;
-    let row = lent()
-        .map(|(column, value)| (column.clone(), value.clone()))
-        .collect();
+    let row = row_of(lent().map(|(column, value)| (column.clone(), value.clone())));
     let judge = Judge {
         property: name.to_owned(),
         expr: expr.clone(),
@@ -198,7 +195,7 @@ impl Judge {
             valid_now: self.valid_now,
             correlated_row: None,
             columns: self.columns.as_ref(),
-            declared: Declared::none(),
+            declared: Declared::nothing(budget),
         };
         let mut charge = budget.empty_charge();
         let mut bound = Row::new();
@@ -206,10 +203,12 @@ impl Judge {
             match element {
                 Some(SoughtElement::Node { id, record, .. }) => {
                     let id = id.as_raw();
+                    let mut read = budget.empty_charge();
+                    let mut copy = copied_for_row(variable, record, &env, &mut read)?;
                     // Without a revision: a filter that asks for one fails
                     // here, and the statement judges the match itself.
-                    let record = (*record, ());
-                    let node = node_row_from(variable, id, record, &[], &env, &mut charge)?;
+                    let read = (&mut copy, (), &mut read);
+                    let node = node_row_from(variable, id, read, &[], &env, &mut charge)?;
                     bound.extend(node.into_iter().flatten());
                 }
                 Some(SoughtElement::Relationship(crossed)) => {
@@ -218,10 +217,10 @@ impl Judge {
                 None => {}
             }
         }
-        let columns = bound.keys();
-        let entries =
-            columns.map(|column| map_entry_bytes(column) + size_of::<Option<Value>>() as u64);
-        charge.grow(entries.sum())?;
+        // The row's own nodes, and the names kept to take the columns out.
+        let names: u64 = bound.keys().map(|column| column.len() as u64).sum();
+        let list = list_bytes::<(String, Option<Value>)>(bound.len());
+        charge.grow(columns_growth(row.len(), bound.len()) + names + list)?;
         let mut displaced = Vec::with_capacity(bound.len());
         for (column, value) in bound {
             let before = row.insert(column.clone(), value);
@@ -244,20 +243,58 @@ impl Judge {
         definitions: &HashMap<String, Option<Arc<LabelSchema>>>,
         budget: &QueryBudget,
     ) -> Result<bool, ExecutionError> {
-        let mut charge = budget.empty_charge();
         let on = self.variables.first().map_or("", String::as_str);
         let name = self.property.as_str();
-        charge.grow(column_lookup_bytes(on, name) + filter_lookup_bytes(&self.expr))?;
         let declared = Declared::once(definitions, budget);
         let actual = property(row, on, name).unwrap_or(&Value::Null);
         if let Some(expected) = named_value(&self.expr, row, None) {
             return Ok(declared.holds(row, on, name, actual, expected, None)?);
         }
-        // What the evaluation copies out of the row.
-        charge.grow(row_held_bytes(row))?;
-        let expected = eval_neutral_in(&self.expr, row, &declared)?;
-        Ok(declared.holds(row, on, name, actual, &expected, None)?)
+        let expected = evaluate(&self.expr, row.into(), &declared)?;
+        Ok(declared.holds(row, on, name, actual, expected.as_value(), None)?)
     }
+}
+
+/// A copy of what the row of `record`, bound to `variable`, takes of it, the
+/// row being made of a record it can move the values out of. `read` pays for
+/// it.
+fn copied_for_row(
+    variable: &str,
+    record: &NodeRecord,
+    env: &NodeRowEnv<'_>,
+    read: &mut MemoryCharge<'_>,
+) -> Result<NodeRecord, ExecutionError> {
+    let columns = env.columns_of(variable, record);
+    let taken = |name: &str| columns.is_none_or(|columns| columns.iter().any(|c| c == name));
+    // An id without a name goes along, for the row to refuse it.
+    let props = || {
+        let props = record.props.iter();
+        props.filter(|(id, _)| env.interner.resolve(**id).is_none_or(taken))
+    };
+    let extra = || {
+        let extra = record.extra.iter().flatten();
+        extra.filter(|(name, _)| taken(name))
+    };
+    let (ids, names) = (props().count(), extra().count());
+    let values = props().map(|(_, value)| value.copied_bytes());
+    let named = extra().map(|(name, value)| name.len() as u64 + value.copied_bytes());
+    read.grow(
+        list_bytes::<LabelId>(record.labels.len())
+            + table_bytes::<(u32, Value)>(ids)
+            + table_bytes::<(String, Value)>(names)
+            + values.sum::<u64>()
+            + named.sum::<u64>(),
+    )?;
+    let mut copy = NodeRecord::with_labels(record.labels.clone());
+    copy.props.reserve(ids);
+    copy.props
+        .extend(props().map(|(id, value)| (*id, value.clone())));
+    if names > 0 {
+        let into = copy.extra.get_or_insert_default();
+        into.reserve(names);
+        into.extend(extra().map(|(name, value)| (name.clone(), value.clone())));
+    }
+    Ok(copy)
 }
 
 /// Bind the relationship `crossed` to `variable`, as a traversal binds it.
@@ -268,23 +305,14 @@ fn bind_crossed(
     fields: &FieldInterner,
     charge: &mut MemoryCharge<'_>,
 ) -> Result<(), ExecutionError> {
-    let columns: u64 = ["__type__", "__src__", "__tgt__"]
-        .iter()
-        .map(|name| column_entry_bytes(variable, name))
-        .sum();
-    let values = 4 * size_of::<Value>() + 2 * crossed.edge_type.len();
-    charge.grow(columns + key_entry_bytes(variable.len()) + values as u64)?;
-    insert_edge_type(row, variable, crossed.edge_type);
-    insert_edge_endpoints(row, variable, (crossed.source, crossed.target));
-    for (field, value) in crossed.stored {
-        if let Some(name) = fields.resolve(*field) {
-            insert_charged(row, variable, name, value, charge)?;
-        }
-    }
-    if let Some((name, value)) = crossed.identity {
-        insert_charged(row, variable, name, value, charge)?;
-    }
-    Ok(())
+    let values = crossed.stored.iter().map(|(_, value)| value.copied_bytes());
+    charge.grow(list_bytes::<(u32, Value)>(crossed.stored.len()) + values.sum::<u64>())?;
+    let ends = (crossed.source, crossed.target);
+    let binding = EdgeBinding {
+        identity: crossed.identity,
+        ..EdgeBinding::of((variable, crossed.edge_type), ends, crossed.stored.to_vec())
+    };
+    binding.bind(row, fields, charge)
 }
 
 #[cfg(test)]

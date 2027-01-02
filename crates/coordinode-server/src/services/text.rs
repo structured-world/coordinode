@@ -59,16 +59,6 @@ impl TextServiceImpl {
     }
 }
 
-/// Prepare a tantivy query string.
-///
-/// Currently a pass-through: fuzzy expansion is handled at the QueryParser level
-/// via `set_field_fuzzy` in `search_with_highlights_fuzzy`, NOT by appending `~1`
-/// to query terms. tantivy's `term~N` syntax is PHRASE SLOP (for `"phrase"~N`),
-/// not term fuzzy — appending `~1` to bare terms would be silently misinterpreted.
-fn prepare_query(query: &str, _fuzzy: bool) -> String {
-    query.to_string()
-}
-
 #[tonic::async_trait]
 impl query::text_service_server::TextService for TextServiceImpl {
     async fn text_search(
@@ -130,8 +120,6 @@ impl TextServiceImpl {
             return Ok(Response::new(query::TextSearchResponse { results: vec![] }));
         }
 
-        let effective_query = prepare_query(&req.query, req.fuzzy);
-
         // node_id → its best match across the searched properties. `limit`
         // of each property are enough: a node missing from the list of the
         // property it scores best in has `limit` nodes before it there, and
@@ -143,27 +131,26 @@ impl TextServiceImpl {
         // A. Non-fuzzy + default language → the index's language pipeline
         //    (stemming at query time matches index time), with snippets.
         //
-        // B. Fuzzy → QueryParser with Levenshtein-1 expansion of every term
-        //    (`set_field_fuzzy`, not `~1`, which is phrase slop). The parser
-        //    uses the schema-level "none" tokenizer, so for stemmed languages
+        // B. Fuzzy → every term widened to the words within one edit, beside
+        //    a prefix too. The parser uses the schema-level "none" tokenizer, so for stemmed languages
         //    the typo must be within edit-1 of the stemmed term.
         //
         // C. Explicit language (non-fuzzy) → that language's pipeline; no
         //    snippets for an explicit-language search.
         let request = if req.fuzzy {
             TextRequest::Fuzzy {
-                query: &effective_query,
+                query: &req.query,
                 snippets: true,
             }
         } else if req.language.is_empty() {
             TextRequest::Terms {
-                query: &effective_query,
+                query: &req.query,
                 language: None,
                 snippets: true,
             }
         } else {
             TextRequest::Terms {
-                query: &effective_query,
+                query: &req.query,
                 language: Some(&req.language),
                 snippets: false,
             }

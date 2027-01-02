@@ -43,72 +43,32 @@ fn the_two_measures_count_the_same_set_differently() {
 /// and the removal of an absent identity change nothing.
 #[test]
 fn a_pair_joins_on_its_first_identity_and_leaves_on_its_last() {
-    let mut pair = PairInstances::default();
-    let first = pair.upsert(b"a".to_vec());
-    assert_eq!(first.membership, Membership::Joined);
-    assert_eq!(first.delta(CardinalityMeasure::EdgeInstances), 1);
-    assert_eq!(first.delta(CardinalityMeasure::DistinctNeighbours), 1);
-
-    let second = pair.upsert(b"b".to_vec());
-    assert_eq!(second.membership, Membership::Unchanged);
-    assert_eq!(second.delta(CardinalityMeasure::EdgeInstances), 1);
-    assert_eq!(second.delta(CardinalityMeasure::DistinctNeighbours), 0);
-
-    let replay = pair.upsert(b"a".to_vec());
-    assert_eq!(
-        replay,
-        PairTransition::NONE,
-        "same identity is one instance"
-    );
-    assert_eq!(pair.remove(b"zzz"), PairTransition::NONE, "absent identity");
-
-    let non_last = pair.remove(b"a");
-    assert_eq!(non_last.membership, Membership::Unchanged);
-    assert_eq!(non_last.delta(CardinalityMeasure::EdgeInstances), -1);
-    let last = pair.remove(b"b");
-    assert_eq!(last.membership, Membership::Left);
-    assert_eq!(last.delta(CardinalityMeasure::DistinctNeighbours), -1);
-    assert!(!pair.is_adjacent());
-}
-
-/// Clearing a pair removes every identity at once and ends adjacency; an
-/// empty pair clears to nothing.
-#[test]
-fn clearing_a_pair_removes_every_identity() {
-    let mut pair = PairInstances::from_keys([b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
-    let cleared = pair.clear();
-    assert_eq!(cleared.removed, 3);
-    assert_eq!(cleared.delta(CardinalityMeasure::EdgeInstances), -3);
-    assert_eq!(cleared.membership, Membership::Left);
-    assert_eq!(pair.clear(), PairTransition::NONE);
-}
-
-/// A redirect keeps the identity: the instance count of a scope holding
-/// both pairs is unchanged while the neighbour count moves. A destination
-/// already holding the identity refuses the move and both pairs stay as
-/// they were; moving an identity the source lacks changes nothing.
-#[test]
-fn a_redirect_moves_one_identity_and_refuses_a_collision() {
-    let mut from = PairInstances::from_keys([b"a".to_vec(), b"b".to_vec()]);
-    let mut to = PairInstances::default();
-    let (left, joined) = from.move_to(&mut to, b"a").expect("move");
-    assert_eq!(
-        left.delta(CardinalityMeasure::EdgeInstances)
-            + joined.delta(CardinalityMeasure::EdgeInstances),
-        0
-    );
-    assert_eq!(left.membership, Membership::Unchanged);
-    assert_eq!(joined.membership, Membership::Joined);
-
-    let mut held = PairInstances::from_keys([b"b".to_vec()]);
-    let collision = from.move_to(&mut held, b"b").expect_err("collision");
-    assert_eq!(collision.key, b"b".to_vec());
-    assert!(from.contains(b"b") && held.contains(b"b"), "nothing moved");
-
-    assert_eq!(
-        from.move_to(&mut to, b"missing").expect("absent"),
-        (PairTransition::NONE, PairTransition::NONE)
-    );
+    // Each identity as the effect finds it and leaves it, and the change of
+    // the instances and of the neighbours it makes.
+    for (identities, instances, neighbours) in [
+        (&[(false, true)][..], 1, 1),
+        (&[(true, true), (false, true)], 1, 0),
+        // Written again, and removed where there was none.
+        (&[(true, true)], 0, 0),
+        (&[(true, true), (false, false)], 0, 0),
+        (&[(false, false)], 0, 0),
+        (&[(true, false), (true, true)], -1, 0),
+        (&[(true, false)], -1, -1),
+        // One goes and another comes: the pair stays adjacent throughout.
+        (&[(true, false), (false, true)], 0, 0),
+        (&[(true, false), (true, false), (true, false)], -3, -1),
+        (&[], 0, 0),
+    ] {
+        let mut change = PairChange::default();
+        for &(before, after) in identities {
+            change.note(before, after);
+        }
+        let deltas = [
+            change.delta(CardinalityMeasure::EdgeInstances),
+            change.delta(CardinalityMeasure::DistinctNeighbours),
+        ];
+        assert_eq!(deltas, [instances, neighbours], "{identities:?}");
+    }
 }
 
 /// A descriptor names the neighbour of a pair only on its own side of the
@@ -154,60 +114,42 @@ fn op() -> impl Strategy<Value = Op> {
     ]
 }
 
-/// The system under test: pairs plus counts maintained only from the
-/// transitions' deltas, the way a writer maintains them.
+/// The system under test: counts maintained only from the changes of the
+/// pairs a commit writes, the way a commit maintains them.
 #[derive(Default)]
 struct Maintained {
-    pairs: BTreeMap<(u64, u64), PairInstances>,
     counts: BTreeMap<(u64, Direction, CardinalityMeasure), i64>,
 }
 
 impl Maintained {
-    fn apply_delta(&mut self, source: u64, target: u64, transition: PairTransition) {
-        for (node, direction) in [(source, Direction::Outgoing), (target, Direction::Incoming)] {
-            for measure in [
-                CardinalityMeasure::EdgeInstances,
-                CardinalityMeasure::DistinctNeighbours,
-            ] {
-                *self.counts.entry((node, direction, measure)).or_default() +=
-                    transition.delta(measure);
-            }
+    /// Count a commit that found `before` stored and leaves `after`: each
+    /// identity of either is told to the change of its pair once.
+    fn commit(&mut self, before: &Model, after: &Model) {
+        let mut pairs: BTreeMap<(u64, u64), PairChange> = BTreeMap::new();
+        for edge in before.edges.union(&after.edges) {
+            let &(source, target, _) = edge;
+            pairs
+                .entry((source, target))
+                .or_default()
+                .note(before.edges.contains(edge), after.edges.contains(edge));
         }
-    }
-
-    fn apply(&mut self, op: &Op) {
-        match *op {
-            Op::Upsert(s, t, k) => {
-                let tr = self.pairs.entry((s, t)).or_default().upsert(vec![k]);
-                self.apply_delta(s, t, tr);
-            }
-            Op::Remove(s, t, k) => {
-                let tr = self.pairs.entry((s, t)).or_default().remove(&[k]);
-                self.apply_delta(s, t, tr);
-            }
-            Op::Clear(s, t) => {
-                let tr = self.pairs.entry((s, t)).or_default().clear();
-                self.apply_delta(s, t, tr);
-            }
-            Op::Redirect(s, t, k, s2, t2) => {
-                if (s, t) == (s2, t2) {
-                    return;
+        for ((source, target), change) in pairs {
+            for (node, direction) in [(source, Direction::Outgoing), (target, Direction::Incoming)]
+            {
+                for measure in [
+                    CardinalityMeasure::EdgeInstances,
+                    CardinalityMeasure::DistinctNeighbours,
+                ] {
+                    *self.counts.entry((node, direction, measure)).or_default() +=
+                        change.delta(measure);
                 }
-                let mut from = self.pairs.remove(&(s, t)).unwrap_or_default();
-                let mut to = self.pairs.remove(&(s2, t2)).unwrap_or_default();
-                if let Ok((left, joined)) = from.move_to(&mut to, &[k]) {
-                    self.apply_delta(s, t, left);
-                    self.apply_delta(s2, t2, joined);
-                }
-                self.pairs.insert((s, t), from);
-                self.pairs.insert((s2, t2), to);
             }
         }
     }
 }
 
 /// The model: the edges as a plain set, counted by scanning it.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Model {
     edges: BTreeSet<(u64, u64, u8)>,
 }
@@ -244,16 +186,21 @@ impl Model {
 }
 
 proptest! {
-    /// Counts maintained only from transition deltas equal the counts of the
-    /// model's set after every effect, in every scope, for both measures;
-    /// and the pairs' adjacency is exactly the model's.
+    /// Counts maintained only from the changes of the pairs equal the counts
+    /// of the model's set after every commit of one effect or several, in
+    /// every scope, for both measures.
     #[test]
-    fn maintained_counts_match_the_set_model(ops in proptest::collection::vec(op(), 0..64)) {
+    fn maintained_counts_match_the_set_model(
+        commits in proptest::collection::vec(proptest::collection::vec(op(), 1..5), 0..32),
+    ) {
         let mut maintained = Maintained::default();
         let mut model = Model::default();
-        for op in &ops {
-            maintained.apply(op);
-            model.apply(op);
+        for ops in &commits {
+            let before = model.clone();
+            for op in ops {
+                model.apply(op);
+            }
+            maintained.commit(&before, &model);
             for node in 1..4 {
                 for direction in [Direction::Outgoing, Direction::Incoming] {
                     let expected = IncidentCount::of_set(model.scope(node, direction));
@@ -266,38 +213,12 @@ proptest! {
                             .get(&(node, direction, measure))
                             .copied()
                             .unwrap_or(0);
-                        prop_assert!(kept >= 0, "a count went negative: {op:?}");
+                        prop_assert!(kept >= 0, "a count went negative: {ops:?}");
                         prop_assert_eq!(kept as u64, expected.of(measure), "{:?} {:?} {:?}", node, direction, measure);
                     }
                 }
             }
-            for (&(s, t), pair) in &maintained.pairs {
-                let adjacent = model.edges.iter().any(|&(a, b, _)| (a, b) == (s, t));
-                prop_assert_eq!(pair.is_adjacent(), adjacent, "pair {:?}", (s, t));
-            }
         }
-    }
-
-    /// The transition between two states of a pair is the one the effects
-    /// that lead from one to the other compose to: what a commit derives from
-    /// the pair before and after its writes equals summing those writes'
-    /// own transitions, for both measures.
-    #[test]
-    fn a_transition_between_states_is_the_sum_of_the_effects(
-        before in proptest::collection::btree_set(0u8..4, 0..4),
-        effects in proptest::collection::vec((any::<bool>(), 0u8..4), 0..8),
-    ) {
-        let start = PairInstances::from_keys(before.iter().map(|k| vec![*k]));
-        let mut pair = start.clone();
-        let mut summed = [0i64; 2];
-        for (add, key) in &effects {
-            let t = if *add { pair.upsert(vec![*key]) } else { pair.remove(&[*key]) };
-            summed[0] += t.delta(CardinalityMeasure::EdgeInstances);
-            summed[1] += t.delta(CardinalityMeasure::DistinctNeighbours);
-        }
-        let derived = start.transition_to(&pair);
-        prop_assert_eq!(derived.delta(CardinalityMeasure::EdgeInstances), summed[0]);
-        prop_assert_eq!(derived.delta(CardinalityMeasure::DistinctNeighbours), summed[1]);
     }
 }
 
@@ -393,6 +314,68 @@ fn counts_of_a_type_are_apart_from_those_of_a_longer_name() {
     );
     assert_eq!(short.counter_node(&long.counter_key(n(1))), None);
     assert_eq!(long.counter_node(&long.counter_key(n(1))), Some(n(1)));
+}
+
+/// A key takes the bytes it has and no more, whatever of the name is escaped,
+/// and one written over another is the one made anew.
+/// Bug prevented: the key was made without room for the node, so its
+/// allocation doubled to the length of the name again.
+#[test]
+fn a_count_key_takes_no_more_than_its_length() {
+    for name in ["OWNS".to_string(), "A:\u{1}".repeat(500)] {
+        let d = CardinalityDescriptor {
+            edge_type: name,
+            direction: Direction::Outgoing,
+            measure: CardinalityMeasure::EdgeInstances,
+            bound: CardinalityBound::AtMostOne,
+            schema_generation: 3,
+        };
+        let key = d.counter_key(n(42));
+        assert_eq!(key.capacity(), key.len());
+        assert_eq!(d.coverage_key().capacity(), d.coverage_key().len());
+        assert_eq!(key[..d.counter_prefix().len()], d.counter_prefix());
+        let mut written = vec![7; 3];
+        d.write_counter_key(n(42), &mut written);
+        assert_eq!(written, key);
+    }
+}
+
+/// What a profile takes decoded is told before it is, and bytes that are none
+/// tell nothing.
+#[test]
+fn a_profile_decodes_within_its_bound() {
+    let of = |count: usize, len: usize| CardinalityProfile {
+        discriminated: false,
+        descriptors: (0..count)
+            .map(|generation| CardinalityDescriptor {
+                edge_type: "x".repeat(len),
+                direction: Direction::Outgoing,
+                measure: CardinalityMeasure::EdgeInstances,
+                bound: CardinalityBound::AtMostOne,
+                schema_generation: generation as u64,
+            })
+            .collect(),
+    };
+    for profile in [of(0, 0), of(1, 0), of(500, 1), of(4, 100_000)] {
+        let bytes = profile.to_msgpack().unwrap();
+        let decoded = CardinalityProfile::from_msgpack(&bytes).unwrap();
+        let places = decoded.descriptors.capacity() * size_of::<CardinalityDescriptor>();
+        let names: usize = decoded
+            .descriptors
+            .iter()
+            .map(|d| d.edge_type.capacity())
+            .sum();
+        let bound = CardinalityProfile::decode_bound(&bytes).unwrap();
+        assert!(
+            places + names <= bound,
+            "{} bytes over a bound of {bound}",
+            places + names
+        );
+    }
+    // More constraints told of than there are bytes: no room is told for them.
+    for malformed in [&b""[..], b"\x92", b"\x92\xc3", b"\x92\xc3\xdc\xff\xff\x00"] {
+        assert!(CardinalityProfile::decode_bound(malformed).is_err());
+    }
 }
 
 /// The profile survives its encoding.

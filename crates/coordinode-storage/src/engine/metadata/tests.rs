@@ -177,6 +177,9 @@ fn registration_assigns_increasing_ids_in_batch_order() {
     assert_eq!(dictionary.lookup("a"), Some(2));
     assert_eq!(dictionary.lookup("c"), Some(3));
     assert_eq!(dictionary.len(), 3);
+    // One name read alone says the same.
+    assert_eq!(field_id(&engine, "c").unwrap(), Some(3));
+    assert_eq!(field_id(&engine, "unbound").unwrap(), None);
     assert_eq!(field_frontier(&engine).unwrap(), 3);
 }
 
@@ -789,16 +792,77 @@ fn concurrent_type_registrations_converge_on_the_name() {
     apply(&engine, late, register_types(&["KNOWS", "LIKES", "KNOWS"]));
     apply(&engine, early, register_types(&["LIKES", "OWNS"]));
     assert_eq!(
-        edge_type_names(&engine).unwrap(),
+        edge_type_names(&engine, None).unwrap(),
         ["KNOWS", "LIKES", "OWNS"]
     );
     assert!(edge_type_known(&engine, "OWNS").unwrap());
     assert!(!edge_type_known(&engine, "OWN").unwrap());
     assert!(label_binding(&engine, "KNOWS").is_none());
+    let definition = crate::engine::cardinality::read_edge_type(
+        &engine,
+        None,
+        "KNOWS",
+        crate::engine::cardinality::decode_edge_type,
+    );
+    assert!(definition.unwrap().is_none());
+}
+
+/// The names of the types are paid for before they are copied, once for all
+/// the revisions of a definition, and stay paid for as the list holds them;
+/// without the room the reading ends with nothing kept, and a cancelled one
+/// ends among the revisions of one type.
+#[test]
+fn type_names_are_paid_for_once_whatever_their_revisions() {
+    use coordinode_core::budget::{BudgetStop, CHECK_EVERY, QueryBudget};
+    use coordinode_core::schema::definition::encode_edge_type_schema_key;
+
+    let dir = TempDir::new().unwrap();
+    let (engine, oracle) = open(&dir);
+    let long = "L".repeat(10_000);
+    apply(
+        &engine,
+        oracle.next().as_raw(),
+        register_types(&["OWNS", &long]),
+    );
+    for revision in 1..=CHECK_EVERY {
+        let key = encode_edge_type_schema_key("KNOWS", revision);
+        engine.put(Partition::Schema, &key, b"a revision").unwrap();
+    }
+    let read = |budget: &QueryBudget| {
+        let mut paid = budget.empty_charge();
+        let names = edge_type_names(&engine, Some(&mut paid));
+        names.map(|names| (names, paid.bytes()))
+    };
+
+    let enough = QueryBudget::new(u64::MAX);
+    let (names, paid) = read(&enough).unwrap();
+    assert_eq!(names, ["KNOWS", &long, "OWNS"]);
+    let held = names.iter().map(|n| size_of::<String>() + n.len());
+    assert_eq!(paid, held.sum::<usize>() as u64);
+    let peak = enough.memory_peak();
     assert!(
-        crate::engine::cardinality::load_edge_type(&engine, "KNOWS")
-            .unwrap()
-            .is_none()
+        peak < 2 * long.len() as u64,
+        "{peak} bytes: each name is there once"
+    );
+    assert_eq!(read(&QueryBudget::new(peak)).unwrap().0, names);
+
+    let short = QueryBudget::new(long.len() as u64);
+    let refused = read(&short);
+    assert!(
+        matches!(
+            refused,
+            Err(StorageError::Budget(BudgetStop::Memory { .. }))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(short.memory_used(), 0, "given back");
+
+    let cancelled = QueryBudget::new(u64::MAX);
+    cancelled.cancel();
+    let stopped = read(&cancelled);
+    assert!(
+        matches!(stopped, Err(StorageError::Budget(BudgetStop::Cancelled))),
+        "{stopped:?}"
     );
 }
 
@@ -845,5 +909,5 @@ fn a_type_is_known_to_its_namespace() {
     apply(&engine, oracle.next().as_raw(), register_types(&["KNOWS"]));
     assert!(edge_type_known(&engine, "KNOWS").unwrap());
     assert!(!edge_type_known(&other, "KNOWS").unwrap());
-    assert!(edge_type_names(&other).unwrap().is_empty());
+    assert!(edge_type_names(&other, None).unwrap().is_empty());
 }

@@ -392,6 +392,15 @@ pub(crate) fn db_error_to_status(err: DatabaseError) -> Status {
                 EvalError::Budget(stop) => {
                     return db_error_to_status(DatabaseError::Budget(*stop));
                 }
+                // An accounting fault of the engine, not of the argument.
+                EvalError::ChargeTransfer(refused) => {
+                    return db_error_to_status(DatabaseError::Other(refused.to_string()));
+                }
+                // An expression the engine cannot run, as any other it does
+                // not support.
+                EvalError::PatternNotBuilt(_) => {
+                    return db_error_to_status(DatabaseError::Unsupported(eval.to_string()));
+                }
                 EvalError::NotANode(_) | EvalError::PercentileNotNumeric(_) => {
                     (Reason::QuerySemantics, Vec::new())
                 }

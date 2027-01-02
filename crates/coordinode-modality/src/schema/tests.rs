@@ -184,9 +184,11 @@ fn a_definition_read_for_update_is_the_last_one_beside_a_commit_in_flight() {
     let change = |to: u64| {
         let mut txn = identity_txn(&engine, &oracle);
         let read = store
-            .load_label_for_update_txn(&mut txn, "User")
+            .load_label_for_update_txn(&mut txn, "User", None)
             .expect("read")
             .map(|s| s.schema_revision);
+        let asked = store.label_revision_for_update_txn(&mut txn, "User");
+        assert_eq!(asked.expect("read"), read, "asked alone, the same one");
         store
             .save_label_txn(&mut txn, &revision(to))
             .expect("stage");
@@ -239,7 +241,7 @@ fn a_definition_read_for_update_is_the_last_one_beside_a_commit_in_flight() {
         .expect("the binding ahead of its body");
     let read = || {
         let mut txn = identity_txn(&engine, &oracle);
-        store.load_label_for_update_txn(&mut txn, "User")
+        store.load_label_for_update_txn(&mut txn, "User", None)
     };
     let applying = read();
     assert!(
@@ -398,7 +400,7 @@ fn a_registered_edge_type_is_known_and_has_no_definition() {
     );
     assert!(store.load_edge_type("KNOWS").expect("ok").is_none());
     assert!(store.list_edge_types().expect("list").is_empty());
-    assert_eq!(store.list_edge_type_names().expect("names"), ["KNOWS"]);
+    assert_eq!(store.list_edge_type_names(None).expect("names"), ["KNOWS"]);
     // The same spelling as a label is another name.
     assert!(store.label_id("KNOWS").expect("ok").is_none());
 }
@@ -439,6 +441,50 @@ fn list_labels_empty_when_no_schemas_declared() {
     let store = LocalSchemaStore::new(engine);
     let listed = store.list_labels().expect("list");
     assert!(listed.is_empty());
+}
+
+/// One label answers for the catalog, by its current revision and its name; a
+/// name used without a declaration is no answer. However long the
+/// definitions, looking at them takes no memory of the budget, and a stop of
+/// it ends the look as that stop.
+#[test]
+fn any_label_reads_how_rows_are_kept_and_nothing_else() {
+    use coordinode_core::budget::{BudgetStop, CancelFlag, QueryBudget};
+    let fx = open_engine();
+    let store = LocalSchemaStore::new(&fx.engine);
+    let none = QueryBudget::new(0);
+    assert!(!store.any_label(&none, |_, _| true).expect("no label"));
+
+    let mut events = sample_label();
+    events.name = "Events".into();
+    events.schema_revision = 1;
+    events.set_temporal(true);
+    store.save_label(&events).expect("temporal at first");
+    let temporal = |_: &str, rows: RowFacts| rows.temporal;
+    assert!(store.any_label(&none, temporal).expect("temporal"));
+    events.schema_revision = 2;
+    events.set_temporal(false);
+    store.save_label(&events).expect("no longer");
+    assert!(!store.any_label(&none, temporal).expect("not temporal"));
+
+    let mut trades = sample_label();
+    trades.name = "Trades".into();
+    trades.schema_revision = 1;
+    trades.storage_layout = coordinode_core::schema::definition::StorageLayout::Columnar;
+    store.save_label(&trades).expect("columnar");
+    let columnar = |label| move |name: &str, rows: RowFacts| rows.columnar && name == label;
+    assert!(store.any_label(&none, columnar("Trades")).expect("Trades"));
+    assert!(!store.any_label(&none, columnar("Events")).expect("Events"));
+    assert_eq!(none.memory_peak(), 0);
+
+    let flag = CancelFlag::default();
+    let stopped = QueryBudget::new(0).with_cancel(flag.clone());
+    flag.cancel();
+    let outcome = store.any_label(&stopped, temporal);
+    assert!(
+        matches!(outcome, Err(StoreError::Budget(BudgetStop::Cancelled))),
+        "{outcome:?}"
+    );
 }
 
 #[test]
@@ -520,7 +566,7 @@ fn list_edge_type_names_covers_used_and_defined_types_once() {
     }
 
     assert_eq!(
-        store.list_edge_type_names().expect("names"),
+        store.list_edge_type_names(None).expect("names"),
         ["ALSO", "KNOWS", "USED"]
     );
 }
@@ -669,7 +715,7 @@ fn a_definition_made_beside_another_conflicts_with_it() {
     ] {
         assert_eq!(
             store
-                .load_edge_type_for_update_txn(txn, "FOLLOWS")
+                .load_edge_type_for_update_txn(txn, "FOLLOWS", None)
                 .expect("read"),
             None
         );
@@ -687,7 +733,7 @@ fn a_definition_made_beside_another_conflicts_with_it() {
     // Seen, the definition is what the change contradicts.
     let mut again = identity_txn(engine, &oracle);
     store
-        .load_edge_type_for_update_txn(&mut again, "FOLLOWS")
+        .load_edge_type_for_update_txn(&mut again, "FOLLOWS", None)
         .expect("read")
         .expect("defined");
     let mut plain = EdgeTypeSchema::new("FOLLOWS");
@@ -703,6 +749,61 @@ fn a_definition_made_beside_another_conflicts_with_it() {
     );
 }
 
+/// A definition read by a borrower of the transaction comes with what a commit
+/// depends on by it: the revision read, `0` for none, and nothing for one the
+/// transaction staged itself. The transaction depends on it once that is
+/// stated, not before. Bug prevented: a read that leaves the dependence out of
+/// both its answer and the transaction.
+#[test]
+fn a_definition_read_beside_the_transaction_tells_its_dependence() {
+    use coordinode_storage::engine::transaction::CommitError;
+    let fx = open_engine();
+    let engine = &fx.engine;
+    let oracle = coordinode_core::txn::timestamp::TimestampOracle::new();
+    let store = LocalSchemaStore::new(engine);
+    let goal = |revision: u64| {
+        let mut schema = LabelSchema::new_node_id("Goal");
+        schema.schema_revision = revision;
+        schema
+    };
+    let publish = |schema: &LabelSchema| {
+        let mut txn = identity_txn(engine, &oracle);
+        store.save_label_txn(&mut txn, schema).expect("stage");
+        commit_identity(&mut txn).expect("publish");
+    };
+    publish(&goal(1));
+
+    let mut told = identity_txn(engine, &oracle);
+    let mut untold = identity_txn(engine, &oracle);
+    let depends = |revision| LabelDependence {
+        revision,
+        candidate: None,
+    };
+    let absent = store.read_label_txn(&told, "Nowhere", None).expect("read");
+    assert_eq!(absent, (None, depends(Some(0))));
+    let (read, dependence) = store.read_label_txn(&told, "Goal", None).expect("read");
+    assert_eq!(read, Some(goal(1)));
+    assert_eq!(dependence, depends(Some(1)));
+
+    dependence.note(&mut told, "Goal");
+    publish(&goal(2));
+    for txn in [&mut told, &mut untold] {
+        store.bind_label_txn(txn, "Other").expect("a write");
+    }
+    let refused = commit_identity(&mut told);
+    assert!(
+        matches!(&refused, Err(CommitError::InvariantRefused { reason })
+            if reason.contains("SchemaRead") && reason.contains("Goal")),
+        "{refused:?}"
+    );
+    commit_identity(&mut untold).expect("it read nothing that changed");
+
+    let mut own = identity_txn(engine, &oracle);
+    store.save_label_txn(&mut own, &goal(3)).expect("stage");
+    let staged = store.read_label_txn(&own, "Goal", None).expect("read");
+    assert_eq!(staged, (Some(goal(3)), depends(None)));
+}
+
 /// A label's first use allocates its identity, and every later use, read or
 /// write, finds the same one; a name never used has none, and a read never
 /// allocates one.
@@ -713,8 +814,8 @@ fn a_label_is_bound_once_and_found_after() {
     let oracle = coordinode_core::txn::timestamp::TimestampOracle::new();
     let store = LocalSchemaStore::new(engine);
 
-    let mut read = identity_txn(engine, &oracle);
-    assert_eq!(store.label_id_txn(&mut read, "Goal").expect("read"), None);
+    let read = identity_txn(engine, &oracle);
+    assert_eq!(store.label_id_txn(&read, "Goal").expect("read"), None);
     assert!(
         read.buffered(
             Partition::Schema,
@@ -983,7 +1084,7 @@ fn the_types_implying_a_label_are_held_to_the_commit_that_read_them() {
     let mut expected = vec![id("Thing"), id("Task"), id("Chore")];
     expected.push(
         store
-            .label_id_txn(&mut txn, "Errand")
+            .label_id_txn(&txn, "Errand")
             .expect("read")
             .expect("bound by the staged definition"),
     );
@@ -1322,6 +1423,35 @@ fn the_types_reaching_a_label_are_those_of_the_view() {
         store.implying_types_at(engine.snapshot(), &[id("Top")]),
         Err(StoreError::Decode { .. })
     ));
+}
+
+/// The names a dumped definition implies are bound to the dump's identities
+/// whether it is in force with them or a candidate names them, one that both
+/// name included; a name the dump does not bind stays unbound.
+#[test]
+fn the_names_of_a_dumped_candidate_are_bound_as_the_dump_has_them() {
+    let fx = open_engine();
+    let oracle = coordinode_core::txn::timestamp::TimestampOracle::new();
+    let store = LocalSchemaStore::new(&fx.engine);
+    let dumped = |name: &str| match name {
+        "Both" => LabelId::new(90),
+        "Next" => LabelId::new(91),
+        _ => None,
+    };
+    let mut schema = implying("Task", &["Both"], 1);
+    schema.set_candidate(coordinode_core::schema::definition::LabelCandidate {
+        properties: schema.properties.clone(),
+        mode: schema.mode,
+        implies: Some(["Both", "Next", "Unknown"].map(String::from).to_vec()),
+        operation: coordinode_core::index::identity::GenerationId::from_raw(1),
+    });
+
+    let mut txn = identity_txn(&fx.engine, &oracle);
+    bind_implied_as_dumped(&store, &mut txn, Some(&schema), &dumped).expect("stage");
+    commit_identity(&mut txn).expect("commit");
+    for name in ["Both", "Next", "Unknown"] {
+        assert_eq!(store.label_id(name).expect("read"), dumped(name), "{name}");
+    }
 }
 
 /// A definition of a dump goes in with what it implies: a name nothing binds

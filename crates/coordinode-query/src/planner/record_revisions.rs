@@ -145,6 +145,7 @@ impl Demand {
                 expr,
                 variable,
                 asked_revisions,
+                ..
             } => {
                 let mut above = self.asked.clone();
                 above.remove(variable);
@@ -263,6 +264,7 @@ impl Demand {
                 list,
                 filter,
                 map,
+                ..
             } => {
                 self.expr(list);
                 self.locals.push(var.clone());
@@ -286,6 +288,7 @@ impl Demand {
                 var,
                 list,
                 step,
+                ..
             } => {
                 self.expr(init);
                 self.expr(list);
@@ -296,11 +299,13 @@ impl Demand {
                 subplan,
                 projection: of_each,
                 asked_revisions,
+                ..
             }
             | Expr::PatternComprehension {
                 subplan,
                 map: of_each,
                 asked_revisions,
+                ..
             } => {
                 let above = self.within(Names::default(), |demand| demand.expr(of_each));
                 *asked_revisions = self.subquery(subplan, above);

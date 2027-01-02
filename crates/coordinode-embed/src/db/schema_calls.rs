@@ -96,6 +96,8 @@ where
         package: SchemaPackage,
         options: &PublishOptions,
     ) -> Result<SchemaPublication, DatabaseError> {
+        // Checking the package and digesting it takes time of its own.
+        self.check()?;
         self.publish(&Declarations::of_package(package, options)?, None)
             .map(|published| published.report)
     }
@@ -206,8 +208,9 @@ where
         let builds = (self.lend)(LentFor::Answer)?.index_builds.clone();
         let mut out = Vec::with_capacity(operations.len());
         let mut any_published = false;
+        let switch = self.switch();
         for &operation in operations {
-            let readiness = match builds.wait_until(operation, Some(end), self.cancelled())? {
+            let readiness = match builds.wait_until(operation, Some(end), Some(&switch))? {
                 Some(IndexBuildOutcome::Published { .. }) => {
                     any_published = true;
                     Readiness::Ready
@@ -341,7 +344,7 @@ where
         // Facts that could refuse a stored node are put in force by their
         // proof; the call waits for it as a statement waits for a build.
         if let Some(operation) = report.objects.first().and_then(|o| o.operation) {
-            let outcome = builds.wait_until(operation, Some(until), self.cancelled())?;
+            let outcome = builds.wait_until(operation, Some(until), Some(&self.switch()))?;
             let concluded =
                 (self.lend)(LentFor::Answer)?.concluded_definition(&name, operation, outcome)?;
             if let Some((in_force, holding)) = concluded {
@@ -374,6 +377,12 @@ where
     /// The call's own end, as a wait takes it; no memory limit of its own.
     fn budget(&self) -> std::sync::Arc<coordinode_core::budget::QueryBudget> {
         super::statement_budget(u64::MAX, self.deadline, self.cancel.clone())
+    }
+
+    /// The call's cancellation alone, for a wait given its deadline as its
+    /// own end: reaching that one is an answer without an outcome.
+    fn switch(&self) -> std::sync::Arc<coordinode_core::budget::QueryBudget> {
+        super::statement_budget(u64::MAX, None, self.cancel.clone())
     }
 
     /// Resolves once the call is cancelled, when it can be.

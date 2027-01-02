@@ -22,6 +22,34 @@ fn create_and_search() {
     assert!(results[0].score > 0.0);
 }
 
+/// An index without the columns a search reads is refused when it is opened,
+/// whichever it lacks. Bug prevented: without node ids in a column a search
+/// read every match whole for its id.
+#[test]
+fn an_index_without_its_columns_is_refused() {
+    let whole = Layout::new(None).schema;
+    for lacking in [NODE_ID_FIELD, STORED_BYTES_FIELD] {
+        for named in [true, false] {
+            let mut schema = Schema::builder();
+            for (_, entry) in whole.fields() {
+                if entry.name() != lacking {
+                    schema.add_field(entry.clone());
+                } else if named {
+                    // The field is there, and no column.
+                    schema.add_u64_field(lacking, NumericOptions::default().set_indexed());
+                }
+            }
+            let dir = tempfile::tempdir().unwrap();
+            Index::create_in_dir(dir.path(), schema.build()).unwrap();
+            let opened = TextIndex::open_or_create(dir.path(), 15_000_000, None).map(|_| ());
+            assert!(
+                matches!(&opened, Err(TextSearchError::IndexCorrupted(why)) if why.contains("columns")),
+                "{lacking}, named {named}: {opened:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn search_multiple_results() {
     let dir = tempfile::tempdir().unwrap();
@@ -484,60 +512,6 @@ fn prefix_successor_bounds_exactly_the_prefixed_strings() {
         assert!(inside < next.as_slice(), "{inside:?} below the bound");
     }
     assert!(b"zetb".as_slice() >= next.as_slice());
-}
-
-// -- extract_prefix_terms unit tests --
-
-#[test]
-fn extract_prefix_simple() {
-    let (prefixes, remainder) = super::extract_prefix_terms("data*");
-    assert_eq!(prefixes, vec!["data"]);
-    assert_eq!(remainder.trim(), "");
-}
-
-#[test]
-fn extract_prefix_mixed() {
-    let (prefixes, remainder) = super::extract_prefix_terms("data* AND engine");
-    assert_eq!(prefixes, vec!["data"]);
-    assert_eq!(remainder.trim(), "AND engine");
-}
-
-#[test]
-fn extract_prefix_multiple() {
-    let (prefixes, remainder) = super::extract_prefix_terms("data* web*");
-    assert_eq!(prefixes, vec!["data", "web"]);
-    assert_eq!(remainder.trim(), "");
-}
-
-#[test]
-fn extract_prefix_inside_quotes_ignored() {
-    let (prefixes, remainder) = super::extract_prefix_terms("\"data*\" regular");
-    assert!(
-        prefixes.is_empty(),
-        "prefix inside quotes should be ignored"
-    );
-    assert!(remainder.contains("\"data*\""));
-    assert!(remainder.contains("regular"));
-}
-
-#[test]
-fn extract_prefix_bare_star_ignored() {
-    let (prefixes, remainder) = super::extract_prefix_terms("* hello");
-    assert!(prefixes.is_empty(), "bare * is not a valid prefix");
-    assert!(remainder.contains("*"));
-}
-
-#[test]
-fn extract_prefix_no_prefix() {
-    let (prefixes, remainder) = super::extract_prefix_terms("hello world");
-    assert!(prefixes.is_empty());
-    assert_eq!(remainder.trim(), "hello world");
-}
-
-#[test]
-fn extract_prefix_case_lowered() {
-    let (prefixes, _) = super::extract_prefix_terms("Data*");
-    assert_eq!(prefixes, vec!["data"], "prefix should be lowercased");
 }
 
 #[test]

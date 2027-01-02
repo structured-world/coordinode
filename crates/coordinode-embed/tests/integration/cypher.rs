@@ -463,6 +463,99 @@ fn maxsim_top_k_picks_best_docs_descending() {
     assert!((s1 - 1.5).abs() < 1e-5);
 }
 
+/// Rows ranked by a distance under an alias keep what they bind, also where the
+/// alias is the name of the node, and equal rows of a DISTINCT are given once
+/// before LIMIT counts them.
+#[test]
+fn a_ranking_by_an_alias_hides_nothing_and_counts_distinct_rows() {
+    let (mut db, _dir) = open_db();
+    for (title, e) in [
+        ("far", "[1.0, 1.0]"),
+        ("near", "[1.0, 0.0]"),
+        ("same", "[1.0, 0.0]"),
+    ] {
+        db.execute_cypher(&format!("CREATE (:T {{title: '{title}', e: {e}}})"))
+            .expect("create");
+    }
+    let key = "vector_distance(n.e, [1.0, 0.0])";
+    let mut rows = |query: &str| db.execute_cypher(query).expect(query);
+    let ids = rows("MATCH (n:T) WHERE n.title <> 'far' RETURN id(n) AS id ORDER BY id");
+    let ids: Vec<_> = ids.iter().map(|row| row["id"].clone()).collect();
+
+    for items in [
+        format!("n AS original, {key} AS n"),
+        format!("{key} AS n, n AS original"),
+    ] {
+        let query = format!("MATCH (n:T) RETURN {items} ORDER BY n LIMIT 2");
+        let found = rows(&query);
+        let mut originals: Vec<_> = found.iter().map(|row| row["original"].clone()).collect();
+        originals.sort_by_key(|id| id.as_int());
+        assert_eq!(originals, ids, "{query}");
+        assert!(
+            found.iter().all(|row| row["n"] == Value::Float(0.0)),
+            "{query}: {found:?}"
+        );
+    }
+    let query = format!("MATCH (n:T) RETURN DISTINCT {key} AS d ORDER BY d LIMIT 2");
+    let distances: Vec<_> = rows(&query).iter().map(|row| row["d"].clone()).collect();
+    assert_eq!(distances, [Value::Float(0.0), Value::Float(1.0)], "{query}");
+}
+
+/// A document without token vectors keeps its place in a MaxSim ordering, as
+/// a NULL key does in a plain sort: before every score descending. A NULL
+/// query makes every key NULL, and the rows keep the input's order. A query
+/// read from the row scores that row.
+#[test]
+fn a_maxsim_ordering_keeps_documents_without_tokens() {
+    let (mut db, _dir) = open_db();
+    let near = vec![vec![1.0, 0.0]];
+    let far = vec![vec![0.1, 0.1]];
+    for (id, tokens, own) in [
+        (1, Some(&far), &near),
+        (2, None, &near),
+        (3, Some(&near), &far),
+    ] {
+        let params = HashMap::from([
+            ("id".to_string(), Value::Int(id)),
+            ("own".to_string(), Value::MultiVector(own.clone())),
+            (
+                "tokens".to_string(),
+                tokens.map_or(Value::Null, |t| Value::MultiVector(t.clone())),
+            ),
+        ]);
+        db.execute_cypher_with_params(
+            "CREATE (:Doc {id: $id, tokens: $tokens, own: $own})",
+            params,
+        )
+        .expect("create doc");
+    }
+    let given = Value::MultiVector(near);
+    for (query, q, limit, want) in [
+        ("$q", &given, 3, vec![2, 3, 1]),
+        ("$q", &given, 2, vec![2, 3]),
+        ("$q", &Value::Null, 2, vec![1, 2]),
+        // Both 0.1 for its own query: a tie, in the input's order.
+        ("d.own", &given, 3, vec![2, 1, 3]),
+    ] {
+        let key = format!("maxsim_score(d.tokens, {query})");
+        for statement in [
+            format!("MATCH (d:Doc) RETURN d.id AS id ORDER BY {key} DESC LIMIT {limit}"),
+            format!("MATCH (d:Doc) RETURN d.id AS id ORDER BY {key} + 0.0 DESC LIMIT {limit}"),
+            format!(
+                "MATCH (d:Doc) WITH d, {key} AS s ORDER BY s DESC LIMIT {limit} RETURN d.id AS id"
+            ),
+        ] {
+            let params = HashMap::from([("q".to_string(), q.clone())]);
+            let rows = db
+                .execute_cypher_with_params(&statement, params)
+                .expect(&statement);
+            let ids: Vec<_> = rows.iter().map(|row| row["id"].as_int()).collect();
+            let want: Vec<_> = want.iter().copied().map(Some).collect();
+            assert_eq!(ids, want, "{statement} {q:?}");
+        }
+    }
+}
+
 #[test]
 fn param_binding_in_set() {
     let (mut db, _dir) = open_db();
@@ -598,4 +691,336 @@ fn nodes_with_equal_properties_stay_separate_groups() {
         assert_eq!(row.get("name"), Some(&Value::String("same".into())));
         assert_eq!(row.get("n"), Some(&Value::Int(1)));
     }
+}
+
+/// A quoted name with a dot reaches the client as it was written, through every
+/// clause that binds or reads it, and what is refused or explained names it so.
+#[test]
+fn a_dotted_name_is_answered_as_written() {
+    use coordinode_core::graph::types::Value;
+    let (mut db, _dir) = open_db();
+    db.execute_cypher("CREATE (:OmRow {asset: 'b', n: 1}), (:OmRow {asset: 'a', n: 2})")
+        .expect("seed");
+    for (query, column, values) in [
+        (
+            "MATCH (r:OmRow) RETURN r.asset AS `r.asset` ORDER BY r.asset",
+            "r.asset",
+            vec!["a", "b"],
+        ),
+        (
+            "MATCH (r:OmRow) RETURN DISTINCT r.asset AS `r.asset` ORDER BY r.asset DESC",
+            "r.asset",
+            vec!["b", "a"],
+        ),
+        (
+            "MATCH (r:OmRow) RETURN r.asset AS `r.n` ORDER BY `r.n`",
+            "r.n",
+            vec!["a", "b"],
+        ),
+        (
+            "MATCH (r:OmRow) RETURN r.asset AS `r.n` ORDER BY r.n",
+            "r.n",
+            vec!["b", "a"],
+        ),
+        (
+            "MATCH (r:OmRow) WITH r.asset AS `q.w` WHERE `q.w` = 'a' RETURN `q.w`",
+            "q.w",
+            vec!["a"],
+        ),
+        ("UNWIND ['u'] AS `q.w` RETURN `q.w`", "q.w", vec!["u"]),
+        (
+            "RETURN 'l' AS `q.w` UNION RETURN 'l' AS `q.w`",
+            "q.w",
+            vec!["l"],
+        ),
+        (
+            "MATCH (`q.w`:OmRow {n: 1}) RETURN `q.w`.asset",
+            "q.w.asset",
+            vec!["b"],
+        ),
+    ] {
+        let rows = db.execute_cypher(query).expect(query);
+        let shown: Vec<_> = rows.iter().map(|row| row.get(column).cloned()).collect();
+        let expected: Vec<_> = values
+            .iter()
+            .map(|v| Some(Value::String((*v).into())))
+            .collect();
+        assert_eq!(shown, expected, "{query}");
+        assert!(rows.iter().all(|row| row.len() == 1), "{query}: {rows:?}");
+    }
+
+    // A grouping key ordered by the property it is named after.
+    let rows = db
+        .execute_cypher(
+            "MATCH (r:OmRow) RETURN r.asset AS `r.asset`, count(*) AS c ORDER BY r.asset",
+        )
+        .expect("grouped");
+    let assets: Vec<_> = rows.iter().map(|row| row["r.asset"].clone()).collect();
+    assert_eq!(assets, ["a", "b"].map(|v| Value::String(v.into())));
+
+    let refused = db
+        .execute_cypher("RETURN `q.w`")
+        .expect_err("nothing binds the name");
+    assert!(refused.to_string().contains("`q.w`"), "{refused}");
+    let explained = db
+        .explain_cypher("MATCH (`q.w`:OmRow) RETURN `q.w`")
+        .expect("explain");
+    assert!(explained.contains("q.w"), "{explained}");
+    assert!(!explained.contains("@q"), "{explained}");
+}
+
+/// The branches of a UNION answer under the names they return, however each
+/// comes by its name: a property and a quoted alias spelled like it are one
+/// column, in either order, before the rows are combined.
+#[test]
+fn a_union_combines_a_property_with_an_alias_spelled_like_it() {
+    use coordinode_core::graph::types::Value;
+    let (mut db, _dir) = open_db();
+    db.execute_cypher("CREATE (:OmRow {asset: 'b', n: 1}), (:OmRow {asset: 'a', n: 2})")
+        .expect("seed");
+    let property = "MATCH (r:OmRow {n: 1}) RETURN r.asset";
+    let alias = "RETURN 'b' AS `r.asset`";
+    for (one, other) in [(property, alias), (alias, property)] {
+        for (all, count) in [("", 1), (" ALL", 2)] {
+            let query = format!("{one} UNION{all} {other}");
+            let rows = db.execute_cypher(&query).expect(&query);
+            assert_eq!(rows.len(), count, "{query}: {rows:?}");
+            for row in &rows {
+                assert_eq!(row.len(), 1, "{query}: {row:?}");
+                assert_eq!(
+                    row.get("r.asset"),
+                    Some(&Value::String("b".into())),
+                    "{query}: {row:?}"
+                );
+            }
+        }
+    }
+    // Names that differ are still refused, each as it is written.
+    let refused = db
+        .execute_cypher("RETURN 1 AS `q.w` UNION RETURN 1 AS `q.v`")
+        .expect_err("two names")
+        .to_string();
+    assert!(
+        refused.contains("q.w") && refused.contains("q.v"),
+        "{refused}"
+    );
+    assert!(!refused.contains('@'), "{refused}");
+}
+
+/// An unquoted `r.n` orders by the property and a quoted one by the alias,
+/// where both are at hand and where only the alias is.
+#[test]
+fn an_order_tells_a_property_from_an_alias_spelled_like_it() {
+    use coordinode_core::graph::types::Value;
+    let (mut db, _dir) = open_db();
+    db.execute_cypher("CREATE (:OmRow {asset: 'b', n: 1}), (:OmRow {asset: 'a', n: 2})")
+        .expect("seed");
+    for (returned, key, expected) in [
+        ("DISTINCT r.asset AS `r.n`", "`r.n`", ["a", "b"]),
+        ("r, r.asset AS `r.n`", "r.n", ["b", "a"]),
+        ("r, r.asset AS `r.n`", "`r.n`", ["a", "b"]),
+        ("r.asset AS `r.n`, r", "r.n", ["b", "a"]),
+        ("DISTINCT r, r.asset AS `r.n`", "r.n", ["b", "a"]),
+        ("DISTINCT r, r.asset AS `r.n`", "`r.n`", ["a", "b"]),
+        ("r, max(r.asset) AS `r.n`", "r.n", ["b", "a"]),
+        ("r, max(r.asset) AS `r.n`", "`r.n`", ["a", "b"]),
+        ("r, max(r.asset) AS `r.n`", "r.n DESC, `r.n`", ["a", "b"]),
+    ] {
+        let query = format!("MATCH (r:OmRow) RETURN {returned} ORDER BY {key}");
+        let rows = db.execute_cypher(&query).expect(&query);
+        let shown: Vec<_> = rows.iter().map(|row| row.get("r.n").cloned()).collect();
+        assert_eq!(
+            shown,
+            expected.map(|v| Some(Value::String(v.into()))),
+            "{query}"
+        );
+    }
+
+    let refused = db
+        .execute_cypher("MATCH (r:OmRow) RETURN DISTINCT r.asset AS `r.n` ORDER BY r.n")
+        .expect_err("the property is not returned")
+        .to_string();
+    assert!(
+        refused.contains("DISTINCT") && refused.contains("`r`"),
+        "{refused}"
+    );
+}
+
+/// A value made once a row is what the rows are put in order by and what they
+/// show, beside a property its column is spelled like.
+#[test]
+fn a_random_column_is_the_one_its_rows_are_ordered_by() {
+    use coordinode_core::graph::types::Value;
+    let (mut db, _dir) = open_db();
+    db.execute_cypher("UNWIND range(1, 32) AS i CREATE (:OmRow {n: i % 2, k: i})")
+        .expect("seed");
+    let mut shown = |returned: &str, key: &str| -> Vec<(i64, f64)> {
+        let query = format!("MATCH (r:OmRow) RETURN {returned}, rand() AS `r.n` ORDER BY {key}");
+        let rows = db.execute_cypher(&query).expect(&query);
+        assert_eq!(rows.len(), 32, "{query}");
+        rows.iter()
+            .map(|row| match (row.get("r.k"), row.get("r.n")) {
+                (Some(Value::Int(k)), Some(Value::Float(made))) => (*k, *made),
+                other => unreachable!("{query}: {other:?}"),
+            })
+            .collect()
+    };
+    for returned in ["r, r.k", "DISTINCT r, r.k"] {
+        let rows = shown(returned, "`r.n`, id(r)");
+        assert!(rows.is_sorted_by(|a, b| a.1 <= b.1), "{returned}: {rows:?}");
+        // The property first, then the value made within each of its two.
+        let rows = shown(returned, "r.n, `r.n`");
+        for (half, n) in rows.chunks(16).zip([0, 1]) {
+            assert!(half.iter().all(|(k, _)| k % 2 == n), "{returned}: {rows:?}");
+            assert!(half.is_sorted_by(|a, b| a.1 <= b.1), "{returned}: {rows:?}");
+        }
+    }
+}
+
+/// A key reads the column it names inside a list expression too, whatever the
+/// variable of that is called: the same under either spelling of the alias.
+#[test]
+fn an_order_reads_the_named_column_past_a_local_variable() {
+    use coordinode_core::graph::types::Value;
+    let (mut db, _dir) = open_db();
+    // Each first key puts 1 before 2, and is the same for both when the local
+    // `x` is taken for the projected one: the second then puts 2 first. That
+    // one reads the column, or the variable the projection drops.
+    let keys = [
+        "size([x IN [1] WHERE x = $ | x]) DESC",
+        "[x IN [1] | $][0]",
+        "any(x IN [1] WHERE x = $) DESC",
+        "reduce(x = 0, y IN [1] | x + $)",
+        "reduce(y = 0, x IN [1] | y + $)",
+        "[y IN [1] | [x IN [1] | $]][0][0]",
+        // One local variable inside another, and what is outside of both.
+        "[x IN [1] | [x IN [x] | x + $][0]][0]",
+        "[x IN [$] | x][0]",
+        "reduce(x = $, y IN [1] | x)",
+    ];
+    for (alias, last) in [
+        ("y1", "y1"),
+        ("y1", "x"),
+        ("`a.b`", "`a.b`"),
+        ("`a.b`", "x"),
+    ] {
+        for key in keys {
+            let key = key.replace('$', alias);
+            let query =
+                format!("UNWIND [2, 1] AS x RETURN x AS {alias} ORDER BY {key}, {last} DESC");
+            let rows = db.execute_cypher(&query).expect(&query);
+            let column = alias.trim_matches('`');
+            let given: Vec<_> = rows.iter().map(|row| row.get(column).cloned()).collect();
+            assert_eq!(given, [1, 2].map(|n| Some(Value::Int(n))), "{query}");
+        }
+    }
+    // The property inside the list, not the local variable spelled like it.
+    db.execute_cypher("UNWIND [2, 1] AS n CREATE (:OmRow {n: n})")
+        .expect("seed");
+    for (returned, key) in [
+        ("r, r.n AS `r.n`", "[`r.n` IN [5] | r.n][0]"),
+        ("DISTINCT r.n AS `r.n`", "[`r.n` IN [5] | r.n][0]"),
+        // The local variable is another column's name, and nobody's.
+        ("DISTINCT r.n AS `r.n`, 5 AS k", "[k IN [1] | r.n][0]"),
+        ("DISTINCT r.n AS `r.n`, 5 AS k", "[z IN [1] | r.n][0]"),
+    ] {
+        let query = format!("MATCH (r:OmRow) RETURN {returned} ORDER BY {key}, `r.n` DESC");
+        let rows = db.execute_cypher(&query).expect(&query);
+        let given: Vec<_> = rows.iter().map(|row| row.get("r.n").cloned()).collect();
+        assert_eq!(given, [1, 2].map(|n| Some(Value::Int(n))), "{query}");
+    }
+}
+
+/// A row answered without a RETURN has the columns its branch bound, however
+/// their variables are spelled: none is added as NULL for one it did not.
+#[test]
+fn a_statement_answers_with_the_same_columns_under_dotted_names() {
+    use std::collections::BTreeSet;
+    // The columns of each answer. A name after `$` is written with a dot or
+    // with an underscore for it, and read back as the latter.
+    let answered = |statements: &[&str], dotted: bool| -> Vec<Vec<BTreeSet<String>>> {
+        let (mut db, _dir) = open_db();
+        let mut spelled = |statement: &&str| {
+            let query = ["a", "b", "r", "c"]
+                .iter()
+                .fold((*statement).to_owned(), |text, name| {
+                    let written = match dotted {
+                        true => format!("`v.{name}`"),
+                        false => format!("v_{name}"),
+                    };
+                    text.replace(&format!("${name}"), &written)
+                });
+            let rows = db.execute_cypher(&query).expect(&query);
+            rows.iter()
+                .map(|row| {
+                    row.keys()
+                        .map(|column| column.replace("v.", "v_"))
+                        .collect()
+                })
+                .collect()
+        };
+        statements.iter().map(&mut spelled).collect()
+    };
+    let upsert = "UPSERT MATCH ($a:OmUser {id: 1})-[$r:OmFollows]->($b:OmUser {id: 2}) \
+                  ON CREATE CREATE ($a:OmUser {id: 1})-[:OmFollows]->($b:OmUser {id: 2}), \
+                  ($c:OmMade {id: 3})";
+    let statements = [
+        // Created, then matched.
+        upsert,
+        upsert,
+        "CREATE ($a:OmUser {id: 4}), (:OmMade {id: 5})",
+        "MATCH ($a:OmUser {id: 1})-[$r:OmFollows]->(:OmUser) SET $a.seen = true",
+        "MATCH ($a:OmUser {id: 1}) OPTIONAL MATCH ($a)-[:OmNone]->($b) RETURN *",
+        "MATCH ($a:OmUser) WHERE $a.id = 1",
+        "MATCH ($a:OmUser) RETURN DISTINCT * ORDER BY $a.id",
+    ];
+    let plain = answered(&statements, false);
+    assert_eq!(answered(&statements, true), plain);
+    // The two branches do differ, and both answer.
+    let has = |at: usize, column: &str| plain[at].iter().any(|row| row.contains(column));
+    assert!(has(0, "v_c") && !has(0, "v_r"), "{plain:?}");
+    assert!(has(1, "v_r") && !has(1, "v_c"), "{plain:?}");
+}
+
+/// What a statement returns without naming it, and what it has no RETURN for,
+/// is under the names as written too.
+#[test]
+fn a_dotted_variable_is_answered_as_written_without_an_alias() {
+    use coordinode_core::graph::types::Value;
+    let (mut db, _dir) = open_db();
+    let created = db
+        .execute_cypher("CREATE (`q.w`:OmRow {asset: 'a', n: 2})")
+        .expect("create");
+    let shown = |rows: &[coordinode_query::executor::row::Row]| {
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        for column in rows[0].keys() {
+            assert!(!column.contains(['@', '`']), "{rows:?}");
+        }
+        rows[0].clone()
+    };
+    if !created.is_empty() {
+        assert!(shown(&created).contains_key("q.w"), "{created:?}");
+    }
+    let rows = db
+        .execute_cypher("MATCH (`q.w`:OmRow) WITH `q.w`, 5 AS k RETURN *")
+        .expect("all");
+    let row = shown(&rows);
+    assert_eq!(row.get("k"), Some(&Value::Int(5)));
+    assert!(row.contains_key("q.w"), "{row:?}");
+    let rows = db
+        .execute_cypher("UNWIND [1] AS `q.w` RETURN `q.w` + 1")
+        .expect("computed");
+    assert_eq!(shown(&rows).values().next(), Some(&Value::Int(2)));
+    // A name of an earlier part only: the answer has none of it.
+    let rows = db
+        .execute_cypher("UNWIND [1] AS `q.w` WITH `q.w` AS k RETURN k")
+        .expect("renamed");
+    assert_eq!(shown(&rows).get("k"), Some(&Value::Int(1)));
+    let rows = db
+        .execute_cypher(
+            "MATCH (r:OmRow) RETURN r AS `q.w` ORDER BY COUNT { MATCH (`q.w`)-->() }, \
+             [`a.b` IN [`q.w`.n] | `a.b`]",
+        )
+        .expect("ordered by a subquery");
+    assert!(shown(&rows).contains_key("q.w"));
 }

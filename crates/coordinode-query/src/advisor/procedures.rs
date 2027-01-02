@@ -7,17 +7,20 @@
 //! - `db.advisor.dismiss(id)` — suppress a suggestion by fingerprint
 //! - `db.advisor.reset()` — clear all advisor state
 
+use core::fmt::Display;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use coordinode_core::budget::{MemoryCharge, QueryBudget};
 use coordinode_core::graph::types::Value;
 
 use super::nplus1::NPlus1Detector;
-use super::registry::QueryRegistry;
-use super::suggest::{Severity, Suggestion, SuggestionKind};
+use super::registry::{QueryRegistry, QueryStats, Ranking};
+use super::suggest::{Severity, SuggestionKind};
 use crate::executor::runner::{ExecutionContext, ExecutionError};
 use crate::procedure::{
     FieldSignature, Procedure, ProcedureError, ProcedureMode, ProcedureSignature, ValueType,
+    listed_rows_bytes, shown_value, text_value,
 };
 
 /// Manages dismissed suggestion fingerprints.
@@ -54,6 +57,13 @@ impl DismissedSet {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         set.contains(&fingerprint)
+    }
+
+    /// The dismissed fingerprints, for one selection that asks about many.
+    fn current(&self) -> std::sync::MutexGuard<'_, HashSet<u64>> {
+        self.fingerprints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Clear all dismissals.
@@ -182,146 +192,171 @@ impl Procedure for AdvisorProcedure {
         let advisor = ctx.advisor.as_ref().ok_or_else(|| {
             ExecutionError::Unsupported("the query advisor is not available here".into())
         })?;
-        Ok(match self.kind {
-            Kind::Suggestions => suggestions(advisor),
-            Kind::QueryStats => query_stats(advisor),
-            Kind::SlowQueries => slow_queries(advisor, &args),
-            Kind::Dismiss => dismiss(advisor, &args)?,
-            Kind::Reset => reset(advisor),
-        })
+        let budget = &ctx.budget;
+        match self.kind {
+            Kind::Suggestions => suggestions(advisor, budget),
+            Kind::QueryStats => query_stats(advisor, budget),
+            Kind::SlowQueries => slow_queries(advisor, &args, budget),
+            Kind::Dismiss => dismiss(advisor, &args, budget),
+            Kind::Reset => reset(advisor, budget),
+        }
     }
 }
 
-/// `source:line:function (N×)` for each recorded call site.
-fn sources_value(sources: &[super::SourceLocationSnapshot]) -> Value {
-    Value::Array(
-        sources
-            .iter()
-            .map(|s| {
-                Value::String(format!(
-                    "{}:{}:{} ({}×)",
-                    s.file, s.line, s.function, s.call_count
-                ))
-            })
-            .collect(),
-    )
+/// `source:line:function (N×)` for each recorded call site, charged to `paid`
+/// before it is made.
+fn sources_value(
+    sources: &[super::SourceLocationSnapshot],
+    paid: &mut MemoryCharge<'_>,
+) -> Result<Value, ExecutionError> {
+    paid.grow((sources.len() * size_of::<Value>()) as u64)?;
+    let mut shown = Vec::with_capacity(sources.len());
+    for s in sources {
+        shown.push(shown_value(
+            format_args!("{}:{}:{} ({}×)", s.file, s.line, s.function, s.call_count),
+            paid,
+        )?);
+    }
+    Ok(Value::Array(shown))
 }
 
-/// `db.advisor.suggestions()` — top 10 suggestions ranked by impact score.
+/// Suggestions `db.advisor.suggestions()` returns at most.
+const SUGGESTIONS: usize = 10;
+
+/// `db.advisor.suggestions()`: the ten suggestions with the highest impact
+/// (count × p99), dismissed query shapes left out.
 ///
-/// For each tracked fingerprint, runs the detectors to find suggestions,
-/// then ranks by impact (count × p99) and returns the top 10.
-pub(crate) fn suggestions(ctx: &AdvisorContext) -> Vec<ProcedureRow> {
-    let top = ctx.registry.top_by_impact(100);
-    let mut all_suggestions: Vec<(
-        u64,
-        f64,
-        Suggestion,
-        String,
-        Vec<super::SourceLocationSnapshot>,
-    )> = Vec::new();
-
-    // For each fingerprint, generate suggestions from detectors
-    for stats in &top {
-        if ctx.dismissed.is_dismissed(stats.fingerprint) {
-            continue;
-        }
-
-        let impact = stats.count as f64 * stats.p99_time_us as f64;
-
-        // Missing index / general suggestions are plan-based (EXPLAIN SUGGEST).
-        // For db.advisor.suggestions(), we use registry-level heuristics:
-        // High-impact queries with high count + latency.
-        // The actual suggestion detectors require a plan, which we don't have
-        // from the registry alone. So we report the query stats as suggestions
-        // with kind "HighImpact" when they exceed thresholds.
-
-        // Check for N+1 alerts on this fingerprint
-        let nplus1_alerts = ctx.nplus1.active_alerts();
-        for alert in &nplus1_alerts {
-            if alert.fingerprint == stats.fingerprint {
-                all_suggestions.push((
-                    stats.fingerprint,
-                    impact,
-                    alert.suggestion.clone(),
-                    stats.canonical_query.clone(),
-                    stats.sources.clone(),
-                ));
+/// Missing-index suggestions come from a plan, by EXPLAIN SUGGEST; the
+/// registry alone tells the N+1 alerts of a query shape and its impact.
+pub(crate) fn suggestions(
+    ctx: &AdvisorContext,
+    budget: &QueryBudget,
+) -> Result<Vec<ProcedureRow>, ExecutionError> {
+    // Every shape recorded has run, so it has an impact and gives at least
+    // its own suggestion: no shape past the tenth can be among the ten.
+    // Kept with what pays for them, which goes after them.
+    let top = {
+        let dismissed = ctx.dismissed.current();
+        ctx.registry.top(
+            SUGGESTIONS,
+            Ranking::Impact,
+            |fingerprint| !dismissed.contains(&fingerprint),
+            |bytes| budget.reserve(bytes),
+        )?
+    };
+    let mut paid = budget.reserve(listed_rows_bytes(SUGGESTIONS, 0))?;
+    let mut rows = Vec::with_capacity(SUGGESTIONS);
+    // Highest impact first, as the shapes are.
+    for stats in &top.0 {
+        let mut suggest = |severity: Severity, kind: SuggestionKind, why: &dyn Display| {
+            if rows.len() == SUGGESTIONS {
+                return Ok(());
             }
-        }
-
-        // If this is a high-impact query (top by impact), report it
-        if impact > 0.0 {
-            all_suggestions.push((
-                stats.fingerprint,
-                impact,
-                Suggestion::new(
-                    SuggestionKind::CreateIndex,
-                    if stats.p99_time_us > 100_000 {
-                        Severity::Critical
-                    } else if stats.p99_time_us > 10_000 {
-                        Severity::Warning
-                    } else {
-                        Severity::Info
-                    },
-                    format!(
-                        "Query executed {}× with p99 {}μs — run EXPLAIN SUGGEST to see specific recommendations",
-                        stats.count,
-                        stats.p99_time_us,
-                    ),
-                ),
-                stats.canonical_query.clone(),
-                stats.sources.clone(),
-            ));
-        }
+            paid.grow((8 * size_of::<Value>()) as u64)?;
+            rows.push(vec![
+                shown_value(format_args!("{:016x}", stats.fingerprint), &mut paid)?,
+                shown_value(severity, &mut paid)?,
+                shown_value(kind, &mut paid)?,
+                text_value(&stats.canonical_query, &mut paid)?,
+                shown_value(why, &mut paid)?,
+                Value::Null,
+                Value::Float(stats.count as f64 * stats.p99_time_us as f64),
+                sources_value(&stats.sources, &mut paid)?,
+            ]);
+            Ok::<_, ExecutionError>(())
+        };
+        ctx.nplus1
+            .explain_alerts(stats.fingerprint, SUGGESTIONS, |why| {
+                suggest(Severity::Warning, SuggestionKind::BatchRewrite, why)
+            })?;
+        let severity = if stats.p99_time_us > 100_000 {
+            Severity::Critical
+        } else if stats.p99_time_us > 10_000 {
+            Severity::Warning
+        } else {
+            Severity::Info
+        };
+        suggest(
+            severity,
+            SuggestionKind::CreateIndex,
+            &format_args!(
+                "Query executed {}× with p99 {}μs: run EXPLAIN SUGGEST to see specific recommendations",
+                stats.count, stats.p99_time_us,
+            ),
+        )?;
     }
-
-    // Sort by impact descending, take top 10
-    all_suggestions.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    all_suggestions.truncate(10);
-
-    all_suggestions
-        .into_iter()
-        .map(|(fp, impact, suggestion, query, sources)| {
-            vec![
-                Value::String(format!("{fp:016x}")),
-                Value::String(suggestion.severity.to_string()),
-                Value::String(suggestion.kind.to_string()),
-                Value::String(query),
-                Value::String(suggestion.explanation),
-                suggestion.ddl.map(Value::String).unwrap_or(Value::Null),
-                Value::Float(impact),
-                sources_value(&sources),
-            ]
-        })
-        .collect()
+    paid.keep_until_query_ends();
+    Ok(rows)
 }
 
-/// `db.advisor.queryStats()` — top 100 query fingerprints by execution count.
-pub(crate) fn query_stats(ctx: &AdvisorContext) -> Vec<ProcedureRow> {
-    ctx.registry
-        .top_by_count(100)
-        .into_iter()
-        .map(|stats| {
-            let avg_time = stats.total_time_us.checked_div(stats.count).unwrap_or(0);
-            vec![
-                Value::String(format!("{:016x}", stats.fingerprint)),
-                Value::String(stats.canonical_query),
-                Value::Int(stats.count as i64),
-                Value::Int(avg_time as i64),
-                Value::Int(stats.p99_time_us as i64),
-                stats.last_plan.map(Value::String).unwrap_or(Value::Null),
-                // CE is single-shard; EE will populate this from scatter-gather stats.
-                Value::Int(1),
-                sources_value(&stats.sources),
-            ]
-        })
-        .collect()
+/// `db.advisor.queryStats()`: the hundred query shapes executed most.
+pub(crate) fn query_stats(
+    ctx: &AdvisorContext,
+    budget: &QueryBudget,
+) -> Result<Vec<ProcedureRow>, ExecutionError> {
+    let top = ctx
+        .registry
+        .top(100, Ranking::Count, |_| true, |bytes| budget.reserve(bytes))?;
+    stats_rows(top, 8, budget, |stats, texts, paid| {
+        let avg_time = stats.total_time_us.checked_div(stats.count).unwrap_or(0);
+        Ok(vec![
+            shown_value(format_args!("{:016x}", stats.fingerprint), paid)?,
+            texts.query,
+            Value::Int(stats.count as i64),
+            Value::Int(avg_time as i64),
+            Value::Int(stats.p99_time_us as i64),
+            texts.plan,
+            // One shard answered.
+            Value::Int(1),
+            texts.sources,
+        ])
+    })
+}
+
+/// The texts of one query shape as its columns hold them, paid for.
+struct ShapeTexts {
+    query: Value,
+    plan: Value,
+    sources: Value,
+}
+
+/// A row of `width` columns by `row` for each of `top`, whose query and plan
+/// move into it with what pays for them.
+fn stats_rows<'b>(
+    top: (Vec<QueryStats>, MemoryCharge<'b>),
+    width: usize,
+    budget: &'b QueryBudget,
+    row: impl Fn(&QueryStats, ShapeTexts, &mut MemoryCharge<'b>) -> Result<ProcedureRow, ExecutionError>,
+) -> Result<Vec<ProcedureRow>, ExecutionError> {
+    // A refusal here frees the shapes before what pays for them.
+    let mut paid = budget.reserve(listed_rows_bytes(top.0.len(), width))?;
+    let mut rows = Vec::with_capacity(top.0.len());
+    let (top, mut top_paid) = top;
+    for mut stats in top {
+        let mut moved = |text: String| {
+            top_paid.transfer(text.capacity() as u64, &mut paid)?;
+            Ok::<_, ExecutionError>(Value::String(text))
+        };
+        let query = moved(core::mem::take(&mut stats.canonical_query))?;
+        let plan = stats.last_plan.take().map_or(Ok(Value::Null), moved)?;
+        let texts = ShapeTexts {
+            query,
+            plan,
+            sources: sources_value(&stats.sources, &mut paid)?,
+        };
+        rows.push(row(&stats, texts, &mut paid)?);
+    }
+    paid.keep_until_query_ends();
+    Ok(rows)
 }
 
 /// `db.advisor.slowQueries(limit, minTime)`: queries with p99 above the
 /// threshold. A negative limit or threshold counts as zero.
-pub(crate) fn slow_queries(ctx: &AdvisorContext, args: &[Value]) -> Vec<ProcedureRow> {
+pub(crate) fn slow_queries(
+    ctx: &AdvisorContext,
+    args: &[Value],
+    budget: &QueryBudget,
+) -> Result<Vec<ProcedureRow>, ExecutionError> {
     let non_negative = |v: Option<&Value>, default: u64| match v {
         Some(Value::Int(n)) => u64::try_from(*n).unwrap_or(0),
         _ => default,
@@ -329,19 +364,21 @@ pub(crate) fn slow_queries(ctx: &AdvisorContext, args: &[Value]) -> Vec<Procedur
     let limit = usize::try_from(non_negative(args.first(), 20)).unwrap_or(usize::MAX);
     let min_time = non_negative(args.get(1), 100);
 
-    ctx.registry
-        .top_by_latency(limit, min_time)
-        .into_iter()
-        .map(|stats| {
-            vec![
-                Value::String(stats.canonical_query),
-                Value::Int(stats.p99_time_us as i64),
-                Value::Int(stats.count as i64),
-                stats.last_plan.map(Value::String).unwrap_or(Value::Null),
-                sources_value(&stats.sources),
-            ]
-        })
-        .collect()
+    let ranking = Ranking::Latency {
+        min_p99_us: min_time,
+    };
+    let top = ctx
+        .registry
+        .top(limit, ranking, |_| true, |bytes| budget.reserve(bytes))?;
+    stats_rows(top, 5, budget, |stats, texts, _| {
+        Ok(vec![
+            texts.query,
+            Value::Int(stats.p99_time_us as i64),
+            Value::Int(stats.count as i64),
+            texts.plan,
+            texts.sources,
+        ])
+    })
 }
 
 /// `db.advisor.dismiss(id)` — dismiss a suggestion by fingerprint hex ID.
@@ -351,30 +388,41 @@ pub(crate) fn slow_queries(ctx: &AdvisorContext, args: &[Value]) -> Vec<Procedur
 pub(crate) fn dismiss(
     ctx: &AdvisorContext,
     args: &[Value],
-) -> Result<Vec<ProcedureRow>, ProcedureError> {
+    budget: &QueryBudget,
+) -> Result<Vec<ProcedureRow>, ExecutionError> {
     let invalid = |reason: String| ProcedureError::InvalidArgument {
         procedure: "db.advisor.dismiss".into(),
         argument: "id".into(),
         reason,
     };
     let Some(Value::String(id)) = args.first() else {
-        return Err(invalid("a fingerprint id is required, got null".into()));
+        return Err(invalid("a fingerprint id is required, got null".into()).into());
     };
     let fingerprint = u64::from_str_radix(id.trim_start_matches("0x"), 16)
         .map_err(|e| invalid(format!("`{id}` is not a hexadecimal fingerprint: {e}")))?;
 
+    // The answer is made first: refused, it leaves nothing dismissed.
+    let mut paid = budget.reserve(listed_rows_bytes(1, 2))?;
+    let id = text_value(id, &mut paid)?;
+    paid.keep_until_query_ends();
     let was_new = ctx.dismissed.dismiss(fingerprint);
-    Ok(vec![vec![Value::String(id.clone()), Value::Bool(was_new)]])
+    Ok(vec![vec![id, Value::Bool(was_new)]])
 }
 
-/// `db.advisor.reset()` — clear all advisor state.
-///
-/// Resets the fingerprint registry, N+1 detector, and dismissed set.
-pub(crate) fn reset(ctx: &AdvisorContext) -> Vec<ProcedureRow> {
+/// `db.advisor.reset()`: clear the fingerprint registry, the N+1 detector and
+/// the dismissed set.
+pub(crate) fn reset(
+    ctx: &AdvisorContext,
+    budget: &QueryBudget,
+) -> Result<Vec<ProcedureRow>, ExecutionError> {
+    // The answer is made first: refused, it leaves everything recorded.
+    let mut paid = budget.reserve(listed_rows_bytes(1, 1))?;
+    let answer = vec![vec![text_value("OK", &mut paid)?]];
+    paid.keep_until_query_ends();
     ctx.registry.reset();
     ctx.nplus1.reset();
     ctx.dismissed.reset();
-    vec![vec![Value::String("OK".to_string())]]
+    Ok(answer)
 }
 
 #[cfg(test)]

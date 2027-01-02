@@ -22,8 +22,8 @@ use tantivy::directory::{
 };
 use tantivy::tokenizer::{MAX_TOKEN_LEN, PreTokenizedString, Token};
 
-use super::TextSearchError;
 use super::corpus::TermCounts;
+use super::{TextSearchError, stored_words};
 
 /// One query's charge for a set of documents, shared by the files it pays
 /// for and returned with the last of them.
@@ -137,7 +137,9 @@ const BUFFERS: u64 = 256 << 10;
 const ARENAS: u64 = 9;
 /// What a new writer holds: the first pages, the term table, and its buffers.
 const NEW_WRITER: u64 = ARENAS * PAGE + FIRST_SLOTS * SLOT + BUFFERS;
-/// The most the columns take for one document, in blocks that double.
+/// The most the columns take for one document: its node id and what it takes
+/// as stored, each at most 14 bytes with the document's number, in blocks that
+/// double.
 const COLUMNS: u64 = 64;
 /// The most one occurrence of a term adds to the postings besides the term's
 /// text. It writes three numbers of at most 5, 5 and 1 bytes into blocks
@@ -152,10 +154,10 @@ const BLOCK: u64 = (32 << 10) + 4;
 /// The two numbers a document is indexed by, each as a term of its own.
 const NUMBERS: u64 = 2;
 /// The stored documents gathered before they are compressed as one block.
-const STORE_BLOCK: u64 = 16 << 10;
+pub(super) const STORE_BLOCK: u64 = 16 << 10;
 /// The numbers of a document as stored, its lengths, and its place in the
 /// block.
-const STORED_DOCUMENT: u64 = 64;
+pub(super) const STORED_DOCUMENT: u64 = 64;
 /// A token in memory besides its text: its place in a list that doubles and
 /// the least a text is allocated as.
 const TOKEN: u64 = 2 * core::mem::size_of::<Token>() as u64 + 16;
@@ -290,10 +292,10 @@ impl<'m> Building<'m> {
         } else {
             0
         };
-        // The document as stored, its text and its tokens behind their
-        // lengths, joins the block being gathered: that buffer as it is
+        // The document as stored, its text and its words with their places,
+        // joins the block being gathered: that buffer as it is
         // doubled, and the compressed copy of it.
-        let stored = text + token_text + 4 * count + STORED_DOCUMENT;
+        let stored = text + stored_words::encoded_len(tokens) as u64 + STORED_DOCUMENT;
         self.stored += stored;
         let store = 4 * (STORE_BLOCK + stored);
         // The counts beside the table they are moved to, and the list the

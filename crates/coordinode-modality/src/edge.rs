@@ -34,14 +34,15 @@
 
 use core::ops::ControlFlow;
 
-use coordinode_core::budget::{BudgetStop, QueryBudget};
+use coordinode_core::budget::{BudgetStop, MemoryCharge, QueryBudget, push_charged};
+use coordinode_core::graph::codec::UidPack;
 use coordinode_core::graph::edge::{
-    EdgeProperties, MAX_EDGEPROP_KEY_LEN, PostingList, decode_discriminator_value,
-    decode_temporal_edgeprop_key, discriminated_edgeprop_key_len, edgeprop_instance_key_len,
-    encode_adj_key_forward, encode_adj_key_reverse, encode_discriminated_edgeprop_key,
-    encode_edge_props, encode_edgeprop_instance_key, encode_edgeprop_key,
-    encode_temporal_edgeprop_key, temporal_edgeprop_pair_prefix, valid_from_upper_bound_key,
-    write_adj_key_forward, write_adj_key_reverse,
+    AdjDirection, CanonicalEdgeProps, EdgeProperties, MAX_EDGEPROP_KEY_LEN, PostingList,
+    adj_key_len, decode_discriminator_value, decode_edge_props, decode_temporal_edgeprop_key,
+    discriminated_edgeprop_key_len, edge_props_decode_bound, edge_props_held_bytes,
+    edgeprop_instance_key_len, encode_adj_key_forward, encode_adj_key_reverse,
+    encode_discriminated_edgeprop_key, encode_edgeprop_instance_key, encode_edgeprop_key,
+    encode_temporal_edgeprop_key, push_adj_key, temporal_edgeprop_pair_prefix,
 };
 use coordinode_core::graph::node::NodeId;
 use coordinode_core::graph::types::Value;
@@ -54,6 +55,7 @@ use coordinode_storage::engine::transaction::Transaction;
 use coordinode_storage::error::StorageError;
 
 use crate::error::{StoreError, StoreResult};
+use crate::record_key::EdgeKeys;
 
 /// Which edge of one `(type, source, target)` a property read or write
 /// addresses. The type's schema says which form its edges take.
@@ -266,31 +268,33 @@ pub trait EdgeStore {
         discriminator_kind: &PropertyType,
     ) -> StoreResult<Vec<(Value, EdgeProperties)>>;
 
-    /// Hand every discriminated instance of `(edge_type, src, tgt)` this
-    /// transaction sees, its own writes included, to `visit`: the
+    /// Hand every discriminated instance of the `pair`, `(edge_type, src,
+    /// tgt)`, this transaction sees, its own writes included, to `visit`: the
     /// discriminator's value and the encoded property body, ascending by the
     /// order-preserving key encoding, until `visit` breaks. An instance
-    /// without properties has an empty body, never none.
+    /// without properties has an empty body, never none. They are found by
+    /// `keys`, which a reader of many pairs hands over for each.
     ///
     /// `discriminator_kind` is the column's declared [`PropertyType`], read
     /// from the edge type's schema by the caller. Each instance counts one
     /// unit of `budget`'s work and holds its bytes while `visit` sees it.
+    /// The charge `visit` gets with a value pays for what the value allocated:
+    /// a visitor that keeps the value transfers that much to a charge of its
+    /// own, and one that drops it leaves the charge alone.
     ///
     /// # Errors
     ///
     /// A storage failure, the budget's refusal, the first error of `visit`,
     /// or [`StoreError::Decode`] for a stored key that holds no value of the
     /// declared type: an instance is never passed over.
-    #[allow(clippy::too_many_arguments)]
-    fn for_each_discriminated<E>(
+    fn for_each_discriminated<'b, E>(
         &self,
         txn: &Transaction,
-        edge_type: &str,
-        src: NodeId,
-        tgt: NodeId,
+        keys: &mut EdgeKeys<'_>,
+        pair: (&str, NodeId, NodeId),
         discriminator_kind: &PropertyType,
-        budget: &QueryBudget,
-        visit: impl FnMut(Value, &[u8]) -> Result<ControlFlow<()>, E>,
+        budget: &'b QueryBudget,
+        visit: impl FnMut(Value, &mut MemoryCharge<'b>, &[u8]) -> Result<ControlFlow<()>, E>,
     ) -> Result<(), E>
     where
         E: From<StorageError> + From<BudgetStop> + From<StoreError>;
@@ -323,16 +327,18 @@ pub trait EdgeStore {
     // codec. The `EdgeInstance` selects the key. These own both key encoding
     // and the value codec (Layer-4 responsibility).
 
-    /// Raw edge-property read of one instance as this transaction sees it.
-    /// Returns the raw bytes: the query layer decodes them (it owns the
-    /// diagnostic error contract), while the store owns key encoding.
+    /// Raw edge-property read of one instance of the `pair`, `(edge_type, src,
+    /// tgt)`, as this transaction sees it, found by `keys`. Returns the raw
+    /// bytes: the query layer decodes them (it owns the diagnostic error
+    /// contract), while the store owns key encoding. `charge` pays for them
+    /// before they are copied.
     fn get_props_raw_tracked(
         &self,
         txn: &mut Transaction,
-        edge_type: &str,
-        src: NodeId,
-        tgt: NodeId,
+        keys: &mut EdgeKeys<'_>,
+        pair: (&str, NodeId, NodeId),
         instance: &EdgeInstance,
+        charge: &mut MemoryCharge<'_>,
     ) -> StoreResult<Option<Vec<u8>>>;
 
     /// Buffer an edge-property write in executor shape (encodes value + key).
@@ -374,19 +380,17 @@ pub trait EdgeStore {
         new_tgt: NodeId,
     ) -> StoreResult<()>;
 
-    /// Stateless parallel-read of an edge-property body: encode the key and
-    /// read raw bytes from the engine at `snapshot` (or latest when `None`),
-    /// no [`Transaction`]. Returns the key alongside the bytes so a parallel
-    /// worker records it in its own OCC accumulator (mirror of
-    /// [`crate::NodeStore::read_record_at_snapshot`] — snapshot-bound read).
+    /// Stateless parallel read of the properties of the edge `keys` name from
+    /// the engine at `snapshot` (or latest when `None`), no [`Transaction`],
+    /// decoded where their bytes are held; `charge` pays for them first
+    /// (mirror of [`crate::NodeStore::read_record_at_snapshot`]).
     fn edgeprop_at_snapshot(
         &self,
         engine: &StorageEngine,
         snapshot: Option<lsm_tree::SeqNo>,
-        edge_type: &str,
-        src: NodeId,
-        tgt: NodeId,
-    ) -> StoreResult<(Vec<u8>, Option<Vec<u8>>)>;
+        keys: &EdgeKeys<'_>,
+        charge: &mut MemoryCharge<'_>,
+    ) -> StoreResult<Option<EdgePropList>>;
 
     /// Count the live temporal edge-property versions of `(edge_type, src, tgt)`:
     /// snapshot versions minus those tombstoned in this transaction's write
@@ -398,6 +402,7 @@ pub trait EdgeStore {
         edge_type: &str,
         src: NodeId,
         tgt: NodeId,
+        budget: &QueryBudget,
     ) -> StoreResult<usize>;
 
     /// Tombstone every temporal edge-property version of `(edge_type, src, tgt)`
@@ -409,6 +414,7 @@ pub trait EdgeStore {
         edge_type: &str,
         src: NodeId,
         tgt: NodeId,
+        budget: &QueryBudget,
     ) -> StoreResult<()>;
 
     /// Tombstone every instance row of `(edge_type, src, tgt)`, whatever the
@@ -421,6 +427,7 @@ pub trait EdgeStore {
         edge_type: &str,
         src: NodeId,
         tgt: NodeId,
+        budget: &QueryBudget,
     ) -> StoreResult<()>;
 
     /// Move every temporal edge-property version from one endpoint pair to
@@ -431,25 +438,26 @@ pub trait EdgeStore {
         &self,
         txn: &mut Transaction,
         edge_type: &str,
-        old_src: NodeId,
-        old_tgt: NodeId,
-        new_src: NodeId,
-        new_tgt: NodeId,
+        old: (NodeId, NodeId),
+        new: (NodeId, NodeId),
+        budget: &QueryBudget,
     ) -> StoreResult<()>;
 
-    /// OCC-tracked scan of all temporal edge-property versions of
-    /// `(edge_type, src, tgt)`, optionally bounded to `valid_from <= upper_ms`.
+    /// OCC-tracked scan of all temporal edge-property versions of the `pair`,
+    /// `(edge_type, src, tgt)`, found by `keys` and optionally bounded to
+    /// `valid_from <= upper_ms`.
     /// Returns `(valid_from, raw_props_bytes)` pairs in key order — the store
     /// decodes the per-version key (no error contract on key decode) and hands
     /// back the property bytes for the query layer to decode (it owns the
-    /// diagnostic contract). Joins the read-set in MVCC mode.
+    /// diagnostic contract). Joins the read-set in MVCC mode. `charge` pays
+    /// for the list and the bytes of each version before they are made.
     fn scan_versions_raw_tracked(
         &self,
         txn: &mut Transaction,
-        edge_type: &str,
-        src: NodeId,
-        tgt: NodeId,
+        keys: &mut EdgeKeys<'_>,
+        pair: (&str, NodeId, NodeId),
         upper_ms: Option<i64>,
+        charge: &mut MemoryCharge<'_>,
     ) -> StoreResult<Vec<(i64, Vec<u8>)>>;
 
     // ── Query-execution adjacency API (typed, posting-list returning) ──────
@@ -457,38 +465,41 @@ pub trait EdgeStore {
     // commutative merge operands by `(edge_type, node)`; the store owns
     // adj-key encoding. Adjacency stays off the OCC path (commutative merges).
 
-    /// Write the forward-adjacency key for `(edge_type, src)` into a reusable
-    /// buffer (clears it first). The traversal hot path reuses one buffer
-    /// across edge types to avoid a per-step allocation on super-nodes; this
-    /// keeps the key encoding in Layer 4 without giving up that reuse.
-    fn write_fwd_key(&self, buf: &mut Vec<u8>, edge_type: &str, src: NodeId);
-    /// Write the reverse-adjacency key for `(edge_type, tgt)` into a buffer.
-    fn write_rev_key(&self, buf: &mut Vec<u8>, edge_type: &str, tgt: NodeId);
-
-    /// Posting read with read-your-own-writes for a pre-built adjacency key
-    /// (paired with [`Self::write_fwd_key`] / [`Self::write_rev_key`]).
-    /// `None` when the list is empty.
+    /// Posting read with read-your-own-writes for a pre-built adjacency key,
+    /// which a traversal makes with [`AdjacencyKey`](crate::AdjacencyKey) in
+    /// one buffer for all it reads. `None` when the list is empty. `charge` pays for the list before it is
+    /// read, as long as the caller holds it.
+    ///
+    /// # Errors
+    ///
+    /// A list that does not decode, a storage failure, or the budget's
+    /// refusal ([`StoreError::Budget`]).
     fn posting_for_key(
         &self,
         txn: &Transaction,
         adj_key: &[u8],
+        charge: &mut MemoryCharge<'_>,
     ) -> StoreResult<Option<PostingList>>;
 
     /// Forward-adjacency posting read with read-your-own-writes (`src`'s
     /// out-neighbours for `edge_type`). `None` when the list is empty.
+    /// `charge` as for [`Self::posting_for_key`].
     fn posting_fwd(
         &self,
         txn: &Transaction,
         edge_type: &str,
         src: NodeId,
+        charge: &mut MemoryCharge<'_>,
     ) -> StoreResult<Option<PostingList>>;
 
-    /// Reverse-adjacency posting read (`tgt`'s in-neighbours).
+    /// Reverse-adjacency posting read (`tgt`'s in-neighbours). `charge` as
+    /// for [`Self::posting_for_key`].
     fn posting_rev(
         &self,
         txn: &Transaction,
         edge_type: &str,
         tgt: NodeId,
+        charge: &mut MemoryCharge<'_>,
     ) -> StoreResult<Option<PostingList>>;
 
     /// Stateless posting read for a pre-built adjacency key, straight from the
@@ -614,37 +625,49 @@ impl LocalEdgeStore {
     /// Read a posting list at `adj_key` with read-your-own-writes:
     /// buffered point overlay (tombstone/put), else the committed base
     /// posting list (snapshot-aware), then the transaction's pending
-    /// adjacency merge operands.
-    fn read_posting_list(txn: &Transaction, adj_key: &[u8]) -> StoreResult<PostingList> {
-        // Buffered point overlay wins over on-disk state; probe only
-        // when the write buffer holds something (skips a key allocation
-        // on the read-only hot path).
-        let buffered = if txn.write_buffer_is_empty() {
-            None
-        } else {
-            txn.buffered(Partition::Adj, adj_key)
-        };
-        let mut plist = match buffered {
+    /// adjacency merge operands. `charge` pays for the list, and for its
+    /// packed form while that is there.
+    fn read_posting_list(
+        txn: &Transaction,
+        adj_key: &[u8],
+        charge: &mut MemoryCharge<'_>,
+    ) -> StoreResult<PostingList> {
+        // Buffered point overlay wins over on-disk state.
+        let mut plist = match txn.buffered(Partition::Adj, adj_key) {
             Some(None) => PostingList::new(),
-            Some(Some(bytes)) => PostingList::from_bytes(bytes).map_err(Self::decode_err)?,
-            None => match txn.adj_base_get(adj_key)? {
-                Some(b) => PostingList::from_bytes(&b).map_err(Self::decode_err)?,
-                None => PostingList::new(),
-            },
+            Some(Some(bytes)) => Self::decode_posting(bytes, charge)?,
+            None => txn.with_adj_base(adj_key, |bytes| match bytes {
+                Some(bytes) => Self::decode_posting(bytes, charge),
+                None => Ok(PostingList::new()),
+            })??,
         };
         // Own staged operands, replayed in the order they were staged: an add
         // and a remove of one member do not commute, so applying all the adds
         // and then all the removes would answer with a state the commit will
         // not produce.
-        txn.apply_staged_adj(adj_key, &mut plist);
+        txn.apply_staged_adj(adj_key, &mut plist, charge)?;
         Ok(plist)
     }
 
+    /// The posting list stored as `bytes`, paid for by `charge`.
+    fn decode_posting(bytes: &[u8], charge: &mut MemoryCharge<'_>) -> StoreResult<PostingList> {
+        let mut packed = charge.empty_like();
+        packed.grow(UidPack::decode_bound(bytes).map_err(Self::decode_err)?)?;
+        let pack = UidPack::from_slice(bytes).map_err(Self::decode_err)?;
+        packed.grow(pack.block_decode_bytes())?;
+        charge.grow(pack.total_uids() * core::mem::size_of::<u64>() as u64)?;
+        Ok(PostingList::from_pack(&pack))
+    }
+
+    /// The members of a whole list, for a caller outside any statement.
     fn read_posting(txn: &Transaction, adj_key: &[u8]) -> StoreResult<Vec<NodeId>> {
-        Ok(Self::read_posting_list(txn, adj_key)?
-            .iter()
-            .map(NodeId::from_raw)
-            .collect())
+        let unlimited = QueryBudget::new(u64::MAX);
+        Ok(
+            Self::read_posting_list(txn, adj_key, &mut unlimited.empty_charge())?
+                .iter()
+                .map(NodeId::from_raw)
+                .collect(),
+        )
     }
 
     /// The edge-property key of `instance` of `(edge_type, src, tgt)`.
@@ -677,12 +700,21 @@ impl LocalEdgeStore {
         tgt: NodeId,
         discriminator: &Value,
     ) -> StoreResult<Vec<u8>> {
-        let unsupported = || Self::unsupported_discriminator(edge_type, discriminator);
-        let len =
-            discriminated_edgeprop_key_len(edge_type, discriminator).ok_or_else(unsupported)?;
-        Self::check_key_len(edge_type, len)?;
+        Self::discriminated_key_len(edge_type, discriminator)?;
         encode_discriminated_edgeprop_key(edge_type, src, tgt, discriminator)
-            .ok_or_else(unsupported)
+            .ok_or_else(|| Self::unsupported_discriminator(edge_type, discriminator))
+    }
+
+    /// The bytes the key of an instance `discriminator` identifies takes,
+    /// refused as [`Self::discriminated_key`] says.
+    pub(crate) fn discriminated_key_len(
+        edge_type: &str,
+        discriminator: &Value,
+    ) -> StoreResult<usize> {
+        let len = discriminated_edgeprop_key_len(edge_type, discriminator)
+            .ok_or_else(|| Self::unsupported_discriminator(edge_type, discriminator))?;
+        Self::check_key_len(edge_type, len)?;
+        Ok(len)
     }
 
     /// The first key past every instance of the pair whose keys start with
@@ -755,7 +787,115 @@ impl LocalEdgeStore {
             message: format!("decode: {e}"),
         })
     }
+
+    /// Decode the stored edge properties `bytes` once `reserve` has taken the
+    /// bound of what that takes, and return them with what they hold of it:
+    /// the rest is the caller's to let go of, all of it when this fails.
+    ///
+    /// # Errors
+    ///
+    /// `reserve`'s refusal, properties that do not decode, or properties that
+    /// hold more than their bound ([`StoreError::Invariant`]).
+    pub fn decode_props_reserving(
+        bytes: &[u8],
+        reserve: impl FnOnce(u64) -> Result<(), BudgetStop>,
+    ) -> StoreResult<(EdgePropList, u64)> {
+        let undecodable = |e| StoreError::Decode {
+            kind: "edge properties",
+            message: format!("decode: {e}"),
+        };
+        let bound = edge_props_decode_bound(bytes).map_err(undecodable)? as u64;
+        reserve(bound)?;
+        let props = decode_edge_props(bytes).map_err(undecodable)?;
+        let held = edge_props_held_bytes(&props);
+        if held > bound {
+            return Err(StoreError::Invariant(format!(
+                "edge properties hold {held} bytes of a bound of {bound}"
+            )));
+        }
+        Ok((props, held))
+    }
+
+    /// Decode the stored edge properties `bytes` under `charge`, which pays
+    /// for what they hold before they exist.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::decode_props_reserving`], the refusal being the budget's.
+    pub fn decode_props_charged(
+        bytes: &[u8],
+        charge: &mut MemoryCharge<'_>,
+    ) -> StoreResult<EdgePropList> {
+        let before = charge.bytes();
+        let decoded = Self::decode_props_reserving(bytes, |bound| charge.grow(bound));
+        let held = decoded.as_ref().map_or(0, |(_, held)| *held);
+        charge.shrink(charge.bytes() - before - held);
+        decoded.map(|(props, _)| props)
+    }
+
+    /// Call `visit` with the start and the stored properties of each version
+    /// of the temporal edge between the `pair` the transaction sees, in order
+    /// of their starts, up to `upper_ms` when given. They are found by `keys`.
+    fn for_each_version(
+        txn: &Transaction,
+        keys: &mut EdgeKeys<'_>,
+        pair: (&str, NodeId, NodeId),
+        upper_ms: Option<i64>,
+        budget: &QueryBudget,
+        mut visit: impl FnMut(i64, &[u8]) -> StoreResult<()>,
+    ) -> StoreResult<()> {
+        let (from, end) = keys.range(pair, upper_ms)?;
+        txn.range_for_each(Partition::EdgeProp, from, end, budget, |key, bytes| {
+            if let Some((_, _, _, start)) = decode_temporal_edgeprop_key(key) {
+                visit(start, bytes)?;
+            }
+            Ok(ControlFlow::Continue(()))
+        })
+    }
+
+    /// The properties of `instance` of the `pair` as the transaction sees
+    /// them, decoded where their bytes are held; `charge` pays for them first.
+    /// `None` for an edge that has no record. It is found by `keys`.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, or as [`Self::decode_props_charged`].
+    pub fn props_charged(
+        txn: &Transaction,
+        keys: &mut EdgeKeys<'_>,
+        pair: (&str, NodeId, NodeId),
+        instance: &EdgeInstance,
+        charge: &mut MemoryCharge<'_>,
+    ) -> StoreResult<Option<EdgePropList>> {
+        let key = keys.of(pair, instance)?;
+        txn.read_with(Partition::EdgeProp, key, |bytes| {
+            let props = bytes.map(|bytes| Self::decode_props_charged(bytes, charge));
+            props.transpose()
+        })?
+    }
+
+    /// The neighbours of `node` on side `direction` of `edge_type`, paid for by
+    /// `charge`, the key apart for as long as it is read by; `None` when there
+    /// are none.
+    fn posting_on(
+        txn: &Transaction,
+        (edge_type, node): (&str, NodeId),
+        direction: AdjDirection,
+        charge: &mut MemoryCharge<'_>,
+    ) -> StoreResult<Option<PostingList>> {
+        // Before the key, so that it is given back once that is gone.
+        let mut key_held = charge.empty_like();
+        let len = adj_key_len(edge_type, direction);
+        key_held.grow(len as u64)?;
+        let mut key = Vec::with_capacity(len);
+        push_adj_key(&mut key, edge_type, node, direction);
+        let list = Self::read_posting_list(txn, &key, charge)?;
+        Ok((!list.is_empty()).then_some(list))
+    }
 }
+
+/// An edge's properties by field id, as they are stored.
+pub type EdgePropList = Vec<(u32, Value)>;
 
 impl EdgeStore for LocalEdgeStore {
     fn put_edge(
@@ -1036,12 +1176,11 @@ impl EdgeStore for LocalEdgeStore {
         let mut instances = Vec::new();
         self.for_each_discriminated(
             txn,
-            edge_type,
-            src,
-            tgt,
+            &mut EdgeKeys::on(&budget),
+            (edge_type, src, tgt),
             discriminator_kind,
             &budget,
-            |discriminator, body| {
+            |discriminator, _, body| {
                 instances.push((discriminator, Self::decode_props(body)?));
                 Ok::<_, StoreError>(ControlFlow::Continue(()))
             },
@@ -1049,33 +1188,43 @@ impl EdgeStore for LocalEdgeStore {
         Ok(instances)
     }
 
-    fn for_each_discriminated<E>(
+    fn for_each_discriminated<'b, E>(
         &self,
         txn: &Transaction,
-        edge_type: &str,
-        src: NodeId,
-        tgt: NodeId,
+        keys: &mut EdgeKeys<'_>,
+        pair: (&str, NodeId, NodeId),
         discriminator_kind: &PropertyType,
-        budget: &QueryBudget,
-        mut visit: impl FnMut(Value, &[u8]) -> Result<ControlFlow<()>, E>,
+        budget: &'b QueryBudget,
+        mut visit: impl FnMut(Value, &mut MemoryCharge<'b>, &[u8]) -> Result<ControlFlow<()>, E>,
     ) -> Result<(), E>
     where
         E: From<StorageError> + From<BudgetStop> + From<StoreError>,
     {
-        let prefix = temporal_edgeprop_pair_prefix(edge_type, src, tgt);
-        let end = Self::pair_instances_end(&prefix);
-        txn.range_for_each(Partition::EdgeProp, &prefix, &end, budget, |key, body| {
+        let edge_type = pair.0;
+        let (from, end) = keys.range(pair, None)?;
+        // Each value is made of its key's suffix, in exactly its length.
+        let on_heap = matches!(
+            discriminator_kind,
+            PropertyType::String | PropertyType::Binary | PropertyType::Blob
+        );
+        let mut decoded = budget.empty_charge();
+        txn.range_for_each(Partition::EdgeProp, from, end, budget, |key, body| {
+            let suffix = &key[from.len()..];
+            let bytes = suffix.len() as u64;
+            if on_heap && bytes > decoded.bytes() {
+                decoded.grow(bytes - decoded.bytes())?;
+            }
             let discriminator =
-                decode_discriminator_value(&key[prefix.len()..], discriminator_kind).ok_or_else(
-                    || StoreError::Decode {
+                decode_discriminator_value(suffix, discriminator_kind).ok_or_else(|| {
+                    StoreError::Decode {
                         kind: "edge discriminator",
                         message: format!(
                             "an instance of edge type {edge_type} is keyed by no \
                              {discriminator_kind} value"
                         ),
-                    },
-                )?;
-            visit(discriminator, body)
+                    }
+                })?;
+            visit(discriminator, &mut decoded, body)
         })
     }
 
@@ -1118,13 +1267,19 @@ impl EdgeStore for LocalEdgeStore {
     fn get_props_raw_tracked(
         &self,
         txn: &mut Transaction,
-        edge_type: &str,
-        src: NodeId,
-        tgt: NodeId,
+        keys: &mut EdgeKeys<'_>,
+        pair: (&str, NodeId, NodeId),
         instance: &EdgeInstance,
+        charge: &mut MemoryCharge<'_>,
     ) -> StoreResult<Option<Vec<u8>>> {
-        let key = Self::edgeprop_key(edge_type, src, tgt, instance)?;
-        Ok(txn.get(Partition::EdgeProp, &key)?)
+        let key = keys.of(pair, instance)?;
+        txn.read_with(Partition::EdgeProp, key, |bytes| {
+            let Some(bytes) = bytes else {
+                return Ok(None);
+            };
+            charge.grow(bytes.len() as u64)?;
+            Ok(Some(bytes.to_vec()))
+        })?
     }
 
     fn put_props(
@@ -1137,10 +1292,22 @@ impl EdgeStore for LocalEdgeStore {
         props: &[(u32, Value)],
     ) -> StoreResult<()> {
         let key = Self::edgeprop_key(edge_type, src, tgt, instance)?;
-        let bytes = encode_edge_props(props).map_err(|e| StoreError::Decode {
+        let failed = |e| StoreError::Decode {
             kind: "edge properties",
             message: format!("encode: {e}"),
-        })?;
+        };
+        let sorting = CanonicalEdgeProps::sorting_bytes(props);
+        let budget = if sorting > 0 {
+            txn.write_budget()
+        } else {
+            None
+        };
+        let _sorting = match &budget {
+            Some(budget) => Some(budget.reserve(sorting)?),
+            None => None,
+        };
+        let props = CanonicalEdgeProps::of(props);
+        let len = props.encoded_len().map_err(failed)?;
         if *instance != EdgeInstance::Sole {
             Self::claim_pair(
                 txn,
@@ -1150,8 +1317,9 @@ impl EdgeStore for LocalEdgeStore {
                 ClaimPredicate::PairInstanceWritten,
             );
         }
-        txn.put(Partition::EdgeProp, &key, &bytes)?;
-        Ok(())
+        txn.put_encoded(Partition::EdgeProp, &key, len, |len| {
+            props.to_msgpack_sized(len).map_err(failed)
+        })
     }
 
     fn delete_props(
@@ -1189,18 +1357,18 @@ impl EdgeStore for LocalEdgeStore {
         &self,
         engine: &StorageEngine,
         snapshot: Option<lsm_tree::SeqNo>,
-        edge_type: &str,
-        src: NodeId,
-        tgt: NodeId,
-    ) -> StoreResult<(Vec<u8>, Option<Vec<u8>>)> {
-        let key = encode_edgeprop_key(edge_type, src, tgt);
-        let bytes = match snapshot {
-            Some(snap) => engine
-                .snapshot_get(&snap, Partition::EdgeProp, &key)?
-                .map(|b| b.to_vec()),
-            None => engine.get(Partition::EdgeProp, &key)?.map(|b| b.to_vec()),
+        keys: &EdgeKeys<'_>,
+        charge: &mut MemoryCharge<'_>,
+    ) -> StoreResult<Option<EdgePropList>> {
+        let (part, key) = &keys.at;
+        let mut decode = |bytes: Option<&[u8]>| {
+            let props = bytes.map(|bytes| Self::decode_props_charged(bytes, charge));
+            props.transpose()
         };
-        Ok((key, bytes))
+        match snapshot {
+            Some(snap) => engine.with_snapshot_value(&snap, *part, key, decode)?,
+            None => decode(engine.get(*part, key)?.as_deref()),
+        }
     }
 
     fn count_live_versions(
@@ -1209,9 +1377,15 @@ impl EdgeStore for LocalEdgeStore {
         edge_type: &str,
         src: NodeId,
         tgt: NodeId,
+        budget: &QueryBudget,
     ) -> StoreResult<usize> {
-        let prefix = temporal_edgeprop_pair_prefix(edge_type, src, tgt);
-        Ok(txn.prefix_scan(Partition::EdgeProp, &prefix)?.len())
+        let mut live = 0;
+        let keys = &mut EdgeKeys::on(budget);
+        Self::for_each_version(txn, keys, (edge_type, src, tgt), None, budget, |_, _| {
+            live += 1;
+            Ok(())
+        })?;
+        Ok(live)
     }
 
     fn delete_all_versions(
@@ -1220,8 +1394,22 @@ impl EdgeStore for LocalEdgeStore {
         edge_type: &str,
         src: NodeId,
         tgt: NodeId,
+        budget: &QueryBudget,
     ) -> StoreResult<()> {
-        let versions = self.scan_versions_raw_tracked(txn, edge_type, src, tgt, None)?;
+        let mut held = budget.empty_charge();
+        let mut starts = Vec::new();
+        let keys = &mut EdgeKeys::on(budget);
+        Self::for_each_version(
+            txn,
+            keys,
+            (edge_type, src, tgt),
+            None,
+            budget,
+            |start, _| {
+                push_charged(&mut starts, start, &mut held)?;
+                Ok(())
+            },
+        )?;
         Self::claim_pair(
             txn,
             edge_type,
@@ -1229,7 +1417,7 @@ impl EdgeStore for LocalEdgeStore {
             tgt,
             ClaimPredicate::PairInstancesComplete,
         );
-        for (vf, _) in versions {
+        for vf in starts {
             let key = encode_temporal_edgeprop_key(edge_type, src, tgt, vf);
             txn.delete(Partition::EdgeProp, &key)?;
         }
@@ -1242,15 +1430,22 @@ impl EdgeStore for LocalEdgeStore {
         edge_type: &str,
         src: NodeId,
         tgt: NodeId,
+        budget: &QueryBudget,
     ) -> StoreResult<()> {
         // Every instance key starts with the pair's own key: a version or a
         // discriminator is appended after a separator, and the endpoint ids
         // are fixed-width, so the prefix reaches no other pair.
         let pair = encode_edgeprop_key(edge_type, src, tgt);
-        let stored = txn.prefix_scan(Partition::EdgeProp, &pair)?;
+        let mut held = budget.empty_charge();
+        let mut stored: Vec<Vec<u8>> = Vec::new();
+        txn.prefix_for_each(Partition::EdgeProp, &pair, budget, |key, _| {
+            held.grow(key.len() as u64)?;
+            push_charged(&mut stored, key.to_vec(), &mut held)?;
+            Ok::<_, StoreError>(())
+        })?;
         // Only a pair of several instances can gain another one meanwhile,
         // which this deletion would then not have covered.
-        if stored.iter().any(|(key, _)| key.len() > pair.len()) {
+        if stored.iter().any(|key| key.len() > pair.len()) {
             Self::claim_pair(
                 txn,
                 edge_type,
@@ -1259,7 +1454,7 @@ impl EdgeStore for LocalEdgeStore {
                 ClaimPredicate::PairInstancesComplete,
             );
         }
-        for (key, _) in stored {
+        for key in stored {
             txn.delete(Partition::EdgeProp, &key)?;
         }
         Ok(())
@@ -1269,12 +1464,15 @@ impl EdgeStore for LocalEdgeStore {
         &self,
         txn: &mut Transaction,
         edge_type: &str,
-        old_src: NodeId,
-        old_tgt: NodeId,
-        new_src: NodeId,
-        new_tgt: NodeId,
+        old: (NodeId, NodeId),
+        new: (NodeId, NodeId),
+        budget: &QueryBudget,
     ) -> StoreResult<()> {
-        let versions = self.scan_versions_raw_tracked(txn, edge_type, old_src, old_tgt, None)?;
+        let ((old_src, old_tgt), (new_src, new_tgt)) = (old, new);
+        let mut held = budget.empty_charge();
+        let keys = &mut EdgeKeys::on(budget);
+        let pair = (edge_type, old_src, old_tgt);
+        let versions = self.scan_versions_raw_tracked(txn, keys, pair, None, &mut held)?;
         // Moving every version empties the old pair and writes into the new
         // one, so both ends of the move state their membership change.
         Self::claim_pair(
@@ -1308,42 +1506,28 @@ impl EdgeStore for LocalEdgeStore {
     fn scan_versions_raw_tracked(
         &self,
         txn: &mut Transaction,
-        edge_type: &str,
-        src: NodeId,
-        tgt: NodeId,
+        keys: &mut EdgeKeys<'_>,
+        pair: (&str, NodeId, NodeId),
         upper_ms: Option<i64>,
+        charge: &mut MemoryCharge<'_>,
     ) -> StoreResult<Vec<(i64, Vec<u8>)>> {
-        let prefix = temporal_edgeprop_pair_prefix(edge_type, src, tgt);
-        let scanned = txn.prefix_scan(Partition::EdgeProp, &prefix)?;
-        let bound = upper_ms.map(|ms| valid_from_upper_bound_key(edge_type, src, tgt, ms));
         let mut out = Vec::new();
-        for (key, bytes) in scanned {
-            if let Some(ref b) = bound
-                && &key >= b
-            {
-                continue;
-            }
-            if let Some((_, _, _, vf)) = decode_temporal_edgeprop_key(&key) {
-                out.push((vf, bytes));
-            }
-        }
+        let budget = charge.budget();
+        Self::for_each_version(txn, keys, pair, upper_ms, budget, |start, bytes| {
+            charge.grow(bytes.len() as u64)?;
+            push_charged(&mut out, (start, bytes.to_vec()), charge)?;
+            Ok(())
+        })?;
         Ok(out)
-    }
-
-    fn write_fwd_key(&self, buf: &mut Vec<u8>, edge_type: &str, src: NodeId) {
-        write_adj_key_forward(edge_type, src, buf);
-    }
-
-    fn write_rev_key(&self, buf: &mut Vec<u8>, edge_type: &str, tgt: NodeId) {
-        write_adj_key_reverse(edge_type, tgt, buf);
     }
 
     fn posting_for_key(
         &self,
         txn: &Transaction,
         adj_key: &[u8],
+        charge: &mut MemoryCharge<'_>,
     ) -> StoreResult<Option<PostingList>> {
-        let plist = Self::read_posting_list(txn, adj_key)?;
+        let plist = Self::read_posting_list(txn, adj_key, charge)?;
         Ok((!plist.is_empty()).then_some(plist))
     }
 
@@ -1352,9 +1536,9 @@ impl EdgeStore for LocalEdgeStore {
         txn: &Transaction,
         edge_type: &str,
         src: NodeId,
+        charge: &mut MemoryCharge<'_>,
     ) -> StoreResult<Option<PostingList>> {
-        let plist = Self::read_posting_list(txn, &encode_adj_key_forward(edge_type, src))?;
-        Ok((!plist.is_empty()).then_some(plist))
+        Self::posting_on(txn, (edge_type, src), AdjDirection::Out, charge)
     }
 
     fn posting_rev(
@@ -1362,9 +1546,9 @@ impl EdgeStore for LocalEdgeStore {
         txn: &Transaction,
         edge_type: &str,
         tgt: NodeId,
+        charge: &mut MemoryCharge<'_>,
     ) -> StoreResult<Option<PostingList>> {
-        let plist = Self::read_posting_list(txn, &encode_adj_key_reverse(edge_type, tgt))?;
-        Ok((!plist.is_empty()).then_some(plist))
+        Self::posting_on(txn, (edge_type, tgt), AdjDirection::In, charge)
     }
 
     fn posting_at_snapshot(

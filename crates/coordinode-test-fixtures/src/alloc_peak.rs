@@ -275,6 +275,12 @@ pub struct Held {
     /// The transient allocations live at that event, `(event, bytes, maker)`:
     /// what stood over the reservation, and which thread made it.
     pub over_live: Vec<(usize, usize, Maker)>,
+    /// The most bytes held at once by all the allocations the work made,
+    /// those it handed on among them.
+    pub whole: usize,
+    /// As `over`, for all of them: for work that hands its allocations to an
+    /// owner whose memory the reservation pays for too.
+    pub whole_over: Option<(usize, usize, u64)>,
 }
 
 /// What `f` returns, and what its allocations held against `reserved`, read
@@ -363,33 +369,53 @@ pub fn held_against<T>(reserved: Reserved, f: impl FnOnce() -> T) -> (T, Held) {
     let kept = live.values().map(|&(_, size)| size).sum();
     kept_at.extend(handed_at);
 
-    // Each transient allocation live now: its address, event, size and maker.
-    let mut transient_live: HashMap<usize, (usize, usize, Maker)> = HashMap::new();
-    let mut held = 0usize;
-    let mut transient = 0usize;
-    let mut over: Option<(usize, usize, u64)> = None;
-    let mut over_live = Vec::new();
-    for (at, &(addr, size, maker, reserved)) in events.iter().enumerate() {
-        if size > 0 && maker.counted() && !kept_at.contains(&at) {
-            transient_live.insert(addr, (at, size.cast_unsigned(), maker));
-            held += size.cast_unsigned();
-        } else if size < 0
-            && let Some((_, freed, _)) = transient_live.remove(&addr)
-        {
-            held -= freed;
+    // Each counted allocation live now: its address, event, size and maker.
+    type Live = HashMap<usize, (usize, usize, Maker)>;
+    type Handed = std::collections::HashSet<usize>;
+    // Takes the event `at` into `live`, unless it is one of `aside`, and
+    // gives what is held after it.
+    let step = |aside: &Handed, live: &mut Live, held: usize, at: usize| {
+        let (addr, size, maker, _) = events[at];
+        if size > 0 && maker.counted() && !aside.contains(&at) {
+            live.insert(addr, (at, size.cast_unsigned(), maker));
+            return held + size.cast_unsigned();
         }
-        transient = transient.max(held);
-        // Only an instant held above its reservation is a finding; an event
-        // that read no reservation says nothing of this run's.
-        if reserved != NO_READING
-            && let Some(excess) = (held as u64).checked_sub(reserved).filter(|&e| e > 0)
-            && over.is_none_or(|(_, h, r)| excess > (h as u64) - r)
-        {
-            over = Some((at, held, reserved));
-            over_live = transient_live.values().copied().collect();
-            over_live.sort_unstable_by_key(|&(event, _, _)| event);
+        match (size < 0).then(|| live.remove(&addr)).flatten() {
+            Some((_, freed, _)) => held - freed,
+            None => held,
         }
+    };
+    // The most held at once without those of `aside`, and where that stood
+    // furthest above the reservation.
+    let measure = |aside: &Handed| {
+        let mut live = Live::new();
+        let mut held = 0usize;
+        let mut most = 0usize;
+        let mut over: Option<(usize, usize, u64)> = None;
+        for (at, &(_, _, _, reserved)) in events.iter().enumerate() {
+            held = step(aside, &mut live, held, at);
+            most = most.max(held);
+            // Only an instant held above its reservation is a finding; an
+            // event that read no reservation says nothing of this run's.
+            if reserved != NO_READING
+                && let Some(excess) = (held as u64).checked_sub(reserved).filter(|&e| e > 0)
+                && over.is_none_or(|(_, h, r)| excess > (h as u64) - r)
+            {
+                over = Some((at, held, reserved));
+            }
+        }
+        (most, over)
+    };
+    let (transient, over) = measure(&kept_at);
+    let (whole, whole_over) = measure(&Handed::new());
+    // What was live then is found by going there once more: work that pays for
+    // nothing is further over at each allocation it makes.
+    let mut live = Live::new();
+    if let Some((furthest, _, _)) = over {
+        (0..=furthest).fold(0, |held, at| step(&kept_at, &mut live, held, at));
     }
+    let mut over_live: Vec<(usize, usize, Maker)> = live.into_values().collect();
+    over_live.sort_unstable_by_key(|&(event, _, _)| event);
     (
         value,
         Held {
@@ -397,6 +423,8 @@ pub fn held_against<T>(reserved: Reserved, f: impl FnOnce() -> T) -> (T, Held) {
             kept,
             over,
             over_live,
+            whole,
+            whole_over,
         },
     )
 }

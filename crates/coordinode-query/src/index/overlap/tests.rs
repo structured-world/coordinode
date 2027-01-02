@@ -245,7 +245,7 @@ fn a_change_ended_past_the_view_is_not_taken_for_an_undecided_one() {
 
     let mut txn = catalog.begin();
     let viewed = LocalSchemaStore::new(&catalog.engine)
-        .load_label_txn(&mut txn, "Device")
+        .load_label_txn(&mut txn, "Device", None)
         .expect("read the type")
         .expect("declared");
     assert!(viewed.candidate().is_some(), "the view is not held back");

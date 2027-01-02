@@ -20,13 +20,12 @@ sha2 = { workspace = true }
 tracing = { workspace = true }
 streamvbyte64 = "0.2"
 smallvec = "1"
-# Wakes the task waiting on a query's cancel switch; no_std.
-atomic-waker = "1.1"
 # Integrity of the compact application-unit frame.
 crc32c = "0.6"
 # Identical-slice lookup while encoding a frame: internal byte keys, no DoS hasher needed.
 rustc-hash = { workspace = true }
-# The watermark waiters park on; the uncontended path stays in user space.
+# The watermark waiters park on, and the lists of who waits for a change or a
+# cancellation; the uncontended path stays in user space.
 parking_lot = { workspace = true }
 
 [features]
@@ -36,6 +35,9 @@ test-format-bump = []
 # Counts the label definitions the process decodes, for tests of what a
 # statement reads. Never in a shipped build.
 count-decodes = []
+# Test builds only: counts of the waits registered and of the times a thread
+# parked, telling a wait woken by its events from one that polls.
+test-hooks = []
 
 [dev-dependencies]
 tempfile = { workspace = true }

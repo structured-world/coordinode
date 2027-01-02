@@ -234,7 +234,9 @@ pub fn rebuild_node_counters(txn: &mut Transaction<'_>) -> StorageResult<()> {
         rustc_hash::FxHashMap::default();
     let nothing_staged = crate::engine::transaction::WriteBuffer::new();
     let engine = txn.engine();
-    let mut closures = crate::engine::claims::evaluate::Closures::new(engine, &nothing_staged);
+    // Maintenance of the store: no statement pays for it.
+    let mut closures =
+        crate::engine::claims::evaluate::Closures::new(engine, &nothing_staged, None);
 
     // Node rows: nodes' own records and the versions of temporal nodes.
     let rows = [Partition::Node, Partition::NodeHistory]

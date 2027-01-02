@@ -3264,3 +3264,73 @@ fn text_index_files_of_an_earlier_run_are_removed_on_open() {
         .expect("search");
     assert_eq!(found.rows.len(), 1, "the index is rebuilt from the store");
 }
+
+/// A statement cancelled while the words of its fuzzy condition are made
+/// into a search stops there. The flag is thrown by the statement's own
+/// clock, so where it lands is the same in every run.
+#[test]
+fn a_statement_is_cancelled_within_its_fuzzy_search() {
+    use coordinode_core::budget::{BudgetStop, CancelFlag, QueryBudget};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, OnceLock};
+
+    static CHECKS: AtomicU64 = AtomicU64::new(0);
+    static THROWN_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+    static FLAG: OnceLock<CancelFlag> = OnceLock::new();
+    fn clock() -> u64 {
+        if CHECKS.fetch_add(1, Ordering::Relaxed) == THROWN_AT.load(Ordering::Relaxed) {
+            FLAG.get().expect("the flag").cancel();
+        }
+        0
+    }
+
+    let (mut db, _dir) = open_db();
+    db.execute_cypher("CREATE TEXT INDEX article_body ON :Article(body)")
+        .expect("create text index");
+    db.execute_cypher("CREATE (:Article {title: 'a', body: 'raft consensus algorithm'})")
+        .expect("create a");
+    let answer = |words: &str, cancelled: Option<u64>| {
+        CHECKS.store(0, Ordering::Relaxed);
+        THROWN_AT.store(cancelled.unwrap_or(u64::MAX), Ordering::Relaxed);
+        let mut budget = QueryBudget::new(1 << 30).with_deadline(1, clock);
+        if cancelled.is_some() {
+            budget = budget.with_cancel(FLAG.get_or_init(CancelFlag::new).clone());
+        }
+        let budget = Arc::new(budget);
+        let query =
+            format!("MATCH (n:Article) WHERE text_match(n.body, '{words}') RETURN n.title AS t");
+        let page = db.execute_cypher_paged_as(
+            None,
+            &query,
+            None,
+            None,
+            None,
+            None,
+            10,
+            Some(Arc::clone(&budget)),
+        );
+        let checks = CHECKS.load(Ordering::Relaxed);
+        (page.map(|page| page.rows.len()), checks, budget.work_done())
+    };
+
+    let words: String = (0..4_000).map(|i| format!("consensus{i:05}~2 ")).collect();
+    let (rows, plain, _) = answer("raft", None);
+    assert_eq!(rows.expect("one word"), 1);
+    let (rows, whole, work) = answer(&words, None);
+    assert_eq!(rows.expect("every word"), 0);
+    // So half way through its checks the statement is in the search.
+    assert!(whole > 4 * plain.max(1), "{whole} checks, {plain} without");
+
+    let (stopped, checks, done) = answer(&words, Some(whole / 2));
+    assert!(
+        matches!(
+            stopped,
+            Err(coordinode_embed::DatabaseError::Budget(
+                BudgetStop::Cancelled
+            ))
+        ),
+        "{stopped:?}"
+    );
+    assert_eq!(checks, whole / 2 + 1, "the next check stops it");
+    assert!(done < work, "{done} of {work} units");
+}

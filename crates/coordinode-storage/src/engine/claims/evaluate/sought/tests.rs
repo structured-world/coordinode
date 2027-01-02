@@ -79,6 +79,20 @@ fn put(engine: &StorageEngine, id: u64, record: &NodeRecord) {
         .expect("node");
 }
 
+/// Bind `id` to the property `name`, both ways.
+fn name_field(engine: &StorageEngine, id: u32, name: &str) {
+    engine
+        .put(
+            Partition::Schema,
+            &field_name_key(name),
+            &encode_field_id(id),
+        )
+        .expect("name");
+    engine
+        .put(Partition::Schema, &field_id_key(id), name.as_bytes())
+        .expect("id");
+}
+
 /// The match of the nodes `sought` committed since `view`.
 fn found(
     engine: &StorageEngine,
@@ -156,6 +170,57 @@ fn only_a_node_of_the_pattern_written_since_is_unseen() {
 
     write(&engine, 6, &["User"], &all);
     assert_eq!(unseen(&engine, &sought, view), Some(6));
+}
+
+/// Patterns each bound to a node of its own and alike in all else cost a row
+/// of another node nothing: it is looked up among those of its own node. Ones
+/// bound to none are judged one by one, and a cancelled statement ends among
+/// them.
+/// Bug prevented: every row was compared with the node of each pattern, and
+/// none of that was counted, so a cancellation waited for all of it.
+#[test]
+fn a_row_is_not_judged_by_the_patterns_of_other_nodes() {
+    const PATTERNS: u64 = 2 * coordinode_core::budget::CHECK_EVERY;
+    const ROWS: u64 = 4;
+    let (engine, _dir) = engine();
+    let view = engine.snapshot();
+    let all = [("email", text("a"))];
+    for id in 1..=ROWS {
+        write(&engine, PATTERNS + id, &["User"], &all);
+    }
+    let decide = |sought: &[SoughtMatch], budget: &QueryBudget| {
+        committed_since(&engine, sought, view, &BTreeMap::new(), Some(budget))
+            .map(|unseen| unseen.map(|unseen| unseen.node.as_raw()))
+    };
+
+    let bound = (1..=PATTERNS).map(|id| pattern(&["User"], &all).being(node(id)));
+    let bound: Vec<SoughtMatch> = bound.map(SoughtMatch::Node).collect();
+    let budget = QueryBudget::new(u64::MAX);
+    assert_eq!(decide(&bound, &budget).expect("decide"), None);
+    let work = budget.work_done();
+    assert!(work < 2 * PATTERNS, "{work}: each pattern is met once");
+
+    let of_none = vec![SoughtMatch::Node(pattern(&["Group"], &all)); PATTERNS as usize];
+    let budget = QueryBudget::new(u64::MAX);
+    assert_eq!(decide(&of_none, &budget).expect("decide"), None);
+    let work = budget.work_done();
+    assert!(work >= ROWS * PATTERNS, "{work}: each judged is counted");
+
+    for sought in [&bound, &of_none] {
+        let cancelled = QueryBudget::new(u64::MAX);
+        cancelled.cancel();
+        let stopped = decide(sought, &cancelled);
+        assert!(
+            matches!(stopped, Err(StorageError::Budget(BudgetStop::Cancelled))),
+            "{stopped:?}"
+        );
+        assert_eq!(cancelled.memory_used(), 0, "given back");
+    }
+
+    // The node one of them is bound to is still found.
+    write(&engine, 7, &["User"], &all);
+    let budget = QueryBudget::new(u64::MAX);
+    assert_eq!(decide(&bound, &budget).expect("decide"), Some(7));
 }
 
 /// Of several unseen nodes the latest is named, with the commit that wrote
@@ -657,6 +722,7 @@ fn a_condition_reads_whatever_the_match_holds() {
             .put(Partition::EdgeProp, &key, &record)
             .expect("properties");
     };
+    name_field(&engine, WEIGHT, "w");
     write(&engine, 2, &["C"], &[]);
     write(&engine, 3, &["B"], &[]);
     let view = engine.snapshot();
@@ -907,9 +973,9 @@ fn a_held_view_tells_a_relationship_is_new_after_a_compaction() {
     let (forward, _) = lists("R", 1, 2);
     let is_there = || {
         let list = engine.get(Partition::Adj, &forward).expect("read");
-        crate::engine::claims::evaluate::decode_posting(&list.expect("the list"))
-            .expect("decode")
-            .contains(2)
+        let (_, list) = crate::engine::claims::evaluate::posting(&forward, list.as_deref(), None)
+            .expect("decode");
+        list.contains(2)
     };
     let compact = || {
         engine.persist().expect("flush");
@@ -1022,6 +1088,9 @@ fn properties_of_a_relationship_are_paid_for_before_they_are_decoded() {
         let several = name == "told apart";
         let (engine, _dir) = engine();
         super::super::tests::define(&engine, "R", several, false);
+        for (id, field) in [(1, "text"), (WEIGHT, "w"), (9, "nothing")] {
+            name_field(&engine, id, field);
+        }
         write(&engine, 1, &["A"], &[]);
         write(&engine, 2, &["B"], &[]);
         let key = if several {
@@ -1086,21 +1155,75 @@ fn a_property_bound_since_the_view_is_read_under_its_id() {
     let label = bind(&engine, "User");
     let view = engine.snapshot();
     let field = 9u32;
-    engine
-        .put(
-            Partition::Schema,
-            &field_name_key("email"),
-            &encode_field_id(field),
-        )
-        .expect("name");
-    engine
-        .put(Partition::Schema, &field_id_key(field), b"email")
-        .expect("id");
+    name_field(&engine, field, "email");
     let mut record = NodeRecord::new(label);
     record.set(field, text("a"));
     put(&engine, 1, &record);
     let sought = [pattern(&["User"], &[("email", text("a"))])];
     assert_eq!(unseen(&engine, &sought, view), Some(1));
+}
+
+/// A condition is judged on the names of all a node or a relationship holds:
+/// one under an id without a name is an error of the store, whatever the
+/// condition would say, and a name is paid for before it is kept.
+/// Bug prevented: the names were taken from a copy of the dictionary, where
+/// an id it lacked passed for a property the record did not have.
+#[test]
+fn a_condition_is_not_judged_on_a_property_without_a_name() {
+    use coordinode_core::graph::intern::DictionaryError;
+
+    const FIELD: u32 = 9;
+    // Long, and short enough for the key it is found by.
+    const LONG: usize = 60 << 10;
+    for part in [SoughtPart::Node(1), SoughtPart::Relationship(0)] {
+        let (engine, _dir, view) = ends();
+        if part == SoughtPart::Node(1) {
+            let mut end = NodeRecord::new(bind(&engine, "B"));
+            end.set(FIELD, Value::Int(1));
+            put(&engine, 2, &end);
+        } else {
+            let stored = encode_edge_props(&[(FIELD, Value::Int(1))]).expect("encode");
+            let key = encode_edgeprop_key("R", node(1), node(2));
+            engine
+                .put(Partition::EdgeProp, &key, &stored)
+                .expect("the record");
+        }
+        link(&engine, "R", 1, 2);
+        let anything = SoughtCondition::new(part, Vec::new(), 0, |_| Ok(true));
+        let hop = related(&["R"], Crossing::Along, &[]);
+        let sought = [path_where(
+            pattern(&["A"], &[]),
+            vec![(hop, 1..=1, pattern(&["B"], &[]))],
+            vec![anything],
+        )];
+        let search = |budget: &QueryBudget| {
+            committed_since(&engine, &sought, view, &BTreeMap::new(), Some(budget))
+        };
+
+        let unnamed = search(&QueryBudget::new(64 << 20));
+        assert!(
+            matches!(
+                unnamed,
+                Err(StorageError::FieldDictionary(DictionaryError::Unbound(
+                    FIELD
+                )))
+            ),
+            "{part:?}: {unnamed:?}"
+        );
+        name_field(&engine, FIELD, &"n".repeat(LONG));
+        let small = QueryBudget::new(LONG as u64);
+        let refused = search(&small);
+        assert!(
+            matches!(
+                refused,
+                Err(StorageError::Budget(BudgetStop::Memory { .. }))
+            ),
+            "{part:?}: {refused:?}"
+        );
+        assert_eq!(small.memory_used(), 0, "{part:?}: given back");
+        let found = search(&QueryBudget::new(4 * LONG as u64)).expect("decide");
+        assert!(found.is_some(), "{part:?}");
+    }
 }
 
 /// A node deleted again since the view is not there to be found.
@@ -1131,6 +1254,106 @@ fn an_answering_index_names_the_unseen_node() {
     index(&engine, 2, &text("a"));
     write(&engine, 2, &["User"], &[("email", text("a"))]);
     assert_eq!(unseen(&engine, &sought, view), Some(2));
+}
+
+/// Looking a value up in an index is the statement's: the key the entries are
+/// read by is paid for before it is made, and a lookup that finds nothing is
+/// counted, so that a cancelled statement ends among many of them. Nothing is
+/// read, or paid for, when nothing was written since the view.
+/// Bug prevented: the copies of a long value were made outside the limit, and
+/// lookups without an entry were not counted at all.
+#[test]
+fn a_lookup_by_entries_is_paid_for_and_counted_when_it_finds_nothing() {
+    // Long, and short enough for the key of an index entry.
+    const LONG: usize = 32 << 10;
+    const MANY: u64 = 2 * coordinode_core::budget::CHECK_EVERY;
+    let (engine, _dir) = engine();
+    let decide = |sought: &[SoughtMatch], view, budget: &QueryBudget| {
+        let found = committed_since(&engine, sought, view, &BTreeMap::new(), Some(budget));
+        assert_eq!(budget.memory_used(), 0, "given back");
+        found.map(|unseen| unseen.map(|unseen| unseen.node.as_raw()))
+    };
+    let by_index = |value: Value| {
+        let sought = pattern(&["User"], &[("email", value)]);
+        SoughtMatch::Node(indexed(sought))
+    };
+    let long = "x".repeat(LONG);
+    let one = [by_index(text(&long))];
+    let many: Vec<_> = (0..MANY).map(|n| by_index(Value::Int(n as i64))).collect();
+
+    // The ordinary case: nothing was written since.
+    let view = engine.snapshot();
+    let none = QueryBudget::new(0);
+    assert_eq!(decide(&one, view, &none).expect("nothing to read"), None);
+    assert_eq!(decide(&many, view, &none).expect("nothing to read"), None);
+    assert_eq!(none.work_done(), 0);
+
+    // Another node was: every value is looked up, and none is there.
+    write(&engine, 1, &["User"], &[("email", text("another"))]);
+    let short = decide(&one, view, &QueryBudget::new(LONG as u64));
+    assert!(
+        matches!(short, Err(StorageError::Budget(BudgetStop::Memory { .. }))),
+        "{short:?}"
+    );
+    let enough = QueryBudget::new(8 * LONG as u64);
+    assert_eq!(decide(&one, view, &enough).expect("decide"), None);
+
+    let counting = QueryBudget::new(64 << 20);
+    assert_eq!(decide(&many, view, &counting).expect("decide"), None);
+    assert_eq!(counting.work_done(), MANY, "a unit for each lookup");
+    let cancelled = QueryBudget::new(64 << 20);
+    cancelled.cancel();
+    let stopped = decide(&many, view, &cancelled);
+    assert!(
+        matches!(stopped, Err(StorageError::Budget(BudgetStop::Cancelled))),
+        "{stopped:?}"
+    );
+    assert!(cancelled.work_done() < MANY, "it ended among them");
+
+    // One written with the value is found with the same room.
+    index(&engine, 2, &text(&long));
+    write(&engine, 2, &["User"], &[("email", text(&long))]);
+    let enough = QueryBudget::new(8 * LONG as u64);
+    assert_eq!(decide(&one, view, &enough).expect("decide"), Some(2));
+}
+
+/// Two large documents are told apart where the statement still may, by their
+/// keys alone and without a copy, and a list compares by position however
+/// alike the keys of two are. Bug prevented: the keys of both were taken to
+/// their end uncounted when they told the documents apart.
+#[test]
+fn documents_are_told_apart_within_the_statement() {
+    use coordinode_core::budget::CHECK_EVERY;
+    const MEMBERS: u64 = 64 * CHECK_EVERY;
+    let document = |members: core::ops::Range<u64>| {
+        Value::Document(rmpv::Value::Array(members.map(rmpv::Value::from).collect()))
+    };
+    let (one, other) = (document(0..MEMBERS), document(1..MEMBERS + 1));
+
+    let budget = QueryBudget::new(0);
+    assert!(!same_content(&one, &other, &[], Some(&budget)).expect("decide"));
+    assert!(budget.work_done() >= 2 * MEMBERS, "both keys are counted");
+    let cancelled = QueryBudget::new(0);
+    cancelled.cancel();
+    let stopped = same_content(&one, &other, &[], Some(&cancelled));
+    assert!(
+        matches!(stopped, Err(StorageError::Budget(BudgetStop::Cancelled))),
+        "{stopped:?}"
+    );
+    assert!(cancelled.work_done() <= 2 * CHECK_EVERY, "it ended at once");
+
+    // The same members in another order have one key.
+    let list = |a: i64, b: i64| Value::Array(vec![Value::Int(a), Value::Int(b)]);
+    let whole: &[&[String]] = &[&[]];
+    let budget = QueryBudget::new(1 << 20);
+    for (sets, same) in [(&[][..], false), (whole, true)] {
+        let found = same_content(&list(1, 2), &list(2, 1), sets, Some(&budget));
+        assert_eq!(found.expect("decide"), same);
+        let documents = [list(1, 2), list(2, 1)].map(|v| Value::Document(v.to_rmpv()));
+        let found = same_content(&documents[0], &documents[1], sets, Some(&budget));
+        assert_eq!(found.expect("decide"), same);
+    }
+    assert_eq!(budget.memory_used(), 0, "given back");
 }
 
 /// An index changed since the view proves no absence by its entries: the

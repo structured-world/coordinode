@@ -973,6 +973,10 @@ impl From<ExecutionError> for DatabaseError {
             },
             E::Arithmetic(EvalError::VectorDomain(e)) | E::VectorDomain(e) => Self::VectorDomain(e),
             E::Arithmetic(EvalError::Budget(stop)) => Self::Budget(stop),
+            E::Arithmetic(EvalError::ChargeTransfer(refused)) => Self::Other(refused.to_string()),
+            E::Arithmetic(refused @ EvalError::PatternNotBuilt(_)) => {
+                Self::Unsupported(refused.to_string())
+            }
             // Those that are no arithmetic: a wrong argument, and what a
             // conditioned write of the same record is refused with.
             E::Arithmetic(e @ (EvalError::NotANode(_) | EvalError::PercentileNotNumeric(_))) => {

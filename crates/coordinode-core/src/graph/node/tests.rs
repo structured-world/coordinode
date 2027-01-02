@@ -943,6 +943,89 @@ fn labels_read_without_the_properties() {
     );
 }
 
+/// A list of numbers is bounded by the size of its numbers, a list of values
+/// by the size of a value, whatever names a user's keys and documents have:
+/// a document that looks like a vector holds a whole value for each number.
+/// Bug prevented: reading a binary asked for a hundred times its size.
+#[test]
+fn a_list_of_numbers_is_bounded_by_their_size() {
+    use std::collections::BTreeMap;
+    const MANY: usize = 100_000;
+    let bound = |value: &PropertyValue| {
+        let bytes = rmp_serde::to_vec(value).expect("encode");
+        let mut rest = bytes.as_slice();
+        let bound = super::skip_property_value(&mut rest).expect("bound");
+        assert!(rest.is_empty());
+        bound as u64
+    };
+    let floats = || PropertyValue::Vector(vec![0.5; MANY]);
+    let numbers = [
+        floats(),
+        PropertyValue::Binary(vec![7; MANY]),
+        PropertyValue::Blob(vec![200; MANY]),
+        PropertyValue::MultiVector(vec![vec![0.5; 128]; MANY / 128]),
+        PropertyValue::MultiVector(vec![Vec::new(); MANY / 10]),
+        PropertyValue::Array(vec![floats(), PropertyValue::Int(1), floats()]),
+        PropertyValue::Map(BTreeMap::from([("Vector".to_owned(), floats())])),
+    ];
+    for value in &numbers {
+        let (held, bound) = (value.allocated_bytes(), bound(value));
+        assert!(bound >= held, "{bound} of {held} held");
+        assert!(bound <= held + held / 2 + (8 << 10), "{bound} for {held}");
+    }
+
+    // The same names where they tell nothing of what is held.
+    let list = || rmpv::Value::Array(vec![rmpv::Value::F32(0.5); MANY]);
+    let whole = |n| PropertyValue::Array(vec![PropertyValue::Int(1); n]);
+    let values = [
+        PropertyValue::Document(rmpv::Value::Map(vec![("Vector".into(), list())])),
+        PropertyValue::Document(rmpv::Value::Map(vec![(
+            "Document".into(),
+            rmpv::Value::Map(vec![("Binary".into(), list())]),
+        )])),
+        PropertyValue::Map(BTreeMap::from([("Binary".to_owned(), whole(MANY))])),
+        // After one that is over.
+        PropertyValue::Array(vec![floats(), whole(MANY)]),
+        PropertyValue::Array(vec![PropertyValue::Document(rmpv::Value::Nil), whole(MANY)]),
+    ];
+    for value in &values {
+        let (held, bound) = (value.allocated_bytes(), bound(value));
+        assert!(bound >= held, "{bound} of {held} held");
+    }
+
+    // What a value is written as beside itself is not held.
+    let text = || PropertyValue::String("x".repeat(20));
+    let one = |name: &str, value| PropertyValue::Map(BTreeMap::from([(name.to_owned(), value)]));
+    let list = PropertyValue::Array(vec![text(); 1_000]);
+    let (held, all) = (list.allocated_bytes(), bound(&list));
+    assert!(all >= held && all <= 2 * held, "{all} for {held}");
+    // A map is one whatever its only key is called, and one inside it too.
+    for name in ["k", "Map", "String", "Path", "Document"] {
+        for value in [
+            one(name, text()),
+            one(name, one(name, one(name, text()))),
+            PropertyValue::Array(vec![one(name, text()); 100]),
+            PropertyValue::Array(vec![PropertyValue::Map(BTreeMap::new()), one(name, text())]),
+        ] {
+            let (held, bound) = (value.allocated_bytes(), bound(&value));
+            assert!(bound >= held, "{name}: {bound} of {held} held");
+        }
+    }
+    // A path keeps its relationships whole.
+    let rel = crate::graph::types::PathRel {
+        edge_type: "KNOWS".into(),
+        source: 1,
+        target: 2,
+        discriminator: Some(text()),
+    };
+    let path = PropertyValue::Path(crate::graph::types::PathValue {
+        nodes: vec![1; 101],
+        rels: vec![rel; 100],
+    });
+    let (held, all) = (path.allocated_bytes(), bound(&path));
+    assert!(all >= held, "{all} of {held} held");
+}
+
 /// Skipping a value lands exactly past it for every MessagePack form and
 /// width, nested containers included; a value cut short or a reserved
 /// marker is an error, never a skip into the next value.
@@ -1000,12 +1083,14 @@ fn a_skipped_value_ends_where_its_encoding_ends() {
         let mut rest = bytes.as_slice();
         super::skip_msgpack_value(&mut rest).expect("skip");
         assert_eq!(rest, &[0xc3], "past exactly {encoded} bytes of {value:?}");
+        let mut rest = bytes.as_slice();
+        super::skip_property_value(&mut rest).expect("skip");
+        assert_eq!(rest, &[0xc3], "past exactly {encoded} bytes of {value:?}");
 
-        let mut cut = &bytes[..encoded - 1];
-        assert!(
-            super::skip_msgpack_value(&mut cut).is_err(),
-            "a value cut short is an error"
-        );
+        for skip in [super::skip_msgpack_value, super::skip_property_value] {
+            let mut cut = &bytes[..encoded - 1];
+            assert!(skip(&mut cut).is_err(), "a value cut short is an error");
+        }
     }
     let mut reserved: &[u8] = &[0xc1];
     assert!(super::skip_msgpack_value(&mut reserved).is_err());
@@ -1043,6 +1128,17 @@ fn a_projection_holds_the_asked_properties_only() {
         assert!(projected.labels.is_empty(), "labels are not read");
     }
 
+    // The ids it holds are told without a value being read, a null among them.
+    let mut with_null = record.clone();
+    with_null.set(4, Value::Null);
+    let with_null = with_null.to_msgpack().expect("encode");
+    for (id, held) in [(1, true), (2, true), (3, true), (4, true), (9, false)] {
+        let found = NodeRecord::holds_field(&with_null, |field| field == id);
+        assert_eq!(found.expect("read"), held, "id {id}");
+    }
+    let half = &bare[..bare.len() / 2];
+    assert!(NodeRecord::holds_field(half, |_| false).is_err());
+
     // No overflow map at all, and no undeclared name asked for.
     let plain = NodeRecord::new(USER);
     let projected =
@@ -1061,4 +1157,26 @@ fn a_projection_holds_the_asked_properties_only() {
         )
         .is_err()
     );
+}
+
+/// The length of an encoded record is told before it is encoded, and a buffer
+/// of that length holds the same bytes without growing.
+#[test]
+fn a_record_is_encoded_into_the_length_told_before() {
+    let label = |raw| LabelId::new(raw).expect("nonzero");
+    let mut rec = NodeRecord::with_labels(vec![label(1), label(70_000)]);
+    let check = |rec: &NodeRecord| {
+        let bytes = rec.to_msgpack().expect("encode");
+        let len = rec.encoded_len().expect("a length");
+        assert_eq!(len, bytes.len(), "{rec:?}");
+        let sized = rec.to_msgpack_sized(len).expect("encode");
+        assert_eq!(sized, bytes);
+        assert_eq!(sized.capacity(), len);
+    };
+    check(&rec);
+    rec.set(1, PropertyValue::String("x".repeat(70_000)));
+    rec.set(300, PropertyValue::Vector(vec![0.5; 20]));
+    check(&rec);
+    rec.set_extra("note", PropertyValue::Document(rmpv::Value::from("d")));
+    check(&rec);
 }

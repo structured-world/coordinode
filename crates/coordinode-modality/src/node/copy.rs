@@ -10,14 +10,16 @@
 //! correction overtook is stale from the start. Filling and evicting write
 //! the local store only: no consensus, no logical version, no event.
 
+use coordinode_core::budget::MemoryCharge;
 use coordinode_core::graph::node::{NodeId, NodeRecord, encode_node_key};
 use coordinode_core::graph::node_history::{
-    NodeCopy, NodeCopyHeader, decode_revision_key, is_node_copy, revision_prefix,
+    NodeCopyHeader, decode_revision_key, is_node_copy, revision_prefix,
 };
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::transaction::Transaction;
 
+use super::LocalNodeStore;
 use crate::error::{StoreError, StoreResult};
 
 /// The valid time a copy covers and the version its state is read from: the
@@ -89,21 +91,39 @@ pub enum CopyRead {
 /// `txn` would read it from the timeline, or why the copy does not serve.
 /// A transaction that wrote the node's timeline itself reads the timeline.
 ///
+/// The copy is judged and decoded where the store holds it. `charge` pays for
+/// what the state holds past its own struct before it is decoded, and for
+/// nothing when no copy serves.
+///
 /// # Errors
 ///
-/// A storage failure, or a copy that does not decode.
-pub fn read(txn: &Transaction, shard_id: u16, node_id: NodeId, at: i64) -> StoreResult<CopyRead> {
+/// A storage failure, the budget's refusal, or a copy that does not decode.
+pub fn read(
+    txn: &Transaction,
+    shard_id: u16,
+    node_id: NodeId,
+    at: i64,
+    charge: &mut MemoryCharge<'_>,
+) -> StoreResult<CopyRead> {
     if writes_timeline(txn, shard_id, node_id) {
         return Ok(CopyRead::Miss);
     }
-    let Some(bytes) = txn.read_untracked(Partition::Node, &encode_node_key(shard_id, node_id))?
-    else {
-        return Ok(CopyRead::Miss);
-    };
-    if !is_node_copy(&bytes) {
-        return Ok(CopyRead::Miss);
-    }
-    let copy = NodeCopy::decode(&bytes).map_err(|e| undecodable(&e.to_string()))?;
+    let key = encode_node_key(shard_id, node_id);
+    txn.read_with(Partition::Node, &key, |stored| match stored {
+        Some(bytes) if is_node_copy(bytes) => served(txn, (shard_id, node_id), at, bytes, charge),
+        _ => Ok(CopyRead::Miss),
+    })?
+}
+
+/// What the copy `bytes` of the node serves a read at `at`.
+fn served(
+    txn: &Transaction,
+    (shard_id, node_id): (u16, NodeId),
+    at: i64,
+    bytes: &[u8],
+    charge: &mut MemoryCharge<'_>,
+) -> StoreResult<CopyRead> {
+    let (copy, state) = NodeCopyHeader::read(bytes).map_err(|e| undecodable(&e.to_string()))?;
     // The copy serves only when the newest revision the reader's snapshot
     // holds is the one it was built from: then the copy holds what the
     // timeline holds for this reader. Revisions are commit timestamps, so
@@ -119,10 +139,9 @@ pub fn read(txn: &Transaction, shard_id: u16, node_id: NodeId, at: i64) -> Store
     if !copy.covers(at) {
         return Ok(CopyRead::Miss);
     }
-    let record = NodeRecord::from_msgpack(&copy.record).map_err(|e| undecodable(&e.to_string()))?;
     Ok(CopyRead::Hit {
         base: copy.base,
-        record,
+        record: LocalNodeStore::decode_record_charged(state, charge)?,
     })
 }
 

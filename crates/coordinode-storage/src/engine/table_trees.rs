@@ -31,14 +31,16 @@ use std::collections::BTreeMap;
 use std::sync::Weak;
 
 use coordinode_core::graph::intern::DictionaryError;
+use coordinode_core::schema::definition::{LabelSchema, encode_label_schema_key};
 use coordinode_core::schema::label_id::LabelId;
 use coordinode_core::txn::proposal::Mutation;
 
 use crate::columnar::{ColumnarTableRegistry, Declared, tree_id};
-use crate::engine::claims::evaluate::{current_binding, label_body};
+use crate::engine::claims::evaluate::{current_binding, staged_schema_read};
 use crate::engine::core::{StorageEngine, WritePressure};
 use crate::engine::scope::{MAX_TABLE_FILE_NAME, table_file_name};
 use crate::engine::transaction::WriteBuffer;
+use crate::engine::transaction::tree_room::TreeRoom;
 use crate::engine::tree_set::TreeSetHold;
 use crate::error::{StorageError, StorageResult};
 
@@ -74,10 +76,16 @@ pub(crate) fn declared_table_with(
     if revision == 0 {
         return Ok(Declared::NoTable);
     }
-    Ok(match label_body(engine, name, revision, staged)? {
-        Some(schema) if schema.is_columnar() => Declared::Table(binding.id),
-        Some(_) => Declared::NoTable,
-        None => Declared::Unbound,
+    let key = encode_label_schema_key(binding.id, revision);
+    let Some(body) = staged_schema_read(engine, staged, key)? else {
+        return Ok(Declared::Unbound);
+    };
+    let rows = LabelSchema::row_facts_from_msgpack(&body)
+        .map_err(|e| StorageError::Serialization(format!("label schema '{name}': {e}")))?;
+    Ok(if rows.columnar {
+        Declared::Table(binding.id)
+    } else {
+        Declared::NoTable
     })
 }
 
@@ -162,7 +170,6 @@ fn bound_by(
     value: &[u8],
     snapshot: lsm_tree::SeqNo,
 ) -> StorageResult<Declared> {
-    use coordinode_core::schema::definition::{LabelSchema, encode_label_schema_key};
     use coordinode_core::schema::label_id::LabelBinding;
     use lsm_tree::AbstractTree as _;
 
@@ -177,9 +184,9 @@ fn bound_by(
     let Some(body) = schema.get(&definition, snapshot)? else {
         return Ok(Declared::Unbound);
     };
-    let declared =
-        LabelSchema::from_msgpack(payload(&body)?).map_err(|e| undecodable(&definition, &e))?;
-    Ok(if declared.is_columnar() {
+    let rows = LabelSchema::row_facts_from_msgpack(payload(&body)?)
+        .map_err(|e| undecodable(&definition, &e))?;
+    Ok(if rows.columnar {
         Declared::Table(binding.id)
     } else {
         Declared::NoTable
@@ -215,6 +222,8 @@ pub(crate) struct StagedRows {
     label: LabelId,
     tree: String,
     rows: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// What the running statement paid for the nodes of `rows`.
+    room: TreeRoom,
 }
 
 /// See the [module docs](self). Undoes what it holds when it drops
@@ -250,9 +259,36 @@ impl TableTrees {
         self.created.iter().find(|created| created.table == table)
     }
 
+    /// Another statement pays for the rows staged from now on.
+    pub(crate) fn pay_rows_anew(&mut self) {
+        for staged in &mut self.staged {
+            staged.room = TreeRoom::found::<Vec<u8>, Vec<u8>>(staged.rows.len());
+        }
+    }
+
+    /// Bytes to pay before a row of `table` declared as `label` is staged
+    /// under `key`, beside the key and its value.
+    pub(crate) fn row_growth(&self, (table, label): (&str, LabelId), key: &[u8]) -> usize {
+        let staged = self
+            .staged
+            .iter()
+            .find(|staged| staged.label == label && staged.table == table);
+        let Some(staged) = staged else {
+            return TreeRoom::default().growth::<Vec<u8>, Vec<u8>>(0);
+        };
+        let growth = staged.room.growth::<Vec<u8>, Vec<u8>>(staged.rows.len());
+        // The rows are searched only when one more would need them.
+        if growth > 0 && staged.rows.contains_key(key) {
+            0
+        } else {
+            growth
+        }
+    }
+
     /// Stage a row of `table`, declared as `label` in the transaction's
-    /// view, which reads at `read_at`. The rows of a table all go into the
-    /// tree its first one found. Returns the value staged under `key` before.
+    /// view, which reads at `read_at`, the [`Self::row_growth`] of it paid.
+    /// The rows of a table all go into the tree its first one found. Returns
+    /// the value staged under `key` before.
     ///
     /// # Errors
     ///
@@ -262,8 +298,8 @@ impl TableTrees {
         engine: &StorageEngine,
         read_at: u64,
         (table, label): (&str, LabelId),
-        key: Vec<u8>,
-        value: Vec<u8>,
+        (key, value): (Vec<u8>, Vec<u8>),
+        growth: usize,
     ) -> StorageResult<Option<Vec<u8>>> {
         let at = match self
             .staged
@@ -280,11 +316,17 @@ impl TableTrees {
                     label,
                     tree,
                     rows: BTreeMap::new(),
+                    room: TreeRoom::default(),
                 });
                 self.staged.len() - 1
             }
         };
-        Ok(self.staged[at].rows.insert(key, value))
+        let staged = &mut self.staged[at];
+        let replaced = staged.rows.insert(key, value);
+        if replaced.is_none() {
+            staged.room.add(growth);
+        }
+        Ok(replaced)
     }
 
     /// Refuse a row of `table` whose tree `tree` is not the one the

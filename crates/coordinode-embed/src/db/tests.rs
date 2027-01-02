@@ -1,5 +1,30 @@
 use super::*;
 
+/// A statement stopped while its plan is chosen ends there, with that stop.
+/// Bug prevented: the stop was taken for a counter that may not answer, and
+/// the statement went on to plan a scan.
+#[test]
+fn a_stop_while_planning_is_no_answer_about_the_counter() {
+    use coordinode_core::budget::{BudgetStop, CancelFlag, QueryBudget};
+    let db = Database::open_in_memory().expect("open");
+    let count = "MATCH (n:Doc) RETURN count(n) AS a";
+    let plan = || (*db.cached_plan(count).expect("a plan").plan).clone();
+
+    let going = QueryBudget::new(0);
+    let chosen = db.plan_for_execution(plan(), &|| None, &going);
+    let explained = chosen.expect("the counter").explain();
+    assert!(explained.contains("NodeCountFromCounter"), "{explained}");
+
+    let flag = CancelFlag::default();
+    let stopped = QueryBudget::new(0).with_cancel(flag.clone());
+    flag.cancel();
+    let chosen = db.plan_for_execution(plan(), &|| None, &stopped);
+    assert!(
+        matches!(chosen, Err(BudgetStop::Cancelled)),
+        "planned on after the stop"
+    );
+}
+
 /// A session of another namespace works in that namespace alone: the same
 /// labels and keys written through each handle stay with it, a NodeId is
 /// drawn from the deployment's one allocator, and a name the deployment does
@@ -1774,42 +1799,148 @@ fn writes_past_the_statement_memory_limit_are_refused_and_leave_nothing() {
     assert_eq!(count(&db), Some(Value::Int(2000)));
 }
 
-/// A pattern subquery evaluated once per row holds its rows only while it is
-/// evaluated: a statement whose every row runs one stays within a limit that
-/// holds the result and one evaluation, however many rows run it.
+/// Values gathered and then only measured or cut are held to the statement's
+/// limit: the same rows gathered as short texts answer within it, and as long
+/// ones are refused with the memory stop, naming what it asked for. The
+/// database goes on answering, and within the default limit so do they.
 #[test]
-fn a_subquery_run_per_row_does_not_accumulate_against_the_limit() {
+fn a_gathered_list_is_held_to_the_statement_memory_limit() {
+    use coordinode_core::budget::BudgetStop;
     use coordinode_core::graph::types::Value;
+    const LIMIT: u64 = 256 << 10;
+    // Twice the limit when each is gathered with a pad of this many bytes.
+    const ROWS: i64 = 256;
+    const LONG: usize = 2 << 10;
     let dir = tempfile::tempdir().expect("tempdir");
     let db = Database::open(dir.path()).expect("open");
-    db.execute_cypher_shared(
-        "UNWIND range(1, 100) AS i CREATE (:P {i: i})-[:R]->(:Q {i: i})",
-        None,
-        None,
-        None,
-        None,
-    )
-    .expect("data");
-    // Every evaluation holds about 10 KiB; a hundred of them kept would be
-    // four times this limit.
-    let limit = StatementOptions {
-        query_memory_limit: Some(256 << 10),
+    let default = StatementOptions::default();
+    let small = StatementOptions {
+        query_memory_limit: Some(LIMIT),
         ..StatementOptions::default()
     };
-    for query in [
-        "MATCH (p:P) WHERE EXISTS { MATCH (p)-[:R]->(:Q) } RETURN count(p) AS n",
-        "MATCH (p:P) RETURN count { MATCH (p)-[:R]->(:Q) } AS n ORDER BY n LIMIT 1",
-        "MATCH (p:P) MATCH (q:Q {i: p.i}) RETURN count(q) AS n",
-        "MATCH (p:P) OPTIONAL MATCH (q:Q {i: p.i}) RETURN count(q) AS n",
-        "MATCH (p:P) CALL { WITH p MATCH (q:Q {i: p.i}) RETURN q } RETURN count(q) AS n",
-        "MATCH (p:P) FOREACH (x IN range(1, 10) | SET p.k = x) RETURN count(p) AS n",
+    let run = |query: &str, pad: usize, options: &StatementOptions| {
+        let pad = Value::String("x".repeat(pad));
+        let bound = std::collections::HashMap::from([("pad".to_string(), pad)]);
+        db.execute_cypher_shared_with(query, Some(bound), None, options)
+    };
+
+    for (made, expected) in [
+        ("size(l)", ROWS),
+        ("size(l[..10])", 10),
+        ("size([t IN l WHERE t <> ''])", ROWS),
     ] {
-        let rows = db
-            .execute_cypher_shared_with(query, None, None, &limit)
-            .unwrap_or_else(|e| panic!("{query}: {e:?}"))
-            .rows;
-        let expected = if query.contains("count {") { 1 } else { 100 };
-        assert_eq!(rows[0].get("n"), Some(&Value::Int(expected)), "{query}");
+        let query = format!(
+            "UNWIND range(1, {ROWS}) AS i WITH collect(toString(i) + $pad) AS l \
+             RETURN {made} AS n"
+        );
+        let short = run(&query, 1, &small).expect("the rows and a short list fit");
+        assert_eq!(
+            short.rows[0].get("n"),
+            Some(&Value::Int(expected)),
+            "{query}"
+        );
+        let refused = run(&query, LONG, &small);
+        assert!(
+            matches!(
+                refused,
+                Err(DatabaseError::Budget(BudgetStop::Memory {
+                    requested,
+                    used,
+                    limit: LIMIT,
+                })) if used <= LIMIT && requested > LIMIT - used
+            ),
+            "{query}: {refused:?}"
+        );
+        let next = run("RETURN 1 AS n", 1, &small).expect("the next statement");
+        assert_eq!(next.rows[0].get("n"), Some(&Value::Int(1)));
+        let whole = run(&query, LONG, &default).expect("within the default limit");
+        assert_eq!(
+            whole.rows[0].get("n"),
+            Some(&Value::Int(expected)),
+            "{query}"
+        );
+    }
+}
+
+/// What a clause or a pattern subquery run once per row reads is held only
+/// while it runs. Every run here holds more than 256 KiB that no result keeps:
+/// it fits beside the hundred rows it is run for, and a hundred kept do not.
+#[test]
+fn a_subquery_run_per_row_does_not_accumulate_against_the_limit() {
+    use coordinode_core::budget::BudgetStop;
+    use coordinode_core::graph::types::Value;
+    const ROWS: i64 = 100;
+    /// Bytes one run holds, at least.
+    const RUN: u64 = 256 << 10;
+    /// The rows themselves take under a KiB each and a run a few copies of
+    /// its text; the runs kept would be over three times this.
+    const LIMIT: u64 = 8 << 20;
+    const { assert!(ROWS as u64 * RUN > 3 * LIMIT) };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(dir.path()).expect("open");
+    let data = |query: &str| {
+        db.execute_cypher_shared(query, None, None, None, None)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+    };
+    data(&format!(
+        "UNWIND range(1, {ROWS}) AS i CREATE (:P {{i: i}})-[:R]->(:Q {{i: i, text: 'own'}})"
+    ));
+    // Met by every run and matched by none: its text is read and dropped.
+    let text = "x".repeat(RUN as usize);
+    data(&format!("CREATE (:Q {{i: 0, text: '{text}'}})"));
+
+    let within = |limit: u64, query: &str| {
+        let options = StatementOptions {
+            query_memory_limit: Some(limit),
+            ..StatementOptions::default()
+        };
+        db.execute_cypher_shared_with(query, None, None, &options)
+    };
+    let own = "MATCH (q:Q {i: p.i})<-[:R]-(o:P) WHERE q.text = 'own'";
+    let same = "MATCH (q:Q {i: p.i}) WHERE q.text = 'own'";
+    for (each, per_row) in [
+        (
+            format!("WHERE EXISTS {{ {own} }} RETURN count(p) AS n"),
+            false,
+        ),
+        (
+            format!("RETURN count {{ {own} }} AS n ORDER BY n LIMIT 1"),
+            true,
+        ),
+        (format!("{same} RETURN count(q) AS n"), false),
+        (format!("OPTIONAL {same} RETURN count(q) AS n"), false),
+        (
+            format!("CALL {{ WITH p {same} RETURN q }} RETURN count(q) AS n"),
+            false,
+        ),
+        (
+            // The list is made for each of the ten and only its size stored.
+            "FOREACH (x IN range(1, 10) | SET p.k = size(range(x, 20000))) RETURN count(p) AS n"
+                .to_owned(),
+            false,
+        ),
+    ] {
+        let query = |rows: i64| format!("MATCH (p:P) WITH p WHERE p.i <= {rows} WITH p {each}");
+        // One run, without room for what it holds.
+        let refused = within(RUN, &query(1));
+        assert!(
+            matches!(
+                refused,
+                Err(DatabaseError::Budget(BudgetStop::Memory { requested, limit: RUN, .. }))
+                    if requested >= RUN
+            ),
+            "{each}: {refused:?}"
+        );
+        for rows in [1, ROWS] {
+            let answer = within(LIMIT, &query(rows)).unwrap_or_else(|e| panic!("{each}: {e:?}"));
+            let expected = if per_row { 1 } else { rows };
+            assert_eq!(
+                answer.rows[0].get("n"),
+                Some(&Value::Int(expected)),
+                "{each}"
+            );
+        }
     }
 }
 
@@ -3115,22 +3246,28 @@ fn paged_cursor_empty_label_is_exhausted_immediately() {
 /// attachment to a transaction that is no longer open counts for nothing.
 #[test]
 fn show_transactions_lists_held_transactions_with_their_attachments() {
+    use coordinode_core::budget::{BudgetStop, MemoryCharge};
     use coordinode_core::graph::types::Value;
     use coordinode_core::operations::{OperationsView, SessionSnapshot};
     use coordinode_core::txn::command::TimeoutOutcome;
 
     struct MockOps {
-        attached: Vec<String>,
+        attached: Vec<TransactionId>,
     }
     impl OperationsView for MockOps {
-        fn sessions(&self) -> Vec<SessionSnapshot> {
-            vec![SessionSnapshot {
-                session_id: "s-1".into(),
-                peer: "10.0.0.9:42".into(),
+        fn sessions(
+            &self,
+            paid: &mut MemoryCharge<'_>,
+        ) -> Result<Vec<SessionSnapshot>, BudgetStop> {
+            let peer = "10.0.0.9:42";
+            paid.grow(peer.len() as u64)?;
+            Ok(vec![SessionSnapshot {
+                session_id: 1,
+                peer: peer.into(),
                 age_ms: 1234,
                 in_flight: 2,
                 attached: self.attached.clone(),
-            }]
+            }])
         }
     }
 
@@ -3152,7 +3289,7 @@ fn show_transactions_lists_held_transactions_with_their_attachments() {
     let ended = db.begin_transaction().expect("begin");
     db.rollback_transaction(ended).expect("rollback");
     db.set_operations_view(Arc::new(MockOps {
-        attached: vec![attached.to_string(), ended.to_string()],
+        attached: vec![attached, ended],
     }));
 
     let sessions = db.execute_cypher("SHOW SESSIONS").expect("show sessions");

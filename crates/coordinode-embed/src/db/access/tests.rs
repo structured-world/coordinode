@@ -1188,6 +1188,7 @@ fn a_principal_of_another_namespace_changes_nothing_here() {
 /// namespace. A right to read data is not a right to another's identity.
 #[test]
 fn show_change_streams_reveals_what_the_rights_allow() {
+    use coordinode_core::budget::{BudgetStop, MemoryCharge};
     use coordinode_core::graph::types::Value;
     use coordinode_core::operations::{
         ChangeStreamSnapshot, ChangeStreamTransport, ChangeStreamWait, OperationsView,
@@ -1196,10 +1197,15 @@ fn show_change_streams_reveals_what_the_rights_allow() {
 
     struct Streams;
     impl OperationsView for Streams {
-        fn sessions(&self) -> Vec<SessionSnapshot> {
-            Vec::new()
+        fn sessions(&self, _: &mut MemoryCharge<'_>) -> Result<Vec<SessionSnapshot>, BudgetStop> {
+            Ok(Vec::new())
         }
-        fn change_streams(&self) -> Vec<ChangeStreamSnapshot> {
+        fn change_streams(
+            &self,
+            paid: &mut MemoryCharge<'_>,
+        ) -> Result<Vec<ChangeStreamSnapshot>, BudgetStop> {
+            // More than the texts below take.
+            paid.grow(1 << 10)?;
             let stream = |namespace: &str, peer: &str, who: &str| ChangeStreamSnapshot {
                 transport: ChangeStreamTransport::Session,
                 namespace: namespace.into(),
@@ -1215,11 +1221,11 @@ fn show_change_streams_reveals_what_the_rights_allow() {
                 credit: Some(0),
                 waiting: ChangeStreamWait::Credit,
             };
-            vec![
+            Ok(vec![
                 stream("default", "10.0.0.1:1", "rita"),
                 stream("default", "10.0.0.2:2", "olga"),
                 stream("other", "10.0.0.3:3", "olga"),
-            ]
+            ])
         }
     }
 

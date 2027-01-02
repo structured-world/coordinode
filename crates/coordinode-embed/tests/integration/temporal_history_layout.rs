@@ -3,8 +3,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use coordinode_core::budget::BudgetStop;
 use coordinode_core::graph::types::Value;
-use coordinode_embed::Database;
+use coordinode_embed::{Database, DatabaseError};
 
 /// One year in microseconds, the valid-time unit.
 const YEAR: i64 = 365 * 24 * 3600 * 1_000_000;
@@ -206,4 +207,108 @@ fn a_history_layout_is_refused_where_no_history_is_laid_out() {
         assert!(db.execute_cypher(statement).is_err(), "{statement}");
     }
     assert_eq!(alter(&mut db, "entity"), ("entity".to_string(), 0));
+}
+
+/// Create an employee and correct their name once per name of `names`, each
+/// a commit of its own; returns the timestamp after each.
+fn hire(db: &mut Database, id: i64, from: i64, names: &[String]) -> Vec<u64> {
+    let mut known = Vec::new();
+    for (at, name) in names.iter().enumerate() {
+        let statement = if at == 0 {
+            "CREATE (:Emp {name: $name, badge: $id, valid_from: $from})"
+        } else {
+            "MATCH (n:Emp {badge: $id}) SET n.name = $name"
+        };
+        let params = [
+            ("name".to_string(), Value::String(name.clone())),
+            ("id".to_string(), Value::Int(id)),
+            ("from".to_string(), Value::Int(from)),
+        ];
+        let tx = db.begin_transaction().expect("begin");
+        db.execute_in_transaction(tx, statement, Some(params.into_iter().collect()))
+            .expect("write");
+        let commit = db.commit_transaction(tx).expect("commit").commit_ts;
+        known.push(commit.as_raw());
+    }
+    known
+}
+
+fn open_with_badges() -> Database {
+    let mut db = Database::open_in_memory().expect("open");
+    db.execute_cypher(
+        "CREATE NODE TYPE Emp TEMPORAL WITH \
+         (name: STRING, badge: INT, valid_from: INT, valid_to: INT)",
+    )
+    .expect("temporal label");
+    db
+}
+
+/// A history that does not fit the statement's memory is refused before it is
+/// read whole, and by the typed refusal; every answer, now and as of each
+/// commit, stays what it was, what moved before it stays moved, and the
+/// statement repeated with enough memory moves just the rest. Bug prevented:
+/// a history was read, decoded and rebuilt under no limit at all, whatever the
+/// statement's was.
+#[test]
+fn a_history_too_large_to_move_is_refused_and_moves_later() {
+    const LARGE: usize = 1 << 20;
+    let mut db = open_with_badges();
+    let from = now_us() - YEAR;
+    let mut names = vec!["bob".to_string()];
+    names.extend(('b'..='m').map(|letter| letter.to_string().repeat(LARGE)));
+    let mut known = hire(&mut db, 1, from, &["ada".to_string()]);
+    known.extend(hire(&mut db, 2, from, &names));
+    let answers = |db: &mut Database| -> Vec<Vec<String>> {
+        let past = known.iter().map(|at| held_at(db, from + 1, Some(*at)));
+        let mut all: Vec<_> = past.collect();
+        all.push(held_at(db, from + 1, None));
+        all
+    };
+    let before = answers(&mut db);
+    assert_eq!(before[1], ["ada", "bob"]);
+    assert_eq!(before[13], before[14]);
+
+    let ample = db.query_memory_limit();
+    let limit = 6 * LARGE as u64;
+    db.set_query_memory_limit(limit).expect("limit");
+    let refused = db.execute_cypher("ALTER LABEL Emp SET history.layout = 'time'");
+    match refused {
+        Err(DatabaseError::Budget(BudgetStop::Memory { limit: l, .. })) => assert_eq!(l, limit),
+        other => panic!("{other:?}"),
+    }
+    db.set_query_memory_limit(ample).expect("limit");
+    assert!(answers(&mut db) == before, "the refused move shows");
+
+    let (layout, moved) = alter(&mut db, "time");
+    assert_eq!(layout, "time");
+    // Of the second node: the state its creation stored, and for each change
+    // the end of the version before it and the one it opened.
+    let states = 2 * names.len() as i64 - 1;
+    assert_eq!(moved, states, "the first node moved already");
+    assert!(answers(&mut db) == before, "the finished move shows");
+    assert_eq!(alter(&mut db, "time").1, 0);
+}
+
+/// The memory a commit of the move held is free for the next: histories that
+/// together are many times the limit move under it, to every layout. Bug
+/// prevented: what each commit staged stayed charged until the statement
+/// ended.
+#[test]
+fn histories_larger_than_the_limit_together_move_under_it() {
+    const NODES: i64 = 24;
+    const LARGE: usize = 1 << 20;
+    let mut db = open_with_badges();
+    let from = now_us() - YEAR;
+    for id in 0..NODES {
+        hire(&mut db, id, from, &[format!("{id:02}").repeat(LARGE / 2)]);
+    }
+    let before = held_at(&mut db, from + 1, None);
+    assert_eq!(before.len(), NODES as usize);
+    let ample = db.query_memory_limit();
+    for layout in ["time", "both", "entity", "time"] {
+        db.set_query_memory_limit(12 * LARGE as u64).expect("limit");
+        assert_eq!(alter(&mut db, layout), (layout.to_string(), NODES));
+        db.set_query_memory_limit(ample).expect("limit");
+        assert!(held_at(&mut db, from + 1, None) == before, "{layout}");
+    }
 }

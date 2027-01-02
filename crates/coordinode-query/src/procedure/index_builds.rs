@@ -9,11 +9,14 @@
 use core::time::Duration;
 use std::sync::Arc;
 
+use coordinode_core::budget::{BatchedWork, BudgetStop, MemoryCharge};
 use coordinode_core::graph::types::Value;
 
 use super::{
     FieldSignature, Procedure, ProcedureError, ProcedureMode, ProcedureSignature, ValueType,
+    listed_rows_bytes, slots_bytes, text_value,
 };
+use crate::executor::row::push_charged;
 use crate::executor::runner::{ExecutionContext, ExecutionError, operation_value};
 use crate::index::{BuildPhase, BuildState, BuildStatus, GenerationId, IndexBuildService};
 
@@ -114,20 +117,42 @@ impl Procedure for IndexBuildProcedure {
         let builds = ctx.index_builds.ok_or_else(|| {
             ExecutionError::Unsupported("index builds are not available here".into())
         })?;
+        let width = self.signature.outputs.len();
         match self.kind {
-            Kind::List => Ok(builds.builds()?.iter().map(status_row).collect()),
+            Kind::List => {
+                let mut work = BatchedWork::new(&ctx.budget);
+                let mut paid = ctx.budget.empty_charge();
+                let mut rows = Vec::new();
+                builds.visit_builds(&ctx.budget.empty_charge(), |status| {
+                    work.add(1)?;
+                    paid.grow(slots_bytes(width))?;
+                    let row = status_row(&status, &mut paid)?;
+                    push_charged(&mut rows, row, &mut paid)?;
+                    Ok::<_, ExecutionError>(())
+                })?;
+                work.finish()?;
+                paid.keep_until_query_ends();
+                Ok(rows)
+            }
             Kind::Inspect => {
                 let operation = operation_arg(&self.signature.name, &args)?;
                 let wait = wait_arg(&self.signature.name, args.get(1))?;
                 ctx.await_called_build(builds, operation, wait)?;
+                let mut read = ctx.budget.empty_charge();
                 let status = builds
-                    .status(operation, Duration::ZERO)?
+                    .status_within(operation, Duration::ZERO, &mut read)?
                     .ok_or_else(|| unknown(&self.signature.name, operation))?;
-                Ok(vec![status_row(&status)])
+                let mut paid = ctx.budget.reserve(listed_rows_bytes(1, width))?;
+                let row = status_row(&status, &mut paid)?;
+                paid.keep_until_query_ends();
+                Ok(vec![row])
             }
             Kind::Cancel => {
                 let operation = operation_arg(&self.signature.name, &args)?;
-                cancel(builds, &self.signature.name, operation)
+                // Before the build is cancelled, which a refusal of the
+                // answer could not take back.
+                ctx.hold(listed_rows_bytes(1, width) + LONGEST_STATE)?;
+                cancel(ctx, builds, &self.signature.name, operation)
             }
             Kind::Repairs => {
                 let operation = operation_arg(&self.signature.name, &args)?;
@@ -138,28 +163,46 @@ impl Procedure for IndexBuildProcedure {
                     .mvcc_snapshot
                     .or(ctx.txn.adj_snapshot())
                     .unwrap_or_else(|| ctx.engine.view_snapshot());
-                Ok(builds
-                    .repairs_at(view, operation)?
-                    .ok_or_else(|| unknown(&self.signature.name, operation))?
-                    .into_iter()
-                    .map(|r| {
-                        vec![
+                // As many as the nodes the build repaired: each is counted
+                // and paid for as it is read.
+                let mut work = BatchedWork::new(&ctx.budget);
+                let mut paid = ctx.budget.empty_charge();
+                let mut rows = Vec::new();
+                let known =
+                    builds.visit_repairs_at(view, operation, &mut paid, |repair, paid| {
+                        work.add(1)?;
+                        // The row's slots; its place in the list is charged
+                        // as the list grows.
+                        paid.grow(slots_bytes(width))?;
+                        let row = vec![
                             // The id as `id(n)` returns it.
-                            Value::Int(r.node as i64),
-                            Value::String(r.property),
-                            Value::String(r.old),
-                            Value::String(r.new),
-                        ]
-                    })
-                    .collect())
+                            Value::Int(repair.node as i64),
+                            Value::String(repair.property),
+                            Value::String(repair.old),
+                            Value::String(repair.new),
+                        ];
+                        push_charged(&mut rows, row, paid)?;
+                        Ok::<_, ExecutionError>(())
+                    })?;
+                work.finish()?;
+                if !known {
+                    return Err(unknown(&self.signature.name, operation));
+                }
+                paid.keep_until_query_ends();
+                Ok(rows)
             }
         }
     }
 }
 
+/// What the longest text of a `state` column takes.
+pub(super) const LONGEST_STATE: u64 = "CANCELLED".len() as u64;
+
 /// Cancel build `operation`: a recorded build through its record, the build
-/// of a vector index declared with its dimension by stopping it here.
+/// of a vector index declared with its dimension by stopping it here. The
+/// caller paid for the row.
 fn cancel(
+    ctx: &ExecutionContext<'_>,
     builds: &IndexBuildService,
     procedure: &str,
     operation: GenerationId,
@@ -167,71 +210,61 @@ fn cancel(
     let cancelled = builds
         .cancel(operation)
         .map_err(ExecutionError::Unsupported)?;
-    let state = match builds.status(operation, Duration::ZERO)? {
-        Some(status) => state_value(&status),
-        // The build of a vector index declared with its dimension keeps no
-        // record: stopped here, it has no state left.
-        None if cancelled => Value::String("CANCELLED".into()),
-        None => return Err(unknown(procedure, operation)),
+    // The state a cancellation leaves is not read back: that read could be
+    // refused, and the build is cancelled already.
+    let state = if cancelled {
+        "CANCELLED"
+    } else {
+        let mut read = ctx.budget.empty_charge();
+        let status = builds
+            .status_within(operation, Duration::ZERO, &mut read)?
+            .ok_or_else(|| unknown(procedure, operation))?;
+        state(&status)
     };
     Ok(vec![vec![
         Value::Int(operation_value(operation)),
         Value::Bool(cancelled),
-        state,
+        Value::String(state.into()),
     ]])
 }
 
-/// One build as the status columns show it.
-fn status_row(status: &BuildStatus) -> Vec<Value> {
+/// One build as the status columns show it, its texts charged to `paid`,
+/// which has paid for the row.
+fn status_row(status: &BuildStatus, paid: &mut MemoryCharge<'_>) -> Result<Vec<Value>, BudgetStop> {
     let index = status.index.as_ref();
-    vec![
+    let record = status.record.as_ref();
+    let phase = status.phase.map(|phase| match phase {
+        BuildPhase::AwaitingSeat => "AWAITING_SEAT",
+        BuildPhase::AwaitingOlderTransactions => "AWAITING_OLDER_TRANSACTIONS",
+        BuildPhase::Indexing { .. } => "INDEXING",
+    });
+    let renamed = record.and_then(|r| r.on_duplicate.as_ref());
+    let mut text = |text: Option<&str>| text.map_or(Ok(Value::Null), |text| text_value(text, paid));
+    Ok(vec![
         Value::Int(operation_value(status.generation)),
-        index
-            .and_then(|i| i.name.clone())
-            .map_or(Value::Null, Value::String),
-        index.map_or(Value::Null, |i| Value::String(i.label.clone())),
-        state_value(status),
-        status.phase.map_or(Value::Null, |p| {
-            Value::String(
-                match p {
-                    BuildPhase::AwaitingSeat => "AWAITING_SEAT",
-                    BuildPhase::AwaitingOlderTransactions => "AWAITING_OLDER_TRANSACTIONS",
-                    BuildPhase::Indexing { .. } => "INDEXING",
-                }
-                .into(),
-            )
-        }),
+        text(index.and_then(|i| i.name.as_deref()))?,
+        text(index.map(|i| i.label.as_str()))?,
+        text(Some(state(status)))?,
+        text(phase)?,
         status
             .indexed()
             .map_or(Value::Null, |n| Value::Int(count(n))),
-        status
-            .failure()
-            .map_or(Value::Null, |f| Value::String(f.to_string())),
-        status
-            .record
-            .as_ref()
-            .and_then(|r| r.on_duplicate.as_ref())
-            .map_or(Value::Null, |r| Value::String(r.property.clone())),
-        status
-            .record
-            .as_ref()
-            .map_or(Value::Null, |r| Value::Int(count(r.repaired))),
-    ]
+        text(status.failure())?,
+        text(renamed.map(|r| r.property.as_str()))?,
+        record.map_or(Value::Null, |r| Value::Int(count(r.repaired))),
+    ])
 }
 
 /// The `state` column: the record's state, or `RUNNING` for a build this
 /// member runs for itself, which keeps no record.
-fn state_value(status: &BuildStatus) -> Value {
-    Value::String(
-        match status.record.as_ref().map(|r| &r.state) {
-            Some(BuildState::Accepted) => "ACCEPTED",
-            Some(BuildState::Running { .. }) | None => "RUNNING",
-            Some(BuildState::Published) => "PUBLISHED",
-            Some(BuildState::Failed { .. }) => "FAILED",
-            Some(BuildState::Cancelled) => "CANCELLED",
-        }
-        .into(),
-    )
+fn state(status: &BuildStatus) -> &'static str {
+    match status.record.as_ref().map(|r| &r.state) {
+        Some(BuildState::Accepted) => "ACCEPTED",
+        Some(BuildState::Running { .. }) | None => "RUNNING",
+        Some(BuildState::Published) => "PUBLISHED",
+        Some(BuildState::Failed { .. }) => "FAILED",
+        Some(BuildState::Cancelled) => "CANCELLED",
+    }
 }
 
 /// A count as a query value.

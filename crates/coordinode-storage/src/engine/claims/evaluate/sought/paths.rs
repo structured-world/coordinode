@@ -16,9 +16,10 @@ use coordinode_core::schema::definition::EdgeDiscriminator;
 use coordinode_core::txn::sought::{Crossing, SoughtHop, SoughtPath, SoughtRelationship};
 use rustc_hash::FxHashMap;
 
-use super::super::decode_posting;
+use super::super::edge_type::Definition;
+use super::super::{PaidPosting, committed_posting, grown_bytes, make_room};
 use super::conditions::{Identities, decoded_under};
-use super::{Search, UnseenMatch, later};
+use super::{Search, UnseenMatch, later, same_content};
 use crate::engine::partition::Partition;
 use crate::error::{StorageError, StorageResult};
 
@@ -92,26 +93,32 @@ impl Step {
 
 /// A relationship type as far as crossing one of it goes.
 pub(super) struct KnownType {
-    pub(super) name: String,
+    pub(super) name: std::rc::Rc<str>,
     /// The property a key of the type ends with.
     pub(super) identity: Option<EdgeDiscriminator>,
     /// What the key tells apart are versions of one relationship.
     pub(super) has_versions: bool,
 }
 
-/// The types a relationship can be of.
-enum Types<'w> {
-    Named(&'w [String]),
-    Every(std::rc::Rc<[String]>),
+/// The names of every relationship type, with what pays for them.
+pub(super) struct TypeNames<'e> {
+    names: Vec<String>,
+    _paid: Option<MemoryCharge<'e>>,
 }
 
-impl core::ops::Deref for Types<'_> {
+/// The types a relationship can be of.
+enum Types<'w, 'e> {
+    Named(&'w [String]),
+    Every(std::rc::Rc<TypeNames<'e>>),
+}
+
+impl core::ops::Deref for Types<'_, '_> {
     type Target = [String];
 
     fn deref(&self) -> &[String] {
         match self {
             Self::Named(names) => names,
-            Self::Every(names) => names,
+            Self::Every(every) => &every.names,
         }
     }
 }
@@ -139,11 +146,17 @@ impl<'s> Paths<'s> {
     pub(super) fn new(
         paths: impl Iterator<Item = &'s SoughtPath>,
         budget: Option<&'s QueryBudget>,
-    ) -> Self {
-        Self {
-            paths: paths.map(|path| (path, FxHashMap::default())).collect(),
-            held: budget.map(QueryBudget::empty_charge),
+    ) -> StorageResult<Self> {
+        let mut held = budget.map(QueryBudget::empty_charge);
+        let mut listed = Vec::new();
+        for path in paths {
+            make_room(&mut listed, &mut held)?;
+            listed.push((path, FxHashMap::default()));
         }
+        Ok(Self {
+            paths: listed,
+            held,
+        })
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -179,7 +192,10 @@ impl<'s> Paths<'s> {
             let path = self.paths[at].0;
             match ends_in_hand(path) {
                 Some(ends) => self.between(at, ends, search)?,
-                None => anywhere.push(at),
+                None => {
+                    make_room(&mut anywhere, &mut self.held)?;
+                    anywhere.push(at);
+                }
             }
         }
         if anywhere.is_empty() {
@@ -320,11 +336,8 @@ impl<'s> Paths<'s> {
                 } else {
                     encode_adj_key_reverse(edge_type, node)
                 };
-                let Some(posting) = search.engine.get(Partition::Adj, &key)? else {
-                    continue;
-                };
-                let _members = search.reserve_members(posting.len())?;
-                for &next in decode_posting(&posting)?.as_slice() {
+                let (_paid, members) = search.committed_posting(&key)?;
+                for &next in members.as_slice() {
                     search.work(1)?;
                     let next = NodeId::from_raw(next);
                     let (source, target) = if outgoing { (node, next) } else { (next, node) };
@@ -375,13 +388,15 @@ impl<'s> Paths<'s> {
                 Side::Start => route.crossed.push_front((hop, step)),
                 Side::End => route.crossed.push_back((hop, step)),
             }
-            if self.follows_hop(at, route, to, rest, search)? {
-                return Ok(true);
-            }
+            let follows = self.follows_hop(at, route, to, rest, search);
+            // Whatever it found, the step goes before what pays for it.
             match side {
                 Side::Start => route.crossed.pop_front(),
                 Side::End => route.crossed.pop_back(),
             };
+            if follows? {
+                return Ok(true);
+            }
         }
         Ok(false)
     }
@@ -429,17 +444,21 @@ impl<'s> Paths<'s> {
         let mut any = false;
         for hop in among.iter().flat_map(|&at| &self.paths[at].0.hops) {
             any |= hop.relationship.types.is_empty();
-            types.extend(hop.relationship.types.iter().map(String::as_str));
+            for edge_type in &hop.relationship.types {
+                make_room(&mut types, &mut self.held)?;
+                types.push(edge_type);
+            }
+        }
+        if any {
+            types.clear();
         }
         types.sort_unstable();
         types.dedup();
-        let prefixes = if any {
-            vec![b"adj:".to_vec()]
-        } else {
-            let prefix = |edge_type: &&str| adj_key_prefix(edge_type, AdjDirection::Out);
-            types.iter().map(prefix).collect()
-        };
-        for prefix in prefixes {
+        let every = any.then(|| b"adj:".to_vec());
+        let named = types
+            .iter()
+            .map(|edge_type| adj_key_prefix(edge_type, AdjDirection::Out));
+        for prefix in every.into_iter().chain(named) {
             // The first key past the prefix: ';' follows ':'.
             let mut past = prefix.clone();
             past.pop();
@@ -474,10 +493,9 @@ impl<'s> Paths<'s> {
         among: &[usize],
         search: &mut Search<'_>,
     ) -> StorageResult<()> {
-        let keys = search
-            .engine
-            .changed_keys_since(Partition::EdgeProp, search.unseen_from)?;
-        for key in &keys {
+        // Kept with what pays for them, which goes after them.
+        let keys = search.changed_keys(Partition::EdgeProp)?;
+        for key in &keys.0 {
             search.work(1)?;
             let (edge_type, source, target) = match split_discriminated_edgeprop_key(key) {
                 Some((edge_type, source, target, _)) => (edge_type, source, target),
@@ -495,7 +513,7 @@ impl<'s> Paths<'s> {
             if !sought {
                 continue;
             }
-            if let Some((_, commit_ts)) = search.engine.get_versioned(Partition::EdgeProp, key)? {
+            if let Some(commit_ts) = search.engine.record_version(Partition::EdgeProp, key)? {
                 self.judge(among, relationship, commit_ts, search)?;
             }
         }
@@ -615,10 +633,12 @@ impl<'s> Paths<'s> {
                 instance,
             };
             route.crossed.push_back((hop, step));
-            if self.follows(at, &mut route, back, Some(on), search)? {
+            let follows = self.follows(at, &mut route, back, Some(on), search);
+            // Whatever it found, the step goes before what pays for it.
+            route.crossed.pop_back();
+            if follows? {
                 return Ok(true);
             }
-            route.crossed.pop_back();
         }
         Ok(false)
     }
@@ -701,11 +721,8 @@ impl<'s> Paths<'s> {
                 } else {
                     encode_adj_key_reverse(edge_type, node)
                 };
-                let Some(posting) = search.engine.get(Partition::Adj, &key)? else {
-                    continue;
-                };
-                let _members = search.reserve_members(posting.len())?;
-                for &next in decode_posting(&posting)?.as_slice() {
+                let (_paid, members) = search.committed_posting(&key)?;
+                for &next in members.as_slice() {
                     search.work(1)?;
                     let next = NodeId::from_raw(next);
                     let to = Crossed {
@@ -731,19 +748,28 @@ impl<'e> Search<'e> {
         self.latest = later(self.latest, found);
     }
 
+    /// The neighbours the adjacency `key` holds as committed now, none where
+    /// there is no such row, with what pays for them.
+    fn committed_posting(&self, key: &[u8]) -> StorageResult<PaidPosting<'e>> {
+        committed_posting(self.engine, key, self.budget)
+    }
+
     /// The types `wanted` can be of: the ones it names, or every one there
     /// is.
-    fn types_of<'w>(&mut self, wanted: &'w SoughtRelationship) -> StorageResult<Types<'w>> {
+    fn types_of<'w>(&mut self, wanted: &'w SoughtRelationship) -> StorageResult<Types<'w, 'e>> {
         if !wanted.types.is_empty() {
             return Ok(Types::Named(&wanted.types));
         }
         if let Some(known) = &self.edge_types {
             return Ok(Types::Every(std::rc::Rc::clone(known)));
         }
-        let names: std::rc::Rc<[String]> =
-            crate::engine::metadata::edge_type_names(self.engine)?.into();
-        self.edge_types = Some(std::rc::Rc::clone(&names));
-        Ok(Types::Every(names))
+        let mut paid = self.budget.map(QueryBudget::empty_charge);
+        let every = std::rc::Rc::new(TypeNames {
+            names: crate::engine::metadata::edge_type_names(self.engine, paid.as_mut())?,
+            _paid: paid,
+        });
+        self.edge_types = Some(std::rc::Rc::clone(&every));
+        Ok(Types::Every(every))
     }
 
     /// When the adjacency from its source took `relationship` in since the
@@ -789,7 +815,7 @@ impl<'e> Search<'e> {
             if self
                 .engine
                 .written_since_snapshot(Partition::EdgeProp, &key, self.unseen_from)?
-                && let Some((_, written)) = self.engine.get_versioned(Partition::EdgeProp, &key)?
+                && let Some(written) = self.engine.record_version(Partition::EdgeProp, &key)?
             {
                 latest = latest.max(Some(written));
             }
@@ -805,12 +831,11 @@ impl<'e> Search<'e> {
     ) -> StorageResult<bool> {
         let (edge_type, source, target) = relationship;
         let key = encode_adj_key_forward(edge_type, source);
-        let Some(posting) = self.engine.get(Partition::Adj, &key)? else {
-            return Ok(false);
+        let there = {
+            let (_paid, members) = self.committed_posting(&key)?;
+            members.contains(target.as_raw())
         };
-        let _members = self.reserve_members(posting.len())?;
-        Ok(decode_posting(&posting)?.contains(target.as_raw())
-            && self.holds_properties(wanted, relationship)?)
+        Ok(there && self.holds_properties(wanted, relationship)?)
     }
 
     /// Whether a relationship kept between the pair holds every property
@@ -848,13 +873,19 @@ impl<'e> Search<'e> {
         (source, target): (NodeId, NodeId),
         told_apart: bool,
     ) -> StorageResult<(Identities, Option<MemoryCharge<'e>>)> {
-        let relationship = (known.name.as_str(), source, target);
+        let relationship = (&*known.name, source, target);
         let mut paid = self.budget.map(QueryBudget::empty_charge);
         // The versions of a temporal relationship are one.
         if !told_apart || known.has_versions || known.identity.is_none() {
-            let there = self.holds_properties(wanted, relationship)?;
-            return Ok((there.then_some(None).into_iter().collect(), paid));
+            let mut found: Identities = Vec::new();
+            if self.holds_properties(wanted, relationship)? {
+                make_room(&mut found, &mut paid)?;
+                found.push(None);
+            }
+            return Ok((found, paid));
         }
+        // The two counts beside the bytes of each.
+        const SHARED: usize = 2 * size_of::<usize>();
         let mut found: Identities = Vec::new();
         let pair = temporal_edgeprop_pair_prefix(&known.name, source, target);
         for guard in self.engine.prefix_scan(Partition::EdgeProp, &pair)? {
@@ -868,9 +899,9 @@ impl<'e> Search<'e> {
                 }
             }
             let identity = &key[pair.len()..];
+            make_room(&mut found, &mut paid)?;
             if let Some(paid) = &mut paid {
-                // The list of them grows to twice what it holds at most.
-                let entry = 2 * size_of::<Option<std::rc::Rc<[u8]>>>() + identity.len();
+                let entry = (SHARED + identity.len()).next_multiple_of(align_of::<usize>());
                 paid.grow(entry as u64)?;
             }
             found.push(Some(identity.into()));
@@ -883,14 +914,23 @@ impl<'e> Search<'e> {
         if let Some(known) = self.known_types.get(name) {
             return Ok(std::rc::Rc::clone(known));
         }
-        let definition = crate::engine::cardinality::load_edge_type(self.engine, name)?;
+        let definition = Definition::of(self.engine, None, name, self.budget)?;
+        let definition = definition.as_ref().map(|definition| &definition.schema);
+        let identity = definition.and_then(|definition| definition.discriminator());
+        // The two counts of each of the shared parts.
+        const SHARED: usize = 4 * size_of::<usize>();
+        let texts = name.len() + identity.map_or(0, |identity| identity.column.len());
+        self.closures.keep(
+            grown_bytes::<(std::rc::Rc<str>, std::rc::Rc<KnownType>)>()
+                + (size_of::<KnownType>() + SHARED + texts) as u64,
+        )?;
+        let name: std::rc::Rc<str> = name.into();
         let known = std::rc::Rc::new(KnownType {
-            name: name.to_owned(),
-            identity: definition.as_ref().and_then(|d| d.discriminator().cloned()),
-            has_versions: definition.is_some_and(|d| d.is_start_identified()),
+            name: std::rc::Rc::clone(&name),
+            identity: identity.cloned(),
+            has_versions: definition.is_some_and(|definition| definition.is_start_identified()),
         });
-        self.known_types
-            .insert(name.to_owned(), std::rc::Rc::clone(&known));
+        self.known_types.insert(name, std::rc::Rc::clone(&known));
         Ok(known)
     }
 
@@ -918,7 +958,7 @@ impl<'e> Search<'e> {
         for property in &wanted.properties {
             let field = self.field_of(property)?;
             let holds = match stored.iter().rev().find(|(id, _)| Some(*id) == field) {
-                Some((_, value)) => value.same_value(&property.value),
+                Some((_, value)) => same_content(value, &property.value, &[], self.budget)?,
                 None => named_by(&property.name, &property.value),
             };
             if !holds {
@@ -935,15 +975,6 @@ impl<'e> Search<'e> {
             + path.hops.len();
         self.budget
             .map(|budget| budget.reserve(bytes as u64))
-            .transpose()
-            .map_err(StorageError::Budget)
-    }
-
-    /// Pay for a list decoded from `bytes` bytes: each member takes one at
-    /// least.
-    fn reserve_members(&self, bytes: usize) -> StorageResult<Option<MemoryCharge<'e>>> {
-        self.budget
-            .map(|budget| budget.reserve((bytes * size_of::<u64>()) as u64))
             .transpose()
             .map_err(StorageError::Budget)
     }

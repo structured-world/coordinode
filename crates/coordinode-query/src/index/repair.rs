@@ -132,8 +132,15 @@ pub(crate) fn rename_duplicate(
             ("new".to_string(), Value::String(new.clone())),
         ]);
         let mut plan = template.clone();
-        plan.substitute_params(&params);
-        match attempt(service, env, build, &plan, params, node, old, &new)? {
+        // One statement over one duplicate value: the default limit of any
+        // statement, with no deadline of a client to inherit.
+        let budget = Arc::new(coordinode_core::budget::QueryBudget::new(
+            coordinode_core::budget::DEFAULT_QUERY_MEMORY_LIMIT,
+        ));
+        let mut bound = budget.empty_charge();
+        plan.substitute_params(&params, &mut bound)?;
+        let within = Arc::clone(&budget);
+        match attempt(service, env, build, &plan, params, node, old, &new, within)? {
             Attempt::Committed => return Ok(Repaired::Done),
             Attempt::Changed => return Ok(Repaired::Changed),
             Attempt::Taken => continue,
@@ -165,6 +172,7 @@ fn attempt(
     node: NodeId,
     old: &str,
     new: &str,
+    budget: Arc<coordinode_core::budget::QueryBudget>,
 ) -> Result<Attempt, BackfillError> {
     let engine = env.engine();
     let mut fields = env.fields().map_err(BackfillError::Repair)?;
@@ -219,11 +227,7 @@ fn attempt(
         mvcc_read_ts: read_ts,
         procedures: None,
         advisor: None,
-        // One statement over one duplicate value: the default limit of any
-        // statement, with no deadline of a client to inherit.
-        budget: Arc::new(coordinode_core::budget::QueryBudget::new(
-            coordinode_core::budget::DEFAULT_QUERY_MEMORY_LIMIT,
-        )),
+        budget,
         // Set from the plan when it starts.
         unaccounted_operator: None,
         step: crate::executor::runner::StatementStep::Whole,
@@ -249,7 +253,7 @@ fn attempt(
         foreach_scope: None,
         feedback_cache: None,
         schema_label_cache: HashMap::new(),
-        label_schema_cache: HashMap::new(),
+        label_schema_cache: Default::default(),
         member_cache: Default::default(),
         text_searches: Default::default(),
         asked_revisions: None,

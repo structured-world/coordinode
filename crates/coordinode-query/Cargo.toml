@@ -16,7 +16,7 @@ cjk-ko = ["coordinode-search/cjk-ko"]
 cjk = ["coordinode-search/cjk"]
 # Pause points for tests of other crates: a certification stops after its
 # proof until the test lets it go on.
-test-hooks = []
+test-hooks = ["coordinode-core/test-hooks"]
 
 [dependencies]
 coordinode-core = { workspace = true }
@@ -38,10 +38,13 @@ parking_lot = { workspace = true }
 rayon = { workspace = true }
 rustc-hash = { workspace = true }
 # A node's label set kept inline on the write and build paths.
-smallvec = "1"
+smallvec = { version = "1", features = ["const_generics"] }
 rand = { workspace = true }
 time = { workspace = true }
-regex = "1"
+# The parts a regular expression is made and searched with, apart, so that a
+# statement pays for each before it is made.
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "unicode", "hybrid", "nfa-thompson", "perf-inline"] }
+regex-syntax = "0.8"
 unicode-normalization = "0.1"
 # Scratch files an index check spills its sorted runs to.
 tempfile = { workspace = true }
@@ -53,10 +56,14 @@ metrics = { workspace = true }
 coordinode-workspace-hack = { version = "0.1", path = "../coordinode-workspace-hack" }
 
 [dev-dependencies]
+# How often a statement waiting for an index parked.
+coordinode-core = { workspace = true, features = ["test-hooks"] }
 coordinode-search = { workspace = true, features = ["test-hooks"] }
 criterion = { workspace = true }
 coordinode-embed = { workspace = true }
 coordinode-test-fixtures = { workspace = true }
+# Compares what a statement allocates with what it is charged.
+tracking-allocator = { version = "0.4", default-features = false }
 serde_json = { workspace = true }
 # RFC 3339 instants the time-travel tests write.
 time = { workspace = true, features = ["formatting"] }

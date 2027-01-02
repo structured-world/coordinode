@@ -284,6 +284,20 @@ impl SourceTracker {
         snaps
     }
 
+    /// What the list [`Self::snapshot`] returns allocates.
+    pub(crate) fn snapshot_bytes(&self) -> u64 {
+        self.sources
+            .iter()
+            .map(|s| {
+                size_of::<SourceLocationSnapshot>()
+                    + s.file.len()
+                    + s.function.len()
+                    + s.app.len()
+                    + s.version.len()
+            })
+            .sum::<usize>() as u64
+    }
+
     /// Number of tracked sources.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {

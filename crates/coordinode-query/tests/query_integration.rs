@@ -9,7 +9,7 @@
 use coordinode_core::graph::edge::PostingList;
 use coordinode_core::graph::intern::FieldInterner;
 use coordinode_core::graph::node::{NodeId, NodeIdAllocator, NodeRecord};
-use coordinode_core::graph::types::Value;
+use coordinode_core::graph::types::{Value, map_nodes_bytes};
 use coordinode_query::cypher::parse;
 use coordinode_query::executor::{AdaptiveConfig, ExecutionContext, WriteStats, execute};
 use coordinode_query::index::{
@@ -94,7 +94,7 @@ fn make_test_ctx<'a>(
         foreach_scope: None,
         feedback_cache: None,
         schema_label_cache: std::collections::HashMap::new(),
-        label_schema_cache: std::collections::HashMap::new(),
+        label_schema_cache: Default::default(),
         member_cache: Default::default(),
         text_searches: Default::default(),
         asked_revisions: None,
@@ -2669,6 +2669,91 @@ fn distinct_and_grouping_keep_exact_equality() {
     assert_eq!(projected[0].get("hi"), Some(&Value::Int(4999)));
 }
 
+/// The nodes in a list rows are grouped by are nodes after the grouping, also
+/// where an aggregate is given the name of the path they come from, or a map
+/// stands among them.
+#[test]
+fn a_list_grouped_by_keeps_what_its_elements_are() {
+    let (_fx, mut interner) = setup_social_graph();
+    let path = "MATCH p = (:Person {name: 'Alice'})-[:KNOWS]->(b:Person {name: 'Bob'})";
+    for (list, last) in [("nodes(p) + b", "Bob"), ("nodes(p) + {name: 'Eve'}", "Eve")] {
+        let query = format!(
+            "{path} WITH {list} AS ns, count(*) AS p RETURN [x IN ns | x.name] AS names, p"
+        );
+        let rows = run_cypher(&query, &_fx.engine, &mut interner);
+        let names = ["Alice", "Bob", last].map(|name| Value::String(name.into()));
+        assert_eq!(rows.len(), 1, "{query}");
+        assert_eq!(
+            rows[0].get("names"),
+            Some(&Value::Array(names.to_vec())),
+            "{query}"
+        );
+        assert_eq!(rows[0].get("p"), Some(&Value::Int(1)), "{query}");
+    }
+}
+
+/// A computed item is computed, and a group key goes to its own column,
+/// whatever other columns are called. Bugs prevented: `size([size])` returned
+/// the variable `size`; two keys calling one function, or a key and an
+/// aggregate given a variable's name, shared one column.
+#[test]
+fn a_projected_value_is_not_taken_for_a_column_of_its_name() {
+    let (_fx, mut interner) = setup_social_graph();
+    let engine = &_fx.engine;
+    let ints = |row: &[(&str, i64)]| -> coordinode_query::executor::Row {
+        row.iter()
+            .map(|(name, value)| ((*name).to_string(), Value::Int(*value)))
+            .collect()
+    };
+    for (query, expected) in [
+        (
+            "UNWIND [41, 42] AS size RETURN size AS i, size([size]) AS n ORDER BY i",
+            vec![ints(&[("i", 41), ("n", 1)]), ints(&[("i", 42), ("n", 1)])],
+        ),
+        (
+            "UNWIND [1, 2] AS x \
+             RETURN abs(x) AS a, abs(x + 10) AS b, count(*) AS n ORDER BY a",
+            vec![
+                ints(&[("a", 1), ("b", 11), ("n", 1)]),
+                ints(&[("a", 2), ("b", 12), ("n", 1)]),
+            ],
+        ),
+        // The same groups made by a WITH, their columns read by what follows.
+        (
+            "UNWIND [1, 2] AS x WITH abs(x) AS a, abs(x + 10) AS b, count(*) AS n \
+             WHERE b > 11 RETURN a, b, n",
+            vec![ints(&[("a", 2), ("b", 12), ("n", 1)])],
+        ),
+        // A computed key given the name of the variable another key is.
+        (
+            "UNWIND [1, -1, 2] AS x RETURN x AS y, abs(x) AS x, count(*) AS n ORDER BY y",
+            vec![
+                ints(&[("y", -1), ("x", 1), ("n", 1)]),
+                ints(&[("y", 1), ("x", 1), ("n", 1)]),
+                ints(&[("y", 2), ("x", 2), ("n", 1)]),
+            ],
+        ),
+        // An aggregate given it, and a variable called as one.
+        (
+            "UNWIND [5, 5, 6] AS count \
+             RETURN count AS c, count(*) AS n, sum(count) AS count ORDER BY c",
+            vec![
+                ints(&[("c", 5), ("n", 2), ("count", 10)]),
+                ints(&[("c", 6), ("n", 1), ("count", 6)]),
+            ],
+        ),
+        // A name a property key's column stands under: nothing but what is
+        // asked for is returned.
+        (
+            "UNWIND [{k: 1}, {k: 1}] AS c RETURN c.k AS k, count(*) AS c",
+            vec![ints(&[("k", 1), ("c", 2)])],
+        ),
+    ] {
+        let rows = run_cypher(query, engine, &mut interner);
+        assert_eq!(rows, expected, "{query}");
+    }
+}
+
 #[test]
 fn distinct_with_float_values() {
     let (_fx, mut interner) = setup_social_graph();
@@ -4592,20 +4677,28 @@ fn text_match_answers_are_charged_with_their_values() {
         }),
         negated: false,
     };
-    let mut peak = |rows: &LogicalOp| {
-        plan.root = LogicalOp::Filter {
-            input: Box::new(rows.clone()),
-            predicate: untitled.clone(),
-        };
+    let mut run = |root: LogicalOp| {
+        plan.root = root;
         let allocator = NodeIdAllocator::resume_from(NodeId::from_raw(1000));
         let mut ctx = make_test_ctx(&fx.engine, &mut interner, &allocator);
-        assert!(execute(&plan, &mut ctx).unwrap().is_empty());
-        ctx.budget.memory_peak()
+        let rows = execute(&plan, &mut ctx).unwrap();
+        (rows, ctx.budget.memory_used())
     };
-    let without = peak(scan);
-    let with = peak(&input);
-    let entry = coordinode_core::graph::types::map_entry_bytes(column);
-    let held = ROWS * (entry + core::mem::size_of::<Value>() as u64);
+    let mut used = |rows: &LogicalOp| {
+        let (kept, used) = run(LogicalOp::Filter {
+            input: Box::new(rows.clone()),
+            predicate: untitled.clone(),
+        });
+        assert!(kept.is_empty());
+        used
+    };
+    let without = used(scan);
+    let with = used(&input);
+    let (answered, _) = run(LogicalOp::clone(&input));
+    assert_eq!(answered.len() as u64, ROWS);
+    let columns = answered[0].len();
+    let entry = map_nodes_bytes(columns) - map_nodes_bytes(columns - 1);
+    let held = ROWS * (entry + column.len() as u64);
     assert_eq!(with, without + held, "{without} bytes without the answers");
 }
 
@@ -10658,15 +10751,39 @@ fn test_merge_all_on_create_set() {
         &allocator,
     );
     assert_eq!(rows.len(), 2, "2 P nodes × 1 Q node = 2 edges");
+    let stored = "MATCH (a:P)-[r:CONNECTS]->(:Q) RETURN a.id AS key, r.weight AS value";
+    let created = [("1", 1), ("2", 1)];
+    assert_stored(stored, &created, engine, &mut interner, &allocator);
 
     // Second run: ON MATCH path, same 2 edges returned.
     let rows2 = run_cypher_with_alloc(
-        "MERGE ALL (a:P)-[r:CONNECTS]->(b:Q) ON CREATE SET r.weight = 1 RETURN r.__type__",
+        "MERGE ALL (a:P)-[r:CONNECTS]->(b:Q) ON CREATE SET r.weight = 2 RETURN r.__type__",
         engine,
         &mut interner,
         &allocator,
     );
     assert_eq!(rows2.len(), 2, "second run: idempotent, 2 edges found");
+    assert_stored(stored, &created, engine, &mut interner, &allocator);
+}
+
+/// `query`, run apart, answers with these keys and values, in any order.
+fn assert_stored(
+    query: &str,
+    expected: &[(&str, i64)],
+    engine: &StorageEngine,
+    interner: &mut FieldInterner,
+    allocator: &NodeIdAllocator,
+) {
+    let rows = run_cypher_with_alloc(query, engine, interner, allocator);
+    let mut found: Vec<_> = rows
+        .iter()
+        .map(|row| match (row.get("key"), row.get("value")) {
+            (Some(Value::String(key)), Some(Value::Int(value))) => (key.as_str(), *value),
+            other => panic!("{query}: {other:?}"),
+        })
+        .collect();
+    found.sort_unstable();
+    assert_eq!(found, expected, "{query}");
 }
 
 /// MERGE ALL does NOT error on ambiguous target (unlike MERGE).
@@ -10731,7 +10848,8 @@ fn test_merge_all_on_match_set() {
 
     // Second run with ON MATCH SET — both edges exist, SET fires for each.
     let rows = run_cypher_with_alloc(
-        "MERGE ALL (a:Host)-[r:CALLS]->(b:Service {name: 'svc'}) ON MATCH SET r.visited = 1 RETURN r.__type__",
+        "MERGE ALL (a:Host)-[r:CALLS]->(b:Service {name: 'svc'}) \
+         ON CREATE SET r.visited = 2 ON MATCH SET r.visited = 1 RETURN r.__type__",
         engine,
         &mut interner,
         &allocator,
@@ -10741,6 +10859,13 @@ fn test_merge_all_on_match_set() {
         rows.len(),
         2,
         "2 hosts × 1 service = 2 existing edges, ON MATCH fires"
+    );
+    assert_stored(
+        "MATCH (a:Host)-[r:CALLS]->(:Service) RETURN a.name AS key, r.visited AS value",
+        &[("h1", 1), ("h2", 1)],
+        engine,
+        &mut interner,
+        &allocator,
     );
 }
 
@@ -11739,6 +11864,31 @@ fn doc_score_zero_chunks_returns_zero() {
     assert!(
         (score - 0.0).abs() < 1e-9,
         "doc with zero HAS_CHUNK children must return 0, got {score}"
+    );
+}
+
+/// `doc_score` over a pattern that matches nothing answers no rows, and still
+/// refuses what is no vector to compare with.
+#[test]
+fn doc_score_of_no_documents_checks_its_vector() {
+    let fx = test_engine();
+    let engine = &fx.engine;
+    let mut interner = FieldInterner::new();
+    let mut scored = |query: Value| {
+        try_run_cypher_with_params(
+            "MATCH (d:Document) RETURN doc_score(d, $q) AS score",
+            engine,
+            &mut interner,
+            [("q".to_string(), query)].into(),
+        )
+    };
+
+    let none = scored(Value::Vector(vec![1.0, 0.0])).expect("a vector to compare with");
+    assert!(none.is_empty(), "{none:?}");
+    let refused = scored(Value::String("near".into())).expect_err("a text is no vector");
+    assert!(
+        refused.to_string().contains("must be a vector"),
+        "{refused}"
     );
 }
 
@@ -12967,6 +13117,268 @@ fn test_path_elements_expose_their_properties() {
         }
         other => panic!("expected an array of ids, got {other:?}"),
     }
+
+    // Only what the statement took from the path has stored properties: a map
+    // written to look like the relationship gives its own entry, and a number
+    // equal to a node's id has none, returned or stored by CREATE alike.
+    let ints = |item| Value::Array(vec![Value::Int(item)]);
+    let written = "{type: 'PASSES', source: id(a), target: id(b), count: 99}";
+    for (list, read, expected) in [
+        (format!("[{written}]"), "count", ints(99)),
+        ("relationships(p)".to_string(), "count", ints(3)),
+        (
+            "[id(a)]".to_string(),
+            "name",
+            Value::Array(vec![Value::Null]),
+        ),
+        (
+            "nodes(p)[..1]".to_string(),
+            "name",
+            Value::Array(vec![Value::String("a".to_string())]),
+        ),
+    ] {
+        let made = format!("[r IN {list} | r.{read}]");
+        for tail in [
+            format!("RETURN {made} AS out"),
+            format!("CREATE (s:Seen {{out: {made}}}) RETURN s.out AS out"),
+        ] {
+            let query = format!(
+                "MATCH p = (a:Player {{name: 'a'}})-[:PASSES]->(b:Player {{name: 'b'}}) {tail}"
+            );
+            let rows = run_cypher_with_alloc(&query, engine, &mut interner, &allocator);
+            assert_eq!(rows.len(), 1, "{query}");
+            assert_eq!(rows[0].get("out"), Some(&expected), "{query}");
+        }
+    }
+
+    // Among other things a relationship stays one, and what looks like it
+    // does not become one: in the list itself, passed on by WITH, a subquery
+    // or an aggregation, and unwound.
+    let both = Value::Array(vec![Value::Int(3), Value::Int(99)]);
+    let text = |s: &str| Value::String(s.to_string());
+    let names = |of: &[&str]| Value::Array(of.iter().map(|s| text(s)).collect());
+    let mixed = format!("relationships(p) + [{written}]");
+    let out = "[r IN xs | r.count] AS out";
+    let ends = "[r IN relationships(p) | [type(r), startNode(r) = id(a), endNode(r) = id(b)]]";
+    for (tail, expected) in [
+        (
+            format!("RETURN [r IN {mixed} | r.count] AS out"),
+            both.clone(),
+        ),
+        (
+            format!("CREATE (s:Seen {{out: [r IN {mixed} | r.count]}}) RETURN s.out AS out"),
+            both.clone(),
+        ),
+        (format!("WITH {mixed} AS xs RETURN {out}"), both.clone()),
+        (
+            format!("WITH {mixed} AS xs WITH xs AS ys, 1 AS xs WITH ys AS xs RETURN {out}"),
+            both.clone(),
+        ),
+        (
+            format!("WITH DISTINCT {mixed} AS xs RETURN {out}"),
+            both.clone(),
+        ),
+        (
+            format!("WITH {mixed} AS xs WITH xs, count(*) AS n RETURN {out}"),
+            both.clone(),
+        ),
+        (
+            format!("WITH {{l: {mixed}}} AS m RETURN [r IN m.l | r.count] AS out"),
+            both.clone(),
+        ),
+        (
+            format!("UNWIND {mixed} AS r WITH r.count AS c RETURN collect(c) AS out"),
+            both.clone(),
+        ),
+        (
+            format!("WITH {mixed} AS xs UNWIND xs AS r WITH r.count AS c RETURN collect(c) AS out"),
+            both.clone(),
+        ),
+        // Gathered again, one by one or as the lists they are in.
+        (
+            format!("UNWIND {mixed} AS r WITH collect(r) AS xs RETURN {out}"),
+            both.clone(),
+        ),
+        (
+            format!("UNWIND {mixed} + [null] AS r WITH collect(DISTINCT r) AS xs RETURN {out}"),
+            both.clone(),
+        ),
+        (
+            format!("WITH {mixed} AS l WITH min(l) AS xs RETURN {out}"),
+            both.clone(),
+        ),
+        // A key computed by the aggregation itself.
+        (
+            format!("WITH {mixed} AS xs, count(*) AS n RETURN {out}"),
+            both.clone(),
+        ),
+        // Read by the ORDER BY of the answer: the relationship, first as the
+        // rows come, is the one counting 3.
+        (
+            format!(
+                "UNWIND [0, 1] AS k RETURN k AS out, ({mixed})[k..k + 1] AS xs \
+                 ORDER BY size([r IN xs WHERE r.count = 3]) LIMIT 1"
+            ),
+            Value::Int(1),
+        ),
+        // An aggregation reads the graph for its arguments and keys alike.
+        (
+            "RETURN collect([n IN nodes(p) | n.name]) AS out".to_string(),
+            Value::Array(vec![names(&["a", "b"])]),
+        ),
+        (
+            "RETURN sum(COUNT { MATCH (x:Player {name: 'a'}) }) AS out".to_string(),
+            Value::Int(1),
+        ),
+        (
+            "WITH [n IN nodes(p) | n.name] AS out, count(*) AS n RETURN out".to_string(),
+            names(&["a", "b"]),
+        ),
+        // A subquery hands it on.
+        (
+            format!("CALL {{ WITH a, b, p RETURN {mixed} AS xs }} RETURN {out}"),
+            both,
+        ),
+        // The other way round no map gets what the relationship has.
+        (
+            format!("WITH [{written}] + relationships(p) AS xs RETURN {out}"),
+            Value::Array(vec![Value::Int(99), Value::Int(3)]),
+        ),
+        (
+            "UNWIND nodes(p) AS n WITH n AS m WITH m.name AS c RETURN collect(c) AS out"
+                .to_string(),
+            names(&["a", "b"]),
+        ),
+        (
+            format!("RETURN {ends} AS out"),
+            Value::Array(vec![Value::Array(vec![
+                text("PASSES"),
+                Value::Bool(true),
+                Value::Bool(true),
+            ])]),
+        ),
+        // A map is not made a relationship by looking like one.
+        (
+            format!("RETURN [r IN [{written}] | type(r)] AS out"),
+            Value::Array(vec![Value::Null]),
+        ),
+    ] {
+        let query = format!(
+            "MATCH p = (a:Player {{name: 'a'}})-[:PASSES]->(b:Player {{name: 'b'}}) {tail}"
+        );
+        let rows = run_cypher_with_alloc(&query, engine, &mut interner, &allocator);
+        assert_eq!(rows.len(), 1, "{query}");
+        assert_eq!(rows[0].get("out"), Some(&expected), "{query}");
+        // What was kept beside the values stays in the statement.
+        assert!(rows[0].keys().all(|k| !k.starts_with('`')), "{query}");
+    }
+
+    // A relationship and a map equal to its own are two values, in whatever
+    // order they come; two maps written in a different order are one.
+    let look = "{type: 'PASSES', source: id(a), target: id(b)}";
+    let turned = "{target: id(b), type: 'PASSES', source: id(a)}";
+    let path = "MATCH p = (a:Player {name: 'a'})-[:PASSES]->(b:Player {name: 'b'})";
+    let types = "[x IN xs | type(x)]";
+    for (list, kinds) in [
+        (
+            format!("relationships(p) + [{look}] + relationships(p) + [{turned}]"),
+            vec![text("PASSES"), Value::Null],
+        ),
+        (
+            format!("[{look}] + relationships(p) + [{turned}] + relationships(p)"),
+            vec![Value::Null, text("PASSES")],
+        ),
+    ] {
+        let two = Value::Array(vec![Value::Int(2), Value::Int(2)]);
+        let kinds = Value::Array(kinds);
+        for (tail, expected) in [
+            (
+                format!("WITH DISTINCT r WITH collect(r) AS xs RETURN {types} AS out"),
+                kinds.clone(),
+            ),
+            (
+                format!("WITH collect(DISTINCT r) AS xs RETURN {types} AS out"),
+                kinds.clone(),
+            ),
+            ("RETURN count(DISTINCT r) AS out".to_string(), Value::Int(2)),
+            (
+                format!(
+                    "WITH r, count(*) AS n WITH collect(r) AS xs, collect(n) AS ns \
+                     RETURN [{types}, ns] AS out"
+                ),
+                Value::Array(vec![kinds.clone(), two.clone()]),
+            ),
+            (
+                "WITH [r] AS l, count(*) AS n RETURN collect(n) AS out".to_string(),
+                two.clone(),
+            ),
+        ] {
+            let query = format!("{path} UNWIND {list} AS r {tail}");
+            let rows = run_cypher_with_alloc(&query, engine, &mut interner, &allocator);
+            assert_eq!(rows.len(), 1, "{query}");
+            assert_eq!(rows[0].get("out"), Some(&expected), "{query}");
+        }
+        let query = format!("{path} UNWIND {list} AS r RETURN DISTINCT r");
+        let rows = run_cypher_with_alloc(&query, engine, &mut interner, &allocator);
+        assert_eq!(rows.len(), 2, "{query}");
+        assert!(
+            rows.iter()
+                .all(|row| row.keys().all(|k| !k.starts_with('`'))),
+            "{query}"
+        );
+    }
+    let taken = format!("{path} UNWIND relationships(p) AS r RETURN r");
+    for (query, distinct) in [
+        (format!("{taken} UNION {path} RETURN {look} AS r"), 2),
+        (format!("{taken} UNION {taken}"), 1),
+        (
+            format!("{path} RETURN {look} AS r UNION {path} RETURN {turned} AS r"),
+            1,
+        ),
+        (
+            format!("{path} UNWIND [a, id(a), a, id(a)] AS n RETURN DISTINCT [n] AS r"),
+            2,
+        ),
+    ] {
+        let rows = run_cypher_with_alloc(&query, engine, &mut interner, &allocator);
+        assert_eq!(rows.len(), distinct, "{query}");
+    }
+
+    // What a parameter brings has no properties, and an empty one takes none
+    // from the nodes beside it.
+    let found = run_cypher_with_alloc(
+        "MATCH (a:Player {name: 'a'}) RETURN id(a) AS id",
+        engine,
+        &mut interner,
+        &allocator,
+    );
+    let of_a = found[0].get("id").cloned().expect("an id");
+    for (list, extra, expected) in [
+        ("nodes(p) + $extra", vec![], names(&["a", "b"])),
+        (
+            "nodes(p) + $extra",
+            vec![of_a.clone()],
+            Value::Array(vec![text("a"), text("b"), Value::Null]),
+        ),
+        (
+            "CASE WHEN size($extra) = 0 THEN nodes(p) ELSE $extra END",
+            vec![],
+            names(&["a", "b"]),
+        ),
+        (
+            "CASE WHEN size($extra) = 0 THEN nodes(p) ELSE $extra END",
+            vec![of_a],
+            Value::Array(vec![Value::Null]),
+        ),
+    ] {
+        let query = format!(
+            "MATCH p = (a:Player {{name: 'a'}})-[:PASSES]->(b:Player {{name: 'b'}}) \
+             RETURN [n IN {list} | n.name] AS out"
+        );
+        let given = [("extra".to_string(), Value::Array(extra))].into();
+        let rows = run_cypher_with_params(&query, engine, &mut interner, given);
+        assert_eq!(rows[0].get("out"), Some(&expected), "{query}");
+    }
 }
 
 /// A path element that lacks a property reports NULL, not its predecessor's.
@@ -13108,4 +13520,164 @@ fn test_set_on_a_merged_relationship_persists() {
         Some(&Value::Int(1)),
         "and must leave the property written earlier alone"
     );
+}
+
+/// A subquery giving a property of a MERGE or UPSERT pattern is answered from
+/// the graph, once for the row: the match goes by its value, and so does what
+/// is created. Bug prevented: the pattern's values were fixed ahead without
+/// the graph, so such a property was NULL, nothing matched, and every run
+/// created once more.
+#[test]
+fn merged_patterns_ask_the_graph_for_their_values() {
+    let fx = test_engine();
+    let engine = &fx.engine;
+    let mut interner = FieldInterner::new();
+    let allocator = NodeIdAllocator::resume_from(NodeId::from_raw(1));
+    let mut run = |query: &str| run_cypher_with_alloc(query, engine, &mut interner, &allocator);
+    run("CREATE (a:Step {i: 1})-[:NEXT]->(:Step {i: 2}) RETURN 1");
+    let steps = "COUNT { MATCH (x:Step) }";
+    // Each step has a value of its own: what follows it.
+    let after = "COUNT { MATCH (s)-[:NEXT]->(y:Step) }";
+    for query in [
+        format!("MERGE (n:Total {{k: {steps}}}) RETURN n.k AS k"),
+        format!("MERGE (:Tip {{i: 1}})-[r:LINK {{k: {steps}}}]->(:Tip {{i: 2}}) RETURN r.k AS k"),
+        format!(
+            "UPSERT MATCH (n:Kept {{k: {steps}}}) ON MATCH SET n.again = true \
+             ON CREATE CREATE (n:Kept {{k: {steps}}}) RETURN n.k AS k"
+        ),
+    ] {
+        for _ in 0..2 {
+            let rows = run(&query);
+            assert_eq!(rows.len(), 1, "{query}");
+            assert_eq!(rows[0].get("k"), Some(&Value::Int(2)), "{query}: {rows:?}");
+        }
+    }
+    let each = format!(
+        "MATCH (s:Step) UPSERT MATCH (n:Each {{k: {after}}}) ON MATCH SET n.again = true \
+         ON CREATE CREATE (n:Each {{k: {after}}}) RETURN s.i AS i, n.k AS k ORDER BY i"
+    );
+    for _ in 0..2 {
+        let rows = run(&each);
+        let found: Vec<_> = rows
+            .iter()
+            .map(|row| (row.get("i"), row.get("k")))
+            .collect();
+        let (one, two, zero) = (Value::Int(1), Value::Int(2), Value::Int(0));
+        assert_eq!(
+            found,
+            [(Some(&one), Some(&one)), (Some(&two), Some(&zero))],
+            "{rows:?}"
+        );
+    }
+    // The second run of each found what the first one made.
+    for (query, count) in [
+        ("MATCH (n:Total) RETURN count(n) AS c", 1),
+        ("MATCH (:Tip)-[r:LINK]->(:Tip) RETURN count(r) AS c", 1),
+        ("MATCH (n:Kept) RETURN count(n) AS c", 1),
+        ("MATCH (n:Each) RETURN count(n) AS c", 2),
+    ] {
+        assert_eq!(run(query)[0].get("c"), Some(&Value::Int(count)), "{query}");
+    }
+}
+
+/// What SET gives a property may read the graph, and then sees it as the
+/// clause found it, for every row; an item sees what those before it set in
+/// its row, and a row returns what was stored. Bugs prevented: a subquery in
+/// SET was refused; a relationship's item was evaluated a second time, on
+/// the row before the clause, for the row returned.
+#[test]
+fn test_set_values_read_the_graph_and_the_items_before_them() {
+    let fx = test_engine();
+    let engine = &fx.engine;
+    let mut interner = FieldInterner::new();
+    let allocator = NodeIdAllocator::resume_from(NodeId::from_raw(1));
+    let mut run = |query: &str| run_cypher_with_alloc(query, engine, &mut interner, &allocator);
+    run("CREATE (:Step {i: 1}), (:Step {i: 2}) RETURN 1");
+    run("MATCH (a:Step {i: 1}), (b:Step {i: 2}) CREATE (a)-[:NEXT {w: 5, v: 6}]->(b) RETURN 1");
+
+    // An expression with a subquery sees the items before it, themselves of
+    // the graph or not, and its subquery the graph as the clause found it.
+    let unset = "COUNT { MATCH (x:Fresh) WHERE x.tens IS NULL }";
+    run("CREATE (:Fresh {i: 1, was: 0}), (:Fresh {i: 2, was: 0}) RETURN 1");
+    let read = "f.more AS more, f.next AS next, f.last AS last, f.was AS was ORDER BY more";
+    let rows = run(&format!(
+        "MATCH (f:Fresh) SET f.tens = f.i * 10, f.more = f.tens + {unset}, \
+             f.next = f.more + {unset}, f += {{was: f.next}}, f.last = f.was + {unset} \
+         RETURN {read}"
+    ));
+    let stored = run(&format!("MATCH (f:Fresh) RETURN {read}"));
+    for rows in [&rows, &stored] {
+        assert_eq!(rows.len(), 2);
+        for (row, more) in rows.iter().zip([12, 22]) {
+            assert_eq!(row.get("more"), Some(&Value::Int(more)), "{rows:?}");
+            assert_eq!(row.get("next"), Some(&Value::Int(more + 2)), "{rows:?}");
+            assert_eq!(row.get("was"), Some(&Value::Int(more + 2)), "{rows:?}");
+            assert_eq!(row.get("last"), Some(&Value::Int(more + 4)), "{rows:?}");
+        }
+    }
+
+    // The second row still counts both: the first one's `seen` is not there.
+    let rows = run("MATCH (s:Step) \
+         SET s.seen = COUNT { MATCH (x:Step) WHERE x.seen IS NULL }, \
+             s.tens = s.i * 10, s.more = s.tens + 1 \
+         RETURN s.seen AS seen, s.more AS more ORDER BY more");
+    let stored = run("MATCH (s:Step) RETURN s.seen AS seen, s.more AS more ORDER BY more");
+    for rows in [&rows, &stored] {
+        assert_eq!(rows.len(), 2);
+        for (row, more) in rows.iter().zip([11, 21]) {
+            assert_eq!(row.get("seen"), Some(&Value::Int(2)), "{rows:?}");
+            assert_eq!(row.get("more"), Some(&Value::Int(more)), "{rows:?}");
+        }
+    }
+
+    // MERGE makes the property of the relationship it creates of the graph,
+    // and finds the relationship again by the same value.
+    for _ in 0..2 {
+        let merged = run("MATCH (a:Step {i: 2}), (b:Step {i: 1}) \
+             MERGE (a)-[r:BACK {w: COUNT { MATCH (x:Step) }}]->(b) RETURN r.w AS w");
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].get("w"), Some(&Value::Int(2)), "{merged:?}");
+        let stored = run("MATCH (:Step)-[r:BACK]->(:Step) RETURN r.w AS w");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].get("w"), Some(&Value::Int(2)));
+    }
+
+    // So does ON CONFLICT SET of the node that stays.
+    run("CREATE (:Twin {i: 1}), (:Twin {i: 2}) RETURN 1");
+    let merged = run("MATCH (a:Twin {i: 1}), (b:Twin {i: 2}) \
+         MERGE NODES (a, b) INTO a ON CONFLICT SET a.seen = COUNT { MATCH (x:Step) } \
+         RETURN a.i AS i, a.seen AS seen");
+    let stored = run("MATCH (t:Twin) RETURN t.i AS i, t.seen AS seen");
+    for rows in [&merged, &stored] {
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("i"), Some(&Value::Int(1)));
+        assert_eq!(rows[0].get("seen"), Some(&Value::Int(2)), "{rows:?}");
+    }
+
+    let returned = run("MATCH (:Step)-[r:NEXT]->(:Step) SET r.w = 1, r.v = r.w RETURN r.v AS v");
+    let stored = run("MATCH (:Step)-[r:NEXT]->(:Step) RETURN r.v AS v");
+    assert_eq!(returned[0].get("v"), Some(&Value::Int(1)));
+    assert_eq!(stored[0].get("v"), Some(&Value::Int(1)));
+
+    for (query, expected) in [
+        (
+            "MATCH p = (a:Step)-[:NEXT]->(b:Step) SET a.last = [x IN [nodes(p)[-1]] | x.i][0] \
+             RETURN a.last AS out",
+            2,
+        ),
+        (
+            "MERGE (s:Step {i: 1}) ON MATCH SET s.all = COUNT { MATCH (x:Step) } \
+             RETURN s.all AS out",
+            2,
+        ),
+        (
+            "MERGE (s:Step {i: 3}) ON CREATE SET s.all = COUNT { MATCH (x:Step) } \
+             RETURN s.all AS out",
+            3,
+        ),
+    ] {
+        let rows = run(query);
+        assert_eq!(rows.len(), 1, "{query}");
+        assert_eq!(rows[0].get("out"), Some(&Value::Int(expected)), "{query}");
+    }
 }

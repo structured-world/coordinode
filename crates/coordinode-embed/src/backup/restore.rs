@@ -808,10 +808,13 @@ impl<'t, 'a> Load<'t, 'a> {
         }
         let target = self.target;
         let txn = self.staged.get_or_insert_with(|| target.begin());
+        // Pays for the definition while its revision is read.
+        let mut paid = target.budget.empty_charge();
         let now = LocalSchemaStore::new(target.engine)
-            .load_edge_type_txn(txn, edge_type)
-            .map_err(|e| RestoreError::Storage(e.to_string()))?
+            .load_edge_type_txn(txn, edge_type, Some(&mut paid))
+            .map_err(catalog_error)?
             .map(|schema| schema.schema_revision);
+        drop(paid);
         if now != self.judged_by.get(edge_type).copied() {
             return Err(RestoreError::definition_changed(edge_type));
         }
@@ -1907,7 +1910,7 @@ fn write_node(
         Some(name) => {
             if !definitions.contains_key(name) {
                 let read = store
-                    .load_label_txn(txn, name)
+                    .load_label_txn(txn, name, None)
                     .map_err(|e| RestoreError::Storage(e.to_string()))?;
                 definitions.insert(name.clone(), read);
             }

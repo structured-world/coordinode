@@ -8,6 +8,7 @@ use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use coordinode_core::budget::{BatchedWork, BudgetStop, MemoryCharge, reserve_charged};
 use coordinode_core::operations::{ChangeStreamSnapshot, ChangeStreamTransport, ChangeStreamWait};
 use rustc_hash::FxHashMap;
 
@@ -63,9 +64,17 @@ impl LiveStream {
         self.waiting.store(wait_code(wait), Ordering::Relaxed);
     }
 
-    fn snapshot(&self, applied: Option<u64>) -> ChangeStreamSnapshot {
+    /// Its state now, the texts copied charged to `paid` first.
+    fn snapshot(
+        &self,
+        applied: Option<u64>,
+        paid: &mut MemoryCharge<'_>,
+    ) -> Result<ChangeStreamSnapshot, BudgetStop> {
+        let consumer = self.consumer.as_ref().map_or(0, String::len);
+        let texts = self.namespace.len() + self.peer.len() + consumer + self.interest.len();
+        paid.grow(texts as u64)?;
         let delivered = self.delivered.load(Ordering::Acquire);
-        ChangeStreamSnapshot {
+        Ok(ChangeStreamSnapshot {
             transport: self.transport,
             namespace: self.namespace.clone(),
             peer: self.peer.clone(),
@@ -79,7 +88,7 @@ impl LiveStream {
             applied,
             credit: self.credit.as_ref().map(|credit| credit.left()),
             waiting: wait_of(self.waiting.load(Ordering::Relaxed)),
-        }
+        })
     }
 }
 
@@ -135,13 +144,28 @@ impl LiveStreams {
     }
 
     /// Every running delivery, with `applied` the position one past the last
-    /// entry this node applied when it knows it.
-    pub(crate) fn snapshot(&self, applied: Option<u64>) -> Vec<ChangeStreamSnapshot> {
-        let running: Vec<Arc<LiveStream>> = self.running.lock().values().cloned().collect();
-        running
-            .iter()
-            .map(|stream| stream.snapshot(applied))
-            .collect()
+    /// entry this node applied when it knows it, in memory `paid` pays for.
+    pub(crate) fn snapshot(
+        &self,
+        applied: Option<u64>,
+        paid: &mut MemoryCharge<'_>,
+    ) -> Result<Vec<ChangeStreamSnapshot>, BudgetStop> {
+        let mut work = BatchedWork::new(paid.budget());
+        let mut held = paid.empty_like();
+        let mut running: Vec<Arc<LiveStream>> = Vec::new();
+        {
+            let streams = self.running.lock();
+            reserve_charged(&mut running, streams.len(), &mut held)?;
+            running.extend(streams.values().cloned());
+        }
+        let mut listed = Vec::new();
+        reserve_charged(&mut listed, running.len(), paid)?;
+        for stream in &running {
+            work.add(1)?;
+            listed.push(stream.snapshot(applied, paid)?);
+        }
+        work.finish()?;
+        Ok(listed)
     }
 }
 

@@ -26,6 +26,31 @@ pub const PREFIX_DOC_DELTA: u8 = 0x02;
 /// migration, or refused.
 pub const PREFIX_DOC_DELTA_0_10: u8 = 0x01;
 
+/// Memory a change of a document allocates and gives back
+/// ([`DocDelta::growth`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Growth {
+    /// Bytes allocated.
+    pub taken: u64,
+    /// Bytes given back once what they held has moved into `taken`.
+    pub freed: u64,
+}
+
+impl Growth {
+    /// Of a list one more item is pushed to: a full one moves into an
+    /// allocation twice as large, of four items at least.
+    pub fn of_one_more<T>(items: &Vec<T>) -> Self {
+        if items.len() < items.capacity() {
+            return Self::default();
+        }
+        let bytes = |count: usize| (count * core::mem::size_of::<T>()) as u64;
+        Self {
+            taken: bytes((2 * items.capacity()).max(4)),
+            freed: bytes(items.capacity()),
+        }
+    }
+}
+
 /// Whether `data`, a stored value or merge operand of a node, is a merge
 /// operand of either prefix: no record starts with these bytes.
 pub fn is_delta_operand(data: &[u8]) -> bool {
@@ -152,20 +177,175 @@ pub enum Unfit {
     TypeMismatch,
 }
 
+/// Counts what is written to it: encoding into it tells the length an
+/// encoding takes, to pay for a buffer before it is made.
+pub struct EncodedLen(pub usize);
+
+// no-std: core2::io::Write
+impl std::io::Write for EncodedLen {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl DocDelta {
     /// Encode as a merge operand: `[PREFIX_DOC_DELTA, msgpack(self)]`.
     pub fn encode(&self) -> Result<Vec<u8>, rmp_serde::encode::Error> {
-        let msgpack = rmp_serde::to_vec(self)?;
-        let mut buf = Vec::with_capacity(1 + msgpack.len());
-        buf.push(PREFIX_DOC_DELTA);
-        buf.extend_from_slice(&msgpack);
-        Ok(buf)
+        self.encode_sized(self.encoded_len()?)
+    }
+
+    /// How many bytes [`Self::encode`] takes, told without encoding.
+    pub fn encoded_len(&self) -> Result<usize, rmp_serde::encode::Error> {
+        let mut told = EncodedLen(1);
+        rmp_serde::encode::write(&mut told, self)?;
+        Ok(told.0)
+    }
+
+    /// [`Self::encode`] for a caller that has [`Self::encoded_len`] already,
+    /// as `len`.
+    pub fn encode_sized(&self, len: usize) -> Result<Vec<u8>, rmp_serde::encode::Error> {
+        let mut operand = Vec::with_capacity(len);
+        operand.push(PREFIX_DOC_DELTA);
+        rmp_serde::encode::write(&mut operand, self)?;
+        Ok(operand)
+    }
+
+    /// Memory a copy of the value this delta brings takes; 0 for one that
+    /// brings none.
+    pub fn value_bytes(&self) -> u64 {
+        match self {
+            Self::SetPath { value, .. }
+            | Self::ArrayPush { value, .. }
+            | Self::ArrayPull { value, .. }
+            | Self::ArrayAddToSet { value, .. } => {
+                crate::graph::types::document_copied_bytes(value)
+            }
+            Self::SetProperty { value, .. } => value.copied_bytes(),
+            Self::DeletePath { .. } | Self::Increment { .. } | Self::RemoveProperty { .. } => 0,
+        }
+    }
+
+    /// Where in its target this delta applies, from the target down; empty
+    /// for one that sets or removes a whole property.
+    pub fn path(&self) -> &[String] {
+        match self {
+            Self::SetPath { path, .. }
+            | Self::DeletePath { path, .. }
+            | Self::ArrayPush { path, .. }
+            | Self::ArrayPull { path, .. }
+            | Self::ArrayAddToSet { path, .. }
+            | Self::Increment { path, .. } => path,
+            Self::RemoveProperty { .. } | Self::SetProperty { .. } => &[],
+        }
+    }
+
+    /// Memory applying this delta at `path` takes out of `doc` when it
+    /// changes it: what the value it replaces or removes held apart from its
+    /// slot, which stays, and the name that goes with it. Told before.
+    pub fn released_at(&self, doc: &rmpv::Value, path: &[String]) -> u64 {
+        const SLOT: u64 = core::mem::size_of::<rmpv::Value>() as u64;
+        let held = |path| {
+            let value = Self::value_at(doc, path)?;
+            let meter = &mut crate::budget::Unmetered;
+            let Ok(bytes) = crate::graph::types::document_held_bytes(value, meter);
+            Some(bytes - SLOT)
+        };
+        match self {
+            Self::SetPath { .. } => held(path).unwrap_or(0),
+            Self::DeletePath { .. } => {
+                let Some((last, above)) = path.split_last() else {
+                    return 0;
+                };
+                let name = match Self::value_at(doc, above) {
+                    Some(rmpv::Value::Map(_)) => last.len() as u64,
+                    _ => 0,
+                };
+                held(path).map_or(0, |value| value + name)
+            }
+            // The element removed is equal to the value.
+            Self::ArrayPull { value, .. } => {
+                crate::graph::types::document_copied_bytes(value) - SLOT
+            }
+            Self::ArrayPush { .. }
+            | Self::ArrayAddToSet { .. }
+            | Self::Increment { .. }
+            | Self::RemoveProperty { .. }
+            | Self::SetProperty { .. } => 0,
+        }
     }
 
     /// Decode from a merge operand (without the prefix byte).
     /// Caller must strip the `PREFIX_DOC_DELTA` byte before calling.
     pub fn decode(data: &[u8]) -> Result<Self, rmp_serde::decode::Error> {
         rmp_serde::from_slice(data)
+    }
+
+    /// At least the heap memory [`Self::decode`] of `data` takes, told from
+    /// its markers and lengths without decoding it: what a reader reserves
+    /// first.
+    ///
+    /// # Errors
+    ///
+    /// Bytes that are not a MessagePack value.
+    pub fn decode_bound(data: &[u8]) -> Result<usize, rmp_serde::decode::Error> {
+        let mut rest = data;
+        crate::graph::node::skip_msgpack_value(&mut rest)
+            .map_err(|e| rmp_serde::decode::Error::Syntax(format!("document delta: {e}")))
+    }
+
+    /// Whether the delta `data` encodes (as [`Self::decode`] takes it) may
+    /// change a property of an id in `fields` or an undeclared one of a name
+    /// in `names`. Read from its head: the value it brings is not looked at.
+    ///
+    /// # Errors
+    ///
+    /// Bytes that do not start as a delta does.
+    pub fn touches(
+        data: &[u8],
+        fields: &[u32],
+        names: &[&str],
+    ) -> Result<bool, rmp_serde::decode::Error> {
+        use rmp::decode::{read_array_len, read_int, read_map_len, read_str_from_slice};
+        fn syntax(what: &str) -> rmp_serde::decode::Error {
+            rmp_serde::decode::Error::Syntax(format!("document delta {what}"))
+        }
+        // `{kind: [target, path or key, ...]}`.
+        let mut rest = data;
+        if read_map_len(&mut rest).map_err(|_| syntax("header"))? != 1 {
+            return Err(syntax("header"));
+        }
+        (_, rest) = read_str_from_slice(rest).map_err(|_| syntax("kind"))?;
+        let parts = read_array_len(&mut rest).map_err(|_| syntax("parts"))?;
+        // A target with an id is a map of one entry, the other a bare name.
+        if let Ok((_, tail)) = read_str_from_slice(rest) {
+            rest = tail;
+        } else {
+            read_map_len(&mut rest).map_err(|_| syntax("target"))?;
+            (_, rest) = read_str_from_slice(rest).map_err(|_| syntax("target"))?;
+            let field: u32 = read_int(&mut rest).map_err(|_| syntax("target id"))?;
+            return Ok(fields.contains(&field));
+        }
+        if names.is_empty() || parts < 2 {
+            return Ok(false);
+        }
+        if let Ok((key, _)) = read_str_from_slice(rest) {
+            return Ok(names.contains(&key));
+        }
+        // No key names no property.
+        if rest.first() == Some(&0xc0) {
+            return Ok(false);
+        }
+        if read_array_len(&mut rest).map_err(|_| syntax("path"))? == 0 {
+            // All the undeclared properties at once.
+            return Ok(true);
+        }
+        let (first, _) = read_str_from_slice(rest).map_err(|_| syntax("path"))?;
+        Ok(names.contains(&first))
     }
 
     /// Returns the `PathTarget` for this delta.
@@ -301,14 +481,95 @@ impl DocDelta {
 
     /// [`Self::apply_held`] at this delta's own path.
     pub fn apply_to_held(&self, held: &mut Option<rmpv::Value>) -> bool {
+        self.apply_held(held, self.path())
+    }
+
+    /// What applying this delta at its own path to `held`, what its property
+    /// holds, allocates beside the value it brings ([`Self::value_bytes`]):
+    /// a full list or map it puts something into takes twice the room, and
+    /// where nothing stands the maps down to what it writes are made. A
+    /// reader pays for that first, which the size of the document alone does
+    /// not tell. Whole-property deltas grow no document.
+    pub fn growth(&self, held: Option<&rmpv::Value>) -> Growth {
         match self {
             DocDelta::SetPath { path, .. }
-            | DocDelta::DeletePath { path, .. }
+            | DocDelta::Increment { path, .. }
             | DocDelta::ArrayPush { path, .. }
-            | DocDelta::ArrayPull { path, .. }
-            | DocDelta::ArrayAddToSet { path, .. }
-            | DocDelta::Increment { path, .. } => self.apply_held(held, path),
-            DocDelta::RemoveProperty { .. } | DocDelta::SetProperty { .. } => false,
+            | DocDelta::ArrayAddToSet { path, .. } => self.growth_at(held, path),
+            DocDelta::DeletePath { .. }
+            | DocDelta::ArrayPull { .. }
+            | DocDelta::RemoveProperty { .. }
+            | DocDelta::SetProperty { .. } => Growth::default(),
+        }
+    }
+
+    /// [`Self::growth`] at `path` instead of this delta's own, as
+    /// [`Self::apply_held`] applies it.
+    pub fn growth_at(&self, held: Option<&rmpv::Value>, path: &[String]) -> Growth {
+        let into_list = match self {
+            DocDelta::SetPath { .. } | DocDelta::Increment { .. } => false,
+            DocDelta::ArrayPush { .. } | DocDelta::ArrayAddToSet { .. } => true,
+            DocDelta::DeletePath { .. }
+            | DocDelta::ArrayPull { .. }
+            | DocDelta::RemoveProperty { .. }
+            | DocDelta::SetProperty { .. } => return Growth::default(),
+        };
+        // The maps under the fields where nothing stands, one entry each, and
+        // the list of the one value.
+        let made = |fields: &[String]| {
+            let entry = 2 * core::mem::size_of::<rmpv::Value>();
+            let maps: usize = fields.iter().map(|field| entry + field.len()).sum();
+            let list = if into_list {
+                core::mem::size_of::<rmpv::Value>()
+            } else {
+                0
+            };
+            (maps + list) as u64
+        };
+        let mut below = path;
+        let mut current = held;
+        while let (Some(at), Some((field, rest))) = (current, below.split_first()) {
+            current = match at {
+                rmpv::Value::Map(entries) => {
+                    let entry = entries
+                        .iter()
+                        .find(|(key, _)| key.as_str() == Some(field.as_str()));
+                    match entry {
+                        Some((_, value)) => Some(value),
+                        None => {
+                            let mut growth = Growth::of_one_more(entries);
+                            growth.taken += field.len() as u64 + made(rest);
+                            return growth;
+                        }
+                    }
+                }
+                rmpv::Value::Array(items) => match position(field, items.len()) {
+                    Some(at) => Some(&items[at]),
+                    None => return Growth::default(),
+                },
+                _ => return Growth::default(),
+            };
+            below = rest;
+        }
+        match current {
+            None => Growth {
+                taken: made(below),
+                freed: 0,
+            },
+            Some(rmpv::Value::Array(items)) if into_list => {
+                let growth = Growth::of_one_more(items);
+                // A full list that has the value already takes no more. One
+                // with room to spare is not looked through for it.
+                match self {
+                    DocDelta::ArrayAddToSet { value, .. }
+                        if growth.taken > 0 && items.iter().any(|held| same(held, value)) =>
+                    {
+                        Growth::default()
+                    }
+                    _ => growth,
+                }
+            }
+            Some(_) => Growth::default(),
         }
     }
 
@@ -351,7 +612,11 @@ impl DocDelta {
 /// fields, lists by position, numbers by the value they represent. What
 /// `doc_pull` removes and `doc_add_to_set` finds present.
 fn same(a: &rmpv::Value, b: &rmpv::Value) -> bool {
-    crate::schema::members::same_document::<&str>(a, b, &[])
+    const NOTHING_DECLARED: &[&[&str]] = &[];
+    // Applying a write has no statement to stop.
+    let meter = &mut crate::budget::Unmetered;
+    let Ok(same) = crate::schema::members::same_document(a, b, NOTHING_DECLARED, meter);
+    same
 }
 
 /// The position `field` names in a list of `len` elements.
@@ -571,5 +836,5 @@ fn increment(doc: &mut rmpv::Value, path: &[String], root: Root, amount: f64) ->
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
+#[allow(clippy::expect_used, clippy::panic)]
 mod tests;

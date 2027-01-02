@@ -8,6 +8,7 @@
 use std::ops::Bound;
 
 use coordinode_core::budget::{MemoryCharge, QueryBudget};
+use coordinode_core::graph::codec::UidPack;
 use coordinode_core::graph::edge::{
     AdjDirection, PostingList, adj_key_prefix, edge_type_key_len, encode_adj_key_forward,
     encode_edgeprop_key, stored_edge_props,
@@ -22,7 +23,7 @@ use coordinode_core::schema::validation::validate_edge_property;
 use coordinode_core::txn::invariant::Direction;
 use rustc_hash::FxHashMap;
 
-use super::{StagedAdj, StagedPoints, Verdict, staged_schema_read};
+use super::{StagedAdj, StagedPoints, Verdict, paid, staged_schema_read};
 use crate::engine::cardinality::{adj_parts, decode_edge_type, read_edge_type};
 use crate::engine::core::StorageEngine;
 use crate::engine::partition::Partition;
@@ -30,8 +31,8 @@ use crate::engine::transaction::AdjOp;
 use crate::error::{StorageError, StorageResult};
 
 /// A decoded definition, and what pays for it while it is held.
-struct Definition<'b> {
-    schema: EdgeTypeSchema,
+pub(in crate::engine) struct Definition<'b> {
+    pub(in crate::engine) schema: EdgeTypeSchema,
     _paid: Option<MemoryCharge<'b>>,
 }
 
@@ -48,7 +49,7 @@ impl<'b> Definition<'b> {
 
     /// The definition of `edge_type` in force, or, given the attempt's
     /// `staged` writes, the one it leaves.
-    fn of(
+    pub(in crate::engine) fn of(
         engine: &StorageEngine,
         staged: Option<StagedPoints<'_>>,
         edge_type: &str,
@@ -365,9 +366,9 @@ fn adjacent(
         Some(written) => written
             .as_deref()
             .map_or(Ok(false), |bytes| holds(&at.1, bytes, target, budget)),
-        None => engine
-            .get(Partition::Adj, &at.1)?
-            .map_or(Ok(false), |bytes| holds(&at.1, &bytes, target, budget)),
+        None => engine.with_latest_value(Partition::Adj, &at.1, |stored| {
+            stored.map_or(Ok(false), |bytes| holds(&at.1, bytes, target, budget))
+        })?,
     }
 }
 
@@ -383,25 +384,33 @@ fn holds(
 }
 
 /// The list stored as `bytes` at `key`, paid for before it is decoded.
-fn posting<'b>(
+///
+/// A list that does not decode is an error, never an empty one: a claim
+/// decided on that could pass an absence the real data fails.
+pub(super) fn posting<'b>(
     key: &[u8],
     bytes: &[u8],
     budget: Option<&'b QueryBudget>,
 ) -> StorageResult<(Option<MemoryCharge<'b>>, PostingList)> {
-    // Each target takes a byte at least.
-    let paid = paid(budget, bytes.len() * size_of::<u64>())?;
-    let list = PostingList::from_bytes(bytes).map_err(|e| {
+    let undecodable = |e| {
         StorageError::Serialization(format!(
             "adjacency posting {}: {e}",
             crate::error::printable_key(key)
         ))
-    })?;
-    Ok((paid, list))
+    };
+    let Some(budget) = budget else {
+        return Ok((None, PostingList::from_bytes(bytes).map_err(undecodable)?));
+    };
+    let mut packed = budget.reserve(UidPack::decode_bound(bytes).map_err(undecodable)?)?;
+    let pack = UidPack::from_slice(bytes).map_err(undecodable)?;
+    packed.grow(pack.block_decode_bytes())?;
+    let paid = budget.reserve(pack.total_uids() * size_of::<u64>() as u64)?;
+    Ok((Some(paid), PostingList::from_pack(&pack)))
 }
 
 /// The records the attempt writes (`Some`) and deletes (`None`) under
 /// `prefix`, in key order.
-fn staged_records<'s>(
+pub(in crate::engine) fn staged_records<'s>(
     staged_points: StagedPoints<'s>,
     prefix: &'s [u8],
 ) -> impl Iterator<Item = (&'s [u8], Option<&'s [u8]>)> {
@@ -477,12 +486,6 @@ fn records_prefix(edge_type: &str) -> Vec<u8> {
     let mut prefix = encode_edgeprop_key(edge_type, NodeId::from_raw(0), NodeId::from_raw(0));
     prefix.truncate(records_prefix_len(edge_type));
     prefix
-}
-
-/// Take `bytes` from `budget`, when there is one, for as long as the charge
-/// is kept.
-fn paid(budget: Option<&QueryBudget>, bytes: usize) -> StorageResult<Option<MemoryCharge<'_>>> {
-    Ok(budget.map(|b| b.reserve(bytes as u64)).transpose()?)
 }
 
 /// Count `units` read, so that a long check meets the end of its `budget`.

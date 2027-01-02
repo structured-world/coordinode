@@ -217,6 +217,64 @@ fn reopened(engine: &StorageEngine) -> IndexRegistry {
     reg
 }
 
+/// The entry of a version that is a deletion is its own, as a verification
+/// expects it: whoever takes the value next is admitted, and the index is not
+/// called wrong. An entry whose version carries another value is.
+#[test]
+fn the_entry_of_a_deletion_is_no_wrong_entry() {
+    use coordinode_core::graph::node::{NodeRecord, encode_temporal_node_key};
+    use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
+    const DELETED: u32 = 91;
+    let fields = |name: &str| (name == "__deleted__").then_some(DELETED);
+    for (stored, wrong) in [("ada", false), ("grace", true)] {
+        let dir = tempfile::TempDir::new().expect("dir");
+        let engine = test_engine(dir.path());
+        let reg = IndexRegistry::new();
+        let index = bound(
+            crate::index::IndexDescriptor::btree("u_name", "User", "name").unique(),
+            1,
+        );
+        reg.register_in_memory(index.clone());
+
+        let mut t = txn(&engine);
+        let user = LocalSchemaStore::new(&engine)
+            .bind_label_txn(&mut t, "User")
+            .expect("bind label");
+        let mut record = NodeRecord::new(user);
+        record.set_extra("name", s(stored));
+        record.set(DELETED, Value::Bool(true));
+        t.put(
+            coordinode_storage::engine::partition::Partition::NodeHistory,
+            &encode_temporal_node_key(SHARD, NodeId::from_raw(1), 10),
+            &record.to_msgpack().expect("encode"),
+        )
+        .expect("put the version");
+        let held = props(&[("name", s("ada")), ("__deleted__", Value::Bool(true))]);
+        let version = NodeState {
+            node_id: NodeId::from_raw(1),
+            valid_from: Some(10),
+            label: "User",
+            value_of: &props_lookup(&held),
+            carried: super::Carried::SETTLED,
+        };
+        reg.on_node_created(&engine, &mut t, SHARD, &version, &fields, &mut Vec::new())
+            .expect("the deletion's entry");
+
+        let taken = props(&[("name", s("ada"))]);
+        put_record(&engine, &mut t, 2, &[("name", s("ada"))]);
+        let next = NodeState {
+            node_id: NodeId::from_raw(2),
+            valid_from: None,
+            label: "User",
+            value_of: &props_lookup(&taken),
+            carried: super::Carried::SETTLED,
+        };
+        reg.on_node_created(&engine, &mut t, SHARD, &next, &fields, &mut Vec::new())
+            .expect("the value is free");
+        assert_eq!(reg.is_suspect(index.generation), wrong, "stored {stored}");
+    }
+}
+
 /// A disagreement found here makes the generation suspect at once and waits
 /// to be recorded; nothing else is suspect.
 #[test]
@@ -1064,16 +1122,15 @@ fn a_definition_dropped_before_its_registration_is_not_registered() {
         .expect("the DROP removes the definition");
 
     let reg = IndexRegistry::new();
-    reg.register_published(&engine, def)
+    reg.register_published(&engine, def.id)
         .expect("registering a dropped definition is not an error");
     assert_eq!(reg.get("idx1"), None, "the dropped index came back");
 }
 
 /// A registration that arrives after another executor stored and
 /// registered a newer definition of the same index keeps the newer one and
-/// its version: registering the late definition with the version read now
-/// would bind writers of a definition no longer in force to a version their
-/// commit check then accepts.
+/// its version: the definition published first, taken with the version read
+/// now, would bind its writers to a version their commit check then accepts.
 #[test]
 fn a_late_registration_keeps_the_definition_stored_since() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1097,11 +1154,11 @@ fn a_late_registration_keeps_the_definition_stored_since() {
 
     let changed_id = changed.id;
     let reg = IndexRegistry::new();
-    reg.register_published(&engine, changed.clone())
+    reg.register_published(&engine, changed_id)
         .expect("the change registered");
-    // The statement that published the first definition registers it only
-    // now.
-    reg.register_published(&engine, published)
+    // The statement that published the first definition registers the index
+    // only now.
+    reg.register_published(&engine, published.id)
         .expect("the late registration");
     assert_eq!(
         reg.get("idx1"),
@@ -1169,7 +1226,8 @@ fn a_load_that_read_an_earlier_catalog_does_not_replace_a_later_one() {
                     crate::index::IndexDescriptor::btree("idx2", "User", "name"),
                 )
                 .expect("publish");
-            reg.register_published(engine, published).expect("register");
+            reg.register_published(engine, published.id)
+                .expect("register");
         }),
     ];
     let mut wrong = Vec::new();

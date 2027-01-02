@@ -518,7 +518,6 @@ dependencies = [
 name = "coordinode-core"
 version = "0.21.1"
 dependencies = [
- "atomic-waker",
  "bytes",
  "crc32c",
  "parking_lot",
@@ -638,7 +637,6 @@ dependencies = [
  "anstyle-wincon",
  "arc-swap",
  "async-trait",
- "atomic-waker",
  "autocfg",
  "base64 0.23.1",
  "bigdecimal",

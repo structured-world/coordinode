@@ -5,10 +5,15 @@
 //! (`dispatch_scalar_function`), and the score-requirement analysis used by
 //! the Project / Sort executor guards.
 
+use std::borrow::Cow;
+
+use coordinode_core::budget::{BudgetStop, MemoryCharge, QueryBudget, TransferRefused};
 use coordinode_core::graph::types::{GeoValue, Value};
 use coordinode_vector::hnsw::VectorDomainError;
 
-use super::row::Row;
+use super::evaluated::{Evaluated, ListBuilder, MapBuilder, Placed, SLOT, Scope, pay, pay_counted};
+use super::members::{NOTHING_DECLARED, same_within};
+use super::text_functions;
 use crate::function::ScalarFn;
 use crate::plan::expr::{BinOp, UnOp};
 
@@ -155,9 +160,20 @@ pub enum EvalError {
     #[error(transparent)]
     VectorDomain(#[from] VectorDomainError),
 
-    /// The statement's budget does not cover a comparison of documents.
+    /// The statement's budget does not cover what the evaluation makes, or
+    /// the statement was stopped.
     #[error(transparent)]
     Budget(#[from] coordinode_core::budget::BudgetStop),
+
+    /// A made value did not come with what pays for it: a defect here, never
+    /// something the statement asked for.
+    #[error(transparent)]
+    ChargeTransfer(#[from] TransferRefused),
+
+    /// A regular expression that reads well and cannot be searched with,
+    /// whatever room it is given: not one that matches nothing.
+    #[error("Regular expression cannot be run: {0}")]
+    PatternNotBuilt(String),
 
     /// The named function takes a node, and was given something else: a node
     /// id, a map shaped like a node, a relationship. NULL would pass for a
@@ -203,10 +219,10 @@ fn epoch_time(v: Option<&Value>) -> Option<i64> {
 /// `None` for the pair means the row does not carry a usable interval, which
 /// the temporal predicates read as "does not match" rather than as a failure:
 /// a row without the metadata is simply not a temporal edge.
-fn temporal_bounds(var: Option<&str>, row: &Row) -> Option<(i64, Option<i64>)> {
+fn temporal_bounds(var: Option<&str>, scope: Scope<'_>) -> Option<(i64, Option<i64>)> {
     let var = var?;
-    let valid_from = epoch_time(row.get(&format!("{var}.valid_from")))?;
-    let valid_to = match row.get(&format!("{var}.valid_to")) {
+    let valid_from = epoch_time(scope.column(var, "valid_from"))?;
+    let valid_to = match scope.column(var, "valid_to") {
         Some(Value::Int(v)) | Some(Value::Timestamp(v)) => Some(*v),
         Some(Value::Null) | None => None,
         // Present but not a time: the interval cannot be read, so no match.
@@ -224,11 +240,20 @@ fn divisor_is_integer_zero(right: &Value) -> bool {
     matches!(right, Value::Int(0))
 }
 
-/// Evaluate a binary operation.
+/// Evaluate a binary operation whose answer allocates nothing: every one but
+/// `+` of strings and lists, which `eval_neutral::binary` makes. What
+/// comparing two documents takes is charged to `budget` until it is over.
 ///
-/// Returns `Err` only for arithmetic that has no answer; every other
-/// combination the operator does not handle yields NULL, per Cypher.
-pub(crate) fn eval_binary_op(left: &Value, op: BinOp, right: &Value) -> Result<Value, EvalError> {
+/// Returns `Err` only for arithmetic that has no answer and a refusal of the
+/// budget; every other combination the operator does not handle yields NULL,
+/// per Cypher.
+pub(crate) fn eval_binary_op(
+    left: &Value,
+    op: BinOp,
+    right: &Value,
+    budget: &QueryBudget,
+) -> Result<Value, EvalError> {
+    let same = || same_within(left, right, NOTHING_DECLARED, budget);
     let value = match op {
         // Arithmetic
         BinOp::Add => match (left, right) {
@@ -236,24 +261,6 @@ pub(crate) fn eval_binary_op(left: &Value, op: BinOp, right: &Value) -> Result<V
             (Value::Float(a), Value::Float(b)) => Value::Float(a + b),
             (Value::Int(a), Value::Float(b)) => Value::Float(*a as f64 + b),
             (Value::Float(a), Value::Int(b)) => Value::Float(a + *b as f64),
-            (Value::String(a), Value::String(b)) => Value::String(format!("{a}{b}")),
-            // List concatenation / append / prepend (Cypher `+`).
-            (Value::Array(a), Value::Array(b)) => {
-                let mut out = a.clone();
-                out.extend(b.iter().cloned());
-                Value::Array(out)
-            }
-            (Value::Array(a), other) => {
-                let mut out = a.clone();
-                out.push(other.clone());
-                Value::Array(out)
-            }
-            (other, Value::Array(b)) => {
-                let mut out = Vec::with_capacity(b.len() + 1);
-                out.push(other.clone());
-                out.extend(b.iter().cloned());
-                Value::Array(out)
-            }
             _ => Value::Null,
         },
         BinOp::Sub => match (left, right) {
@@ -295,11 +302,11 @@ pub(crate) fn eval_binary_op(left: &Value, op: BinOp, right: &Value) -> Result<V
         // for absent values.
         BinOp::Eq => match (left, right) {
             (Value::Null, _) | (_, Value::Null) => Value::Null,
-            _ => Value::Bool(left.same_value(right)),
+            _ => Value::Bool(same()?),
         },
         BinOp::Neq => match (left, right) {
             (Value::Null, _) | (_, Value::Null) => Value::Null,
-            _ => Value::Bool(!left.same_value(right)),
+            _ => Value::Bool(!same()?),
         },
         BinOp::Lt => match (left, right) {
             (Value::Null, _) | (_, Value::Null) => Value::Null,
@@ -353,7 +360,6 @@ pub(crate) fn eval_binary_op(left: &Value, op: BinOp, right: &Value) -> Result<V
     Ok(value)
 }
 
-/// Compare two values for ordering.
 /// Convert an rmpv::Value to a CoordiNode Value.
 ///
 /// Used for dot-notation property access on Document values.
@@ -375,7 +381,11 @@ pub(crate) fn rmpv_to_value(v: &rmpv::Value) -> Value {
         }
         rmpv::Value::F32(f) => Value::Float(f64::from(*f)),
         rmpv::Value::F64(f) => Value::Float(*f),
-        rmpv::Value::String(s) => Value::String(s.as_str().unwrap_or_default().to_string()),
+        rmpv::Value::String(s) => match s.as_str() {
+            Some(s) => Value::String(s.to_owned()),
+            // Bytes that are no text: kept as they are, not read as an empty one.
+            None => Value::Document(v.clone()),
+        },
         // Compound types stay as Document for continued traversal
         rmpv::Value::Map(_) | rmpv::Value::Array(_) => Value::Document(v.clone()),
         rmpv::Value::Binary(b) => Value::Binary(b.clone()),
@@ -383,6 +393,25 @@ pub(crate) fn rmpv_to_value(v: &rmpv::Value) -> Value {
     }
 }
 
+/// [`rmpv_to_value`] of a value nothing else holds, which moves.
+pub(crate) fn rmpv_into_value(v: rmpv::Value) -> Value {
+    match v {
+        rmpv::Value::String(s) if s.is_str() => {
+            let mut text = s.into_str().unwrap_or_default();
+            // A document counts the bytes of a text, not its room to spare.
+            text.shrink_to_fit();
+            Value::String(text)
+        }
+        rmpv::Value::Binary(b) => Value::Binary(b),
+        kept @ (rmpv::Value::String(_)
+        | rmpv::Value::Map(_)
+        | rmpv::Value::Array(_)
+        | rmpv::Value::Ext(_, _)) => Value::Document(kept),
+        plain => rmpv_to_value(&plain),
+    }
+}
+
+/// Compare two values for ordering.
 fn compare_values(left: &Value, right: &Value) -> Option<std::cmp::Ordering> {
     match (left, right) {
         (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
@@ -415,47 +444,93 @@ pub(crate) fn eval_unary_op(op: UnOp, val: &Value) -> Result<Value, EvalError> {
     Ok(value)
 }
 
-/// Coerce a Value to Vec<f32> for vector operations.
-/// Accepts both Value::Vector and Value::Array (of Float/Int values).
-fn coerce_to_vector(val: Option<&Value>) -> Option<Vec<f32>> {
-    match val {
-        Some(Value::Vector(v)) => Some(v.clone()),
-        Some(Value::Array(arr)) => {
-            let mut vec = Vec::with_capacity(arr.len());
-            for item in arr {
-                match item {
-                    Value::Float(f) => vec.push(*f as f32),
-                    Value::Int(i) => vec.push(*i as f32),
-                    _ => return None,
-                }
-            }
-            Some(vec)
-        }
+/// How many components `value` has as a vector: a vector, or a list of
+/// numbers. `None` for anything else.
+fn vector_width(value: &Value) -> Option<usize> {
+    match value {
+        Value::Vector(components) => Some(components.len()),
+        Value::Array(items) => items
+            .iter()
+            .all(|item| matches!(item, Value::Float(_) | Value::Int(_)))
+            .then_some(items.len()),
         _ => None,
     }
 }
 
-/// Coerce two values to vector pairs for distance/similarity functions.
-fn coerce_vector_pair(
-    a: Option<&Value>,
-    b: Option<&Value>,
-) -> (Option<Vec<f32>>, Option<Vec<f32>>) {
-    (coerce_to_vector(a), coerce_to_vector(b))
+/// The components of `value`, which [`vector_width`] found to have some.
+fn components(value: &Value) -> Vec<f32> {
+    match value {
+        Value::Vector(components) => components.clone(),
+        Value::Array(items) => {
+            let mut components = Vec::with_capacity(items.len());
+            components.extend(items.iter().filter_map(|item| match item {
+                Value::Float(f) => Some(*f as f32),
+                Value::Int(i) => Some(*i as f32),
+                _ => None,
+            }));
+            components
+        }
+        _ => Vec::new(),
+    }
 }
 
-/// Coerce to a multi-vector (matrix of f32 rows) used by ColBERT-style
-/// late-interaction scoring. Accepts `Value::MultiVector` directly, or a
-/// `Value::Array` of `Value::Vector` / nested `Value::Array<Float|Int>`.
-/// Returns `None` on any row that doesn't coerce; the shape is the scorer's
-/// to judge.
-fn coerce_to_multi_vector(val: Option<&Value>) -> Option<Vec<Vec<f32>>> {
-    match val {
-        Some(Value::MultiVector(rows)) => Some(rows.clone()),
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .map(|item| coerce_to_vector(Some(item)))
-            .collect(),
-        _ => None,
+const COMPONENT: u64 = core::mem::size_of::<f32>() as u64;
+
+/// `value` as a vector: read where it lies, or made of a list of numbers,
+/// charged to `paid` before.
+pub(crate) fn as_vector<'a>(
+    value: Option<&'a Value>,
+    paid: &mut MemoryCharge<'_>,
+) -> Result<Option<Cow<'a, [f32]>>, BudgetStop> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if let Value::Vector(components) = value {
+        return Ok(Some(Cow::Borrowed(components)));
+    }
+    let Some(width) = vector_width(value) else {
+        return Ok(None);
+    };
+    pay(paid, width as u64 * COMPONENT)?;
+    Ok(Some(Cow::Owned(components(value))))
+}
+
+/// `value` as the matrix of a late-interaction score: read where it lies, or
+/// made of a list of vectors, charged to `paid` before. `None` when a row is
+/// not a vector; the shape is the scorer's to judge.
+pub(crate) fn as_multi_vector<'a>(
+    value: Option<&'a Value>,
+    paid: &mut MemoryCharge<'_>,
+) -> Result<Option<Cow<'a, [Vec<f32>]>>, BudgetStop> {
+    let items = match value {
+        Some(Value::MultiVector(rows)) => return Ok(Some(Cow::Borrowed(rows))),
+        Some(Value::Array(items)) => items,
+        _ => return Ok(None),
+    };
+    let Some(width) = items.iter().map(vector_width).sum::<Option<usize>>() else {
+        return Ok(None);
+    };
+    let row = core::mem::size_of::<Vec<f32>>() as u64;
+    pay(paid, items.len() as u64 * row + width as u64 * COMPONENT)?;
+    let mut rows = Vec::with_capacity(items.len());
+    rows.extend(items.iter().map(components));
+    Ok(Some(Cow::Owned(rows)))
+}
+
+/// The evaluated arguments of a function: few enough to need no allocation.
+pub(crate) type Arguments<'v, 'b> = smallvec::SmallVec<[Evaluated<'v, 'b>; 4]>;
+
+/// The arguments of a function as the values they are, wherever each lies.
+#[derive(Clone, Copy)]
+struct Args<'a>(&'a [Evaluated<'a, 'a>]);
+
+impl<'a> Args<'a> {
+    fn first(self) -> Option<&'a Value> {
+        self.get(0)
+    }
+
+    fn get(self, at: usize) -> Option<&'a Value> {
+        self.0.get(at).map(Evaluated::as_value)
     }
 }
 
@@ -463,21 +538,63 @@ fn coerce_to_multi_vector(val: Option<&Value>) -> Option<Vec<Vec<f32>>> {
 ///
 /// `first_arg_var` is the bare-variable name of the first argument when it is a
 /// variable reference (entity-introspection functions like `type` / `labels` /
-/// `startNode` / `properties` resolve it against the row). Dialect-neutral, so
-/// the cypher and neutral expression evaluators share this dispatch.
+/// `startNode` / `properties` resolve it against `scope`). An answer that is
+/// an argument, or stands in the row, is handed on; one the function makes is
+/// charged to `budget` before it is made.
 ///
-/// The name resolves through the function catalog, the same table
-/// `dbms.functions()` lists, so a name is either listed and evaluated here or
+/// `function` is what the function catalog, the same table `dbms.functions()`
+/// lists, resolves `name` to: a name is either listed and evaluated here or
 /// refused as unknown.
-pub(crate) fn dispatch_scalar_function(
-    name: &str,
-    evaluated: Vec<Value>,
+pub(crate) fn dispatch_scalar_function<'v, 'b>(
+    (name, function): (&str, Option<ScalarFn>),
+    evaluated: Arguments<'v, 'b>,
     first_arg_var: Option<&str>,
-    row: &Row,
-) -> Result<Value, EvalError> {
-    let function =
-        ScalarFn::resolve(name).ok_or_else(|| EvalError::UnknownFunction(name.to_string()))?;
-    eval_scalar_function(function, evaluated, first_arg_var, row)
+    scope: Scope<'v>,
+    budget: &'b QueryBudget,
+) -> Result<Evaluated<'v, 'b>, EvalError> {
+    let function = function.ok_or_else(|| EvalError::UnknownFunction(name.to_string()))?;
+    eval_scalar_function(function, evaluated, first_arg_var, scope, budget)
+}
+
+/// Whether the function `name` reads columns of the entity its first argument
+/// names, not the argument's value alone.
+pub(crate) fn reads_columns(name: &str) -> bool {
+    matches!(
+        ScalarFn::resolve(name),
+        Some(
+            ScalarFn::Type
+                | ScalarFn::Labels
+                | ScalarFn::StartNode
+                | ScalarFn::EndNode
+                | ScalarFn::Properties
+                | ScalarFn::Keys
+                | ScalarFn::TemporalActiveAt
+                | ScalarFn::TemporalOverlaps
+        )
+    )
+}
+
+/// Whether the columns the function `name` reads tell which relationship its
+/// argument is, so that an element of a list has them without a read.
+pub(crate) fn reads_identity(name: &str) -> bool {
+    matches!(
+        ScalarFn::resolve(name),
+        Some(ScalarFn::Type | ScalarFn::StartNode | ScalarFn::EndNode)
+    )
+}
+
+/// The columns the function `name` reads that no variable of the query names:
+/// the scores an operator below left on the row.
+pub(crate) fn score_columns(name: &str) -> &'static [&'static str] {
+    match ScalarFn::resolve(name) {
+        Some(ScalarFn::TextScore) => &["__text_score__"],
+        Some(ScalarFn::HybridScore) => {
+            &["__text_score__", "__vector_score__", "__vector_function__"]
+        }
+        Some(ScalarFn::RrfScore) => &["__rrf_score__"],
+        Some(ScalarFn::DocScore) => &["__doc_score__"],
+        _ => &[],
+    }
 }
 
 /// The exact score vector function `function` gives `a` against `b`: binary64
@@ -501,8 +618,16 @@ pub(crate) fn vector_score(
 
 /// A pairwise vector function of the two arguments: NULL when either is not
 /// a vector, the exact score otherwise.
-fn pairwise_vector_function(function: ScalarFn, args: &[Value]) -> Result<Value, EvalError> {
-    let (Some(a), Some(b)) = coerce_vector_pair(args.first(), args.get(1)) else {
+fn pairwise_vector_function(
+    function: ScalarFn,
+    args: Args<'_>,
+    budget: &QueryBudget,
+) -> Result<Value, EvalError> {
+    let mut paid = budget.empty_charge();
+    let Some(a) = as_vector(args.first(), &mut paid)? else {
+        return Ok(Value::Null);
+    };
+    let Some(b) = as_vector(args.get(1), &mut paid)? else {
         return Ok(Value::Null);
     };
     match vector_score(function, &a, &b) {
@@ -512,57 +637,91 @@ fn pairwise_vector_function(function: ScalarFn, args: &[Value]) -> Result<Value,
 }
 
 /// Evaluate a resolved scalar function. Every catalog function has an arm, so
-/// adding one to the catalog without an implementation does not compile.
-fn eval_scalar_function(
+/// adding one to the catalog without an implementation does not compile. A
+/// function whose answer allocates returns it with what pays for it; the
+/// others give a value that allocates nothing.
+fn eval_scalar_function<'v, 'b>(
     function: ScalarFn,
-    evaluated: Vec<Value>,
+    evaluated: Arguments<'v, 'b>,
     first_arg_var: Option<&str>,
-    row: &Row,
-) -> Result<Value, EvalError> {
-    let args = evaluated.as_slice();
-    Ok(match function {
-        ScalarFn::Coalesce => evaluated
-            .into_iter()
-            .find(|v| !v.is_null())
-            .unwrap_or(Value::Null),
-        ScalarFn::ToString => to_string(args.first()),
-        ScalarFn::Size => size(args.first()),
+    scope: Scope<'v>,
+    budget: &'b QueryBudget,
+) -> Result<Evaluated<'v, 'b>, EvalError> {
+    let args = Args(&evaluated);
+    let made = match function {
+        ScalarFn::Coalesce => {
+            return Ok(evaluated
+                .into_iter()
+                .find(|v| !v.as_value().is_null())
+                .unwrap_or(Evaluated::NULL));
+        }
+        // toStringOrNull(v): NULL for what does not convert, which is how
+        // toString answers here too.
+        ScalarFn::ToString | ScalarFn::ToStringOrNull => {
+            let value = evaluated.into_iter().next().unwrap_or(Evaluated::NULL);
+            return Ok(text_functions::to_string(value, budget)?);
+        }
+        // One argument is read where it stands before it comes here: these are
+        // reached with another number of them.
+        ScalarFn::Size => return ReadInPlace::Size.of_first(evaluated, budget),
+        ScalarFn::IsEmpty => return ReadInPlace::IsEmpty.of_first(evaluated, budget),
+        ScalarFn::ValueType => return ReadInPlace::ValueType.of_first(evaluated, budget),
+        ScalarFn::Head => return ReadInPlace::Head.of_first(evaluated, budget),
+        ScalarFn::Last => return ReadInPlace::Last.of_first(evaluated, budget),
+        ScalarFn::Tail => return ReadInPlace::Tail.of_first(evaluated, budget),
+        ScalarFn::ToStringList => return ReadInPlace::ToStringList.of_first(evaluated, budget),
+        ScalarFn::ToIntegerList => return ReadInPlace::ToIntegerList.of_first(evaluated, budget),
+        ScalarFn::ToFloatList => return ReadInPlace::ToFloatList.of_first(evaluated, budget),
+        ScalarFn::ToBooleanList => return ReadInPlace::ToBooleanList.of_first(evaluated, budget),
         ScalarFn::Length => path_length(args.first()),
-        ScalarFn::Nodes => path_nodes(args.first()),
-        ScalarFn::Relationships => path_relationships(args.first()),
+        ScalarFn::Nodes => return path_nodes(args.first(), budget),
+        ScalarFn::Relationships => return path_relationships(args.first(), budget),
         // type(r) → relationship type string.
-        ScalarFn::Type => variable_column(first_arg_var, "__type__", row),
+        ScalarFn::Type => return Ok(relationship_part(first_arg_var, "__type__", scope)),
         // elementId(n) → 13-character Crockford base32 string derived
         // bijectively from the node's u64 NodeId; NULL for an edge, which is
         // addressed by its `(src, tgt)` pair and not by a single id.
-        ScalarFn::ElementId => bound_node_id(first_arg_var, row).map_or(Value::Null, |raw| {
+        ScalarFn::ElementId => {
+            let Some(raw) = bound_node_id(first_arg_var, scope) else {
+                return Ok(Evaluated::NULL);
+            };
             let node_id = coordinode_core::graph::node::NodeId::from_raw(raw as u64);
-            Value::String(node_id.to_element_id())
-        }),
+            return Ok(Evaluated::made_within(SHORT_TEXT, budget, || {
+                Value::String(node_id.to_element_id())
+            })?);
+        }
         // id(n) → raw NodeId u64 (deprecated; prefer elementId).
         // Kept for Neo4j v4 driver compatibility.
-        ScalarFn::Id => bound_node_id(first_arg_var, row).map_or(Value::Null, Value::Int),
+        ScalarFn::Id => bound_node_id(first_arg_var, scope).map_or(Value::Null, Value::Int),
         ScalarFn::RecordVersion => {
-            super::revisions::record_version(first_arg_var, args.first(), row)?
+            return super::revisions::record_version(first_arg_var, args.first(), scope, budget);
         }
-        ScalarFn::Labels => Value::Array(labels(first_arg_var, row)),
+        ScalarFn::Labels => return labels(first_arg_var, scope, budget),
         // startNode(r) / endNode(r) → the relationship's source / target node
         // id, matching how `id()` surfaces nodes as integers in this model.
-        ScalarFn::StartNode => variable_column(first_arg_var, "__src__", row),
-        ScalarFn::EndNode => variable_column(first_arg_var, "__tgt__", row),
-        ScalarFn::Properties => properties(first_arg_var, row),
-        ScalarFn::Keys => keys(first_arg_var, args.first(), row),
-        ScalarFn::NullIf => null_if(args),
+        ScalarFn::StartNode => return Ok(relationship_part(first_arg_var, "__src__", scope)),
+        ScalarFn::EndNode => return Ok(relationship_part(first_arg_var, "__tgt__", scope)),
+        ScalarFn::Properties => return properties(first_arg_var, scope, budget),
+        ScalarFn::Keys => return Ok(keys(first_arg_var, args.first(), scope, budget)?),
+        // nullIf(v1, v2) → NULL if `v1 == v2`, otherwise `v1`.
+        ScalarFn::NullIf => {
+            return Ok(match (args.first(), args.get(1)) {
+                (Some(a), Some(b)) if a == b => Evaluated::NULL,
+                _ => evaluated.into_iter().next().unwrap_or(Evaluated::NULL),
+            });
+        }
         // timestamp() → milliseconds since the Unix epoch as an integer, where
         // now() gives microseconds as a Timestamp value.
         ScalarFn::Timestamp => Value::Int(since_epoch().as_millis() as i64),
         ScalarFn::Now => Value::Timestamp(since_epoch().as_micros() as i64),
         // randomUUID() → a random version-4 UUID string.
-        ScalarFn::RandomUuid => Value::String(random_uuid_v4()),
-        // valueType(v) → the Cypher type name of the value.
-        ScalarFn::ValueType => Value::String(cypher_value_type(args.first())),
-        ScalarFn::TemporalActiveAt => Value::Bool(temporal_active_at(first_arg_var, args, row)),
-        ScalarFn::TemporalOverlaps => Value::Bool(temporal_overlaps(first_arg_var, args, row)),
+        ScalarFn::RandomUuid => {
+            return Ok(Evaluated::made_within(SHORT_TEXT, budget, || {
+                Value::String(random_uuid_v4())
+            })?);
+        }
+        ScalarFn::TemporalActiveAt => Value::Bool(temporal_active_at(first_arg_var, args, scope)),
+        ScalarFn::TemporalOverlaps => Value::Bool(temporal_overlaps(first_arg_var, args, scope)),
         // vector_distance (L2), vector_similarity (cosine), vector_dot,
         // vector_manhattan (L1): NULL for an argument that is not a vector, a
         // domain error for vectors the metric cannot evaluate (different
@@ -570,35 +729,39 @@ fn eval_scalar_function(
         ScalarFn::VectorDistance
         | ScalarFn::VectorSimilarity
         | ScalarFn::VectorDot
-        | ScalarFn::VectorManhattan => pairwise_vector_function(function, args)?,
-        ScalarFn::MaxsimScore => maxsim_score(args)?,
+        | ScalarFn::VectorManhattan => pairwise_vector_function(function, args, budget)?,
+        ScalarFn::MaxsimScore => maxsim_score(args, budget)?,
         // text_score(field, query) → retrieves pre-computed BM25 score from __text_score__ column.
         // The score is stored by TextFilter executor during WHERE evaluation.
         ScalarFn::TextScore => {
             // Score was pre-stored in the row by execute_text_filter
-            row.get("__text_score__")
-                .cloned()
-                .unwrap_or(Value::Float(0.0))
+            match scope.row_column("__text_score__") {
+                Some(score) => return Ok(Evaluated::Borrowed(score)),
+                None => Value::Float(0.0),
+            }
         }
-        ScalarFn::HybridScore => hybrid_score(args.get(2), row),
+        ScalarFn::HybridScore => hybrid_score(args.get(2), scope),
         // rrf_score([methods…], query) → Reciprocal Rank Fusion score computed
         // by the `RankFuse` planner operator and cached on the row under the
         // `__rrf_score__` column. When invoked here the value is a pure lookup —
         // the builder rewrote this FunctionCall to a Variable("__rrf_score__")
         // reference for well-formed plans, so this branch only runs as a
         // defensive fallback (guarded by Project/Sort checks).
-        ScalarFn::RrfScore => row.get("__rrf_score__").cloned().unwrap_or(Value::Null),
+        ScalarFn::RrfScore => return Ok(Evaluated::read(scope.row_column("__rrf_score__"))),
         // doc_score(doc, query [, α, β, γ]) → document-level aggregate cached
         // on the row by `DocScore`. Defensive lookup — well-formed plans get
         // the call rewritten to `Variable("__doc_score__")` before eval.
-        ScalarFn::DocScore => row.get("__doc_score__").cloned().unwrap_or(Value::Null),
+        ScalarFn::DocScore => return Ok(Evaluated::read(scope.row_column("__doc_score__"))),
         // text_match(field, query) is answered by an index search below; the
         // plan leaves the call the column its answer is in. Nothing answers
         // it where there is no plan.
-        ScalarFn::TextMatch => match args {
-            [answer] => answer.clone(),
-            _ => return Err(EvalError::UnknownFunction("text_match".to_owned())),
-        },
+        ScalarFn::TextMatch => {
+            let mut given = evaluated.into_iter();
+            return match (given.next(), given.next()) {
+                (Some(answer), None) => Ok(answer),
+                _ => Err(EvalError::UnknownFunction("text_match".to_owned())),
+            };
+        }
         // encrypted_match(field, token) → boolean. Used in WHERE clause.
         // When used in RETURN, the row has already been filtered by EncryptedFilter,
         // so if the row is present, it matched. Always returns true for surviving rows.
@@ -606,35 +769,47 @@ fn eval_scalar_function(
         // Spatial functions
         ScalarFn::Point => point(args.first()),
         ScalarFn::PointDistance => point_distance(args),
-        // List functions. `head` / `last` of an empty list are NULL; `tail` of
-        // an empty list is the empty list.
-        ScalarFn::Head => list_fn(args, |a| a.first().cloned().unwrap_or(Value::Null)),
-        ScalarFn::Last => list_fn(args, |a| a.last().cloned().unwrap_or(Value::Null)),
-        ScalarFn::Tail => list_fn(args, |a| Value::Array(a.iter().skip(1).cloned().collect())),
-        ScalarFn::IsEmpty => is_empty(args.first()),
-        ScalarFn::Range => range(args),
+        ScalarFn::Range => return Ok(range(args, budget)?),
         // String functions. Any string function applied to NULL returns NULL.
         // Length and index arithmetic counts Unicode scalar values, not bytes,
         // so multi-byte input never splits inside a codepoint.
-        ScalarFn::ToLower => string_fn(args, str::to_lowercase),
-        ScalarFn::ToUpper => string_fn(args, str::to_uppercase),
-        ScalarFn::Trim => string_fn(args, |s| s.trim().to_string()),
-        ScalarFn::LTrim => string_fn(args, |s| s.trim_start().to_string()),
-        ScalarFn::RTrim => string_fn(args, |s| s.trim_end().to_string()),
-        ScalarFn::Left => left(args),
-        ScalarFn::Right => right(args),
-        ScalarFn::Substring => substring(args),
-        ScalarFn::Replace => replace(args),
-        ScalarFn::Reverse => reverse(args.first()),
-        ScalarFn::Split => split(args),
+        ScalarFn::ToLower => {
+            let lower = char::to_lowercase;
+            return Ok(text_functions::cased(
+                evaluated,
+                budget,
+                lower,
+                str::to_lowercase,
+            )?);
+        }
+        ScalarFn::ToUpper => {
+            let upper = char::to_uppercase;
+            return Ok(text_functions::cased(
+                evaluated,
+                budget,
+                upper,
+                str::to_uppercase,
+            )?);
+        }
+        ScalarFn::Trim => return Ok(text_functions::part(evaluated, budget, str::trim)?),
+        ScalarFn::LTrim => return Ok(text_functions::part(evaluated, budget, str::trim_start)?),
+        ScalarFn::RTrim => return Ok(text_functions::part(evaluated, budget, str::trim_end)?),
+        ScalarFn::Left => return Ok(text_functions::left(evaluated, budget)?),
+        ScalarFn::Right => return Ok(text_functions::right(evaluated, budget)?),
+        ScalarFn::Substring => return Ok(text_functions::substring(evaluated, budget)?),
+        ScalarFn::Replace => return Ok(text_functions::replace(evaluated, budget)?),
+        ScalarFn::Reverse => return Ok(text_functions::reverse(evaluated, budget)?),
+        // Two arguments split before they come here.
+        ScalarFn::Split => {
+            let mut given = evaluated.into_iter();
+            let [original, delimiters] =
+                core::array::from_fn(|_| given.next().unwrap_or(Evaluated::NULL));
+            return text_functions::split(original, &Placed::Value(delimiters), budget);
+        }
         ScalarFn::CharLength => {
             arg_str(args.first()).map_or(Value::Null, |s| Value::Int(s.chars().count() as i64))
         }
-        // toStringOrNull(v): NULL for what does not convert, which is how
-        // toString answers here too.
-        ScalarFn::ToStringOrNull => to_string(args.first()),
-        ScalarFn::ToStringList => map_list(args.first(), |v| to_string(Some(v))),
-        ScalarFn::Normalize => normalize(args),
+        ScalarFn::Normalize => return Ok(text_functions::normalize(evaluated, budget)?),
         // Math functions. Applied to NULL or a non-numeric value they return
         // NULL. `ceil` / `floor` / `round` / `sqrt` / `exp` / `log` / `log10`
         // return a Float as Neo4j does; `abs` keeps Int vs Float; `sign`
@@ -656,9 +831,6 @@ fn eval_scalar_function(
         ScalarFn::ToInteger => to_integer(args.first()),
         ScalarFn::ToFloat => to_float(args.first()),
         ScalarFn::ToBoolean => to_boolean(args.first()),
-        ScalarFn::ToIntegerList => map_list(args.first(), |v| to_integer(Some(v))),
-        ScalarFn::ToFloatList => map_list(args.first(), |v| to_float(Some(v))),
-        ScalarFn::ToBooleanList => map_list(args.first(), |v| to_boolean(Some(v))),
         // Trigonometric functions take and return radians, except the
         // degrees / radians conversions.
         ScalarFn::Sin => float_fn(args, f64::sin),
@@ -678,6 +850,47 @@ fn eval_scalar_function(
         ScalarFn::Haversin => float_fn(args, |x| (1.0 - x.cos()) / 2.0),
         ScalarFn::Degrees => float_fn(args, f64::to_degrees),
         ScalarFn::Radians => float_fn(args, f64::to_radians),
+    };
+    Ok(Evaluated::inline(made, budget))
+}
+
+/// More than a text of a fixed small length takes while it is formatted: an
+/// element id or a UUID.
+const SHORT_TEXT: u64 = 128;
+
+/// A list of `count` values that allocate nothing, charged before it is made.
+fn plain_list<'v, 'b>(
+    count: u128,
+    values: impl Iterator<Item = Value>,
+    budget: &'b QueryBudget,
+) -> Result<Evaluated<'v, 'b>, BudgetStop> {
+    let mut charge = budget.empty_charge();
+    let slots = pay_counted(&mut charge, count * u128::from(SLOT))? / SLOT as usize;
+    let mut items = Vec::with_capacity(slots);
+    items.extend(values);
+    Ok(Evaluated::Owned {
+        value: Value::Array(items),
+        charge,
+    })
+}
+
+/// A list of `texts`, walked once to measure and once to copy them.
+fn text_list<'v, 'b, 't, I: Iterator<Item = &'t str>>(
+    texts: impl Fn() -> I,
+    budget: &'b QueryBudget,
+) -> Result<Evaluated<'v, 'b>, BudgetStop> {
+    let (mut count, mut bytes) = (0usize, 0u64);
+    for text in texts() {
+        count += 1;
+        bytes += SLOT + text.len() as u64;
+    }
+    let mut charge = budget.empty_charge();
+    pay(&mut charge, bytes)?;
+    let mut items = Vec::with_capacity(count);
+    items.extend(texts().map(|text| Value::String(text.to_owned())));
+    Ok(Evaluated::Owned {
+        value: Value::Array(items),
+        charge,
     })
 }
 
@@ -707,21 +920,8 @@ fn arg_f64(v: Option<&Value>) -> Option<f64> {
 }
 
 /// Apply a float function to the first argument; NULL unless it is numeric.
-fn float_fn(args: &[Value], f: impl Fn(f64) -> f64) -> Value {
+fn float_fn(args: Args<'_>, f: impl Fn(f64) -> f64) -> Value {
     arg_f64(args.first()).map_or(Value::Null, |x| Value::Float(f(x)))
-}
-
-/// Apply a string function to the first argument; NULL unless it is a string.
-fn string_fn(args: &[Value], f: impl Fn(&str) -> String) -> Value {
-    arg_str(args.first()).map_or(Value::Null, |s| Value::String(f(s)))
-}
-
-/// Apply a list function to the first argument; NULL unless it is a list.
-fn list_fn(args: &[Value], f: impl Fn(&[Value]) -> Value) -> Value {
-    match args.first() {
-        Some(Value::Array(items)) => f(items),
-        _ => Value::Null,
-    }
 }
 
 /// Time since the Unix epoch; zero for a clock set before it.
@@ -731,11 +931,25 @@ fn since_epoch() -> std::time::Duration {
         .unwrap_or_default()
 }
 
-/// `size(x)`: Unicode characters of a string, elements of a list.
-fn size(v: Option<&Value>) -> Value {
+/// `size(x)`: Unicode characters of a string, elements of a list, whether it
+/// is a list of its own or one inside a document.
+pub(crate) fn size(v: Option<&Value>) -> Value {
     match v {
         Some(Value::String(s)) => Value::Int(s.chars().count() as i64),
         Some(Value::Array(a)) => Value::Int(a.len() as i64),
+        Some(Value::Document(document)) => size_in_document(document),
+        _ => Value::Null,
+    }
+}
+
+/// [`size`] of what stands inside a document, read where it is.
+pub(crate) fn size_in_document(document: &rmpv::Value) -> Value {
+    match document {
+        // Bytes that are no text have no characters to count.
+        rmpv::Value::String(s) => s
+            .as_str()
+            .map_or(Value::Null, |s| Value::Int(s.chars().count() as i64)),
+        rmpv::Value::Array(items) => Value::Int(items.len() as i64),
         _ => Value::Null,
     }
 }
@@ -749,122 +963,141 @@ fn path_length(v: Option<&Value>) -> Value {
 }
 
 /// `nodes(p)`: the node ids along the path, in order.
-fn path_nodes(v: Option<&Value>) -> Value {
-    match v {
-        Some(Value::Path(p)) => {
-            Value::Array(p.nodes.iter().map(|n| Value::Int(*n as i64)).collect())
-        }
-        _ => Value::Null,
-    }
+fn path_nodes<'v, 'b>(
+    v: Option<&Value>,
+    budget: &'b QueryBudget,
+) -> Result<Evaluated<'v, 'b>, EvalError> {
+    let Some(Value::Path(p)) = v else {
+        return Ok(Evaluated::NULL);
+    };
+    let ids = p.nodes.iter().map(|n| Value::Int(*n as i64));
+    Ok(plain_list(p.nodes.len() as u128, ids, budget)?)
 }
 
 /// `relationships(p)`: the relationships along the path, in order, each a map
 /// of `{type, source, target}`, with `discriminator` beside them for a
 /// relationship that has one.
-fn path_relationships(v: Option<&Value>) -> Value {
+fn path_relationships<'v, 'b>(
+    v: Option<&Value>,
+    budget: &'b QueryBudget,
+) -> Result<Evaluated<'v, 'b>, EvalError> {
     let Some(Value::Path(p)) = v else {
-        return Value::Null;
+        return Ok(Evaluated::NULL);
     };
-    Value::Array(
-        p.rels
-            .iter()
-            .map(|r| {
-                let mut rel = std::collections::BTreeMap::from([
-                    ("type".to_string(), Value::String(r.edge_type.clone())),
-                    ("source".to_string(), Value::Int(r.source as i64)),
-                    ("target".to_string(), Value::Int(r.target as i64)),
-                ]);
-                if let Some(discriminator) = &r.discriminator {
-                    rel.insert("discriminator".to_string(), discriminator.clone());
-                }
-                Value::Map(rel)
-            })
-            .collect(),
-    )
+    let id = |raw: u64| Evaluated::inline(Value::Int(raw as i64), budget);
+    let mut rels = ListBuilder::with_slots(p.rels.len(), budget)?;
+    for r in &p.rels {
+        let mut rel = MapBuilder::new(budget);
+        rel.put("type", Evaluated::text(&r.edge_type, budget)?)?;
+        rel.put("source", id(r.source))?;
+        rel.put("target", id(r.target))?;
+        if let Some(discriminator) = &r.discriminator {
+            rel.put("discriminator", Evaluated::Borrowed(discriminator))?;
+        }
+        rels.push(rel.finish())?;
+    }
+    Ok(rels.finish())
 }
 
-/// The row's column `<var>.<column>`, where the executor binds what it knows
-/// of the entity `var` names; NULL without a variable or the column.
-fn variable_column(var: Option<&str>, column: &str, row: &Row) -> Value {
-    var.and_then(|var| row.get(&format!("{var}.{column}")))
-        .cloned()
-        .unwrap_or(Value::Null)
+/// The type or an end of the relationship `var` names: the row's column
+/// `<var>.<column>`, or what an element of a path's relationships says of
+/// itself. NULL without a variable, and for what is no relationship.
+fn relationship_part<'v, 'b>(
+    var: Option<&str>,
+    column: &str,
+    scope: Scope<'v>,
+) -> Evaluated<'v, 'b> {
+    Evaluated::read(var.and_then(|var| match scope.local_entry(var) {
+        Some(local) => local.relationship_part(column),
+        None => scope.column(var, column),
+    }))
 }
 
 /// The raw id of the node bound to `var`. A node pattern binds its variable
 /// to the id; a relationship's variable has none.
-fn bound_node_id(var: Option<&str>, row: &Row) -> Option<i64> {
-    arg_int(row.get(var?))
+fn bound_node_id(var: Option<&str>, scope: Scope<'_>) -> Option<i64> {
+    arg_int(scope.get(var?))
 }
 
 /// `labels(n)`: every label of the node. The executor binds a multi-label
 /// node's labels as `n.__labels__` and every node's primary label as
 /// `n.__label__`.
-fn labels(var: Option<&str>, row: &Row) -> Vec<Value> {
-    let Some(var) = var else {
-        return Vec::new();
-    };
-    if let Some(Value::Array(all)) = row.get(&format!("{var}.__labels__")) {
-        return all.clone();
+fn labels<'v, 'b>(
+    var: Option<&str>,
+    scope: Scope<'v>,
+    budget: &'b QueryBudget,
+) -> Result<Evaluated<'v, 'b>, EvalError> {
+    let column = |name| var.and_then(|var| scope.column(var, name));
+    if let Some(all @ Value::Array(_)) = column("__labels__") {
+        return Ok(Evaluated::Borrowed(all));
     }
-    match row.get(&format!("{var}.__label__")) {
-        Some(Value::String(l)) => vec![Value::String(l.clone())],
-        _ => Vec::new(),
-    }
+    // Empty for a node without a label.
+    let primary = arg_str(column("__label__")).filter(|name| !name.is_empty());
+    Ok(text_list(|| primary.into_iter(), budget)?)
 }
 
 /// The user properties the row binds for `var`, as `<var>.<prop>` columns,
-/// without the internal `__…__` ones (label, type, src/tgt).
-fn bound_properties<'r>(var: &str, row: &'r Row) -> impl Iterator<Item = (&'r str, &'r Value)> {
-    let prefix = format!("{var}.");
-    row.iter()
-        .filter_map(move |(column, value)| Some((column.strip_prefix(&prefix)?, value)))
+/// without the internal `__…__` ones (label, type, src/tgt). For a variable
+/// bound inside the expression, which hides the row's of that name, those of
+/// the node or relationship it identifies.
+fn bound_properties<'r>(var: &str, scope: Scope<'r>) -> impl Iterator<Item = (&'r str, &'r Value)> {
+    let of_element = scope.element_columns(var);
+    let of_row = of_element.is_none().then(|| scope.row_columns());
+    of_element
+        .into_iter()
+        .flatten()
+        .chain(of_row.into_iter().flatten())
+        .filter_map(move |(column, value)| {
+            let name = column.strip_prefix(var)?.strip_prefix('.')?;
+            Some((name, value))
+        })
         .filter(|(name, _)| !name.starts_with("__"))
 }
 
 /// `properties(x)`: a map of the entity's user properties; NULL when the
 /// argument is not a variable.
-fn properties(var: Option<&str>, row: &Row) -> Value {
-    var.map_or(Value::Null, |var| {
-        Value::Map(
-            bound_properties(var, row)
-                .map(|(name, value)| (name.to_string(), value.clone()))
-                .collect(),
-        )
-    })
+fn properties<'v, 'b>(
+    var: Option<&str>,
+    scope: Scope<'v>,
+    budget: &'b QueryBudget,
+) -> Result<Evaluated<'v, 'b>, EvalError> {
+    let Some(var) = var else {
+        return Ok(Evaluated::NULL);
+    };
+    let mut map = MapBuilder::new(budget);
+    for (name, value) in bound_properties(var, scope) {
+        map.put(name, Evaluated::Borrowed(value))?;
+    }
+    Ok(map.finish())
 }
 
 /// `keys(x)`: the property keys of a node or relationship variable, or the
 /// keys of a map `v` when the row binds no property for the variable.
-fn keys(var: Option<&str>, v: Option<&Value>, row: &Row) -> Value {
-    if let Some(var) = var {
-        let bound: Vec<Value> = bound_properties(var, row)
-            .map(|(name, _)| Value::String(name.to_string()))
-            .collect();
-        if !bound.is_empty() {
-            return Value::Array(bound);
-        }
+fn keys<'v, 'b>(
+    var: Option<&str>,
+    v: Option<&Value>,
+    scope: Scope<'_>,
+    budget: &'b QueryBudget,
+) -> Result<Evaluated<'v, 'b>, BudgetStop> {
+    if let Some(var) = var
+        && bound_properties(var, scope).next().is_some()
+    {
+        return text_list(
+            || bound_properties(var, scope).map(|(name, _)| name),
+            budget,
+        );
     }
     match v {
-        Some(Value::Map(m)) => Value::Array(m.keys().map(|k| Value::String(k.clone())).collect()),
-        _ => Value::Null,
-    }
-}
-
-/// `nullIf(v1, v2)`: NULL if `v1 == v2`, otherwise `v1`.
-fn null_if(args: &[Value]) -> Value {
-    match (args.first(), args.get(1)) {
-        (Some(a), Some(b)) if a == b => Value::Null,
-        (Some(a), _) => a.clone(),
-        _ => Value::Null,
+        Some(Value::Map(m)) => text_list(|| m.keys().map(String::as_str), budget),
+        _ => Ok(Evaluated::NULL),
     }
 }
 
 /// `temporal_active_at(r, t)`: whether the temporal edge bound to `var` was
 /// active at time `t` (epoch microseconds), i.e. `r.valid_from <= t AND
 /// (r.valid_to IS NULL OR r.valid_to > t)`.
-fn temporal_active_at(var: Option<&str>, args: &[Value], row: &Row) -> bool {
-    match (temporal_bounds(var, row), epoch_time(args.get(1))) {
+fn temporal_active_at(var: Option<&str>, args: Args<'_>, scope: Scope<'_>) -> bool {
+    match (temporal_bounds(var, scope), epoch_time(args.get(1))) {
         (Some((vf, vt)), Some(t)) => vf <= t && vt.is_none_or(|to| to > t),
         _ => false,
     }
@@ -873,9 +1106,9 @@ fn temporal_active_at(var: Option<&str>, args: &[Value], row: &Row) -> bool {
 /// `temporal_overlaps(r, t_start, t_end)`: whether the validity interval of
 /// the temporal edge bound to `var` overlaps `[t_start, t_end)`, i.e.
 /// `r.valid_from < t_end AND (r.valid_to IS NULL OR r.valid_to > t_start)`.
-fn temporal_overlaps(var: Option<&str>, args: &[Value], row: &Row) -> bool {
+fn temporal_overlaps(var: Option<&str>, args: Args<'_>, scope: Scope<'_>) -> bool {
     match (
-        temporal_bounds(var, row),
+        temporal_bounds(var, scope),
         epoch_time(args.get(1)),
         epoch_time(args.get(2)),
     ) {
@@ -892,10 +1125,12 @@ fn temporal_overlaps(var: Option<&str>, args: &[Value], row: &Row) -> bool {
 /// Rows pre-normalised to unit L2 norm give cosine semantics. NULL when
 /// either side is not a matrix; a domain error for matrices it cannot score
 /// (empty, rows of different widths, non-finite components).
-fn maxsim_score(args: &[Value]) -> Result<Value, EvalError> {
-    let doc = coerce_to_multi_vector(args.first());
-    let query = coerce_to_multi_vector(args.get(1));
-    let (Some(doc), Some(query)) = (doc, query) else {
+fn maxsim_score(args: Args<'_>, budget: &QueryBudget) -> Result<Value, EvalError> {
+    let mut paid = budget.empty_charge();
+    let Some(doc) = as_multi_vector(args.first(), &mut paid)? else {
+        return Ok(Value::Null);
+    };
+    let Some(query) = as_multi_vector(args.get(1), &mut paid)? else {
         return Ok(Value::Null);
     };
     Ok(Value::Float(coordinode_vector::metrics::exact::maxsim(
@@ -917,7 +1152,7 @@ fn exact_float(v: Option<&Value>) -> Option<f64> {
 /// `{vector, text}`, 0.65 and 0.35 unless given. One score alone is the
 /// answer itself; neither is NULL, which the Project / Sort guards refuse
 /// before evaluation.
-fn hybrid_score(weights: Option<&Value>, row: &Row) -> Value {
+fn hybrid_score(weights: Option<&Value>, scope: Scope<'_>) -> Value {
     let weight = |name: &str, default: f64| match weights {
         Some(Value::Map(weights)) => match weights.get(name) {
             Some(Value::Float(weight)) => *weight,
@@ -926,8 +1161,8 @@ fn hybrid_score(weights: Option<&Value>, row: &Row) -> Value {
         },
         _ => default,
     };
-    let text = exact_float(row.get("__text_score__"));
-    match (cached_vector_score(row), text) {
+    let text = exact_float(scope.row_column("__text_score__"));
+    match (cached_vector_score(scope), text) {
         (Some(v), Some(t)) => Value::Float(weight("vector", 0.65) * v + weight("text", 0.35) * t),
         (Some(score), None) | (None, Some(score)) => Value::Float(score),
         (None, None) => Value::Null,
@@ -937,9 +1172,9 @@ fn hybrid_score(weights: Option<&Value>, row: &Row) -> Value {
 /// The vector score cached on the row, turned so that a higher one is
 /// better: cosine similarity and the unbounded dot product as they are, L2 as
 /// `1 - min(raw, 1)`, L1 as `1 / (1 + raw)`.
-fn cached_vector_score(row: &Row) -> Option<f64> {
-    let raw = exact_float(row.get("__vector_score__"))?;
-    match arg_str(row.get("__vector_function__"))? {
+fn cached_vector_score(scope: Scope<'_>) -> Option<f64> {
+    let raw = exact_float(scope.row_column("__vector_score__"))?;
+    match arg_str(scope.row_column("__vector_function__"))? {
         "vector_similarity" | "vector_dot" => Some(raw),
         "vector_distance" => Some(1.0 - raw.clamp(0.0, 1.0)),
         "vector_manhattan" => Some(1.0 / (1.0 + raw)),
@@ -960,7 +1195,7 @@ fn point(v: Option<&Value>) -> Value {
 }
 
 /// `point.distance(point1, point2)`: the distance in meters (Haversine).
-fn point_distance(args: &[Value]) -> Value {
+fn point_distance(args: Args<'_>) -> Value {
     match (args.first(), args.get(1)) {
         (
             Some(Value::Geo(GeoValue::Point {
@@ -976,122 +1211,114 @@ fn point_distance(args: &[Value]) -> Value {
     }
 }
 
-/// `isEmpty(x)` of a list, a string or a map.
-fn is_empty(v: Option<&Value>) -> Value {
-    match v {
-        Some(Value::Array(a)) => Value::Bool(a.is_empty()),
-        Some(Value::String(s)) => Value::Bool(s.is_empty()),
-        Some(Value::Map(m)) => Value::Bool(m.is_empty()),
-        _ => Value::Null,
+/// The functions that ask for a part of their argument, for what it is, or
+/// for its elements one at a time: no more is copied of an argument that
+/// stands inside a document than the answer and one element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadInPlace {
+    /// `size(x)` of a list or a text.
+    Size,
+    /// `isEmpty(x)` of a list, a text or a map.
+    IsEmpty,
+    /// `valueType(x)`.
+    ValueType,
+    /// `head(list)`: NULL of an empty one.
+    Head,
+    /// `last(list)`: NULL of an empty one.
+    Last,
+    /// `tail(list)`: the empty list of an empty one.
+    Tail,
+    /// `toStringList(list)`.
+    ToStringList,
+    /// `toIntegerList(list)`.
+    ToIntegerList,
+    /// `toFloatList(list)`.
+    ToFloatList,
+    /// `toBooleanList(list)`.
+    ToBooleanList,
+}
+
+impl ReadInPlace {
+    pub(crate) fn by(function: ScalarFn) -> Option<Self> {
+        match function {
+            ScalarFn::Size => Some(Self::Size),
+            ScalarFn::IsEmpty => Some(Self::IsEmpty),
+            ScalarFn::ValueType => Some(Self::ValueType),
+            ScalarFn::Head => Some(Self::Head),
+            ScalarFn::Last => Some(Self::Last),
+            ScalarFn::Tail => Some(Self::Tail),
+            ScalarFn::ToStringList => Some(Self::ToStringList),
+            ScalarFn::ToIntegerList => Some(Self::ToIntegerList),
+            ScalarFn::ToFloatList => Some(Self::ToFloatList),
+            ScalarFn::ToBooleanList => Some(Self::ToBooleanList),
+            _ => None,
+        }
+    }
+
+    /// The answer for `argument`.
+    pub(crate) fn of<'v, 'b>(
+        self,
+        argument: Placed<'v, 'b>,
+        budget: &'b QueryBudget,
+    ) -> Result<Evaluated<'v, 'b>, EvalError> {
+        let element = |argument: Placed<'v, 'b>, at| {
+            let element = argument.element(&Value::Int(at))?;
+            Ok(element.evaluated(budget)?)
+        };
+        match self {
+            Self::Size => Ok(Evaluated::inline(argument.size(), budget)),
+            Self::IsEmpty => Ok(Evaluated::inline(argument.is_empty(), budget)),
+            Self::ValueType => {
+                let typed = argument.of_its_type(budget)?;
+                Ok(Evaluated::text(
+                    cypher_value_type(typed.as_value()),
+                    budget,
+                )?)
+            }
+            Self::Head => element(argument, 0),
+            Self::Last => element(argument, -1),
+            Self::Tail => match argument.list_len() {
+                Some(len) => argument.slice(len.min(1), len, budget),
+                None => Ok(Evaluated::NULL),
+            },
+            Self::ToStringList => converted_list(&argument, None, budget),
+            Self::ToIntegerList => converted_list(&argument, Some(to_integer), budget),
+            Self::ToFloatList => converted_list(&argument, Some(to_float), budget),
+            Self::ToBooleanList => converted_list(&argument, Some(to_boolean), budget),
+        }
+    }
+
+    /// [`Self::of`] the first of `arguments`, NULL when there is none.
+    fn of_first<'v, 'b>(
+        self,
+        arguments: Arguments<'v, 'b>,
+        budget: &'b QueryBudget,
+    ) -> Result<Evaluated<'v, 'b>, EvalError> {
+        let first = arguments.into_iter().next().unwrap_or(Evaluated::NULL);
+        self.of(Placed::Value(first), budget)
     }
 }
 
 /// `range(start, end [, step])`: inclusive both ends; step defaults to 1. A
 /// zero step has no answer (NULL); stepping past i64 ends the range.
-fn range(args: &[Value]) -> Value {
+fn range<'v, 'b>(args: Args<'_>, budget: &'b QueryBudget) -> Result<Evaluated<'v, 'b>, BudgetStop> {
     let (Some(start), Some(end)) = (arg_int(args.first()), arg_int(args.get(1))) else {
-        return Value::Null;
+        return Ok(Evaluated::NULL);
     };
     let step = arg_int(args.get(2)).unwrap_or(1);
     if step == 0 {
-        return Value::Null;
+        return Ok(Evaluated::NULL);
     }
-    let mut out = Vec::new();
-    let mut i = start;
-    while (step > 0 && i <= end) || (step < 0 && i >= end) {
-        out.push(Value::Int(i));
-        match i.checked_add(step) {
-            Some(next) => i = next,
-            None => break,
-        }
-    }
-    Value::Array(out)
-}
-
-/// `left(s, len)`: leftmost `len` Unicode chars. Negative len → NULL (Neo4j
-/// raises; we follow the project's no-panic NULL contract).
-fn left(args: &[Value]) -> Value {
-    match (arg_str(args.first()), arg_int(args.get(1))) {
-        (Some(s), Some(len)) if len >= 0 => Value::String(s.chars().take(len as usize).collect()),
-        _ => Value::Null,
-    }
-}
-
-/// `right(s, len)`: rightmost `len` Unicode chars; a len past the end returns
-/// the whole string, hence the clamp at zero chars skipped.
-fn right(args: &[Value]) -> Value {
-    match (arg_str(args.first()), arg_int(args.get(1))) {
-        (Some(s), Some(len)) if len >= 0 => {
-            let skip = s.chars().count().saturating_sub(len as usize);
-            Value::String(s.chars().skip(skip).collect())
-        }
-        _ => Value::Null,
-    }
-}
-
-/// `substring(s, start[, len])`: 0-indexed start in Unicode chars; omitted
-/// len → to end. Out-of-range start → empty string (Neo4j behaviour); a
-/// negative start or len → NULL.
-fn substring(args: &[Value]) -> Value {
-    match (arg_str(args.first()), arg_int(args.get(1))) {
-        (Some(s), Some(start)) if start >= 0 => {
-            let chars = s.chars().skip(start as usize);
-            match arg_int(args.get(2)) {
-                Some(len) if len >= 0 => Value::String(chars.take(len as usize).collect()),
-                Some(_) => Value::Null,
-                None => Value::String(chars.collect()),
-            }
-        }
-        _ => Value::Null,
-    }
-}
-
-/// `replace(original, search, replacement)`: replace every occurrence.
-fn replace(args: &[Value]) -> Value {
-    match (
-        arg_str(args.first()),
-        arg_str(args.get(1)),
-        arg_str(args.get(2)),
-    ) {
-        (Some(s), Some(search), Some(rep)) => Value::String(s.replace(search, rep)),
-        _ => Value::Null,
-    }
-}
-
-/// `reverse(x)`: a string (by Unicode chars) or a list, reversed.
-fn reverse(v: Option<&Value>) -> Value {
-    match v {
-        Some(Value::String(s)) => Value::String(s.chars().rev().collect()),
-        Some(Value::Array(a)) => Value::Array(a.iter().rev().cloned().collect()),
-        _ => Value::Null,
-    }
-}
-
-/// `split(original, delimiter)`: the substrings between delimiters, of which
-/// there may be one or a list (split on any).
-fn split(args: &[Value]) -> Value {
-    match (arg_str(args.first()), args.get(1)) {
-        (Some(s), Some(Value::String(delim))) => {
-            Value::Array(split_on(s, std::slice::from_ref(delim)))
-        }
-        (Some(s), Some(Value::Array(delims))) => {
-            let ds: Vec<String> = delims
-                .iter()
-                .filter_map(|d| arg_str(Some(d)).map(str::to_owned))
-                .collect();
-            Value::Array(split_on(s, &ds))
-        }
-        _ => Value::Null,
-    }
-}
-
-/// `normalize(s[, form])`: Unicode normalization, default NFC.
-fn normalize(args: &[Value]) -> Value {
-    let Some(s) = arg_str(args.first()) else {
-        return Value::Null;
-    };
-    let form = arg_str(args.get(1)).map_or_else(|| "NFC".to_string(), str::to_uppercase);
-    normalize_unicode(s, &form).map_or(Value::Null, Value::String)
+    let steps = (i128::from(end) - i128::from(start)) / i128::from(step);
+    let ahead = (step > 0 && start <= end) || (step < 0 && start >= end);
+    let count = if ahead { steps.unsigned_abs() + 1 } else { 0 };
+    // Each number is between `start` and `end`; what follows the last one may
+    // not be an integer, and is not looked at.
+    let numbers = core::iter::successors(ahead.then_some(start), |i| {
+        i.checked_add(step)
+            .filter(|next| if step > 0 { *next <= end } else { *next >= end })
+    });
+    plain_list(count, numbers.map(Value::Int), budget)
 }
 
 /// `abs(x)`, keeping Int vs Float. The magnitude of the least integer does
@@ -1121,48 +1348,6 @@ fn is_nan(v: Option<&Value>) -> Value {
         Some(Value::Float(f)) => Value::Bool(f.is_nan()),
         Some(Value::Int(_)) => Value::Bool(false),
         _ => Value::Null,
-    }
-}
-
-/// `toString` conversion of a scalar. Anything else → NULL.
-fn to_string(v: Option<&Value>) -> Value {
-    match v {
-        Some(Value::String(s)) => Value::String(s.clone()),
-        Some(Value::Int(n)) => Value::String(n.to_string()),
-        Some(Value::Float(f)) => Value::String(f.to_string()),
-        Some(Value::Bool(b)) => Value::String(b.to_string()),
-        _ => Value::Null,
-    }
-}
-
-/// Split `s` on any of `delims`. An empty delimiter set (or all-empty
-/// delimiters) returns the whole string as a single element, matching Neo4j's
-/// handling of a degenerate delimiter.
-fn split_on(s: &str, delims: &[String]) -> Vec<Value> {
-    let active: Vec<&String> = delims.iter().filter(|d| !d.is_empty()).collect();
-    if active.is_empty() {
-        return vec![Value::String(s.to_string())];
-    }
-    let mut parts = vec![s.to_string()];
-    for d in active {
-        parts = parts
-            .into_iter()
-            .flat_map(|p| p.split(d.as_str()).map(str::to_string).collect::<Vec<_>>())
-            .collect();
-    }
-    parts.into_iter().map(Value::String).collect()
-}
-
-/// Apply the requested Unicode normal form. Returns `None` for an unrecognised
-/// form name so the caller maps it to NULL.
-fn normalize_unicode(s: &str, form: &str) -> Option<String> {
-    use unicode_normalization::UnicodeNormalization;
-    match form {
-        "NFC" => Some(s.nfc().collect()),
-        "NFD" => Some(s.nfd().collect()),
-        "NFKC" => Some(s.nfkc().collect()),
-        "NFKD" => Some(s.nfkd().collect()),
-        _ => None,
     }
 }
 
@@ -1202,22 +1387,38 @@ fn to_boolean(v: Option<&Value>) -> Value {
     match v {
         Some(Value::Bool(b)) => Value::Bool(*b),
         Some(Value::Int(n)) => Value::Bool(*n != 0),
-        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
-            "true" => Value::Bool(true),
-            "false" => Value::Bool(false),
+        Some(Value::String(s)) => match s.trim() {
+            word if word.eq_ignore_ascii_case("true") => Value::Bool(true),
+            word if word.eq_ignore_ascii_case("false") => Value::Bool(false),
             _ => Value::Null,
         },
         _ => Value::Null,
     }
 }
 
-/// Apply a per-element conversion across a list, preserving length (each
-/// unconvertible element becomes NULL). Non-list input → NULL.
-fn map_list(v: Option<&Value>, f: impl Fn(&Value) -> Value) -> Value {
-    match v {
-        Some(Value::Array(items)) => Value::Array(items.iter().map(f).collect()),
-        _ => Value::Null,
+/// Every element of `list` through `convert`, which gives a number or a truth
+/// value, or as a text without one; NULL for an element that does not convert.
+/// Non-list input → NULL.
+fn converted_list<'v, 'b>(
+    list: &Placed<'_, 'b>,
+    convert: Option<fn(Option<&Value>) -> Value>,
+    budget: &'b QueryBudget,
+) -> Result<Evaluated<'v, 'b>, EvalError> {
+    let Some(count) = list.list_len() else {
+        return Ok(Evaluated::NULL);
+    };
+    let mut converted = ListBuilder::with_slots(count, budget)?;
+    let mut work = coordinode_core::budget::BatchedWork::new(budget);
+    for at in 0..count {
+        work.add(1)?;
+        let item = list.read_element(at, &mut work)?;
+        converted.push(match convert {
+            Some(convert) => Evaluated::inline(convert(Some(item.as_value())), budget),
+            None => text_functions::to_string(item, budget)?,
+        })?;
     }
+    work.finish()?;
+    Ok(converted.finish())
 }
 
 /// Generate a random version-4 UUID string (`randomUUID()`). Built from 128
@@ -1252,18 +1453,17 @@ fn random_uuid_v4() -> String {
 /// Compound and engine-specific values (list, map, and our temporal / vector /
 /// path / spatial variants) use a simplified label rather than Neo4j's fully
 /// elaborated nested form.
-fn cypher_value_type(v: Option<&Value>) -> String {
+fn cypher_value_type(v: &Value) -> &'static str {
     match v {
-        None | Some(Value::Null) => "NULL",
-        Some(Value::Bool(_)) => "BOOLEAN NOT NULL",
-        Some(Value::Int(_)) => "INTEGER NOT NULL",
-        Some(Value::Float(_)) => "FLOAT NOT NULL",
-        Some(Value::String(_)) => "STRING NOT NULL",
-        Some(Value::Array(_)) => "LIST<ANY> NOT NULL",
-        Some(Value::Map(_) | Value::Document(_)) => "MAP NOT NULL",
-        Some(_) => "ANY NOT NULL",
+        Value::Null => "NULL",
+        Value::Bool(_) => "BOOLEAN NOT NULL",
+        Value::Int(_) => "INTEGER NOT NULL",
+        Value::Float(_) => "FLOAT NOT NULL",
+        Value::String(_) => "STRING NOT NULL",
+        Value::Array(_) | Value::Document(rmpv::Value::Array(_)) => "LIST<ANY> NOT NULL",
+        Value::Map(_) | Value::Document(_) => "MAP NOT NULL",
+        _ => "ANY NOT NULL",
     }
-    .to_string()
 }
 
 /// Haversine distance between two WGS84 points, in meters.

@@ -441,6 +441,18 @@ impl FieldInterner {
         self.local_ids.get(&id).map(String::as_str)
     }
 
+    /// The name of the field a stored record keeps under `id`. A binding is
+    /// applied before the data that uses it, so in a view as recent as the
+    /// data an id without one is damage and not a missing property.
+    ///
+    /// # Errors
+    ///
+    /// [`DictionaryError::Unbound`] when no binding names `id`.
+    #[inline]
+    pub fn stored_name(&self, id: u32) -> Result<&str, DictionaryError> {
+        self.resolve(id).ok_or(DictionaryError::Unbound(id))
+    }
+
     /// The largest id this handle holds a binding for; 0 when it holds none.
     pub fn frontier(&self) -> u32 {
         self.local_ids

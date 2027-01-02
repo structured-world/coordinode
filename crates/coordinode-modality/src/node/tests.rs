@@ -204,32 +204,36 @@ fn read_record_at_snapshot_keeps_visibility_and_decode_errors() {
     let (snapshot, _pin) = db.engine.pin_snapshot();
     db.write(|store, txn| store.put(txn, 0, id, &rec("After")).expect("put"));
     let store = LocalNodeStore;
-    let (key, old) = store
-        .read_record_at_snapshot(&db.engine, Some(snapshot), 0, id)
+    let budget = coordinode_core::budget::QueryBudget::new(u64::MAX);
+    let mut paid = budget.empty_charge();
+    let mut key = crate::NodeRecordKey::paid_by(&mut paid).expect("room for a key");
+    key.set(0, id);
+    let old = store
+        .read_record_at_snapshot(&db.engine, Some(snapshot), &key, &mut paid)
         .expect("old");
-    assert_eq!(key, encode_node_key(0, id));
     assert_eq!(old.expect("record").primary_label(), Some(mark("Before")));
-    let (_, current) = store
-        .read_record_at_snapshot(&db.engine, None, 0, id)
+    let current = store
+        .read_record_at_snapshot(&db.engine, None, &key, &mut paid)
         .expect("latest");
     assert_eq!(
         current.expect("record").primary_label(),
         Some(mark("After"))
     );
+    key.set(0, NodeId::from_raw(54));
     assert!(
         store
-            .read_record_at_snapshot(&db.engine, Some(snapshot), 0, NodeId::from_raw(54))
+            .read_record_at_snapshot(&db.engine, Some(snapshot), &key, &mut paid)
             .expect("absence")
-            .1
             .is_none()
     );
     // A one-element MessagePack array cut short: no record decodes from it.
     db.engine
-        .put(Partition::Node, &key, &[0x91])
+        .put(Partition::Node, &encode_node_key(0, id), &[0x91])
         .expect("corrupt fixture");
+    key.set(0, id);
     assert!(
         store
-            .read_record_at_snapshot(&db.engine, None, 0, id)
+            .read_record_at_snapshot(&db.engine, None, &key, &mut paid)
             .is_err()
     );
 }
@@ -260,6 +264,7 @@ fn post_state_applies_pending_deltas_without_staging() {
                 path: vec!["unit".into()],
                 value: rmpv::Value::from("kg"),
             }),
+            None,
         )
         .expect("stage");
     LocalNodeStore
@@ -271,6 +276,7 @@ fn post_state_applies_pending_deltas_without_staging() {
                 target: PathTarget::PropField(2),
                 key: None,
             }),
+            None,
         )
         .expect("stage");
     LocalNodeStore
@@ -283,13 +289,52 @@ fn post_state_applies_pending_deltas_without_staging() {
                 path: vec!["note".into()],
                 value: rmpv::Value::from("x"),
             }),
+            None,
         )
         .expect("stage");
 
     let key = encode_node_key(0, id);
-    let state = LocalNodeStore::post_state(&t, &key)
+    let (state, stored) = LocalNodeStore::post_state(&t, &key, None)
         .expect("post state")
         .expect("the node exists");
+    assert_eq!(stored, record.to_msgpack().expect("encode").len());
+    use coordinode_core::budget::{BudgetStop, QueryBudget};
+    let budget = QueryBudget::new(1 << 20);
+    let mut paid = budget.empty_charge();
+    let (charged, _) = LocalNodeStore::post_state(&t, &key, Some(&mut paid))
+        .expect("post state")
+        .expect("the node exists");
+    assert_eq!(charged, state);
+    assert_eq!(
+        paid.bytes(),
+        charged.held_bytes() - core::mem::size_of::<NodeRecord>() as u64
+    );
+    drop(paid);
+    assert_eq!(budget.memory_used(), 0);
+    let narrow = QueryBudget::new(8);
+    let mut paid = narrow.empty_charge();
+    assert!(matches!(
+        LocalNodeStore::post_state(&t, &key, Some(&mut paid)),
+        Err(StoreError::Budget(BudgetStop::Memory { .. }))
+    ));
+    assert_eq!(paid.bytes(), 0, "nothing is held of a refused read");
+    let mut paid = budget.empty_charge();
+    assert_eq!(
+        LocalNodeStore::labels_at(&t, &key, &mut paid).expect("labels"),
+        Some(record.labels.clone())
+    );
+    let listed = core::mem::size_of_val(record.labels.as_slice()) as u64;
+    assert!(listed > 0);
+    assert_eq!(paid.bytes(), listed, "the list alone is paid for");
+    drop(paid);
+    // One byte short, the list is refused before it is made.
+    let short = QueryBudget::new(listed - 1);
+    let mut paid = short.empty_charge();
+    assert!(matches!(
+        LocalNodeStore::labels_at(&t, &key, &mut paid),
+        Err(StoreError::Budget(BudgetStop::Memory { requested, .. })) if requested == listed
+    ));
+    assert_eq!(paid.bytes(), 0, "nothing is held of a refused list");
     assert!(
         matches!(state.get(1), Some(Value::Document(_))),
         "{state:?}"
@@ -304,10 +349,23 @@ fn post_state_applies_pending_deltas_without_staging() {
 
     let missing = encode_node_key(0, NodeId::from_raw(10));
     assert!(
-        LocalNodeStore::post_state(&t, &missing)
+        LocalNodeStore::post_state(&t, &missing, None)
             .expect("read")
             .is_none()
     );
+    let mut paid = budget.empty_charge();
+    assert_eq!(
+        LocalNodeStore::labels_at(&t, &missing, &mut paid).expect("read"),
+        None
+    );
+    assert_eq!(paid.bytes(), 0);
+    assert!(!LocalNodeStore::is_deleted_by(&t, &key));
+    assert!(
+        !LocalNodeStore::is_deleted_by(&t, &missing),
+        "a node that never was is not one deleted here"
+    );
+    LocalNodeStore.delete(&mut t, 0, id).expect("delete");
+    assert!(LocalNodeStore::is_deleted_by(&t, &key));
 }
 
 /// Reading a node back inside the transaction that buffered deltas on it
@@ -334,6 +392,7 @@ fn materialized_deltas_match_what_the_commit_stores() {
                 target: PathTarget::PropField(2),
                 key: None,
             }),
+            None,
         )
         .expect("stage");
     LocalNodeStore
@@ -346,6 +405,7 @@ fn materialized_deltas_match_what_the_commit_stores() {
                 path: vec!["note".into()],
                 value: rmpv::Value::from("x"),
             }),
+            None,
         )
         .expect("stage");
     let key = encode_node_key(0, id);
@@ -715,6 +775,7 @@ fn assertions_of(db: &TestDb, id: NodeId) -> Vec<(AssertionId, Option<NodeRecord
                     assertion.valid_from,
                     assertion.commit,
                     &value,
+                    &mut budget.empty_charge(),
                 )
                 .expect("an assertion")
             {
@@ -1441,7 +1502,14 @@ fn a_relayout_moves_where_states_live_and_nothing_else() {
                 .expect("old scan")
             {
                 let a = decode_node_history_key(&key).expect("an assertion key");
-                let read = old.resolve(0, id, a.valid_from, a.commit, &value);
+                let read = old.resolve(
+                    0,
+                    id,
+                    a.valid_from,
+                    a.commit,
+                    &value,
+                    &mut budget.empty_charge(),
+                );
                 assert!(
                     read.is_ok(),
                     "{from:?} -> {to:?}: old view reads: {:?}",
@@ -1977,6 +2045,7 @@ fn read_raw_at_snapshot_latest_round_trip() {
 /// deleted since, on the asked shard only; earlier writes are not among them.
 #[test]
 fn written_since_lists_the_nodes_changed_after_a_seqno() {
+    use coordinode_core::budget::{BudgetStop, QueryBudget};
     let db = open();
     db.write(|s, t| {
         s.put(t, 1, NodeId::from_raw(1), &rec("User")).expect("put");
@@ -1996,10 +2065,21 @@ fn written_since_lists_the_nodes_changed_after_a_seqno() {
             .expect("other shard");
     });
 
-    let mut written = LocalNodeStore
-        .written_since(&db.engine, 1, since)
+    let budget = QueryBudget::new(u64::MAX);
+    let mut charge = budget.empty_charge();
+    let written = LocalNodeStore
+        .written_since(&db.engine, 1, since, &mut charge)
         .expect("written since");
-    written.sort_unstable();
+    let room = written.capacity() * core::mem::size_of::<NodeId>();
+    assert_eq!(charge.bytes(), room as u64);
+    // The list is refused before it is made.
+    let short = QueryBudget::new(core::mem::size_of::<NodeId>() as u64 - 1);
+    let mut unpaid = short.empty_charge();
+    let refused = LocalNodeStore.written_since(&db.engine, 1, since, &mut unpaid);
+    assert!(
+        matches!(refused, Err(StoreError::Budget(BudgetStop::Memory { .. }))),
+        "{refused:?}"
+    );
     assert_eq!(
         written,
         [
@@ -2148,7 +2228,16 @@ fn for_each_in_shard_at_snapshot_reads_nothing_past_a_break() {
 /// The state a copy read serves, or `None` for a miss; a stale copy is
 /// reported apart.
 fn copy_read(db: &TestDb, id: NodeId, at: i64) -> Result<Option<NodeRecord>, &'static str> {
-    match super::copy::read(&db.read(), 0, id, at).expect("copy read") {
+    let budget = coordinode_core::budget::QueryBudget::new(1 << 20);
+    let mut paid = budget.empty_charge();
+    let read = super::copy::read(&db.read(), 0, id, at, &mut paid).expect("copy read");
+    let own = core::mem::size_of::<NodeRecord>() as u64;
+    let held = match &read {
+        super::copy::CopyRead::Hit { record, .. } => record.held_bytes() - own,
+        _ => 0,
+    };
+    assert_eq!(paid.bytes(), held, "the state alone is paid for");
+    match read {
         super::copy::CopyRead::Hit { record, .. } => Ok(Some(record)),
         super::copy::CopyRead::Miss => Ok(None),
         super::copy::CopyRead::Stale => Err("stale"),
@@ -2632,8 +2721,9 @@ fn a_copy_does_not_serve_a_reader_it_was_not_built_for() {
         .expect("v2");
     });
     assert!(fill_from(&db.read(), id, 1500));
+    let budget = coordinode_core::budget::QueryBudget::new(1 << 20);
     assert!(matches!(
-        super::copy::read(&older, 0, id, 1500).expect("read"),
+        super::copy::read(&older, 0, id, 1500, &mut budget.empty_charge()).expect("read"),
         super::copy::CopyRead::Miss
     ));
     assert!(
@@ -2657,7 +2747,7 @@ fn a_copy_does_not_serve_a_reader_it_was_not_built_for() {
         )
         .expect("staged");
     assert!(matches!(
-        super::copy::read(&writer, 0, id, 1500).expect("read"),
+        super::copy::read(&writer, 0, id, 1500, &mut budget.empty_charge()).expect("read"),
         super::copy::CopyRead::Miss
     ));
     assert!(
@@ -2735,4 +2825,313 @@ fn a_copy_is_no_ordinary_record() {
         vec![plain.as_raw()],
         "the copy is not a node of its own"
     );
+}
+
+/// A peek leaves the transaction's document deltas pending and does not show
+/// them; a read shows them and stages the record whole. Both pay for what the
+/// record holds, and a record that does not decode is told as such.
+#[test]
+fn a_peek_leaves_the_pending_deltas_a_read_applies() {
+    use coordinode_core::budget::QueryBudget;
+    use coordinode_core::graph::doc_delta::{DocDelta, PathTarget};
+    use coordinode_core::graph::types::Value;
+    let db = open();
+    let id = NodeId::from_raw(9);
+    let key = encode_node_key(0, id);
+    let mut record = rec("Item");
+    let list = |items: &[i64]| {
+        let items = items.iter().map(|n| rmpv::Value::from(*n)).collect();
+        let entry = (rmpv::Value::from("list"), rmpv::Value::Array(items));
+        Value::Document(rmpv::Value::Map(vec![entry]))
+    };
+    record.set(1, list(&[1, 2]));
+    db.write(|s, t| s.put(t, 0, id, &record).expect("put"));
+
+    let mut t = db.read();
+    let push = DocDelta::ArrayPush {
+        target: PathTarget::PropField(1),
+        path: vec!["list".into()],
+        value: 3.into(),
+    };
+    LocalNodeStore
+        .buffer_node_delta(&mut t, 0, id, push.encode().expect("encode"), None)
+        .expect("stage");
+
+    let budget = QueryBudget::new(1 << 20);
+    let own = core::mem::size_of::<NodeRecord>() as u64;
+    let mut paid = budget.empty_charge();
+    let peeked = LocalNodeStore::peek_charged(&t, &key, &mut paid)
+        .expect("peek")
+        .expect("the node exists");
+    assert_eq!(peeked.get(1), Some(&list(&[1, 2])));
+    assert_eq!(paid.bytes(), peeked.held_bytes() - own);
+    assert_eq!(t.node_deltas().len(), 1);
+
+    let mut paid = budget.empty_charge();
+    let read = LocalNodeStore::read_charged(&mut t, &key, &mut paid)
+        .expect("read")
+        .expect("the node exists");
+    assert_eq!(read.get(1), Some(&list(&[1, 2, 3])));
+    assert_eq!(paid.bytes(), read.held_bytes() - own);
+    assert!(t.node_deltas().is_empty());
+    assert!(t.buffered(Partition::Node, &key).is_some());
+
+    let missing = encode_node_key(0, NodeId::from_raw(10));
+    let mut paid = budget.empty_charge();
+    let none = LocalNodeStore::read_charged(&mut t, &missing, &mut paid).expect("read");
+    assert_eq!((none, paid.bytes()), (None, 0));
+
+    t.put(Partition::Node, &key, &[0x91]).expect("a broken row");
+    let broken = LocalNodeStore::peek_charged(&t, &key, &mut paid);
+    assert!(
+        matches!(broken, Err(StoreError::Decode { .. })),
+        "{broken:?}"
+    );
+    t.put(Partition::Node, &key, &record.to_msgpack().expect("encode"))
+        .expect("a sound row");
+    t.push_node_delta(key.clone(), vec![0xff]).expect("stage");
+    let broken = LocalNodeStore::read_charged(&mut t, &key, &mut paid);
+    assert!(
+        matches!(broken, Err(StoreError::Decode { .. })),
+        "{broken:?}"
+    );
+}
+
+/// Every reader of a transaction sees a record with the changes the
+/// transaction has pending for it, in the order they were made, and leaves
+/// them pending; a change of another record is not looked at. Bug prevented: a
+/// reader decoded, changed and staged anew every record with a change
+/// pending, whichever it was asked for.
+#[test]
+fn a_reader_applies_the_pending_deltas_of_what_it_reads() {
+    use coordinode_core::budget::{BudgetStop, QueryBudget};
+    use coordinode_core::graph::doc_delta::{DocDelta, PathTarget};
+    use coordinode_core::graph::types::Value;
+    let db = open();
+    let [changed, plain, broken] = [9, 10, 11].map(NodeId::from_raw);
+    let list = |items: &[i64]| {
+        let items = items.iter().map(|n| rmpv::Value::from(*n)).collect();
+        let entry = (rmpv::Value::from("list"), rmpv::Value::Array(items));
+        Value::Document(rmpv::Value::Map(vec![entry]))
+    };
+    let mut record = rec("Item");
+    record.set(1, list(&[1]));
+    db.write(|s, t| {
+        for id in [changed, plain, broken] {
+            s.put(t, 0, id, &record).expect("put");
+        }
+    });
+
+    let mut t = db.read();
+    for item in [2, 3] {
+        let push = DocDelta::ArrayPush {
+            target: PathTarget::PropField(1),
+            path: vec!["list".into()],
+            value: item.into(),
+        };
+        LocalNodeStore
+            .buffer_node_delta(&mut t, 0, changed, push.encode().expect("encode"), None)
+            .expect("stage");
+    }
+    t.push_node_delta(encode_node_key(0, broken), vec![0xff])
+        .expect("stage");
+
+    let seen = |record: Option<NodeRecord>| record.and_then(|r| r.get(1).cloned());
+    let (new, old) = (Some(list(&[1, 2, 3])), Some(list(&[1])));
+    for (id, value) in [(changed, &new), (plain, &old)] {
+        let got = LocalNodeStore.get(&t, 0, id).expect("get");
+        assert_eq!(&seen(got), value);
+    }
+    let both = [plain, changed];
+    let many = LocalNodeStore.get_many(&t, 0, &both).expect("get many");
+    let many: Vec<_> = many.into_iter().map(seen).collect();
+    assert_eq!(many, [old.clone(), new.clone()]);
+    let budget = QueryBudget::new(1 << 20);
+    let (many, charge) = LocalNodeStore
+        .get_many_charged(&t, 0, &both, &budget)
+        .expect("get many");
+    let own = core::mem::size_of::<NodeRecord>() as u64;
+    let heap: u64 = many.iter().flatten().map(|r| r.held_bytes() - own).sum();
+    let slots = 2 * core::mem::size_of::<Option<NodeRecord>>() as u64;
+    assert_eq!(charge.bytes(), slots + heap, "paid as changed");
+    let many: Vec<_> = many.into_iter().map(seen).collect();
+    assert_eq!(many, [old.clone(), new.clone()]);
+
+    let mut paid = budget.empty_charge();
+    let key = encode_node_key(0, changed);
+    let mut read = LocalNodeStore::peek_charged(&t, &key, &mut paid)
+        .expect("peek")
+        .expect("the node exists");
+    LocalNodeStore::apply_own_deltas(t.node_deltas(), &key, &mut read, &mut paid).expect("apply");
+    assert_eq!(read.get(1), new.as_ref());
+    assert_eq!(paid.bytes(), read.held_bytes() - own);
+    // A record without changes is left, with its charge, as it is.
+    let before = (read.clone(), paid.bytes());
+    let other = encode_node_key(0, plain);
+    LocalNodeStore::apply_own_deltas(t.node_deltas(), &other, &mut read, &mut paid)
+        .expect("nothing to apply");
+    assert_eq!((read, paid.bytes()), before);
+
+    // Room for the record as stored, not for the changes.
+    let narrow = QueryBudget::new(record.held_bytes() - own);
+    let mut paid = narrow.reserve(record.held_bytes() - own).expect("within");
+    let refused =
+        LocalNodeStore::apply_own_deltas(t.node_deltas(), &key, &mut record.clone(), &mut paid);
+    assert!(
+        matches!(refused, Err(StoreError::Budget(BudgetStop::Memory { .. }))),
+        "{refused:?}"
+    );
+    assert_eq!(narrow.memory_peak(), narrow.memory_limit());
+
+    let undecodable = LocalNodeStore.get(&t, 0, broken);
+    assert!(
+        matches!(undecodable, Err(StoreError::Decode { .. })),
+        "{undecodable:?}"
+    );
+    assert_eq!(t.node_deltas().len(), 3, "all are pending still");
+    for id in [changed, plain, broken] {
+        assert!(
+            t.buffered(Partition::Node, &encode_node_key(0, id))
+                .is_none()
+        );
+    }
+}
+
+/// Reading an entry pays for the list its block is parsed into while it is
+/// read, beside the block it keeps. Bug prevented: a block of many entries
+/// was parsed into a list the budget never heard of.
+#[test]
+fn reading_a_block_pays_for_the_list_of_its_entries() {
+    use coordinode_core::budget::QueryBudget;
+    use coordinode_core::graph::node_history::{HistoryBlock, block_key_prefix};
+    let db = open();
+    let id = NodeId::from_raw(61);
+    db.write(|s, t| {
+        for from in 0..60 {
+            let record = rec("v");
+            let state = VersionState::new(&record, open_ended());
+            s.put_temporal(t, 0, id, from, state, ENTITY).expect("put");
+        }
+    });
+    let blocks: Vec<_> = db
+        .engine
+        .prefix_scan(Partition::NodeHistory, &block_key_prefix(0, id))
+        .expect("scan")
+        .map(|guard| guard.into_inner().expect("row").1)
+        .collect();
+    assert_eq!(blocks.len(), 1);
+    let parsing = HistoryBlock::decode_takes(&blocks[0]) as u64;
+    assert!(parsing > 60 * 8);
+
+    let (key, value) = db
+        .engine
+        .prefix_scan(
+            Partition::NodeHistory,
+            &coordinode_core::graph::node::node_history_id_prefix(0, id),
+        )
+        .expect("scan")
+        .map(|guard| guard.into_inner().expect("row"))
+        .next()
+        .expect("an assertion");
+    let named = decode_node_history_key(&key).expect("an assertion key");
+    let read = |budget: &QueryBudget| {
+        let mut held = budget.empty_charge();
+        let mut reader = super::history::BlockReader::new(&db.engine, db.engine.snapshot(), budget);
+        reader
+            .resolve(0, id, named.valid_from, named.commit, &value, &mut held)
+            .map(|_| budget.memory_used())
+    };
+    let budget = QueryBudget::new(1 << 20);
+    let kept = read(&budget).expect("read");
+    assert!(kept > blocks[0].len() as u64);
+    assert_eq!(budget.memory_used(), 0, "given back with the reader");
+    assert!(budget.memory_peak() >= blocks[0].len() as u64 + parsing);
+
+    // Room for the block, not for the list beside it.
+    let refused = read(&QueryBudget::new(budget.memory_peak() - 1)).expect_err("no room");
+    assert!(
+        matches!(
+            refused,
+            StoreError::Budget(coordinode_core::budget::BudgetStop::Memory { .. })
+        ),
+        "{refused:?}"
+    );
+}
+
+/// The nodes a page names are paid for as long as the caller keeps them, and
+/// a page that names none pays nothing.
+#[test]
+fn a_page_of_nodes_is_paid_for_by_its_reader() {
+    use coordinode_core::budget::{BudgetStop, QueryBudget};
+    const PAGE: usize = 256;
+    let db = open();
+    db.write(|s, t| {
+        for node in 1..=3 {
+            let record = rec("listed");
+            let state = VersionState::new(&record, open_ended());
+            s.put_temporal(t, 0, NodeId::from_raw(node), 1, state, ENTITY)
+                .expect("put");
+        }
+    });
+    let view = db.engine.snapshot();
+    let list = |limit: u64, label: &str| {
+        let budget = QueryBudget::new(limit);
+        let mut page = budget.empty_charge();
+        LocalNodeStore::temporal_nodes_of(&db.engine, view, 0, mark(label), None, PAGE, &mut page)
+            .map(|(nodes, _)| {
+                assert_eq!(
+                    budget.memory_used(),
+                    page.bytes(),
+                    "the reads are given back"
+                );
+                (nodes.len(), nodes.capacity(), page.bytes())
+            })
+    };
+    let bytes = (PAGE * core::mem::size_of::<NodeId>()) as u64;
+    assert_eq!(list(1 << 20, "listed").expect("listed"), (3, PAGE, bytes));
+    assert_eq!(list(1 << 20, "other").expect("none"), (0, 0, 0));
+    let refused = list(bytes - 1, "listed").expect_err("no room");
+    assert!(
+        matches!(refused, StoreError::Budget(BudgetStop::Memory { .. })),
+        "{refused:?}"
+    );
+}
+
+/// A record read to be let go of keeps the bound of its decode charged, and
+/// one that is kept settles for what it holds. A bound that does not fit
+/// refuses before the decode, and a charge short of the record is reported as
+/// the wrong bound it is, with nothing more taken.
+#[test]
+fn a_bounded_record_settles_for_what_it_holds() {
+    use coordinode_core::budget::{BudgetStop, QueryBudget};
+    use coordinode_core::graph::types::Value;
+    let mut record = rec("Item");
+    record.set(1, Value::String("text".repeat(100)));
+    record.set(2, Value::Int(7));
+    let bytes = record.to_msgpack().expect("encode");
+    let bound = NodeRecord::decode_bound(&bytes).expect("bound") as u64;
+
+    let budget = QueryBudget::new(bound);
+    let mut paid = budget.empty_charge();
+    let read = LocalNodeStore::decode_record_bounded(&bytes, &mut paid).expect("fits");
+    assert_eq!(read, record);
+    assert_eq!(paid.bytes(), bound);
+    LocalNodeStore::settle_record(&read, &mut paid).expect("within the bound");
+    let held = read.held_bytes() - core::mem::size_of::<NodeRecord>() as u64;
+    assert!(held > 400, "{held}");
+    assert_eq!((paid.bytes(), budget.memory_used()), (held, held));
+
+    paid.shrink(1);
+    let short = LocalNodeStore::settle_record(&read, &mut paid);
+    assert!(matches!(short, Err(StoreError::Invariant(_))), "{short:?}");
+    assert_eq!(budget.memory_used(), held - 1);
+
+    let narrow = QueryBudget::new(bound - 1);
+    let mut paid = narrow.empty_charge();
+    let refused = LocalNodeStore::decode_record_bounded(&bytes, &mut paid);
+    assert!(
+        matches!(refused, Err(StoreError::Budget(BudgetStop::Memory { requested, .. })) if requested == bound),
+        "{refused:?}"
+    );
+    assert_eq!(paid.bytes(), 0);
 }

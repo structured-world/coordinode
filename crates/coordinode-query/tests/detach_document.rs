@@ -93,7 +93,7 @@ fn make_test_ctx<'a>(
         foreach_scope: None,
         feedback_cache: None,
         schema_label_cache: HashMap::new(),
-        label_schema_cache: HashMap::new(),
+        label_schema_cache: Default::default(),
         member_cache: Default::default(),
         text_searches: Default::default(),
         asked_revisions: None,

@@ -16,13 +16,18 @@
 //! the posting for an instance count would answer the wrong question with a
 //! plausible number.
 
+use std::rc::Rc;
+
+use coordinode_core::budget::{BatchedWork, BudgetStop, MemoryCharge, QueryBudget};
 use coordinode_core::graph::edge::{PostingList, encode_adj_key_forward, encode_adj_key_reverse};
 use coordinode_core::graph::node::NodeId;
+use coordinode_core::index::derive::EntryOwner;
 use coordinode_core::txn::invariant::{
     Adjacency, Claim, ClaimPredicate, ClaimScope, ClaimSet, Direction, UncoveredSource,
 };
 
 use crate::engine::core::StorageEngine;
+use crate::engine::node_deltas::NodeDeltas;
 use crate::engine::partition::Partition;
 use crate::error::StorageResult;
 
@@ -101,8 +106,8 @@ pub struct Evaluation<'a> {
     engine: &'a StorageEngine,
     staged: StagedAdj<'a>,
     staged_points: StagedPoints<'a>,
-    /// Node rows the attempt changes through document deltas, keyed first.
-    node_deltas: &'a [(Vec<u8>, Vec<u8>)],
+    /// What the attempt changes node rows by through document deltas.
+    node_deltas: Option<&'a NodeDeltas>,
     /// The changes to kept cardinality counts the attempt derived.
     kept_counts: Option<&'a rustc_hash::FxHashMap<Vec<u8>, i64>>,
     /// The view the attempt's state reads are compared at.
@@ -111,22 +116,20 @@ pub struct Evaluation<'a> {
     /// or after it is one its reads missed. Below `read_ts` when commits were
     /// in flight under the view as it was taken.
     unseen_from: u64,
-    /// What pays for reading stored relationships against a definition, and
-    /// stops the reading.
-    budget: Option<&'a coordinode_core::budget::QueryBudget>,
+    /// The budget of the statement committing: it pays for what a decision
+    /// reads, and stops the reading.
+    budget: Option<&'a QueryBudget>,
     /// Every claim of the attempt, for one decided from what the others
     /// state.
     claims: Option<&'a ClaimSet>,
-    edge_types: core::cell::OnceCell<Vec<String>>,
+    /// Every edge type by name, with what pays for the list.
+    edge_types: core::cell::OnceCell<(Vec<String>, Option<MemoryCharge<'a>>)>,
     /// Whether the attempt's publications close a cycle of `IMPLIES` over
     /// the definitions there are now, searched for once however many of
     /// those it read have changed.
     published_cycle: core::cell::OnceCell<Verdict>,
     /// The labels the nodes the attempt writes carry, found on first use.
     carried: core::cell::OnceCell<implication::Carried<'a>>,
-    /// The attempt's document deltas in key order, a key's own in the order
-    /// they were made, built on first use.
-    deltas_by_key: core::cell::OnceCell<Vec<(&'a [u8], &'a [u8])>>,
 }
 
 impl<'a> Evaluation<'a> {
@@ -141,7 +144,7 @@ impl<'a> Evaluation<'a> {
             engine,
             staged,
             staged_points,
-            node_deltas: &[],
+            node_deltas: None,
             kept_counts: None,
             read_ts,
             unseen_from: read_ts,
@@ -150,29 +153,21 @@ impl<'a> Evaluation<'a> {
             edge_types: core::cell::OnceCell::new(),
             published_cycle: core::cell::OnceCell::new(),
             carried: core::cell::OnceCell::new(),
-            deltas_by_key: core::cell::OnceCell::new(),
         }
-    }
-
-    /// The attempt's document deltas in key order, a key's own in the order
-    /// they were made.
-    fn deltas_by_key(&self) -> &[(&'a [u8], &'a [u8])] {
-        self.deltas_by_key.get_or_init(|| {
-            let mut deltas: Vec<(&'a [u8], &'a [u8])> = self
-                .node_deltas
-                .iter()
-                .map(|(key, operand)| (key.as_slice(), operand.as_slice()))
-                .collect();
-            // Stable: a record's deltas apply in the order they were made.
-            deltas.sort_by(|a, b| a.0.cmp(b.0));
-            deltas
-        })
     }
 
     /// The first sequence number the attempt could not have seen, when
     /// commits in flight under its view put it below the view.
     pub fn with_unseen_from(mut self, unseen_from: u64) -> Self {
         self.unseen_from = unseen_from.min(self.read_ts);
+        self
+    }
+
+    /// The budget of the attempt: the check of a definition over the stored
+    /// relationships and the owners of a unique value take their memory from
+    /// it and end with it. Without one they are read against no limit.
+    pub fn with_budget(mut self, budget: Option<&'a QueryBudget>) -> Self {
+        self.budget = budget;
         self
     }
 
@@ -187,15 +182,8 @@ impl<'a> Evaluation<'a> {
 
     /// The node rows the attempt changes through document deltas, whose
     /// committed bytes are not their post-state.
-    pub fn with_node_deltas(mut self, node_deltas: &'a [(Vec<u8>, Vec<u8>)]) -> Self {
-        self.node_deltas = node_deltas;
-        self
-    }
-
-    /// The budget of the attempt: a definition's check over the stored
-    /// relationships takes its memory from it and ends with it.
-    pub fn with_budget(mut self, budget: Option<&'a coordinode_core::budget::QueryBudget>) -> Self {
-        self.budget = budget;
+    pub fn with_node_deltas(mut self, node_deltas: &'a NodeDeltas) -> Self {
+        self.node_deltas = Some(node_deltas);
         self
     }
 
@@ -304,7 +292,7 @@ impl<'a> Evaluation<'a> {
     ) -> StorageResult<bool> {
         // What a document delta leaves of a node takes its stored record to
         // tell: any is taken for a carrier.
-        if !self.node_deltas.is_empty() {
+        if self.changes_nodes_by_deltas() {
             return Ok(true);
         }
         let carried = match self.carried.get() {
@@ -317,12 +305,20 @@ impl<'a> Evaluation<'a> {
         Ok(carried.contains(label))
     }
 
+    /// Whether the attempt changes a node row through a document delta.
+    fn changes_nodes_by_deltas(&self) -> bool {
+        self.node_deltas.is_some_and(|deltas| !deltas.is_empty())
+    }
+
     /// Whether the labels of the nodes the attempt writes were found already,
     /// and `label` is none of them. Never looks for them itself: an attempt
     /// that had no other need to has its nodes read once, by the check asked
     /// for.
     fn known_to_write_no_carrier(&self, label: &str) -> StorageResult<bool> {
-        let Some(carried) = self.carried.get().filter(|_| self.node_deltas.is_empty()) else {
+        if self.changes_nodes_by_deltas() {
+            return Ok(false);
+        }
+        let Some(carried) = self.carried.get() else {
             return Ok(false);
         };
         Ok(current_binding(self.engine, label, self.staged_points)?
@@ -332,11 +328,13 @@ impl<'a> Evaluation<'a> {
 
     /// Every edge type the store knows by name, listed on first use.
     fn edge_types(&self) -> StorageResult<&[String]> {
-        if let Some(types) = self.edge_types.get() {
+        if let Some((types, _paid)) = self.edge_types.get() {
             return Ok(types);
         }
-        let types = crate::engine::metadata::edge_type_names(self.engine)?;
-        Ok(self.edge_types.get_or_init(|| types))
+        let mut paid = self.budget.map(QueryBudget::empty_charge);
+        let types = crate::engine::metadata::edge_type_names(self.engine, paid.as_mut())?;
+        let (types, _paid) = self.edge_types.get_or_init(|| (types, paid));
+        Ok(types)
     }
 
     /// Decide `claim` in this context.
@@ -348,6 +346,7 @@ impl<'a> Evaluation<'a> {
             node_deltas,
             read_ts,
             unseen_from,
+            budget,
             ..
         } = *self;
         match (&claim.scope, &claim.predicate) {
@@ -369,7 +368,7 @@ impl<'a> Evaluation<'a> {
                 if *bound == coordinode_core::txn::invariant::CardinalityBound::AtLeastOne
                     && let Some(kept) = self.kept_counts
                     && crate::engine::cardinality::kept_change(
-                        engine, *node, edge_type, *direction, *measure, kept,
+                        engine, *node, edge_type, *direction, *measure, kept, budget,
                     )?
                     .is_some_and(|change| change >= 1)
                 {
@@ -377,7 +376,7 @@ impl<'a> Evaluation<'a> {
                 }
                 let kept = match self.kept_counts {
                     Some(kept) => crate::engine::cardinality::kept_count(
-                        engine, *node, edge_type, *direction, *measure, kept,
+                        engine, *node, edge_type, *direction, *measure, kept, budget,
                     )?,
                     None => None,
                 };
@@ -394,6 +393,7 @@ impl<'a> Evaluation<'a> {
                             *direction,
                             staged,
                             staged_points,
+                            budget,
                         )?
                         else {
                             return Ok(Verdict::Undecidable);
@@ -419,7 +419,9 @@ impl<'a> Evaluation<'a> {
                     edge_type,
                 },
                 ClaimPredicate::PairAdjacency { observed },
-            ) => pair_observation_survived(engine, *source, *target, edge_type, *observed, read_ts),
+            ) => pair_observation_survived(
+                engine, *source, *target, edge_type, *observed, read_ts, budget,
+            ),
 
             // A footprint, not a condition: it exists so the registry keeps an
             // erase of the pair out while this write is in flight, and there is
@@ -451,6 +453,7 @@ impl<'a> Evaluation<'a> {
                 staged,
                 staged_points,
                 read_ts,
+                budget,
             ),
 
             // An enumeration is proved by what it enumerated over: the attempt
@@ -464,7 +467,7 @@ impl<'a> Evaluation<'a> {
                     direction,
                 },
                 ClaimPredicate::IncidentSetComplete,
-            ) => incident_set_unchanged(engine, *node, edge_type, *direction, read_ts),
+            ) => incident_set_unchanged(engine, *node, edge_type, *direction, read_ts, budget),
 
             // The whole node: every edge type the store knows at the commit,
             // which includes one created after the attempt read, in both
@@ -472,9 +475,10 @@ impl<'a> Evaluation<'a> {
             (ClaimScope::Node(node), ClaimPredicate::IncidentSetComplete) => {
                 for edge_type in self.edge_types()? {
                     for direction in [Direction::Outgoing, Direction::Incoming] {
-                        if incident_set_unchanged(engine, *node, edge_type, direction, read_ts)?
-                            == Verdict::Broken
-                        {
+                        let now = incident_set_unchanged(
+                            engine, *node, edge_type, direction, read_ts, budget,
+                        )?;
+                        if now == Verdict::Broken {
                             return Ok(Verdict::Broken);
                         }
                     }
@@ -591,7 +595,8 @@ impl<'a> Evaluation<'a> {
                 label,
                 *revision,
                 staged_points,
-                self.node_deltas,
+                node_deltas,
+                self.budget,
             ),
 
             // A published index answers for the value through its entries,
@@ -606,25 +611,41 @@ impl<'a> Evaluation<'a> {
                     uncovered,
                     timeline,
                 },
-            ) => match uncovered {
-                None => entry_holders(
+            ) => {
+                let unlimited;
+                let budget = match self.budget {
+                    Some(budget) => budget,
+                    None => {
+                        unlimited = QueryBudget::new(u64::MAX);
+                        &unlimited
+                    }
+                };
+                let staged = Staged {
+                    points: staged_points,
+                    deltas: node_deltas,
+                };
+                if let Some(source) = uncovered {
+                    let mut held = budget.empty_charge();
+                    let mut wanted = WantedValues::default();
+                    wanted.add(tuple, *node, &mut held)?;
+                    let known = (&**source, timeline.as_ref());
+                    return uncovered_holders(engine, wanted, known, staged, budget);
+                }
+                // The values reported are left to the caller, who knows
+                // which it took.
+                let contesting = contesting_owner(
                     engine,
-                    *generation,
-                    tuple,
+                    (*generation, tuple),
                     (*node, timeline.as_ref()),
-                    Staged {
-                        points: staged_points,
-                        deltas: self.deltas_by_key(),
-                    },
-                ),
-                Some(source) => uncovered_holders(
-                    engine,
-                    &core::iter::once((tuple.as_slice(), *node)).collect(),
-                    (source, timeline.as_ref()),
-                    staged_points,
-                    node_deltas,
-                ),
-            },
+                    staged,
+                    budget,
+                    |_| true,
+                )?;
+                Ok(contesting.map_or(Verdict::Holds, |owner| Verdict::HeldBy {
+                    holder: NodeId::from_raw(owner.node_id),
+                    values: Vec::new(),
+                }))
+            }
 
             // A footprint: it keeps a second creation of the pattern out
             // while this one is in flight. What was committed before is
@@ -638,206 +659,312 @@ impl<'a> Evaluation<'a> {
     }
 }
 
-/// The verdict on `node` taking `tuple` in the published unique index
-/// generation `generation`: `HeldBy` an owner other than `node` holding it
-/// at an instant `node` does, by the value's entries as the attempt leaves
-/// them (committed and not removed, or staged); `Holds` when none does. The
-/// values reported are left to the caller, who knows which it took.
+/// An owner other than `node` holding `tuple` in the unique index generation
+/// `generation` at an instant `node` does, by the value's entries as the
+/// attempt leaves them (committed and not removed, or staged); `None` when
+/// there is none. An owner `counts` turns down is passed over.
 ///
 /// An entry names its owner: a node, holding the value at every instant,
 /// or one version of a temporal node, holding it over the version's valid
 /// time as its record in the attempt's post-state states it, and not at all
 /// when that version is a deletion. Without a `timeline` every owner holds
 /// it at every instant. Only the owners of this value are read, never a
-/// node's whole history.
-fn entry_holders(
+/// node's whole history, and of a version only what bounds its valid time:
+/// `budget` pays for that, not for the rest of the record.
+pub(crate) fn contesting_owner(
     engine: &StorageEngine,
-    generation: coordinode_core::index::identity::GenerationId,
-    tuple: &[u8],
+    (generation, tuple): (coordinode_core::index::identity::GenerationId, &[u8]),
     (node, timeline): (
         NodeId,
         Option<&coordinode_core::txn::invariant::OwnerTimeline>,
     ),
-    staged: Staged<'_, '_>,
-) -> StorageResult<Verdict> {
-    use coordinode_core::graph::doc_delta::{DocDelta, PREFIX_DOC_DELTA};
-    use coordinode_core::graph::node::ValidSpan;
+    staged: Staged<'_>,
+    budget: &QueryBudget,
+    mut counts: impl FnMut(EntryOwner) -> bool,
+) -> StorageResult<Option<EntryOwner>> {
+    use crate::engine::merge::project_node_charged;
+    use coordinode_core::graph::node::{ValidSpan, VersionBounds, encode_temporal_node_key};
     use coordinode_core::index::encoding::{decode_entry, entry_value_prefix};
+    use smallvec::SmallVec;
+
     let staged_points = staged.points;
-    let prefix = entry_value_prefix(generation, tuple);
-    // Every owner of the value as the attempt leaves it, each once.
-    let mut owners: Vec<(u64, Option<i64>)> = Vec::new();
-    for guard in engine.prefix_scan(Partition::Idx, &prefix)? {
-        let (key, _) = guard.into_inner()?;
-        let removed = matches!(
-            staged_points.get(&(Partition::Idx, key.to_vec())),
-            Some(None)
-        );
-        if !removed && let Some(owner) = decode_entry(generation, &key) {
-            owners.push(owner);
-        }
-    }
+    // The value's prefix, and the copies the scan makes of it: the stored
+    // form and the two ends of its range.
+    let prefix_bytes = coordinode_core::index::encoding::entry_value_prefix_bytes(tuple);
+    let _scanning = budget.reserve(4 * prefix_bytes as u64)?;
+    let start = (Partition::Idx, entry_value_prefix(generation, tuple));
+    let prefix = start.1.as_slice();
     // The attempt's own entries of this value: their range of the ordered
     // buffer, not every key the attempt staged.
-    for ((_, key), value) in staged_points
-        .range((Partition::Idx, prefix.clone())..)
-        .take_while(|((part, key), _)| *part == Partition::Idx && key.starts_with(&prefix))
-    {
-        if value.is_some()
-            && let Some(owner) = decode_entry(generation, key)
-            && !owners.contains(&owner)
+    let mut own_entries = staged_points
+        .range::<(Partition, Vec<u8>), _>((
+            core::ops::Bound::Included(&start),
+            core::ops::Bound::Unbounded,
+        ))
+        .map(|((part, key), value)| (*part, key.as_slice(), value.is_some()))
+        .take_while(|(part, key, _)| *part == Partition::Idx && key.starts_with(prefix))
+        .map(|(_, key, put)| (key, put))
+        .peekable();
+    // Every owner of the value as the attempt leaves it, each once. A value
+    // held once takes no list.
+    let mut held = budget.empty_charge();
+    let mut owners: SmallVec<[EntryOwner; 2]> = SmallVec::new();
+    let mut add = |owners: &mut SmallVec<[EntryOwner; 2]>, (node_id, valid_from)| {
+        if owners.len() == owners.capacity() {
+            // The lists it moved from are paid for too, until this returns.
+            let room = 2 * owners.capacity();
+            held.grow((room * core::mem::size_of::<EntryOwner>()) as u64)?;
+            owners.grow(room);
+        }
+        owners.push(EntryOwner {
+            node_id,
+            valid_from,
+        });
+        Ok::<(), BudgetStop>(())
+    };
+    // Both in key order, merged: an own write of a key stands for the
+    // committed entry under it.
+    for guard in engine.prefix_scan(Partition::Idx, prefix)? {
+        budget.work(1)?;
+        let (key, value) = guard.into_inner()?;
+        let _row = budget.reserve((key.len() + value.len()) as u64)?;
+        while let Some((own, put)) = own_entries.next_if(|(own, _)| *own < &key[..]) {
+            if put && let Some(owner) = decode_entry(generation, own) {
+                add(&mut owners, owner)?;
+            }
+        }
+        let own = own_entries.next_if(|(own, _)| *own == &key[..]);
+        if own.is_none_or(|(_, put)| put)
+            && let Some(owner) = decode_entry(generation, &key)
         {
-            owners.push(owner);
+            add(&mut owners, owner)?;
         }
     }
-    let held_by = |holder: u64| {
-        Ok(Verdict::HeldBy {
-            holder: NodeId::from_raw(holder),
-            values: Vec::new(),
-        })
-    };
+    for (own, put) in own_entries {
+        if put && let Some(owner) = decode_entry(generation, own) {
+            add(&mut owners, owner)?;
+        }
+    }
+    let mut others = owners.iter().filter(|o| o.node_id != node.as_raw());
     let Some(timeline) = timeline else {
-        return match owners.iter().find(|(owner, _)| *owner != node.as_raw()) {
-            Some(&(holder, _)) => held_by(holder),
-            None => Ok(Verdict::Holds),
-        };
+        return Ok(others.find(|&&owner| counts(owner)).copied());
     };
+    // Nobody to compare the times of this node's own versions with.
+    if others.clone().next().is_none() {
+        return Ok(None);
+    }
     // The field ids bounding a version's valid time. One the claim did not
     // know, a property no record had carried when it was made, is looked
     // up in the dictionary as it stands, once: the attempt may have written
     // it since.
-    let dictionary = core::cell::OnceCell::new();
-    let fields = || -> StorageResult<(Option<u32>, Option<u32>)> {
-        if timeline.valid_to.is_some() && timeline.deleted.is_some() {
-            return Ok((timeline.valid_to, timeline.deleted));
-        }
-        if dictionary.get().is_none() {
-            let loaded = crate::engine::metadata::load_field_dictionary(engine)?;
-            let _ = dictionary.set(loaded);
-        }
-        let named = |name: &str| dictionary.get().and_then(|d| d.lookup(name));
-        Ok((
-            timeline.valid_to.or_else(|| named("valid_to")),
-            timeline.deleted.or_else(|| named("__deleted__")),
-        ))
+    let mut spans = RecordSpans {
+        engine,
+        known: Some(timeline),
+        fields: None,
     };
-    let span = |(owner, valid_from): (u64, Option<i64>)| -> StorageResult<Option<ValidSpan>> {
-        let Some(valid_from) = valid_from else {
+    let mut span = |owner: EntryOwner| -> StorageResult<Option<ValidSpan>> {
+        let Some(valid_from) = owner.valid_from else {
             return Ok(Some(ValidSpan::ALWAYS));
         };
-        let key = coordinode_core::graph::node::encode_temporal_node_key(
-            timeline.shard_id,
-            NodeId::from_raw(owner),
-            valid_from,
-        );
-        let serialization = |e: &dyn core::fmt::Display| {
-            crate::error::StorageError::Serialization(format!("node record: {e}"))
-        };
-        // The version as the attempt leaves it: staged whole, or the stored
-        // record under the document deltas the attempt adds to it, in order.
-        let record = match staged_points.get(&(Partition::NodeHistory, key.clone())) {
-            Some(Some(staged)) => Some(
-                coordinode_core::graph::node::NodeRecord::from_msgpack(staged)
-                    .map_err(|e| serialization(&e))?,
+        let row = (
+            Partition::NodeHistory,
+            encode_temporal_node_key(
+                timeline.shard_id,
+                NodeId::from_raw(owner.node_id),
+                valid_from,
             ),
-            Some(None) => None,
-            None => match engine.get(Partition::NodeHistory, &key)? {
-                Some(stored) => {
-                    let mut record = crate::engine::merge::decode_node_record(&stored)
-                        .map_err(|e| serialization(&e))?;
-                    let mut deltas = Vec::new();
-                    let from = staged.deltas.partition_point(|(k, _)| *k < key.as_slice());
-                    for (_, operand) in staged.deltas[from..]
-                        .iter()
-                        .take_while(|(k, _)| *k == key.as_slice())
-                    {
-                        let Some((&PREFIX_DOC_DELTA, body)) = operand.split_first() else {
-                            return Err(serialization(&"an operand that is not a document delta"));
-                        };
-                        deltas.push(DocDelta::decode(body).map_err(|e| serialization(&e))?);
-                    }
-                    crate::engine::merge::apply_doc_deltas_to_record(&mut record, &deltas);
-                    Some(record)
-                }
-                None => None,
-            },
+        );
+        // The version as the attempt leaves it: staged whole or stored, under
+        // the document deltas the attempt adds to it, in order.
+        // A stored one is read where the tree holds it.
+        let (valid_to, deleted) = spans.fields()?;
+        let bounding: SmallVec<[u32; 2]> = [valid_to, deleted].into_iter().flatten().collect();
+        let held_over = |bytes: Option<&[u8]>| {
+            // An entry whose version is gone is no evidence of a free value:
+            // it counts at every instant until repaired.
+            let Some(bytes) = bytes else {
+                return Ok(Some(ValidSpan::ALWAYS));
+            };
+            let mut read = budget.empty_charge();
+            let record = project_node_charged(
+                bytes,
+                staged.deltas.into_iter().flat_map(|all| all.of(&row.1)),
+                (&bounding, &[]),
+                &mut read,
+            )
+            .map_err(unread_row)?;
+            let bounds = VersionBounds::of(&record, valid_to, deleted);
+            Ok(ValidSpan::of_version(valid_from, bounds))
         };
-        // An entry whose version is gone is no evidence of a free value:
-        // it counts at every instant until repaired.
-        let Some(record) = record else {
-            return Ok(Some(ValidSpan::ALWAYS));
-        };
-        let (valid_to, deleted) = fields()?;
-        let bounds = coordinode_core::graph::node::VersionBounds::of(&record, valid_to, deleted);
-        Ok(ValidSpan::of_version(valid_from, bounds))
+        match staged_points.get(&row) {
+            Some(staged) => held_over(staged.as_deref()),
+            None => engine.with_latest_value(row.0, &row.1, held_over)?,
+        }
     };
-    let mut taken: Vec<ValidSpan> = Vec::new();
-    for &owner in owners.iter().filter(|(o, _)| *o == node.as_raw()) {
+    let own = owners.iter().filter(|o| o.node_id == node.as_raw());
+    let mut times = budget.empty_charge();
+    let mut taken: SmallVec<[ValidSpan; 2]> = SmallVec::new();
+    let count = own.clone().count();
+    if count > taken.capacity() {
+        times.grow((count * core::mem::size_of::<ValidSpan>()) as u64)?;
+        taken.reserve_exact(count);
+    }
+    for &owner in own {
         taken.extend(span(owner)?);
     }
-    for &owner in owners.iter().filter(|(o, _)| *o != node.as_raw()) {
-        if let Some(held) = span(owner)?
-            && taken.iter().any(|t| t.overlaps(&held))
+    for &owner in others {
+        if let Some(over) = span(owner)?
+            && taken.iter().any(|t| t.overlaps(&over))
+            && counts(owner)
         {
-            return held_by(owner.0);
+            return Ok(Some(owner));
         }
     }
-    Ok(Verdict::Holds)
+    Ok(None)
 }
-
-/// The document deltas an attempt adds to stored node records, each with
-/// the key of the record it applies to, in the order they were made.
-type NodeDeltas<'a> = &'a [(Vec<u8>, Vec<u8>)];
 
 /// What an attempt staged, as a unique value's owners are read from it:
-/// its point writes and its document deltas in key order.
-struct Staged<'s, 'a> {
-    points: StagedPoints<'a>,
-    deltas: &'s [(&'a [u8], &'a [u8])],
+/// its point writes and its document deltas.
+#[derive(Clone, Copy)]
+pub(crate) struct Staged<'a> {
+    pub(crate) points: StagedPoints<'a>,
+    pub(crate) deltas: Option<&'a NodeDeltas>,
 }
 
-/// The unique values an attempt takes in one index generation while it is
-/// being built, each keyed by its encoded tuple and naming the node taking it.
-pub type WantedValues<'a> = rustc_hash::FxHashMap<&'a [u8], NodeId>;
+/// A node taking a unique value.
+pub(crate) struct Taker {
+    node: NodeId,
+    /// When the attempt leaves it holding the value in the index: a node at
+    /// every instant, each of its versions over that version's valid time.
+    over: smallvec::SmallVec<[coordinode_core::graph::node::ValidSpan; 1]>,
+}
 
-/// The verdict on the unique values `wanted` while the index is being built:
+/// The unique values an attempt takes in one index generation, each keyed by
+/// its encoded tuple and naming the nodes taking it: several may, over times
+/// that do not meet.
+#[derive(Default)]
+pub(crate) struct WantedValues<'a> {
+    takers: rustc_hash::FxHashMap<&'a [u8], smallvec::SmallVec<[Taker; 1]>>,
+}
+
+/// Bytes of a table's room for one more `T`: a table at most doubles as it
+/// grows, is at least half of seven eighths full after it, stands beside
+/// the one it moves from, and ends with a group of control bytes.
+pub(in crate::engine) const fn grown_bytes<T>() -> u64 {
+    4 * (core::mem::size_of::<T>() as u64 + 1) + 16
+}
+
+impl<'a> WantedValues<'a> {
+    /// Add that `node` takes `tuple`, paid by `held`, which has to outlive
+    /// these.
+    pub(crate) fn add(
+        &mut self,
+        tuple: &'a [u8],
+        node: NodeId,
+        held: &mut MemoryCharge<'_>,
+    ) -> Result<(), BudgetStop> {
+        if !self.takers.contains_key(tuple) {
+            held.grow(grown_bytes::<(&[u8], smallvec::SmallVec<[Taker; 1]>)>())?;
+        }
+        let takers = self.takers.entry(tuple).or_default();
+        if takers.iter().any(|taker| taker.node == node) {
+            return Ok(());
+        }
+        if !takers.is_empty() {
+            held.grow(grown_bytes::<Taker>())?;
+        }
+        takers.push(Taker {
+            node,
+            over: smallvec::SmallVec::new(),
+        });
+        Ok(())
+    }
+}
+
+/// The values an attempt takes in one index generation, with the source the
+/// uncovered nodes of it are found by.
+pub(crate) type WantedOf<'a> = (
+    &'a UncoveredSource,
+    Option<coordinode_core::txn::invariant::OwnerTimeline>,
+    WantedValues<'a>,
+);
+
+/// The unique values of `claims` that index entries cannot decide, together
+/// by index generation, paid by `held` before they are kept: it has to
+/// outlive them.
+pub(crate) fn wanted_by_generation<'a>(
+    claims: &'a [Claim],
+    held: &mut MemoryCharge<'_>,
+) -> Result<
+    rustc_hash::FxHashMap<coordinode_core::index::identity::GenerationId, WantedOf<'a>>,
+    BudgetStop,
+> {
+    let mut groups = rustc_hash::FxHashMap::default();
+    for claim in claims {
+        let (
+            ClaimScope::UniqueValue { generation, tuple },
+            ClaimPredicate::UniqueHolder {
+                node,
+                uncovered: Some(source),
+                timeline,
+            },
+        ) = (&claim.scope, &claim.predicate)
+        else {
+            continue;
+        };
+        // Asked for its entry the table already grows.
+        if !groups.contains_key(generation) {
+            held.grow(grown_bytes::<(
+                coordinode_core::index::identity::GenerationId,
+                WantedOf<'_>,
+            )>())?;
+        }
+        let (group, _, wanted): &mut WantedOf<'a> = groups
+            .entry(*generation)
+            .or_insert_with(|| (&**source, *timeline, WantedValues::default()));
+        // Coverage only grows, so the oldest cursor stated is a bound that
+        // holds for every claim of the group (no cursor sorts first).
+        if source.covered_through < group.covered_through {
+            *group = &**source;
+        }
+        wanted.add(tuple, *node, held)?;
+    }
+    Ok(groups)
+}
+
+/// The verdict on the unique values `wanted` that the index entries cannot
+/// decide, its generation being built or known to disagree with its records:
 /// `HeldBy` a node of `source`'s label, other than the one taking the value,
-/// whose post-state record holds one of them, among the stored nodes after
-/// the key the build covered through and the attempt's own node writes;
-/// `Holds` when none does. One read decides every value of the generation,
-/// so a statement taking many values reads the uncovered nodes once.
+/// whose post-state record holds one of them at an instant the taker does,
+/// among the stored nodes after the key the build covered through and the
+/// attempt's own node writes; `Holds` when none does. One read decides every
+/// value of the generation, so a statement taking many values reads the
+/// uncovered nodes once.
 ///
 /// The nodes up to that key need no reading: the build committed their
 /// entries, which the attempt's entry key meets as any holder's does. A node
-/// the attempt changes through a document delta is not judged by its
-/// committed bytes, which are not its post-state: the attempt maintained that
-/// node's entries as it changed it, and its own entries are checked against
-/// each other as they are staged. The read is bounded by `source.read_limit`
-/// stored rows; past it the claim is `OverLimit`, which is neither a pass nor
-/// a duplicate.
-pub fn uncovered_holders(
+/// the attempt changes is judged as it leaves it: a row written whole by what
+/// was written, one changed by document deltas by its stored record under
+/// them. A delta that leaves the value alone rewrites no entry, so an entry
+/// that was lost stays lost.
+///
+/// Of a row only its labels, the properties the index covers and what bounds
+/// its valid time are decoded, paid from `budget`. The read is bounded by
+/// `source.read_limit` stored rows; past it the claim is `OverLimit`, which
+/// is neither a pass nor a duplicate.
+pub(crate) fn uncovered_holders(
     engine: &StorageEngine,
-    wanted: &WantedValues<'_>,
-    (source, fields): (
+    wanted: WantedValues<'_>,
+    (source, known): (
         &UncoveredSource,
         Option<&coordinode_core::txn::invariant::OwnerTimeline>,
     ),
-    staged_points: StagedPoints<'_>,
-    node_deltas: NodeDeltas<'_>,
+    staged: Staged<'_>,
+    budget: &QueryBudget,
 ) -> StorageResult<Verdict> {
     use coordinode_core::graph::node::encode_node_key;
 
-    let mut search = HolderSearch::new(engine, wanted, (source, fields), staged_points)?;
-
-    // The rows the attempt writes are judged by their post-state, below, or
-    // not at all; looked up per stored row, so collected once.
-    let touched: rustc_hash::FxHashSet<&[u8]> = staged_points
-        .keys()
-        .filter(|(part, key)| Partition::of_node_row(key) == *part)
-        .map(|(_, key)| key.as_slice())
-        .chain(node_deltas.iter().map(|(key, _)| key.as_slice()))
-        .collect();
-
+    let mut search = HolderSearch::new(engine, wanted, (source, known), staged, budget)?;
     let prefix = encode_node_key(source.shard_id, NodeId::from_raw(0))[..8].to_vec();
     let start = match &source.covered_through {
         // The smallest key after the covered one.
@@ -855,14 +982,31 @@ pub fn uncovered_holders(
     let mut read = 0u64;
     // Nodes' own records and versions of temporal nodes, each past the
     // covered key in their one key order.
-    for part in [Partition::Node, Partition::NodeHistory] {
+    for part in NODE_ROW_PARTITIONS {
+        // The rows the attempt writes whole, in the same order: what is
+        // stored of them is not read, and what is written is judged below.
+        let from = (part, start.clone());
+        let written = staged
+            .points
+            .range::<(Partition, Vec<u8>), _>(&from..)
+            .map(|((part, key), _)| (*part, key.as_slice()))
+            .take_while(|(of, _)| *of == part)
+            .map(|(_, key)| key)
+            .peekable();
+        let written = core::cell::RefCell::new(written);
+        let judged = |key: &[u8]| {
+            let mut written = written.borrow_mut();
+            while written.next_if(|own| *own < key).is_some() {}
+            key.starts_with(&prefix)
+                && Partition::of_node_row(key) == part
+                && written.peek() != Some(&key)
+        };
         for guard in engine.range_scan(part, &start, &end)? {
-            let (key, value) = guard.into_inner()?;
-            if !key.starts_with(&prefix)
-                || Partition::of_node_row(&key) != part
-                || is_node_copy(&value)
-                || touched.contains(&*key)
-            {
+            budget.work(1)?;
+            let (key, Some(value)) = guard.into_inner_if(|key| judged(key))? else {
+                continue;
+            };
+            if is_node_copy(&value) {
                 continue;
             }
             read += 1;
@@ -876,7 +1020,7 @@ pub fn uncovered_holders(
             }
         }
     }
-    for ((part, key), value) in staged_points.iter() {
+    for ((part, key), value) in staged.points.iter() {
         if Partition::of_node_row(key) != *part || !key.starts_with(&prefix) {
             continue;
         }
@@ -905,10 +1049,13 @@ fn node_row_of(shard_id: u16, key: &[u8]) -> Option<(NodeId, Option<i64>)> {
     (shard == shard_id).then_some((node, valid_from))
 }
 
-/// The node record `bytes` hold.
-fn decoded_node(bytes: &[u8]) -> StorageResult<coordinode_core::graph::node::NodeRecord> {
-    coordinode_core::graph::node::NodeRecord::from_msgpack(bytes)
-        .map_err(|e| crate::error::StorageError::Serialization(format!("node record: {e}")))
+/// A node row that could not be read, or the refusal of the budget to.
+fn unread_row(e: crate::engine::merge::DeltaOperandError) -> crate::error::StorageError {
+    use crate::engine::merge::DeltaOperandError;
+    match e {
+        DeltaOperandError::Budget(stop) => crate::error::StorageError::Budget(stop),
+        e => crate::error::StorageError::Serialization(format!("node record: {e}")),
+    }
 }
 
 /// Reads the valid time node records hold their values over.
@@ -945,15 +1092,11 @@ impl RecordSpans<'_> {
             return Ok(fields);
         }
         let known = self.known.map_or((None, None), |f| (f.valid_to, f.deleted));
-        let fields = if known.0.is_some() && known.1.is_some() {
-            known
-        } else {
-            let dictionary = crate::engine::metadata::load_field_dictionary(self.engine)?;
-            (
-                known.0.or_else(|| dictionary.lookup("valid_to")),
-                known.1.or_else(|| dictionary.lookup("__deleted__")),
-            )
+        let id = |known: Option<u32>, name| match known {
+            Some(id) => Ok(Some(id)),
+            None => crate::engine::metadata::field_id(self.engine, name),
         };
+        let fields = (id(known.0, "valid_to")?, id(known.1, "__deleted__")?);
         self.fields = Some(fields);
         Ok(fields)
     }
@@ -962,103 +1105,201 @@ impl RecordSpans<'_> {
 /// Finds the node rows holding one of the values an attempt takes against
 /// the node taking it.
 struct HolderSearch<'e> {
-    wanted: &'e WantedValues<'e>,
+    wanted: WantedValues<'e>,
     source: &'e UncoveredSource,
+    staged: Staged<'e>,
     closures: Closures<'e>,
     spans: RecordSpans<'e>,
-    /// What each node the attempt writes holds a wanted value over, in its
-    /// staged records: a node at every instant, a version over its valid
-    /// time. A taker whose staged records show none (written through a
-    /// document delta) is held to every instant.
-    taken: rustc_hash::FxHashMap<(NodeId, Vec<u8>), Vec<coordinode_core::graph::node::ValidSpan>>,
+    /// What is read of a row: the fields and names of the properties the
+    /// index covers, and once a version is met the fields bounding it.
+    fields: Vec<u32>,
+    names: Vec<&'e str>,
+    /// The nodes the attempt writes. One of them takes a value only over the
+    /// times its rows leave it holding it; any other over every instant.
+    written: rustc_hash::FxHashSet<NodeId>,
+    /// Pays for what the search keeps.
+    held: MemoryCharge<'e>,
+    budget: &'e QueryBudget,
+}
+
+/// What a node row holds in the index: the values, their tuples, and over
+/// which time.
+struct RowValues {
+    values: Vec<coordinode_core::graph::types::Value>,
+    tuples: Vec<Vec<u8>>,
+    over: coordinode_core::graph::node::ValidSpan,
 }
 
 impl<'e> HolderSearch<'e> {
     fn new(
         engine: &'e StorageEngine,
-        wanted: &'e WantedValues<'e>,
+        wanted: WantedValues<'e>,
         (source, known): (
             &'e UncoveredSource,
             Option<&'e coordinode_core::txn::invariant::OwnerTimeline>,
         ),
-        staged_points: StagedPoints<'e>,
+        staged: Staged<'e>,
+        budget: &'e QueryBudget,
     ) -> StorageResult<Self> {
+        let index = &source.interpretation;
+        let covered = || {
+            let filter = index.filter.as_ref().map(|filter| filter.property());
+            index.properties.iter().chain(filter)
+        };
+        // Beside the properties, the two fields that bound a version.
+        let room = covered().count() + 2;
+        let mut held = budget.empty_charge();
+        held.grow((room * (core::mem::size_of::<u32>() + core::mem::size_of::<&str>())) as u64)?;
+        let mut fields = Vec::with_capacity(room);
+        fields.extend(covered().filter_map(|property| property.field));
+        let mut names = Vec::with_capacity(room);
+        names.extend(covered().map(|property| property.name.as_str()));
         let mut search = Self {
             wanted,
             source,
-            closures: Closures::new(engine, staged_points),
+            staged,
+            closures: Closures::new(engine, staged.points, Some(budget)),
             spans: RecordSpans {
                 engine,
                 known,
                 fields: None,
             },
-            taken: rustc_hash::FxHashMap::default(),
+            fields,
+            names,
+            written: rustc_hash::FxHashSet::default(),
+            held,
+            budget,
         };
-        for ((part, key), value) in staged_points.iter() {
-            if let (Partition::Node | Partition::NodeHistory, Some(bytes)) = (*part, value) {
-                search.take(key, bytes)?;
+        for ((part, key), value) in staged.points.iter() {
+            if is_node_row(*part, key) {
+                budget.work(1)?;
+                search.take(key, value.as_deref())?;
+            }
+        }
+        // The rows changed by deltas alone, each once.
+        let mut last: Option<&[u8]> = None;
+        for (key, _) in staged.deltas.into_iter().flat_map(NodeDeltas::iter) {
+            if last.replace(key) == Some(key) {
+                continue;
+            }
+            budget.work(1)?;
+            let part = Partition::of_node_row(key);
+            if !staged.points.contains_key(&(part, key.to_vec())) {
+                engine.with_latest_value(part, key, |stored| {
+                    search.take(key, stored.filter(|bytes| !is_node_copy(bytes)))
+                })??;
             }
         }
         Ok(search)
     }
 
-    /// Note the wanted values the attempt's own node row `key` takes.
-    fn take(&mut self, key: &[u8], bytes: &[u8]) -> StorageResult<()> {
+    /// Note which of the wanted values the attempt leaves its own node row
+    /// `key` holding, as `bytes` under its deltas, and when.
+    fn take(&mut self, key: &[u8], bytes: Option<&[u8]>) -> StorageResult<()> {
         let Some((taker, valid_from)) = node_row_of(self.source.shard_id, key) else {
             return Ok(());
         };
-        let record = decoded_node(bytes)?;
-        let Some(values) = self.source.interpretation.record_membership(&record) else {
+        if !self.written.contains(&taker) {
+            self.held.grow(grown_bytes::<NodeId>())?;
+            self.written.insert(taker);
+        }
+        let Some(bytes) = bytes else {
             return Ok(());
         };
-        let Some(span) = self.spans.of(&record, valid_from)? else {
+        let mut read = self.budget.empty_charge();
+        let Some(row) = self.row_values(key, bytes, valid_from, &mut read)? else {
             return Ok(());
         };
-        let tuples = coordinode_core::index::derive::tuples(&values)
-            .map_err(coordinode_core::index::derive::EntryError::from)?;
-        for tuple in tuples {
-            if self.wanted.get(tuple.as_slice()) == Some(&taker) {
-                self.taken.entry((taker, tuple)).or_default().push(span);
+        for tuple in &row.tuples {
+            let Some(takers) = self.wanted.takers.get_mut(tuple.as_slice()) else {
+                continue;
+            };
+            for own in takers.iter_mut().filter(|own| own.node == taker) {
+                if !own.over.is_empty() {
+                    self.held
+                        .grow(grown_bytes::<coordinode_core::graph::node::ValidSpan>())?;
+                }
+                own.over.push(row.over);
             }
         }
         Ok(())
     }
 
+    /// What the row `key`, `bytes` under the deltas the attempt adds to it,
+    /// holds in the index; `None` for one without its label, for one the
+    /// index leaves out and for a version that is a deletion. `read` pays for
+    /// it.
+    fn row_values(
+        &mut self,
+        key: &[u8],
+        bytes: &[u8],
+        valid_from: Option<i64>,
+        read: &mut MemoryCharge<'_>,
+    ) -> StorageResult<Option<RowValues>> {
+        // The index covers every node carrying its label, in any role: its
+        // type, implied by its type, or auxiliary.
+        let labels = crate::engine::merge::node_labels_charged(bytes, read).map_err(unread_row)?;
+        if !self.closures.carries_named(&labels, &self.source.label)? {
+            return Ok(None);
+        }
+        if valid_from.is_some() && self.spans.fields.is_none() {
+            let (valid_to, deleted) = self.spans.fields()?;
+            self.fields
+                .extend([valid_to, deleted].into_iter().flatten());
+        }
+        let record = crate::engine::merge::project_node_charged(
+            bytes,
+            self.staged.deltas.into_iter().flat_map(|all| all.of(key)),
+            (&self.fields, &self.names),
+            read,
+        )
+        .map_err(unread_row)?;
+        let Some(over) = self.spans.of(&record, valid_from)? else {
+            return Ok(None);
+        };
+        // The values are copies of the record's.
+        read.grow(record.held_bytes())?;
+        let Some(values) = self.source.interpretation.record_membership(&record) else {
+            return Ok(None);
+        };
+        let tuples = coordinode_core::index::derive::tuples_held::<crate::error::StorageError>(
+            &values, read,
+        )?;
+        Ok(Some(RowValues {
+            values,
+            tuples,
+            over,
+        }))
+    }
+
     /// `HeldBy` the node of row `key` when it holds a wanted value against
-    /// the node taking it.
+    /// a node taking it.
     fn held_by(&mut self, key: &[u8], bytes: &[u8]) -> StorageResult<Option<Verdict>> {
         let Some((holder, valid_from)) = node_row_of(self.source.shard_id, key) else {
             return Ok(None);
         };
-        let record = decoded_node(bytes)?;
-        // The index covers every node carrying its label, in any role: its
-        // type, implied by its type, or auxiliary.
-        if !self
-            .closures
-            .carries_named(&record.labels, &self.source.label)?
-        {
-            return Ok(None);
-        }
-        let Some(values) = self.source.interpretation.record_membership(&record) else {
-            return Ok(None);
-        };
-        let Some(held_over) = self.spans.of(&record, valid_from)? else {
+        let mut read = self.budget.empty_charge();
+        let Some(row) = self.row_values(key, bytes, valid_from, &mut read)? else {
             return Ok(None);
         };
         // A node taking a value it already holds holds it still; another
         // holds it against the taker only where their times meet.
-        let held = coordinode_core::index::derive::tuples(&values)
-            .map_err(coordinode_core::index::derive::EntryError::from)?;
-        let conflicts = held.into_iter().any(|t| {
-            self.wanted.get(t.as_slice()).is_some_and(|taker| {
-                *taker != holder
-                    && self
-                        .taken
-                        .get(&(*taker, t))
-                        .is_none_or(|spans| spans.iter().any(|s| s.overlaps(&held_over)))
-            })
+        let meets = |taker: &Taker| {
+            taker.node != holder
+                && if self.written.contains(&taker.node) {
+                    taker.over.iter().any(|span| span.overlaps(&row.over))
+                } else {
+                    true
+                }
+        };
+        let conflicts = row.tuples.iter().any(|tuple| {
+            let takers = self.wanted.takers.get(tuple.as_slice());
+            takers.is_some_and(|takers| takers.iter().any(meets))
         });
-        Ok(conflicts.then_some(Verdict::HeldBy { holder, values }))
+        Ok(conflicts.then_some(Verdict::HeldBy {
+            holder,
+            values: row.values,
+        }))
     }
 }
 
@@ -1079,19 +1320,19 @@ fn incident_set_unchanged(
     edge_type: &str,
     direction: Direction,
     read_ts: u64,
+    budget: Option<&QueryBudget>,
 ) -> StorageResult<Verdict> {
     let key = match direction {
         Direction::Outgoing => encode_adj_key_forward(edge_type, node),
         Direction::Incoming => encode_adj_key_reverse(edge_type, node),
     };
-    let at_view = posting(
-        engine
-            .snapshot_get(&read_ts, Partition::Adj, &key)?
-            .as_deref(),
-    )?;
-    let now = posting(engine.get(Partition::Adj, &key)?.as_deref())?;
+    let (_before_paid, before) =
+        engine.with_snapshot_value(&read_ts, Partition::Adj, &key, |stored| {
+            posting(&key, stored, budget)
+        })??;
+    let (_now_paid, now) = committed_posting(engine, &key, budget)?;
 
-    Ok(if at_view == now {
+    Ok(if before.as_slice() == now.as_slice() {
         Verdict::Holds
     } else {
         Verdict::Broken
@@ -1178,7 +1419,7 @@ fn decode_binding(
 }
 
 /// A Schema record as an attempt leaves it, read where it is held.
-enum SchemaRecord<'s> {
+pub(crate) enum SchemaRecord<'s> {
     Staged(&'s [u8]),
     Stored(bytes::Bytes),
 }
@@ -1196,7 +1437,7 @@ impl core::ops::Deref for SchemaRecord<'_> {
 
 /// A Schema record as the attempt leaves it: its own staged write over the
 /// stored one.
-fn staged_schema_read<'s>(
+pub(crate) fn staged_schema_read<'s>(
     engine: &StorageEngine,
     staged_points: StagedPoints<'s>,
     key: Vec<u8>,
@@ -1242,26 +1483,109 @@ pub(crate) fn current_binding(
         .transpose()
 }
 
+/// Take `bytes` from `budget`, when there is one, for as long as the charge
+/// is kept.
+fn paid(budget: Option<&QueryBudget>, bytes: usize) -> StorageResult<Option<MemoryCharge<'_>>> {
+    Ok(budget.map(|b| b.reserve(bytes as u64)).transpose()?)
+}
+
+/// Make room in `list` for one more: one place at first, then as many again
+/// as it has. Under a budget `paid` grows by the whole new room before it is
+/// taken, since a list that moves holds both rooms at once.
+pub(in crate::engine) fn make_room<T>(
+    list: &mut Vec<T>,
+    paid: &mut Option<MemoryCharge<'_>>,
+) -> StorageResult<()> {
+    let Some(paid) = paid else {
+        return Ok(());
+    };
+    let places = list.capacity();
+    if list.len() < places {
+        return Ok(());
+    }
+    let more = places.max(1);
+    paid.grow(((places + more) * size_of::<T>()) as u64)?;
+    list.reserve_exact(more);
+    paid.shrink((places * size_of::<T>()) as u64);
+    Ok(())
+}
+
+/// A decoded label definition, and what pays for it while it is held.
+struct LabelDefinition<'b> {
+    schema: coordinode_core::schema::definition::LabelSchema,
+    paid: Option<MemoryCharge<'b>>,
+}
+
+impl core::ops::Deref for LabelDefinition<'_> {
+    type Target = coordinode_core::schema::definition::LabelSchema;
+
+    fn deref(&self) -> &Self::Target {
+        &self.schema
+    }
+}
+
+impl<'b> LabelDefinition<'b> {
+    /// The definition of `label` encoded in `body`, paid for before it is
+    /// decoded and kept at what it holds.
+    fn decode(label: &str, body: &[u8], budget: Option<&'b QueryBudget>) -> StorageResult<Self> {
+        use coordinode_core::schema::definition::LabelSchema;
+
+        let bound = LabelSchema::decode_bound(body);
+        let mut paid = paid(budget, bound)?;
+        let schema = LabelSchema::from_msgpack(body).map_err(|e| {
+            crate::error::StorageError::Serialization(format!("label schema '{label}': {e}"))
+        })?;
+        if let Some(paid) = &mut paid {
+            // What is decoded holds no more than the decoding took.
+            paid.shrink(bound as u64 - schema.held_bytes());
+        }
+        Ok(Self { schema, paid })
+    }
+}
+
 /// The definition of `label` at `revision`, as the attempt leaves it; `None`
-/// when the label has no identity or the revision is stored nowhere.
-pub(crate) fn label_body(
+/// when the label has no identity or the revision is stored nowhere. `budget`
+/// pays for it.
+fn label_body<'b>(
     engine: &StorageEngine,
     label: &str,
     revision: u64,
     staged_points: StagedPoints<'_>,
-) -> StorageResult<Option<coordinode_core::schema::definition::LabelSchema>> {
-    use coordinode_core::schema::definition::{LabelSchema, encode_label_schema_key};
+    budget: Option<&'b QueryBudget>,
+) -> StorageResult<Option<LabelDefinition<'b>>> {
+    use coordinode_core::schema::definition::encode_label_schema_key;
 
     let Some(binding) = current_binding(engine, label, staged_points)? else {
         return Ok(None);
     };
     let key = encode_label_schema_key(binding.id, revision);
-    let Some(body) = staged_schema_read(engine, staged_points, key)? else {
-        return Ok(None);
+    staged_schema_read(engine, staged_points, key)?
+        .map(|body| LabelDefinition::decode(label, &body, budget))
+        .transpose()
+}
+
+/// What the definition of `label` encoded in `body` implies, its candidate in
+/// force when `candidate`, and what pays for the names. Nothing else of the
+/// definition is decoded.
+fn implication_facts<'b>(
+    label: &str,
+    body: &[u8],
+    candidate: bool,
+    budget: Option<&'b QueryBudget>,
+) -> StorageResult<(
+    coordinode_core::schema::definition::ImplicationFacts,
+    Option<MemoryCharge<'b>>,
+)> {
+    use coordinode_core::schema::definition::LabelSchema;
+
+    let undecodable = |e| {
+        crate::error::StorageError::Serialization(format!("what label '{label}' implies: {e:?}"))
     };
-    LabelSchema::from_msgpack(&body).map(Some).map_err(|e| {
-        crate::error::StorageError::Serialization(format!("label schema '{label}': {e}"))
-    })
+    let bound = LabelSchema::implication_facts_bound(body).map_err(undecodable)?;
+    let paid = paid(budget, bound)?;
+    let facts =
+        LabelSchema::implication_facts_from_msgpack(body, candidate).map_err(undecodable)?;
+    Ok((facts, paid))
 }
 
 /// Whether every stored node carrying `label` satisfies the schema the
@@ -1275,13 +1599,13 @@ fn label_schema_admits_stored_nodes(
     label: &str,
     revision: u64,
     staged_points: StagedPoints<'_>,
-    budget: Option<&coordinode_core::budget::QueryBudget>,
+    budget: Option<&QueryBudget>,
 ) -> StorageResult<Verdict> {
     // Removing the schema admits everything.
     if revision == 0 {
         return Ok(Verdict::Holds);
     }
-    let Some(schema) = label_body(engine, label, revision, staged_points)? else {
+    let Some(schema) = label_body(engine, label, revision, staged_points, budget)? else {
         // An activation of a revision that is nowhere describes nothing the
         // nodes could be checked against.
         return Ok(Verdict::Undecidable);
@@ -1295,27 +1619,27 @@ fn label_schema_admits_stored_nodes(
     // Checked here, at the commit, so a writer storing a node of such a type
     // while the declaration was prepared is seen. A revision keeping the
     // implication in force changes nobody's membership.
-    let implies_other = changes_implication(engine, &schema)?;
+    let implies_other = changes_implication(engine, &schema, budget)?;
     if (schema.is_auxiliary() || implies_other)
         && let Some(binding) = current_binding(engine, label, staged_points)?
         && let Some(id) = binding.live_id()
     {
-        let unlimited = coordinode_core::budget::QueryBudget::new(u64::MAX);
-        let budget = budget.unwrap_or(&unlimited);
-        let mut paid = budget.empty_charge();
+        let unlimited = QueryBudget::new(u64::MAX);
+        let spending = budget.unwrap_or(&unlimited);
+        let mut paid = spending.empty_charge();
         let mut types = if implies_other {
-            implication::types_gaining_labels(engine, id, staged_points, budget, &mut paid)?
+            implication::types_gaining_labels(engine, id, staged_points, spending, &mut paid)?
         } else {
             Vec::new()
         };
         types.push(id);
         types.sort_unstable();
-        if first_node_typed_by(engine, &types, staged_points)?.is_some() {
+        if first_node_typed_by(engine, &types, staged_points, budget)?.is_some() {
             return Ok(Verdict::Broken);
         }
     }
     Ok(
-        match first_label_schema_violation(engine, &schema, staged_points)? {
+        match first_label_schema_violation(engine, &schema, staged_points, budget)? {
             None => Verdict::Holds,
             Some(_) => Verdict::Broken,
         },
@@ -1327,23 +1651,27 @@ fn label_schema_admits_stored_nodes(
 fn changes_implication(
     engine: &StorageEngine,
     schema: &coordinode_core::schema::definition::LabelSchema,
+    budget: Option<&QueryBudget>,
 ) -> StorageResult<bool> {
+    use coordinode_core::schema::definition::encode_label_schema_key;
+
     let nothing_staged = crate::engine::transaction::WriteBuffer::new();
-    let in_force = match current_binding(engine, &schema.name, &nothing_staged)? {
-        Some(binding) if binding.declared_revision() != 0 => label_body(
-            engine,
-            &schema.name,
-            binding.declared_revision(),
-            &nothing_staged,
-        )?,
-        _ => None,
+    let in_force = match current_binding(engine, &schema.name, &nothing_staged)?
+        .filter(|binding| binding.declared_revision() != 0)
+    {
+        Some(binding) => {
+            let key = encode_label_schema_key(binding.id, binding.declared_revision());
+            staged_schema_read(engine, &nothing_staged, key)?
+        }
+        None => None,
     };
-    let before: &[String] = in_force.as_ref().map_or(&[], |s| s.implies());
-    let mut after = schema.implies().to_vec();
-    let mut before = before.to_vec();
-    after.sort_unstable();
-    before.sort_unstable();
-    Ok(after != before)
+    let Some(in_force) = in_force else {
+        return Ok(!schema.implies().is_empty());
+    };
+    // Kept with what pays for it, which goes after it.
+    let before = implication_facts(&schema.name, &in_force, false, budget)?;
+    // A definition keeps the labels it implies sorted.
+    Ok(before.0.implies != schema.implies())
 }
 
 /// What each type met implies, under the definitions an attempt leaves (its
@@ -1358,29 +1686,53 @@ pub(crate) struct Closures<'e> {
     /// Whether a label's candidate, when it has one, answers for it instead
     /// of the facts in force.
     candidates: bool,
+    budget: Option<&'e QueryBudget>,
+    /// Pays for what is kept of the labels met.
+    paid: Option<MemoryCharge<'e>>,
 }
 
+/// What a label a type implies takes at most while that is compiled: a place
+/// in the list of its facts, and one each in the queue and in the answer,
+/// which grow by doubling with the one outgrown beside them.
+const PER_IMPLIED: usize = 7 * size_of::<coordinode_core::schema::label_id::LabelId>();
+
 impl<'e> Closures<'e> {
-    pub(crate) fn new(engine: &'e StorageEngine, staged_points: StagedPoints<'e>) -> Self {
+    /// `budget` pays for everything read of the catalog.
+    pub(crate) fn new(
+        engine: &'e StorageEngine,
+        staged_points: StagedPoints<'e>,
+        budget: Option<&'e QueryBudget>,
+    ) -> Self {
         Self {
             engine,
             staged_points,
             implied: coordinode_core::schema::labels::ImpliedCache::default(),
             ids: rustc_hash::FxHashMap::default(),
             candidates: false,
+            budget,
+            paid: budget.map(QueryBudget::empty_charge),
         }
     }
 
     /// [`Self::new`] under the catalog the published candidates would leave:
     /// what each type implies once its candidate is put in force.
-    pub(crate) fn of_candidates(
+    fn of_candidates(
         engine: &'e StorageEngine,
         staged_points: StagedPoints<'e>,
+        budget: Option<&'e QueryBudget>,
     ) -> Self {
         Self {
             candidates: true,
-            ..Self::new(engine, staged_points)
+            ..Self::new(engine, staged_points, budget)
         }
+    }
+
+    /// Pay for `bytes` more of what is kept.
+    fn keep(&mut self, bytes: u64) -> StorageResult<()> {
+        if let Some(paid) = &mut self.paid {
+            paid.grow(bytes)?;
+        }
+        Ok(())
     }
 
     /// The identity label `name` is bound to now; `None` when it has none,
@@ -1393,8 +1745,56 @@ impl<'e> Closures<'e> {
             return Ok(*id);
         }
         let id = current_binding(self.engine, name, self.staged_points)?.and_then(|b| b.live_id());
+        self.keep(
+            grown_bytes::<(String, Option<coordinode_core::schema::label_id::LabelId>)>()
+                + name.len() as u64,
+        )?;
         self.ids.insert(name.to_string(), id);
         Ok(id)
+    }
+
+    /// Compile into `implied` what type `primary` implies, unless it is there.
+    fn compile_into(
+        &mut self,
+        implied: &mut coordinode_core::schema::labels::ImpliedCache,
+        primary: coordinode_core::schema::label_id::LabelId,
+    ) -> StorageResult<()> {
+        use coordinode_core::schema::label_id::LabelId;
+        use coordinode_core::schema::labels::ImpliedLabels;
+
+        if implied.implied(primary).is_some() {
+            return Ok(());
+        }
+        self.keep(grown_bytes::<(LabelId, ImpliedLabels)>())?;
+        let mut compiling = self.budget.map(QueryBudget::empty_charge);
+        let mut walked = self.budget.map(BatchedWork::new);
+        implied
+            .compile(
+                primary,
+                |id| self.facts(id, &mut compiling),
+                |units| Ok(walked.as_mut().map_or(Ok(()), |walked| walked.add(units))?),
+            )?
+            .map_err(|e| {
+                crate::error::StorageError::Serialization(format!(
+                    "labels imply one another in a cycle: {e:?}"
+                ))
+            })?;
+        if let Some(walked) = walked {
+            walked.hand_over()?;
+        }
+        // The answer was paid for as it was compiled: what it takes stays
+        // paid, the rest is given back.
+        if let (Some(compiling), Some(paid)) = (&mut compiling, &mut self.paid) {
+            let kept = implied
+                .implied(primary)
+                .map_or(0, |labels| size_of_val(labels.as_slice()));
+            compiling.transfer(kept as u64, paid).map_err(|e| {
+                crate::error::StorageError::Serialization(format!(
+                    "what label {primary} implies was not paid for: {e}"
+                ))
+            })?;
+        }
+        Ok(())
     }
 
     /// What type `primary` implies, compiled on first use.
@@ -1403,13 +1803,17 @@ impl<'e> Closures<'e> {
         primary: coordinode_core::schema::label_id::LabelId,
     ) -> StorageResult<&coordinode_core::schema::labels::ImpliedLabels> {
         let mut implied = core::mem::take(&mut self.implied);
-        let compiled = implied.compile(primary, |id| self.facts(id));
+        let compiled = self.compile_into(&mut implied, primary);
         self.implied = implied;
-        compiled?.map_err(|e| {
-            crate::error::StorageError::Serialization(format!(
-                "labels imply one another in a cycle: {e:?}"
-            ))
-        })?;
+        compiled?;
+        self.compiled(primary)
+    }
+
+    /// What type `primary` implies, compiled before.
+    fn compiled(
+        &self,
+        primary: coordinode_core::schema::label_id::LabelId,
+    ) -> StorageResult<&coordinode_core::schema::labels::ImpliedLabels> {
         self.implied.implied(primary).ok_or_else(|| {
             crate::error::StorageError::Serialization(format!(
                 "what label {primary} implies was not compiled"
@@ -1419,33 +1823,43 @@ impl<'e> Closures<'e> {
 
     /// What the catalog the attempt leaves says about label `id`: the
     /// definition its name is bound to while that binding is still `id`, and
-    /// nothing (a FLEXIBLE type) for an identity without one.
+    /// nothing (a FLEXIBLE type) for an identity without one. `compiling`
+    /// pays for what compiling takes of them.
     fn facts(
         &mut self,
         id: coordinode_core::schema::label_id::LabelId,
+        compiling: &mut Option<MemoryCharge<'_>>,
     ) -> StorageResult<coordinode_core::schema::labels::LabelFacts> {
+        use coordinode_core::schema::definition::encode_label_schema_key;
         use coordinode_core::schema::labels::LabelFacts;
 
-        let name = self.name_of(id)?;
-        let Some(binding) = current_binding(self.engine, &name, self.staged_points)?
-            .filter(|b| b.live_id() == Some(id))
+        let record = identity_record(self.engine, self.staged_points, id)?;
+        let name = identity_name(id, &record)?;
+        let Some(binding) = current_binding(self.engine, name, self.staged_points)?
+            .filter(|b| b.live_id() == Some(id) && b.declared_revision() != 0)
         else {
             return Ok(LabelFacts::default());
         };
-        let revision = binding.declared_revision();
-        if revision == 0 {
-            return Ok(LabelFacts::default());
-        }
-        let Some(mut schema) = label_body(self.engine, &name, revision, self.staged_points)? else {
+        let key = encode_label_schema_key(id, binding.declared_revision());
+        let Some(body) = staged_schema_read(self.engine, self.staged_points, key)? else {
             return Ok(LabelFacts::default());
         };
-        if self.candidates
-            && let Some(candidate) = schema.candidate_schema()
+        // Kept with what pays for it, which goes after it.
+        let read = implication_facts(name, &body, self.candidates, self.budget)?;
+        let declared = &read.0;
+        let count = declared.implies.len();
+        if let Some(compiling) = compiling
+            && count > 0
         {
-            schema = candidate;
+            // One more for the room the answer starts with.
+            compiling.grow(((count + 1) * PER_IMPLIED) as u64)?;
         }
-        let mut implies = Vec::with_capacity(schema.implies().len());
-        for implied in schema.implies() {
+        let mut implies = Vec::with_capacity(count);
+        let mut bound = self.budget.map(BatchedWork::new);
+        for implied in &declared.implies {
+            if let Some(bound) = &mut bound {
+                bound.add(1)?;
+            }
             let Some(implied_id) = self.label_id(implied)? else {
                 return Err(crate::error::StorageError::Serialization(format!(
                     ":{name} implies :{implied}, which has no identity"
@@ -1453,8 +1867,11 @@ impl<'e> Closures<'e> {
             };
             implies.push(implied_id);
         }
+        if let Some(bound) = bound {
+            bound.hand_over()?;
+        }
         Ok(LabelFacts {
-            kind: schema.kind(),
+            kind: declared.kind,
             implies: implies.into(),
         })
     }
@@ -1504,63 +1921,227 @@ impl<'e> Closures<'e> {
 /// meet: the definitions its carriers answer to once the candidate is put in
 /// force. Empty for a schema without a candidate or one leaving the
 /// implication as it is.
-fn newly_implied(
+fn newly_implied<'b>(
     engine: &StorageEngine,
     schema: &coordinode_core::schema::definition::LabelSchema,
     staged_points: StagedPoints<'_>,
-) -> StorageResult<Vec<coordinode_core::schema::definition::LabelSchema>> {
-    let Some(candidate) = schema.candidate_schema() else {
-        return Ok(Vec::new());
+    budget: Option<&'b QueryBudget>,
+) -> StorageResult<Gained<'b>> {
+    let mut gained = Gained {
+        labels: Vec::new(),
+        paid: budget.map(QueryBudget::empty_charge),
     };
-    if candidate.implies() == schema.implies() {
-        return Ok(Vec::new());
+    if !schema.candidate_changes_implies() {
+        return Ok(gained);
     }
-    let mut in_force = Closures::new(engine, staged_points);
+    let mut in_force = Closures::new(engine, staged_points, budget);
     let Some(id) = in_force.label_id(&schema.name)? else {
-        return Ok(Vec::new());
+        return Ok(gained);
     };
-    let before = in_force.implied(id)?.as_slice().to_vec();
-    let mut proposed = Closures::of_candidates(engine, staged_points);
-    let after = proposed.implied(id)?.as_slice().to_vec();
-    let mut gained = Vec::new();
-    for label in after.into_iter().filter(|l| !before.contains(l)) {
-        let name = in_force.name_of(label)?;
+    let before = in_force.implied(id)?;
+    let mut proposed = Closures::of_candidates(engine, staged_points, budget);
+    for &label in proposed.implied(id)?.as_slice() {
+        if before.contains(label) {
+            continue;
+        }
+        let record = identity_record(engine, staged_points, label)?;
+        let name = identity_name(label, &record)?;
         // An undeclared label is a FLEXIBLE type with nothing to refuse.
-        let Some(binding) = current_binding(engine, &name, staged_points)?
+        let Some(binding) = current_binding(engine, name, staged_points)?
             .filter(|b| b.live_id() == Some(label) && b.declared_revision() != 0)
         else {
             continue;
         };
-        let Some(implied) = label_body(engine, &name, binding.declared_revision(), staged_points)?
-        else {
+        let revision = binding.declared_revision();
+        let Some(implied) = label_body(engine, name, revision, staged_points, budget)? else {
             continue;
         };
         if implied.constraints().iter().any(|c| c.checks_each_node()) {
-            gained.push(implied);
+            make_room(&mut gained.labels, &mut gained.paid)?;
+            gained.labels.push(implied);
         }
     }
     Ok(gained)
 }
 
+/// The definitions of the labels a type comes to imply, and what pays for the
+/// list of them.
+struct Gained<'b> {
+    labels: Vec<LabelDefinition<'b>>,
+    paid: Option<MemoryCharge<'b>>,
+}
+
 /// What a node carrying a type breaks among the explicit constraints of the
 /// labels `gained` its type comes to imply, named by the label.
 fn gained_violation(
-    gained: &[coordinode_core::schema::definition::LabelSchema],
+    gained: &Gained<'_>,
     record: &coordinode_core::graph::node::NodeRecord,
-    names: &std::collections::HashMap<u32, String>,
-    frontier: u32,
-) -> Option<String> {
-    gained.iter().find_map(|implied| {
-        carrier_violation(implied, record.clone(), false, true, names, frontier)
-            .map(|why| format!("as a member of :{}: {why}", implied.name))
+    names: &FieldNames<'_>,
+) -> StorageResult<Option<String>> {
+    for implied in &gained.labels {
+        if let Some(why) = carrier_violation(implied, record, false, names)? {
+            return Ok(Some(format!("as a member of :{}: {why}", implied.name)));
+        }
+    }
+    Ok(None)
+}
+
+/// The names of the properties of the records judged, each read once from the
+/// dictionary as a record holding it is met.
+struct FieldNames<'e> {
+    engine: &'e StorageEngine,
+    known: rustc_hash::FxHashMap<u32, Rc<str>>,
+    /// The ids of the known names. Hashed against chosen names: a user names
+    /// the properties.
+    // no-std: hashbrown::HashMap
+    ids: std::collections::HashMap<Rc<str>, u32>,
+    budget: Option<&'e QueryBudget>,
+    /// Pays for the names.
+    paid: Option<MemoryCharge<'e>>,
+}
+
+impl<'e> FieldNames<'e> {
+    fn new(engine: &'e StorageEngine, budget: Option<&'e QueryBudget>) -> Self {
+        Self {
+            engine,
+            known: rustc_hash::FxHashMap::default(),
+            ids: std::collections::HashMap::new(),
+            budget,
+            paid: budget.map(QueryBudget::empty_charge),
+        }
+    }
+
+    /// Read the names of the properties of `record` not met before.
+    ///
+    /// # Errors
+    ///
+    /// A property stored under an id no name is bound to: what the record
+    /// holds is not known, so nothing is judged by it.
+    fn learn(&mut self, record: &coordinode_core::graph::node::NodeRecord) -> StorageResult<()> {
+        /// The two counts an [`Rc`] keeps beside its value.
+        const SHARED: u64 = 2 * size_of::<usize>() as u64;
+
+        for &id in record.props.keys() {
+            if self.known.contains_key(&id) {
+                continue;
+            }
+            let bytes = field_name_record(self.engine, id)?;
+            let name = field_name(id, &bytes)?;
+            if let Some(paid) = &mut self.paid {
+                paid.grow(
+                    grown_bytes::<(u32, Rc<str>)>()
+                        + grown_bytes::<(Rc<str>, u32)>()
+                        + SHARED
+                        + name.len() as u64,
+                )?;
+            }
+            let name: Rc<str> = name.into();
+            self.known.insert(id, Rc::clone(&name));
+            self.ids.insert(name, id);
+        }
+        Ok(())
+    }
+
+    /// The name of property `id` of a record learned.
+    fn of(&self, id: u32) -> StorageResult<&str> {
+        let name = self.known.get(&id);
+        Ok(name.ok_or(coordinode_core::graph::intern::DictionaryError::Unbound(id))?)
+    }
+
+    /// The id `name` is stored under in the records learned; `None` when none
+    /// of them holds a property of that name under an id.
+    fn id_of(&self, name: &str) -> Option<u32> {
+        self.ids.get(name).copied()
+    }
+}
+
+/// The record naming the property `id` of a stored record.
+fn field_name_record(engine: &StorageEngine, id: u32) -> StorageResult<bytes::Bytes> {
+    use coordinode_core::graph::intern::{DictionaryError, field_id_key};
+
+    let record = engine.get(Partition::Schema, &field_id_key(id))?;
+    // The property is stored: without its name the record cannot be read.
+    Ok(record.ok_or(DictionaryError::Unbound(id))?)
+}
+
+/// The name a [`field_name_record`] of `id` holds.
+fn field_name(id: u32, record: &[u8]) -> StorageResult<&str> {
+    core::str::from_utf8(record).map_err(|_| {
+        coordinode_core::graph::intern::DictionaryError::Malformed(format!(
+            "the binding record of id {id} is not UTF-8"
+        ))
+        .into()
     })
+}
+
+/// Bytes of a node row that count as one unit of work beside the row itself.
+const ROW_WORK_BYTES: u64 = 1024;
+
+/// Count one element visited by a pass over node rows, whether or not it
+/// turns out to be a row the pass reads.
+pub(in crate::engine) fn count_visited(visited: &mut Option<BatchedWork<'_>>) -> StorageResult<()> {
+    if let Some(visited) = visited {
+        visited.add(1)?;
+    }
+    Ok(())
+}
+
+/// Count the reading of the row `bytes`, beside its visit.
+fn count_read(visited: &mut Option<BatchedWork<'_>>, bytes: &[u8]) -> StorageResult<()> {
+    if let Some(visited) = visited {
+        visited.add(bytes.len() as u64 / ROW_WORK_BYTES)?;
+    }
+    Ok(())
+}
+
+/// The labels of the node row `bytes`, and what pays for them. The pass that
+/// hands the row over counts the work.
+fn row_labels<'b>(
+    bytes: &[u8],
+    budget: Option<&'b QueryBudget>,
+) -> StorageResult<(
+    Vec<coordinode_core::schema::label_id::LabelId>,
+    Option<MemoryCharge<'b>>,
+)> {
+    let Some(budget) = budget else {
+        let labels = coordinode_core::graph::node::NodeRecord::labels_from_msgpack(bytes)
+            .map_err(|e| crate::error::StorageError::Serialization(format!("node labels: {e}")))?;
+        return Ok((labels, None));
+    };
+    let mut paid = budget.empty_charge();
+    let labels = crate::engine::merge::node_labels_charged(bytes, &mut paid).map_err(unread_row)?;
+    Ok((labels, Some(paid)))
+}
+
+/// The node row `bytes`, with `paid` growing by the most its decoding takes
+/// before that and kept at what the row holds.
+fn decoded_node(
+    bytes: &[u8],
+    paid: &mut Option<MemoryCharge<'_>>,
+) -> StorageResult<coordinode_core::graph::node::NodeRecord> {
+    use coordinode_core::graph::node::NodeRecord;
+
+    let malformed = |e| crate::error::StorageError::Serialization(format!("node record: {e}"));
+    let Some(paid) = paid else {
+        return NodeRecord::from_msgpack(bytes).map_err(malformed);
+    };
+    let bound = size_of::<NodeRecord>() + NodeRecord::decode_bound(bytes).map_err(malformed)?;
+    paid.grow(bound as u64)?;
+    let record = NodeRecord::from_msgpack(bytes).map_err(malformed)?;
+    let spare = (bound as u64).checked_sub(record.held_bytes());
+    paid.shrink(spare.ok_or_else(|| {
+        crate::error::StorageError::Serialization(
+            "a node record holds more than its decoding takes".into(),
+        )
+    })?);
+    Ok(record)
 }
 
 /// Whether every node the attempt writes carrying `label` satisfies the
 /// candidate the label's schema carried at `revision`.
 ///
-/// Only the attempt's own node writes are read: a whole record staged, or a
-/// stored one under the document deltas the attempt adds to it. A revision
+/// Only the attempt's own node writes are read: a record staged whole, or a
+/// stored one, under the document deltas the attempt adds to it. A revision
 /// without a candidate (activated or withdrawn since) holds nothing more;
 /// the attempt's own read of the schema is decided by its `SchemaRead`.
 fn candidate_admits_written_nodes(
@@ -1568,97 +2149,117 @@ fn candidate_admits_written_nodes(
     label: &str,
     revision: u64,
     staged_points: StagedPoints<'_>,
-    node_deltas: &[(Vec<u8>, Vec<u8>)],
+    node_deltas: Option<&NodeDeltas>,
+    budget: Option<&QueryBudget>,
 ) -> StorageResult<Verdict> {
-    use coordinode_core::graph::doc_delta::{DocDelta, PREFIX_DOC_DELTA};
-    use coordinode_core::graph::node::NodeRecord;
+    use coordinode_core::graph::doc_delta::PREFIX_DOC_DELTA;
 
-    let serialization = |what: &str, e: &dyn core::fmt::Display| {
-        crate::error::StorageError::Serialization(format!("{what}: {e}"))
+    let unlimited;
+    let budget = match budget {
+        Some(budget) => budget,
+        None => {
+            unlimited = QueryBudget::new(u64::MAX);
+            &unlimited
+        }
     };
-    let Some(schema) = label_body(engine, label, revision, staged_points)? else {
+    let Some(mut candidate) = label_body(engine, label, revision, staged_points, Some(budget))?
+    else {
         return Ok(Verdict::Undecidable);
-    };
-    let Some(candidate) = schema.candidate_schema() else {
-        return Ok(Verdict::Holds);
     };
     // A candidate changing what the type implies holds its carriers to the
     // explicit constraints of the labels they come to carry as well.
-    let gained = newly_implied(engine, &schema, staged_points)?;
+    let gained = newly_implied(engine, &candidate, staged_points, Some(budget))?;
+    if !candidate.schema.activate_candidate() {
+        return Ok(Verdict::Holds);
+    }
 
-    let mut names: Option<(std::collections::HashMap<u32, String>, u32)> = None;
-    let mut closures = Closures::new(engine, staged_points);
+    let deltas = || node_deltas.into_iter().flat_map(NodeDeltas::iter);
+    let mut names = FieldNames::new(engine, Some(budget));
+    let mut closures = Closures::new(engine, staged_points, Some(budget));
     let Some(label_id) = closures.label_id(label)? else {
         // A label without an identity is carried by no node.
         return Ok(Verdict::Holds);
     };
-    let mut check = |key: &[u8], record: NodeRecord| -> StorageResult<Option<Verdict>> {
-        if !closures.carries(&record.labels, label_id)? {
-            return Ok(None);
+    // The verdict on the row `key`, `bytes` under the attempt's deltas of it.
+    let mut judged = |key: &[u8], bytes: &[u8]| -> StorageResult<Verdict> {
+        // Kept with what pays for them, which goes after them.
+        let read = row_labels(bytes, Some(budget))?;
+        let labels = &read.0;
+        if !closures.carries(labels, label_id)? {
+            return Ok(Verdict::Holds);
         }
-        let typed = record.primary_label() == Some(label_id);
-        if names.is_none() {
-            let dictionary = crate::engine::metadata::load_field_dictionary(engine)?;
-            names = Some((
-                dictionary
-                    .iter()
-                    .map(|(name, id)| (id, name.to_string()))
-                    .collect(),
-                dictionary.frontier(),
-            ));
+        let mut held = Some(budget.empty_charge());
+        let mut record = decoded_node(bytes, &mut held)?;
+        if let Some(held) = &mut held {
+            let mut decoded = budget.empty_charge();
+            let of_the_row = node_deltas.into_iter().flat_map(|all| all.of(key));
+            let deltas = crate::engine::merge::decode_delta_operands(of_the_row, &mut decoded)
+                .map_err(unread_row)?;
+            crate::engine::merge::apply_doc_deltas_charged(&mut record, &deltas, held)?;
         }
-        let Some((names, frontier)) = names.as_ref() else {
-            return Ok(None);
-        };
+        names.learn(&record)?;
         // A carrier answers to the candidate as the proof holds it: whole
         // as its type, by its explicit constraints otherwise.
-        let as_member = gained_violation(&gained, &record, names, *frontier);
-        Ok(as_member
-            .or_else(|| carrier_violation(&candidate, record, typed, true, names, *frontier))
-            .map(|reason| {
-                Verdict::Violates(LabelSchemaViolation {
-                    node: node_of_record_key(key),
-                    reason,
-                })
-            }))
+        let typed = labels.first() == Some(&label_id);
+        let broken = match gained_violation(&gained, &record, &names)? {
+            Some(as_member) => Some(as_member),
+            None => carrier_violation(&candidate, &record, typed, &names)?,
+        };
+        Ok(broken.map_or(Verdict::Holds, |reason| {
+            Verdict::Violates(LabelSchemaViolation {
+                node: node_of_record_key(key),
+                reason,
+            })
+        }))
     };
 
+    // Every write of the attempt passed over counts, not only those judged.
+    let mut visited = Some(BatchedWork::new(budget));
+    // Only a document delta is known to leave the labels as they are.
+    for (_, operand) in deltas() {
+        count_visited(&mut visited)?;
+        if operand.first() != Some(&PREFIX_DOC_DELTA) {
+            return Ok(Verdict::Undecidable);
+        }
+    }
     for ((part, key), value) in staged_points.iter() {
+        count_visited(&mut visited)?;
         let Some(bytes) = value else {
             continue;
         };
         if !is_node_row(*part, key) {
             continue;
         }
-        let record =
-            NodeRecord::from_msgpack(bytes).map_err(|e| serialization("node record", &e))?;
-        if let Some(verdict) = check(key, record)? {
+        count_read(&mut visited, bytes)?;
+        let verdict = judged(key, bytes)?;
+        if verdict != Verdict::Holds {
             return Ok(verdict);
         }
     }
-    // A document delta on a stored node: the record it leaves is the stored
-    // one with every delta of the attempt applied, in order.
-    let mut deltas: rustc_hash::FxHashMap<&[u8], Vec<DocDelta>> = rustc_hash::FxHashMap::default();
-    for (key, operand) in node_deltas {
-        let Some((&PREFIX_DOC_DELTA, body)) = operand.split_first() else {
-            return Ok(Verdict::Undecidable);
-        };
-        let delta = DocDelta::decode(body).map_err(|e| serialization("node document delta", &e))?;
-        deltas.entry(key.as_slice()).or_default().push(delta);
-    }
-    for (key, deltas) in deltas {
-        if !is_node_record_key(key) {
+    // The rows changed by deltas alone, each once.
+    let mut last: Option<&[u8]> = None;
+    for (key, _) in deltas() {
+        count_visited(&mut visited)?;
+        if last.replace(key) == Some(key) || !is_node_record_key(key) {
             continue;
         }
-        let Some(stored) = engine.get(Partition::of_node_row(key), key)? else {
+        let row = (Partition::of_node_row(key), key.to_vec());
+        if staged_points.contains_key(&row) {
             continue;
-        };
-        let mut record = crate::engine::merge::decode_node_record(&stored)
-            .map_err(|e| serialization("node record under a delta", &e))?;
-        crate::engine::merge::apply_doc_deltas_to_record(&mut record, &deltas);
-        if let Some(verdict) = check(key, record)? {
+        }
+        let verdict = engine.with_latest_value(row.0, key, |stored| {
+            let Some(stored) = stored.filter(|bytes| !is_node_copy(bytes)) else {
+                return Ok(Verdict::Holds);
+            };
+            count_read(&mut visited, stored)?;
+            judged(key, stored)
+        })??;
+        if verdict != Verdict::Holds {
             return Ok(verdict);
         }
+    }
+    if let Some(visited) = visited {
+        visited.hand_over()?;
     }
     Ok(Verdict::Holds)
 }
@@ -1680,76 +2281,101 @@ pub struct LabelSchemaViolation {
 /// (`carrier_violation`). `staged_points` are writes of the attempt asking:
 /// they are part of the state checked and replace what is stored under the
 /// same key. Overflow properties count under the names they were stored by.
+/// `budget` pays for what is decoded, one record at a time, and stops the
+/// scan with its statement.
 ///
 /// # Errors
 ///
-/// A stored record or the field dictionary does not decode.
+/// A record of the label or a catalog record does not decode, or the refusal
+/// of the budget.
 pub fn first_label_schema_violation(
     engine: &StorageEngine,
     schema: &coordinode_core::schema::definition::LabelSchema,
     staged_points: StagedPoints<'_>,
+    budget: Option<&QueryBudget>,
 ) -> StorageResult<Option<LabelSchemaViolation>> {
-    use coordinode_core::graph::node::NodeRecord;
-
     // Nothing a stored node could break: the scan is skipped.
     if !schema.can_refuse_nodes() {
         return Ok(None);
     }
 
-    let dictionary = crate::engine::metadata::load_field_dictionary(engine)?;
-    let names: std::collections::HashMap<u32, String> = dictionary
-        .iter()
-        .map(|(name, id)| (id, name.to_string()))
-        .collect();
-    let mut closures = Closures::new(engine, staged_points);
+    let mut names = FieldNames::new(engine, budget);
+    let mut closures = Closures::new(engine, staged_points, budget);
     let Some(label) = closures.label_id(&schema.name)? else {
         // A label without an identity is carried by no node.
         return Ok(None);
     };
-    let mut check = |key: &[u8], bytes: &[u8]| -> StorageResult<Option<LabelSchemaViolation>> {
-        let record = NodeRecord::from_msgpack(bytes)
-            .map_err(|e| crate::error::StorageError::Serialization(format!("node record: {e}")))?;
-        let typed = record.primary_label() == Some(label);
-        let carried = closures.carries(&record.labels, label)?;
-        Ok(carrier_violation(
-            schema,
-            record,
-            typed,
-            carried,
-            &names,
-            dictionary.frontier(),
-        )
-        .map(|reason| LabelSchemaViolation {
+    first_node_row(engine, staged_points, budget, |key, bytes| {
+        // Kept with what pays for them, which goes after them.
+        let read = row_labels(bytes, budget)?;
+        let labels = &read.0;
+        if !closures.carries(labels, label)? {
+            return Ok(None);
+        }
+        let mut held = budget.map(QueryBudget::empty_charge);
+        let record = decoded_node(bytes, &mut held)?;
+        names.learn(&record)?;
+        let typed = labels.first() == Some(&label);
+        let broken = carrier_violation(schema, &record, typed, &names)?;
+        Ok(broken.map(|reason| LabelSchemaViolation {
             node: node_of_record_key(key),
             reason,
         }))
-    };
+    })
+}
 
-    for part in NODE_ROW_PARTITIONS {
-        for guard in engine.prefix_scan(part, NODE_KEY_PREFIX)? {
-            let (key, value) = guard.into_inner()?;
-            if !is_node_row(part, &key)
-                || is_node_copy(&value)
-                || staged_points.contains_key(&(part, key.to_vec()))
-            {
+/// What `asked` answers first of the node rows, each handed over with its
+/// key: the stored ones that `staged_points` do not replace, then the staged.
+///
+/// Every element visited counts as work of `budget`, one passed over too, and
+/// a row handed over by its size besides: a long run of elements that are no
+/// rows ends with its statement.
+fn first_node_row<T>(
+    engine: &StorageEngine,
+    staged_points: StagedPoints<'_>,
+    budget: Option<&QueryBudget>,
+    mut asked: impl FnMut(&[u8], &[u8]) -> StorageResult<Option<T>>,
+) -> StorageResult<Option<T>> {
+    let mut visited = budget.map(BatchedWork::new);
+    let answer = 'rows: {
+        for part in NODE_ROW_PARTITIONS {
+            for guard in engine.prefix_scan(part, NODE_KEY_PREFIX)? {
+                count_visited(&mut visited)?;
+                let (key, value) = guard.into_inner()?;
+                if !is_node_row(part, &key)
+                    || is_node_copy(&value)
+                    || (!staged_points.is_empty()
+                        && staged_points.contains_key(&(part, key.to_vec())))
+                {
+                    continue;
+                }
+                count_read(&mut visited, &value)?;
+                let answer = asked(&key, &value)?;
+                if answer.is_some() {
+                    break 'rows answer;
+                }
+            }
+        }
+        for ((part, key), value) in staged_points.iter() {
+            count_visited(&mut visited)?;
+            let Some(bytes) = value else {
+                continue;
+            };
+            if !is_node_row(*part, key) {
                 continue;
             }
-            if let Some(violation) = check(&key, &value)? {
-                return Ok(Some(violation));
+            count_read(&mut visited, bytes)?;
+            let answer = asked(key, bytes)?;
+            if answer.is_some() {
+                break 'rows answer;
             }
         }
+        None
+    };
+    if let Some(visited) = visited {
+        visited.hand_over()?;
     }
-    for ((part, key), value) in staged_points.iter() {
-        if !is_node_row(*part, key) {
-            continue;
-        }
-        if let Some(bytes) = value
-            && let Some(violation) = check(key, bytes)?
-        {
-            return Ok(Some(violation));
-        }
-    }
-    Ok(None)
+    Ok(answer)
 }
 
 /// The first stored node whose type is one of `types`, given in id order;
@@ -1759,139 +2385,108 @@ pub fn first_label_schema_violation(
 /// the stored nodes, however many types there are.
 ///
 /// Only labels are decoded. `staged_points` are the asking attempt's own
-/// writes and replace what is stored under their keys.
+/// writes and replace what is stored under their keys. `budget` pays for the
+/// labels and stops the scan with its statement.
 ///
 /// # Errors
 ///
-/// A stored record's labels do not decode.
+/// A stored record's labels do not decode, or the refusal of the budget.
 pub fn first_node_typed_by(
     engine: &StorageEngine,
     types: &[coordinode_core::schema::label_id::LabelId],
     staged_points: StagedPoints<'_>,
+    budget: Option<&QueryBudget>,
 ) -> StorageResult<Option<NodeId>> {
-    use coordinode_core::graph::node::NodeRecord;
-
     debug_assert!(types.is_sorted(), "{types:?}");
-    let breaks = |bytes: &[u8]| -> StorageResult<bool> {
-        let labels = NodeRecord::labels_from_msgpack(bytes)
-            .map_err(|e| crate::error::StorageError::Serialization(format!("node labels: {e}")))?;
-        Ok(labels
-            .first()
-            .is_some_and(|label| types.binary_search(label).is_ok()))
-    };
-
-    for part in NODE_ROW_PARTITIONS {
-        for guard in engine.prefix_scan(part, NODE_KEY_PREFIX)? {
-            let (key, value) = guard.into_inner()?;
-            if !is_node_row(part, &key)
-                || is_node_copy(&value)
-                || staged_points.contains_key(&(part, key.to_vec()))
-            {
-                continue;
-            }
-            if breaks(&value)? {
-                return Ok(Some(node_of_record_key(&key)));
-            }
-        }
-    }
-    for ((part, key), value) in staged_points.iter() {
-        if !is_node_row(*part, key) {
-            continue;
-        }
-        if let Some(bytes) = value
-            && breaks(bytes)?
-        {
-            return Ok(Some(node_of_record_key(key)));
-        }
-    }
-    Ok(None)
+    first_node_row(engine, staged_points, budget, |key, bytes| {
+        // Kept with what pays for them, which goes after them.
+        let labels = row_labels(bytes, budget)?;
+        let Some(typed) = labels.0.first() else {
+            return Ok(None);
+        };
+        Ok(types
+            .binary_search(typed)
+            .is_ok()
+            .then(|| node_of_record_key(key)))
+    })
 }
 
-/// For each of `schemas` (one per label), the first stored node whose
-/// primary label is that label and that breaks it, in one pass over the
-/// stored nodes; labels every node satisfies are absent from the answer.
-/// The pass stops early once every label has a violation.
+/// For each of `schemas` (one per label), the first stored node carrying that
+/// label, its type or not, that breaks it, in one pass over the stored nodes;
+/// labels every node satisfies are absent from the answer. The pass stops
+/// early once every label has a violation.
 ///
 /// # Errors
 ///
-/// A stored record or the field dictionary does not decode.
+/// A record of one of the labels or a catalog record does not decode.
 pub fn label_schema_violations(
     engine: &StorageEngine,
     schemas: &[coordinode_core::schema::definition::LabelSchema],
 ) -> StorageResult<Vec<(String, LabelSchemaViolation)>> {
-    use coordinode_core::graph::node::NodeRecord;
-
     // Only definitions that can refuse a node are read for.
+    let refusing = schemas.iter().filter(|s| s.can_refuse_nodes());
+    first_violations(
+        engine,
+        refusing.map(|schema| (schema.name.as_str(), schema)),
+        |schema, record, typed, names| carrier_violation(schema, record, typed, names),
+    )
+}
+
+/// For each of the labels `judged`, the first stored node carrying it that
+/// `broken` tells a reason of, given what stands beside the label, the node
+/// and whether the label is its type, in one pass over the stored nodes.
+fn first_violations<'s, J>(
+    engine: &StorageEngine,
+    judged: impl Iterator<Item = (&'s str, J)>,
+    broken: impl Fn(
+        &J,
+        &coordinode_core::graph::node::NodeRecord,
+        bool,
+        &FieldNames<'_>,
+    ) -> StorageResult<Option<String>>,
+) -> StorageResult<Vec<(String, LabelSchemaViolation)>> {
     let nothing_staged = crate::engine::transaction::WriteBuffer::new();
-    let mut closures = Closures::new(engine, &nothing_staged);
-    // A label without an identity is carried by no node.
-    let mut pending: rustc_hash::FxHashMap<
-        coordinode_core::schema::label_id::LabelId,
-        &coordinode_core::schema::definition::LabelSchema,
-    > = rustc_hash::FxHashMap::default();
-    for schema in schemas.iter().filter(|s| s.can_refuse_nodes()) {
-        if let Some(id) = closures.label_id(&schema.name)? {
-            pending.insert(id, schema);
+    let mut closures = Closures::new(engine, &nothing_staged, None);
+    let mut pending = Vec::new();
+    for (name, by) in judged {
+        // A label without an identity is carried by no node.
+        if let Some(id) = closures.label_id(name)? {
+            pending.push((id, name, by));
         }
     }
     let mut found = Vec::new();
     if pending.is_empty() {
         return Ok(found);
     }
-    let dictionary = crate::engine::metadata::load_field_dictionary(engine)?;
-    let names: std::collections::HashMap<u32, String> = dictionary
-        .iter()
-        .map(|(name, id)| (id, name.to_string()))
-        .collect();
-    let rows = NODE_ROW_PARTITIONS
-        .iter()
-        .map(|&part| Ok((part, engine.prefix_scan(part, NODE_KEY_PREFIX)?)))
-        .collect::<StorageResult<Vec<_>>>()?
-        .into_iter()
-        .flat_map(|(part, scan)| scan.map(move |guard| (part, guard)));
-    for (part, guard) in rows {
-        let (key, value) = guard.into_inner()?;
-        if !is_node_row(part, &key) || is_node_copy(&value) {
-            continue;
-        }
-        let record = NodeRecord::from_msgpack(&value)
-            .map_err(|e| crate::error::StorageError::Serialization(format!("node record: {e}")))?;
-        // Each pending label the node carries, its type's implied ones
-        // included, judges it.
-        let mut carried: Vec<(
-            coordinode_core::schema::label_id::LabelId,
-            &coordinode_core::schema::definition::LabelSchema,
-        )> = Vec::new();
-        for (id, schema) in &pending {
-            if closures.carries(&record.labels, *id)? {
-                carried.push((*id, schema));
+    let mut names = FieldNames::new(engine, None);
+    first_node_row(engine, &nothing_staged, None, |key, bytes| {
+        let (labels, _) = row_labels(bytes, None)?;
+        // Decoded once, for the first label pending that the node carries.
+        let mut record = None;
+        let mut at = 0;
+        while let Some((id, name, by)) = pending.get(at) {
+            at += 1;
+            if !closures.carries(&labels, *id)? {
+                continue;
+            }
+            let record = match &record {
+                Some(record) => record,
+                None => {
+                    let decoded = decoded_node(bytes, &mut None)?;
+                    names.learn(&decoded)?;
+                    record.insert(decoded)
+                }
+            };
+            let typed = labels.first() == Some(id);
+            if let Some(reason) = broken(by, record, typed, &names)? {
+                let node = node_of_record_key(key);
+                found.push((name.to_string(), LabelSchemaViolation { node, reason }));
+                at -= 1;
+                pending.swap_remove(at);
             }
         }
-        for (id, schema) in carried {
-            let typed = record.primary_label() == Some(id);
-            let Some(reason) = carrier_violation(
-                schema,
-                record.clone(),
-                typed,
-                true,
-                &names,
-                dictionary.frontier(),
-            ) else {
-                continue;
-            };
-            found.push((
-                schema.name.clone(),
-                LabelSchemaViolation {
-                    node: node_of_record_key(&key),
-                    reason,
-                },
-            ));
-            pending.remove(&id);
-        }
-        if pending.is_empty() {
-            break;
-        }
-    }
+        Ok(pending.is_empty().then_some(()))
+    })?;
     Ok(found)
 }
 
@@ -1902,75 +2497,22 @@ pub fn label_schema_violations(
 ///
 /// # Errors
 ///
-/// A stored record, a definition or the field dictionary does not decode.
+/// A record of one of the types or a catalog record does not decode.
 pub fn implication_violations(
     engine: &StorageEngine,
     schemas: &[coordinode_core::schema::definition::LabelSchema],
 ) -> StorageResult<Vec<(String, LabelSchemaViolation)>> {
-    use coordinode_core::graph::node::NodeRecord;
-
     let nothing_staged = crate::engine::transaction::WriteBuffer::new();
-    let mut closures = Closures::new(engine, &nothing_staged);
-    let mut pending: Vec<(
-        coordinode_core::schema::label_id::LabelId,
-        &str,
-        Vec<coordinode_core::schema::definition::LabelSchema>,
-    )> = Vec::new();
+    let mut gaining = Vec::new();
     for schema in schemas {
-        let gained = newly_implied(engine, schema, &nothing_staged)?;
-        if gained.is_empty() {
-            continue;
-        }
-        if let Some(id) = closures.label_id(&schema.name)? {
-            pending.push((id, schema.name.as_str(), gained));
+        let gained = newly_implied(engine, schema, &nothing_staged, None)?;
+        if !gained.labels.is_empty() {
+            gaining.push((schema.name.as_str(), gained));
         }
     }
-    let mut found = Vec::new();
-    if pending.is_empty() {
-        return Ok(found);
-    }
-    let dictionary = crate::engine::metadata::load_field_dictionary(engine)?;
-    let names: std::collections::HashMap<u32, String> = dictionary
-        .iter()
-        .map(|(name, id)| (id, name.to_string()))
-        .collect();
-    let rows = NODE_ROW_PARTITIONS
-        .iter()
-        .map(|&part| Ok((part, engine.prefix_scan(part, NODE_KEY_PREFIX)?)))
-        .collect::<StorageResult<Vec<_>>>()?
-        .into_iter()
-        .flat_map(|(part, scan)| scan.map(move |guard| (part, guard)));
-    for (part, guard) in rows {
-        let (key, value) = guard.into_inner()?;
-        if !is_node_row(part, &key) || is_node_copy(&value) {
-            continue;
-        }
-        let record = NodeRecord::from_msgpack(&value)
-            .map_err(|e| crate::error::StorageError::Serialization(format!("node record: {e}")))?;
-        let mut index = 0;
-        while index < pending.len() {
-            let (type_id, name, gained) = &pending[index];
-            if closures.carries(&record.labels, *type_id)?
-                && let Some(reason) =
-                    gained_violation(gained, &record, &names, dictionary.frontier())
-            {
-                found.push((
-                    (*name).to_string(),
-                    LabelSchemaViolation {
-                        node: node_of_record_key(&key),
-                        reason,
-                    },
-                ));
-                pending.swap_remove(index);
-                continue;
-            }
-            index += 1;
-        }
-        if pending.is_empty() {
-            break;
-        }
-    }
-    Ok(found)
+    first_violations(engine, gaining.into_iter(), |gained, record, _, names| {
+        gained_violation(gained, record, names)
+    })
 }
 
 /// The node a record key addresses: the id follows `node:<shard:2>:`.
@@ -2005,103 +2547,69 @@ fn is_node_copy(value: &[u8]) -> bool {
     coordinode_core::graph::node_history::is_node_copy(value)
 }
 
-/// What `record` breaks in `schema`: the whole definition when the label is
-/// the node's type (`typed`), only the explicit constraints declared on the
-/// label when the node carries it implied or auxiliary (`carried`, which the
-/// caller judges with what the type implies). `None` for a node that does
-/// not carry the label or breaks nothing.
+/// What `record`, of a node carrying the label of `schema`, breaks in it: the
+/// whole definition when the label is the node's type (`typed`), only the
+/// explicit constraints when the node carries it implied or auxiliary. `None`
+/// for one that breaks nothing. `names` has learned the record, whose overflow
+/// properties count under the names they were stored by.
 fn carrier_violation(
     schema: &coordinode_core::schema::definition::LabelSchema,
-    record: coordinode_core::graph::node::NodeRecord,
+    record: &coordinode_core::graph::node::NodeRecord,
     typed: bool,
-    carried: bool,
-    names: &std::collections::HashMap<u32, String>,
-    frontier: u32,
-) -> Option<String> {
-    if typed {
-        return record_violation(schema, record, names, frontier);
-    }
-    if !carried {
-        return None;
-    }
-    let value_of = |name: &str| {
-        names
-            .iter()
-            .find(|(_, n)| n.as_str() == name)
-            .and_then(|(id, _)| record.props.get(id))
-            .or_else(|| record.get_extra(name))
-            .cloned()
-    };
-    coordinode_core::schema::validation::check_node_constraints(schema, &value_of)
-        .err()
-        .map(|e| e.to_string())
-}
+    names: &FieldNames<'_>,
+) -> StorageResult<Option<String>> {
+    use coordinode_core::schema::definition::TEMPORAL_ENGINE_FIELDS;
+    use coordinode_core::schema::validation::{check_node_constraints, validate_properties};
 
-/// What `record` breaks in `schema`, its overflow properties included (they
-/// are properties of the node under the names they were stored by), or
-/// `None` when it satisfies it.
-fn record_violation(
-    schema: &coordinode_core::schema::definition::LabelSchema,
-    record: coordinode_core::graph::node::NodeRecord,
-    names: &std::collections::HashMap<u32, String>,
-    frontier: u32,
-) -> Option<String> {
-    use coordinode_core::schema::validation::validate_properties;
-
-    let first = |errors: Vec<coordinode_core::schema::validation::ValidationError>| {
-        errors
-            .into_iter()
-            .next()
-            .map_or_else(|| "invalid".to_string(), |e| e.to_string())
-    };
-    let mut props = record.props;
     // The engine stamps every version of a temporal node with its own
     // metadata after the write was validated; the definition answers only
     // for what users wrote.
-    if schema.temporal {
-        props.retain(|id, _| {
-            !names.get(id).is_some_and(|name| {
-                coordinode_core::schema::definition::TEMPORAL_ENGINE_FIELDS.contains(&name.as_str())
-            })
-        });
-    }
-    let Some(extra) = record.extra.filter(|e| !e.is_empty()) else {
-        return validate_properties(schema, &props, names).err().map(first);
+    let stamped = |name: &str| typed && schema.temporal && TEMPORAL_ENGINE_FIELDS.contains(&name);
+    // Looked up, not searched for: a definition asks for as many names as it
+    // declares, of a record holding as many.
+    let value_of = |name: &str| {
+        let id = names.id_of(name).filter(|_| !stamped(name));
+        id.and_then(|id| record.props.get(&id))
+            .or_else(|| record.extra.as_ref()?.get(name))
     };
-    // The overflow names take ids past every bound one, so they can neither
-    // collide with a stored property nor resolve to another name.
-    let mut names = names.clone();
-    for (offset, (name, value)) in extra.into_iter().enumerate() {
-        let Some(id) = u32::try_from(offset)
-            .ok()
-            .and_then(|o| frontier.checked_add(o))
-        else {
-            return Some(format!(
-                "more overflow properties than field ids, at '{name}'"
-            ));
-        };
-        names.insert(id, name);
-        props.insert(id, value);
+    let judged = if typed {
+        let written = record.props.iter().filter_map(|(id, value)| {
+            let name = names.of(*id).map(|name| (!stamped(name)).then_some(name));
+            Some(name.transpose()?.map(|name| (name, value)))
+        });
+        let overflow = record.extra.iter().flatten();
+        let overflow = overflow.map(|(name, value)| Ok((name.as_str(), value)));
+        validate_properties(schema, written.chain(overflow), value_of, names.budget)?
+    } else {
+        check_node_constraints(schema, value_of)
+    };
+    Ok(judged.err().map(|e| e.to_string()))
+}
+
+/// A list of neighbours, and what pays for it while it is held.
+pub(in crate::engine) type PaidPosting<'b> = (Option<MemoryCharge<'b>>, PostingList);
+
+/// The list `stored` at the adjacency `key`, with what pays for it: none of
+/// either when the key is absent.
+pub(in crate::engine) fn posting<'b>(
+    key: &[u8],
+    stored: Option<&[u8]>,
+    budget: Option<&'b QueryBudget>,
+) -> StorageResult<PaidPosting<'b>> {
+    match stored {
+        Some(bytes) => edge_type::posting(key, bytes, budget),
+        None => Ok((None, PostingList::new())),
     }
-    validate_properties(schema, &props, &names).err().map(first)
 }
 
-/// Decode an adjacency posting, refusing bytes that do not decode.
-///
-/// A claim decided on a posting it could not read would be decided on an
-/// empty set, which can pass an absence or an unchanged-set check that the
-/// real data fails. Corruption is an error here, never an answer.
-fn decode_posting(bytes: &[u8]) -> StorageResult<PostingList> {
-    PostingList::from_bytes(bytes)
-        .map_err(|e| crate::error::StorageError::Serialization(format!("adjacency posting: {e}")))
-}
-
-/// The members of an adjacency posting, or none when the key is absent.
-fn posting(bytes: Option<&[u8]>) -> StorageResult<Vec<u64>> {
-    Ok(match bytes {
-        Some(b) => decode_posting(b)?.as_slice().to_vec(),
-        None => Vec::new(),
-    })
+/// The [`posting`] at the adjacency `key` as committed now, decoded where the
+/// store holds it.
+pub(in crate::engine) fn committed_posting<'b>(
+    engine: &StorageEngine,
+    key: &[u8],
+    budget: Option<&'b QueryBudget>,
+) -> StorageResult<PaidPosting<'b>> {
+    engine.with_latest_value(Partition::Adj, key, |stored| posting(key, stored, budget))?
 }
 
 /// Whether the pair's instances are the ones the erase enumerated.
@@ -2155,16 +2663,16 @@ fn pair_observation_survived(
     edge_type: &str,
     observed: Adjacency,
     read_ts: u64,
+    budget: Option<&QueryBudget>,
 ) -> StorageResult<Verdict> {
     let key = encode_adj_key_forward(edge_type, source);
-
-    let at_view = posting(
-        engine
-            .snapshot_get(&read_ts, Partition::Adj, &key)?
-            .as_deref(),
-    )?
-    .contains(&target.as_raw());
-    let now = posting(engine.get(Partition::Adj, &key)?.as_deref())?.contains(&target.as_raw());
+    // One list at a time: each is given back before the other is decoded.
+    let holds = |stored: Option<&[u8]>| -> StorageResult<bool> {
+        let (_paid, list) = posting(&key, stored, budget)?;
+        Ok(list.contains(target.as_raw()))
+    };
+    let at_view = engine.with_snapshot_value(&read_ts, Partition::Adj, &key, holds)??;
+    let now = engine.with_latest_value(Partition::Adj, &key, holds)??;
 
     // The view has to agree with what the attempt says it saw; a claim whose
     // own observation was already stale when it was made is no evidence.
@@ -2230,7 +2738,7 @@ fn endpoint_alive(
 
     // The row moved under the attempt, so what it is now has to be looked at.
     // An update is not a destruction; only an absence is.
-    if engine.get(Partition::Node, &key)?.is_some() {
+    if engine.with_latest_value(Partition::Node, &key, |stored| stored.is_some())? {
         return Ok(Verdict::Holds);
     }
 
@@ -2238,18 +2746,21 @@ fn endpoint_alive(
     // per-version key, so the plain row is absent for a node that very much
     // exists.
     let prefix = coordinode_core::graph::node::temporal_node_id_prefix(shard, node);
-    if staged_points.iter().any(|((part, k), value)| {
-        *part == Partition::NodeHistory && k.starts_with(&prefix) && value.is_some()
-    }) {
+    // The versions the attempt writes of this node, and no other write of it.
+    let own = staged_points
+        .range((Partition::NodeHistory, prefix.clone())..)
+        .take_while(|((part, k), _)| *part == Partition::NodeHistory && k.starts_with(&prefix));
+    if own.map(|(_, value)| value).any(Option::is_some) {
         return Ok(Verdict::Holds);
     }
-    for guard in engine.prefix_scan(Partition::NodeHistory, &prefix)? {
-        if guard.into_inner().is_ok() {
-            return Ok(Verdict::Holds);
-        }
-    }
-
-    Ok(Verdict::Broken)
+    // Any version will do. One that cannot be read is evidence of neither
+    // answer.
+    let mut stored = engine.prefix_scan(Partition::NodeHistory, &prefix)?;
+    let first = stored.next().map(|guard| guard.into_inner());
+    Ok(match first.transpose()? {
+        Some(_) => Verdict::Holds,
+        None => Verdict::Broken,
+    })
 }
 
 /// Whether a node being destroyed gained no edge the attempt did not see.
@@ -2269,25 +2780,33 @@ fn endpoint_unreferenced(
     staged: StagedAdj<'_>,
     staged_points: StagedPoints<'_>,
     read_ts: u64,
+    budget: Option<&QueryBudget>,
 ) -> StorageResult<Verdict> {
+    let mut visited = budget.map(BatchedWork::new);
     for edge_type in edge_types {
         for direction in [Direction::Outgoing, Direction::Incoming] {
+            count_visited(&mut visited)?;
             let adj_key = match direction {
                 Direction::Outgoing => encode_adj_key_forward(edge_type, node),
                 Direction::Incoming => encode_adj_key_reverse(edge_type, node),
             };
-            if engine.written_since_snapshot(Partition::Adj, &adj_key, read_ts)?
-                && !crate::engine::cardinality::post_posting(
-                    engine,
-                    &adj_key,
-                    staged,
-                    staged_points,
-                )?
-                .is_empty()
-            {
+            if !engine.written_since_snapshot(Partition::Adj, &adj_key, read_ts)? {
+                continue;
+            }
+            let (_paid, left) = crate::engine::cardinality::post_posting(
+                engine,
+                &adj_key,
+                staged,
+                staged_points,
+                budget,
+            )?;
+            if !left.is_empty() {
                 return Ok(Verdict::Broken);
             }
         }
+    }
+    if let Some(visited) = visited {
+        visited.hand_over()?;
     }
     Ok(Verdict::Holds)
 }
@@ -2329,6 +2848,9 @@ fn blob_content_unheld(engine: &StorageEngine, catalog_key: &[u8]) -> StorageRes
     Ok(Verdict::Holds)
 }
 
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod names_tests;
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests;

@@ -3,29 +3,42 @@
 //! claim an end-to-end query speedup. Optional sampling repeats either arm.
 #![allow(clippy::expect_used, clippy::print_stdout)]
 
+use coordinode_core::budget::{MemoryCharge, QueryBudget};
 use coordinode_core::graph::node::{NodeId, NodeRecord, encode_node_key};
 use coordinode_core::graph::types::Value;
 use coordinode_embed::Database;
-use coordinode_modality::{LocalNodeStore, NodeStore as _};
+use coordinode_modality::{LocalNodeStore, NodeRecordKey, NodeStore as _};
 use coordinode_storage::engine::{core::StorageEngine, partition::Partition};
 use std::time::{Duration, Instant};
 
 #[inline(never)]
-fn copied(engine: &StorageEngine, snapshot: u64, id: NodeId) -> NodeRecord {
+fn copied(
+    engine: &StorageEngine,
+    snapshot: u64,
+    id: NodeId,
+    paid: &mut MemoryCharge<'_>,
+) -> NodeRecord {
     let bytes = engine
         .snapshot_get(&snapshot, Partition::Node, &encode_node_key(0, id))
         .expect("read")
         .expect("value")
         .to_vec();
-    NodeRecord::from_msgpack(&bytes).expect("decode")
+    LocalNodeStore::decode_record_charged(&bytes, paid).expect("decode")
 }
 
 #[inline(never)]
-fn borrowed(engine: &StorageEngine, snapshot: u64, id: NodeId) -> NodeRecord {
+fn borrowed(
+    engine: &StorageEngine,
+    snapshot: u64,
+    id: NodeId,
+    paid: &mut MemoryCharge<'_>,
+) -> NodeRecord {
+    // The former path made a key for each read too.
+    let mut key = NodeRecordKey::paid_by(paid).expect("room for a key");
+    key.set(0, id);
     LocalNodeStore
-        .read_record_at_snapshot(engine, Some(snapshot), 0, id)
+        .read_record_at_snapshot(engine, Some(snapshot), &key, paid)
         .expect("read")
-        .1
         .expect("record")
 }
 
@@ -54,6 +67,7 @@ fn report(label: &str, mut times: Vec<Duration>) {
 fn main() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = Database::open(dir.path()).expect("open");
+    let budget = QueryBudget::new(u64::MAX);
     let mut profile_input = None;
     for length in [32, 32768] {
         let mut record = NodeRecord::new(PROBE);
@@ -70,8 +84,9 @@ fn main() {
             )
             .expect("put");
         let (snapshot, _pin) = engine.pin_snapshot();
-        check(&copied(&engine, snapshot, id), &expected);
-        check(&borrowed(&engine, snapshot, id), &expected);
+        let mut paid = budget.empty_charge();
+        check(&copied(&engine, snapshot, id, &mut paid), &expected);
+        check(&borrowed(&engine, snapshot, id, &mut paid), &expected);
         let mut copy_times = Vec::with_capacity(1000);
         let mut borrow_times = Vec::with_capacity(1000);
         for round in 0..1000 {
@@ -81,11 +96,13 @@ fn main() {
             } else {
                 [false, true]
             } {
+                // Outlives the record it pays for, on either side.
+                let mut paid = budget.empty_charge();
                 let start = Instant::now();
                 let got = if is_copy {
-                    copied(&engine, snapshot, id)
+                    copied(&engine, snapshot, id, &mut paid)
                 } else {
-                    borrowed(&engine, snapshot, id)
+                    borrowed(&engine, snapshot, id, &mut paid)
                 };
                 let elapsed = start.elapsed();
                 check(&got, &expected);
@@ -108,10 +125,11 @@ fn main() {
         println!("PROFILE point {mode:?}");
         let until = Instant::now() + Duration::from_secs(60);
         while Instant::now() < until {
+            let mut paid = budget.empty_charge();
             let got = if is_copy {
-                copied(&engine, snapshot, id)
+                copied(&engine, snapshot, id, &mut paid)
             } else {
-                borrowed(&engine, snapshot, id)
+                borrowed(&engine, snapshot, id, &mut paid)
             };
             check(&got, &expected);
             std::hint::black_box(got);

@@ -819,7 +819,6 @@ dependencies = [
 name = "coordinode-core"
 version = "0.21.1"
 dependencies = [
- "atomic-waker",
  "bytes",
  "crc32c",
  "criterion",
@@ -1010,7 +1009,8 @@ dependencies = [
  "parking_lot 0.13.0",
  "rand 0.10.5",
  "rayon",
- "regex",
+ "regex-automata",
+ "regex-syntax",
  "rmp-serde",
  "rmpv",
  "rustc-hash",
@@ -1023,6 +1023,7 @@ dependencies = [
  "thiserror 2.0.27",
  "time",
  "tracing",
+ "tracking-allocator",
  "unicode-normalization",
  "xxhash-rust",
 ]
@@ -1128,6 +1129,7 @@ dependencies = [
  "sha2 0.11.3",
  "structured-zstd",
  "tantivy",
+ "tantivy-fst",
  "tempfile",
  "thiserror 2.0.27",
  "tracing",
@@ -1364,7 +1366,6 @@ dependencies = [
  "anstyle-wincon",
  "arc-swap",
  "async-trait",
- "atomic-waker",
  "autocfg",
  "base64 0.23.1",
  "bigdecimal",

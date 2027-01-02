@@ -4,6 +4,14 @@
 // fixtures that plant raw state. See clippy.toml for the disallowed type.
 #![deny(clippy::disallowed_types)]
 
+/// Unit tests only: the system allocator, its allocations attributed to
+/// groups so a test counts what a piece of work held at once
+/// (`coordinode_test_fixtures::alloc_peak`).
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: tracking_allocator::Allocator<std::alloc::System> =
+    tracking_allocator::Allocator::system();
+
 pub mod advisor;
 pub use coordinode_cypher::cypher;
 pub mod executor;

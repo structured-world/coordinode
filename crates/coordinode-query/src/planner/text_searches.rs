@@ -259,6 +259,7 @@ impl<'p> Place<'p> {
                 list,
                 filter,
                 map,
+                ..
             } => {
                 self.bind(list)?;
                 let inside = [filter, map].into_iter().flatten().map(|expr| &mut **expr);
@@ -279,6 +280,7 @@ impl<'p> Place<'p> {
                 var,
                 list,
                 step,
+                ..
             } => {
                 self.bind(init)?;
                 self.bind(list)?;
@@ -487,7 +489,8 @@ fn carry_score(columns: &mut Vec<ProjectItem>, name: &str, alias: &str) {
         columns.push(ProjectItem {
             expr: Expr::Variable(name.to_owned()),
             alias: Some(alias.to_owned()),
-            group_key: None,
+            kinds: None,
+            slot: None,
         });
     }
 }
@@ -505,8 +508,9 @@ fn source_field<'a>(
             .iter()
             .any(|column| column.alias.as_ref() == Some(owner))
     {
-        return super::builder::before_projection(field, columns)
-            .map(Cow::Owned)
+        let mut field = Cow::Borrowed(field);
+        return super::builder::say_before_projection(&mut field, columns, None)
+            .map(|()| field)
             .ok_or(PlanError::UnpairedTextScore);
     }
     Ok(Cow::Borrowed(field))

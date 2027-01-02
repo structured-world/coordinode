@@ -4,11 +4,13 @@
 //! What the declaration requires of the types implying the label is decided
 //! by the commit, where no such type can still be on its way.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use coordinode_core::budget::{BudgetStop, MemoryCharge};
+use coordinode_core::budget::{BudgetStop, MemoryCharge, push_charged};
 use coordinode_core::schema::definition::{LabelKind, LabelSchema};
-use coordinode_core::schema::labels::check_label_declaration;
+use coordinode_core::schema::label_id::LabelId;
+use coordinode_core::schema::labels::{Stands, check_label_declaration, labels_moved};
 use coordinode_modality::index::WriteBudget;
 use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
 use coordinode_storage::engine::core::StorageEngine;
@@ -34,28 +36,28 @@ use super::runner::ExecutionError;
 ///
 /// `CatalogRefused` for a declaration the rules refuse, `SchemaViolation`
 /// naming a stored node it would leave invalid, or a catalog read failure.
-pub fn admit_label_kind(
+pub fn admit_label_kind<'s>(
     engine: &StorageEngine,
     txn: &mut Transaction<'_>,
     schema: &LabelSchema,
     created: bool,
-    staged: &dyn Fn(&str) -> Option<LabelSchema>,
+    staged: &dyn for<'n> Fn(&'n str) -> Option<Cow<'s, LabelSchema>>,
 ) -> Result<(), ExecutionError> {
     let store = LocalSchemaStore::new(engine);
-    // The declared labels as this publication leaves them: `schema` itself,
-    // the other staged ones, then the catalog read in `txn`.
-    let lookup = |txn: &mut Transaction<'_>, label: &str| -> Result<_, ExecutionError> {
-        if label == schema.name {
-            return Ok(Some(schema.clone()));
-        }
+    // The other labels as this publication leaves them: the staged ones, then
+    // the catalog read in `txn`. One is looked at at a time: what paid for it
+    // pays for the next.
+    let budget = WriteBudget::of(txn);
+    let mut paid = budget.get().empty_charge();
+    check_label_declaration(schema, budget.get(), |label| -> Result<_, ExecutionError> {
         if let Some(staged) = staged(label) {
             return Ok(Some(staged));
         }
-        Ok(store.load_label_txn(txn, label)?)
-    };
-
-    check_label_declaration(schema, |label| lookup(txn, label))?
-        .map_err(|e| ExecutionError::CatalogRefused(e.to_string()))?;
+        paid.shrink(paid.bytes());
+        let stored = store.load_label_txn(txn, label, Some(&mut paid))?;
+        Ok(stored.map(Cow::Owned))
+    })?
+    .map_err(|e| ExecutionError::CatalogRefused(e.to_string()))?;
 
     // A label without an identity yet types no stored node.
     if created
@@ -67,6 +69,7 @@ pub fn admit_label_kind(
             engine,
             &[id],
             &staged_writes,
+            Some(budget.get()),
         )? {
             let why = match schema.kind() {
                 LabelKind::Auxiliary => "an auxiliary label cannot be a node's type".to_string(),
@@ -158,7 +161,8 @@ pub fn admit_first_implication<'s>(
                 Some(own) => queue_names(own.implies, &mut pending, paid)?,
                 None => {
                     if !read.contains_key(&name) {
-                        let schema = store.load_label_txn(txn, &name)?;
+                        let mut passing = budget.empty_charge();
+                        let schema = store.load_label_txn(txn, &name, Some(&mut passing))?;
                         let implies = schema.as_ref().map_or(&[][..], |s| s.implies());
                         kept.grow(
                             PER_NAME
@@ -185,7 +189,7 @@ pub fn admit_first_implication<'s>(
     for child in implying.into_iter().filter(|child| *child != id) {
         // What one type carries goes before the next is looked at.
         let mut passing = budget.empty_charge();
-        let Some(name) = store.label_name_txn(txn, child)? else {
+        let Some(name) = store.label_name_txn(txn, child, Some(&mut passing))? else {
             return Err(ExecutionError::Serialization(format!(
                 "label {child} implies :{} and has no identity record",
                 schema.name
@@ -204,6 +208,7 @@ pub fn admit_first_implication<'s>(
         engine,
         &gaining,
         &staged_writes,
+        Some(budget),
     )? {
         None => Ok(()),
         Some(node) => Err(ExecutionError::SchemaViolation(format!(
@@ -232,4 +237,71 @@ fn queue_names(
         pending.push(name.clone());
     }
     Ok(())
+}
+
+/// What a label implies before and after a change of definitions.
+pub struct ImpliesAround<'s> {
+    /// What it implies until the change is in force.
+    pub before: &'s [String],
+    /// What it implies once it is.
+    pub after: &'s [String],
+}
+
+/// The labels whose carriers a change of what the types `changed` imply
+/// moves, with their names, in identity order: those one of them carries
+/// through its implications on only one side of the change. `staged` answers
+/// for the labels the change declares, those of `changed` among them; any
+/// other is read in `txn`, so a change of it committed meanwhile refuses the
+/// commit.
+///
+/// The search is paid for by the budget of `paid`, which pays for the answer
+/// too.
+///
+/// # Errors
+///
+/// `CatalogRefused` for a label moved that has no identity, a catalog read
+/// failure, or what the budget refused.
+pub fn moved_by_implications<'s>(
+    store: &LocalSchemaStore<'_>,
+    txn: &mut Transaction<'_>,
+    changed: impl IntoIterator<Item = &'s str>,
+    staged: &dyn for<'n> Fn(&'n str) -> Option<ImpliesAround<'s>>,
+    paid: &mut MemoryCharge<'_>,
+) -> Result<Vec<(LabelId, String)>, ExecutionError> {
+    let budget = paid.budget();
+    let mut read = budget.empty_charge();
+    let moved = labels_moved(
+        changed,
+        budget,
+        |label, implies| -> Result<(), ExecutionError> {
+            if let Some(ImpliesAround { before, after }) = staged(label) {
+                for implied in before {
+                    implies(implied, Stands::Before)?;
+                }
+                for implied in after {
+                    implies(implied, Stands::After)?;
+                }
+                return Ok(());
+            }
+            // Let go before the next is read: what paid for it pays for that.
+            read.shrink(read.bytes());
+            if let Some(schema) = store.load_label_txn(txn, label, Some(&mut read))? {
+                for implied in schema.implies() {
+                    implies(implied, Stands::Throughout)?;
+                }
+            }
+            Ok(())
+        },
+    )?;
+    let mut named = Vec::new();
+    for name in moved.names() {
+        budget.work(1)?;
+        let id = store.label_id_txn(txn, name)?.ok_or_else(|| {
+            ExecutionError::CatalogRefused(format!(":{name} is implied but has no identity"))
+        })?;
+        paid.grow(name.len() as u64)?;
+        push_charged(&mut named, (id, name.to_string()), paid)?;
+    }
+    named.sort_unstable_by_key(|(id, _)| *id);
+    Ok(named)
 }

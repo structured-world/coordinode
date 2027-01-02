@@ -17,8 +17,8 @@ use crate::cypher::ast::{
     BinaryOperator, Clause, Expr as CExpr, ListPredicateKind, MapProjectionItem, MatchClause,
     Pattern, Query, ReturnClause, ReturnItem, StringOp, UnaryOperator,
 };
-use crate::plan::expr::{BinOp, Expr as PExpr, MapProjItem, Quantifier, StrOp, UnOp};
-use crate::planner::builder::{PlanError, build_logical_plan};
+use crate::plan::expr::{BinOp, Elements, Expr as PExpr, MapProjItem, Quantifier, StrOp, UnOp};
+use crate::planner::builder::{PlanError, build_subquery_plan};
 use crate::planner::logical::LogicalPlan;
 
 /// Lower a Cypher expression into the neutral plan IR.
@@ -111,6 +111,8 @@ pub fn lower_expr(e: &CExpr) -> Result<PExpr, PlanError> {
             list: lower_boxed(list)?,
             filter: lower_opt(pred)?,
             map: lower_opt(map)?,
+            // Told once the whole plan is built, here and below.
+            elements: Elements::default(),
         },
         CExpr::ListPredicate {
             kind,
@@ -122,6 +124,7 @@ pub fn lower_expr(e: &CExpr) -> Result<PExpr, PlanError> {
             var: var.clone(),
             list: lower_boxed(list)?,
             predicate: lower_boxed(pred)?,
+            elements: Elements::default(),
         },
         CExpr::Reduce {
             acc,
@@ -135,6 +138,8 @@ pub fn lower_expr(e: &CExpr) -> Result<PExpr, PlanError> {
             var: var.clone(),
             list: lower_boxed(list)?,
             step: lower_boxed(expr)?,
+            elements: Elements::default(),
+            accumulated: None,
         },
         CExpr::Star => PExpr::Star,
 
@@ -276,7 +281,7 @@ fn plan_match_clause(mc: MatchClause) -> Result<LogicalPlan, PlanError> {
         hints: Vec::new(),
         unions: Vec::new(),
     };
-    build_logical_plan(&query)
+    build_subquery_plan(&query)
 }
 
 #[cfg(test)]

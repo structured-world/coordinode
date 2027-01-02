@@ -17,7 +17,7 @@ use coordinode_core::txn::sought::{
 };
 
 use super::paths::{Route, Step};
-use super::{NodeRows, Search, make_room};
+use super::{NodeRows, Search, make_room, paid};
 use crate::engine::partition::Partition;
 use crate::error::{StorageError, StorageResult};
 
@@ -32,7 +32,14 @@ enum Part {
 /// The states a part is kept in that match the pattern: one, or the versions
 /// of a temporal one.
 enum States<'s, 'e> {
-    Node(NodeId, NodeRows<'e>, Vec<usize>),
+    Node {
+        id: NodeId,
+        rows: NodeRows<'e>,
+        /// Those of `rows` that match.
+        matching: Vec<usize>,
+        /// Pays for `matching`.
+        _paid: Option<MemoryCharge<'e>>,
+    },
     Crossed(&'s Step, Records<'e>),
 }
 
@@ -76,7 +83,7 @@ struct Judged<'s, 'e> {
 impl States<'_, '_> {
     fn len(&self) -> usize {
         match self {
-            Self::Node(.., matching) => matching.len(),
+            Self::Node { matching, .. } => matching.len(),
             Self::Crossed(_, records) => records.list.len(),
         }
     }
@@ -93,11 +100,19 @@ impl<'e> Search<'e> {
         if path.conditions.is_empty() {
             return Ok(true);
         }
+        // Pays for every list made here, each before it grows.
+        let mut listed = self.budget.map(QueryBudget::empty_charge);
         let mut parts = Vec::new();
         let mut checks = Vec::new();
         for condition in &path.conditions {
-            checks_of(condition, path, route, &mut parts, &mut checks);
+            checks_of(condition, path, route, &mut parts, &mut checks, &mut listed)?;
         }
+        // The states, and the number of the one chosen of each.
+        let _states = paid(
+            self.budget,
+            parts.len() * (size_of::<States<'_, '_>>() + size_of::<usize>()),
+        )?;
+        let mut chosen = Vec::with_capacity(parts.len());
         let mut states = Vec::with_capacity(parts.len());
         for part in parts {
             states.push(match part {
@@ -112,7 +127,7 @@ impl<'e> Search<'e> {
                 }
             });
         }
-        self.some_choice(&Judged { checks, states }, &mut Vec::new())
+        self.some_choice(&Judged { checks, states }, &mut chosen)
     }
 
     /// The versions of the node at `place` that match the pattern wherever
@@ -124,6 +139,7 @@ impl<'e> Search<'e> {
         node: NodeId,
     ) -> StorageResult<States<'s, 'e>> {
         let rows = self.rows_of(path.shard_id, node)?;
+        let paid = paid(self.budget, rows.records.len() * size_of::<usize>())?;
         let mut matching = Vec::with_capacity(rows.records.len());
         for (at, record) in rows.records.iter().enumerate() {
             let mut matches = true;
@@ -134,10 +150,16 @@ impl<'e> Search<'e> {
             }
             if matches {
                 self.learn_labels(record)?;
+                self.learn_fields(record.props.keys().copied())?;
                 matching.push(at);
             }
         }
-        Ok(States::Node(node, rows, matching))
+        Ok(States::Node {
+            id: node,
+            rows,
+            matching,
+            _paid: paid,
+        })
     }
 
     /// The records kept of the relationship `step` that `wanted` asks for: of
@@ -200,6 +222,7 @@ impl<'e> Search<'e> {
         if !self.record_holds(wanted, step.relationship(), key, &stored)? {
             return Ok(None);
         }
+        self.learn_fields(stored.iter().map(|(id, _)| *id))?;
         if let Some(paid) = &mut paid {
             // The key spells the value it tells the record by in no fewer
             // bytes.
@@ -257,12 +280,16 @@ impl<'e> Search<'e> {
         chosen: &[usize],
     ) -> StorageResult<bool> {
         let parts = check.parts.iter();
+        let _elements = paid(
+            self.budget,
+            parts.len() * size_of::<Option<SoughtElement<'_>>>(),
+        )?;
         let elements: Vec<_> = parts
             .map(|part| part.map(|part| self.element(&states[part], chosen[part])))
             .collect();
         let candidate = SoughtCandidate {
             elements: &elements,
-            fields: self.dictionary()?,
+            fields: &self.field_names,
             labels: &self.labels,
             budget: self.budget,
         };
@@ -275,7 +302,9 @@ impl<'e> Search<'e> {
     /// The part in its state `chosen`.
     fn element<'r>(&'r self, states: &'r States<'_, 'e>, chosen: usize) -> SoughtElement<'r> {
         match states {
-            States::Node(id, rows, matching) => {
+            States::Node {
+                id, rows, matching, ..
+            } => {
                 let record = &rows.records[matching[chosen]];
                 SoughtElement::Node {
                     id: *id,
@@ -302,13 +331,15 @@ impl<'e> Search<'e> {
 /// Add to `checks` what `condition` asks of `route`, and to `parts` what
 /// that goes by. One on the relationships of a hop is asked of each crossed
 /// in it; one that reads them goes by the last, as a walk binds its variable.
+/// `paid` pays for what is added.
 fn checks_of<'c>(
     condition: &'c SoughtCondition,
     path: &SoughtPath,
     route: &Route,
     parts: &mut Vec<Part>,
     checks: &mut Vec<Check<'c>>,
-) {
+    paid: &mut Option<MemoryCharge<'_>>,
+) -> StorageResult<()> {
     let crossed_by = |hop: usize| {
         let crossed = route.crossed.iter().enumerate();
         crossed.filter_map(move |(at, (of, _))| (*of == hop).then_some(at))
@@ -317,29 +348,41 @@ fn checks_of<'c>(
         SoughtPart::Node(place) => Some(Part::Node(path.first_named(place))),
         SoughtPart::Relationship(hop) => crossed_by(hop).next_back().map(Part::Crossed),
     };
-    let on: Vec<Part> = match condition.on {
-        SoughtPart::Node(_) => found(condition.on).into_iter().collect(),
-        SoughtPart::Relationship(hop) => crossed_by(hop).map(Part::Crossed).collect(),
+    let (node, hop) = match condition.on {
+        SoughtPart::Node(_) => (found(condition.on), None),
+        SoughtPart::Relationship(hop) => (None, Some(hop)),
     };
-    for on in on {
+    let crossed = hop.into_iter().flat_map(crossed_by).map(Part::Crossed);
+    for on in node.into_iter().chain(crossed) {
+        let count = 1 + condition.reads.len();
+        if let Some(paid) = paid {
+            paid.grow((count * size_of::<Option<usize>>()) as u64)?;
+        }
+        let mut numbered = Vec::with_capacity(count);
         let reads = condition.reads.iter().map(|&read| found(read));
-        let numbered: Vec<Option<usize>> = core::iter::once(Some(on))
-            .chain(reads)
-            .map(|part| {
-                let part = part?;
-                let known = parts.iter().position(|known| *known == part);
-                Some(known.unwrap_or_else(|| {
+        for part in core::iter::once(Some(on)).chain(reads) {
+            let Some(part) = part else {
+                numbered.push(None);
+                continue;
+            };
+            let at = match parts.iter().position(|known| *known == part) {
+                Some(at) => at,
+                None => {
+                    make_room(parts, paid)?;
                     parts.push(part);
                     parts.len() - 1
-                }))
-            })
-            .collect();
+                }
+            };
+            numbered.push(Some(at));
+        }
+        make_room(checks, paid)?;
         checks.push(Check {
             condition,
             last: numbered.iter().flatten().copied().max().unwrap_or(0),
             parts: numbered,
         });
     }
+    Ok(())
 }
 
 /// The properties encoded in a relationship's record, with `paid` growing by

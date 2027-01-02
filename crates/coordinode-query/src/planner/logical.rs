@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use super::record_revisions::AskedRevisions;
 use crate::plan::expr::BinOp;
+use crate::plan::origin::NodeNames;
 use crate::plan::{Direction, LengthBound};
+use coordinode_core::budget::{BudgetStop, MemoryCharge};
 use coordinode_core::graph::stats::StorageStats;
 use coordinode_core::graph::types::{Value, VectorConsistencyMode};
 
@@ -37,14 +39,24 @@ impl LogicalPlan {
     ///
     /// This is the primary mechanism for parameterized query execution:
     /// bind `$param` references to concrete values before the executor runs.
-    pub fn substitute_params(&mut self, params: &HashMap<String, Value>) {
+    /// `paid` pays for the copies, and pays for them until the plan is
+    /// dropped.
+    ///
+    /// # Errors
+    ///
+    /// What stopped the budget; the plan is then bound in part.
+    pub fn substitute_params(
+        &mut self,
+        params: &HashMap<String, Value>,
+        paid: &mut MemoryCharge<'_>,
+    ) -> Result<(), BudgetStop> {
         if params.is_empty() {
-            return;
+            return Ok(());
         }
         if let Some(ref mut ts) = self.snapshot_ts {
-            ts.substitute_params(params);
+            ts.substitute_params(params, paid)?;
         }
-        self.root.substitute_params(params);
+        self.root.substitute_params(params, paid)
     }
 
     /// The label sets of the plan's node scans that name at least one label,
@@ -294,9 +306,14 @@ pub enum LogicalOp {
     Aggregate {
         input: Box<LogicalOp>,
         /// Non-aggregate expressions form the GROUP BY key.
-        group_by: Vec<crate::plan::expr::Expr>,
+        group_by: Vec<GroupKey>,
         /// Aggregate computations.
         aggregates: Vec<AggregateItem>,
+        /// Where each key, and then each aggregate's argument, takes what it
+        /// holds from, for one whose nodes and relationships the plan alone
+        /// does not tell a later stage, or a comparison of the values here.
+        /// Empty when there is none.
+        kinds: Vec<Option<crate::plan::origin::Told>>,
     },
 
     /// Sort by expressions.
@@ -354,12 +371,16 @@ pub enum LogicalOp {
         items: Vec<crate::plan::SetItem>,
         /// How to handle schema violations: fail the query or skip the node.
         violation_mode: crate::plan::ViolationMode,
+        /// The names it finds nodes by, told when the plan is built.
+        nodes: NodeNames,
     },
 
     /// Remove properties/labels.
     RemoveOp {
         input: Box<LogicalOp>,
         items: Vec<crate::plan::RemoveItem>,
+        /// As of [`Self::Update`].
+        nodes: NodeNames,
     },
 
     /// Delete nodes/edges.
@@ -367,6 +388,8 @@ pub enum LogicalOp {
         input: Box<LogicalOp>,
         variables: Vec<String>,
         detach: bool,
+        /// As of [`Self::Update`].
+        nodes: NodeNames,
     },
 
     /// `ATTACH DOCUMENT`: demote a graph node to a nested DOCUMENT property on
@@ -415,6 +438,8 @@ pub enum LogicalOp {
         edge_variable: Option<String>,
         /// Optional `TRANSFER EDGES` specification.
         transfer: Option<crate::plan::TransferEdgesSpec>,
+        /// As of [`Self::Update`].
+        nodes: NodeNames,
     },
 
     /// `MERGE NODES (a, b) INTO <target>` — native node-merge operation.
@@ -432,6 +457,8 @@ pub enum LogicalOp {
         transfer_edges: Option<crate::plan::TransferEdgesEndpoints>,
         duplicate: crate::plan::MergeNodesDuplicateStrategy,
         transfer_edge_properties: bool,
+        /// As of [`Self::Update`].
+        nodes: NodeNames,
     },
 
     /// CLONE NODE: deep-copy a bound node into a fresh node, optionally cloning
@@ -449,6 +476,8 @@ pub enum LogicalOp {
         /// body active at this valid-time instant instead of the current one.
         /// The clone's `valid_from` is still NOW. `None` clones the current.
         as_of: Option<crate::plan::expr::Expr>,
+        /// As of [`Self::Update`], for its SET too.
+        nodes: NodeNames,
     },
 
     /// REDIRECT EDGES: re-point a bound node's edges onto another bound node.
@@ -460,6 +489,8 @@ pub enum LogicalOp {
         target: String,
         edge_types: Option<Vec<String>>,
         direction: crate::plan::RedirectDirection,
+        /// As of [`Self::Update`].
+        nodes: NodeNames,
     },
 
     /// RETYPE NODE: give the node bound to `variable` the type `label`,
@@ -471,6 +502,8 @@ pub enum LogicalOp {
         label: String,
         set_items: Vec<crate::plan::SetItem>,
         remove_items: Vec<crate::plan::RemoveItem>,
+        /// As of [`Self::Update`].
+        nodes: NodeNames,
     },
 
     /// MERGE / MERGE ALL: match-or-create with optional ON MATCH SET / ON CREATE SET.
@@ -487,6 +520,8 @@ pub enum LogicalOp {
         on_create: Vec<crate::plan::SetItem>,
         /// `true` for MERGE ALL (Cartesian product), `false` for MERGE (unique match).
         multi: bool,
+        /// As of [`Self::Update`], for its SETs.
+        nodes: NodeNames,
     },
 
     /// UPSERT MATCH: atomic upsert with ON MATCH SET / ON CREATE CREATE.
@@ -498,6 +533,8 @@ pub enum LogicalOp {
         /// What to create when no match is found: the operators a CREATE of
         /// the same patterns has, or `Empty` when there is nothing to.
         on_create: Box<LogicalOp>,
+        /// As of [`Self::Update`], for its SET.
+        nodes: NodeNames,
     },
 
     /// ALTER LABEL: change schema mode for a label.
@@ -739,6 +776,11 @@ pub enum LogicalOp {
         expr: crate::plan::expr::Expr,
         /// Variable name for each element.
         variable: String,
+        /// What `variable` is.
+        elements: crate::plan::expr::Elements,
+        /// The variables of its input nothing above it reads: a row goes on
+        /// without their columns.
+        unread_above: Vec<String>,
         /// The nodes `input` has to bring the record revisions of, as
         /// [`LogicalOp::Project`] says of its own: not the one `variable`
         /// hides from here on.
@@ -1095,6 +1137,8 @@ pub enum LogicalOp {
         input: Box<LogicalOp>,
         variable: String,
         list: crate::plan::expr::Expr,
+        /// What `variable` is.
+        elements: crate::plan::expr::Elements,
         body: Box<LogicalOp>,
     },
 
@@ -1135,6 +1179,20 @@ impl LogicalOp {
                 | Self::SetNamespaceStorage { .. }
                 | Self::ShowNamespaces
                 | Self::Access(_)
+        )
+    }
+
+    /// Whether the statement changes the catalog by names alone and can wait
+    /// for the change to be carried out: it takes no parameter and has no
+    /// access path to choose, so it runs as it was lowered.
+    #[must_use]
+    pub fn runs_as_lowered(&self) -> bool {
+        matches!(
+            self,
+            Self::AlterNodeTypeImplies { .. }
+                | Self::CreateIndex { .. }
+                | Self::CreateConstraint { .. }
+                | Self::Reindex { .. }
         )
     }
 
@@ -1335,9 +1393,24 @@ impl LogicalOp {
         self
     }
 
-    /// Replace all `Expr::Parameter` nodes in this operator tree with literal values.
-    pub fn substitute_params(&mut self, params: &HashMap<String, Value>) {
-        self.for_each_expr_mut(&mut |expr| expr.substitute_params(params));
+    /// Replace all `Expr::Parameter` nodes in this operator tree with literal
+    /// values, `paid` paying for each copy.
+    ///
+    /// # Errors
+    ///
+    /// What stopped the budget; the tree is then bound in part.
+    pub fn substitute_params(
+        &mut self,
+        params: &HashMap<String, Value>,
+        paid: &mut MemoryCharge<'_>,
+    ) -> Result<(), BudgetStop> {
+        let mut bound = Ok(());
+        self.for_each_expr_mut(&mut |expr| {
+            if bound.is_ok() {
+                bound = expr.substitute_params(params, paid);
+            }
+        });
+        bound
     }
 
     /// Replace the root of every subquery plan the operator tree's
@@ -1358,18 +1431,45 @@ impl LogicalOp {
     /// own, its inputs', the MERGE and UPSERT patterns' and SET items'), at
     /// its top: the expression's children are `f`'s to reach.
     pub fn for_each_expr_mut(&mut self, f: &mut impl FnMut(&mut crate::plan::expr::Expr)) {
-        self.for_each_child_mut(&mut |child| match child {
-            OpChild::Op(op) => op.for_each_expr_mut(f),
-            OpChild::Expr(expr) => f(expr),
+        self.for_each_input_mut(&mut |input| input.for_each_expr_mut(f));
+        self.for_each_own_expr_mut(f);
+    }
+
+    /// Call `f` on each operator directly below this one, in the order they
+    /// run. Subquery plans in expressions are not among them, nor what an
+    /// UPSERT creates with.
+    pub(crate) fn for_each_input_mut(&mut self, f: &mut impl FnMut(&mut LogicalOp)) {
+        if let LogicalOp::Upsert { pattern, .. } = self {
+            return f(pattern);
+        }
+        self.for_each_child_mut(&mut |child| {
+            if let OpChild::Op(input) = child {
+                f(input);
+            }
         });
     }
 
-    /// Call `f` on each direct child of this operator: the operators it runs,
-    /// the MERGE and UPSERT patterns among them, and its own expressions.
+    /// Call `f` on the expressions of this operator alone, each at its top;
+    /// those an UPSERT creates with are its own.
+    pub(crate) fn for_each_own_expr_mut(
+        &mut self,
+        f: &mut impl FnMut(&mut crate::plan::expr::Expr),
+    ) {
+        let creates = matches!(self, LogicalOp::Upsert { .. });
+        self.for_each_child_mut(&mut |child| match child {
+            OpChild::Expr(expr) => f(expr),
+            OpChild::Op(_) => {}
+        });
+        if creates && let LogicalOp::Upsert { on_create, .. } = self {
+            on_create.for_each_expr_mut(f);
+        }
+    }
+
+    /// Call `f` on each direct child of this operator, in the order they run:
+    /// an operator before the expressions that read its rows, what an UPSERT
+    /// creates with among the operators.
     pub(crate) fn for_each_child_mut<'a>(&'a mut self, f: &mut impl FnMut(OpChild<'a>)) {
         match self {
-            // Opaque extension payload carries no expressions.
-            LogicalOp::Extension { .. } => {}
             LogicalOp::NodeScan {
                 property_filters, ..
             } => for_each_property_expr(property_filters, f),
@@ -1384,7 +1484,10 @@ impl LogicalOp {
                 for_each_property_expr(edge_filters, f);
             }
             LogicalOp::IndexScan { value_expr, .. } => f(OpChild::Expr(value_expr)),
-            LogicalOp::NodeCountFromCounter { fallback, .. } => f(OpChild::Op(fallback)),
+            LogicalOp::HnswScan { query_vector, .. } => f(OpChild::Expr(query_vector)),
+            LogicalOp::TextIndexScan {
+                query, language, ..
+            } => for_each_text_argument(query, language, f),
             LogicalOp::Filter { input, predicate } => {
                 f(OpChild::Op(input));
                 f(OpChild::Expr(predicate));
@@ -1399,10 +1502,11 @@ impl LogicalOp {
                 input,
                 group_by,
                 aggregates,
+                ..
             } => {
                 f(OpChild::Op(input));
                 for key in group_by {
-                    f(OpChild::Expr(key));
+                    f(OpChild::Expr(&mut key.expr));
                 }
                 for agg in aggregates {
                     f(OpChild::Expr(&mut agg.arg));
@@ -1445,8 +1549,8 @@ impl LogicalOp {
             LogicalOp::CreateNode {
                 input, properties, ..
             } => {
-                if let Some(inp) = input {
-                    f(OpChild::Op(inp));
+                if let Some(input) = input {
+                    f(OpChild::Op(input));
                 }
                 for_each_property_expr(properties, f);
             }
@@ -1456,15 +1560,19 @@ impl LogicalOp {
                 f(OpChild::Op(input));
                 for_each_property_expr(properties, f);
             }
-            LogicalOp::Update {
+            LogicalOp::Update { input, items, .. }
+            | LogicalOp::RetypeNode {
                 input,
-                items,
-                violation_mode: _,
+                set_items: items,
+                ..
             } => {
                 f(OpChild::Op(input));
                 for_each_set_expr(items, f);
             }
-            LogicalOp::RemoveOp { input, .. }
+            LogicalOp::NodeCountFromCounter {
+                fallback: input, ..
+            }
+            | LogicalOp::RemoveOp { input, .. }
             | LogicalOp::Delete { input, .. }
             | LogicalOp::ShortestPath { input, .. }
             | LogicalOp::RedirectEdges { input, .. } => f(OpChild::Op(input)),
@@ -1511,6 +1619,7 @@ impl LogicalOp {
                 pattern,
                 on_match,
                 on_create,
+                ..
             } => {
                 f(OpChild::Op(pattern));
                 for_each_set_expr(on_match, f);
@@ -1544,36 +1653,24 @@ impl LogicalOp {
             }
             LogicalOp::VectorTopK {
                 input,
-                vector_expr,
-                query_vector,
+                vector_expr: a,
+                query_vector: b,
                 ..
-            } => {
-                f(OpChild::Op(input));
-                f(OpChild::Expr(vector_expr));
-                f(OpChild::Expr(query_vector));
             }
-            LogicalOp::HnswScan { query_vector, .. } => f(OpChild::Expr(query_vector)),
-            LogicalOp::TextIndexScan {
-                query, language, ..
-            } => for_each_text_argument(query, language, f),
-            LogicalOp::MaxSimTopK {
+            | LogicalOp::MaxSimTopK {
                 input,
-                doc_expr,
-                query_expr,
+                doc_expr: a,
+                query_expr: b,
                 ..
-            } => {
-                f(OpChild::Op(input));
-                f(OpChild::Expr(doc_expr));
-                f(OpChild::Expr(query_expr));
             }
-            LogicalOp::EncryptedFilter {
+            | LogicalOp::EncryptedFilter {
                 input,
-                field_expr,
-                token_expr,
+                field_expr: a,
+                token_expr: b,
             } => {
                 f(OpChild::Op(input));
-                f(OpChild::Expr(field_expr));
-                f(OpChild::Expr(token_expr));
+                f(OpChild::Expr(a));
+                f(OpChild::Expr(b));
             }
             LogicalOp::ProcedureCall {
                 input,
@@ -1631,13 +1728,9 @@ impl LogicalOp {
                     f(OpChild::Expr(e));
                 }
             }
-            LogicalOp::RetypeNode {
-                input, set_items, ..
-            } => {
-                f(OpChild::Op(input));
-                for_each_set_expr(set_items, f);
-            }
-            LogicalOp::AlterLabel { .. }
+            // An extension's payload is opaque; the rest define or show.
+            LogicalOp::Extension { .. }
+            | LogicalOp::AlterLabel { .. }
             | LogicalOp::AlterLabelHistory { .. }
             | LogicalOp::AlterNodeTypeImplies { .. }
             | LogicalOp::CreateTextIndex { .. }
@@ -1683,7 +1776,17 @@ pub(crate) enum OpChild<'a> {
     Expr(&'a mut crate::plan::expr::Expr),
 }
 
-/// A filter and its index scan bind the same search arguments.
+/// Call `f` on the expression each named property is given or compared to.
+fn for_each_property_expr<'a>(
+    properties: &'a mut [(String, crate::plan::expr::Expr)],
+    f: &mut impl FnMut(OpChild<'a>),
+) {
+    for (_, expr) in properties {
+        f(OpChild::Expr(expr));
+    }
+}
+
+/// Call `f` on what a text search looks for and the language it is in.
 fn for_each_text_argument<'a>(
     query: &'a mut crate::plan::expr::Expr,
     language: &'a mut Option<crate::plan::expr::Expr>,
@@ -1692,16 +1795,6 @@ fn for_each_text_argument<'a>(
     f(OpChild::Expr(query));
     if let Some(language) = language {
         f(OpChild::Expr(language));
-    }
-}
-
-/// Call `f` on the expression each named property is given or compared to.
-fn for_each_property_expr<'a>(
-    properties: &'a mut [(String, crate::plan::expr::Expr)],
-    f: &mut impl FnMut(OpChild<'a>),
-) {
-    for (_, expr) in properties {
-        f(OpChild::Expr(expr));
     }
 }
 
@@ -1852,24 +1945,25 @@ pub fn select_edge_vector_strategy(
 pub struct ProjectItem {
     pub expr: crate::plan::expr::Expr,
     pub alias: Option<String>,
-    /// The key of the grouping below this column gives, by its place among
-    /// the keys: `expr` is computed there, from bindings the group no longer
-    /// has. `None` for a column evaluated here, which a variable and its
-    /// properties are in either case.
-    pub group_key: Option<usize>,
+    /// Where the value takes what it holds from, for a value whose nodes and
+    /// relationships a later stage could not tell from the plan alone.
+    pub kinds: Option<Box<crate::plan::origin::Told>>,
+    /// The column of the input rows that has the value already, computed by
+    /// the aggregation below as a group key; the expression is then not
+    /// evaluated again. Or the variable a `*` passes on, of which the answer
+    /// has what a row has: no column where the row does not bind it. `None`
+    /// for any other item.
+    pub slot: Option<String>,
 }
 
-/// Whether a grouping computes `key`, rather than passing on a column its
-/// rows already have: a variable or a property of one.
-pub(crate) fn is_computed_key(key: &crate::plan::expr::Expr) -> bool {
-    !matches!(key, crate::plan::expr::Expr::Star)
-        && crate::executor::members::read_of(key).is_none()
-}
-
-/// The column a grouping gives its computed key at `position` in. No name of
-/// a statement: a quoted one ends at a backtick.
-pub(crate) fn computed_key_column(position: usize) -> String {
-    format!("``key{position}")
+/// A key rows are grouped by.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupKey {
+    pub expr: crate::plan::expr::Expr,
+    /// The column its value goes to, one no other key or aggregate of the
+    /// aggregation has. `None` for a variable or a property of one, which
+    /// keeps the column it is read from.
+    pub column: Option<String>,
 }
 
 /// An aggregate computation.
@@ -1897,6 +1991,13 @@ pub struct YieldColumn {
     pub column: String,
     /// The variable it binds: the alias, else the column name.
     pub variable: String,
+    /// Whether a later expression asks for a part of what it binds.
+    pub asked: bool,
+    /// Whether a later clause changes that.
+    pub changed: bool,
+    /// Whether the rows have to tell a node it binds from a number: only the
+    /// signature, found when the call runs, says which it is.
+    pub told: bool,
 }
 
 /// Query cost estimation result.
@@ -2556,7 +2657,17 @@ impl LogicalPlan {
             ));
         }
         output.push('\n');
+        let operators = output.len();
         explain_op(&self.root, 0, &mut output);
+        // A name the plan has otherwise than the statement writes it has a
+        // backtick here. Names are respelled in the plan, never in the text: a
+        // literal may read like one.
+        if output[operators..].contains('`') {
+            let mut written = self.root.clone();
+            crate::plan::names::for_each_in_op(&mut written, &mut crate::plan::names::spell);
+            output.truncate(operators);
+            explain_op(&written, 0, &mut output);
+        }
         output
     }
 
@@ -2842,8 +2953,12 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             input,
             group_by,
             aggregates,
+            ..
         } => {
-            let gb: Vec<String> = group_by.iter().map(|e| format!("{e:?}")).collect();
+            let gb: Vec<String> = group_by
+                .iter()
+                .map(|key| format!("{:?}", key.expr))
+                .collect();
             let aggs: Vec<String> = aggregates
                 .iter()
                 .map(|a| {
@@ -2942,11 +3057,12 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             input,
             items,
             violation_mode: _,
+            nodes: _,
         } => {
             output.push_str(&format!("{prefix}Update({} items)\n", items.len()));
             explain_op(input, indent + 1, output);
         }
-        LogicalOp::RemoveOp { input, items } => {
+        LogicalOp::RemoveOp { input, items, .. } => {
             output.push_str(&format!("{prefix}Remove({} items)\n", items.len()));
             explain_op(input, indent + 1, output);
         }
@@ -2954,6 +3070,7 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             input,
             variables,
             detach,
+            nodes: _,
         } => {
             let d = tag(*detach, "DETACH ");
             output.push_str(&format!("{prefix}{d}Delete({})\n", variables.join(", ")));
@@ -3002,6 +3119,7 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             on_match,
             on_create,
             multi,
+            nodes: _,
         } => {
             output.push_str(&format!(
                 "{prefix}Merge{}(on_match={}, on_create={})\n",
@@ -3015,6 +3133,7 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             pattern,
             on_match,
             on_create,
+            nodes: _,
         } => {
             output.push_str(&format!("{prefix}Upsert(on_match={})\n", on_match.len()));
             explain_op(pattern, indent + 1, output);
@@ -3383,6 +3502,7 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             transfer_edges,
             duplicate,
             transfer_edge_properties,
+            nodes: _,
         } => {
             let conflict_tag = conflict_tag(conflict);
             let transfer_tag = transfer_edges
@@ -3404,6 +3524,7 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             with_properties,
             set_items,
             as_of,
+            nodes: _,
         } => {
             let edges_tag = tag(*with_edges, " WITH_EDGES");
             let props_tag = if *with_properties {
@@ -3428,6 +3549,7 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             target,
             edge_types,
             direction,
+            nodes: _,
         } => {
             let dir_tag = match direction {
                 crate::plan::RedirectDirection::Both => "",
@@ -3449,6 +3571,7 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             label,
             set_items,
             remove_items,
+            nodes: _,
         } => {
             output.push_str(&format!(
                 "{prefix}RetypeNode({variable} TO :{label}) SET×{} REMOVE×{}\n",

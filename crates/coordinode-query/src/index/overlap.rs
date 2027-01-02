@@ -172,7 +172,11 @@ impl ChangeScope {
         if self.moved.is_empty() {
             return Ok(());
         }
-        let Some(name) = LocalSchemaStore::new(engine).label_name_txn(txn, part.label)? else {
+        let write_budget = WriteBudget::of(txn);
+        let mut passing = write_budget.get().empty_charge();
+        let Some(name) =
+            LocalSchemaStore::new(engine).label_name_txn(txn, part.label, Some(&mut passing))?
+        else {
             return Err(StoreError::Invariant(format!(
                 "an index keeps a part for label {}, which has no identity record",
                 part.label
@@ -268,12 +272,14 @@ impl Ways<'_, '_> {
     fn known(&mut self, txn: &mut Transaction<'_>, name: &str) -> Result<&Known, StoreError> {
         if !self.known.contains_key(name) {
             self.budget.work(1)?;
+            // The definition goes once what it implies is copied.
+            let mut passing = self.budget.empty_charge();
             let stored;
             let mut viewed = None;
             let schema = match (self.staged)(name) {
                 Some(schema) => Some(schema),
                 None => {
-                    stored = self.store.load_label_txn(txn, name)?;
+                    stored = self.store.load_label_txn(txn, name, Some(&mut passing))?;
                     viewed = stored.as_ref().map(|schema| schema.schema_revision);
                     stored.as_ref()
                 }
@@ -362,7 +368,8 @@ impl Ways<'_, '_> {
             return Ok(types);
         };
         for id in self.store.implying_types_txn(txn, id, self.budget)? {
-            let Some(name) = self.store.label_name_txn(txn, id)? else {
+            let mut passing = self.budget.empty_charge();
+            let Some(name) = self.store.label_name_txn(txn, id, Some(&mut passing))? else {
                 return Err(StoreError::Invariant(format!(
                     "a type implying :{label} is label {id}, which has no identity record"
                 )));

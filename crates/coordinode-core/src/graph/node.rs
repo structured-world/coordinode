@@ -755,6 +755,9 @@ pub struct NodeRecord {
     pub extra: Option<HashMap<String, PropertyValue>>,
 }
 
+/// Properties sorted without an allocation.
+const SORTED_INLINE: usize = 16;
+
 /// A property map serialised with its keys ascending, so equal records encode
 /// to equal bytes whatever the map's iteration order: the rule the edge
 /// property codec follows. It is still a MessagePack map and decodes as one.
@@ -764,7 +767,8 @@ impl<K: Ord + Serialize> Serialize for SortedProps<'_, K> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         // Records usually carry a handful of properties; sorting them inline
         // keeps the canonical order off the heap on the write path.
-        let mut entries: smallvec::SmallVec<[(&K, &PropertyValue); 16]> = self.0.iter().collect();
+        let mut entries: smallvec::SmallVec<[(&K, &PropertyValue); SORTED_INLINE]> =
+            self.0.iter().collect();
         entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
         serializer.collect_map(entries)
     }
@@ -790,19 +794,37 @@ fn serialize_sorted_opt<K: Ord + Serialize, S: serde::Serializer>(
 pub type PropertyValue = super::types::Value;
 
 impl NodeRecord {
+    /// Memory encoding this record takes besides its bytes, for as long as
+    /// each of [`Self::encoded_len`] and the encoding itself runs: the list
+    /// its properties are sorted in, none for a handful of them.
+    pub fn sorting_bytes(&self) -> usize {
+        let of = |properties: usize| {
+            if properties <= SORTED_INLINE {
+                return 0;
+            }
+            // A key and a value by reference, whatever the key is.
+            properties.next_power_of_two() * core::mem::size_of::<(&u32, &PropertyValue)>()
+        };
+        // One map after the other.
+        of(self.props.len()).max(of(self.extra.as_ref().map_or(0, HashMap::len)))
+    }
+
     /// Memory this decoded record holds: what a query budget charges for
-    /// keeping it. A map's slots count their key and inline value with one
-    /// control byte each; a value's own allocations come from
+    /// keeping it. A map counts its whole table
+    /// ([`table_bytes`](crate::budget::table_bytes)), which its capacity tells
+    /// as long as entries are removed through [`Self::remove`] and
+    /// [`Self::remove_extra`]; a value's own allocations come from
     /// [`super::types::Value::held_bytes`].
     pub fn held_bytes(&self) -> u64 {
+        use crate::budget::table_bytes;
         let value = core::mem::size_of::<PropertyValue>();
         // Each term is a size or capacity of memory that exists, so the sums
         // stay far below u64::MAX.
         let labels = self.labels.capacity() * core::mem::size_of::<LabelId>();
-        let props = self.props.capacity() * (core::mem::size_of::<u32>() + value + 1);
+        let props = table_bytes::<(u32, PropertyValue)>(self.props.capacity());
         let extra = self.extra.as_ref().map_or(0, |extra| {
-            extra.capacity() * (core::mem::size_of::<String>() + value + 1)
-                + extra.keys().map(String::capacity).sum::<usize>()
+            table_bytes::<(String, PropertyValue)>(extra.capacity())
+                + extra.keys().map(String::capacity).sum::<usize>() as u64
         });
         let values: u64 = self
             .props
@@ -810,7 +832,7 @@ impl NodeRecord {
             .chain(self.extra.iter().flat_map(HashMap::values))
             .map(|v| v.held_bytes() - value as u64)
             .sum();
-        (core::mem::size_of::<Self>() + labels + props + extra) as u64 + values
+        (core::mem::size_of::<Self>() + labels) as u64 + props + extra + values
     }
 
     /// Create a new node record of type `label` with no properties.
@@ -868,14 +890,19 @@ impl NodeRecord {
 
     /// Remove a property by interned field ID.
     pub fn remove(&mut self, field_id: u32) -> Option<PropertyValue> {
-        self.props.remove(&field_id)
+        remove_entry(&mut self.props, &field_id)
     }
 
     /// Set an undeclared property in the extra overflow map (VALIDATED mode).
-    pub fn set_extra(&mut self, name: impl Into<String>, value: PropertyValue) {
-        self.extra
-            .get_or_insert_with(HashMap::new)
-            .insert(name.into(), value);
+    /// The name is copied only for a property the map does not have.
+    pub fn set_extra(&mut self, name: impl Into<String> + AsRef<str>, value: PropertyValue) {
+        let extra = self.extra.get_or_insert_with(HashMap::new);
+        match extra.get_mut(name.as_ref()) {
+            Some(held) => *held = value,
+            None => {
+                extra.insert(name.into(), value);
+            }
+        }
     }
 
     /// Get an undeclared property from the extra overflow map.
@@ -887,7 +914,7 @@ impl NodeRecord {
     /// map goes back to `None`, so the record encodes as one that never had it.
     pub fn remove_extra(&mut self, name: &str) -> Option<PropertyValue> {
         let extra = self.extra.as_mut()?;
-        let removed = extra.remove(name);
+        let removed = remove_entry(extra, name);
         if extra.is_empty() {
             self.extra = None;
         }
@@ -897,6 +924,29 @@ impl NodeRecord {
     /// Serialize to MessagePack bytes.
     pub fn to_msgpack(&self) -> Result<Vec<u8>, rmp_serde::encode::Error> {
         rmp_serde::to_vec(self)
+    }
+
+    /// How many bytes [`Self::to_msgpack`] takes, told without encoding.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::to_msgpack`].
+    pub fn encoded_len(&self) -> Result<usize, rmp_serde::encode::Error> {
+        let mut told = crate::graph::doc_delta::EncodedLen(0);
+        rmp_serde::encode::write(&mut told, self)?;
+        Ok(told.0)
+    }
+
+    /// [`Self::to_msgpack`] into a buffer of `len` bytes, which
+    /// [`Self::encoded_len`] told, for a caller that pays for it first.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::to_msgpack`].
+    pub fn to_msgpack_sized(&self, len: usize) -> Result<Vec<u8>, rmp_serde::encode::Error> {
+        let mut bytes = Vec::with_capacity(len);
+        rmp_serde::encode::write(&mut bytes, self)?;
+        Ok(bytes)
     }
 
     /// Deserialize from MessagePack bytes.
@@ -961,30 +1011,8 @@ impl NodeRecord {
         fields: &[u32],
         names: &[&str],
     ) -> Result<Self, rmp_serde::decode::Error> {
-        let syntax = |what: &str, e: &dyn core::fmt::Display| {
-            rmp_serde::decode::Error::Syntax(format!("record {what}: {e}"))
-        };
-        let body = match data.first() {
-            Some(&crate::graph::doc_delta::PREFIX_NODE_RECORD) => &data[1..],
-            Some(
-                &crate::graph::doc_delta::PREFIX_DOC_DELTA
-                | &crate::graph::doc_delta::PREFIX_DOC_DELTA_0_10,
-            ) => {
-                return Err(rmp_serde::decode::Error::Syntax(
-                    "cannot decode DocDelta merge operand as NodeRecord".to_string(),
-                ));
-            }
-            _ => data,
-        };
-        // `[labels, props, extra?]`, read in place: each value deserialized
-        // or skipped advances `rest` past it.
-        let mut rest = body;
-        let len = rmp::decode::read_array_len(&mut rest).map_err(|e| syntax("header", &e))?;
-        if len < 2 {
-            return Err(syntax("header", &format_args!("{len} elements")));
-        }
-        skip_msgpack_value(&mut rest).map_err(|e| syntax("labels", &e))?;
-        let count = rmp::decode::read_map_len(&mut rest).map_err(|e| syntax("properties", &e))?;
+        let syntax = Self::syntax;
+        let (len, count, mut rest) = Self::at_properties(data)?;
         let mut props = HashMap::with_capacity(fields.len().min(count as usize));
         for _ in 0..count {
             let field: u32 =
@@ -1024,20 +1052,89 @@ impl NodeRecord {
             extra,
         })
     }
+
+    /// Whether a stored record holds a declared property whose id `is` tells
+    /// of, its value `null` or not: no value is decoded.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::project_from_msgpack`].
+    pub fn holds_field(
+        data: &[u8],
+        is: impl Fn(u32) -> bool,
+    ) -> Result<bool, rmp_serde::decode::Error> {
+        let syntax = Self::syntax;
+        let (_, count, mut rest) = Self::at_properties(data)?;
+        for _ in 0..count {
+            let field: u32 =
+                rmp::decode::read_int(&mut rest).map_err(|e| syntax("property id", &e))?;
+            if is(field) {
+                return Ok(true);
+            }
+            skip_msgpack_value(&mut rest).map_err(|e| syntax("property", &e))?;
+        }
+        Ok(false)
+    }
+
+    /// A stored record at its first declared property: how many elements the
+    /// record has, how many declared properties, and the bytes from there.
+    ///
+    /// A record is `[labels, props, extra?]`, read in place: each value
+    /// deserialized or skipped advances the bytes past it.
+    fn at_properties(data: &[u8]) -> Result<(u32, u32, &[u8]), rmp_serde::decode::Error> {
+        let syntax = Self::syntax;
+        let mut rest = match data.first() {
+            Some(&crate::graph::doc_delta::PREFIX_NODE_RECORD) => &data[1..],
+            Some(
+                &crate::graph::doc_delta::PREFIX_DOC_DELTA
+                | &crate::graph::doc_delta::PREFIX_DOC_DELTA_0_10,
+            ) => {
+                return Err(rmp_serde::decode::Error::Syntax(
+                    "cannot decode DocDelta merge operand as NodeRecord".to_string(),
+                ));
+            }
+            _ => data,
+        };
+        let len = rmp::decode::read_array_len(&mut rest).map_err(|e| syntax("header", &e))?;
+        if len < 2 {
+            return Err(syntax("header", &format_args!("{len} elements")));
+        }
+        skip_msgpack_value(&mut rest).map_err(|e| syntax("labels", &e))?;
+        let count = rmp::decode::read_map_len(&mut rest).map_err(|e| syntax("properties", &e))?;
+        Ok((len, count, rest))
+    }
+
+    /// The error of a stored record whose `what` cannot be read.
+    fn syntax(what: &str, e: &dyn core::fmt::Display) -> rmp_serde::decode::Error {
+        rmp_serde::decode::Error::Syntax(format!("record {what}: {e}"))
+    }
+}
+
+/// Remove the entry of `key` from `map`. Slots removals leave of no use are
+/// not in the map's capacity: when it tells of a smaller table than the map
+/// has, the map moves to one, so its capacity always tells what it holds.
+pub(super) fn remove_entry<K, Q>(
+    map: &mut HashMap<K, PropertyValue>,
+    key: &Q,
+) -> Option<PropertyValue>
+where
+    K: core::borrow::Borrow<Q> + Eq + core::hash::Hash,
+    Q: Eq + core::hash::Hash + ?Sized,
+{
+    use crate::budget::table_buckets;
+    let room = map.capacity();
+    let removed = map.remove(key)?;
+    if table_buckets(map.capacity()) < table_buckets(room) {
+        map.shrink_to_fit();
+    }
+    Some(removed)
 }
 
 /// Heap bytes one entry of a decoded property map may take: its key and
 /// value four times over, a hash map holding at least four slots and
 /// growing to a little over twice what it holds, and its control bytes.
-const DECODED_ENTRY: usize =
+pub(super) const DECODED_ENTRY: usize =
     4 * (core::mem::size_of::<PropertyValue>() + core::mem::size_of::<String>()) + 24;
-
-/// Heap bytes one node of a decoded nested map takes: a `BTreeMap` node
-/// holds room for eleven entries and twelve child edges, whatever it holds.
-const DECODED_MAP_NODE: usize = 11
-    * (core::mem::size_of::<PropertyValue>() + core::mem::size_of::<String>())
-    + 12 * core::mem::size_of::<usize>()
-    + 16;
 
 impl NodeRecord {
     /// How many labels a stored record holds, read from its header without
@@ -1149,7 +1246,7 @@ impl NodeRecord {
         for _ in 0..count {
             let field: u32 =
                 rmp::decode::read_int(&mut rest).map_err(|e| syntax("property id", &e))?;
-            let value = skip_msgpack_value(&mut rest).map_err(|e| syntax("property", &e))?;
+            let value = skip_property_value(&mut rest).map_err(|e| syntax("property", &e))?;
             if field_wanted(field) {
                 bound += value;
             }
@@ -1163,7 +1260,7 @@ impl NodeRecord {
                     .map_err(|e| syntax("extra property name", &e))?;
                 rest = tail;
                 let value =
-                    skip_msgpack_value(&mut rest).map_err(|e| syntax("extra property", &e))?;
+                    skip_property_value(&mut rest).map_err(|e| syntax("extra property", &e))?;
                 if name_wanted(name) {
                     bound += name.len() + DECODED_ENTRY + value;
                 }
@@ -1184,14 +1281,83 @@ fn take_value(rest: &mut &[u8]) -> Result<Result<PropertyValue, rmp_serde::decod
     Ok(rmp_serde::from_slice(value))
 }
 
+/// The most slots a list takes that `entries` are pushed to one by one: it
+/// starts with four and doubles, and the list it moves from is there beside
+/// it until they have moved.
+fn pushed_slots(entries: usize) -> usize {
+    match entries {
+        0 => 0,
+        1..=4 => 4,
+        _ => entries.next_power_of_two() / 2 * 3,
+    }
+}
+
+/// The most bytes a typed list of `entries` of `size` bytes takes as it is
+/// decoded: made at once as far as a mebibyte goes, and doubled from there,
+/// the list it moves from beside it until they have moved.
+fn typed_list_bytes(entries: usize, size: usize) -> usize {
+    let at_once = (1 << 20) / size;
+    if entries <= at_once {
+        return entries * size;
+    }
+    let mut room = at_once;
+    // Ends below twice `entries`, which the caller has the bytes of.
+    while room < entries {
+        room *= 2;
+    }
+    room / 2 * 3 * size
+}
+
+/// What a [`PropertyValue`] of a kind that holds no other one is made of,
+/// where that tells how its lists are decoded.
+#[derive(Clone, Copy)]
+enum Tagged {
+    /// Values of any kind, their maps being maps.
+    Document,
+    /// The nodes and the relationships of a path.
+    Path,
+    /// A list of numbers this many bytes each.
+    Numbers(usize),
+    /// A list of lists of `f32`, itself not met yet.
+    Rows,
+}
+
+impl Tagged {
+    /// Of the value whose kind `rest` starts with, right after the header of
+    /// the map of one entry it is written as.
+    fn at(rest: &[u8]) -> Option<Self> {
+        Some(match rest.first()? {
+            0xa6 if rest.starts_with(b"\xa6Vector") => Self::Numbers(size_of::<f32>()),
+            0xa6 if rest.starts_with(b"\xa6Binary") => Self::Numbers(1),
+            0xa4 if rest.starts_with(b"\xa4Blob") => Self::Numbers(1),
+            0xa4 if rest.starts_with(b"\xa4Path") => Self::Path,
+            0xab if rest.starts_with(b"\xabMultiVector") => Self::Rows,
+            0xa8 if rest.starts_with(b"\xa8Document") => Self::Document,
+            _ => return None,
+        })
+    }
+}
+
 /// Advance `rest` past one MessagePack value, nested ones included, reading
 /// only markers and lengths: nothing is copied or allocated. Iterative, so a
 /// deeply nested value cannot exhaust the stack. Returns an upper bound of
-/// the heap bytes the value takes decoded as a [`PropertyValue`]: twice a
-/// value's size for each element of a list (a list longer than its decoder
-/// preallocates for grows by doubling), the nodes of each map, and its
-/// string, binary and extension bytes.
-pub(super) fn skip_msgpack_value(rest: &mut &[u8]) -> Result<usize, String> {
+/// the heap bytes the value takes decoded, as a [`PropertyValue`] or as a
+/// document: the slots of each list as its decoder makes room for them, the
+/// nodes of each map or the slots of its pairs, and its string, binary and
+/// extension bytes.
+pub(crate) fn skip_msgpack_value(rest: &mut &[u8]) -> Result<usize, String> {
+    skip_value::<false>(rest)
+}
+
+/// [`skip_msgpack_value`] of bytes known to be decoded as a [`PropertyValue`],
+/// or as a list of them: the map of one entry each value is written as, its
+/// kind to what it holds, is no map once decoded, and the numbers of a vector
+/// or a binary count their own size.
+pub(crate) fn skip_property_value(rest: &mut &[u8]) -> Result<usize, String> {
+    skip_value::<true>(rest)
+}
+
+fn skip_value<const PROPERTY: bool>(rest: &mut &[u8]) -> Result<usize, String> {
     use rmp::Marker;
 
     fn take<'a>(rest: &mut &'a [u8], n: usize) -> Result<&'a [u8], String> {
@@ -1213,9 +1379,28 @@ pub(super) fn skip_msgpack_value(rest: &mut &[u8]) -> Result<usize, String> {
     // Each value adds at most a constant times the bytes it spans, so the
     // sum stays below a constant times the input's length.
     let mut bound = 0usize;
+    // The value being read, and how many are pending once it is over.
+    let mut tagged: Option<(Tagged, u64)> = None;
+    // Whether the next map is one a property holds, not one a value is
+    // written as.
+    let mut entries = false;
     while pending > 0 {
+        if PROPERTY && tagged.is_some_and(|(_, over)| over == pending) {
+            tagged = None;
+        }
         pending -= 1;
         let marker = rmp::decode::read_marker(rest).map_err(|e| format!("{e:?}"))?;
+        let mut wrapper = false;
+        if PROPERTY
+            && tagged.is_none()
+            && matches!(marker, Marker::FixMap(_) | Marker::Map16 | Marker::Map32)
+        {
+            wrapper = !entries && matches!(marker, Marker::FixMap(1));
+            entries = wrapper && rest.starts_with(b"\xa3Map");
+            if wrapper {
+                tagged = Tagged::at(rest).map(|kind| (kind, pending));
+            }
+        }
         // Bytes following the marker, and the values a container holds.
         let (bytes, values) = match marker {
             Marker::FixPos(_) | Marker::FixNeg(_) | Marker::Null | Marker::True | Marker::False => {
@@ -1247,7 +1432,23 @@ pub(super) fn skip_msgpack_value(rest: &mut &[u8]) -> Result<usize, String> {
             Marker::Reserved => return Err("reserved marker 0xc1".into()),
         };
         take(rest, bytes)?;
-        bound += bytes;
+        // A number is in its own place wherever it is held.
+        let number = matches!(
+            marker,
+            Marker::U8
+                | Marker::I8
+                | Marker::U16
+                | Marker::I16
+                | Marker::U32
+                | Marker::I32
+                | Marker::F32
+                | Marker::U64
+                | Marker::I64
+                | Marker::F64
+        );
+        if !number {
+            bound += bytes;
+        }
         if values > 0 {
             // Every value takes at least one byte: a container declaring
             // more than the bytes left is malformed, refused before its
@@ -1261,11 +1462,30 @@ pub(super) fn skip_msgpack_value(rest: &mut &[u8]) -> Result<usize, String> {
             // At most the bytes left, so each product below fits a usize.
             let elements = values as usize;
             bound += match marker {
+                Marker::FixMap(_) if wrapper => 0,
                 Marker::FixMap(_) | Marker::Map16 | Marker::Map32 => {
-                    // A node at least half full past the first two.
-                    ((elements / 2).div_ceil(5) + 2) * DECODED_MAP_NODE
+                    let pairs = elements / 2;
+                    // Bounded by the bytes left times a constant: a usize.
+                    let tree = crate::budget::tree_bytes::<String, PropertyValue>(pairs) as usize;
+                    // A map of a document is a list of its pairs.
+                    tree.max(pushed_slots(pairs) * core::mem::size_of::<[rmpv::Value; 2]>())
                 }
-                _ => 2 * elements * core::mem::size_of::<PropertyValue>(),
+                _ => match tagged {
+                    Some((Tagged::Numbers(size), _)) => typed_list_bytes(elements, size),
+                    // The places of the rows; each holds numbers from here on.
+                    Some((Tagged::Rows, over)) => {
+                        tagged = Some((Tagged::Numbers(size_of::<f32>()), over));
+                        typed_list_bytes(elements, size_of::<Vec<f32>>())
+                    }
+                    Some((Tagged::Path, _)) => {
+                        typed_list_bytes(elements, size_of::<super::types::PathRel>())
+                    }
+                    Some((Tagged::Document, _)) | None => {
+                        let typed = typed_list_bytes(elements, size_of::<PropertyValue>());
+                        let document = pushed_slots(elements) * size_of::<rmpv::Value>();
+                        document.max(typed)
+                    }
+                },
             };
         }
         pending += values;

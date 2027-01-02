@@ -12,6 +12,8 @@
 //! executor onto it and removes the dialect coupling from the layers below.
 
 pub mod expr;
+pub(crate) mod names;
+pub mod origin;
 
 pub use expr::{BinOp, Expr, MapProjItem, Quantifier, StrOp, UnOp};
 
@@ -64,6 +66,20 @@ impl SetItem {
             | Self::ReplaceProperties { variable, .. }
             | Self::MergeProperties { variable, .. }
             | Self::AddLabel { variable, .. } => variable,
+        }
+    }
+
+    /// The expression whose value the item writes; a label has none.
+    pub(crate) fn value(&self) -> Option<&Expr> {
+        match self {
+            Self::Property { expr, .. }
+            | Self::PropertyPath { expr, .. }
+            | Self::ReplaceProperties { expr, .. }
+            | Self::MergeProperties { expr, .. }
+            | Self::DocFunction {
+                value_expr: expr, ..
+            } => Some(expr),
+            Self::AddLabel { .. } => None,
         }
     }
 }

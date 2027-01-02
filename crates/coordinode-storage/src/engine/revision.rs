@@ -11,7 +11,9 @@
 //! an ordinary write stamps its own commit. Readers of values see the payload
 //! only; [`super::core::StorageEngine::record_version`] reads the stamp.
 
-use std::borrow::Cow;
+use std::io::Read as _;
+
+use lsm_tree::UserValue;
 
 use super::coverage;
 use super::partition::Partition;
@@ -106,8 +108,9 @@ pub(crate) fn stamped(part: Partition, key: &[u8]) -> bool {
     part.carries_revision() && !coverage::is_reserved(key)
 }
 
-/// `payload` followed by the stamp of `revision`.
-#[inline]
+/// `payload` followed by the stamp of `revision`: a stored value for a test
+/// to compare with or to hand a merge.
+#[cfg(test)]
 pub(crate) fn stamp(payload: &[u8], revision: u64) -> Vec<u8> {
     let mut value = Vec::with_capacity(payload.len() + STAMP_LEN);
     value.extend_from_slice(payload);
@@ -123,19 +126,29 @@ pub(crate) fn append_stamp(value: &mut Vec<u8>, revision: u64) {
 
 /// The bytes an ordinary write of `payload` at `key` of `part` stores: the
 /// payload stamped with `revision`, the write's commit timestamp, when the
-/// key carries one, and the payload itself otherwise.
+/// key carries one, and the payload itself otherwise. It is made in the
+/// buffer the tree keeps: hand it over by value, and a second key written the
+/// same value a clone, which shares it.
+///
+/// # Errors
+///
+/// None in practice: both parts lie in memory and are as long as told.
 #[inline]
-pub(crate) fn stored<'a>(
+pub(crate) fn stored(
     part: Partition,
     key: &[u8],
-    payload: &'a [u8],
+    payload: &[u8],
     revision: u64,
-) -> Cow<'a, [u8]> {
-    if stamped(part, key) {
-        Cow::Owned(stamp(payload, revision))
-    } else {
-        Cow::Borrowed(payload)
+) -> lsm_tree::Result<UserValue> {
+    if !stamped(part, key) {
+        return Ok(payload.into());
     }
+    let stamp = revision.to_le_bytes();
+    let mut parts = payload.chain(stamp.as_slice());
+    Ok(UserValue::from_reader(
+        &mut parts,
+        payload.len() + STAMP_LEN,
+    )?)
 }
 
 /// A stamped value's payload and revision, or `None` for a value too short

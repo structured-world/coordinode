@@ -9,15 +9,17 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::budget::{Meter, Unmetered};
 use crate::graph::node::NodeId;
 use crate::graph::types::Value;
 use crate::index::identity::GenerationId;
 
 mod condition;
 mod key;
+mod lookup;
 
 pub use condition::{SoughtCandidate, SoughtCondition, SoughtCrossed, SoughtElement, SoughtPart};
-use key::{Keyed, LEN_BYTES, append_bytes, append_len, append_value};
+use key::{LEN_BYTES, append_bytes, append_len, append_value};
 
 /// One property a sought node or relationship had to hold.
 #[derive(Debug, Clone, PartialEq)]
@@ -74,7 +76,7 @@ pub struct SoughtNode {
     /// The earlier place of the path this is the same node as.
     same_as: Option<usize>,
     /// The key the properties' values are looked up by, in their order.
-    lookup_key: Vec<u8>,
+    lookup_key: u64,
     entries: Option<SoughtEntries>,
     /// The instant computed properties are evaluated at, in microseconds
     /// since the Unix epoch.
@@ -84,29 +86,27 @@ pub struct SoughtNode {
 impl SoughtNode {
     /// The pattern of `labels` and `properties`, in whatever order they were
     /// written. `None` when no node can match it: nothing equals NULL or NaN.
-    pub fn new(mut labels: Vec<String>, properties: Vec<SoughtProperty>) -> Option<Self> {
+    pub fn new(mut labels: Vec<String>, mut properties: Vec<SoughtProperty>) -> Option<Self> {
         if properties.iter().any(SoughtProperty::equals_nothing) {
             return None;
         }
         labels.sort_unstable();
         labels.dedup();
-        let mut keyed: Vec<(Vec<u8>, SoughtProperty)> = properties
-            .into_iter()
-            .map(|p| {
-                let mut key = Vec::new();
-                Self::append_lookup_key(&p.value, &mut key);
-                (key, p)
-            })
-            .collect();
-        keyed.sort_by(|(ka, a), (kb, b)| a.name.cmp(&b.name).then_with(|| ka.cmp(kb)));
-        let mut lookup_key = Vec::with_capacity(keyed.iter().map(|(key, _)| key.len()).sum());
-        for (key, _) in &keyed {
-            lookup_key.extend_from_slice(key);
-        }
+        properties.sort_unstable_by(|a, b| {
+            let hash = |of: &SoughtProperty| {
+                let Ok(hash) = lookup::hash_of(&of.value, &mut Unmetered);
+                hash
+            };
+            let by_value = || hash(a).cmp(&hash(b));
+            a.name.cmp(&b.name).then_with(by_value)
+        });
+        let lookup_key = properties.iter().fold(Self::NO_VALUES_KEY, |key, p| {
+            Self::extended_lookup_key(key, &p.value)
+        });
         Some(Self {
             itself: None,
             labels,
-            properties: keyed.into_iter().map(|(_, p)| p).collect(),
+            properties,
             dependent: Vec::new(),
             same_as: None,
             lookup_key,
@@ -132,7 +132,7 @@ impl SoughtNode {
             properties: Vec::new(),
             dependent: Vec::new(),
             same_as: None,
-            lookup_key: Vec::new(),
+            lookup_key: Self::NO_VALUES_KEY,
             entries: None,
             evaluated_at: 0,
         }
@@ -193,14 +193,6 @@ impl SoughtNode {
         self.same_as
     }
 
-    /// The bytes [`Self::new`] takes beside its arguments while it builds
-    /// the pattern of `values`, at most. A value's key is no longer than the
-    /// value held; it is there once by itself and once joined to the others,
-    /// and a document's also as its content and its members' keys.
-    pub fn building_bytes<'v>(values: impl Iterator<Item = &'v Value>) -> u64 {
-        values.map(|value| 5 * value.held_bytes()).sum()
-    }
-
     /// The labels, sorted, each once.
     pub fn labels(&self) -> &[String] {
         &self.labels
@@ -217,16 +209,37 @@ impl SoughtNode {
     }
 
     /// The key of the values sought, for a node's own to be looked up by
-    /// ([`Self::append_lookup_key`]).
-    pub fn lookup_key(&self) -> &[u8] {
-        &self.lookup_key
+    /// ([`Self::extended_lookup_key`]).
+    pub fn lookup_key(&self) -> u64 {
+        self.lookup_key
     }
 
-    /// Append the key `value` is looked up by: equal values have one, in
-    /// whatever form they are held. The converse does not hold, so a key
-    /// tells where to look and the values decide.
-    pub fn append_lookup_key(value: &Value, out: &mut Vec<u8>) {
-        append_value(value, &Keyed::Loosely, out);
+    /// The key of no value at all.
+    pub const NO_VALUES_KEY: u64 = 0;
+
+    /// The key the values of `key` and then `value` are looked up by: equal
+    /// values have one, in whatever form they are held. The converse does not
+    /// hold, so a key tells where to look and the values decide. Nothing of
+    /// `value` is copied for it.
+    #[must_use]
+    pub fn extended_lookup_key(key: u64, value: &Value) -> u64 {
+        let Ok(key) = Self::extended_lookup_key_metered(key, value, &mut Unmetered);
+        key
+    }
+
+    /// [`Self::extended_lookup_key`] for a query: each value inside a
+    /// document, a list or a map is a unit of work of `meter`, and any other
+    /// `value` counts for nothing.
+    ///
+    /// # Errors
+    ///
+    /// What `meter` stopped with.
+    pub fn extended_lookup_key_metered<M: Meter>(
+        key: u64,
+        value: &Value,
+        meter: &mut M,
+    ) -> Result<u64, M::Stop> {
+        Ok(lookup::joined(key, lookup::hash_of(value, meter)?))
     }
 
     /// The bytes it holds on the heap, at most.
@@ -236,7 +249,7 @@ impl SoughtNode {
         });
         let own = names_bytes(&self.labels) + names_bytes(&self.dependent);
         let properties: u64 = self.properties.iter().map(SoughtProperty::held_bytes).sum();
-        (own + entries.sum::<usize>() + self.lookup_key.len()) as u64 + properties
+        (own + entries.sum::<usize>()) as u64 + properties
     }
 
     /// The length of what [`Self::append_claim_key`] appends, at most.
@@ -534,11 +547,7 @@ fn append_properties<'d>(
     append_len(properties.len(), out);
     for property in properties {
         append_bytes(property.name.as_bytes(), out);
-        append_value(
-            &property.value,
-            &Keyed::Exactly(unordered(&property.name)),
-            out,
-        );
+        append_value(&property.value, &unordered(&property.name), out);
     }
 }
 

@@ -7480,8 +7480,16 @@ async fn a_follower_count_a_fold_applies_in_counts_every_carrier_once() {
             leader.execute(Statement::new(setup)).await.expect(setup);
         }
 
-        // The fold stops after its first step: the next one settles the
-        // counter.
+        // The fold stops after its first step, which has room for the two
+        // entries the change brings and the part that held them: the next one
+        // settles the counter.
+        {
+            let database = leader.database().read();
+            database.set_index_build_config(coordinode_query::index::IndexBuildConfig {
+                fold_page: 3,
+                ..database.index_build_config()
+            });
+        }
         let (stepped, steps) = channel();
         let (go_on, goes_on) = channel::<()>();
         let mut waits = true;
