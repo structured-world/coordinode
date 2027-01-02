@@ -2738,8 +2738,7 @@ fn rows_without_a_vector_keep_their_place_in_a_vector_ordering() {
                 .expect("index");
         }
         top_k_fixture(&mut db);
-        db.execute_cypher("CREATE (:T {i: 201, g: 1})")
-            .expect("another without a vector");
+        create_in_view(&mut db, "CREATE (:T {i: 201, g: 1})");
         let run = |db: &mut Database, query: &str, q: Value| {
             let rows = db
                 .execute_cypher_with_params(query, [("q".to_string(), q)].into_iter().collect())
@@ -2780,6 +2779,9 @@ fn rows_without_a_vector_keep_their_place_in_a_vector_ordering() {
                 q.clone(),
             );
             let what = format!("indexed {indexed}: {key} {direction} {tail} q={q:?}");
+            if tail == "LIMIT 25" {
+                assert_eq!(reference.len(), 23, "every node: {what}");
+            }
             assert_eq!(dropped, reference, "{what}");
             assert_eq!(aliased, reference, "{what}");
         }
@@ -2999,8 +3001,20 @@ fn top_k_fixture(db: &mut Database) {
     .expect("a tie with i = 9");
     db.execute_cypher("CREATE (:T {i: 200, g: 0})")
         .expect("no vector");
-    db.execute_cypher("CREATE (:Other {i: 300, e: [1.0, 0.0]})")
-        .expect("another label");
+    create_in_view(db, "CREATE (:Other {i: 300, e: [1.0, 0.0]})");
+}
+
+/// Run the write `statement` and read up to its commit, so that every later
+/// read, naming no bound of its own, holds it and all that was acknowledged
+/// before it. Without this a read may stand below a commit still in flight
+/// beside the write, and two reads in a row on different views.
+fn create_in_view(db: &mut Database, statement: &str) {
+    let written = db
+        .execute_cypher_full(statement, None, None, None, None)
+        .expect(statement)
+        .commit_ts()
+        .unwrap_or_else(|| panic!("{statement}: committed nothing"));
+    run_holding(db, "RETURN 1 AS one", written);
 }
 
 /// `ORDER BY vector_distance(...) LIMIT k` whose projection drops the vector
