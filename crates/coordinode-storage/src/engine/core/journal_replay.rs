@@ -21,6 +21,8 @@ use lsm_tree::AbstractTree as _;
 use lsm_tree::AnyTree;
 
 use coordinode_core::namespace::NamespaceState;
+#[cfg(feature = "columnar")]
+use coordinode_core::schema::label_id::LabelId;
 
 use super::deployment_bootstrap::{ProvedRebuild, RebuildInputs, Settled, StagedRebuild};
 #[cfg(feature = "columnar")]
@@ -196,6 +198,18 @@ struct ColumnarRows {
     rows: Vec<(Vec<u8>, Vec<u8>)>,
     ts: u64,
     index: u64,
+}
+
+/// What a namespace's catalog says of the tree of one of its tables.
+#[cfg(feature = "columnar")]
+enum DeclaredTree {
+    /// The table is declared with this label and lacks its tree, which no
+    /// rebuild is owed for yet.
+    Lost { label: LabelId, tree: String },
+    /// The catalog is owed a repair itself: it tells once it is whole.
+    CatalogOwed,
+    /// The table is not declared, or its tree is there or owed already.
+    NotLost,
 }
 
 /// What reading the journal left for the rest of the open.
@@ -532,26 +546,19 @@ impl<'a> JournalReplay<'a> {
     ) -> StorageResult<Vec<(NamespaceId, String)>> {
         use std::collections::BTreeSet;
 
-        use crate::columnar::{table_of_tree, tree_id};
+        use crate::columnar::table_of_tree;
         use crate::engine::rebuild;
 
-        let is_there = |namespace: NamespaceId, id: &str| {
-            let registry = self
-                .namespace_sets
-                .get(&namespace)
-                .and_then(SetTrees::columnar);
-            registry.is_none_or(|registry| registry.get(id).is_some())
-        };
         // Trees the store is known to have had, and has no more.
         let written = self.columnar.rows.iter();
         let gone = written
             .map(|row| (row.namespace, row.table_id.as_str()))
             .chain(self.columnar.gone.iter().map(|(of, id)| (*of, id.as_str())))
-            .filter(|&(namespace, id)| !is_there(namespace, id))
+            .filter(|&(namespace, id)| !self.has_table_tree(namespace, id))
             .map(|(namespace, id)| (namespace, table_of_tree(id)));
         let in_force = self.columnar.in_force.tables();
         let in_force = in_force
-            .filter(|(namespace, _, table)| !is_there(*namespace, &table.tree))
+            .filter(|(namespace, _, table)| !self.has_table_tree(*namespace, &table.tree))
             .map(|(namespace, name, _)| (namespace, name));
         let undeclared: Vec<(NamespaceId, String)> = self
             .namespace_sets
@@ -577,36 +584,14 @@ impl<'a> JournalReplay<'a> {
         let mut lost = Vec::new();
         let mut suspects = Vec::new();
         for (namespace, name) in candidates {
-            let Some(schema) = self
-                .namespace_sets
-                .get(&namespace)
-                .and_then(|set| set.get(Partition::Schema))
-            else {
-                continue;
+            let (label, tree) = match self.declared_tree(namespace, name)? {
+                DeclaredTree::Lost { label, tree } => (label, tree),
+                DeclaredTree::CatalogOwed => {
+                    suspects.push((namespace, name.to_owned()));
+                    continue;
+                }
+                DeclaredTree::NotLost => continue,
             };
-            if !namespace_open::live_at(self.records, namespace, lsm_tree::SeqNo::MAX)? {
-                continue;
-            }
-            let schema_id = TreeId::namespace(namespace, Partition::Schema);
-            let catalog_owed = self.rebuilding.contains(&schema_id)
-                || self
-                    .open_repairs
-                    .iter()
-                    .any(|repair| repair.tree == schema_id && repair.is_lossy());
-            if catalog_owed {
-                suspects.push((namespace, name.to_owned()));
-                continue;
-            }
-            let Some(label) = crate::engine::table_trees::declared_table_in(schema, name)? else {
-                continue;
-            };
-            let tree = tree_id(name, label);
-            let mut owed = self.columnar.rebuilding.iter();
-            if is_there(namespace, &tree)
-                || owed.any(|(of, id)| *of == namespace && id.as_str() == tree)
-            {
-                continue;
-            }
             let table = self.columnar.in_force.get(namespace, name);
             let told = table.is_some_and(|table| {
                 table.label == label && table.columnar && table.unclear().is_none()
@@ -664,6 +649,51 @@ impl<'a> JournalReplay<'a> {
         }
         self.columnar.suspects = suspects;
         Ok(lost)
+    }
+
+    /// Whether `namespace` has the tree `id` of a table, or tells nothing of
+    /// its tables' trees.
+    #[cfg(feature = "columnar")]
+    fn has_table_tree(&self, namespace: NamespaceId, id: &str) -> bool {
+        let registry = self
+            .namespace_sets
+            .get(&namespace)
+            .and_then(SetTrees::columnar);
+        registry.is_none_or(|registry| registry.get(id).is_some())
+    }
+
+    /// What the catalog of `namespace` says of the tree of table `name`.
+    ///
+    /// # Errors
+    ///
+    /// A record cannot be read.
+    #[cfg(feature = "columnar")]
+    fn declared_tree(&self, namespace: NamespaceId, name: &str) -> StorageResult<DeclaredTree> {
+        let set = self.namespace_sets.get(&namespace);
+        let Some(schema) = set.and_then(|set| set.get(Partition::Schema)) else {
+            return Ok(DeclaredTree::NotLost);
+        };
+        if !namespace_open::live_at(self.records, namespace, lsm_tree::SeqNo::MAX)? {
+            return Ok(DeclaredTree::NotLost);
+        }
+        let schema_id = TreeId::namespace(namespace, Partition::Schema);
+        let mut repairs = self.open_repairs.iter();
+        if self.rebuilding.contains(&schema_id)
+            || repairs.any(|repair| repair.tree == schema_id && repair.is_lossy())
+        {
+            return Ok(DeclaredTree::CatalogOwed);
+        }
+        let Some(label) = crate::engine::table_trees::declared_table_in(schema, name)? else {
+            return Ok(DeclaredTree::NotLost);
+        };
+        let tree = crate::columnar::tree_id(name, label);
+        let mut owed = self.columnar.rebuilding.iter();
+        if self.has_table_tree(namespace, &tree)
+            || owed.any(|(of, id)| *of == namespace && id.as_str() == tree)
+        {
+            return Ok(DeclaredTree::NotLost);
+        }
+        Ok(DeclaredTree::Lost { label, tree })
     }
 
     /// Whether table `tree` of `namespace` was declared after `checkpoint`:

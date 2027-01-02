@@ -1372,6 +1372,15 @@ fn syncs_asked(syncs: &[(PathBuf, SyncKind)], op: FaultOp) -> u64 {
     u64::try_from(asked).expect("a count")
 }
 
+/// Whether `e` is the disk's refusal of an `op`. A flush worker may be the one
+/// the disk refused: the file's tree then tells every later persist, and not
+/// in the disk's words, which counts only if the disk `did_refuse` one.
+fn is_refused_sync(e: &StorageError, op: FaultOp, did_refuse: bool) -> bool {
+    let said = e.to_string();
+    said.contains(&format!("injected fault on {op:?}"))
+        || (did_refuse && said.contains(REFUSED_BEFORE))
+}
+
 /// One sync, the one after `skip`, is refused during a purge and every later
 /// one is accepted; the power is cut after that purge, or after another one
 /// `again`. Either way the store opens with every acknowledged row. A purge
@@ -1398,7 +1407,9 @@ fn purge_cut_after_a_refused_sync(
     drop(rig.faults.take_syncs());
     let first = store.try_purge(purge);
     let stopped = syncs_asked(&rig.faults.take_syncs(), op) > skip;
-    assert!(stopped || first.is_ok(), "{case}: {first:?}");
+    if let Err(e) = &first {
+        assert!(is_refused_sync(e, op, stopped), "{case}: {e}");
+    }
 
     let refused_again = again && {
         let (kept_from, _) = store.journal();
@@ -1477,15 +1488,8 @@ fn close_and_purge_cut_at(purge: Purge, op: FaultOp, skip: u64) -> bool {
         .or(purged.err().map(|e| ("purge", e)));
     match &first {
         Some((step, e)) => {
-            let injected = format!("injected fault on {op:?}");
-            // A flush worker may be the one the disk refused. The file's tree
-            // then tells every later persist, and not in the disk's words.
-            let told_later = e.to_string().contains(REFUSED_BEFORE)
-                && syncs_asked(&rig.faults.take_syncs(), op) > skip;
-            assert!(
-                e.to_string().contains(&injected) || told_later,
-                "{case}: {step}: {e}"
-            );
+            let refused = syncs_asked(&rig.faults.take_syncs(), op) > skip;
+            assert!(is_refused_sync(e, op, refused), "{case}: {step}: {e}");
         }
         None => {
             assert!(!store.deployment.namespace_is_open(idle), "{case}: open");
