@@ -525,29 +525,36 @@ impl Footprint {
     }
 
     /// Hold the store's own growth to what the endpoint holds and was
-    /// promised now and [`Self::over_limit_room`], when that is more than
-    /// `limit`: the limit is then pending. Nothing is removed to meet it;
-    /// client writes are refused until the footprint fits, and the ceiling
-    /// follows the space freed down to it. Returns what is committed and the
-    /// ceiling, when it is pending.
+    /// promised now and the room it needs beside ([`Self::ceiling_over`]),
+    /// when that is more than `limit`: the limit is then pending. Nothing is
+    /// removed to meet it; client writes are refused until the footprint
+    /// fits, and the ceiling follows the space freed down to it. Returns what
+    /// is committed and the ceiling, when it is pending.
     fn pend_if_over(&self, limit: u64) -> Option<(u64, u64)> {
         // What admitted writes hold is promised already: the ceiling leaves
         // it room to land.
         let committed = self.committed();
-        if limit == 0 || committed <= limit {
-            self.pending.store(0, Ordering::Release);
-            return None;
-        }
-        let ceiling = self.ceiling_over(committed);
-        self.pending.store(ceiling, Ordering::Release);
-        Some((committed, ceiling))
+        let ceiling = match limit {
+            0 => None,
+            limit => self.ceiling_over(limit, committed),
+        };
+        self.pending.store(ceiling.unwrap_or(0), Ordering::Release);
+        ceiling.map(|ceiling| (committed, ceiling))
     }
 
-    /// The pending ceiling over `committed` bytes: the store's own work has
-    /// its room beside the one kept for the consensus.
-    fn ceiling_over(&self, committed: u64) -> u64 {
+    /// The pending ceiling `committed` bytes need over `limit`. Past the
+    /// limit the store's own work has [`Self::over_limit_room`], beside the
+    /// room kept for the consensus. At a limit that leaves less than the
+    /// latter the consensus alone has its room; `None` when the limit leaves
+    /// it.
+    fn ceiling_over(&self, limit: u64, committed: u64) -> Option<u64> {
         // Bounded by what the endpoint can hold.
-        committed + self.over_limit_room() + self.consensus_room.load(Ordering::Acquire)
+        let kept = committed + self.consensus_room();
+        if committed > limit {
+            Some(kept + self.over_limit_room())
+        } else {
+            (kept > limit).then_some(kept)
+        }
     }
 
     /// Keep room here from now on for the consensus records of a member: its
@@ -560,8 +567,12 @@ impl Footprint {
         // A file begun anew: its header and a record, in two units at most.
         let room = CONSENSUS_FILES * (2 * self.unit + MIN_AHEAD);
         let _promising = self.promising();
-        if self.consensus_room.swap(room, Ordering::AcqRel) != room {
-            // A ceiling that stands already gets the room on top.
+        if self.consensus_room.swap(room, Ordering::AcqRel) != room
+            && self.pending_limit().is_some()
+        {
+            // The ceiling gets the room on top. None is raised for a store
+            // within its limit: what of the room its consensus has taken is
+            // not given again at every open.
             self.pend_if_over(self.limit());
         }
     }
@@ -578,7 +589,7 @@ impl Footprint {
         if TAKING_CONSENSUS_ROOM.get() {
             0
         } else {
-            self.consensus_room.load(Ordering::Acquire)
+            self.consensus_room()
         }
     }
 
@@ -590,13 +601,14 @@ impl Footprint {
             committed_bytes = committed,
             hard_limit_bytes = self.limit(),
             pending_ceiling_bytes = ceiling,
-            "the endpoint holds more than its hard limit: client writes are refused \
-             until reclamation brings it under the limit; nothing is deleted to meet it"
+            "the endpoint holds more than its hard limit leaves room for: client writes \
+             are refused until reclamation brings it under the limit; nothing is \
+             deleted to meet it"
         );
     }
 
-    /// Lower the pending ceiling to what the endpoint holds now and
-    /// [`Self::over_limit_room`], ending it once the endpoint fits its limit.
+    /// Lower the pending ceiling to what the endpoint needs now
+    /// ([`Self::ceiling_over`]), ending it once the endpoint fits its limit.
     fn follow_pending(&self) {
         if self.pending.load(Ordering::Acquire) == 0 {
             return;
@@ -610,9 +622,8 @@ impl Footprint {
         }
         let limit = self.limit();
         let committed = self.committed();
-        if committed > limit {
-            let ceiling = pending.min(self.ceiling_over(committed));
-            self.pending.store(ceiling, Ordering::Release);
+        if let Some(ceiling) = self.ceiling_over(limit, committed) {
+            self.pending.store(pending.min(ceiling), Ordering::Release);
             return;
         }
         self.pending.store(0, Ordering::Release);

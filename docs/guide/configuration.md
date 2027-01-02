@@ -1273,7 +1273,8 @@ reclamation, compaction or the operator brings it under the limit; meanwhile its
 own work may grow at most the reserve (or 1 MiB, when the reserve of a small
 limit is less) past what it holds and has admitted, and a group member's
 consensus records by the room kept for them, so its flushes can land and hand
-back their journal. A database that fits its limit never passes it,
+back their journal. A limit lowered to just above what a group member holds
+gives its consensus records that room as well, and nothing else. A database that fits its limit never passes it,
 opening included. A flush of replayed writes that finds no room while the
 database opens leaves the writes in memory and their journal on disk, and runs
 again once room comes back. Opening also writes each tree's manifest anew before

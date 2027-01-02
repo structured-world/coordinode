@@ -122,6 +122,45 @@ fn other_growth_leaves_the_consensus_its_room_and_the_log_its_promises() {
     }
 }
 
+/// A limit lowered to what the endpoint holds, though not below it, leaves
+/// the consensus its room too, and the log what it was promised, until the
+/// endpoint fits the limit with both.
+/// Bug prevented: only a limit below what is held got a ceiling; at one just
+/// above it the next vote took the room of an entry let in, or had none.
+#[test]
+fn a_limit_lowered_to_what_is_held_leaves_the_consensus_its_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let footprint = opened(dir.path(), client_limit(200));
+    footprint.keep_consensus_room();
+    let kept = footprint.consensus_room();
+    let held = footprint.file(&dir.path().join("held"));
+    held.grow_to(150 * UNIT).unwrap();
+    let promised = footprint.admit_to_log(10 * UNIT, Admit::Client).unwrap();
+    let limit = 160 * UNIT;
+    footprint.set_limit(limit, 0);
+
+    let table = footprint.file(&dir.path().join("table"));
+    assert!(
+        table.grow_to(UNIT).is_err(),
+        "the store's own work has none"
+    );
+    {
+        let _taking = TakingConsensusRoom::enter();
+        let vote = footprint.file(&dir.path().join("vote"));
+        vote.grow_to(kept).unwrap();
+        let log = footprint.file(&dir.path().join("log"));
+        log.grow_to(10 * UNIT).unwrap();
+        assert!(vote.grow_to(kept + UNIT).is_err(), "no more than is kept");
+    }
+    drop(promised);
+    // Less than the room kept is free under the limit, then that much is.
+    let fits = limit - 10 * UNIT - 2 * kept;
+    held.truncate_to(fits + UNIT);
+    assert!(footprint.pending_limit().is_some());
+    held.truncate_to(fits);
+    assert_eq!(footprint.enforced_limit(), limit);
+}
+
 /// A flush refused room a log was promised runs again once the log gives
 /// that promise back. Bug prevented: no file gives anything then, and the
 /// flush would sleep with room free.

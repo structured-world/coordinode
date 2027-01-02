@@ -7802,13 +7802,11 @@ impl Deployment {
             }
         }
         // From here on the consensus writes its records beside everything else
-        // the store grows, to its log and to the member-local journal.
-        let log = self.select_oplog_endpoint(0)?.path.as_path();
-        let local = self.local_journal.as_ref().map(|local| local.segments());
-        for dir in core::iter::once(log).chain(local) {
-            if let Some(footprint) = self.footprints.for_path(dir) {
-                footprint.keep_consensus_room();
-            }
+        // the store grows: its log, the member-local journal and the second
+        // copy of its promise are all on this endpoint.
+        let endpoint = self.select_oplog_endpoint(0)?;
+        if let Some(footprint) = self.footprints.for_path(&endpoint.path) {
+            footprint.keep_consensus_room();
         }
         // Bound, whether by this call or before it: the log's tables release it.
         self.flushes_release_journal

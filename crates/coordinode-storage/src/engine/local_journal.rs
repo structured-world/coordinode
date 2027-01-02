@@ -443,11 +443,6 @@ impl LocalJournal {
         &self.log
     }
 
-    /// The directory its segments are in.
-    pub(crate) fn segments(&self) -> &Path {
-        &self.dir
-    }
-
     /// Run `cut` while no local record is appended, handing it the index the
     /// next one takes: every tree holds each entry below it, and none at or
     /// above it. Waits up to `limit` for the entries appended but still
