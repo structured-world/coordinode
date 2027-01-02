@@ -680,44 +680,39 @@ fn vector_decay_reverse_multiply_order() {
     assert_eq!(rows[0].get("title"), Some(&Value::String("fresh".into())),);
 }
 
-/// Missing anchor field → _recency evaluates to Null → decay factor = 1.0
-/// (fallback). Article without created_at still passes raw similarity.
+/// Without its anchor an article has no recency: the weighted score is NULL,
+/// as it reads in RETURN, and passes no threshold, written or bound. Its
+/// bare similarity passes.
 #[test]
-fn vector_decay_missing_anchor_uses_fallback() {
+fn vector_decay_without_its_anchor_passes_no_threshold() {
     let (mut db, _dir) = open_db();
     setup_vector_decay_schema(&mut db);
 
-    // Article WITHOUT created_at → anchor missing → _recency = Null → factor = 1.0
     db.execute_cypher("CREATE (a:Article {title: 'no_anchor', embedding: [1.0, 0.0, 0.0]})")
         .expect("create article without anchor");
 
-    let rows = db
-        .execute_cypher(
-            "MATCH (a:Article) \
-         WHERE vector_similarity(a.embedding, [1.0, 0.0, 0.0]) * a._recency > 0.5 \
-         RETURN a.title AS title",
-        )
-        .expect("query with missing anchor");
+    let score = "vector_similarity(a.embedding, [1.0, 0.0, 0.0])";
+    for (condition, found) in [
+        (format!("{score} * a._recency > 0.5"), 0),
+        (format!("{score} * a._recency > $min"), 0),
+        (format!("{score} > 0.5"), 1),
+    ] {
+        let params = [("min".to_string(), Value::Float(0.5))].into();
+        let rows = db
+            .execute_cypher_with_params(
+                &format!("MATCH (a:Article) WHERE {condition} RETURN a.title AS title"),
+                params,
+            )
+            .expect("query with missing anchor");
+        assert_eq!(rows.len(), found, "{condition}");
+    }
 
-    // _recency = Null → decay factor = 1.0 → score = 1.0 * 1.0 = 1.0 > 0.5 → passes
-    // Wait — actually eval_expr returns Null for missing computed field.
-    // In apply_decay_multiplier, Null → factor 1.0 (no attenuation).
-    // But the expression is `vector_similarity(...) * a._recency` which the PLANNER
-    // extracts as VectorFilter with decay_field. The decay_field evaluates to Null,
-    // and apply_decay_multiplier maps Null → 1.0.
-    //
-    // However, if the planner DIDN'T detect the pattern (e.g., it fell through to
-    // generic Filter), then eval_expr would compute Float(1.0) * Null = Null,
-    // and Null > 0.5 = false. This would mean the article is FILTERED OUT.
-    //
-    // Both behaviors are acceptable: the optimized path treats Null as 1.0 (no decay),
-    // the generic path treats Null * X = Null (filtered). Since we DO detect the pattern,
-    // the article should pass with factor=1.0.
-    assert_eq!(
-        rows.len(),
-        1,
-        "missing anchor → Null decay → factor 1.0 → passes"
-    );
+    let weighted = db
+        .execute_cypher(&format!(
+            "MATCH (a:Article) RETURN {score} * a._recency AS score"
+        ))
+        .expect("weighted score");
+    assert_eq!(weighted[0].get("score"), Some(&Value::Null));
 }
 
 /// Exponential decay formula: half-life behavior.
@@ -838,10 +833,10 @@ fn vector_decay_with_distance_function() {
     assert_eq!(rows[0].get("title"), Some(&Value::String("old".into())),);
 }
 
-/// Literal multiplier `vector_similarity() * 0.5 > threshold` should NOT be
-/// extracted as decay pattern — it falls through to generic Filter.
+/// `vector_similarity() * 0.5 > threshold`: a number weighs the score as a
+/// decay does.
 #[test]
-fn literal_multiplier_not_detected_as_decay() {
+fn a_number_weighs_a_similarity() {
     let (mut db, _dir) = open_db();
     setup_vector_decay_schema(&mut db);
 
@@ -856,8 +851,6 @@ fn literal_multiplier_not_detected_as_decay() {
     .expect("create");
 
     // similarity(self, self) = 1.0, × 0.5 = 0.5, > 0.4 → passes
-    // This uses literal 0.5, NOT a property reference — should fall through
-    // to generic Filter which evaluates the expression normally.
     let rows = db
         .execute_cypher(
             "MATCH (a:Article) \
@@ -866,16 +859,12 @@ fn literal_multiplier_not_detected_as_decay() {
         )
         .expect("literal multiplier query");
 
-    assert_eq!(
-        rows.len(),
-        1,
-        "literal multiplier should work via generic Filter"
-    );
+    assert_eq!(rows.len(), 1, "a number weighs the score as written");
 }
 
-/// EXPLAIN output shows `* decay` annotation when decay pattern detected.
+/// EXPLAIN names the computed property that weighs the score.
 #[test]
-fn explain_shows_decay_annotation() {
+fn explain_names_the_computed_weight() {
     let (mut db, _dir) = open_db();
     setup_vector_decay_schema(&mut db);
 
@@ -898,8 +887,8 @@ fn explain_shows_decay_annotation() {
         .expect("explain decay query");
 
     assert!(
-        explain.contains("* decay"),
-        "EXPLAIN should show '* decay' annotation, got: {explain}"
+        explain.contains("* a._recency > 0.5"),
+        "the weight by its name: {explain}"
     );
 }
 

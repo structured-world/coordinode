@@ -1796,6 +1796,65 @@ fn push_down_no_traverse_no_decision_attached() {
     }
 }
 
+/// `< 0.5`.
+fn below_half() -> ScoreCondition {
+    ScoreCondition {
+        comparison: crate::plan::expr::BinOp::Lt,
+        threshold: crate::plan::expr::Expr::Literal(Value::Float(0.5)),
+        weight: None,
+    }
+}
+
+/// EXPLAIN names the comparison that is made, the threshold as it is given
+/// and the weight, on a node and on a relationship.
+#[test]
+fn a_vector_condition_is_explained_as_it_was_written() {
+    for (condition, explained) in [
+        ("vector_dot(x.emb, $q) >= 0.5", "vector_dot >= 0.5"),
+        ("vector_dot(x.emb, $q) <= $max", "vector_dot <= $max"),
+        ("$min < vector_dot(x.emb, $q)", "vector_dot > $min"),
+        (
+            "x.weight * vector_dot(x.emb, $q) < 1",
+            "vector_dot * x.weight < 1",
+        ),
+        (
+            "vector_dot(x.emb, $q) * x.boost < 1",
+            "vector_dot * x.boost < 1",
+        ),
+        (
+            "vector_dot(x.emb, $q) * x.rank.weight < 1",
+            "vector_dot * x.rank.weight < 1",
+        ),
+        ("vector_dot(x.emb, $q) * w < 1", "vector_dot * w < 1"),
+        (
+            "other * vector_dot(x.emb, $q) < 1",
+            "vector_dot * other < 1",
+        ),
+        (
+            "vector_dot(x.emb, $q) * $w > -$min",
+            "vector_dot * $w > -$min",
+        ),
+        ("0.5 * vector_dot(x.emb, $q) > 0", "vector_dot * 0.5 > 0"),
+    ] {
+        for (matched, operator) in [
+            ("WITH 0.5 AS w, 2 AS other MATCH (x:Spot)", "VectorFilter("),
+            (
+                "MATCH (f:From) WITH f, f.w AS w, f.o AS other MATCH (f)-[x:TO]->(:Spot)",
+                "EdgeVectorSearch(",
+            ),
+        ] {
+            let query = format!("{matched} WHERE {condition} RETURN x.name");
+            let plan = build_logical_plan(&parse(&query).expect("parse")).expect("plan");
+            let text = plan.explain();
+            let line = text
+                .lines()
+                .find(|line| line.contains(operator))
+                .unwrap_or_else(|| panic!("{query}: no {operator} in\n{text}"));
+            assert!(line.contains(explained), "{query}: {line}");
+        }
+    }
+}
+
 #[test]
 fn push_down_invariant_teeth_catches_unannotated_violation() {
     // Teeth check: the invariant assertion MUST detect a deliberate
@@ -1835,9 +1894,7 @@ fn push_down_invariant_teeth_catches_unannotated_violation() {
         }),
         query_vector: nx(Expr::Literal(Value::Array(vec![]))),
         function: "vector_distance".to_string(),
-        less_than: true,
-        threshold: 0.5,
-        decay_field: None,
+        condition: below_half(),
         push_down: None, // ← deliberate violation
     };
 
@@ -1891,9 +1948,7 @@ fn push_down_invariant_passes_when_decision_attached() {
         }),
         query_vector: nx(Expr::Literal(Value::Array(vec![]))),
         function: "vector_distance".to_string(),
-        less_than: true,
-        threshold: 0.5,
-        decay_field: None,
+        condition: below_half(),
         push_down: Some(decision),
     };
     assert_push_down_invariant(&valid).expect("plan with decision attached must pass");
@@ -2064,9 +2119,7 @@ fn nested_vector_filters_both_get_push_down_decisions() {
             }),
             query_vector: nx(Expr::Literal(Value::Array(vec![]))),
             function: "vector_distance".to_string(),
-            less_than: true,
-            threshold: 0.5,
-            decay_field: None,
+            condition: below_half(),
             push_down: None,
         }
     }

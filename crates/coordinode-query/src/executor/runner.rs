@@ -7260,18 +7260,10 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             vector_expr,
             query_vector,
             function,
-            less_than,
-            threshold,
-            decay_field,
+            condition,
             push_down,
         } => {
             let rows = execute_op(input, ctx)?;
-            let score_params = VectorScoreParams {
-                function,
-                less_than: *less_than,
-                threshold: *threshold,
-                decay_field: decay_field.as_ref(),
-            };
 
             // A threshold predicate defines a SET ("every row whose score
             // passes τ"), not a ranking, so it is evaluated exactly over the
@@ -7299,7 +7291,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
                 candidates = rows.len(),
                 "vector_filter: exact evaluation over the materialised candidate set"
             );
-            keep_scoring(&rows, vector_expr, query_vector, &score_params, ctx)
+            keep_scoring(&rows, vector_expr, query_vector, function, condition, ctx)
         }
 
         LogicalOp::VectorTopK {
@@ -7413,20 +7405,21 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             vector_expr,
             query_vector,
             function,
-            less_than,
-            threshold,
+            condition,
             ..
         } => {
             let rows = execute_op(input, ctx)?;
-            let edge_params = VectorScoreParams {
-                function,
-                less_than: *less_than,
-                threshold: *threshold,
-                decay_field: None,
-            };
             // One distance per row, and the rows it keeps.
             ctx.budget.work(rows.len() as u64)?;
-            let kept = execute_vector_filter(&rows, vector_expr, query_vector, &edge_params)?;
+            let outer = ctx.correlated_row.as_ref();
+            let kept = execute_vector_filter(
+                &rows,
+                vector_expr,
+                query_vector,
+                function,
+                condition,
+                outer,
+            )?;
             charge_returned(ctx, 0, kept)
         }
 
@@ -8834,17 +8827,19 @@ fn execute_project(
     Ok(result)
 }
 
-/// Those of `rows` whose exact score passes the threshold of `score`.
+/// Those of `rows` whose exact score by `function` meets `condition`.
 fn keep_scoring(
     rows: &[Row],
     vector_expr: &crate::plan::expr::Expr,
     query_vector: &crate::plan::expr::Expr,
-    score: &VectorScoreParams<'_>,
+    function: &str,
+    condition: &crate::planner::logical::ScoreCondition,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
     // One distance per row, and the rows it keeps.
     ctx.budget.work(rows.len() as u64)?;
-    let kept = execute_vector_filter(rows, vector_expr, query_vector, score)?;
+    let outer = ctx.correlated_row.as_ref();
+    let kept = execute_vector_filter(rows, vector_expr, query_vector, function, condition, outer)?;
     let kept = charge_returned(ctx, 0, kept)?;
     // In snapshot/exact mode, apply MVCC visibility post-filter.
     // For brute-force path, rows are already MVCC-consistent from
@@ -15117,14 +15112,6 @@ fn warn_on_divergence(
     false
 }
 
-/// Parameters for vector score filtering (threshold comparison + optional decay).
-struct VectorScoreParams<'a> {
-    function: &'a str,
-    less_than: bool,
-    threshold: f64,
-    decay_field: Option<&'a crate::plan::expr::Expr>,
-}
-
 /// Threshold below which brute-force top-K is used regardless of HNSW availability.
 ///
 /// For small row sets (e.g. after a selective filter or traversal), computing
@@ -15515,40 +15502,29 @@ fn is_vector_value(val: &Value) -> bool {
     }
 }
 
-/// VectorFilter: evaluate vector distance/similarity per row and filter.
-///
-/// For each row, compute vector function(vector_expr, query_vector),
-/// compare against threshold. Keep rows that pass the comparison.
-/// Apply decay multiplier to a raw vector score when a decay field is present.
-fn apply_decay_multiplier(
-    raw_score: f64,
-    decay_field: Option<&crate::plan::expr::Expr>,
-    row: &Row,
-) -> Result<f64, EvalError> {
-    Ok(if let Some(decay_expr) = decay_field {
-        let decay_val = eval_neutral(decay_expr, row)?;
-        let decay_factor = match decay_val {
-            Value::Float(f) => f,
-            Value::Int(i) => i as f64,
-            _ => 1.0, // missing decay → no attenuation
-        };
-        raw_score * decay_factor
-    } else {
-        raw_score
-    })
-}
-
+/// The rows of `rows` whose score `function(vector_expr, query_vector)` meets
+/// `condition`, each with its score for `hybrid_score`. The condition is
+/// evaluated as the expression it was written as, so a NULL weight or
+/// threshold passes no row.
 fn execute_vector_filter(
     rows: &[Row],
     vector_expr: &crate::plan::expr::Expr,
     query_vector: &crate::plan::expr::Expr,
-    params: &VectorScoreParams<'_>,
+    function: &str,
+    condition: &crate::planner::logical::ScoreCondition,
+    outer: Option<&Row>,
 ) -> Result<Vec<Row>, ExecutionError> {
+    use crate::plan::expr::BinOp;
+
     let mut results = Vec::new();
+    // It reads nothing of a row.
+    let threshold = eval_neutral(&condition.threshold, &Row::new())?;
 
     for row in rows {
-        let vec_val = eval_neutral(vector_expr, row)?;
-        let query_val = eval_neutral(query_vector, row)?;
+        let merged = outer.map(|outer| correlation_scope(outer, row));
+        let scope = merged.as_ref().unwrap_or(row);
+        let vec_val = eval_neutral(vector_expr, scope)?;
+        let query_val = eval_neutral(query_vector, scope)?;
 
         // Coerce values to f32 vectors
         let vec_a = coerce_value_to_vec(&vec_val);
@@ -15560,17 +15536,14 @@ fn execute_vector_filter(
 
         // The exact score the scalar call returns: a threshold passes the
         // same rows whichever plan evaluates it.
-        let raw_score = vector_function_score(params.function, &a, &b)?;
+        let raw_score = vector_function_score(function, &a, &b)?;
 
-        let score = apply_decay_multiplier(raw_score, params.decay_field, row)?;
+        let mut score = Value::Float(raw_score);
+        if let Some(weight) = &condition.weight {
+            score = eval_binary_op(&score, BinOp::Mul, &eval_neutral(weight, scope)?)?;
+        }
 
-        let passes = if params.less_than {
-            score < params.threshold
-        } else {
-            score > params.threshold
-        };
-
-        if passes {
+        if is_truthy(&eval_binary_op(&score, condition.comparison, &threshold)?) {
             // Cache the raw (pre-decay) vector score + function name so downstream
             // scalars like `hybrid_score(node, query)` can normalize and blend it
             // with `__text_score__`. Raw (not decay-adjusted) because hybrid_score
@@ -15579,7 +15552,7 @@ fn execute_vector_filter(
             out_row.insert("__vector_score__".to_string(), Value::Float(raw_score));
             out_row.insert(
                 "__vector_function__".to_string(),
-                Value::String(params.function.to_string()),
+                Value::String(function.to_string()),
             );
             results.push(out_row);
         }
@@ -15715,14 +15688,15 @@ fn resolve_rank_fuse_method(
         }
     }
 
-    // Fallback: brute-force vector if any row evaluates the method to a Vector.
-    // Covers edge vector properties (no query-time edge HNSW registry yet) and
-    // schemaless vectors. Text fields MUST have a full-text index — no fallback.
+    // Fallback: brute-force vector if any row evaluates the method to a vector
+    // or a list of numbers standing for one. Covers edge vector properties (no
+    // query-time edge HNSW registry yet) and schemaless vectors. Text fields
+    // MUST have a full-text index — no fallback.
     // `any` short-circuits, so a row that fails to evaluate stops the scan with
     // that failure rather than being read as "not a vector".
     let mut any_vector = false;
     for row in rows.iter() {
-        if matches!(eval_neutral(method_expr, row)?, Value::Vector(_)) {
+        if is_vector_value(&eval_neutral(method_expr, row)?) {
             any_vector = true;
             break;
         }
@@ -16463,14 +16437,8 @@ fn execute_maxsim_top_k(
         return Ok(Vec::new());
     }
 
-    let query_val = eval_neutral(query_expr, &Row::new())?;
-    let query = coerce_value_to_multi_vector(&query_val);
-    let Some(query) = query else {
-        // Mirror the scalar's degenerate behaviour: missing / malformed
-        // query yields no rows rather than a hard error so a plan that
-        // pre-binds a stale parameter still completes.
-        return Ok(Vec::new());
-    };
+    // Without a query every score is NULL, as the scalar answers.
+    let query = coerce_value_to_multi_vector(&eval_neutral(query_expr, &Row::new())?);
 
     use std::cmp::Ordering;
     use std::collections::BinaryHeap;
@@ -16479,14 +16447,15 @@ fn execute_maxsim_top_k(
     ctx.budget.work(rows.len() as u64)?;
     let budget = Arc::clone(&ctx.budget);
     let _ranking =
-        budget.reserve(((k.saturating_add(1)) * core::mem::size_of::<(f64, usize)>()) as u64)?;
+        budget.reserve(((k.saturating_add(1)) * core::mem::size_of::<Scored>()) as u64)?;
 
     // Wrap (score, row_index) so we can use the std BinaryHeap as a
     // bounded min-heap on score. The row index is the tie-breaker and
-    // keeps the heap order deterministic when scores collide.
+    // keeps the heap order deterministic when scores collide. No score is
+    // NULL, which a descending order has before every score.
     #[derive(Debug)]
     struct Scored {
-        score: f64,
+        score: Option<f64>,
         idx: usize,
     }
     impl Eq for Scored {}
@@ -16499,10 +16468,11 @@ fn execute_maxsim_top_k(
         fn cmp(&self, other: &Self) -> Ordering {
             // The lowest score at the top (exact scores are finite, so the
             // total order is the numeric one), then natural idx order.
-            other
-                .score
-                .total_cmp(&self.score)
-                .then_with(|| self.idx.cmp(&other.idx))
+            let by_score = match (self.score, other.score) {
+                (Some(own), Some(others)) => others.total_cmp(&own),
+                (own, others) => own.is_some().cmp(&others.is_some()),
+            };
+            by_score.then_with(|| self.idx.cmp(&other.idx))
         }
     }
     impl PartialOrd for Scored {
@@ -16514,11 +16484,13 @@ fn execute_maxsim_top_k(
     let mut heap: BinaryHeap<Scored> = BinaryHeap::with_capacity(k.saturating_add(1));
 
     for (idx, row) in rows.iter().enumerate() {
-        let doc_val = eval_neutral(doc_expr, row)?;
-        let Some(doc) = coerce_value_to_multi_vector(&doc_val) else {
-            continue;
+        let doc = coerce_value_to_multi_vector(&eval_neutral(doc_expr, row)?);
+        let score = match (&doc, &query) {
+            (Some(doc), Some(query)) => {
+                Some(coordinode_vector::metrics::exact::maxsim(doc, query)?)
+            }
+            _ => None,
         };
-        let score = coordinode_vector::metrics::exact::maxsim(&doc, &query)?;
         heap.push(Scored { score, idx });
         if heap.len() > k {
             heap.pop();
@@ -16535,7 +16507,10 @@ fn execute_maxsim_top_k(
     for pick in picks {
         let mut row = rows[pick.idx].clone();
         if let Some(alias) = score_alias {
-            row.insert(alias.to_string(), Value::Float(pick.score));
+            row.insert(
+                alias.to_string(),
+                pick.score.map_or(Value::Null, Value::Float),
+            );
         }
         out.push(row);
     }
@@ -17578,9 +17553,28 @@ fn collect_filter_variables(op: &LogicalOp, vars: &mut Vec<String>) {
             collect_filter_variables(left, vars);
             collect_filter_variables(right, vars);
         }
-        LogicalOp::VectorFilter { input, .. }
-        | LogicalOp::EdgeVectorSearch { input, .. }
-        | LogicalOp::TextFilter { input, .. }
+        LogicalOp::VectorFilter {
+            input,
+            vector_expr,
+            query_vector,
+            condition,
+            ..
+        }
+        | LogicalOp::EdgeVectorSearch {
+            input,
+            vector_expr,
+            query_vector,
+            condition,
+            ..
+        } => {
+            // The threshold reads no row.
+            let read = [vector_expr, query_vector];
+            for expr in read.into_iter().chain(&condition.weight) {
+                collect_expr_vars(expr, vars);
+            }
+            collect_filter_variables(input, vars);
+        }
+        LogicalOp::TextFilter { input, .. }
         | LogicalOp::EncryptedFilter { input, .. }
         | LogicalOp::ShortestPath { input, .. } => collect_filter_variables(input, vars),
         _ => {}

@@ -384,6 +384,15 @@ fn sort_without_limit_no_knn() {
 
 // --- VectorWithoutPreFilter tests ---
 
+/// `< 0.5`.
+fn below_half() -> crate::planner::logical::ScoreCondition {
+    crate::planner::logical::ScoreCondition {
+        comparison: crate::plan::expr::BinOp::Lt,
+        threshold: nx(Expr::Literal(Value::Float(0.5))),
+        weight: None,
+    }
+}
+
 /// VectorFilter directly on NodeScan → suggests pre-filter.
 #[test]
 fn vector_without_prefilter_detected() {
@@ -395,9 +404,7 @@ fn vector_without_prefilter_detected() {
         }),
         query_vector: nx(Expr::Literal(Value::Array(vec![]))),
         function: "vector_distance".to_string(),
-        less_than: true,
-        threshold: 0.5,
-        decay_field: None,
+        condition: below_half(),
         push_down: None,
     });
     let suggestions = detect_suggestions(&p, None);
@@ -433,9 +440,7 @@ fn vector_with_prefilter_ok() {
         }),
         query_vector: nx(Expr::Literal(Value::Array(vec![]))),
         function: "vector_distance".to_string(),
-        less_than: true,
-        threshold: 0.5,
-        decay_field: None,
+        condition: below_half(),
         push_down: None,
     });
     let suggestions = detect_suggestions(&p, None);

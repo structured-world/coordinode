@@ -88,6 +88,8 @@ mod integration {
     mod validated_extra;
     mod vector_index_build_lifecycle;
     mod vector_index_ddl;
+    mod vector_predicates;
+    mod vector_ranking;
     mod volatile;
     mod without_tenancy;
 }
