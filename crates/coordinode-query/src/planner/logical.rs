@@ -845,8 +845,7 @@ pub enum LogicalOp {
         predicate: Option<VectorPredicate>,
     },
 
-    /// Full-text search filter: evaluates text_match() per row.
-    /// Extracted from WHERE clause when planner detects text_match() predicate.
+    /// Keep rows whose node occurs in the matching postings for `text_match`.
     TextFilter {
         input: Box<LogicalOp>,
         /// Expression for the text field (e.g., a.body).
@@ -854,11 +853,13 @@ pub enum LogicalOp {
         /// The label the pattern below proves every searched node carries;
         /// `None` when only the rows tell which index to search.
         label: Option<String>,
-        /// Query string literal.
-        query_string: String,
-        /// Optional language for query tokenization (3-arg text_match).
-        /// When None, uses the index's default language.
-        language: Option<String>,
+        /// The text searched for: a literal, or the parameter each call binds.
+        query: crate::plan::expr::Expr,
+        /// Optional language for query tokenization (3-arg text_match), given
+        /// as `query` is. When None, uses the index's default language.
+        language: Option<crate::plan::expr::Expr>,
+        /// A private column for this predicate when a row has multiple scores.
+        score_column: Option<String>,
     },
 
     /// Encrypted search filter: evaluates encrypted_match() per row.
@@ -1058,11 +1059,12 @@ pub enum LogicalOp {
         property: String,
         /// Row binding name for the fetched node (the MATCH variable).
         binding: String,
-        /// Query string literal.
-        query_string: String,
-        /// Optional language for query tokenization; the index's default
-        /// when None.
-        language: Option<String>,
+        /// The text searched for: a literal, or the parameter each call binds.
+        query: crate::plan::expr::Expr,
+        /// A literal or a parameter selecting the analyzer. Omit for the index default.
+        language: Option<crate::plan::expr::Expr>,
+        /// The score column requested from the filter replaced by this scan.
+        score_column: Option<String>,
     },
 
     /// `FOREACH (variable IN list | body)`: for each input row and each element
@@ -1343,7 +1345,7 @@ impl LogicalOp {
 
     /// Call `f` on each direct child of this operator: the operators it runs,
     /// the MERGE and UPSERT patterns among them, and its own expressions.
-    pub(crate) fn for_each_child_mut(&mut self, f: &mut impl FnMut(OpChild<'_>)) {
+    pub(crate) fn for_each_child_mut<'a>(&'a mut self, f: &mut impl FnMut(OpChild<'a>)) {
         match self {
             // Opaque extension payload carries no expressions.
             LogicalOp::Extension { .. } => {}
@@ -1443,9 +1445,19 @@ impl LogicalOp {
             }
             LogicalOp::RemoveOp { input, .. }
             | LogicalOp::Delete { input, .. }
-            | LogicalOp::TextFilter { input, .. }
             | LogicalOp::ShortestPath { input, .. }
             | LogicalOp::RedirectEdges { input, .. } => f(OpChild::Op(input)),
+            LogicalOp::TextFilter {
+                input,
+                text_expr,
+                query,
+                language,
+                ..
+            } => {
+                f(OpChild::Op(input));
+                f(OpChild::Expr(text_expr));
+                for_each_text_argument(query, language, f);
+            }
             LogicalOp::DetachDocument {
                 input, transfer, ..
             }
@@ -1513,8 +1525,9 @@ impl LogicalOp {
                 f(OpChild::Expr(query_vector));
             }
             LogicalOp::HnswScan { query_vector, .. } => f(OpChild::Expr(query_vector)),
-            // The query string is a literal the planner extracted.
-            LogicalOp::TextIndexScan { .. } => {}
+            LogicalOp::TextIndexScan {
+                query, language, ..
+            } => for_each_text_argument(query, language, f),
             LogicalOp::MaxSimTopK {
                 input,
                 doc_expr,
@@ -1642,10 +1655,22 @@ pub(crate) enum OpChild<'a> {
     Expr(&'a mut crate::plan::expr::Expr),
 }
 
+/// A filter and its index scan bind the same search arguments.
+fn for_each_text_argument<'a>(
+    query: &'a mut crate::plan::expr::Expr,
+    language: &'a mut Option<crate::plan::expr::Expr>,
+    f: &mut impl FnMut(OpChild<'a>),
+) {
+    f(OpChild::Expr(query));
+    if let Some(language) = language {
+        f(OpChild::Expr(language));
+    }
+}
+
 /// Call `f` on the expression each named property is given or compared to.
-fn for_each_property_expr(
-    properties: &mut [(String, crate::plan::expr::Expr)],
-    f: &mut impl FnMut(OpChild<'_>),
+fn for_each_property_expr<'a>(
+    properties: &'a mut [(String, crate::plan::expr::Expr)],
+    f: &mut impl FnMut(OpChild<'a>),
 ) {
     for (_, expr) in properties {
         f(OpChild::Expr(expr));
@@ -1653,7 +1678,7 @@ fn for_each_property_expr(
 }
 
 /// Call `f` on the expressions of SET `items`.
-fn for_each_set_expr(items: &mut [crate::plan::SetItem], f: &mut impl FnMut(OpChild<'_>)) {
+fn for_each_set_expr<'a>(items: &'a mut [crate::plan::SetItem], f: &mut impl FnMut(OpChild<'a>)) {
     use crate::plan::SetItem;
     for item in items {
         match item {
@@ -2635,6 +2660,25 @@ fn label_kind(auxiliary: bool, implies: &[String]) -> String {
     }
 }
 
+/// Show the search arguments without expanding parameters.
+fn explain_text_search(
+    query: &crate::plan::expr::Expr,
+    language: Option<&crate::plan::expr::Expr>,
+) -> String {
+    use crate::plan::expr::Expr;
+    let argument = |arg: &Expr| match arg {
+        Expr::Literal(Value::String(text)) => format!("\"{text}\""),
+        Expr::Parameter(name) => format!("${name}"),
+        other => format!("{other:?}"),
+    };
+    let language = language.map(|l| format!(", language: {}", argument(l)));
+    format!(
+        "text_match {}{}",
+        argument(query),
+        language.unwrap_or_default()
+    )
+}
+
 /// Append `op` and its inputs to `output`, a line each, the inputs indented
 /// beneath it.
 fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
@@ -2692,15 +2736,13 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             label,
             property,
             binding,
-            query_string,
+            query,
             language,
+            ..
         } => {
-            let language = language
-                .as_deref()
-                .map(|l| format!(", language: \"{l}\""))
-                .unwrap_or_default();
+            let searched = explain_text_search(query, language.as_ref());
             output.push_str(&format!(
-                "{prefix}TextIndexScan({binding}:{label}({property}), text_match \"{query_string}\"{language})\n"
+                "{prefix}TextIndexScan({binding}:{label}({property}), {searched})\n"
             ));
         }
         LogicalOp::Traverse {
@@ -3011,17 +3053,12 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
         }
         LogicalOp::TextFilter {
             input,
-            query_string,
+            query,
             language,
             ..
         } => {
-            let language = language
-                .as_ref()
-                .map(|l| format!(", language: \"{l}\""))
-                .unwrap_or_default();
-            output.push_str(&format!(
-                "{prefix}TextFilter(text_match \"{query_string}\"{language})\n"
-            ));
+            let searched = explain_text_search(query, language.as_ref());
+            output.push_str(&format!("{prefix}TextFilter({searched})\n"));
             explain_op(input, indent + 1, output);
         }
         LogicalOp::EncryptedFilter { input, .. } => {

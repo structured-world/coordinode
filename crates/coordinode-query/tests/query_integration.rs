@@ -7411,17 +7411,17 @@ fn text_match_3arg_planner_extracts_language() {
 
     let tf = find_text_filter(&plan.root).expect("plan should contain TextFilter");
     if let LogicalOp::TextFilter {
-        language,
-        query_string,
-        ..
+        language, query, ..
     } = tf
     {
+        use coordinode_query::plan::expr::Expr;
+        let literal = |text: &str| Expr::Literal(Value::String(text.into()));
         assert_eq!(
-            language.as_deref(),
-            Some("russian"),
+            language.as_ref(),
+            Some(&literal("russian")),
             "language should be 'russian'"
         );
-        assert_eq!(query_string, "hello");
+        assert_eq!(query, &literal("hello"));
     } else {
         panic!("expected TextFilter");
     }
@@ -12223,7 +12223,7 @@ fn read_consistency_exact_carries_to_vector_consistency() {
 /// without it every vector top-K materialises the entire label.
 #[test]
 fn hnsw_scan_executor_returns_index_top_k() {
-    use coordinode_query::cypher::ast::Expr;
+    use coordinode_query::plan::Expr;
     use coordinode_query::planner::logical::{LogicalOp, LogicalPlan};
     use coordinode_vector::hnsw::{HnswConfig, HnswIndex};
 
@@ -12291,10 +12291,7 @@ fn hnsw_scan_executor_returns_index_top_k() {
             label: "Item".to_string(),
             property: "embedding".to_string(),
             binding: "n".to_string(),
-            query_vector: coordinode_query::planner::lower_expr(&Expr::Literal(Value::Array(
-                vec![Value::Float(0.0), Value::Float(0.0)],
-            )))
-            .expect("lower test expression"),
+            query_vector: Expr::Literal(Value::Array(vec![Value::Float(0.0), Value::Float(0.0)])),
             k: 2,
             function: "vector_distance".to_string(),
             distance_alias: Some("_dist".to_string()),

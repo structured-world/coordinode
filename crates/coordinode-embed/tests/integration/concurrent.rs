@@ -12,6 +12,7 @@ use std::thread;
 use coordinode_core::graph::intern::FieldInterner;
 use coordinode_core::graph::node::{NodeId, NodeIdAllocator};
 use coordinode_core::graph::types::Value;
+use coordinode_cypher::syntax::Value as Literal;
 use coordinode_query::cypher::ast::Expr;
 use coordinode_query::executor::runner::{ExecutionError, execute};
 use coordinode_query::plan::SetItem;
@@ -36,13 +37,13 @@ fn upsert_plan(name: &str, age: i64) -> LogicalPlan {
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String(name.to_string()))),
+                    nx(Expr::Literal(Literal::String(name.to_string()))),
                 )],
             }),
             on_match: vec![SetItem::Property {
                 variable: "n".into(),
                 property: "age".into(),
-                expr: nx(Expr::Literal(Value::Int(age))),
+                expr: nx(Expr::Literal(Literal::Int(age))),
             }],
             on_create: Box::new(LogicalOp::Empty),
         },
@@ -60,8 +61,11 @@ fn create_user_plan(name: &str, age: i64) -> LogicalPlan {
             variable: Some("n".into()),
             labels: vec!["User".into()],
             properties: vec![
-                ("name".into(), nx(Expr::Literal(Value::String(name.into())))),
-                ("age".into(), nx(Expr::Literal(Value::Int(age)))),
+                (
+                    "name".into(),
+                    nx(Expr::Literal(Literal::String(name.into()))),
+                ),
+                ("age".into(), nx(Expr::Literal(Literal::Int(age)))),
             ],
         },
     }
@@ -87,7 +91,7 @@ fn read_user_age(
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String(target_name.into()))),
+                    nx(Expr::Literal(Literal::String(target_name.into()))),
                 )],
             }),
             items: vec![coordinode_query::planner::logical::ProjectItem {

@@ -86,6 +86,7 @@ uuid = { version = "1", features = ["v4"] }
 coordinode-workspace-hack = { version = "0.1", path = "../coordinode-workspace-hack" }
 
 [dev-dependencies]
+coordinode-cypher = { workspace = true }
 # The crate's own tests pause its index workers. Without its default
 # features, so a build without `tenancy` tests without it.
 coordinode-embed = { path = ".", default-features = false, features = ["test-hooks"] }

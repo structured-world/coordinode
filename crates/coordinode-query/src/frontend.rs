@@ -9,6 +9,7 @@
 //! currently only) implementation; a SQL frontend plugs in here without
 //! touching anything below the IR.
 
+mod writes;
 use crate::cypher::{ParseError, SemanticError};
 use crate::planner::builder::PlanError;
 use crate::planner::logical::LogicalPlan;
@@ -149,9 +150,9 @@ impl QueryFrontend for CypherFrontend {
         });
         // Every procedure the statement calls is visited unless a clause
         // already writes, which settles it.
-        let calls = core::cell::RefCell::new(Vec::new());
-        let clauses = ast.is_write(&|name| {
-            calls.borrow_mut().push(name.to_owned());
+        let mut calls = Vec::new();
+        let clauses = writes::is_write(&ast, |name| {
+            calls.push(name.to_owned());
             false
         });
         Ok(ParsedQuery {
@@ -160,10 +161,7 @@ impl QueryFrontend for CypherFrontend {
             fingerprint,
             vector_consistency_hinted,
             vector_build_wait,
-            writes: StatementWrites {
-                clauses,
-                calls: calls.into_inner(),
-            },
+            writes: StatementWrites { clauses, calls },
             text_searches,
             asked_revisions,
         })

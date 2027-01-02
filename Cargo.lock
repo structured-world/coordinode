@@ -840,10 +840,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "coordinode-cypher"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "818b8ebf077db377643d0da73efd55fad1f6d00da1605310f56ca3f2dba9b2b9"
+dependencies = [
+ "pest",
+ "serde",
+ "thiserror 2.0.27",
+]
+
+[[package]]
 name = "coordinode-embed"
 version = "0.21.1"
 dependencies = [
  "coordinode-core",
+ "coordinode-cypher",
  "coordinode-embed",
  "coordinode-lsm-tree",
  "coordinode-modality",
@@ -985,6 +997,7 @@ version = "0.21.1"
 dependencies = [
  "coordinode-cluster",
  "coordinode-core",
+ "coordinode-cypher",
  "coordinode-embed",
  "coordinode-modality",
  "coordinode-search",
@@ -995,7 +1008,6 @@ dependencies = [
  "criterion",
  "metrics",
  "parking_lot 0.13.0",
- "pest",
  "rand 0.10.5",
  "rayon",
  "regex",
@@ -1372,6 +1384,7 @@ dependencies = [
  "cmov",
  "colorchoice",
  "const-oid",
+ "coordinode-cypher",
  "core_detect",
  "cpubits",
  "cpufeatures 0.3.2",

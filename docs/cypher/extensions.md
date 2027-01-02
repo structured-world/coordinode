@@ -375,6 +375,18 @@ WHERE text_match(doc.body, "name^3 OR description^1")
 
 Words side by side are alternatives (`raft paxos` is `raft OR paxos`); `AND` binds tighter than `OR`, `NOT` excludes the word or group after it, and the operators are upper case (`and` is searched as a word). Words and phrases go through the index's language pipeline, so `systems` finds documents stored with `system`. A fuzzy or prefix word is lower-cased but not stemmed, as in Lucene: the distance counts edits between the typed word and the stored one. An edit is an insertion, a deletion, a substitution or a swap of neighbouring letters. A malformed query (an unclosed parenthesis or quote, an operator with nothing after it, a distance above 2) is refused with an error rather than searched as plain words.
 
+The query is a string literal or a parameter, `text_match(doc.body, $text)`, and each call searches for the text it binds. `NULL` matches nothing. Missing parameters and other non-string values raise an error.
+
+Use the same field and search argument in `text_score` as in the matching predicate. Each score comes from its own search, even if both searches use the same field. For example, the following query returns both scores and ranks the documents by the first one.
+
+```cypher
+MATCH (doc:Document)
+WHERE text_match(doc.body, $topic) AND text_match(doc.body, $detail)
+RETURN doc.title, text_score(doc.body, $topic) AS relevance,
+       text_score(doc.body, $detail) AS detail
+ORDER BY relevance DESC
+```
+
 ### Supported Languages {#supported-languages}
 
 **Single-word stemming (30+ languages):** Arabic, Armenian, Basque, Catalan, Danish, Dutch, English, Finnish, French, German, Greek, Hindi, Hungarian, Indonesian, Irish, Italian, Lithuanian, Nepali, Norwegian, Portuguese, Romanian, Russian, Serbian, Spanish, Swedish, Tamil, Turkish, Ukrainian, Yiddish.
@@ -399,7 +411,7 @@ Changing or removing that property alone re-reads the node's text: the writing t
 
 **Which language a query is read in**, the first that applies:
 
-1. The language named by the third argument of `text_match`, a string literal: `text_match(n.body, "Kindern", "german")`. With `"auto_detect"` it is detected in each word outside quotes, and in each quoted phrase as a whole, on its own: more words beside it do not help, and the language of one word is a guess. What is of no language detected is not stemmed. Name the language instead where it is known.
+1. The language named by the third argument of `text_match`, a string literal or a parameter: `text_match(n.body, "Kindern", "german")`. With `"auto_detect"` it is detected in each word outside quotes, and in each quoted phrase as a whole, on its own: more words beside it do not help, and the language of one word is a guess. What is of no language detected is not stemmed. Name the language instead where it is known.
 2. The analyzer named for the field, other than `auto_detect`.
 3. The default language of the index: `DEFAULT LANGUAGE`, or `LANGUAGE` after a single property; `english` when the index declares none.
 

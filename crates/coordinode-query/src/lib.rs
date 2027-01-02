@@ -5,10 +5,10 @@
 #![deny(clippy::disallowed_types)]
 
 pub mod advisor;
-pub mod cypher;
+pub use coordinode_cypher::cypher;
 pub mod executor;
 pub mod frontend;
-pub mod function;
+pub use coordinode_cypher::function;
 pub mod graphql;
 pub mod index;
 pub mod plan;

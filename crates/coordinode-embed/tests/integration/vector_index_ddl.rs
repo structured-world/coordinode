@@ -2813,10 +2813,11 @@ fn a_vector_replaced_after_a_reopen_ranks_where_it_is_now() {
     );
 }
 
-/// REMOVE a.embedding removes the property from the HNSW index.
-/// The node itself remains but is no longer indexed.
+/// A threshold search sees the embedding before REMOVE and only the node remains afterwards.
 #[test]
 fn remove_property_removes_from_vector_index() {
+    use coordinode_core::txn::read_concern::ReadConcern;
+
     let (mut db, _dir) = open_db();
 
     db.execute_cypher(
@@ -2824,40 +2825,68 @@ fn remove_property_removes_from_vector_index() {
     )
     .expect("create index");
 
-    db.execute_cypher("CREATE (n:Item {name: 'removable', embedding: [1.0, 0.0, 0.0]})")
-        .expect("create node");
-
-    // Verify it's indexed.
-    let before = db
-        .execute_cypher(
-            "MATCH (n:Item) WHERE vector_similarity(n.embedding, [1.0, 0.0, 0.0]) > 0.9 \
-             RETURN n.name AS name",
+    // An earlier write still landing can hold an unbounded read below a later commit.
+    // Carry each write's receipt into the statements that depend on it.
+    let after_commit = |ts| ReadConcern {
+        after_ts: Some(ts),
+        ..ReadConcern::default()
+    };
+    let created = db
+        .execute_cypher_full(
+            "CREATE (n:Item {name: 'removable', embedding: [1.0, 0.0, 0.0]})",
+            None,
+            None,
+            Some(after_commit(db.causal_receipt())),
+            None,
         )
-        .expect("search before remove");
+        .expect("create node")
+        .write_stats
+        .commit_ts
+        .expect("node creation committed");
+
+    let search = "MATCH (n:Item) WHERE vector_similarity(n.embedding, [1.0, 0.0, 0.0]) > 0.9 \
+                  RETURN n.name AS name";
+    let before = db
+        .execute_cypher_full(search, None, None, Some(after_commit(created)), None)
+        .expect("search before remove")
+        .rows;
     assert_eq!(before.len(), 1, "node should be indexed before REMOVE");
 
-    // Remove the embedding property.
-    db.execute_cypher("MATCH (n:Item {name: 'removable'}) REMOVE n.embedding")
-        .expect("remove property");
-
-    // Node should no longer appear in vector search.
-    let after = db
-        .execute_cypher(
-            "MATCH (n:Item) WHERE vector_similarity(n.embedding, [1.0, 0.0, 0.0]) > 0.9 \
-             RETURN n.name AS name",
+    let removal = db
+        .execute_cypher_full(
+            "MATCH (n:Item {name: 'removable'}) REMOVE n.embedding",
+            None,
+            None,
+            Some(after_commit(created)),
+            None,
         )
-        .expect("search after remove");
+        .expect("remove property")
+        .write_stats;
+    assert_eq!(removal.properties_removed, 1);
+    let removed = removal.commit_ts.expect("property removal committed");
+
+    let after = db
+        .execute_cypher_full(search, None, None, Some(after_commit(removed)), None)
+        .expect("search after remove")
+        .rows;
     assert_eq!(
         after.len(),
         0,
         "node with REMOVE'd embedding should not appear in vector search"
     );
 
-    // But the node itself still exists.
     let node = db
-        .execute_cypher("MATCH (n:Item {name: 'removable'}) RETURN n.name AS name")
-        .expect("node exists check");
+        .execute_cypher_full(
+            "MATCH (n:Item {name: 'removable'}) RETURN n.name AS name, n.embedding IS NULL AS missing",
+            None,
+            None,
+            Some(after_commit(removed)),
+            None,
+        )
+        .expect("node exists check")
+        .rows;
     assert_eq!(node.len(), 1, "node itself should still exist after REMOVE");
+    assert_eq!(node[0].get("missing"), Some(&Value::Bool(true)));
 }
 
 // ── Cypher OPTIONS { quantization } ──────────────────────────────────

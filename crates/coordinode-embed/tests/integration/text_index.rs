@@ -167,6 +167,24 @@ fn text_match_over_one_label_reads_through_the_index() {
         ]
     );
 
+    // Binding after planning must preserve both access paths and their BM25
+    // scores. Reusing the statement must use the current search term.
+    for (query, operator) in [(indexed, "TextIndexScan"), (scanned, "TextFilter")] {
+        let bound = query.replace("'rust'", "$term");
+        for term in ["rust", "golang", "absent", "rust"] {
+            let expected = db
+                .execute_cypher(&query.replace("rust", term))
+                .expect("literal search");
+            let params = [("term".to_owned(), Value::String(term.into()))].into();
+            let rows = db
+                .execute_cypher_with_params(&bound, params)
+                .expect("parameter search");
+            assert_eq!(rows, expected, "{operator} for {term}");
+        }
+        let plan = db.explain_cypher(&bound).expect("explain parameter");
+        assert!(plan.contains(operator), "{operator} expected:\n{plan}");
+    }
+
     // An uncommitted article of the reading transaction is found.
     let tx = db.begin_transaction().expect("begin");
     db.execute_in_transaction(
@@ -180,6 +198,565 @@ fn text_match_over_one_label_reads_through_the_index() {
         .expect("index path in the transaction");
     assert_eq!(own.len(), 3, "{own:?}");
     db.rollback_transaction(tx).expect("rollback");
+}
+
+/// Each score must equal its own one-search result even when a later
+/// predicate scores the same node differently. Test both predicate orders.
+#[test]
+fn two_text_queries_keep_their_own_scores() {
+    let (mut db, _dir) = open_db();
+    db.execute_cypher("CREATE TEXT INDEX article_body ON :Article(body)")
+        .expect("index");
+    db.execute_cypher("CREATE (:Article {body: 'engine engine graph'})")
+        .expect("both terms");
+    db.execute_cypher("CREATE (:Article {body: 'graph'})")
+        .expect("different document frequencies");
+    let single = |db: &mut Database, term: &str| {
+        let rows = db
+            .execute_cypher(&format!(
+                "MATCH (a:Article) WHERE text_match(a.body, '{term}') \
+                 RETURN a.body AS body, text_score(a.body, '{term}') AS score"
+            ))
+            .expect("one search");
+        let row = rows
+            .iter()
+            .find(|row| row["body"] == Value::String("engine engine graph".into()))
+            .expect("shared document");
+        row["score"].clone()
+    };
+    let engine = single(&mut db, "engine");
+    let graph = single(&mut db, "graph");
+    assert_ne!(
+        engine, graph,
+        "the two scores must distinguish the searches"
+    );
+    for (a, b) in [("'engine'", "'graph'"), ("$engine", "$graph")] {
+        for (first, second) in [(a, b), (b, a)] {
+            let query = format!(
+                "MATCH (a:Article) WHERE text_match(a.body, {first}) \
+                 AND text_match(a.body, {second}) \
+                 RETURN text_score(a.body, {a}) AS engine, text_score(a.body, {b}) AS graph"
+            );
+            let rows = db
+                .execute_cypher_with_params(
+                    &query,
+                    [
+                        ("engine".into(), Value::String("engine".into())),
+                        ("graph".into(), Value::String("graph".into())),
+                    ]
+                    .into(),
+                )
+                .expect("paired searches");
+            assert_eq!(rows.len(), 1, "{query}");
+            assert_eq!(rows[0]["engine"], engine, "{query}");
+            assert_eq!(rows[0]["graph"], graph, "{query}");
+        }
+    }
+}
+
+/// A wildcard keeps the search bindings for later clauses, including
+/// after ordering. Only user-visible columns should reach the result.
+#[test]
+fn two_text_queries_keep_scores_across_with_star() {
+    let (mut db, _dir) = papers();
+    let params = [
+        ("a", Value::String("hybrid".into())),
+        ("b", Value::String("simulation".into())),
+    ];
+    let search = "MATCH (n:Paper) WHERE text_match(n.title, $a) AND text_match(n.title, $b)";
+    let scores = "text_score(n.title, $a) AS a, text_score(n.title, $b) AS b";
+    let direct = asked(&mut db, &format!("{search} RETURN {scores}"), &params).expect("direct");
+    assert_eq!(direct.len(), 1);
+    assert_ne!(direct[0]["a"], direct[0]["b"]);
+    for via in [
+        "WITH *",
+        "WITH * ORDER BY text_score(n.title, $a) WITH DISTINCT *",
+    ] {
+        let rows = asked(
+            &mut db,
+            &format!("{search} {via} RETURN *, {scores}"),
+            &params,
+        )
+        .expect("wildcard");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["a"], direct[0]["a"], "{via}");
+        assert_eq!(rows[0]["b"], direct[0]["b"], "{via}");
+        assert!(rows[0].keys().all(|key| !key.starts_with("``")));
+    }
+}
+
+/// A wildcard in CALL returns its own posting score. The outer search
+/// must still read its own score for every matching inner document.
+#[test]
+fn two_text_queries_keep_the_outer_score_after_call() {
+    let (mut db, _dir) = papers();
+    let params = [
+        ("a", Value::String("systems".into())),
+        ("b", Value::String("hybrid".into())),
+    ];
+    let search = "MATCH (n:Paper) WHERE text_match(n.title, $a)";
+    let projection = "RETURN text_score(n.title, $a) AS score";
+    let direct = asked(&mut db, &format!("{search} {projection}"), &params).expect("outer");
+    assert_eq!(direct.len(), 1);
+    let query = format!(
+        "{search} CALL {{ MATCH (m:Paper) WHERE text_match(m.title, $b) RETURN * }} {projection}"
+    );
+    let rows = asked(&mut db, &query, &params).expect("call");
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row, direct[0]);
+    }
+}
+
+/// A sort key can read a different posting stream from the projection.
+/// Opposite term frequencies expose ordering by the last predicate.
+#[test]
+fn two_text_queries_order_by_the_requested_score() {
+    let (mut db, _dir) = open_db();
+    db.execute_cypher("CREATE TEXT INDEX article_body ON :Article(body)")
+        .expect("index");
+    for body in ["engine engine graph", "graph graph engine"] {
+        db.execute_cypher(&format!(
+            "CREATE (:Article {{body: '{body}', kind: 'post'}})"
+        ))
+        .expect("article");
+    }
+    for (first, last) in [("engine", "graph"), ("graph", "engine")] {
+        let single = db
+            .execute_cypher(&format!(
+                "MATCH (a:Article) WHERE text_match(a.body, '{first}') \
+                 RETURN a.body AS body, text_score(a.body, '{first}') AS score \
+                 ORDER BY score DESC"
+            ))
+            .expect("one search");
+        assert_eq!(single.len(), 2);
+        assert_ne!(single[0]["score"], single[1]["score"]);
+        let pair = db
+            .execute_cypher(&format!(
+                "MATCH (a:Article {{kind: 'post'}}) WHERE text_match(a.body, '{first}') \
+                 AND text_match(a.body, '{last}') \
+                 RETURN a.body AS body, text_score(a.body, '{first}') AS score \
+                 ORDER BY text_score(a.body, '{first}') DESC"
+            ))
+            .expect("ordered searches");
+        assert_eq!(pair, single);
+
+        // A wildcard must not change the order or expose private score slots.
+        for distinct in ["", "DISTINCT "] {
+            let all = db
+                .execute_cypher(&format!(
+                    "MATCH (a:Article) WHERE text_match(a.body, '{first}') \
+                     AND text_match(a.body, '{last}') RETURN {distinct}*, text_score(a.body, '{first}') AS score \
+                     ORDER BY text_score(a.body, '{first}') DESC"
+                ))
+                .expect("ordered wildcard");
+            assert_eq!(all.len(), single.len());
+            for (row, expected) in all.iter().zip(&single) {
+                assert_eq!(row["a.body"], expected["body"]);
+                assert_eq!(row["score"], expected["score"]);
+                assert!(row.keys().all(|name| !name.starts_with("``")));
+            }
+        }
+    }
+}
+
+/// DISTINCT * retains the lone posting score. Both directions must order
+/// by that score, even when the index naturally returns the opposite order.
+#[test]
+fn text_score_orders_distinct_wildcard() {
+    let (mut db, _dir) = papers();
+    for direction in ["ASC", "DESC"] {
+        let query = "MATCH (n:Paper) WHERE text_match(n.title, 'hybrid')";
+        let expected = db.execute_cypher(&format!(
+            "{query} RETURN n.title AS title, text_score(n.title, 'hybrid') AS score ORDER BY score {direction}"
+        )).expect("single score");
+        assert_eq!(expected.len(), 2);
+        assert_ne!(expected[0]["score"], expected[1]["score"]);
+        let rows = db
+            .execute_cypher(&format!(
+                "{query} RETURN DISTINCT * ORDER BY text_score(n.title, 'hybrid') {direction}"
+            ))
+            .expect("order after distinct");
+        assert_eq!(rows.len(), expected.len());
+        for (row, reference) in rows.iter().zip(expected) {
+            assert_eq!(row["n.title"], reference["title"]);
+        }
+    }
+}
+
+/// A comprehension scores its own traversal, independently of both
+/// posting streams on the outer row.
+#[test]
+fn two_text_queries_keep_comprehension_scores_local() {
+    let (mut db, _dir) = papers();
+    db.execute_cypher(
+        "MATCH (n:Paper {title: 'Hybrid hybrid simulation of long systems'}) \
+         CREATE (n)-[:CITES]->(:Paper {title: 'graph graph database'})",
+    )
+    .expect("citation");
+    let single = db
+        .execute_cypher(
+            "MATCH (m:Paper) WHERE text_match(m.title, 'graph') \
+         RETURN text_score(m.title, 'graph') AS score",
+        )
+        .expect("standalone graph search");
+    assert_eq!(single.len(), 1);
+    let expected = Value::Array(vec![single[0]["score"].clone()]);
+    for extra in ["", " AND text_match(m.title, 'database')"] {
+        let pattern = format!("(n)-[:CITES]->(m:Paper) WHERE text_match(m.title, 'graph'){extra}");
+        for expression in [
+            format!("[{pattern} | text_score(m.title, 'graph')]"),
+            format!("COLLECT {{ MATCH {pattern} RETURN text_score(m.title, 'graph') }}"),
+        ] {
+            let rows = db
+                .execute_cypher(&format!(
+                    "MATCH (n:Paper) WHERE text_match(n.title, 'hybrid') \
+                 AND text_match(n.title, 'simulation') RETURN {expression} AS scores"
+                ))
+                .expect("nested scores");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["scores"], expected, "{expression}");
+        }
+    }
+}
+
+/// A shared node correlates the two rows. Different posting scores on
+/// the same node must never act as an extra equality condition.
+#[test]
+fn two_text_queries_correlate_by_node_not_score() {
+    let (mut db, _dir) = papers();
+    let rows = db
+        .execute_cypher(
+            "MATCH (n:Paper) WHERE text_match(n.title, 'hybrid') \
+         RETURN n.title AS title, \
+         COUNT { MATCH (n:Paper) WHERE text_match(n.title, 'simulation') } AS hits, \
+         EXISTS { MATCH (n:Paper) WHERE text_match(n.title, 'simulation') } AS found \
+         ORDER BY title",
+        )
+        .expect("correlated searches");
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        let shared =
+            row["title"] == Value::String("Hybrid hybrid simulation of long systems".into());
+        assert_eq!(row["hits"], Value::Int(i64::from(shared)));
+        assert_eq!(row["found"], Value::Bool(shared));
+    }
+}
+
+/// A single search cannot provide a score for a different bound term.
+#[test]
+fn text_score_rejects_an_unrelated_parameter() {
+    let (mut db, _dir) = papers();
+    let err = asked(
+        &mut db,
+        "MATCH (n:Paper) WHERE text_match(n.title, $term) \
+         RETURN text_score(n.title, $other) AS score",
+        &[
+            ("term", Value::String("hybrid".into())),
+            ("other", Value::String("absent".into())),
+        ],
+    )
+    .expect_err("unrelated term");
+    assert!(err.to_string().contains("text_score"), "{err}");
+}
+
+/// UNWIND must read the same posting as a direct projection even when
+/// a later predicate has scored the document differently.
+#[test]
+fn two_text_queries_unwind_the_requested_score() {
+    let (mut db, _dir) = papers();
+    let params = [
+        ("a", Value::String("hybrid".into())),
+        ("b", Value::String("simulation".into())),
+    ];
+    let search = "MATCH (n:Paper) WHERE text_match(n.title, $a) AND text_match(n.title, $b)";
+    let direct = asked(
+        &mut db,
+        &format!("{search} RETURN text_score(n.title, $a) AS score"),
+        &params,
+    )
+    .expect("direct");
+    assert_eq!(direct.len(), 1);
+    let rows = asked(
+        &mut db,
+        &format!("{search} UNWIND [text_score(n.title, $a)] AS score RETURN score"),
+        &params,
+    )
+    .expect("unwind");
+    assert_eq!(rows, direct);
+}
+
+/// Renaming the matched node must preserve the posting for its property.
+#[test]
+fn text_score_follows_the_matched_node_alias() {
+    let (mut db, _dir) = papers();
+    let search = "MATCH (n:Paper) WHERE text_match(n.title, 'simulation')";
+    let direct = db
+        .execute_cypher(&format!(
+            "{search} RETURN text_score(n.title, 'simulation') AS score ORDER BY score"
+        ))
+        .expect("direct");
+    assert!(!direct.is_empty());
+    for via in [
+        "WITH *, n AS article",
+        "WITH *, n AS p WITH *, p AS article",
+    ] {
+        let rows = db.execute_cypher(&format!("{search} {via} RETURN text_score(article.title, 'simulation') AS score ORDER BY score")).expect("renamed node");
+        assert_eq!(rows, direct);
+    }
+}
+
+/// A different node with the same property name has no matching posting.
+#[test]
+fn text_score_rejects_another_node_alias() {
+    let (mut db, _dir) = papers();
+    let error = db
+        .execute_cypher(
+            "MATCH (n:Paper) WHERE text_match(n.title, 'simulation') MATCH (other:Paper) \
+         WITH *, other AS article RETURN text_score(article.title, 'simulation') AS score",
+        )
+        .expect_err("unrelated node");
+    assert!(error.to_string().contains("text_score"), "{error}");
+}
+
+/// Explicit projections must sort returned ties once, including top-k.
+#[test]
+fn two_text_queries_sort_explicit_ties_once() {
+    let (mut db, _dir) = papers();
+    for _ in 0..16 {
+        db.execute_cypher("CREATE (:Paper {title: 'equal postings'})")
+            .expect("equal scores");
+    }
+    for extra in ["", " AND text_match(n.title, 'postings')"] {
+        for (limit, expected) in [("", 16), (" LIMIT 10", 10)] {
+            let rows = db
+                .execute_cypher(&format!(
+                    "MATCH (n:Paper) WHERE text_match(n.title, 'equal'){extra} \
+                 RETURN n.title AS title, rand() AS tie \
+                 ORDER BY text_score(n.title, 'equal') DESC, tie{limit}"
+                ))
+                .expect("explicit projection");
+            assert_eq!(rows.len(), expected);
+            assert!(rows.iter().all(|row| row.len() == 2));
+            let ties: Vec<_> = rows
+                .iter()
+                .map(|row| match row["tie"] {
+                    Value::Float(value) => value,
+                    _ => panic!("missing tie"),
+                })
+                .collect();
+            assert!(ties.is_sorted(), "{ties:?}");
+        }
+    }
+}
+
+/// A volatile tie breaker must be evaluated once and sorted by its
+/// projected value alongside the selected posting score.
+#[test]
+fn two_text_queries_sort_by_the_projected_tie() {
+    let (mut db, _dir) = papers();
+    for _ in 0..4 {
+        db.execute_cypher("CREATE (:Paper {title: 'hybrid simulation'})")
+            .expect("equal scores");
+    }
+    for term in ["hybrid", "simulation"] {
+        let rows = db.execute_cypher(&format!(
+            "MATCH (n:Paper) WHERE text_match(n.title, 'hybrid') AND text_match(n.title, 'simulation') \
+             RETURN *, rand() AS tie, text_score(n.title, '{term}') AS score \
+             ORDER BY text_score(n.title, '{term}') DESC, tie"
+        )).expect("wildcard and tie");
+        assert_eq!(rows.len(), 5);
+        assert!(
+            rows.iter()
+                .all(|row| row.keys().all(|key| !key.starts_with("``")))
+        );
+        let keys: Vec<_> = rows
+            .iter()
+            .map(|row| match (&row["score"], &row["tie"]) {
+                (Value::Float(score), Value::Float(tie)) => (-score, *tie),
+                _ => panic!("missing sort keys"),
+            })
+            .collect();
+        assert!(keys.is_sorted(), "{keys:?}");
+    }
+}
+
+/// A different query has no paired posting stream. It must not borrow
+/// the last predicate's BM25 score.
+#[test]
+fn two_text_queries_reject_an_unpaired_score() {
+    let (mut db, _dir) = papers();
+    let err = db
+        .execute_cypher(
+            "MATCH (n:Paper) WHERE text_match(n.title, 'hybrid') \
+             AND text_match(n.title, 'simulation') \
+             RETURN text_score(n.title, 'systems') AS score",
+        )
+        .expect_err("no matching search");
+    assert!(err.to_string().contains("text_score"), "{err}");
+}
+
+/// The rows `query` answers with `params` bound.
+fn asked(
+    db: &mut Database,
+    query: &str,
+    params: &[(&str, Value)],
+) -> Result<Vec<coordinode_query::executor::row::Row>, coordinode_embed::DatabaseError> {
+    let params = params
+        .iter()
+        .map(|(name, value)| ((*name).to_string(), value.clone()))
+        .collect();
+    db.execute_cypher_with_params(query, params)
+}
+
+/// Papers with an indexed title, one of them cited from a review, so that a
+/// title is searched both off the label and past a traversal.
+fn papers() -> (Database, tempfile::TempDir) {
+    let (mut db, dir) = open_db();
+    for statement in [
+        "CREATE TEXT INDEX paper_text ON :Paper(title) LANGUAGE \"en\"",
+        "CREATE (:Review {name: 'r'})-[:CITES]->(:Paper {kind: 'p', title: 'Hybrid ranking'})",
+        "MATCH (r:Review) CREATE (r)-[:CITES]->(:Paper {kind: 'p', title: 'Simulation'})",
+        "CREATE (:Paper {kind: 'p', title: 'Hybrid hybrid simulation of long systems'})",
+    ] {
+        db.execute_cypher(statement).expect(statement);
+    }
+    (db, dir)
+}
+
+/// The text a parameter gives `text_match` finds the rows and scores the
+/// same text written in the statement does, call after call of one statement,
+/// whichever plan searches: the index itself, a filter over the label or one
+/// past a traversal. Before, a parameter was no search at all and no row
+/// passed.
+#[test]
+fn a_text_match_parameter_finds_what_its_literal_finds() {
+    let (mut db, _dir) = papers();
+    for (matched, operator) in [
+        ("MATCH (n:Paper)", "TextIndexScan"),
+        ("MATCH (n:Paper {kind: 'p'})", "TextFilter"),
+        ("MATCH (:Review)-[:CITES]->(n:Paper)", "TextFilter"),
+    ] {
+        let statement = |text: &str| {
+            format!(
+                "{matched} WHERE text_match(n.title, {text}) \
+                 RETURN n.title AS title, text_score(n.title, {text}) AS score ORDER BY title"
+            )
+        };
+        let bound = statement("$text");
+        let plan = db.explain_cypher(&bound).expect("explain");
+        assert!(plan.contains(operator), "{operator} for {matched}:\n{plan}");
+        // The same statement with one text after another, the first again.
+        for (text, found) in [
+            ("hybrid", true),
+            ("simulation", true),
+            ("absent", false),
+            ("hybrid AND simulation", !matched.contains("CITES")),
+            ("hybrid", true),
+        ] {
+            let written = db
+                .execute_cypher(&statement(&format!("'{text}'")))
+                .expect("literal");
+            assert_eq!(!written.is_empty(), found, "{matched} {text}");
+            let rows = asked(&mut db, &bound, &[("text", Value::String(text.into()))]);
+            assert_eq!(rows.expect("parameter"), written, "{matched} {text}");
+        }
+    }
+}
+
+/// Each of two text searches of one condition decides on its own: a row the
+/// first finds and the second does not is left out. Before, the score the
+/// first left on the row passed for a match of a second given by parameter.
+#[test]
+fn a_second_text_match_by_parameter_excludes_what_it_does_not_find() {
+    let (mut db, _dir) = papers();
+    for matched in ["MATCH (n:Paper)", "MATCH (:Review)-[:CITES]->(n:Paper)"] {
+        let statement = |text: &str| {
+            format!(
+                "{matched} WHERE text_match(n.title, 'hybrid') AND text_match(n.title, {text}) \
+                 RETURN n.title AS title"
+            )
+        };
+        let written = db
+            .execute_cypher(&statement("'simulation'"))
+            .expect("literal");
+        assert_eq!(written.len(), usize::from(!matched.contains("CITES")));
+        let simulation = ("text", Value::String("simulation".into()));
+        assert_eq!(
+            asked(&mut db, &statement("$text"), &[simulation]).expect("parameter"),
+            written,
+            "{matched}"
+        );
+    }
+}
+
+/// A text search inside a subquery takes its text from the call as well.
+#[test]
+fn a_text_match_parameter_reaches_a_subquery() {
+    let (mut db, _dir) = papers();
+    let statement = "MATCH (r:Review) RETURN \
+                     COUNT { MATCH (r)-[:CITES]->(n:Paper) WHERE text_match(n.title, $text) } AS n";
+    for (text, count) in [("hybrid", 1), ("absent", 0), ("hybrid simulation", 2)] {
+        let rows = asked(&mut db, statement, &[("text", Value::String(text.into()))]);
+        assert_eq!(
+            rows.expect("parameter")[0].get("n"),
+            Some(&Value::Int(count)),
+            "{text}"
+        );
+    }
+}
+
+/// The language of the query is taken from the call too: read in English,
+/// `running` is the stored `run`. Read without stemming it is not.
+#[test]
+fn a_text_match_language_parameter_names_the_language() {
+    let (mut db, _dir) = open_db();
+    db.execute_cypher("CREATE TEXT INDEX note_text ON :Note(body) LANGUAGE \"english\"")
+        .expect("create text index");
+    db.execute_cypher("CREATE (:Note {kind: 'post', body: 'a long run'})")
+        .expect("create note");
+    // Both access paths must visit the optional language on every execution.
+    for (pattern, operator) in [
+        ("(n:Note)", "TextIndexScan"),
+        ("(n:Note {kind: 'post'})", "TextFilter"),
+    ] {
+        let statement =
+            format!("MATCH {pattern} WHERE text_match(n.body, $text, $lang) RETURN n.body AS body");
+        let plan = db.explain_cypher(&statement).expect("explain parameter");
+        assert!(plan.contains(operator), "{operator} expected:\n{plan}");
+        for (language, count) in [("english", 1), ("none", 0)] {
+            let params = [
+                ("text", Value::String("running".into())),
+                ("lang", Value::String(language.into())),
+            ];
+            let rows = asked(&mut db, &statement, &params).expect("parameter");
+            assert_eq!(rows.len(), count, "{operator} with {language}");
+        }
+    }
+}
+
+/// What the call binds is checked before anything is searched, on every path
+/// and for every call: a missing parameter and one that is no string are
+/// refused by name, and NULL matches nothing, as in any predicate.
+#[test]
+fn a_text_match_refuses_a_parameter_that_is_no_text() {
+    let (mut db, _dir) = papers();
+    for matched in [
+        "MATCH (n:Paper)",
+        "MATCH (n:Paper {kind: 'p'})",
+        // No row reaches the search.
+        "MATCH (:Nowhere)-[:CITES]->(n:Paper)",
+    ] {
+        let statement = format!("{matched} WHERE text_match(n.title, $text) RETURN n");
+        let missing = asked(&mut db, &statement, &[]).expect_err("no $text");
+        assert!(missing.to_string().contains("$text"), "{missing}");
+        let other = asked(&mut db, &statement, &[("other", Value::Int(1))]).expect_err("no $text");
+        assert!(other.to_string().contains("$text"), "{other}");
+        let number = asked(&mut db, &statement, &[("text", Value::Int(7))]).expect_err("a number");
+        assert!(number.to_string().contains("must be a string"), "{number}");
+        let null = asked(&mut db, &statement, &[("text", Value::Null)]).expect("null");
+        assert!(null.is_empty(), "{null:?}");
+    }
 }
 
 /// A text index whose reader cannot follow its last commit refuses its

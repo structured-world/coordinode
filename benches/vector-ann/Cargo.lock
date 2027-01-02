@@ -535,6 +535,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "coordinode-cypher"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "818b8ebf077db377643d0da73efd55fad1f6d00da1605310f56ca3f2dba9b2b9"
+dependencies = [
+ "pest",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "coordinode-lsm-tree"
 version = "8.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -647,6 +658,7 @@ dependencies = [
  "cmov",
  "colorchoice",
  "const-oid",
+ "coordinode-cypher",
  "core_detect",
  "cpubits",
  "cpufeatures",

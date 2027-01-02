@@ -4,6 +4,7 @@ use crate::cypher::ast::*;
 // cypher glob so `Direction` / `LengthBound` here resolve to the plan kernel.
 use crate::plan::{Direction, LengthBound};
 use coordinode_core::graph::types::Value;
+use coordinode_cypher::syntax::Value as Literal;
 
 /// Lower a cypher test expression into the neutral IR carried by operator fields.
 fn nx(e: Expr) -> crate::plan::expr::Expr {
@@ -32,7 +33,7 @@ fn prop_eq(var: &str, prop: &str) -> Expr {
             property: prop.to_string(),
         }),
         op: BinaryOperator::Eq,
-        right: Box::new(Expr::Literal(Value::String("value".to_string()))),
+        right: Box::new(Expr::Literal(Literal::String("value".to_string()))),
     }
 }
 
@@ -303,7 +304,7 @@ fn knn_without_index_detected() {
                         expr: Box::new(Expr::Variable("n".to_string())),
                         property: "location".to_string(),
                     },
-                    Expr::Literal(Value::Float(0.0)),
+                    Expr::Literal(Literal::Float(0.0)),
                 ],
                 distinct: false,
             }),
@@ -336,7 +337,7 @@ fn knn_without_index_detected_below_a_projection() {
                         expr: Box::new(Expr::Variable("n".to_string())),
                         property: "location".to_string(),
                     },
-                    Expr::Literal(Value::Float(0.0)),
+                    Expr::Literal(Literal::Float(0.0)),
                 ],
                 distinct: false,
             }),
@@ -388,7 +389,7 @@ fn sort_without_limit_no_knn() {
 fn below_half() -> crate::planner::logical::ScoreCondition {
     crate::planner::logical::ScoreCondition {
         comparison: crate::plan::expr::BinOp::Lt,
-        threshold: nx(Expr::Literal(Value::Float(0.5))),
+        threshold: nx(Expr::Literal(Literal::Float(0.5))),
         weight: None,
     }
 }
@@ -402,7 +403,7 @@ fn vector_without_prefilter_detected() {
             expr: Box::new(Expr::Variable("n".to_string())),
             property: "embedding".to_string(),
         }),
-        query_vector: nx(Expr::Literal(Value::Array(vec![]))),
+        query_vector: crate::plan::Expr::Literal(Value::Array(vec![])),
         function: "vector_distance".to_string(),
         condition: below_half(),
         push_down: None,
@@ -438,7 +439,7 @@ fn vector_with_prefilter_ok() {
             expr: Box::new(Expr::Variable("p".to_string())),
             property: "embedding".to_string(),
         }),
-        query_vector: nx(Expr::Literal(Value::Array(vec![]))),
+        query_vector: crate::plan::Expr::Literal(Value::Array(vec![])),
         function: "vector_distance".to_string(),
         condition: below_half(),
         push_down: None,

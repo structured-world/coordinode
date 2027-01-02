@@ -1,6 +1,7 @@
 use super::*;
 use crate::cypher::ast::{BinaryOperator, Expr};
 use crate::planner::logical::ProjectItem;
+use coordinode_cypher::syntax::Value as Literal;
 // Adjacency key encoders are no longer used by production code in this
 // module (the typed EdgeStore wrappers own them) — only test fixtures
 // that plant/inspect raw adj posting lists need them.
@@ -924,7 +925,7 @@ fn node_scan_with_property_filter() {
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String("Alice".into()))),
+                    nx(Expr::Literal(Literal::String("Alice".into()))),
                 )],
             }),
             items: vec![crate::planner::logical::ProjectItem {
@@ -965,7 +966,7 @@ fn traverse_outgoing() {
                     labels: vec!["User".into()],
                     property_filters: vec![(
                         "name".into(),
-                        nx(Expr::Literal(Value::String("Alice".into()))),
+                        nx(Expr::Literal(Literal::String("Alice".into()))),
                     )],
                 }),
                 source: "a".into(),
@@ -1028,7 +1029,7 @@ fn filter_by_age() {
                         property: "age".into(),
                     }),
                     op: BinaryOperator::Gt,
-                    right: Box::new(Expr::Literal(Value::Int(28))),
+                    right: Box::new(Expr::Literal(Literal::Int(28))),
                 }),
             }),
             items: vec![crate::planner::logical::ProjectItem {
@@ -1313,7 +1314,7 @@ fn aggregate_percentile_cont_non_median() {
                 }),
                 distinct: false,
                 alias: Some("p100".into()),
-                percentile_expr: Some(nx(Expr::Literal(Value::Float(1.0)))),
+                percentile_expr: Some(nx(Expr::Literal(Literal::Float(1.0)))),
             }],
         },
     };
@@ -1343,7 +1344,7 @@ fn aggregate_percentile_cont_non_median() {
                 }),
                 distinct: false,
                 alias: Some("p0".into()),
-                percentile_expr: Some(nx(Expr::Literal(Value::Float(0.0)))),
+                percentile_expr: Some(nx(Expr::Literal(Literal::Float(0.0)))),
             }],
         },
     };
@@ -1555,9 +1556,9 @@ fn create_node_writes_to_storage() {
             properties: vec![
                 (
                     "name".into(),
-                    nx(Expr::Literal(Value::String("Alice".into()))),
+                    nx(Expr::Literal(Literal::String("Alice".into()))),
                 ),
-                ("age".into(), nx(Expr::Literal(Value::Int(30)))),
+                ("age".into(), nx(Expr::Literal(Literal::Int(30)))),
             ],
         },
     };
@@ -1598,7 +1599,7 @@ fn create_and_return() {
                 labels: vec!["User".into()],
                 properties: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String("Bob".into()))),
+                    nx(Expr::Literal(Literal::String("Bob".into()))),
                 )],
             }),
             items: vec![crate::planner::logical::ProjectItem {
@@ -1636,13 +1637,13 @@ fn set_property_updates_storage() {
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String("Alice".into()))),
+                    nx(Expr::Literal(Literal::String("Alice".into()))),
                 )],
             }),
             items: vec![crate::plan::SetItem::Property {
                 variable: "n".into(),
                 property: "name".into(),
-                expr: nx(Expr::Literal(Value::String("Alicia".into()))),
+                expr: nx(Expr::Literal(Literal::String("Alicia".into()))),
             }],
             violation_mode: crate::plan::ViolationMode::Fail,
         },
@@ -1665,7 +1666,7 @@ fn alice(ctx: &mut ExecutionContext<'_>) -> Vec<Row> {
         &["User".to_string()],
         &[(
             "name".to_string(),
-            nx(Expr::Literal(Value::String("Alice".into()))),
+            nx(Expr::Literal(Literal::String("Alice".into()))),
         )],
         ctx,
     )
@@ -1682,7 +1683,7 @@ fn set_alice(engine: &StorageEngine, interner: &mut FieldInterner, property: &st
     let items = vec![crate::plan::SetItem::Property {
         variable: "n".into(),
         property: property.into(),
-        expr: nx(Expr::Literal(value)),
+        expr: crate::plan::Expr::Literal(value),
     }];
     execute_update(&rows, &items, &crate::plan::ViolationMode::Fail, &mut ctx).expect("set");
     ctx.mvcc_flush().expect("commit");
@@ -1712,12 +1713,12 @@ fn set_of_top_level_properties_stages_deltas_not_the_record() {
         crate::plan::SetItem::Property {
             variable: "n".into(),
             property: "seen".into(),
-            expr: nx(Expr::Literal(Value::Timestamp(1_700_000_000_000_000))),
+            expr: crate::plan::Expr::Literal(Value::Timestamp(1_700_000_000_000_000)),
         },
         crate::plan::SetItem::Property {
             variable: "n".into(),
             property: "visits".into(),
-            expr: nx(Expr::Literal(Value::Int(7))),
+            expr: nx(Expr::Literal(Literal::Int(7))),
         },
     ];
     execute_update(&rows, &items, &crate::plan::ViolationMode::Fail, &mut ctx).expect("set");
@@ -1778,7 +1779,7 @@ fn set_of_a_property_map_stages_deltas_not_the_record() {
     ]);
     let items = vec![crate::plan::SetItem::MergeProperties {
         variable: "n".into(),
-        expr: nx(Expr::Literal(Value::Map(map))),
+        expr: crate::plan::Expr::Literal(Value::Map(map)),
     }];
     execute_update(&rows, &items, &crate::plan::ViolationMode::Fail, &mut ctx).expect("set");
 
@@ -1828,7 +1829,7 @@ fn set_of_a_small_record_writes_it_whole() {
     let items = vec![crate::plan::SetItem::Property {
         variable: "n".into(),
         property: "visits".into(),
-        expr: nx(Expr::Literal(Value::Int(7))),
+        expr: nx(Expr::Literal(Literal::Int(7))),
     }];
     execute_update(&rows, &items, &crate::plan::ViolationMode::Fail, &mut ctx).expect("set");
     assert!(
@@ -1856,7 +1857,7 @@ fn set_of_most_of_a_large_record_writes_it_whole() {
     let items = vec![crate::plan::SetItem::Property {
         variable: "n".into(),
         property: "bio".into(),
-        expr: nx(Expr::Literal(Value::String("y".repeat(4096)))),
+        expr: nx(Expr::Literal(Literal::String("y".repeat(4096)))),
     }];
     execute_update(&rows, &items, &crate::plan::ViolationMode::Fail, &mut ctx).expect("set");
     assert!(
@@ -1915,7 +1916,7 @@ fn delete_removes_from_storage() {
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String("Alice".into()))),
+                    nx(Expr::Literal(Literal::String("Alice".into()))),
                 )],
             }),
             variables: vec!["n".into()],
@@ -1946,7 +1947,7 @@ fn remove_property_from_node() {
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String("Alice".into()))),
+                    nx(Expr::Literal(Literal::String("Alice".into()))),
                 )],
             }),
             items: vec![crate::plan::RemoveItem::Property {
@@ -1983,7 +1984,10 @@ fn create_multiple_nodes() {
             input: None,
             variable: Some("a".into()),
             labels: vec!["User".into()],
-            properties: vec![("name".into(), nx(Expr::Literal(Value::String("X".into()))))],
+            properties: vec![(
+                "name".into(),
+                nx(Expr::Literal(Literal::String("X".into()))),
+            )],
         },
     };
     execute(&plan1, &mut ctx).expect("create a");
@@ -1997,7 +2001,10 @@ fn create_multiple_nodes() {
             input: None,
             variable: Some("b".into()),
             labels: vec!["User".into()],
-            properties: vec![("name".into(), nx(Expr::Literal(Value::String("Y".into()))))],
+            properties: vec![(
+                "name".into(),
+                nx(Expr::Literal(Literal::String("Y".into()))),
+            )],
         },
     };
     execute(&plan2, &mut ctx).expect("create b");
@@ -2027,14 +2034,14 @@ fn merge_creates_when_not_found() {
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "email".into(),
-                    nx(Expr::Literal(Value::String("alice@test.com".into()))),
+                    nx(Expr::Literal(Literal::String("alice@test.com".into()))),
                 )],
             }),
             on_match: vec![],
             on_create: vec![crate::plan::SetItem::Property {
                 variable: "n".into(),
                 property: "name".into(),
-                expr: nx(Expr::Literal(Value::String("Alice".into()))),
+                expr: nx(Expr::Literal(Literal::String("Alice".into()))),
             }],
             multi: false,
         },
@@ -2063,13 +2070,13 @@ fn merge_updates_when_found() {
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String("Alice".into()))),
+                    nx(Expr::Literal(Literal::String("Alice".into()))),
                 )],
             }),
             on_match: vec![crate::plan::SetItem::Property {
                 variable: "n".into(),
                 property: "age".into(),
-                expr: nx(Expr::Literal(Value::Int(31))),
+                expr: nx(Expr::Literal(Literal::Int(31))),
             }],
             on_create: vec![],
             multi: false,
@@ -2103,7 +2110,7 @@ fn merge_no_duplicate_on_existing() {
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String("Alice".into()))),
+                    nx(Expr::Literal(Literal::String("Alice".into()))),
                 )],
             }),
             on_match: vec![],
@@ -2139,7 +2146,7 @@ fn upsert_creates_when_not_found() {
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "email".into(),
-                    nx(Expr::Literal(Value::String("bob@test.com".into()))),
+                    nx(Expr::Literal(Literal::String("bob@test.com".into()))),
                 )],
             }),
             on_match: vec![],
@@ -2150,11 +2157,11 @@ fn upsert_creates_when_not_found() {
                 properties: vec![
                     (
                         "email".into(),
-                        nx(Expr::Literal(Value::String("bob@test.com".into()))),
+                        nx(Expr::Literal(Literal::String("bob@test.com".into()))),
                     ),
                     (
                         "name".into(),
-                        nx(Expr::Literal(Value::String("Bob".into()))),
+                        nx(Expr::Literal(Literal::String("Bob".into()))),
                     ),
                 ],
             }),
@@ -2184,13 +2191,13 @@ fn upsert_updates_when_found() {
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String("Alice".into()))),
+                    nx(Expr::Literal(Literal::String("Alice".into()))),
                 )],
             }),
             on_match: vec![crate::plan::SetItem::Property {
                 variable: "n".into(),
                 property: "age".into(),
-                expr: nx(Expr::Literal(Value::Int(31))),
+                expr: nx(Expr::Literal(Literal::Int(31))),
             }],
             on_create: Box::new(LogicalOp::Empty),
         },
@@ -2240,13 +2247,13 @@ fn upsert_cas_conflict_on_external_modification() {
                     labels: vec!["User".into()],
                     property_filters: vec![(
                         "name".into(),
-                        nx(Expr::Literal(Value::String("Alice".into()))),
+                        nx(Expr::Literal(Literal::String("Alice".into()))),
                     )],
                 }),
                 on_match: vec![crate::plan::SetItem::Property {
                     variable: "n".into(),
                     property: "age".into(),
-                    expr: nx(Expr::Literal(Value::Int(50))),
+                    expr: nx(Expr::Literal(Literal::Int(50))),
                 }],
                 on_create: Box::new(LogicalOp::Empty),
             },
@@ -2281,13 +2288,13 @@ fn upsert_cas_conflict_on_external_modification() {
                     labels: vec!["User".into()],
                     property_filters: vec![(
                         "name".into(),
-                        nx(Expr::Literal(Value::String("Alice".into()))),
+                        nx(Expr::Literal(Literal::String("Alice".into()))),
                     )],
                 }),
                 on_match: vec![crate::plan::SetItem::Property {
                     variable: "n".into(),
                     property: "age".into(),
-                    expr: nx(Expr::Literal(Value::Int(60))),
+                    expr: nx(Expr::Literal(Literal::Int(60))),
                 }],
                 on_create: Box::new(LogicalOp::Empty),
             },
@@ -2358,7 +2365,7 @@ fn adaptive_parallel_on_super_node() {
                     labels: vec!["User".into()],
                     property_filters: vec![(
                         "name".into(),
-                        nx(Expr::Literal(Value::String("Hub".into()))),
+                        nx(Expr::Literal(Literal::String("Hub".into()))),
                     )],
                 }),
                 source: "a".into(),
@@ -2435,7 +2442,7 @@ fn adaptive_disabled_no_cap() {
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String("Hub".into()))),
+                    nx(Expr::Literal(Literal::String("Hub".into()))),
                 )],
             }),
             source: "a".into(),
@@ -2476,7 +2483,7 @@ fn adaptive_normal_fan_out_no_warning() {
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String("Alice".into()))),
+                    nx(Expr::Literal(Literal::String("Alice".into()))),
                 )],
             }),
             source: "a".into(),
@@ -2575,7 +2582,7 @@ fn adaptive_parallel_correctness_matches_sequential() {
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String("Hub".into()))),
+                    nx(Expr::Literal(Literal::String("Hub".into()))),
                 )],
             }),
             source: "a".into(),
@@ -2642,10 +2649,10 @@ fn adaptive_parallel_correctness_matches_sequential() {
     let case = nx(Expr::Case {
         operand: Some(Box::new(Expr::Variable("k".into()))),
         when_clauses: vec![(
-            Expr::Literal(Value::Int(1)),
-            Expr::Literal(Value::String("T2".into())),
+            Expr::Literal(Literal::Int(1)),
+            Expr::Literal(Literal::String("T2".into())),
         )],
-        else_clause: Some(Box::new(Expr::Literal(Value::String("T7".into())))),
+        else_clause: Some(Box::new(Expr::Literal(Literal::String("T7".into())))),
     });
     let correlated = LogicalPlan {
         snapshot_ts: None,
@@ -2657,7 +2664,7 @@ fn adaptive_parallel_correctness_matches_sequential() {
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String("Hub".into()))),
+                    nx(Expr::Literal(Literal::String("Hub".into()))),
                 )],
             }),
             source: "a".into(),
@@ -2729,7 +2736,7 @@ fn as_of_timestamp_sets_snapshot() {
         - 3600 * 1_000_000; // 1 hour ago
 
     let plan = LogicalPlan {
-        snapshot_ts: Some(nx(Expr::Literal(Value::Int(recent_ts)))),
+        snapshot_ts: Some(nx(Expr::Literal(Literal::Int(recent_ts)))),
         vector_consistency: VectorConsistencyMode::default(),
         read_consistency: coordinode_core::txn::read_consistency::ReadConsistencyMode::default(),
         root: LogicalOp::Project {
@@ -2785,7 +2792,7 @@ fn as_of_timestamp_rejects_expired() {
         - 30 * 24 * 3600 * 1_000_000; // 30 days ago
 
     let plan = LogicalPlan {
-        snapshot_ts: Some(nx(Expr::Literal(Value::Timestamp(old_ts)))),
+        snapshot_ts: Some(crate::plan::Expr::Literal(Value::Timestamp(old_ts))),
         vector_consistency: VectorConsistencyMode::default(),
         read_consistency: coordinode_core::txn::read_consistency::ReadConsistencyMode::default(),
         root: LogicalOp::Project {
@@ -2846,7 +2853,7 @@ fn as_of_timestamp_string_is_parsed_as_rfc3339() {
     assert!(rfc3339.ends_with("-05:00"), "the offset form: {rfc3339}");
 
     let plan = LogicalPlan {
-        snapshot_ts: Some(nx(Expr::Literal(Value::String(rfc3339)))),
+        snapshot_ts: Some(nx(Expr::Literal(Literal::String(rfc3339)))),
         vector_consistency: VectorConsistencyMode::default(),
         read_consistency: coordinode_core::txn::read_consistency::ReadConsistencyMode::default(),
         root: LogicalOp::Project {
@@ -2873,7 +2880,7 @@ fn as_of_timestamp_string_is_parsed_as_rfc3339() {
 /// A plan scanning every `User` as of `ts`.
 fn users_as_of(ts: Value) -> LogicalPlan {
     LogicalPlan {
-        snapshot_ts: Some(nx(Expr::Literal(ts))),
+        snapshot_ts: Some(crate::plan::Expr::Literal(ts)),
         vector_consistency: VectorConsistencyMode::default(),
         read_consistency: coordinode_core::txn::read_consistency::ReadConsistencyMode::default(),
         root: LogicalOp::Project {
@@ -3045,7 +3052,7 @@ fn varlen_traverse_exact_2_hops() {
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String("Alice".into()))),
+                    nx(Expr::Literal(Literal::String("Alice".into()))),
                 )],
             }),
             source: "a".into(),
@@ -3098,7 +3105,7 @@ fn varlen_count_distinct_dedups_multipath_targets() {
             labels: vec!["User".into()],
             property_filters: vec![(
                 "name".into(),
-                nx(Expr::Literal(Value::String("Alice".into()))),
+                nx(Expr::Literal(Literal::String("Alice".into()))),
             )],
         }),
         source: "a".into(),
@@ -3254,7 +3261,7 @@ fn varlen_plain_return_keeps_path_multiplicity() {
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String("Alice".into()))),
+                    nx(Expr::Literal(Literal::String("Alice".into()))),
                 )],
             }),
             source: "a".into(),
@@ -3311,7 +3318,7 @@ fn varlen_traverse_range_1_to_3() {
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String("Alice".into()))),
+                    nx(Expr::Literal(Literal::String("Alice".into()))),
                 )],
             }),
             source: "a".into(),
@@ -3397,7 +3404,7 @@ fn varlen_traverse_cycle_detection() {
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String("A".into()))),
+                    nx(Expr::Literal(Literal::String("A".into()))),
                 )],
             }),
             source: "a".into(),
@@ -3443,7 +3450,7 @@ fn varlen_traverse_min_greater_than_max_yields_empty() {
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String("Alice".into()))),
+                    nx(Expr::Literal(Literal::String("Alice".into()))),
                 )],
             }),
             source: "a".into(),
@@ -3564,7 +3571,7 @@ fn optional_match_with_results() {
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String("Alice".into()))),
+                    nx(Expr::Literal(Literal::String("Alice".into()))),
                 )],
             }),
             right: Box::new(LogicalOp::NodeScan {
@@ -3599,7 +3606,7 @@ fn optional_match_no_results_nulls() {
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String("Alice".into()))),
+                    nx(Expr::Literal(Literal::String("Alice".into()))),
                 )],
             }),
             right: Box::new(LogicalOp::NodeScan {
@@ -4004,14 +4011,14 @@ fn aggregate_empty_input() {
                 },
                 AggregateItem {
                     function: "sum".into(),
-                    arg: nx(Expr::Literal(Value::Int(1))),
+                    arg: nx(Expr::Literal(Literal::Int(1))),
                     distinct: false,
                     alias: Some("total".into()),
                     percentile_expr: None,
                 },
                 AggregateItem {
                     function: "avg".into(),
-                    arg: nx(Expr::Literal(Value::Int(1))),
+                    arg: nx(Expr::Literal(Literal::Int(1))),
                     distinct: false,
                     alias: Some("mean".into()),
                     percentile_expr: None,
@@ -4135,7 +4142,7 @@ fn detach_delete_cleans_reverse_posting_lists() {
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String("Alice".into()))),
+                    nx(Expr::Literal(Literal::String("Alice".into()))),
                 )],
             }),
             variables: vec!["n".into()],
@@ -4249,7 +4256,7 @@ fn detach_delete_cleans_incoming_edge_counterparts() {
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String("Alice".into()))),
+                    nx(Expr::Literal(Literal::String("Alice".into()))),
                 )],
             }),
             variables: vec!["n".into()],
@@ -4392,7 +4399,7 @@ fn detach_delete_multi_edge_type_targeted_lookup() {
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String("Alice".into()))),
+                    nx(Expr::Literal(Literal::String("Alice".into()))),
                 )],
             }),
             variables: vec!["n".into()],
@@ -4610,7 +4617,7 @@ fn needs_correlated_non_correlated() {
                 property: "age".into(),
             }),
             op: BinaryOperator::Gt,
-            right: Box::new(Expr::Literal(Value::Int(30))),
+            right: Box::new(Expr::Literal(Literal::Int(30))),
         }),
     };
     assert!(
@@ -4774,7 +4781,7 @@ fn parallel_traversal_leaves_no_occ_scope() {
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String("Hub".into()))),
+                    nx(Expr::Literal(Literal::String("Hub".into()))),
                 )],
             }),
             source: "a".into(),
@@ -7007,7 +7014,7 @@ fn parallel_occ_detects_conflict_on_target_node() {
                 labels: vec!["User".into()],
                 property_filters: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String("Hub".into()))),
+                    nx(Expr::Literal(Literal::String("Hub".into()))),
                 )],
             }),
             source: "a".into(),
@@ -7143,7 +7150,7 @@ fn detach_delete_adj_purge_is_buffered_not_immediate() {
                 labels: vec!["Person".into()],
                 property_filters: vec![(
                     "name".into(),
-                    nx(Expr::Literal(Value::String("Alice".into()))),
+                    nx(Expr::Literal(Literal::String("Alice".into()))),
                 )],
             }),
             variables: vec!["n".into()],
@@ -7303,7 +7310,7 @@ fn charged_by_list_write(unique: bool, n: usize) -> u64 {
             labels: vec!["User".to_string()],
             properties: vec![(
                 "name".to_string(),
-                nx(crate::cypher::ast::Expr::Literal(Value::Array(names))),
+                crate::plan::Expr::Literal(Value::Array(names)),
             )],
         },
         &mut ctx,
@@ -7415,7 +7422,7 @@ fn create_unique_index_enforces_constraint_on_insert() {
             labels: vec!["User".to_string()],
             properties: vec![(
                 "name".to_string(),
-                nx(crate::cypher::ast::Expr::Literal(Value::String(
+                nx(crate::cypher::ast::Expr::Literal(Literal::String(
                     "UniqueUser".into(),
                 ))),
             )],
@@ -7432,7 +7439,7 @@ fn create_unique_index_enforces_constraint_on_insert() {
             labels: vec!["User".to_string()],
             properties: vec![(
                 "name".to_string(),
-                nx(crate::cypher::ast::Expr::Literal(Value::String(
+                nx(crate::cypher::ast::Expr::Literal(Literal::String(
                     "UniqueUser".into(),
                 ))),
             )],
@@ -7585,9 +7592,7 @@ fn explain_shows_index_scan_after_create_index() {
                 property: "name".to_string(),
             }),
             op: BinaryOperator::Eq,
-            right: Box::new(Expr::Literal(coordinode_core::graph::types::Value::String(
-                "Alice".into(),
-            ))),
+            right: Box::new(Expr::Literal(Literal::String("Alice".into()))),
         }),
     };
 
@@ -7729,9 +7734,7 @@ fn index_scan_returns_correct_node() {
             index,
             index_name: "user_name_idx".to_string(),
             property: "name".to_string(),
-            value_expr: nx(Expr::Literal(coordinode_core::graph::types::Value::String(
-                "Bob".into(),
-            ))),
+            value_expr: nx(Expr::Literal(Literal::String("Bob".into()))),
         },
         &mut ctx,
     )
@@ -7938,7 +7941,7 @@ fn optional_match_under_an_enclosing_correlation_sees_the_outer_row() {
             labels: vec!["User".to_string()],
             property_filters: vec![(
                 "name".to_string(),
-                nx(Expr::Literal(Value::String("Alice".into()))),
+                nx(Expr::Literal(Literal::String("Alice".into()))),
             )],
         }),
         right: Box::new(LogicalOp::Filter {
