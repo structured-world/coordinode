@@ -33,34 +33,109 @@ fn snapshot_inspector_borrows_the_lsm_value_without_copying() {
     );
 }
 
-/// With `--features io-uring` on Linux, a disk engine opened with no
-/// explicit filesystem override runs on the shared `IoUringFs` ring.
-/// Confirm the host kernel supports io_uring, then prove a write/read
-/// roundtrip through the io_uring path. The whole disk-backed suite also
-/// exercises io_uring under this feature; this is its focused marker.
+/// The io_uring rings this process has open, by descriptor: the entries of
+/// each submission queue and the operations the kernel has completed on it, as
+/// the kernel itself reports them (`/proc/self/fdinfo`).
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+fn kernel_rings() -> std::collections::BTreeMap<std::ffi::OsString, (u64, u64)> {
+    let field = |info: &str, name: &str| -> Option<u64> {
+        let line = info.lines().find_map(|line| line.strip_prefix(name))?;
+        let value = line.trim();
+        match value.strip_prefix("0x") {
+            Some(hex) => u64::from_str_radix(hex, 16).ok(),
+            None => value.parse().ok(),
+        }
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut rings = std::collections::BTreeMap::new();
+    for fd in std::fs::read_dir("/proc/self/fd").expect("descriptors") {
+        let fd = fd.expect("descriptor");
+        // The listing's own descriptor is closed by the time it is read here.
+        let Ok(target) = std::fs::read_link(fd.path()) else {
+            continue;
+        };
+        if target.as_os_str() != "anon_inode:[io_uring]" {
+            continue;
+        }
+        let info = std::path::Path::new("/proc/self/fdinfo").join(fd.file_name());
+        // The kernel leaves the queues out while another thread is in the
+        // ring, so a report without them is asked for again.
+        let ring = loop {
+            let info = std::fs::read_to_string(&info).expect("a ring's report");
+            if let (Some(mask), Some(completed)) =
+                (field(&info, "SqMask:"), field(&info, "CqTail:"))
+            {
+                break (mask + 1, completed);
+            }
+            assert!(std::time::Instant::now() < deadline, "no queues: {info}");
+            std::thread::yield_now();
+        };
+        rings.insert(fd.file_name(), ring);
+    }
+    rings
+}
+
+/// A Linux build with the `io-uring` feature reads the blocks of a store with
+/// no filesystem of its own through a ring of full size. The engine falls back
+/// to plain reads where the kernel refuses one, with the same rows, so the
+/// kernel's own count of what the ring completed is what tells them apart. The
+/// store is opened again before the read: no block of it is in the cache.
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
 #[test]
-fn io_uring_backend_opens_and_roundtrips() {
-    assert!(
-        lsm_tree::fs::is_io_uring_available(),
-        "io-uring feature build requires an io_uring-capable kernel (Linux 5.6+)",
-    );
+fn a_store_reads_its_blocks_through_the_ring() {
     let dir = TempDir::new().expect("failed to create temp dir");
-    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+    let mut config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
         "default",
         dir.path(),
         Media::Hdd,
         Durability::Durable,
         Tier::Warm,
     )]);
-    let engine = StorageEngine::open(&config).expect("open io_uring-backed engine");
-    engine
-        .put(Partition::Schema, b"io_uring_key", b"io_uring_val")
-        .expect("put via io_uring backend");
-    let got = engine
-        .get(Partition::Schema, b"io_uring_key")
-        .expect("get via io_uring backend");
-    assert_eq!(got.as_deref(), Some(&b"io_uring_val"[..]));
+    // No reads on the ring but the test's own.
+    config.compaction_workers = 0;
+    let key = |i: u32| format!("node:{i:08}").into_bytes();
+    let value = |i: u32| i.to_le_bytes().repeat(64);
+    {
+        let engine = StorageEngine::open(&config).expect("open");
+        for i in 0..4096 {
+            engine
+                .put(Partition::Node, &key(i), &value(i))
+                .expect("put");
+        }
+        engine.persist().expect("persist");
+    }
+
+    // The storage library keeps a ring of its own for the whole process, which
+    // the store does not read through: the store's is the one it opens.
+    let closed = kernel_rings();
+    let engine = StorageEngine::open(&config).expect("reopen");
+    let before = kernel_rings();
+    let opened: Vec<_> = before
+        .iter()
+        .filter(|(fd, ring)| ring.0 >= 256 && !closed.contains_key(*fd))
+        .collect();
+    assert_eq!(
+        opened.len(),
+        1,
+        "the store's full-size ring: {closed:?} closed, {before:?} open"
+    );
+    let (ring, (_, completed_before)) = opened[0];
+    // Far enough apart to lie in different blocks.
+    let asked: Vec<u32> = (0..4096).step_by(256).collect();
+    let keys: Vec<Vec<u8>> = asked.iter().map(|&i| key(i)).collect();
+    let keys: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+    let got = engine.multi_get(Partition::Node, &keys).expect("read");
+    assert_eq!(got.len(), asked.len(), "an answer for every key");
+    for (&i, got) in asked.iter().zip(&got) {
+        assert_eq!(got.as_deref(), Some(&value(i)[..]), "row {i}");
+    }
+    let after = kernel_rings();
+    assert!(
+        after
+            .get(ring)
+            .is_some_and(|(_, completed)| completed > completed_before),
+        "the blocks were read past the ring: {before:?}, then {after:?}"
+    );
 }
 
 /// Counter for unique MemFs paths across parallel tests.
