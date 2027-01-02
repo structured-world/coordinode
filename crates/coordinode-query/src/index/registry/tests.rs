@@ -485,7 +485,9 @@ fn a_mark_is_written_below_the_free_space_reserve() {
         let engine = test_engine(dir.path());
         let reg = IndexRegistry::new();
         let free = engine.space().available_bytes();
-        engine.space().set_reserve(free + (64 << 20), u64::MAX);
+        // As far from the free space as from the half marks may take: others
+        // on this disk write and delete meanwhile.
+        engine.space().set_reserve(free + free / 3, u64::MAX);
         assert!(engine.space().is_paused(), "client writes are refused");
         assert!(reg.arm_copy(&engine, index.generation), "the guard too");
         report(&reg, &engine, &index, 7);

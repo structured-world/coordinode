@@ -7067,16 +7067,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             label,
             column,
             fallback,
-        } => match counted_nodes(label, ctx)? {
-            Some(n) => {
-                // One counter read, one row.
-                ctx.budget.work(1)?;
-                let mut row = Row::new();
-                row.insert(column.clone(), Value::Int(n));
-                charge_returned(ctx, 0, vec![row])
-            }
-            None => execute_op(fallback, ctx),
-        },
+        } => execute_node_count(label, column, fallback, ctx),
 
         LogicalOp::IndexScan {
             variable,
@@ -7153,13 +7144,8 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             query_string,
             language,
         } => {
-            let scan = if ctx.asks_revision(binding) {
-                execute_text_index_scan::<Revision>
-            } else {
-                execute_text_index_scan::<()>
-            };
-            let language = language.as_deref();
-            let rows = scan(label, property, binding, query_string, language, ctx)?;
+            let query = (query_string.as_str(), language.as_deref());
+            let rows = scan_text_index((label, property), binding, query, ctx)?;
             charge_returned(ctx, 0, rows)
         }
 
@@ -7182,11 +7168,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
 
             let (effective_types, edge_shapes) = traversed_types(edge_types, ctx)?;
 
-            // Edge properties are only materialised under an edge binding, so
-            // an anonymous relationship with an inline property map
-            // (`-[:R {w: 5}]->`) binds one no query can name, filters through
-            // it, and drops its columns before the rows leave this operator.
-            let anonymous_edge_filtered = edge_variable.is_none() && !edge_filters.is_empty();
+            let edge = TraversedEdge::of(edge_variable.as_deref(), edge_filters);
             let params = TraverseParams {
                 source,
                 edge_types: &effective_types,
@@ -7194,11 +7176,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
                 target_variable,
                 target_labels,
                 length: *length,
-                edge_variable: if anonymous_edge_filtered {
-                    Some(ANONYMOUS_EDGE_BINDING)
-                } else {
-                    edge_variable.as_deref()
-                },
+                edge_variable: edge.bound_as(),
                 target_filters,
                 edge_filters,
                 edge_shapes: &edge_shapes,
@@ -7210,9 +7188,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
                     .filter(|dedup| dedup.traverse == core::ptr::from_ref(op) as usize),
             };
             let mut rows = execute_traverse(&mut input_rows, &params, ctx)?;
-            if anonymous_edge_filtered {
-                rows.iter_mut().for_each(drop_anonymous_edge);
-            }
+            edge.drop_unnamed(&mut rows);
             Ok(rows)
         }
 
@@ -7235,24 +7211,11 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             asked_revisions,
         } => {
             let rows = with_revisions_of(asked_revisions, ctx, |ctx| execute_op(input, ctx))?;
-            if ctx.txn.reads_for_update() {
-                protect_yielded_nodes(input, &rows, ctx);
-            }
-
-            require_scores(items.iter().map(|item| &item.expr), &rows)?;
             // The projection a statement answers with keeps values only: an
             // origin is for a comparison further on.
             let keeps_origins = ctx.final_projection != core::ptr::from_ref(op) as usize;
-            let mut result = project_rows(
-                rows,
-                (items, asked_revisions.as_deref()),
-                keeps_origins,
-                ctx,
-            )?;
-            if *distinct {
-                drop_repeated(&mut result, ctx)?;
-            }
-            Ok(result)
+            let projected = (items.as_slice(), asked_revisions.as_deref());
+            execute_project((input, rows), projected, *distinct, keeps_origins, ctx)
         }
 
         LogicalOp::Aggregate {
@@ -7303,8 +7266,6 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             push_down,
         } => {
             let rows = execute_op(input, ctx)?;
-            let mode = ctx.vector_consistency;
-
             let score_params = VectorScoreParams {
                 function,
                 less_than: *less_than,
@@ -7338,24 +7299,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
                 candidates = rows.len(),
                 "vector_filter: exact evaluation over the materialised candidate set"
             );
-            // One distance per row, and the rows it keeps.
-            ctx.budget.work(rows.len() as u64)?;
-            let result = charge_returned(
-                ctx,
-                0,
-                execute_vector_filter(&rows, vector_expr, query_vector, &score_params)?,
-            )?;
-            // In snapshot/exact mode, apply MVCC visibility post-filter.
-            // For brute-force path, rows are already MVCC-consistent from
-            // upstream operators (NodeScan reads via mvcc_get). This check
-            // is a safety net and prepares for HNSW index integration where
-            // candidates may not be MVCC-filtered.
-            match ctx.mvcc_snapshot {
-                Some(snap) if mode != VectorConsistencyMode::Current => {
-                    keep_visible_at(snap, result, ctx)
-                }
-                _ => Ok(result),
-            }
+            keep_scoring(&rows, vector_expr, query_vector, &score_params, ctx)
         }
 
         LogicalOp::VectorTopK {
@@ -7733,19 +7677,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             body,
         } => {
             let input_rows = execute_op(input, ctx)?;
-            // Save any enclosing FOREACH scope; the input rows already carry it
-            // (the body's Empty leaf consumed it above), so each iteration only
-            // adds the loop variable on top of the current row.
-            // The enclosing scope comes back however the loop ended.
-            let enclosing = ctx.foreach_scope.take();
-            let ran = if ctx.asks_revision(variable) {
-                run_foreach::<true>(&input_rows, variable, list, body, ctx)
-            } else {
-                run_foreach::<false>(&input_rows, variable, list, body, ctx)
-            };
-            ctx.foreach_scope = enclosing;
-            ran?;
-            forget_written_revisions(input_rows, ctx)
+            execute_foreach(input_rows, variable, list, body, ctx)
         }
 
         LogicalOp::CallSubquery {
@@ -7756,18 +7688,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             body_revisions,
         } => {
             let input_rows = with_revisions_of(asked_revisions, ctx, |ctx| execute_op(input, ctx))?;
-            let enclosing = ctx.foreach_scope.take();
-            let outer = ctx.asked_revisions.clone();
-            let called = with_revisions_of(body_revisions, ctx, |ctx| match outer {
-                None => call_per_row(&input_rows, body, *optional, |_, _| {}, ctx),
-                Some(asked) => {
-                    let shadow =
-                        |row: &mut Row, sub: &Row| super::revisions::shadow(row, sub, &asked);
-                    call_per_row(&input_rows, body, *optional, shadow, ctx)
-                }
-            });
-            ctx.foreach_scope = enclosing;
-            forget_written_revisions(called?, ctx)
+            execute_call_subquery(&input_rows, (body, body_revisions), *optional, ctx)
         }
 
         LogicalOp::CreateNode {
@@ -8496,9 +8417,41 @@ fn traversed_types<'t>(
     Ok((walked.into(), shapes))
 }
 
-/// Remove the columns of the edge bound only to filter it.
-fn drop_anonymous_edge(row: &mut Row) {
-    unbind(row, ANONYMOUS_EDGE_BINDING);
+/// What a traversal binds the edges it walks to.
+///
+/// Edge properties are only materialised under an edge binding, so an
+/// anonymous relationship with an inline property map (`-[:R {w: 5}]->`)
+/// binds one no query can name, filters through it, and drops its columns
+/// before the rows leave the operator.
+enum TraversedEdge<'p> {
+    /// The name the pattern gives, if any.
+    Pattern(Option<&'p str>),
+    /// A name of the operator's own, for the filters alone.
+    FilteredOnly,
+}
+
+impl<'p> TraversedEdge<'p> {
+    fn of(variable: Option<&'p str>, filters: &[(String, crate::plan::expr::Expr)]) -> Self {
+        match variable {
+            None if !filters.is_empty() => Self::FilteredOnly,
+            named => Self::Pattern(named),
+        }
+    }
+
+    fn bound_as(&self) -> Option<&'p str> {
+        match self {
+            Self::Pattern(named) => *named,
+            Self::FilteredOnly => Some(ANONYMOUS_EDGE_BINDING),
+        }
+    }
+
+    /// Remove the columns of an edge bound only to filter it.
+    fn drop_unnamed(&self, rows: &mut [Row]) {
+        if matches!(self, Self::FilteredOnly) {
+            rows.iter_mut()
+                .for_each(|row| unbind(row, ANONYMOUS_EDGE_BINDING));
+        }
+    }
 }
 
 /// Whether `name`, one an expression reads, is `variable` or carries its
@@ -8823,6 +8776,131 @@ impl VectorRanking<'_> {
             row.insert(alias.to_owned(), Value::Null);
         }
     }
+}
+
+/// The number of nodes of `label` as the row's `column`: from the counter
+/// where it answers for this statement, else counted by `fallback`.
+fn execute_node_count(
+    label: &str,
+    column: &str,
+    fallback: &LogicalOp,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    let Some(n) = counted_nodes(label, ctx)? else {
+        return execute_op(fallback, ctx);
+    };
+    // One counter read, one row.
+    ctx.budget.work(1)?;
+    let mut row = Row::new();
+    row.insert(column.to_owned(), Value::Int(n));
+    charge_returned(ctx, 0, vec![row])
+}
+
+/// [`execute_text_index_scan`], the nodes bringing their revisions where the
+/// statement asks for them.
+fn scan_text_index(
+    (label, property): (&str, &str),
+    binding: &str,
+    (query, language): (&str, Option<&str>),
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    let scan = if ctx.asks_revision(binding) {
+        execute_text_index_scan::<Revision>
+    } else {
+        execute_text_index_scan::<()>
+    };
+    scan(label, property, binding, query, language, ctx)
+}
+
+/// Project the rows `input` gave to `items`, once each when `distinct`.
+fn execute_project(
+    (input, rows): (&LogicalOp, Vec<Row>),
+    projected: (
+        &[crate::planner::logical::ProjectItem],
+        Option<&AskedRevisions>,
+    ),
+    distinct: bool,
+    keeps_origins: bool,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    if ctx.txn.reads_for_update() {
+        protect_yielded_nodes(input, &rows, ctx);
+    }
+    require_scores(projected.0.iter().map(|item| &item.expr), &rows)?;
+    let mut result = project_rows(rows, projected, keeps_origins, ctx)?;
+    if distinct {
+        drop_repeated(&mut result, ctx)?;
+    }
+    Ok(result)
+}
+
+/// Those of `rows` whose exact score passes the threshold of `score`.
+fn keep_scoring(
+    rows: &[Row],
+    vector_expr: &crate::plan::expr::Expr,
+    query_vector: &crate::plan::expr::Expr,
+    score: &VectorScoreParams<'_>,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    // One distance per row, and the rows it keeps.
+    ctx.budget.work(rows.len() as u64)?;
+    let kept = execute_vector_filter(rows, vector_expr, query_vector, score)?;
+    let kept = charge_returned(ctx, 0, kept)?;
+    // In snapshot/exact mode, apply MVCC visibility post-filter.
+    // For brute-force path, rows are already MVCC-consistent from
+    // upstream operators (NodeScan reads via mvcc_get). This check
+    // is a safety net and prepares for HNSW index integration where
+    // candidates may not be MVCC-filtered.
+    match ctx.mvcc_snapshot {
+        Some(snap) if ctx.vector_consistency != VectorConsistencyMode::Current => {
+            keep_visible_at(snap, kept, ctx)
+        }
+        _ => Ok(kept),
+    }
+}
+
+/// Run a FOREACH over `input_rows`, which it passes through. An enclosing
+/// FOREACH's scope is set aside meanwhile: the input rows carry it already,
+/// since the body's Empty leaf consumed it, so each iteration only adds the
+/// loop variable to its row. It comes back however the loop ended.
+fn execute_foreach(
+    input_rows: Vec<Row>,
+    variable: &str,
+    list: &crate::plan::expr::Expr,
+    body: &LogicalOp,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    let enclosing = ctx.foreach_scope.take();
+    let ran = if ctx.asks_revision(variable) {
+        run_foreach::<true>(&input_rows, variable, list, body, ctx)
+    } else {
+        run_foreach::<false>(&input_rows, variable, list, body, ctx)
+    };
+    ctx.foreach_scope = enclosing;
+    ran?;
+    forget_written_revisions(input_rows, ctx)
+}
+
+/// Run a subquery's `body`, whose nodes are to bring the revisions given with
+/// it, per input row. The scope and the demand around the call come back
+/// however it ended.
+fn execute_call_subquery(
+    input_rows: &[Row],
+    (body, body_revisions): (&LogicalOp, &Option<Arc<AskedRevisions>>),
+    optional: bool,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    let enclosing = ctx.foreach_scope.take();
+    let outer = ctx.asked_revisions.clone();
+    let called = with_revisions_of(body_revisions, ctx, |ctx| match outer {
+        None => call_per_row(input_rows, body, optional, |_, _| {}, ctx),
+        Some(asked) => {
+            let shadow = |row: &mut Row, sub: &Row| super::revisions::shadow(row, sub, &asked);
+            call_per_row(input_rows, body, optional, shadow, ctx)
+        }
+    });
+    ctx.foreach_scope = enclosing;
+    forget_written_revisions(called?, ctx)
 }
 
 /// Run `body` for each element of `list`, evaluated per input row, with that
@@ -18008,6 +18086,123 @@ fn maybe_edge<'e>(expr: &'e crate::plan::expr::Expr, value: &Value) -> Option<&'
     }
 }
 
+/// The column the grouping key `at` goes out in: its place for a computed one,
+/// which the projection above reads it by, else the name it is read under.
+fn key_column((at, key): (usize, &crate::plan::expr::Expr)) -> String {
+    if is_computed_key(key) {
+        computed_key_column(at)
+    } else {
+        expr_display_name_neutral(key)
+    }
+}
+
+/// The entity columns carried with a group whose first row is `first`, and
+/// what was charged for them before they were copied.
+///
+/// A bare variable groups by the entity's identity, and its property and
+/// auxiliary columns (`a.prop`, `a.__labels__`) go with it, as a projection
+/// passes them through: without them `WITH a, min(x) ... RETURN a.prop` reads
+/// NULL. Every row of the group carries the same entity, so its first row is
+/// taken. An entity named by several keys (`WITH a AS x, a AS y`) is carried
+/// at the first of them only.
+fn carried_with_group(
+    group_by: &[crate::plan::expr::Expr],
+    first: Option<&Row>,
+    budget: &coordinode_core::budget::QueryBudget,
+) -> Result<(Row, u64), ExecutionError> {
+    let mut carried = Row::new();
+    let mut charged = 0u64;
+    let Some(first) = first else {
+        return Ok((carried, charged));
+    };
+    for (i, expr) in group_by.iter().enumerate() {
+        if let Some(variable) = carried_variable(expr)
+            && !group_by[..i]
+                .iter()
+                .any(|earlier| carried_variable(earlier) == Some(variable))
+        {
+            charged += carry_entity_columns(&mut carried, first, variable, budget)?;
+        }
+    }
+    Ok((carried, charged))
+}
+
+/// Move the columns of `carried` into `out` where it has none of that name;
+/// the bytes of those that moved.
+fn move_into_vacant(carried: Row, out: &mut Row) -> u64 {
+    let mut moved = 0u64;
+    for (column, value) in carried {
+        if let std::collections::btree_map::Entry::Vacant(slot) = out.entry(column) {
+            moved +=
+                coordinode_core::graph::types::map_entry_bytes(slot.key()) + value.held_bytes();
+            slot.insert(value);
+        }
+    }
+    moved
+}
+
+/// The values a group's rows share, and those rows.
+type Group<'r> = (Vec<Value>, Vec<&'r Row>);
+
+/// `rows` in groups by the values of `group_by`, in first-seen order; without
+/// keys all of them are one group, however few. Each key and each member
+/// reference is charged to `held` before it is kept.
+fn group_by_keys<'r>(
+    rows: &'r [Row],
+    group_by: &[crate::plan::expr::Expr],
+    edges: &mut EdgeIdentities,
+    held: &mut coordinode_core::budget::MemoryCharge<'_>,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Group<'r>>, ExecutionError> {
+    use crate::executor::row::{DistinctIndex, push_charged, values_hash};
+
+    if group_by.is_empty() {
+        ctx.budget.work(rows.len() as u64)?;
+        held.grow((rows.len() * core::mem::size_of::<&Row>()) as u64)?;
+        return Ok(vec![(Vec::new(), rows.iter().collect())]);
+    }
+    let mut groups: Vec<Group<'r>> = Vec::new();
+    // A key is compared only with the group keys sharing its hash. The index
+    // is sized for the worst case, every row its own group; the group list
+    // and each group's members grow by charged doubling.
+    let mut index = DistinctIndex::default();
+    index.reserve(rows.len(), held)?;
+    // The edges among the row's key values, read in place and compared with
+    // those of a group's first row.
+    let mut bound: Vec<(&str, Option<EdgeIdentity<'_>>)> = Vec::new();
+    for row in rows {
+        let mut key: Vec<Value> = Vec::with_capacity(group_by.len());
+        bound.clear();
+        for expr in group_by {
+            let value = eval_neutral(expr, row)?;
+            if let Some(variable) = maybe_edge(expr, &value) {
+                bound.push((variable, edges.identify(variable, row, ctx)?));
+            }
+            key.push(value);
+        }
+        let identities = bound.iter().filter_map(|(_, edge)| *edge).flatten();
+        let hash = values_hash(key.iter().chain(identities));
+        let (found, asked) = index.find(hash, |at| {
+            let (values, members) = &groups[at];
+            *values == key
+                && bound
+                    .iter()
+                    .all(|(variable, edge)| edges.identified(variable, members[0]) == *edge)
+        });
+        ctx.budget.work(1 + asked)?;
+        if let Some(at) = found {
+            push_charged(&mut groups[at].1, row, held)?;
+        } else {
+            held.grow(key.iter().map(Value::held_bytes).sum::<u64>())?;
+            index.keep(hash);
+            let mut members = Vec::new();
+            push_charged(&mut members, row, held)?;
+            push_charged(&mut groups, (key, members), held)?;
+        }
+    }
+    Ok(groups)
+}
+
 /// Execute aggregation: group rows and compute aggregate functions. A group
 /// key that is a relationship is the relationship, not its type.
 fn execute_aggregate(
@@ -18020,74 +18215,11 @@ fn execute_aggregate(
     let budget = Arc::clone(&ctx.budget);
     let budget = budget.as_ref();
     let mut edges = EdgeIdentities::default();
-    // The column each key goes out in: its place for a computed one, which
-    // the projection above reads it by, else the name it is read under.
-    let columns: Vec<String> = group_by
-        .iter()
-        .enumerate()
-        .map(|(at, key)| {
-            if is_computed_key(key) {
-                computed_key_column(at)
-            } else {
-                expr_display_name_neutral(key)
-            }
-        })
-        .collect();
-    // Group rows by group-by key.
-    let mut groups: Vec<(Vec<Value>, Vec<&Row>)> = Vec::new();
-    // The groups are the operator's own memory: each key and each member
-    // reference is charged before it is kept.
+    let columns: Vec<String> = group_by.iter().enumerate().map(key_column).collect();
+    // The groups are the operator's own memory, charged as long as they are
+    // kept.
     let mut held = budget.empty_charge();
-    let reference = core::mem::size_of::<&Row>() as u64;
-
-    if group_by.is_empty() {
-        // No group-by: all rows form a single group
-        budget.work(rows.len() as u64)?;
-        held.grow(rows.len() as u64 * reference)?;
-        let all: Vec<&Row> = rows.iter().collect();
-        groups.push((Vec::new(), all));
-    } else {
-        // Groups in first-seen order; a key is compared only with the group
-        // keys sharing its hash.
-        // The index is sized for the worst case, every row its own group;
-        // the group list and each group's members grow by charged doubling.
-        use crate::executor::row::{DistinctIndex, push_charged, values_hash};
-        let mut index = DistinctIndex::default();
-        index.reserve(rows.len(), &mut held)?;
-        // The edges among the row's key values, read in place and compared
-        // with those of a group's first row.
-        let mut bound: Vec<(&str, Option<EdgeIdentity<'_>>)> = Vec::new();
-        for row in rows {
-            let mut key: Vec<Value> = Vec::with_capacity(group_by.len());
-            bound.clear();
-            for expr in group_by {
-                let value = eval_neutral(expr, row)?;
-                if let Some(variable) = maybe_edge(expr, &value) {
-                    bound.push((variable, edges.identify(variable, row, ctx)?));
-                }
-                key.push(value);
-            }
-            let identities = bound.iter().filter_map(|(_, edge)| *edge).flatten();
-            let hash = values_hash(key.iter().chain(identities));
-            let (found, asked) = index.find(hash, |at| {
-                let (values, members) = &groups[at];
-                *values == key
-                    && bound
-                        .iter()
-                        .all(|(variable, edge)| edges.identified(variable, members[0]) == *edge)
-            });
-            budget.work(1 + asked)?;
-            if let Some(at) = found {
-                push_charged(&mut groups[at].1, row, &mut held)?;
-            } else {
-                held.grow(key.iter().map(Value::held_bytes).sum::<u64>())?;
-                index.keep(hash);
-                let mut members = Vec::new();
-                push_charged(&mut members, row, &mut held)?;
-                push_charged(&mut groups, (key, members), &mut held)?;
-            }
-        }
-    }
+    let groups = group_by_keys(rows, group_by, &mut edges, &mut held, ctx)?;
 
     let mut results = Vec::new();
     // The nodes grouped by whose revision goes with them.
@@ -18098,33 +18230,15 @@ fn execute_aggregate(
         .collect();
 
     for (key, group_rows) in &groups {
+        // Inserted one by one: collecting a map gathers the pairs in a buffer
+        // first, one more allocation for every group.
         let mut out = Row::new();
-        // The entity columns carried with the group, kept apart until the
-        // keys and aggregates are in, and what was charged for them before
-        // they were copied.
-        let mut carried = Row::new();
-        let mut charged = 0u64;
-
-        // Add group-by values
-        for (i, expr) in group_by.iter().enumerate() {
-            let val = key.get(i).cloned().unwrap_or(Value::Null);
-            out.insert(columns[i].clone(), val);
-            // A bare variable groups by the entity's identity, and its
-            // property and auxiliary columns (`a.prop`, `a.__labels__`) go
-            // with it, as a projection passes them through: without them
-            // `WITH a, min(x) ... RETURN a.prop` reads NULL. Every row of
-            // the group carries the same entity, so its first row is taken.
-            // An entity named by several keys (`WITH a AS x, a AS y`) is
-            // carried at the first of them only.
-            if let Some(var_name) = carried_variable(expr)
-                && !group_by[..i]
-                    .iter()
-                    .any(|earlier| carried_variable(earlier) == Some(var_name))
-                && let Some(first) = group_rows.first()
-            {
-                charged += carry_entity_columns(&mut carried, first, var_name, budget)?;
-            }
+        for (i, column) in columns.iter().enumerate() {
+            out.insert(column.clone(), key.get(i).cloned().unwrap_or(Value::Null));
         }
+        // Kept apart until the keys and aggregates are in.
+        let first = group_rows.first().copied();
+        let (carried, charged) = carried_with_group(group_by, first, budget)?;
 
         // Compute aggregates. Each collects its group's argument values
         // before folding them: reserved for the group, returned after.
@@ -18146,19 +18260,12 @@ fn execute_aggregate(
         // exactly the length, which a source's capacity is never below. A
         // carried column a key or aggregate displaced stays charged until
         // the query ends. The rest of the row is charged as usual.
-        let mut moved = 0u64;
-        for (column, value) in carried {
-            if let std::collections::btree_map::Entry::Vacant(slot) = out.entry(column) {
-                moved +=
-                    coordinode_core::graph::types::map_entry_bytes(slot.key()) + value.held_bytes();
-                slot.insert(value);
-            }
-        }
+        let moved = move_into_vacant(carried, &mut out);
         debug_assert!(
             moved <= charged,
             "a copy measured {moved} bytes against its source's {charged}"
         );
-        if let Some(first) = group_rows.first() {
+        if let Some(first) = first {
             for variable in &revised {
                 super::revisions::pass_on(first, variable, &mut out, variable);
             }

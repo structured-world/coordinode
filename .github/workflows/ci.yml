@@ -19,14 +19,14 @@ on:
 permissions:
   contents: read
 
-# A release PR's revision is replaced by the next one release-plz prepares
-# from a newer main: its runs give way to the new revision's. Every other run,
-# a push to main (the merge of a release PR included) and an ordinary pull
-# request, has a group of its own and is never cancelled.
+# A pull request's run gives way to the run of its next revision: only the
+# latest one can be merged. Pull requests never cancel each other's runs, and
+# every other run, a push to main (the merge of a release PR included) among
+# them, has a group of its own and is never cancelled.
 concurrency:
   group: >-
-    ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-plz-')
-    && format('release-pr-ci-{0}', github.event.pull_request.number)
+    ${{ github.event_name == 'pull_request'
+    && format('pr-ci-{0}', github.event.pull_request.number)
     || format('ci-{0}', github.run_id) }}
   cancel-in-progress: true
 
@@ -317,9 +317,10 @@ jobs:
         # of either test fails the job.
         run: |
           no_columnar() {
+            local test="$1"
             cargo nextest run --fail-fast --locked -p coordinode-storage --lib \
               --no-default-features --features lz4,zstd \
-              --ignore-default-filter --no-tests fail -E "test(=$1)"
+              --ignore-default-filter --no-tests fail -E "test(=$test)"
           }
           no_columnar engine::closed_sets::tests::what_is_recorded_of_a_table_outlives_a_build_that_opens_none
           no_columnar engine::core::oplog_journal_recovery_tests::purged_journal::a_columnar_row_this_build_cannot_apply_keeps_its_journal_entry

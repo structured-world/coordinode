@@ -2184,6 +2184,10 @@ impl HnswIndex {
                 break;
             }
             last = now;
+            #[cfg(test)]
+            self.stats
+                .held_looks
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             std::thread::sleep(std::time::Duration::from_micros(50));
         }
         self.stats

@@ -2494,17 +2494,33 @@ async fn commits_across_a_leader_stop(stall_leader_log: bool) {
     n1.request_stop();
 
     // Each commit's answer: Committed, an error, or none when its session's
-    // connection ended first. The session through node 2 answers every one.
+    // connection ended first. The session through node 2 answers every one
+    // before it ends.
     let mut replies = std::collections::HashMap::<u64, Option<_>>::new();
     let deadline = Instant::now() + Duration::from_secs(60);
     let [mut routed, mut on_leader]: [_; 2] = streams.try_into().expect("two sessions");
-    let mut leader_open = true;
+    let (mut routed_open, mut leader_open) = (true, true);
     let routed_done = |replies: &std::collections::HashMap<u64, Option<_>>| {
         (0..TRANSACTIONS).all(|i| replies.contains_key(&i))
     };
     while replies.len() < 2 * TRANSACTIONS as usize && (leader_open || !routed_done(&replies)) {
         let frame = tokio::select! {
-            f = routed.message() => f.expect("frame").expect("not end"),
+            // Its sender is gone after the last commit, so node 2 ends the
+            // session once it has answered everything, before the leader's own
+            // session ends or after it.
+            f = routed.message(), if routed_open => match f.expect("frame") {
+                Some(f) => f,
+                None => {
+                    let unanswered: Vec<u64> =
+                        (0..TRANSACTIONS).filter(|i| !replies.contains_key(i)).collect();
+                    assert!(
+                        unanswered.is_empty(),
+                        "node 2 ended the session with commits unanswered: {unanswered:?}"
+                    );
+                    routed_open = false;
+                    continue;
+                }
+            },
             f = on_leader.message(), if leader_open => match f {
                 Ok(Some(f)) => f,
                 Ok(None) | Err(_) => {

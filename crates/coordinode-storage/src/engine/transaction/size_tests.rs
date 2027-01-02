@@ -2,7 +2,10 @@
 //! asked to keep it, against the buffers themselves after each kind of
 //! change, and not kept in any other.
 
-use super::*;
+use super::{
+    CommitContext, Partition, SoughtMatch, StorageEngine, StorageSnapshot, Timestamp,
+    TimestampOracle, Transaction,
+};
 use crate::engine::config::StorageConfig;
 use coordinode_core::graph::node::{NodeId, encode_node_key};
 use coordinode_core::txn::sought::SoughtNode;

@@ -478,6 +478,76 @@ enum HandBack<'h> {
     },
 }
 
+impl HandBack<'_> {
+    /// Take what the statement's last wait ended with.
+    fn take_ended(&mut self) -> Option<coordinode_query::executor::catalog_wait::WaitEnded> {
+        match self {
+            Self::Waits { ended, .. } => ended.take(),
+            Self::Nothing | Self::FirstStep(_) | Self::Locked { .. } => None,
+        }
+    }
+
+    /// Leave the rest of a stopped first step to a caller that runs one.
+    fn leave_rest(self, rest: impl FnOnce() -> StatementRest) {
+        if let Self::FirstStep(slot) = self {
+            *slot = Some(Box::new(rest()));
+        }
+    }
+
+    /// Leave a statement that goes on after a wait to a caller taking its
+    /// waits.
+    fn park(self, statement: impl FnOnce() -> ParkedStatement) {
+        if let Self::Waits { slot, .. } = self {
+            *slot = Some(HandedBack::Parked(Box::new(statement())));
+        }
+    }
+
+    /// Leave the parameters of a statement that proposed nothing to a caller
+    /// that is to admit it again.
+    fn admit_again(self, params: Parameters) {
+        match self {
+            Self::Locked { unapplied, .. } => *unapplied = Some(params),
+            Self::Waits { slot, .. } => *slot = Some(HandedBack::UnappliedTerm(params)),
+            Self::Nothing | Self::FirstStep(_) => {}
+        }
+    }
+}
+
+/// The end a wait fixed for the waits of its statement still to come.
+fn end_fixed_by(
+    ended: Option<coordinode_query::executor::catalog_wait::WaitEnded>,
+) -> Option<Instant> {
+    use coordinode_query::executor::catalog_wait::WaitEnded;
+    match ended {
+        Some(WaitEnded::Folded(until)) => Some(until),
+        Some(WaitEnded::Proved(_)) | None => None,
+    }
+}
+
+/// Replace the `$name` references of `plan` with the values of `params`, once
+/// their vectors are checked. For the advisor `advised` gets the plan before
+/// that, the one the statement runs with whatever values it is given: only
+/// then is there a copy.
+fn bind_parameters(
+    plan: &mut planner::logical::LogicalPlan,
+    params: &HashMap<String, coordinode_core::graph::types::Value>,
+    advised: Option<&mut Option<planner::logical::LogicalPlan>>,
+) -> Result<(), DatabaseError> {
+    coordinode_query::executor::runner::check_parameters(params)?;
+    if let Some(advised) = advised {
+        *advised = Some(plan.clone());
+    }
+    plan.substitute_params(params);
+    Ok(())
+}
+
+/// The call site a statement is recorded at, `None` when it is not recorded,
+/// and where a cursor's first page keeps the cursor's record instead.
+type Recording<'s> = (
+    Option<Option<&'s SourceContext>>,
+    Option<&'s mut Option<CursorAdvice>>,
+);
+
 /// What a run given [`HandBack::Waits`] left to its caller.
 enum HandedBack {
     /// The parameters of a statement to be admitted again, as
@@ -4538,27 +4608,11 @@ impl Database {
             self.choose_access_paths(plan, point)
         };
 
-        // The call site a recorded statement is counted at; `None` when the
-        // run is not recorded at all. Off unless the database records every
-        // statement: EXPLAIN SUGGEST advises from its own plan.
-        // A cursor's first page keeps the cursor's record for its end instead.
-        let advisory = self.auto_advisory.load(Ordering::Relaxed);
-        let (recorded, kept) = match advice {
-            Advice::Record(source) if advisory => (Some(source), None),
-            Advice::Keep(slot) if advisory => (None, Some(slot)),
-            Advice::Record(_) | Advice::Keep(_) | Advice::Skip => (None, None),
-        };
-        // Bind parameters: replace $name references with literal values,
-        // once their vectors are checked. A recorded statement keeps the plan
-        // before binding for the advisor, the one it runs with whatever
-        // values it is given; only then is the bound plan a copy. One that
-        // goes on has its parameters bound already.
-        if let Some(ref p) = params {
-            coordinode_query::executor::runner::check_parameters(p)?;
-            if recorded.is_some() || kept.is_some() {
-                advised = Some(plan.clone());
-            }
-            plan.substitute_params(p);
+        let (recorded, kept) = self.recording(advice);
+        // A statement that goes on has its parameters bound already.
+        if let Some(params) = &params {
+            let advised = (recorded.is_some() || kept.is_some()).then_some(&mut advised);
+            bind_parameters(&mut plan, params, advised)?;
         }
         #[cfg(feature = "stage-timing")]
         coordinode_storage::stage_timing::record("embed.plan", planning);
@@ -4585,20 +4639,7 @@ impl Database {
         if let Some(at) = as_of {
             self.check_time(at, session.causal.readiness)?;
         }
-        // The rest's causal bound was met when its first step took the view.
-        let causal_after_ts = if matches!(txn_mode, TxnMode::Rest(_)) {
-            None
-        } else {
-            self.prepare_causal_read(
-                &session.causal,
-                Some(&session.budget),
-                session.read_concern.is_durable(),
-            )?
-        };
-        let (catalog_waits_at_caller, ended) = match &mut hand_back {
-            HandBack::Waits { ended, .. } => (true, ended.take()),
-            HandBack::Nothing | HandBack::FirstStep(_) | HandBack::Locked { .. } => (false, None),
-        };
+        let causal_after_ts = self.causal_bound(&txn_mode, session)?;
         let run = StatementRun {
             plan: &plan,
             session,
@@ -4610,15 +4651,11 @@ impl Database {
             reexecutable: std::cell::Cell::new(reexecutable),
             first_step,
             waits_at_caller: matches!(hand_back, HandBack::Locked { .. } | HandBack::Waits { .. }),
-            catalog_waits_at_caller,
-            ended,
+            catalog_waits_at_caller: matches!(hand_back, HandBack::Waits { .. }),
+            ended: hand_back.take_ended(),
         };
         let attempted = self.run_attempts(&run, txn_mode, scan_paging, read_hold)?;
-        // The end an earlier wait fixed for the waits still to come.
-        let waits_until = match run.ended {
-            Some(coordinode_query::executor::catalog_wait::WaitEnded::Folded(until)) => Some(until),
-            Some(coordinode_query::executor::catalog_wait::WaitEnded::Proved(_)) | None => None,
-        };
+        let waits_until = end_fixed_by(run.ended);
         // The statement as it goes on: the plan bound here, recorded once,
         // when it has run.
         let going_on = |plan, advised, goes_on, ran_us: u64| StatementRest {
@@ -4640,49 +4677,34 @@ impl Database {
                 (results, write_stats, out_state, duration_us + ran_before_us)
             }
             Attempt::Stopped(rest) => {
-                if let HandBack::FirstStep(slot) = hand_back {
-                    let ran_us = rest.ran_us;
-                    *slot = Some(Box::new(going_on(
-                        plan,
-                        advised,
-                        TxnMode::Rest(rest),
-                        ran_us,
-                    )));
-                }
+                let ran_us = rest.ran_us;
+                hand_back.leave_rest(|| going_on(plan, advised, TxnMode::Rest(rest), ran_us));
                 return Ok((Vec::new(), WriteStats::default(), None));
             }
             Attempt::Waits(stopped) => {
-                if let HandBack::Waits { slot, .. } = hand_back {
-                    let StoppedAtWait {
-                        wait,
-                        goes_on,
-                        ran_us,
-                    } = *stopped;
-                    *slot = Some(HandedBack::Parked(Box::new(ParkedStatement {
-                        wait: StatementWait::Catalog(wait),
-                        rest: going_on(plan, advised, goes_on, ran_us),
-                    })));
-                }
+                let StoppedAtWait {
+                    wait,
+                    goes_on,
+                    ran_us,
+                } = *stopped;
+                hand_back.park(|| ParkedStatement {
+                    wait: StatementWait::Catalog(wait),
+                    rest: going_on(plan, advised, goes_on, ran_us),
+                });
                 return Ok((Vec::new(), WriteStats::default(), None));
             }
             Attempt::UnappliedTerm(term) => {
-                match (hand_back, waits_until) {
-                    (HandBack::Locked { unapplied, .. }, _) => *unapplied = Some(params),
+                match waits_until {
                     // Admitted again, it would start its waits over.
-                    (HandBack::Waits { slot, .. }, Some(until)) => {
-                        *slot = Some(HandedBack::Parked(Box::new(ParkedStatement {
-                            wait: StatementWait::TermApplied {
-                                engine: Arc::clone(&self.engine),
-                                term,
-                                until,
-                            },
-                            rest: going_on(plan, advised, TxnMode::AutoCommit, 0),
-                        })));
-                    }
-                    (HandBack::Waits { slot, .. }, None) => {
-                        *slot = Some(HandedBack::UnappliedTerm(params));
-                    }
-                    (HandBack::Nothing | HandBack::FirstStep(_), _) => {}
+                    Some(until) => hand_back.park(|| ParkedStatement {
+                        wait: StatementWait::TermApplied {
+                            engine: Arc::clone(&self.engine),
+                            term,
+                            until,
+                        },
+                        rest: going_on(plan, advised, TxnMode::AutoCommit, 0),
+                    }),
+                    None => hand_back.admit_again(params),
                 }
                 return Ok((Vec::new(), WriteStats::default(), None));
             }
@@ -4708,47 +4730,91 @@ impl Database {
             });
         }
 
-        // Invalidate cached storage statistics after any mutation so that
-        // the next EXPLAIN reflects the current state of the database.
         if had_mutations {
-            self.invalidate_stats_cache();
+            self.after_mutations(interactive);
         }
+        self.answer_in_view(&mut write_stats, session, hand_back)?;
 
+        Ok((results, write_stats, out_state))
+    }
+
+    /// How a run given `advice` is recorded. Not at all unless the database
+    /// records every statement: EXPLAIN SUGGEST advises from its own plan.
+    fn recording<'s>(&self, advice: Advice<'s>) -> Recording<'s> {
+        let advisory = self.auto_advisory.load(Ordering::Relaxed);
+        match advice {
+            Advice::Record(source) if advisory => (Some(source), None),
+            Advice::Keep(slot) if advisory => (None, Some(slot)),
+            Advice::Record(_) | Advice::Keep(_) | Advice::Skip => (None, None),
+        }
+    }
+
+    /// The causal bound a statement reads above, waited for. That of the
+    /// rest of a statement was met when its first step took the view.
+    fn causal_bound(
+        &self,
+        txn_mode: &TxnMode,
+        session: &QuerySession,
+    ) -> Result<Option<u64>, DatabaseError> {
+        if matches!(txn_mode, TxnMode::Rest(_)) {
+            return Ok(None);
+        }
+        self.prepare_causal_read(
+            &session.causal,
+            Some(&session.budget),
+            session.read_concern.is_durable(),
+        )
+    }
+
+    /// What follows a statement that changed something.
+    fn after_mutations(&self, interactive: bool) {
+        // Invalidate cached storage statistics so that the next EXPLAIN
+        // reflects the current state of the database.
+        self.invalidate_stats_cache();
         // Drain AFTER COMMIT triggers enqueued by this committed write. Embedded
         // only (cluster drains via the leader-gated worker); a no-op when no
         // events were enqueued and when already inside a trigger body. Skipped
         // for interactive statements: their writes are not yet committed.
-        if had_mutations && !interactive {
+        if !interactive {
             self.drive_after_commit_inline();
         }
+    }
 
-        // An answer reporting a definition in force is given once the
-        // session's next view holds it. A session that waits for nothing is
-        // answered at once: its answer does not say the definition can be
-        // used, and its receipt does not cover a definition put in force by
-        // a commit other than its own.
-        if let Some(commit_ts) = write_stats.in_force_ts
-            && session.causal.readiness == coordinode_core::txn::read_concern::Readiness::Await
-        {
-            // The answer rests on that view, so its receipt is the one a read
-            // there gives: the caller's next command finds the definition at
-            // any member. It names no commit the log does not hold.
-            write_stats.read_ts = write_stats
-                .read_ts
-                .max(self.engine.view_receipt(commit_ts + 1));
-            let durable = session.read_concern.is_durable();
-            let holding = ViewHolding::of(&self.engine, commit_ts, durable);
-            if !holding.is_met() {
-                let wait = InView::new(holding, Arc::clone(&session.budget));
-                match hand_back {
-                    HandBack::Nothing | HandBack::FirstStep(_) => wait.outwait(None)?,
-                    HandBack::Locked { in_view, .. } => *in_view = Some(wait),
-                    HandBack::Waits { slot, .. } => *slot = Some(HandedBack::InView(wait)),
-                }
-            }
+    /// Give an answer reporting a definition in force once the session's
+    /// next view holds it, or hand the wait for it back. A session that waits
+    /// for nothing is answered at once: its answer does not say the
+    /// definition can be used, and its receipt does not cover a definition
+    /// put in force by a commit other than its own.
+    fn answer_in_view(
+        &self,
+        write_stats: &mut WriteStats,
+        session: &QuerySession,
+        hand_back: HandBack<'_>,
+    ) -> Result<(), DatabaseError> {
+        let Some(commit_ts) = write_stats.in_force_ts else {
+            return Ok(());
+        };
+        if session.causal.readiness != coordinode_core::txn::read_concern::Readiness::Await {
+            return Ok(());
         }
-
-        Ok((results, write_stats, out_state))
+        // The answer rests on that view, so its receipt is the one a read
+        // there gives: the caller's next command finds the definition at any
+        // member. It names no commit the log does not hold.
+        write_stats.read_ts = write_stats
+            .read_ts
+            .max(self.engine.view_receipt(commit_ts + 1));
+        let durable = session.read_concern.is_durable();
+        let holding = ViewHolding::of(&self.engine, commit_ts, durable);
+        if holding.is_met() {
+            return Ok(());
+        }
+        let wait = InView::new(holding, Arc::clone(&session.budget));
+        match hand_back {
+            HandBack::Nothing | HandBack::FirstStep(_) => wait.outwait(None)?,
+            HandBack::Locked { in_view, .. } => *in_view = Some(wait),
+            HandBack::Waits { slot, .. } => *slot = Some(HandedBack::InView(wait)),
+        }
+        Ok(())
     }
 
     /// Choose how `plan` reads, and keep the chosen form in `point`, when it

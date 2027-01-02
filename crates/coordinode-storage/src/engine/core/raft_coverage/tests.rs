@@ -791,7 +791,7 @@ fn replace_files(dir: &Path, chosen: impl Fn(&str) -> bool, damaged: impl Fn(&[u
     let mut replaced = 0;
     for entry in std::fs::read_dir(dir).expect("list") {
         let path = entry.expect("entry").path();
-        let name = path.file_name().and_then(|name| name.to_str());
+        let name = path.file_name().and_then(std::ffi::OsStr::to_str);
         if !path.is_file() || !name.is_some_and(&chosen) {
             continue;
         }

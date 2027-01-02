@@ -929,8 +929,7 @@ async fn acknowledged_writes_survive_every_kind_of_stop() {
             &format!("an in-flight kill, round {round}"),
         );
     }
-    let taken = std::fs::read_dir(proc.data_dir().join("checkpoints"))
-        .map_or(0, |checkpoints| checkpoints.count());
+    let taken = std::fs::read_dir(proc.data_dir().join("checkpoints")).map_or(0, Iterator::count);
     eprintln!("checkpoints on disk after the stops: {taken}");
 }
 

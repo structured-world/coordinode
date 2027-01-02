@@ -19,7 +19,7 @@
 use std::sync::Arc;
 
 use coordinode_core::graph::intern::FieldRegistrar;
-use coordinode_core::graph::node::NodeId;
+use coordinode_core::graph::node::{NodeId, NodeRecord};
 use coordinode_core::schema::label_id::LabelId;
 use coordinode_core::txn::timestamp::Timestamp;
 use coordinode_modality::{GenerationId, LocalNodeStore, NodeStore as _};
@@ -641,120 +641,141 @@ impl Worker {
         // a bulk load fills with every node of a statement.
         let mut batches = Vec::with_capacity(definitions.len());
         for def in &definitions {
-            let property = def.property();
-            // Judged by the interpretations the index holds as it is written,
-            // never by a catalog read before: a change the worker has not
-            // followed yet leaves the members in the interpretation readers
-            // are answered with. An index without a record covers the
-            // carriers in force.
-            let (interpretations, revision) = match self.registry.held_at(&def.label, property) {
-                Some((held, revision)) => (Interpretations::of(&held), Some(revision)),
-                None => (
-                    Interpretations::In(
-                        coordinode_query::index::membership::label_carriers(
-                            &self.engine,
-                            &def.label,
-                        )
-                        .map_err(|e| format!("read the carriers of :{}: {e}", def.label))?,
-                    ),
-                    None,
-                ),
-            };
-            let mut upserts: Vec<(NodeId, Vec<f32>)> = Vec::new();
-            // Members only a change being certified brings, apart: one the
-            // index cannot take is the change's to answer for.
-            let mut gained: Vec<(NodeId, Vec<f32>)> = Vec::new();
-            for (node_id, record) in ids.iter().copied().zip(&records) {
-                let scope = record
-                    .as_ref()
-                    .and_then(|r| interpretations.scope(&r.labels));
-                let vector = record
-                    .as_ref()
-                    .filter(|_| scope.is_some())
-                    .and_then(|r| r.props.get(&interner.lookup(property)?))
-                    .and_then(crate::db::try_extract_vector);
-                match (vector, scope, revision) {
-                    (Some(vector), Some(scope), revision) => {
-                        // Recorded before it is inserted, so no search takes
-                        // it for a member of both meanwhile.
-                        if let Some(revision) = revision
-                            && !self.registry.mark(
-                                (&def.label, property),
-                                revision,
-                                node_id.as_raw(),
-                                scope,
-                            )
-                        {
-                            // The record moved on: its own pass writes the node.
-                            continue;
-                        }
-                        if scope == Some(Scope::Gained) {
-                            gained.push((node_id, vector));
-                        } else {
-                            upserts.push((node_id, vector));
-                        }
-                    }
-                    _ if self.registry.holds(&def.label, property, node_id) => {
-                        self.registry
-                            .on_vector_removed(&def.label, property, node_id);
-                        if let Some(revision) = revision {
-                            self.registry.mark(
-                                (&def.label, property),
-                                revision,
-                                node_id.as_raw(),
-                                None,
-                            );
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            for vectors in [&mut upserts, &mut gained] {
-                let stored = self
-                    .registry
-                    .store_vectors((&def.label, property), vectors, tier_state)
-                    .map_err(|e| format!("store the vectors of index {def}: {e}"))?;
-                if !stored {
-                    vectors.clear();
-                }
-            }
-            batches.push((def, revision, upserts, gained));
+            let field = interner.lookup(def.property());
+            let nodes = ids.iter().copied().zip(&records);
+            batches.push(self.settle_members(def, field, nodes, tier_state)?);
         }
         drop(held);
         drop(records);
-        for (def, revision, upserts, gained) in batches {
-            let property = def.property();
-            // The first vector of an index declared without a dimension landed
-            // with the record of the one it took, which this member may not
-            // have met yet. Known once taken, so no later batch reads it.
-            if !upserts.is_empty() || !gained.is_empty() {
-                coordinode_query::index::take_bound_dimension(&self.engine, &self.registry, def)
-                    .map_err(|e| format!("read the dimension index {def} took: {e}"))?;
-            }
-            // A write is refused before it commits a vector an index of a
-            // label the node carries cannot take, so a refusal here is a
-            // store the indexes cannot hold: the rebuild that follows reports
-            // it as the index's offline reason.
-            let refused = |e: AdmissionError| format!("index :{}({property}): {e}", def.label);
-            self.registry
-                .on_vectors_written(&def.label, property, upserts)
-                .map_err(refused)?;
-            // A write is held to a change from its publication on. One stored
-            // before is folded here when the pass preparing the index has met
-            // its vector already: the change is refused by it, and the index
-            // stays as it is for the facts in force.
-            if let Err(e) = self
-                .registry
-                .on_vectors_written(&def.label, property, gained)
-                && !revision.is_some_and(|revision| {
-                    self.registry
-                        .refuse_change((&def.label, property), revision, e)
-                })
-            {
-                return Err(refused(e));
-            }
+        for batch in batches {
+            self.write_members(batch)?;
         }
         Ok(())
+    }
+
+    /// Settle which of `nodes`, each with its record as it stands, are
+    /// members of the index `def`, whose property is `field`: those that are
+    /// none any more leave it, and the vectors of the others are stored in
+    /// the truth tier and returned for its graph.
+    fn settle_members<'d, 'r>(
+        &self,
+        def: &'d IndexDefinition,
+        field: Option<u32>,
+        nodes: impl Iterator<Item = (NodeId, &'r Option<NodeRecord>)>,
+        tier_state: TierState,
+    ) -> Result<MemberBatch<'d>, String> {
+        let index = (def.label.as_str(), def.property());
+        let (interpretations, revision) = self.interpretations_of(index.0, index.1)?;
+        let mut batch = MemberBatch {
+            def,
+            revision,
+            upserts: Vec::new(),
+            gained: Vec::new(),
+        };
+        for (node_id, record) in nodes {
+            let member = record.as_ref().and_then(|record| {
+                let scope = interpretations.scope(&record.labels)?;
+                let vector = crate::db::try_extract_vector(record.props.get(&field?)?)?;
+                Some((scope, vector))
+            });
+            let Some((scope, vector)) = member else {
+                self.drop_member(index, revision, node_id);
+                continue;
+            };
+            // Recorded before it is inserted, so no search takes it for a
+            // member of both meanwhile.
+            if revision.is_some_and(|at| !self.registry.mark(index, at, node_id.as_raw(), scope)) {
+                // The record moved on: its own pass writes the node.
+                continue;
+            }
+            match scope {
+                Some(Scope::Gained) => batch.gained.push((node_id, vector)),
+                _ => batch.upserts.push((node_id, vector)),
+            }
+        }
+        for vectors in [&mut batch.upserts, &mut batch.gained] {
+            let stored = self
+                .registry
+                .store_vectors(index, vectors, tier_state)
+                .map_err(|e| format!("store the vectors of index {def}: {e}"))?;
+            if !stored {
+                vectors.clear();
+            }
+        }
+        Ok(batch)
+    }
+
+    /// Write what [`Self::settle_members`] found into the index's graph.
+    fn write_members(&self, batch: MemberBatch<'_>) -> Result<(), String> {
+        let MemberBatch {
+            def,
+            revision,
+            upserts,
+            gained,
+        } = batch;
+        let property = def.property();
+        // The first vector of an index declared without a dimension landed
+        // with the record of the one it took, which this member may not have
+        // met yet. Known once taken, so no later batch reads it.
+        if !upserts.is_empty() || !gained.is_empty() {
+            coordinode_query::index::take_bound_dimension(&self.engine, &self.registry, def)
+                .map_err(|e| format!("read the dimension index {def} took: {e}"))?;
+        }
+        // A write is refused before it commits a vector an index of a label
+        // the node carries cannot take, so a refusal here is a store the
+        // indexes cannot hold: the rebuild that follows reports it as the
+        // index's offline reason.
+        let refused = |e: AdmissionError| format!("index :{}({property}): {e}", def.label);
+        self.registry
+            .on_vectors_written(&def.label, property, upserts)
+            .map_err(refused)?;
+        // A write is held to a change from its publication on. One stored
+        // before is folded here when the pass preparing the index has met its
+        // vector already: the change is refused by it, and the index stays as
+        // it is for the facts in force.
+        if let Err(e) = self
+            .registry
+            .on_vectors_written(&def.label, property, gained)
+            && !revision.is_some_and(|revision| {
+                self.registry
+                    .refuse_change((&def.label, property), revision, e)
+            })
+        {
+            return Err(refused(e));
+        }
+        Ok(())
+    }
+
+    /// What the members of an index are judged by, and the revision of the
+    /// index's record it is from.
+    ///
+    /// The interpretations the index holds as it is written, never a catalog
+    /// read before: a change the worker has not followed yet leaves the
+    /// members in the interpretation readers are answered with. An index
+    /// without a record covers the carriers in force.
+    fn interpretations_of(
+        &self,
+        label: &str,
+        property: &str,
+    ) -> Result<(Interpretations, Option<u64>), String> {
+        if let Some((held, revision)) = self.registry.held_at(label, property) {
+            return Ok((Interpretations::of(&held), Some(revision)));
+        }
+        let carriers = coordinode_query::index::membership::label_carriers(&self.engine, label)
+            .map_err(|e| format!("read the carriers of :{label}: {e}"))?;
+        Ok((Interpretations::In(carriers), None))
+    }
+
+    /// Take a node that is no member any more out of an index holding it.
+    fn drop_member(&self, index: (&str, &str), revision: Option<u64>, node_id: NodeId) {
+        let (label, property) = index;
+        if !self.registry.holds(label, property, node_id) {
+            return;
+        }
+        self.registry.on_vector_removed(label, property, node_id);
+        if let Some(revision) = revision {
+            self.registry.mark(index, revision, node_id.as_raw(), None);
+        }
     }
 
     /// Rebuild every index from the store, since what changed is not known.
@@ -902,6 +923,17 @@ enum Refilled {
     /// The build failed, its indexes offline with the reason, or the worker
     /// is stopping.
     Failed,
+}
+
+/// The members a fold found for one index, with their vectors.
+struct MemberBatch<'d> {
+    def: &'d IndexDefinition,
+    /// Of the index's record they were judged by; `None` without one.
+    revision: Option<u64>,
+    upserts: Vec<(NodeId, Vec<f32>)>,
+    /// Members only a change being certified brings, apart: one the index
+    /// cannot take is the change's to answer for.
+    gained: Vec<(NodeId, Vec<f32>)>,
 }
 
 /// The interpretations of its label a fold judges a node's membership in an

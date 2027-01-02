@@ -443,18 +443,7 @@ fn repair(
     let mut corrupt: Vec<TreeId> = jobs.iter().map(|job| job.tree).collect();
     corrupt.sort();
 
-    // A columnar table repaired with loss at open, or whose rebuild a crash
-    // cut short, is rebuilt as a partition is.
-    let mut damaged_tables = engine.lossy_tables();
-    damaged_tables.extend(engine.pending_table_rebuilds()?);
-    damaged_tables.sort();
-    damaged_tables.dedup();
-    let mut corrupt_tables = Vec::with_capacity(damaged_tables.len());
-    for table in damaged_tables {
-        if engine.serves_tree(TreeId::namespace(table.0, Partition::Schema))? {
-            corrupt_tables.push(table);
-        }
-    }
+    let mut corrupt_tables = damaged_tables(engine)?;
 
     if corrupt.is_empty() && corrupt_tables.is_empty() {
         return Ok(RepairReport {
@@ -486,20 +475,7 @@ fn repair(
             }
         }
     }
-    // A catalog made whole tells which of the trees the open missed are
-    // declared tables': they are rebuilt in this pass, before anything takes
-    // the store for repaired or lets the journal go.
-    for tree in &repaired {
-        let (Scope::Namespace(namespace), Partition::Schema) = (tree.scope, tree.part) else {
-            continue;
-        };
-        for id in engine.deployment().engine(namespace)?.lost_tables()? {
-            let table = (namespace, id);
-            if !corrupt_tables.contains(&table) {
-                corrupt_tables.push(table);
-            }
-        }
-    }
+    add_declared_tables(engine, &repaired, &mut corrupt_tables)?;
     let mut repaired_tables = Vec::with_capacity(corrupt_tables.len());
     let mut refused_tables = Vec::new();
     for table in &corrupt_tables {
@@ -544,6 +520,45 @@ fn repair(
         checkpoint_used: sources.checkpoint.map(|(dir, _)| dir),
         checked,
     })
+}
+
+/// The columnar tables to rebuild as a partition is: those repaired with loss
+/// at open, and those whose rebuild a crash cut short.
+fn damaged_tables(engine: &StorageEngine) -> StorageResult<Vec<(NamespaceId, String)>> {
+    let mut damaged = engine.lossy_tables();
+    damaged.extend(engine.pending_table_rebuilds()?);
+    damaged.sort();
+    damaged.dedup();
+    let mut served = Vec::with_capacity(damaged.len());
+    for table in damaged {
+        if engine.serves_tree(TreeId::namespace(table.0, Partition::Schema))? {
+            served.push(table);
+        }
+    }
+    Ok(served)
+}
+
+/// Add to `tables` those a catalog among the `repaired` trees tells of: made
+/// whole, it says which of the trees the open missed are declared tables'.
+/// They are rebuilt in the same pass, before anything takes the store for
+/// repaired or lets the journal go.
+fn add_declared_tables(
+    engine: &StorageEngine,
+    repaired: &[TreeId],
+    tables: &mut Vec<(NamespaceId, String)>,
+) -> StorageResult<()> {
+    for tree in repaired {
+        let (Scope::Namespace(namespace), Partition::Schema) = (tree.scope, tree.part) else {
+            continue;
+        };
+        for id in engine.deployment().engine(namespace)?.lost_tables()? {
+            let table = (namespace, id);
+            if !tables.contains(&table) {
+                tables.push(table);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Tuning for the optional background checkpoint scheduler.

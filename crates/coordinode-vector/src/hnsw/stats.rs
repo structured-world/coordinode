@@ -30,6 +30,10 @@ pub(crate) struct PublicationStats {
     /// the budget, and the nanoseconds they waited in total.
     admission_waits: AtomicU64,
     admission_wait_nanos: AtomicU64,
+    /// Times a waiting writer looked and stayed waiting: what a test goes by
+    /// to know that one is held.
+    #[cfg(test)]
+    pub(crate) held_looks: AtomicU64,
     /// Start of every tracked operation, as nanoseconds after `origin` plus
     /// one; 0 marks a free slot. One cache line per slot: concurrent
     /// searches claim and release neighbouring slots, and sharing a line
@@ -52,6 +56,8 @@ impl PublicationStats {
             lost_cas: AtomicU64::new(0),
             admission_waits: AtomicU64::new(0),
             admission_wait_nanos: AtomicU64::new(0),
+            #[cfg(test)]
+            held_looks: AtomicU64::new(0),
             operations: core::array::from_fn(|_| CachePadded::new(AtomicU64::new(0))),
             origin: Instant::now(),
         }

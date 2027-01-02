@@ -1,7 +1,17 @@
 //! A journal that lost its end: refused when a tree still shows an entry past
 //! it that another tree lacks, opened when nothing in the store shows one.
 
-use super::*;
+use std::sync::Arc;
+
+use coordinode_core::txn::proposal::{Mutation, PartitionId};
+use coordinode_core::txn::timestamp::TimestampOracle;
+use coordinode_core::txn::write_concern::Journal;
+
+use super::{PowerRig, commit_at, local_journal_dir, member_put, recovery_files, schema_put};
+use crate::engine::config::StorageConfig;
+use crate::engine::core::{LocalSync, StorageEngine};
+use crate::engine::partition::Partition;
+use crate::error::{StorageError, StorageResult};
 
 /// The journal a store keeps for itself, or for its own records as a member.
 fn journal_dir(config: &StorageConfig, member: bool) -> std::path::PathBuf {

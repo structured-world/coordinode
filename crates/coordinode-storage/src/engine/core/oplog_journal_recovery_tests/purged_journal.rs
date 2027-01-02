@@ -8,7 +8,7 @@ use std::sync::Arc;
 use coordinode_core::txn::proposal::{Mutation, PartitionId, in_namespace};
 use coordinode_core::txn::timestamp::TimestampOracle;
 use coordinode_core::txn::write_concern::Journal;
-use lsm_tree::fs::{Fault, FaultOp, FaultRule};
+use lsm_tree::fs::{Fault, FaultOp, FaultRule, SyncKind};
 
 use super::{PowerRig, recovery_files};
 use crate::engine::config::StorageConfig;
@@ -1356,6 +1356,103 @@ fn a_journal_purge_during_an_idle_close_keeps_the_closing_rows() {
     }
 }
 
+/// What a tree answers a persist with once a sync of one of its flushed files
+/// was refused to another caller.
+const REFUSED_BEFORE: &str = "a file a deferred install wrote failed to sync";
+
+/// How many of `syncs` are the syncs `op` stands for.
+fn syncs_asked(syncs: &[(PathBuf, SyncKind)], op: FaultOp) -> u64 {
+    let kind = match op {
+        FaultOp::SyncAll => SyncKind::File,
+        FaultOp::SyncData => SyncKind::FileData,
+        FaultOp::SyncDevice => SyncKind::Device,
+        _ => return 0,
+    };
+    let asked = syncs.iter().filter(|(_, of)| *of == kind).count();
+    u64::try_from(asked).expect("a count")
+}
+
+/// Whether `e` is the disk's refusal of an `op`. A flush worker may be the one
+/// the disk refused: the file's tree then tells every later persist, and not
+/// in the disk's words, which counts only if the disk `did_refuse` one.
+fn is_refused_sync(e: &StorageError, op: FaultOp, did_refuse: bool) -> bool {
+    let said = e.to_string();
+    said.contains(&format!("injected fault on {op:?}"))
+        || (did_refuse && said.contains(REFUSED_BEFORE))
+}
+
+/// One sync, the one after `skip`, is refused during a purge and every later
+/// one is accepted; the power is cut after that purge, or after another one
+/// `again`. Either way the store opens with every acknowledged row. A purge
+/// tried again over a file whose sync was refused is refused as well, since
+/// the disk may have dropped what it did not write, and neither purge has then
+/// removed anything. Returns whether a sync was refused, and whether the purge
+/// tried again was.
+fn purge_cut_after_a_refused_sync(
+    purge: Purge,
+    op: FaultOp,
+    skip: u64,
+    again: bool,
+) -> (bool, bool) {
+    let case = format!("{purge:?}, {op:?} {skip}, again {again}");
+    let rig = PowerRig::new();
+    let config = config_of(&rig);
+    let store = Store::open(&config, &case);
+    let busy = store.create("busy");
+    store.write(busy, &["k0", "k1", "k2", "k3"]);
+    let (whole_from, _) = store.journal();
+
+    let refuse = Fault::Error(lsm_tree::io::ErrorKind::Other);
+    rig.faults.arm(FaultRule::new(op, refuse).skip(skip).once());
+    drop(rig.faults.take_syncs());
+    let first = store.try_purge(purge);
+    let stopped = syncs_asked(&rig.faults.take_syncs(), op) > skip;
+    if let Err(e) = &first {
+        assert!(is_refused_sync(e, op, stopped), "{case}: {e}");
+    }
+
+    let refused_again = again && {
+        let (kept_from, _) = store.journal();
+        match store.try_purge(purge) {
+            Ok(_) => false,
+            Err(e) => {
+                assert!(e.to_string().contains(REFUSED_BEFORE), "{case}: {e}");
+                assert_eq!(store.journal().0, kept_from, "{case}: purged");
+                if first.is_err() {
+                    assert_eq!(kept_from, whole_from, "{case}: purged at first");
+                }
+                true
+            }
+        }
+    };
+    rig.cut(store.deployment);
+
+    let store = Store::open(&config, &case);
+    store.assert_holds(busy, &["k0", "k1", "k2", "k3"], &case);
+    rig.cut(store.deployment);
+    (stopped, refused_again)
+}
+
+/// Whichever sync of a purge the disk refuses, what the refused purge leaves
+/// of the journal recovers every row, and so does what the next one leaves.
+#[test]
+fn a_purge_after_a_refused_sync_keeps_the_journal_it_needs() {
+    for purge in PURGES {
+        let mut refused_again = 0;
+        for op in [FaultOp::SyncAll, FaultOp::SyncData] {
+            for skip in 0.. {
+                purge_cut_after_a_refused_sync(purge, op, skip, false);
+                let (stopped, again) = purge_cut_after_a_refused_sync(purge, op, skip, true);
+                refused_again += usize::from(again);
+                if !stopped {
+                    break;
+                }
+            }
+        }
+        assert!(refused_again > 0, "{purge:?}: no table's sync was refused");
+    }
+}
+
 /// The disk stops accepting `op`s, `skip` after the close of an idle
 /// namespace begins, and the power is cut once a purge was tried too. The
 /// store opens with every acknowledged row, of the closed namespace, of one
@@ -1378,6 +1475,8 @@ fn close_and_purge_cut_at(purge: Purge, op: FaultOp, skip: u64) -> bool {
 
     let refuse = Fault::Error(lsm_tree::io::ErrorKind::Other);
     rig.faults.arm(FaultRule::new(op, refuse).skip(skip));
+    // Counted from after the rule is armed, so never more than it has seen.
+    drop(rig.faults.take_syncs());
     let closed = store.deployment.close_idle_namespaces().map(drop);
     let purged = store.try_purge(purge);
     assert!(store.deployment.namespace_is_open(busy), "{case}");
@@ -1389,8 +1488,8 @@ fn close_and_purge_cut_at(purge: Purge, op: FaultOp, skip: u64) -> bool {
         .or(purged.err().map(|e| ("purge", e)));
     match &first {
         Some((step, e)) => {
-            let injected = format!("injected fault on {op:?}");
-            assert!(e.to_string().contains(&injected), "{case}: {step}: {e}");
+            let refused = syncs_asked(&rig.faults.take_syncs(), op) > skip;
+            assert!(is_refused_sync(e, op, refused), "{case}: {step}: {e}");
         }
         None => {
             assert!(!store.deployment.namespace_is_open(idle), "{case}: open");

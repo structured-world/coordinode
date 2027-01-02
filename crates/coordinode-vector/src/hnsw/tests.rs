@@ -3405,7 +3405,8 @@ fn a_removed_node_is_no_result_once_the_count_says_it_is_gone() {
 
 /// While an operation that protects memory runs, a writer whose index holds
 /// more replaced lists than the budget waits for it to end instead of
-/// growing the retired memory further, and goes ahead once it has.
+/// growing the retired memory further, and goes ahead once it has. The
+/// operation ends when the writer is seen waiting, so no timer decides.
 #[test]
 fn a_writer_over_the_retired_budget_waits_for_running_operations() {
     let index = HnswIndex::new(make_config(VectorMetric::L2));
@@ -3414,32 +3415,50 @@ fn a_writer_over_the_retired_budget_waits_for_running_operations() {
     }
     drain_epoch();
     index.set_retired_bytes_budget(1);
-    let started = std::sync::Barrier::new(2);
-    let hold = std::time::Duration::from_millis(300);
+    let op = index.begin_operation();
     std::thread::scope(|s| {
-        let (index, started) = (&index, &started);
-        s.spawn(move || {
-            let _op = index.begin_operation();
-            started.wait();
-            std::thread::sleep(hold);
-        });
-        started.wait();
-        let began = std::time::Instant::now();
+        let index = &index;
         // The first update retires lists the running operation may read; the
         // next ones find the budget exceeded and wait.
-        for round in 0..3u64 {
-            index.insert_shared(7, &scattered_vector(100 + round, 4));
-        }
-        assert!(
-            began.elapsed() >= hold / 2,
-            "the writer did not wait: {:?}",
-            began.elapsed()
-        );
+        let writer = s.spawn(move || {
+            for round in 0..3u64 {
+                index.insert_shared(7, &scattered_vector(100 + round, 4));
+            }
+        });
+        // Returns once the writer has looked `looks` times and stayed.
+        let stays = |looks: u64| {
+            while index
+                .stats
+                .held_looks
+                .load(std::sync::atomic::Ordering::Relaxed)
+                < looks
+            {
+                assert!(
+                    !writer.is_finished(),
+                    "the writer did not wait: {:?}",
+                    index.publication_stats()
+                );
+                std::thread::yield_now();
+            }
+        };
+        stays(1);
+        let held = index.publication_stats();
+        assert!(held.retired_bytes > 1, "{held:?}");
+        stays(20);
+        let still = index.publication_stats();
+        assert_eq!(still.retired_bytes, held.retired_bytes, "{still:?}");
+        assert_eq!(still.admission_waits, 0, "a wait ended: {still:?}");
+        drop(op);
+        writer.join().expect("writer panicked");
     });
     let stats = index.publication_stats();
     assert!(stats.admission_waits >= 1, "{stats:?}");
-    assert!(stats.admission_wait >= hold / 2, "{stats:?}");
-    assert_eq!(index.search(&scattered_vector(102, 4), 1)[0].id, 7);
+    assert!(
+        stats.admission_wait > std::time::Duration::ZERO,
+        "{stats:?}"
+    );
+    let found = &index.search(&scattered_vector(102, 4), 1)[0];
+    assert_eq!((found.id, found.score), (7, 0.0));
 }
 
 /// Replaced lists are counted while a pin can still read them and freed
