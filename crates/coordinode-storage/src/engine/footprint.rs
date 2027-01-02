@@ -959,13 +959,19 @@ impl Footprint {
                 Some(_) if maintenance => self.admitted(),
                 Some(_) => self.log_promised.load(Ordering::Acquire),
             };
+            if promising.is_some() {
+                // It may have fallen while this waited, and does not change
+                // while this is held: the promises are judged by it.
+                limit = self.enforced_limit();
+            }
             // Read after the charged bytes: a manifest that grew publishes
             // the larger room before it gives back what it was charged ahead,
             // so bytes seen given back come with the room they leave.
             let left_to_open = self.left_to_open();
             // Bounded by the bytes the endpoint can hold.
             let next = charged + bytes;
-            if next + promised + left_to_open + to_consensus > limit {
+            // No limit, once it is lifted meanwhile, refuses nothing.
+            if limit != 0 && next + promised + left_to_open + to_consensus > limit {
                 let now = self.charged.load(Ordering::Acquire);
                 if now != charged {
                     // Bytes read before the room are not refused against it.
@@ -1010,7 +1016,7 @@ impl Footprint {
                     // `set_limit`.
                     fence(Ordering::SeqCst);
                     let now = self.enforced_limit();
-                    if next <= now {
+                    if now == 0 || next <= now {
                         return Ok(());
                     }
                     drop(promising);

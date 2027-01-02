@@ -2531,6 +2531,9 @@ impl Deployment {
             self.found_deployment()?;
             return self.write_checkpoint(target, CheckpointUse::RebuildBase);
         }
+        // A member takes its name from its group's log, never here. One that
+        // holds history and lost it is refused before the store is copied.
+        crate::engine::metadata::founding_candidate(self)?;
         // The first one has none before it to hold the log meanwhile: what is
         // held now is at or below what its trees will lack.
         let provisional = self.lowest_raft_base()?;

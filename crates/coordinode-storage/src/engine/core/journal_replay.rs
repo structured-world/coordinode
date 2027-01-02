@@ -22,10 +22,8 @@ use coordinode_core::namespace::NamespaceState;
 #[cfg(feature = "columnar")]
 use coordinode_core::schema::label_id::LabelId;
 
-#[cfg(feature = "columnar")]
-use super::deployment_bootstrap::tree_reads_whole;
 use super::deployment_bootstrap::{
-    ProvedRebuild, RebuildInputs, Settled, StagedRebuild, floor_of_own,
+    ProvedRebuild, RebuildInputs, Settled, StagedRebuild, floor_of_own, tree_reads_whole,
 };
 use super::lost_records::open_copy_in_place;
 use super::namespace_open::{self, TreeOpener};
@@ -481,10 +479,9 @@ impl<'a> JournalReplay<'a> {
     /// Leave the trees this open repaired with loss, and which no longer say
     /// they hold what the journal purged, to the rebuild that follows it, and
     /// return what [`Self::judge`] then does. `None`, changing nothing, unless
-    /// the latest checkpoint is this store's own and with `found` holds every
-    /// entry of each of them, and no other tree lacks one. Whether the
-    /// checkpoint's copies read whole is left to the rebuild, which checks it
-    /// before it touches a tree.
+    /// the latest checkpoint is this store's own, its copies of them read
+    /// whole and with `found` hold every entry of each, and no other tree
+    /// lacks one.
     ///
     /// # Errors
     ///
@@ -551,8 +548,11 @@ impl<'a> JournalReplay<'a> {
         Ok(None)
     }
 
-    /// Whether `checkpoint`'s copy of tree `id` and `entries`, all the journal
-    /// holds, have every entry below `next`.
+    /// Whether `checkpoint`'s copy of tree `id` reads whole and with
+    /// `entries`, all the journal holds, has every entry below `next`. Every
+    /// block of the copy is read: the open changes the journal on this word,
+    /// and a rebuild that then found the copy damaged would refuse a store
+    /// already changed.
     ///
     /// # Errors
     ///
@@ -568,7 +568,12 @@ impl<'a> JournalReplay<'a> {
             return Ok(false);
         };
         match TreeCoverage::read(&copy, Domain::Journal) {
-            Ok(held) => Ok(uncovered_entry(&held, entries, (next, &[])).is_none()),
+            Ok(held) if uncovered_entry(&held, entries, (next, &[])).is_some() => Ok(false),
+            Ok(_) => tree_reads_whole(
+                &copy,
+                &format!("the checkpoint's copy of {id}"),
+                &self.opener.maintenance,
+            ),
             Err(e) if e.is_data_damage() => Ok(false),
             Err(e) => Err(e),
         }

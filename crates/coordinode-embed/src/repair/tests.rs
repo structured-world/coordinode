@@ -2104,12 +2104,14 @@ fn nodes_come_back_when_their_manifest_is_lost() {
 }
 
 /// As above, where nothing proves the nodes: the checkpoint is another
-/// store's or holds no nodes, or the journal since lacks an entry. Every open
-/// refuses, and leaves the whole tables and the journal as they are. The
-/// other store's checkpoint stands at the same positions, and neither store
-/// was named before its own: it is refused as well when the rebuild was
-/// recorded before the checkpoints were exchanged. Bug prevented: two stores
-/// without a name passed for one, and the open served the other's rows.
+/// store's, holds no nodes or damaged ones, or the journal since lacks an
+/// entry. Every open refuses, and leaves the whole tables and the journal as
+/// they are. The other store's checkpoint stands at the same positions, and
+/// neither store was named before its own: it is refused as well when the
+/// rebuild was recorded before the checkpoints were exchanged. Bugs
+/// prevented: two stores without a name passed for one, and the open served
+/// the other's rows; a copy with a damaged block passed for a proof, and the
+/// open sealed the journal before it was refused.
 #[test]
 fn lost_nodes_nothing_proves_are_refused_at_every_open() {
     use coordinode_storage::error::StorageError;
@@ -2119,17 +2121,30 @@ fn lost_nodes_nothing_proves_are_refused_at_every_open() {
     enum Unproved {
         Foreign(NodeLoss),
         WithoutNodes,
+        /// Its copy tells what it covers and has a block that does not read,
+        /// and an unclean end left the journal's last segment unsealed.
+        DamagedCopy,
         Gap,
     }
     for unproved in [
         Unproved::Foreign(NodeLoss::Manifest),
         Unproved::Foreign(NodeLoss::Recorded),
         Unproved::WithoutNodes,
+        Unproved::DamagedCopy,
         Unproved::Gap,
     ] {
         let recorded = unproved == Unproved::Foreign(NodeLoss::Recorded);
         let dir = TempDir::new().expect("tempdir");
-        let base = store_past_a_checkpoint(&dir, |engine| {
+        let row = |i: u32| {
+            let (key, mut record) = node_row(i);
+            if unproved == Unproved::DamagedCopy {
+                // The largest table of the copy is the one with the nodes, not
+                // the one that tells what it covers.
+                record.resize(8 * 1024, 0);
+            }
+            (key, record)
+        };
+        let base = store_past_a_checkpoint_of(&dir, row, |engine| {
             if recorded {
                 let nodes = engine.tree_id(Partition::Node);
                 engine.owe_rebuild(nodes).expect("owe the rebuild");
@@ -2156,6 +2171,16 @@ fn lost_nodes_nothing_proves_are_refused_at_every_open() {
             Unproved::WithoutNodes => {
                 std::fs::remove_dir_all(tree_dir(&base, Partition::Node)).expect("remove");
             }
+            Unproved::DamagedCopy => {
+                let (table, _) = files_under(&tree_dir(&base, Partition::Node).join("tables"))
+                    .into_iter()
+                    .max_by_key(|(_, bytes)| bytes.len())
+                    .expect("a table");
+                after_checkpoint::damage(&table, after_checkpoint::Found::ByAFullCheck);
+                let (last, bytes) = files_under(&journal).pop().expect("a segment");
+                let cut = bytes.len().checked_sub(1).expect("a written segment");
+                std::fs::write(last, &bytes[..cut]).expect("cut the seal");
+            }
             Unproved::Gap => {
                 let mut segments = files_under(&journal);
                 // Neither the first one left nor the one written last.
@@ -2171,6 +2196,10 @@ fn lost_nodes_nothing_proves_are_refused_at_every_open() {
                 .err()
                 .unwrap_or_else(|| unreachable!("{unproved:?}, open {nth}: served"));
             assert!(
+                files_under(&journal) == entries,
+                "{unproved:?}, open {nth}: the journal changed"
+            );
+            assert!(
                 matches!(
                     &refused,
                     crate::DatabaseError::Storage(failure) if match failure.cause() {
@@ -2181,10 +2210,6 @@ fn lost_nodes_nothing_proves_are_refused_at_every_open() {
                     }
                 ),
                 "{unproved:?}, open {nth}: {refused:?}"
-            );
-            assert!(
-                files_under(&journal) == entries,
-                "{unproved:?}, open {nth}: the journal changed"
             );
             let tables = files_under(&nodes.join("tables"));
             for (path, bytes) in &intact {

@@ -1007,6 +1007,41 @@ fn a_copy_write_never_takes_promised_room() {
     );
 }
 
+/// On an endpoint filled up to the room kept for the consensus, the copy of
+/// its promise is still written; a seal or a rebuild intent, which the store
+/// writes for itself, is refused.
+/// Bug prevented: the intents of a snapshot's trees took the room, and a vote
+/// written meanwhile was refused.
+#[test]
+fn only_the_consensus_takes_the_room_kept_for_it() {
+    let (dir, footprints) = capped_endpoint();
+    let footprint = footprints.for_path(dir.path()).expect("capped");
+    footprint.keep_consensus_room();
+    footprints
+        .file(&dir.path().join("table"))
+        .expect("capped")
+        .charge_to(footprint.growth_room())
+        .expect("other growth fills what it may");
+    let full = footprint.charged();
+
+    for bytes in [&b""[..], b"intent"] {
+        let refused = replace_file(&STD, dir.path(), "intent", bytes, &footprints);
+        // An empty file takes no room.
+        assert_eq!(refused.is_ok(), bytes.is_empty(), "{refused:?}");
+        assert_eq!(footprint.charged(), full, "none of the room is taken");
+    }
+    write_copy(
+        &STD,
+        dir.path(),
+        &mut CopyWriter::default(),
+        &INC,
+        b"next",
+        &footprints,
+    )
+    .expect("the promise has its room");
+    assert_eq!(read_copy(&STD, dir.path()).expect("read"), held(b"next"));
+}
+
 /// A write the endpoint has no room for is refused before anything is
 /// written, and the copy stays whole: a full disk never costs a promise
 /// already given.

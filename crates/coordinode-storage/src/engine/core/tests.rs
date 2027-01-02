@@ -75,11 +75,24 @@ fn kernel_rings() -> std::collections::BTreeMap<std::ffi::OsString, (u64, u64)> 
     rings
 }
 
+/// The read system calls this thread has made, as the kernel counts them. A
+/// read through a ring is none.
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+fn plain_reads() -> u64 {
+    let io = std::fs::read_to_string("/proc/thread-self/io").expect("the thread's counters");
+    io.lines()
+        .find_map(|line| line.strip_prefix("syscr:"))
+        .and_then(|count| count.trim().parse().ok())
+        .expect("a count of read calls")
+}
+
 /// A Linux build with the `io-uring` feature reads the blocks of a store with
 /// no filesystem of its own through a ring of full size. The engine falls back
-/// to plain reads where the kernel refuses one, with the same rows, so the
-/// kernel's own count of what the ring completed is what tells them apart. The
-/// store is opened again before the read: no block of it is in the cache.
+/// to plain reads, with the same rows, where the kernel refuses a ring and
+/// where a read through it fails, which the ring completes as any other. So
+/// the kernel's own counts tell them apart: the ring completed reads, and the
+/// reading thread, where the fallback runs, made none of its own. The store is
+/// opened again before the read: no block of it is in the cache.
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
 #[test]
 fn a_store_reads_its_blocks_through_the_ring() {
@@ -124,7 +137,14 @@ fn a_store_reads_its_blocks_through_the_ring() {
     let asked: Vec<u32> = (0..4096).step_by(256).collect();
     let keys: Vec<Vec<u8>> = asked.iter().map(|&i| key(i)).collect();
     let keys: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+    // Looking at the counter is itself counted, the same each time.
+    let looked = plain_reads();
+    let looking = plain_reads() - looked;
+    assert!(looking > 0, "the kernel counts this thread's reads");
+    let plain_before = plain_reads();
     let got = engine.multi_get(Partition::Node, &keys).expect("read");
+    let plain = plain_reads() - plain_before - looking;
+    assert_eq!(plain, 0, "blocks were read past the ring");
     assert_eq!(got.len(), asked.len(), "an answer for every key");
     for (&i, got) in asked.iter().zip(&got) {
         assert_eq!(got.as_deref(), Some(&value(i)[..]), "row {i}");
@@ -134,7 +154,7 @@ fn a_store_reads_its_blocks_through_the_ring() {
         after
             .get(ring)
             .is_some_and(|(_, completed)| completed > completed_before),
-        "the blocks were read past the ring: {before:?}, then {after:?}"
+        "the ring completed no read: {before:?}, then {after:?}"
     );
 }
 

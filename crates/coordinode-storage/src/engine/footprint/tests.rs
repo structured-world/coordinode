@@ -867,6 +867,52 @@ fn a_write_admitted_as_a_compaction_grows_does_not_share_its_room() {
     assert_one_holds(&footprint, dir.path(), grown, admission);
 }
 
+/// The limit falls while a growth waits for an admission to the log to be
+/// judged: the growth is held to the new limit, with what it leaves the log
+/// and the consensus.
+/// Bug prevented: the growth was judged by the limit from before the wait and
+/// took the room the log was promised.
+#[test]
+fn a_growth_that_waited_out_a_lowered_limit_leaves_the_log_its_promises() {
+    let dir = tempfile::tempdir().unwrap();
+    let footprint = opened(dir.path(), client_limit(200));
+    footprint.keep_consensus_room();
+    let kept = footprint.consensus_room();
+    footprint
+        .file(&dir.path().join("held"))
+        .grow_to(20 * UNIT)
+        .unwrap();
+    // Room for what is held and promised, and for half the growth.
+    let lowered = (20 + 10 + 5) * UNIT + kept;
+
+    let (waits, waiting) = std::sync::mpsc::channel();
+    let (admits, admitted) = std::sync::mpsc::channel::<()>();
+    let (tell, told) = std::sync::mpsc::channel();
+    let growing = Arc::clone(&footprint);
+    let table = footprint.file(&dir.path().join("table"));
+    footprint.on_next_admitting(move || {
+        let lowering = Arc::clone(&growing);
+        growing.on_next_waiting(move || {
+            waits.send(()).unwrap();
+            admitted.recv().unwrap();
+            lowering.set_limit(lowered, 0);
+        });
+        let grown = std::thread::spawn(move || table.grow_to(10 * UNIT).is_ok());
+        waiting.recv().unwrap();
+        tell.send(grown).unwrap();
+    });
+    let promised = footprint.admit_to_log(10 * UNIT, Admit::Client).unwrap();
+    admits.send(()).unwrap();
+
+    assert!(
+        !told.recv().unwrap().join().unwrap(),
+        "the growth is let in"
+    );
+    assert_eq!(footprint.charged(), 20 * UNIT);
+    assert_eq!(footprint.enforced_limit(), lowered);
+    drop(promised);
+}
+
 /// A write is admitted between the check of a compaction's growth and its
 /// charge: one of the two is let in.
 /// Bug prevented: the growth was judged by what was admitted before the

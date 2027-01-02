@@ -951,6 +951,31 @@ fn a_replaced_tree_serves_the_closed_bound_below_its_install() {
     assert!(!engine.has_trees_to_serve(3), "nothing is left to serve");
 }
 
+/// A group's member that holds history and has lost its deployment is refused
+/// a base with the error a store of its own gets, before anything is copied.
+/// Bug prevented: the whole store was copied, then the copy was removed for an
+/// I/O error.
+#[test]
+fn a_member_that_lost_its_name_gets_no_base() {
+    let dir = TempDir::new().expect("dir");
+    let (engine, _) = open(&dir);
+    engine.reset_raft_coverage(7, &[]).expect("a position");
+    engine.register_raft_fence(Arc::new(OpenFence));
+    engine
+        .put(Partition::NodeHistory, b"version", b"v")
+        .expect("history");
+    let refused = engine.create_rebuild_base(1);
+    assert!(
+        matches!(
+            refused,
+            Err(crate::error::StorageError::HistoryDomainMissing)
+        ),
+        "{refused:?}"
+    );
+    let bases = crate::engine::rebuild::checkpoint_dirs(&engine.checkpoint_root()).expect("list");
+    assert!(bases.is_empty(), "{bases:?}");
+}
+
 /// The same tree after a crash between the install and its serving: the tree
 /// records that it was replaced, so the reopened member serves the bound.
 #[test]
