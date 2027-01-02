@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use coordinode_core::budget::CancelFlag;
 use coordinode_core::graph::types::Value;
 use coordinode_core::txn::command::{ActingContext, TransactionId};
+use coordinode_core::txn::read_concern::Readiness;
 use coordinode_core::txn::write_concern::WriteConcern;
 use coordinode_embed::backup::restore::{RestoreError, RestoreOptions};
 use coordinode_embed::backup::{BackupFormat, export};
@@ -6098,16 +6099,39 @@ async fn a_members_consumer_registration_survives_a_reopen() {
 /// The names of the :Person nodes a read that waits for nothing is answered
 /// with by `member` itself.
 async fn people(member: &ReplicatedDatabase) -> Result<Vec<Vec<Value>>, DatabaseError> {
+    people_when(member, Readiness::Immediate).await
+}
+
+/// [`people`], with the member's state not ready handled as `readiness` says.
+async fn people_when(
+    member: &ReplicatedDatabase,
+    readiness: Readiness,
+) -> Result<Vec<Vec<Value>>, DatabaseError> {
     let read = Statement {
         requested: Requested {
-            readiness: coordinode_core::txn::read_concern::Readiness::Immediate,
+            readiness,
             read_preference: Some(ReadPreference::Nearest),
+            deadline: Some(Instant::now() + Duration::from_secs(60)),
             ..Requested::default()
         },
         ..Statement::new("MATCH (p:Person) RETURN p.name AS name ORDER BY name")
     };
     let answered = member.ingress().execute(read).await?;
     Ok(answered.value.rows)
+}
+
+/// `member`, repaired, answers an ordinary read with both nodes, and from then
+/// on one that waits for nothing. That one may be refused before: the end of a
+/// repair does not say that the log has closed past the last commit applied,
+/// and the repaired tree serves no earlier cut.
+async fn serves_both(member: &ReplicatedDatabase) {
+    let read = people_when(member, Readiness::Await).await;
+    assert_eq!(read.expect("served in time"), both());
+    assert!(
+        member.member().engine().settled_view().is_some(),
+        "the log closed a bound the trees serve"
+    );
+    assert_eq!(people(member).await.expect("served at once"), both());
 }
 
 /// Have `member`, alone in its group, apply two entries more, none of them a
@@ -6247,7 +6271,50 @@ async fn refuses_until_repaired(
             .unwrap()
             .is_empty()
     );
-    assert_eq!(people(member).await.expect("served again"), both());
+    serves_both(member).await;
+}
+
+/// A repaired tree serves no cut below the last commit applied here, so a
+/// read after the repair needs the log to close past that commit. While an
+/// earlier commit in flight keeps it from closing, a read that waits for
+/// nothing is told so, though no repair is owed; an ordinary one waits, and is
+/// answered once the log has closed, with no further write.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_after_a_repair_waits_for_the_log_to_close_past_it() {
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let (member, checkpoint, _) = with_a_repair_cut_short(dir.path()).await;
+        let in_flight = {
+            let engine = member.member().engine();
+            let clock = engine.oracle().expect("the clock");
+            let (_, held) = engine.pending_commits().obligate(|| clock.next().as_raw());
+            held
+        };
+        apply_two_more(&member);
+        rebuild_nodes(&member, &checkpoint).await;
+        assert!(
+            member
+                .member()
+                .engine()
+                .pending_rebuilds()
+                .unwrap()
+                .is_empty()
+        );
+        let refused = people(&member).await;
+        assert!(
+            matches!(refused, Err(DatabaseError::ReadNotReady { .. })),
+            "nothing closed yet: {refused:?}"
+        );
+
+        let closes = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(in_flight);
+        };
+        tokio::join!(serves_both(&member), closes);
+        member.shutdown().await.unwrap();
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
 }
 
 /// Bug prevented: the next applied entry took the checkpoint's rows for the
@@ -6381,7 +6448,7 @@ async fn a_leader_owed_a_repair_sends_its_state_once_it_is_whole() {
         let joined = joined.unwrap();
         applied_as(&joined, &leader).await;
         for member in [&joined, &leader] {
-            assert_eq!(people(member).await.expect("served"), both());
+            serves_both(member).await;
         }
         joined.shutdown().await.unwrap();
         leader.shutdown().await.unwrap();
@@ -6613,7 +6680,7 @@ async fn a_member_serves_no_read_from_nodes_its_open_salvaged_with_a_loss() {
 
         rebuild_nodes(&member, &checkpoint).await;
         assert!(owed(&member).is_empty(), "nothing is owed any more");
-        assert_eq!(people(&member).await.expect("served again"), both());
+        serves_both(&member).await;
         member.shutdown().await.unwrap();
 
         let member = ReplicatedDatabase::open(&storage(dir.path()), MemberOptions::new(1), None)
@@ -6621,7 +6688,7 @@ async fn a_member_serves_no_read_from_nodes_its_open_salvaged_with_a_loss() {
             .expect("reopen");
         wait_until("the member leads", || member.leader() == Some(1)).await;
         assert!(owed(&member).is_empty(), "nor after a restart");
-        assert_eq!(people(&member).await.expect("served"), both());
+        serves_both(&member).await;
         member.shutdown().await.unwrap();
     })
     .await;
