@@ -162,66 +162,71 @@ fn a_label_holds_its_carriers_whatever_becomes_of_an_overlapping_change() {
     for (start, lower) in [(true, LOSE_LOWER), (false, GAIN_LOWER)] {
         for lower_first in [true, false] {
             for withdraw in [true, false] {
-                let what =
-                    format!("{lower}, first: {lower_first}, first one withdrawn: {withdraw}");
-                let mut db = devices(start);
-                let before = commit(&mut db, "CREATE (:Asset {title: 'late asset'})");
-                let ((first, changed), second) = if lower_first {
-                    ((lower, "Device"), GAIN_UPPER)
-                } else {
-                    ((GAIN_UPPER, "Asset"), lower)
-                };
-
-                let held = Proved::of(&mut db, first, changed);
-                db.execute_cypher("CREATE (:Device {title: 'late device'})")
-                    .expect("a writer beside the certification");
-                let beside = run(&db, second);
-                held.conclude(&db, withdraw, changed);
-                if beside.is_err() {
-                    db.execute_cypher(second)
-                        .unwrap_or_else(|e| panic!("{what}: {second}: {e}"));
-                }
-                await_folded_after(&db, &what);
-
-                let device_is_asset = if lower_first && withdraw {
-                    start
-                } else {
-                    !start
-                };
-                let asset_is_owner = lower_first || !withdraw;
-                let mut assets = vec!["asset", "late asset"];
-                if device_is_asset {
-                    assets.extend(["device", "late device"]);
-                }
-                let mut owners = vec!["owner"];
-                if asset_is_owner {
-                    owners.extend(&assets);
-                }
-                let all = ["owner", "asset", "late asset", "device", "late device"];
-                assert_carriers(&mut db, "Owner", &owners, &all, &what);
-                assert_carriers(&mut db, "Asset", &assets, &all, &what);
-
-                let mut assets_then = vec!["asset", "late asset"];
-                if start {
-                    assets_then.push("device");
-                }
-                assets_then.sort_unstable();
-                for (label, then) in [("Owner", vec!["owner"]), ("Asset", assets_then)] {
-                    let as_of =
-                        format!("MATCH (n:{label}) RETURN n.title AS t AS OF TIMESTAMP {before}");
-                    assert_eq!(titles(&mut db, &as_of), then, "{what}: before both");
-                }
-                let why = match beside {
-                    Ok(rows) => panic!("{what}: admitted beside the first: {rows:?}"),
-                    Err(why) => why.to_string(),
-                };
-                assert!(
-                    why.contains(&format!("what :{changed} implies is still being certified")),
-                    "{what}: {why}"
-                );
+                overlapping_changes_end((start, lower), lower_first, withdraw);
             }
         }
     }
+}
+
+/// One case of the matrix above: `lower` changes what `Device` implies, which
+/// is `Asset` at first when `start`. It is the change held when `lower_first`,
+/// and the one held is withdrawn when `withdraw`.
+fn overlapping_changes_end((start, lower): (bool, &str), lower_first: bool, withdraw: bool) {
+    let what = format!("{lower}, first: {lower_first}, first one withdrawn: {withdraw}");
+    let mut db = devices(start);
+    let before = commit(&mut db, "CREATE (:Asset {title: 'late asset'})");
+    let ((first, changed), second) = if lower_first {
+        ((lower, "Device"), GAIN_UPPER)
+    } else {
+        ((GAIN_UPPER, "Asset"), lower)
+    };
+
+    let held = Proved::of(&mut db, first, changed);
+    db.execute_cypher("CREATE (:Device {title: 'late device'})")
+        .expect("a writer beside the certification");
+    let beside = run(&db, second);
+    held.conclude(&db, withdraw, changed);
+    if beside.is_err() {
+        db.execute_cypher(second)
+            .unwrap_or_else(|e| panic!("{what}: {second}: {e}"));
+    }
+    await_folded_after(&db, &what);
+
+    let device_is_asset = if lower_first && withdraw {
+        start
+    } else {
+        !start
+    };
+    let asset_is_owner = lower_first || !withdraw;
+    let mut assets = vec!["asset", "late asset"];
+    if device_is_asset {
+        assets.extend(["device", "late device"]);
+    }
+    let mut owners = vec!["owner"];
+    if asset_is_owner {
+        owners.extend(&assets);
+    }
+    let all = ["owner", "asset", "late asset", "device", "late device"];
+    assert_carriers(&mut db, "Owner", &owners, &all, &what);
+    assert_carriers(&mut db, "Asset", &assets, &all, &what);
+
+    let mut assets_then = vec!["asset", "late asset"];
+    if start {
+        assets_then.push("device");
+    }
+    assets_then.sort_unstable();
+    for (label, then) in [("Owner", vec!["owner"]), ("Asset", assets_then)] {
+        let as_of = format!("MATCH (n:{label}) RETURN n.title AS t AS OF TIMESTAMP {before}");
+        assert_eq!(titles(&mut db, &as_of), then, "{what}: before both");
+    }
+    let why = match beside {
+        Ok(rows) => panic!("{what}: admitted beside the first: {rows:?}"),
+        Err(why) => why.to_string(),
+    };
+    assert!(
+        why.contains(&format!("what :{changed} implies is still being certified")),
+        "{what}: {why}"
+    );
 }
 
 /// A uniqueness on the label the two changes decide about binds the nodes the

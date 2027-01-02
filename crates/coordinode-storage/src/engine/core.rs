@@ -1597,20 +1597,9 @@ impl Deployment {
         // publishes them once it recovers. Until then nothing is collected,
         // neither MVCC history nor journal, so no reclamation this open
         // starts runs ahead of the protections the store owes.
-        // Records only: the apply coverage markers every member keeps in
-        // each tree sit below the user keyspace.
-        let protections_pending = {
-            use lsm_tree::AbstractTree as _;
-            trees.get(&Partition::Registry).is_some_and(|tree| {
-                tree.range(
-                    crate::engine::coverage::USER_KEYSPACE_START..,
-                    lsm_tree::SeqNo::MAX,
-                    None,
-                )
-                .next()
-                .is_some()
-            })
-        };
+        let protections_pending = trees
+            .get(&Partition::Registry)
+            .is_some_and(holds_user_records);
         if protections_pending {
             gc_controller.set_external_floor(0);
         }
@@ -1844,17 +1833,7 @@ impl Deployment {
             Arc::clone(&repairs),
         )?;
 
-        // Feed the backpressure thresholds to every partition tree so the
-        // monitor's per-tree verdict has something to compute against
-        // (thresholds default to OFF inside lsm-tree).
-        let thresholds = config.backpressure.to_thresholds();
-        for tree in trees.values() {
-            let inner = match tree {
-                lsm_tree::AnyTree::Standard(t) => t,
-                lsm_tree::AnyTree::Blob(bt) => &bt.index,
-            };
-            inner.update_runtime_config(|cfg| cfg.backpressure = thresholds)?;
-        }
+        set_backpressure_thresholds(config, &trees)?;
 
         // Start background compaction scheduler. It latches the worst
         // per-partition backpressure verdict into `write_pressure` each poll
@@ -1988,17 +1967,7 @@ impl Deployment {
         // A rebuild owed may need every entry the journal still holds: none
         // is removed until whoever runs it says how much is needed after it
         // ([`Self::set_journal_keep_from`]).
-        let journal_owed = oplog.is_some()
-            && (!intents.trees.is_empty()
-                || !intents.tables.is_empty()
-                || open_repairs.iter().any(OpenRepair::is_lossy));
-        #[cfg(feature = "columnar")]
-        let journal_owed = journal_owed
-            || (oplog.is_some()
-                && sets.namespace_sets().iter().any(|set| {
-                    let repairs = set.table_repairs().lock();
-                    repairs.iter().any(|repair| repair.is_lossy())
-                }));
+        let journal_owed = oplog.is_some() && owes_rebuild(&intents, &open_repairs, &sets);
         let coordinator = LocalMultiModalCoordinator::new(
             sets,
             Arc::clone(&seqno),
@@ -2165,16 +2134,21 @@ impl Deployment {
                 .flushes_release_journal
                 .store(true, std::sync::atomic::Ordering::Release);
         }
-        // A repair that lost nothing owes only the tail the journal or the
-        // log replays, which the open above has done: the trees stop owing
-        // its report. A lossy one stays owed until a rebuild restores it.
-        for repair in &engine.open_repairs {
+        engine.acknowledge_lossless_repairs()?;
+        Ok(engine.shared())
+    }
+
+    /// A repair that lost nothing owes only the tail the journal or the log
+    /// replays, which the open has done by now: the trees stop owing its
+    /// report. A lossy one stays owed until a rebuild restores it.
+    fn acknowledge_lossless_repairs(&self) -> StorageResult<()> {
+        for repair in &self.open_repairs {
             if !repair.is_lossy() {
-                engine.acknowledge_open_repair(repair.tree)?;
+                self.acknowledge_open_repair(repair.tree)?;
             }
         }
         #[cfg(feature = "columnar")]
-        for set in engine.coordinator.sets().namespace_sets() {
+        for set in self.coordinator.sets().namespace_sets() {
             let settled: Vec<String> = set
                 .table_repairs()
                 .lock()
@@ -2186,7 +2160,7 @@ impl Deployment {
                 acknowledge_table_repair(&set, &table)?;
             }
         }
-        Ok(engine.shared())
+        Ok(())
     }
 
     /// Each live `STORAGE COLUMNAR` table's write-pressure series, for an
@@ -13755,6 +13729,52 @@ fn run_cascade_evict(
     Ok(CascadeReport {
         compacted_partitions,
     })
+}
+
+/// Whether `tree` holds a record of its own: the apply coverage markers every
+/// member keeps in each tree sit below the user keyspace.
+fn holds_user_records(tree: &lsm_tree::AnyTree) -> bool {
+    use lsm_tree::AbstractTree as _;
+
+    let records = crate::engine::coverage::USER_KEYSPACE_START..;
+    tree.range(records, lsm_tree::SeqNo::MAX, None)
+        .next()
+        .is_some()
+}
+
+/// Feed the backpressure thresholds to every partition tree, so the monitor's
+/// per-tree verdict has something to compute against: inside lsm-tree they
+/// default to OFF.
+fn set_backpressure_thresholds(
+    config: &StorageConfig,
+    trees: &HashMap<Partition, lsm_tree::AnyTree>,
+) -> StorageResult<()> {
+    let thresholds = config.backpressure.to_thresholds();
+    for tree in trees.values() {
+        let inner = match tree {
+            lsm_tree::AnyTree::Standard(t) => t,
+            lsm_tree::AnyTree::Blob(bt) => &bt.index,
+        };
+        inner.update_runtime_config(|cfg| cfg.backpressure = thresholds)?;
+    }
+    Ok(())
+}
+
+/// Whether the store is owed a rebuild of a tree or of a columnar table: one
+/// put on disk, or one the open's own repair left.
+fn owes_rebuild(intents: &RebuildIntents, open_repairs: &[OpenRepair], sets: &OpenSets) -> bool {
+    let owed = !intents.trees.is_empty()
+        || !intents.tables.is_empty()
+        || open_repairs.iter().any(OpenRepair::is_lossy);
+    #[cfg(feature = "columnar")]
+    let owed = owed
+        || sets.namespace_sets().iter().any(|set| {
+            let repairs = set.table_repairs().lock();
+            repairs.iter().any(|repair| repair.is_lossy())
+        });
+    #[cfg(not(feature = "columnar"))]
+    let _ = sets;
+    owed
 }
 
 /// The sets an open put up: the deployment's own trees in the system set,

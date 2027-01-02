@@ -98,53 +98,78 @@ fn give_payloads(
     if writer.wants_all() {
         add_retired_payloads(engine, &mut unnamed)?;
     }
-    let mut lost = 0u64;
+    let mut lost = false;
     for (first, last) in catalog_ranges(writer.ranges()) {
         for entry in engine.range_scan(Partition::BlobRef, &first, &last)? {
             let (key, value) = entry.into_owned()?;
             let (content, generation) = named_by(&key, &value)?;
             let payload = payload_key(&content, generation);
-            while let Some(other) = unnamed.first_entry()
-                && *other.key() < payload
-            {
-                let (other, upload) = other.remove_entry();
-                if !give_unnamed(engine, copy, &other, upload, writer)? {
-                    lost += 1;
-                    if writer.wants_all() {
-                        return Ok(Some(RebuildRefusal::ContentLost));
-                    }
-                }
-            }
-            unnamed.remove(&payload);
-
-            let mut found = stored_payload(engine, &payload, &content)?;
-            if matches!(found, ContentRow::Read(..)) && !writer.wants_all() {
-                continue;
-            }
-            if let (ContentRow::Damaged | ContentRow::Absent, Some(copy)) = (&found, copy) {
-                found = stored_payload(copy, &payload, &content)?;
-            }
-            if let ContentRow::Read(bytes, revision) = found {
-                writer.write(&payload, &bytes, Some(revision))?;
-                continue;
-            }
-            report_lost(&content, generation);
-            lost += 1;
-            if writer.wants_all() {
+            lost |= !give_unnamed_before(engine, copy, &mut unnamed, Some(&payload), writer)?;
+            if lost && writer.wants_all() {
                 // The new tree is given up: the old one stays.
                 return Ok(Some(RebuildRefusal::ContentLost));
             }
-        }
-    }
-    for (other, upload) in unnamed {
-        if !give_unnamed(engine, copy, &other, upload, writer)? {
-            lost += 1;
-            if writer.wants_all() {
-                return Ok(Some(RebuildRefusal::ContentLost));
+            unnamed.remove(&payload);
+
+            if !give_named(engine, copy, &payload, &content, writer)? {
+                report_lost(&content, generation);
+                lost = true;
+                if writer.wants_all() {
+                    return Ok(Some(RebuildRefusal::ContentLost));
+                }
             }
         }
     }
-    Ok((lost > 0).then_some(RebuildRefusal::ContentLost))
+    lost |= !give_unnamed_before(engine, copy, &mut unnamed, None, writer)?;
+    Ok(lost.then_some(RebuildRefusal::ContentLost))
+}
+
+/// Give the `payload` a catalog entry names, from the store or the copy.
+/// `false` when neither has it whole.
+fn give_named(
+    engine: &StorageEngine,
+    copy: Option<&StorageEngine>,
+    payload: &[u8],
+    content: &ScopedContent,
+    writer: &mut ContentWriter<'_>,
+) -> StorageResult<bool> {
+    let mut found = stored_payload(engine, payload, content)?;
+    if matches!(found, ContentRow::Read(..)) && !writer.wants_all() {
+        return Ok(true);
+    }
+    if let (ContentRow::Damaged | ContentRow::Absent, Some(copy)) = (&found, copy) {
+        found = stored_payload(copy, payload, content)?;
+    }
+    let ContentRow::Read(bytes, revision) = found else {
+        return Ok(false);
+    };
+    writer.write(payload, &bytes, Some(revision))?;
+    Ok(true)
+}
+
+/// Give the payloads of `unnamed` whose keys come before `end`, every one
+/// without an end, and take them out of it. `false` when one is lost: a new
+/// tree is given up at the first.
+fn give_unnamed_before(
+    engine: &StorageEngine,
+    copy: Option<&StorageEngine>,
+    unnamed: &mut BTreeMap<Vec<u8>, Option<u64>>,
+    end: Option<&Vec<u8>>,
+    writer: &mut ContentWriter<'_>,
+) -> StorageResult<bool> {
+    let mut whole = true;
+    while let Some(next) = unnamed.first_entry()
+        && end.is_none_or(|end| next.key() < end)
+    {
+        let (key, upload) = next.remove_entry();
+        if !give_unnamed(engine, copy, &key, upload, writer)? {
+            whole = false;
+            if writer.wants_all() {
+                break;
+            }
+        }
+    }
+    Ok(whole)
 }
 
 fn report_lost(content: &ScopedContent, generation: u64) {

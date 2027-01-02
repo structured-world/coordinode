@@ -1,13 +1,20 @@
 //! A checkpoint of a store that keeps its own records in the member-local
 //! journal: the copy has the trees and not the journal, and says so itself.
 
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use super::*;
+use lsm_tree::AbstractTree;
+
+use super::{PowerRig, member_put, open_group_deployment, schema_put};
+use crate::engine::config::StorageConfig;
 use crate::engine::core::raft_coverage::{RaftApplyFence, RaftApplyState};
+use crate::engine::core::{Deployment, LocalSync};
 use crate::engine::coverage::{Domain, ON_WAIT, TreeCoverage};
 use crate::engine::local_journal::{AFTER_APPEND, ON_APPEND_WAIT, RECORDING};
+use crate::engine::partition::Partition;
+use crate::engine::scope::{NamespaceId, TreeId};
+use crate::error::StorageResult;
 
 /// How long a test waits for an event before it calls the store hung. No
 /// assertion rests on it.

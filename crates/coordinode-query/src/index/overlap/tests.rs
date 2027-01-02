@@ -140,7 +140,7 @@ impl Catalog {
 }
 
 fn owned(labels: &[&str]) -> Vec<String> {
-    labels.iter().map(|l| l.to_string()).collect()
+    labels.iter().map(ToString::to_string).collect()
 }
 
 fn commit(txn: &mut Transaction<'_>) -> Result<(), CommitError> {

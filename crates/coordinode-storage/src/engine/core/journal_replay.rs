@@ -615,17 +615,8 @@ impl<'a> JournalReplay<'a> {
                 && match whole.get(&namespace) {
                     Some(&whole) => whole,
                     None => {
-                        let lifetimes = match &mut lifetimes {
-                            Some(lifetimes) => lifetimes,
-                            none => {
-                                let mut noted = Lifetimes::default();
-                                noted.note(entries)?;
-                                none.insert(noted)
-                            }
-                        };
-                        let history =
-                            rebuild::whole_history(entries, lifetimes, namespace, (next, &[]));
-                        *whole.entry(namespace).or_insert(history.is_ok())
+                        let held = holds_whole_history(entries, next, &mut lifetimes, namespace)?;
+                        *whole.entry(namespace).or_insert(held)
                     }
                 };
             if !journal_gives {
@@ -652,55 +643,91 @@ impl<'a> JournalReplay<'a> {
                         tree,
                     });
                 }
-                // A table declared after the checkpoint has all its rows in
-                // the entries since.
-                let mut declared_since = false;
-                if let Some(checkpoint) = checkpoint.as_deref().filter(|_| told && !copied) {
-                    let catalog = match catalogs.get(&namespace) {
-                        Some(catalog) => catalog,
-                        None => {
-                            let copy = self.catalog_of(checkpoint, namespace)?;
-                            &*catalogs.entry(namespace).or_insert(copy)
-                        }
-                    };
-                    if let Some(catalog) = catalog {
-                        let applied = (next, [].as_slice());
-                        let untold =
-                            rebuild::rows_before_the_journal(catalog, entries, applied, &tree)?;
-                        declared_since = untold.is_none();
-                    }
-                }
+                let declared_since = match checkpoint.as_deref().filter(|_| told && !copied) {
+                    Some(checkpoint) => self.declared_since(
+                        checkpoint,
+                        &mut catalogs,
+                        (entries, next),
+                        namespace,
+                        &tree,
+                    )?,
+                    None => false,
+                };
                 if !copied && !declared_since {
                     let lost = format!("{tree} columnar table of {namespace}");
                     let begins = entries.first().map_or(next, |first| first.index);
-                    if begins > 0 {
-                        return Err(StorageError::CoverageUnprovable {
-                            path: dir.display().to_string(),
-                            tree: lost,
-                            from: 0,
-                            to: begins,
-                        });
-                    }
-                    // No entry is missing: the journal does not tell the
-                    // table's rows.
-                    let reason = match table {
-                        Some(table) if told || table.unclear().is_some() => {
-                            let unclear = table.unclear();
-                            unclear.unwrap_or(rebuild::RebuildRefusal::BeginningLost)
-                        }
-                        _ => rebuild::RebuildRefusal::TableUndeclared,
-                    };
-                    return Err(StorageError::TreeUnrecoverable {
-                        path: self.config.data_dir().display().to_string(),
-                        tree: lost,
-                        reason,
-                    });
+                    let unclear = table.and_then(|table| table.unclear());
+                    return Err(self.unrecoverable_table(dir, lost, begins, told, unclear));
                 }
             }
             lost.push((namespace, tree));
         }
         self.columnar.suspects = suspects;
         Ok(lost)
+    }
+
+    /// Whether table `tree` of `namespace` was declared after `checkpoint`:
+    /// the entries since then hold all its rows. `catalogs` keeps the
+    /// checkpoint's catalogs read so far; `journal` is the entries and one
+    /// past the last applied.
+    #[cfg(feature = "columnar")]
+    fn declared_since(
+        &self,
+        checkpoint: &std::path::Path,
+        catalogs: &mut BTreeMap<NamespaceId, Option<AnyTree>>,
+        journal: (&[OplogEntry], u64),
+        namespace: NamespaceId,
+        tree: &str,
+    ) -> StorageResult<bool> {
+        let catalog = match catalogs.get(&namespace) {
+            Some(catalog) => catalog,
+            None => {
+                let copy = self.catalog_of(checkpoint, namespace)?;
+                &*catalogs.entry(namespace).or_insert(copy)
+            }
+        };
+        let Some(catalog) = catalog else {
+            return Ok(false);
+        };
+        let (entries, next) = journal;
+        let untold =
+            crate::engine::rebuild::rows_before_the_journal(catalog, entries, (next, &[]), tree)?;
+        Ok(untold.is_none())
+    }
+
+    /// The refusal of a store whose table `lost` nothing gives back: the
+    /// journal in `dir` lost the entries before `begins`, or has every one and
+    /// does not tell the table's rows. `told` says it tells the declaration,
+    /// `unclear` why it does not tell the rows.
+    #[cfg(feature = "columnar")]
+    fn unrecoverable_table(
+        &self,
+        dir: &std::path::Path,
+        lost: String,
+        begins: u64,
+        told: bool,
+        unclear: Option<crate::engine::rebuild::RebuildRefusal>,
+    ) -> StorageError {
+        use crate::engine::rebuild::RebuildRefusal;
+
+        if begins > 0 {
+            return StorageError::CoverageUnprovable {
+                path: dir.display().to_string(),
+                tree: lost,
+                from: 0,
+                to: begins,
+            };
+        }
+        let otherwise = if told {
+            RebuildRefusal::BeginningLost
+        } else {
+            RebuildRefusal::TableUndeclared
+        };
+        StorageError::TreeUnrecoverable {
+            path: self.config.data_dir().display().to_string(),
+            tree: lost,
+            reason: unclear.unwrap_or(otherwise),
+        }
     }
 
     /// The Schema tree of `namespace` as `checkpoint` holds it, read where it
@@ -974,6 +1001,28 @@ impl<'a> JournalReplay<'a> {
             Domain::Journal,
         )
     }
+}
+
+/// Whether the journal `entries`, applied up to `next`, hold all there was of
+/// `namespace` since it was created. `lifetimes` is what they say of every
+/// namespace, read by the first that asks.
+#[cfg(feature = "columnar")]
+fn holds_whole_history(
+    entries: &[OplogEntry],
+    next: u64,
+    lifetimes: &mut Option<Lifetimes>,
+    namespace: NamespaceId,
+) -> StorageResult<bool> {
+    let lifetimes = match lifetimes {
+        Some(lifetimes) => lifetimes,
+        none => {
+            let mut noted = Lifetimes::default();
+            noted.note(entries)?;
+            none.insert(noted)
+        }
+    };
+    let held = crate::engine::rebuild::whole_history(entries, lifetimes, namespace, (next, &[]));
+    Ok(held.is_ok())
 }
 
 /// Refuse a store without a journal of its own, open as `sets`, that keeps a

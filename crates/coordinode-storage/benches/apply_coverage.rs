@@ -14,7 +14,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use coordinode_core::txn::proposal::{Mutation, PartitionId};
+use coordinode_core::namespace::NamespaceId;
+use coordinode_core::txn::proposal::{Mutation, PartitionId, in_namespace};
 use coordinode_core::txn::timestamp::TimestampOracle;
 use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
 use coordinode_storage::engine::core::StorageEngine;
@@ -33,24 +34,27 @@ fn config(dir: &tempfile::TempDir) -> StorageConfig {
 }
 
 /// A node put, an edge and a degree delta: three trees, so three markers.
-fn proposal(i: u64) -> Vec<Mutation> {
-    vec![
-        Mutation::Put {
-            partition: PartitionId::Node,
-            key: format!("node:00:{i:012}").into_bytes(),
-            value: vec![0x5a; 64],
-        },
-        Mutation::Merge {
-            partition: PartitionId::Adj,
-            key: format!("adj:R:out:{}", i % 1024).into_bytes(),
-            operand: coordinode_storage::engine::merge::encode_add(i),
-        },
-        Mutation::Merge {
-            partition: PartitionId::Counter,
-            key: format!("counter:degree:{}", i % 1024).into_bytes(),
-            operand: coordinode_storage::engine::merge::encode_counter_delta(1),
-        },
-    ]
+fn proposal(namespace: NamespaceId, i: u64) -> Vec<Mutation> {
+    in_namespace(
+        namespace,
+        [
+            Mutation::Put {
+                partition: PartitionId::Node,
+                key: format!("node:00:{i:012}").into_bytes(),
+                value: vec![0x5a; 64],
+            },
+            Mutation::Merge {
+                partition: PartitionId::Adj,
+                key: format!("adj:R:out:{}", i % 1024).into_bytes(),
+                operand: coordinode_storage::engine::merge::encode_add(i),
+            },
+            Mutation::Merge {
+                partition: PartitionId::Counter,
+                key: format!("counter:degree:{}", i % 1024).into_bytes(),
+                operand: coordinode_storage::engine::merge::encode_counter_delta(1),
+            },
+        ],
+    )
 }
 
 fn percentile(sorted: &[Duration], p: f64) -> Duration {
@@ -107,12 +111,18 @@ const FOLD_EVERY: u64 = 4096;
 fn main() {
     let (plain, plain_bytes) = series(|engine, oracle, i| {
         engine
-            .apply_proposal_at(&proposal(i), oracle.next().as_raw())
+            .apply_proposal_at(&proposal(engine.namespace(), i), oracle.next().as_raw())
             .expect("apply");
     });
     let (marked, marked_bytes) = series(|engine, oracle, i| {
         engine
-            .apply_raft_proposal(&proposal(i), oracle.next().as_raw(), i, 0, |_| false)
+            .apply_raft_proposal(
+                &proposal(engine.namespace(), i),
+                oracle.next().as_raw(),
+                i,
+                0,
+                |_| false,
+            )
             .expect("apply");
         let next = i + 1;
         if next % FOLD_EVERY == 0 {
@@ -146,7 +156,13 @@ fn main() {
             StorageEngine::open_with_oracle(&config(&dir), Arc::clone(&oracle)).expect("open");
         for i in 0..4096 {
             engine
-                .apply_raft_proposal(&proposal(i), oracle.next().as_raw(), i, 0, |_| false)
+                .apply_raft_proposal(
+                    &proposal(engine.namespace(), i),
+                    oracle.next().as_raw(),
+                    i,
+                    0,
+                    |_| false,
+                )
                 .expect("apply");
         }
         let start = Instant::now();
@@ -164,7 +180,7 @@ fn main() {
         .map(|i| {
             let start = Instant::now();
             engine
-                .commit_journaled(&proposal(i), oracle.next().as_raw())
+                .commit_journaled(&proposal(engine.namespace(), i), oracle.next().as_raw())
                 .expect("commit");
             start.elapsed()
         })
@@ -191,9 +207,13 @@ fn pauses() {
     let mut apply = |engine: &StorageEngine, n: u64| {
         for _ in 0..n {
             engine
-                .apply_raft_proposal(&proposal(index), oracle.next().as_raw(), index, 0, |_| {
-                    false
-                })
+                .apply_raft_proposal(
+                    &proposal(engine.namespace(), index),
+                    oracle.next().as_raw(),
+                    index,
+                    0,
+                    |_| false,
+                )
                 .expect("apply");
             index += 1;
         }

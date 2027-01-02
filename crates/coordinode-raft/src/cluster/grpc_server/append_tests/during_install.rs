@@ -2,21 +2,36 @@
 //! leader, which grows the same endpoint, is installed.
 
 use std::io::Read as _;
+use std::sync::Arc;
+use std::time::Duration;
 
-use coordinode_core::txn::proposal::ProposalError;
+use coordinode_core::txn::proposal::{
+    Mutation, PartitionId, ProposalError, ProposalId, RaftProposal,
+};
+use coordinode_core::txn::timestamp::Timestamp;
 use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
+use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::footprint::FileCharge;
 use coordinode_storage::engine::partition::Partition;
 use coordinode_test_fixtures::{TestPki, alloc_port, member_engine, member_engine_at};
+use futures_util::StreamExt as _;
+use openraft::async_runtime::watch::WatchReceiver as _;
+use openraft::entry::RaftEntry as _;
 use openraft::storage::RaftStateMachine as _;
 
-use super::*;
-use crate::cluster::grpc_server::{SnapshotIntake, reserve_entries};
-use crate::cluster::{ElectionTiming, Enrollment, NodeOptions};
-use crate::limited_store::{give_room_back, limited_config, take_all_room};
+use super::{HANGS, Member, TERM, log_end};
+use crate::cluster::catch_up::CatchUp;
+use crate::cluster::grpc_server::{
+    AppendBoundary, RaftInstance, SnapshotIntake, append_each, append_one, reserve_entries,
+};
+use crate::cluster::{ElectionTiming, Enrollment, NodeOptions, RaftNode};
+use crate::limited_store::{LIMIT, give_room_back, limited_config, limited_engine, take_all_room};
 use crate::proto::replication::raft_service_server::RaftServiceServer;
 use crate::snapshot::{BEFORE_NAMESPACE, InstallWait, Receiving, SnapshotData};
-use crate::storage::{CoordinodeStateMachine, Membership, Snapshot};
+use crate::storage::{
+    CommittedLeaderId, CoordinodeStateMachine, Entry, LogId, Membership, Request as LogRequest,
+    Snapshot, TypeConfig, Vote,
+};
 
 /// The row the snapshot brings, and the bytes of it no codec shrinks.
 const BROUGHT: &[u8] = b"node:1:brought";
