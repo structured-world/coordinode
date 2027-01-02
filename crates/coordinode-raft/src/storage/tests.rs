@@ -2129,6 +2129,57 @@ async fn memberships_applied_again_retire_no_later_member() {
     assert_eq!(*membership.log_id(), Some(log_id(1, 2)));
 }
 
+/// A member whose endpoint other files fill as far as they can goes on in its
+/// group: its votes, the entry it was let in for and the entries the
+/// consensus makes itself are all written, inside the limit, also while the
+/// endpoint holds more than a lowered limit.
+/// Bug prevented: a flush or an install took the last of the room, a record
+/// the consensus cannot do without was refused, and the member stopped for
+/// good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_member_writes_its_consensus_records_and_what_it_let_in() {
+    use crate::cluster::{append_boundary::AppendBoundary, grpc_server::reserve_entries};
+    use openraft::entry::RaftEntry;
+
+    // More than the allowance of an appended file at its least: the next
+    // entry in this segment asks for as much again.
+    const SEGMENT: usize = 700 << 10;
+    for lowered in [false, true] {
+        let (dir, engine) = limited_engine(10_000);
+        let footprint = Arc::clone(engine.footprints().get("default").expect("a limit"));
+        let mut log = LogStore::open(Arc::clone(&engine)).expect("open the log");
+        let first = node_key_entry(1, 1000, b"node:1:a", &noise(SEGMENT));
+        append_durable(&mut log, vec![first]).await;
+
+        let request = openraft::raft::AppendEntriesRequest {
+            vote: Vote::new_committed(1, 0),
+            prev_log_id: Some(log_id(1, 1)),
+            entries: vec![node_key_entry(2, 2000, b"node:1:b", &noise(32 << 10))],
+            leader_commit: None,
+        };
+        let reserved = reserve_entries(engine.space(), &AppendBoundary::default(), &request)
+            .unwrap_or_else(|e| unreachable!("room for the entry: {e}"));
+        let scratch = dir.path().join("scratch");
+        let taken = take_all_room(&engine, &scratch);
+        if lowered {
+            footprint.set_limit(footprint.charged() / 2, 0);
+            take_all_room(&engine, &scratch);
+        }
+
+        append_durable(&mut log, request.entries).await;
+        drop(reserved);
+        for n in 0..8 {
+            log.save_vote(&Vote::new(5 + n, 1))
+                .await
+                .unwrap_or_else(|e| unreachable!("lowered {lowered}, vote {n}: {e}"));
+            let own = Entry::new_blank(log_id(5 + n, 3 + n));
+            append_durable(&mut log, vec![own]).await;
+        }
+        assert!(footprint.charged() <= footprint.enforced_limit());
+        drop(taken);
+    }
+}
+
 /// The one command openraft gives to install a snapshot stands without room
 /// and completes once there is some. Bug prevented: it returned the refusal,
 /// which ends openraft's state machine for good. Room coming back has the
@@ -2278,8 +2329,9 @@ async fn an_install_leaves_the_log_the_room_of_what_it_is_writing() {
     let promised = footprint.admitted();
     assert!(promised >= WRITTEN as u64, "{promised} for {WRITTEN}");
     let scratch = member.dir.path().join("scratch");
+    // Leaves the log what it was promised.
     let taken = take_all_room(&engine, &scratch);
-    taken.truncate_to(taken.bytes() - promised - BESIDE);
+    taken.truncate_to(taken.bytes() - BESIDE);
 
     // The log's writer stops before its next write.
     let (stopped, stops) = std::sync::mpsc::channel::<()>();

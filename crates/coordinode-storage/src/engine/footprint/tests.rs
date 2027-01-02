@@ -86,6 +86,65 @@ fn growth_past_the_limit_is_refused_and_charges_nothing() {
     assert_eq!(file.bytes(), 3 * UNIT);
 }
 
+/// On an endpoint with consensus records every other growth and admission
+/// stops short of the room kept for them and of what the log was promised,
+/// which those records and the log's entries then have; over a lowered limit
+/// as well.
+/// Bug prevented: a flush took the last of the room, a refused log write
+/// stopped the consensus for good.
+#[test]
+fn other_growth_leaves_the_consensus_its_room_and_the_log_its_promises() {
+    for lowered in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let footprint = opened(dir.path(), client_limit(100));
+        footprint.keep_consensus_room();
+        let kept = footprint.consensus_room();
+        let held = footprint.file(&dir.path().join("held"));
+        held.grow_to(50 * UNIT).unwrap();
+        let promised = footprint.admit_to_log(10 * UNIT, Admit::Client).unwrap();
+        if lowered {
+            footprint.set_limit(40 * UNIT, 0);
+        }
+        let limit = footprint.enforced_limit();
+
+        let room = footprint.growth_room();
+        assert_eq!(room, limit - 60 * UNIT - kept);
+        let table = footprint.file(&dir.path().join("table"));
+        assert!(table.grow_to(room + UNIT).is_err());
+        table.grow_to(room).unwrap();
+        assert!(footprint.admit(UNIT, Admit::Recovery).is_err());
+
+        let _taking = TakingConsensusRoom::enter();
+        let log = footprint.file(&dir.path().join("log"));
+        log.grow_to(10 * UNIT + kept).unwrap();
+        assert_eq!(footprint.charged(), limit, "never past the limit");
+        drop(promised);
+    }
+}
+
+/// A flush refused room a log was promised runs again once the log gives
+/// that promise back. Bug prevented: no file gives anything then, and the
+/// flush would sleep with room free.
+#[test]
+fn a_promise_the_log_gives_back_wakes_a_stalled_flush() {
+    let dir = tempfile::tempdir().unwrap();
+    let footprints = Footprints::open(&[endpoint(dir.path(), client_limit(100))]).unwrap();
+    let footprint = footprints.get("ep").unwrap();
+    footprint.keep_consensus_room();
+    let promised = footprint.admit_to_log(10 * UNIT, Admit::Client).unwrap();
+
+    let attempt = footprints.flush_attempt();
+    let table = footprints.file(&dir.path().join("table")).unwrap();
+    assert!(table.grow_to(footprint.growth_room() + UNIT).is_err());
+    attempt.failed();
+    assert!(footprints.flush_stalled());
+    drop(promised);
+    assert!(
+        !footprints.flush_stalled(),
+        "the promise given back woke it"
+    );
+}
+
 /// Growth is charged in whole allocation units: one byte takes a unit.
 #[test]
 fn growth_is_charged_in_whole_allocation_units() {

@@ -808,8 +808,27 @@ impl OplogManager {
     /// Append an entry to the active segment.
     ///
     /// Rotates to a new segment automatically when either `max_bytes` or
-    /// `max_entries` is reached.
+    /// `max_entries` is reached, and when the endpoint's limit has no room
+    /// left to append to a segment this large: a file is charged ahead by as
+    /// much as it holds, a new one by the least.
     pub fn append(&mut self, entry: &OplogEntry) -> StorageResult<()> {
+        let _room = crate::engine::footprint::TakingConsensusRoom::enter();
+        let appended = self.append_to_active(entry);
+        let large = self
+            .current
+            .as_ref()
+            .is_some_and(|w| w.total_bytes() > crate::engine::footprint::MIN_AHEAD);
+        if large && matches!(appended, Err(StorageError::CapacityExhausted { .. })) {
+            // Sealing takes no room: the footer was charged with the entries.
+            self.rotate()?;
+            return self.append_to_active(entry);
+        }
+        appended
+    }
+
+    /// [`Self::append`] to the active segment, or to a new one when none is
+    /// active or the active one is at its limit.
+    fn append_to_active(&mut self, entry: &OplogEntry) -> StorageResult<()> {
         self.check_running()?;
         // Auto-rotate if the current segment is over limit
         if let Some(ref w) = self.current

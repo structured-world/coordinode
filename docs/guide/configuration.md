@@ -1252,9 +1252,14 @@ Room is reserved before anything grows, under one account per endpoint:
   not fit as unavailable, so the leader sends them again later and the write
   waits. Entries the group has already committed may use a follower's reserve:
   they are acknowledged history, and refusing them would only leave the member
-  behind. The consensus state
-  (vote, commit point, log bounds) is never refused by the limit, which would
-  stop the group; its journal growth still counts.
+  behind. A consensus that cannot write a record of its own (a vote, a commit
+  point, a log bound, an entry a new leader begins with) stops until the node
+  restarts, so an endpoint holding those records keeps about 200 KiB of its
+  limit for them. Flushes, compactions and received snapshots leave that room,
+  and the room promised to log entries already let in; while the endpoint holds
+  more than a lowered limit, it comes on top of what the store's own work may
+  take. When the endpoint is too full to go on in a large log segment, the log
+  begins a new one.
 - **Sharing.** A file with several names (a hard link) is counted once. A copy,
   and a clone (a checkpoint on a file system with copy-on-write clones), is
   counted whole: it shares its blocks only until either side changes.
@@ -1266,8 +1271,9 @@ A limit lowered below what the database already holds deletes nothing. The
 database opens (or keeps running), serves reads and refuses client writes until
 reclamation, compaction or the operator brings it under the limit; meanwhile its
 own work may grow at most the reserve (or 1 MiB, when the reserve of a small
-limit is less) past what it holds and has admitted, so its flushes can land
-and hand back their journal. A database that fits its limit never passes it,
+limit is less) past what it holds and has admitted, and a group member's
+consensus records by the room kept for them, so its flushes can land and hand
+back their journal. A database that fits its limit never passes it,
 opening included. A flush of replayed writes that finds no room while the
 database opens leaves the writes in memory and their journal on disk, and runs
 again once room comes back. Opening also writes each tree's manifest anew before

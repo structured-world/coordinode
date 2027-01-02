@@ -108,7 +108,7 @@ impl LogRoom {
     /// The room of a log without an active segment on the endpoint of
     /// `footprint`, whose segments rotate at `max_bytes` or `max_entries`.
     pub(crate) fn new(footprint: Arc<Footprint>, max_bytes: u64, max_entries: u32) -> Arc<Self> {
-        let held = footprint.nothing_admitted();
+        let held = footprint.nothing_admitted_to_log();
         Arc::new(Self {
             footprint,
             max_bytes: max_bytes.max(1),
@@ -167,7 +167,7 @@ impl LogRoom {
         // judged even then, so none is let in past the client ceiling.
         // Floored at zero on purpose: the answer to that is "nothing more".
         let more = growth.saturating_sub(state.held.bytes());
-        let admitted = self.footprint.admit(more, class)?;
+        let admitted = self.footprint.admit_to_log(more, class)?;
         state.held.join(admitted);
         let id = state.next;
         state.next += 1;
@@ -295,7 +295,7 @@ impl LogRoom {
         let held = state.held.bytes();
         if growth <= held {
             state.held.give_back(held - growth);
-        } else if let Ok(more) = self.footprint.admit(growth - held, Admit::Recovery) {
+        } else if let Ok(more) = self.footprint.admit_to_log(growth - held, Admit::Recovery) {
             state.held.join(more);
         }
     }
