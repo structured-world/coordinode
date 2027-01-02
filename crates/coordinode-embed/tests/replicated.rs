@@ -334,6 +334,16 @@ async fn standing(member: &ReplicatedDatabase, dir: &Path) -> String {
     )
 }
 
+/// How every member stands, and whom it takes for the leader.
+async fn standing_of_all(members: &[ReplicatedDatabase], dirs: &[tempfile::TempDir]) -> String {
+    let mut found = String::new();
+    for (member, dir) in members.iter().zip(dirs) {
+        let standing = standing(member, dir.path()).await;
+        found += &format!("\nknows leader {:?}, {standing}", member.leader());
+    }
+    found
+}
+
 /// Wait until the member at `follower` applied the `accepted` writes. One
 /// that does not is described with the leader, and with what the leader
 /// knows it to hold.
@@ -423,10 +433,10 @@ async fn a_full_group_refuses_writes_and_keeps_serving_reads() {
             }
         }
         let refused = refused.expect("the group never refused a write past its limit");
-        assert!(
-            matches!(refused, DatabaseError::CapacityExhausted { .. }),
-            "the refusal is typed, the leader's consensus untouched: {refused:?}"
-        );
+        if !matches!(refused, DatabaseError::CapacityExhausted { .. }) {
+            let found = standing_of_all(&members, &dirs).await;
+            panic!("the refusal is typed, the leader's consensus untouched: {refused:?}{found}");
+        }
         assert!(accepted > 0, "the group took writes before it filled");
         // Every member holds what was accepted before the limit drops: a
         // follower's log is held to the limit too, so one still behind when
@@ -511,11 +521,7 @@ async fn a_full_group_refuses_writes_and_keeps_serving_reads() {
             .execute(Statement::new("CREATE (:Full {key: 2000000})"))
             .await
         {
-            let mut found = String::new();
-            for (member, dir) in members.iter().zip(&dirs) {
-                let standing = standing(member, dir.path()).await;
-                found += &format!("\nknows leader {:?}, {standing}", member.leader());
-            }
+            let found = standing_of_all(&members, &dirs).await;
             panic!("a raised limit admits writes: {refused:?}{found}");
         }
         let after = members[0]
