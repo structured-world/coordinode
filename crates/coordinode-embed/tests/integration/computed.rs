@@ -862,9 +862,9 @@ fn a_number_weighs_a_similarity() {
     assert_eq!(rows.len(), 1, "a number weighs the score as written");
 }
 
-/// EXPLAIN output shows `* decay` annotation when decay pattern detected.
+/// EXPLAIN names the computed property that weighs the score.
 #[test]
-fn explain_shows_decay_annotation() {
+fn explain_names_the_computed_weight() {
     let (mut db, _dir) = open_db();
     setup_vector_decay_schema(&mut db);
 
@@ -887,8 +887,8 @@ fn explain_shows_decay_annotation() {
         .expect("explain decay query");
 
     assert!(
-        explain.contains("* decay"),
-        "EXPLAIN should show '* decay' annotation, got: {explain}"
+        explain.contains("* a._recency > 0.5"),
+        "the weight by its name: {explain}"
     );
 }
 

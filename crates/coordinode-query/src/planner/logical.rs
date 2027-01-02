@@ -1699,7 +1699,7 @@ impl ScoreCondition {
     }
 }
 
-/// As it follows the function in EXPLAIN: ` * decay >= 0.5`, ` * $w < -1`.
+/// As it follows the function in EXPLAIN: ` * n.weight >= 0.5`, ` * $w < -1`.
 impl std::fmt::Display for ScoreCondition {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if let Some(weight) = &self.weight {
@@ -1716,8 +1716,7 @@ impl std::fmt::Display for ScoreCondition {
     }
 }
 
-/// A fixed operand of a [`ScoreCondition`] as it was written; a value of the
-/// row is a `decay`.
+/// An operand of a [`ScoreCondition`] as it was written.
 fn explain_operand(
     operand: &crate::plan::expr::Expr,
     f: &mut std::fmt::Formatter<'_>,
@@ -1735,7 +1734,12 @@ fn explain_operand(
             })?;
             explain_operand(operand, f)
         }
-        _ => f.write_str("decay"),
+        Expr::Variable(name) => f.write_str(name),
+        Expr::Property { base, key } => {
+            explain_operand(base, f)?;
+            write!(f, ".{key}")
+        }
+        other => write!(f, "{other:?}"),
     }
 }
 

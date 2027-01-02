@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use coordinode_core::graph::types::Value;
 use coordinode_embed::Database;
 
-use super::text_index::open_db;
+use super::text_index::{open_db, write_in_view};
 
 fn floats(values: &[f64]) -> Value {
     Value::Array(values.iter().map(|v| Value::Float(*v)).collect())
@@ -58,10 +58,11 @@ fn first_rows(
 #[test]
 fn a_limit_over_distinct_distances_counts_distances() {
     let (mut db, _dir) = open_db();
-    for emb in ["[0.0, 0.0]", "[0.0, 0.0]", "[1.0, 0.0]", "[2.0, 0.0]"] {
-        db.execute_cypher(&format!("CREATE (:Pair {{emb: {emb}}})"))
-            .expect("create");
-    }
+    write_in_view(
+        &mut db,
+        ["[0.0, 0.0]", "[0.0, 0.0]", "[1.0, 0.0]", "[2.0, 0.0]"]
+            .map(|emb| format!("CREATE (:Pair {{emb: {emb}}})")),
+    );
     let query = [("q", floats(&[0.0, 0.0]))];
     for statement in [
         "MATCH (n:Pair) RETURN DISTINCT vector_distance(n.emb, $q) AS d ORDER BY d",
@@ -84,14 +85,15 @@ fn a_limit_over_distinct_distances_counts_distances() {
 #[test]
 fn a_ranking_by_two_vectors_of_the_row_compares_them_row_by_row() {
     let (mut db, _dir) = open_db();
-    for statement in [
-        "CREATE (:Pair {name: 'A', emb: [1.0, 0.0], q: [0.0, 1.0], own: [0.5, 0.0], \
-         tokens: [[1.0, 0.0]], probe: [[3.0, 0.0]]})",
-        "CREATE (:Pair {name: 'B', emb: [0.0, 1.0], q: [2.0, 0.0], own: [0.0, 3.0], \
-         tokens: [[0.0, 1.0]], probe: [[0.0, 5.0]]})",
-    ] {
-        db.execute_cypher(statement).expect(statement);
-    }
+    write_in_view(
+        &mut db,
+        [
+            "CREATE (:Pair {name: 'A', emb: [1.0, 0.0], q: [0.0, 1.0], own: [0.5, 0.0], \
+             tokens: [[1.0, 0.0]], probe: [[3.0, 0.0]]})",
+            "CREATE (:Pair {name: 'B', emb: [0.0, 1.0], q: [2.0, 0.0], own: [0.0, 3.0], \
+             tokens: [[0.0, 1.0]], probe: [[0.0, 5.0]]})",
+        ],
+    );
     for (score, order, expected) in [
         ("vector_distance(n.emb, n.q)", "", ["A", "B"]),
         ("vector_manhattan(n.emb, n.q)", "", ["A", "B"]),
@@ -123,12 +125,12 @@ fn a_ranking_by_two_vectors_of_the_row_compares_them_row_by_row() {
 #[test]
 fn a_ranking_reads_a_vector_bound_by_an_earlier_clause() {
     let (mut db, _dir) = open_db();
-    for (name, emb) in [("near", "[1.0, 0.0]"), ("far", "[5.0, 0.0]")] {
-        db.execute_cypher(&format!(
-            "CREATE (:Pair {{name: '{name}', emb: {emb}, tokens: [{emb}]}})"
-        ))
-        .expect("create");
-    }
+    write_in_view(
+        &mut db,
+        [("near", "[1.0, 0.0]"), ("far", "[5.0, 0.0]")].map(|(name, emb)| {
+            format!("CREATE (:Pair {{name: '{name}', emb: {emb}, tokens: [{emb}]}})")
+        }),
+    );
     let params = [
         ("q", floats(&[1.0, 0.0])),
         ("t", Value::Array(vec![floats(&[1.0, 0.0])])),
@@ -150,13 +152,14 @@ fn a_ranking_reads_a_vector_bound_by_an_earlier_clause() {
 #[test]
 fn a_multi_vector_ranking_orders_rows_without_a_score() {
     let (mut db, _dir) = open_db();
-    for statement in [
-        "CREATE (:Pair {name: 'low', tokens: [[1.0, 0.0]]})",
-        "CREATE (:Pair {name: 'none'})",
-        "CREATE (:Pair {name: 'high', tokens: [[2.0, 0.0]]})",
-    ] {
-        db.execute_cypher(statement).expect(statement);
-    }
+    write_in_view(
+        &mut db,
+        [
+            "CREATE (:Pair {name: 'low', tokens: [[1.0, 0.0]]})",
+            "CREATE (:Pair {name: 'none'})",
+            "CREATE (:Pair {name: 'high', tokens: [[2.0, 0.0]]})",
+        ],
+    );
     let statement = "MATCH (n:Pair) RETURN n.name AS name ORDER BY maxsim_score(n.tokens, $q) DESC";
     let names =
         |names: &[&str]| -> Vec<_> { names.iter().map(|n| Value::String((*n).into())).collect() };
@@ -185,13 +188,15 @@ fn a_multi_vector_ranking_orders_rows_without_a_score() {
 #[test]
 fn a_fusion_reads_vectors_written_as_lists() {
     let (mut db, _dir) = open_db();
-    for (name, emb) in [("far", "[0.0, 1.0]"), ("near", "[2.0, 0.0]")] {
-        db.execute_cypher(&format!(
-            "CREATE (:From)-[:TO {{name: '{name}', emb: {emb}}}]->\
-             (:Spot {{name: '{name}', emb: {emb}}})"
-        ))
-        .expect("create");
-    }
+    write_in_view(
+        &mut db,
+        [("far", "[0.0, 1.0]"), ("near", "[2.0, 0.0]")].map(|(name, emb)| {
+            format!(
+                "CREATE (:From)-[:TO {{name: '{name}', emb: {emb}}}]->\
+                 (:Spot {{name: '{name}', emb: {emb}}})"
+            )
+        }),
+    );
     for pattern in ["(x:Spot)", "(:From)-[x:TO]->(:Spot)"] {
         let statement = format!(
             "MATCH {pattern} RETURN x.name AS name \
@@ -218,16 +223,17 @@ fn a_fusion_query_bound_whole_ranks_as_the_written_map() {
     ] {
         db.execute_cypher(statement).expect(statement);
     }
-    for (name, title, emb) in [
-        ("both", "hybrid search", "[1.0, 0.0]"),
-        ("vector", "graph storage", "[0.9, 0.1]"),
-        ("neither", "query planner", "[0.0, 1.0]"),
-    ] {
-        db.execute_cypher(&format!(
-            "CREATE (:Paper {{name: '{name}', title: '{title}', emb: {emb}}})"
-        ))
-        .expect("create");
-    }
+    write_in_view(
+        &mut db,
+        [
+            ("both", "hybrid search", "[1.0, 0.0]"),
+            ("vector", "graph storage", "[0.9, 0.1]"),
+            ("neither", "query planner", "[0.0, 1.0]"),
+        ]
+        .map(|(name, title, emb)| {
+            format!("CREATE (:Paper {{name: '{name}', title: '{title}', emb: {emb}}})")
+        }),
+    );
     let (vector, text) = (floats(&[1.0, 0.0]), Value::String("hybrid".into()));
     let whole = Value::Map(
         [
@@ -269,9 +275,7 @@ fn a_fusion_query_bound_whole_ranks_as_the_written_map() {
 #[test]
 fn a_fusion_query_without_a_methods_part_is_refused() {
     let (mut db, _dir) = open_db();
-    for statement in [PAPER_EMB, "CREATE (:Paper {emb: [1.0, 0.0]})"] {
-        db.execute_cypher(statement).expect(statement);
-    }
+    write_in_view(&mut db, [PAPER_EMB, "CREATE (:Paper {emb: [1.0, 0.0]})"]);
     for query in [
         Value::Map([("text".to_string(), Value::String("hybrid".into()))].into()),
         Value::Null,

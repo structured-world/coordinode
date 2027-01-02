@@ -18,6 +18,32 @@ pub(super) fn open_db() -> (Database, tempfile::TempDir) {
     (db, dir)
 }
 
+/// Run `statements` and read up to the last commit among them, so that every
+/// later read, naming no bound of its own, holds them all. Without this a read
+/// may stand below a commit still in flight beside them, and two reads in a
+/// row on different views.
+pub(super) fn write_in_view<S: AsRef<str>>(
+    db: &mut Database,
+    statements: impl IntoIterator<Item = S>,
+) {
+    use coordinode_core::txn::read_concern::{ReadConcern, ReadConcernLevel};
+    let mut last = None;
+    for statement in statements {
+        let statement = statement.as_ref();
+        let written = db
+            .execute_cypher_full(statement, None, None, None, None)
+            .unwrap_or_else(|e| panic!("{statement}: {e}"));
+        last = written.commit_ts().or(last);
+    }
+    let holding = ReadConcern {
+        level: ReadConcernLevel::Majority,
+        after_ts: Some(last.expect("a commit")),
+        ..ReadConcern::default()
+    };
+    db.execute_cypher_full("RETURN 1 AS one", None, None, Some(holding), None)
+        .expect("a view holding the writes");
+}
+
 /// Write one more version of temporal node `id` (label `Emp`) straight into
 /// storage, as a restore or a correction would.
 pub(super) fn seed_version(

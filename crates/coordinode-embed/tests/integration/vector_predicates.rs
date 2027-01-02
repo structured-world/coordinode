@@ -11,7 +11,7 @@ use coordinode_core::graph::types::Value;
 use coordinode_embed::Database;
 use coordinode_query::executor::row::Row;
 
-use super::text_index::open_db;
+use super::text_index::{open_db, write_in_view};
 
 fn floats(values: &[f64]) -> Value {
     Value::Array(values.iter().map(|v| Value::Float(*v)).collect())
@@ -45,11 +45,13 @@ fn names(db: &mut Database, query: &str, params: &[(&str, Value)]) -> Vec<String
 #[test]
 fn a_threshold_takes_an_equal_score_only_when_the_comparison_does() {
     let (mut db, _dir) = open_db();
-    db.execute_cypher(
-        "CREATE (:From {name: 'f'})-[:TO {name: 'e', emb: [1.0, 0.0]}]->\
-         (:Spot {name: 'n', emb: [1.0, 0.0]})",
-    )
-    .expect("create");
+    write_in_view(
+        &mut db,
+        [
+            "CREATE (:From {name: 'f'})-[:TO {name: 'e', emb: [1.0, 0.0]}]->\
+          (:Spot {name: 'n', emb: [1.0, 0.0]})",
+        ],
+    );
     let query = ("q", floats(&[1.0, 0.0]));
     for (pattern, held) in [("(x:Spot)", "n"), ("(:From)-[x:TO]->(:Spot)", "e")] {
         for (function, score) in [
@@ -98,8 +100,7 @@ fn a_threshold_takes_an_equal_score_only_when_the_comparison_does() {
 #[test]
 fn a_threshold_that_is_no_number_passes_no_row() {
     let (mut db, _dir) = open_db();
-    db.execute_cypher("CREATE (:Spot {name: 'n', emb: [1.0, 0.0]})")
-        .expect("create");
+    write_in_view(&mut db, ["CREATE (:Spot {name: 'n', emb: [1.0, 0.0]})"]);
     let statement = "MATCH (x:Spot) WHERE vector_dot(x.emb, $q) >= $t RETURN x.name AS name";
     for (threshold, expected) in [
         (Value::Null, Vec::new()),
@@ -121,13 +122,15 @@ fn a_threshold_that_is_no_number_passes_no_row() {
 #[test]
 fn a_weight_on_the_score_counts_on_a_relationship() {
     let (mut db, _dir) = open_db();
-    for (name, weight) in [("light", "0.25"), ("full", "1.0"), ("whole", "1")] {
-        db.execute_cypher(&format!(
-            "CREATE (:From)-[:TO {{name: '{name}', emb: [1.0, 0.0], weight: {weight}}}]->\
-             (:Spot {{name: '{name}', emb: [1.0, 0.0], weight: {weight}}})"
-        ))
-        .expect("create");
-    }
+    write_in_view(
+        &mut db,
+        [("light", "0.25"), ("full", "1.0"), ("whole", "1")].map(|(name, weight)| {
+            format!(
+                "CREATE (:From)-[:TO {{name: '{name}', emb: [1.0, 0.0], weight: {weight}}}]->\
+                 (:Spot {{name: '{name}', emb: [1.0, 0.0], weight: {weight}}})"
+            )
+        }),
+    );
     for pattern in ["(x:Spot)", "(:From)-[x:TO]->(:Spot)"] {
         for score in [
             "vector_dot(x.emb, $q) * x.weight",
@@ -168,13 +171,15 @@ fn a_weight_on_the_score_counts_on_a_relationship() {
 #[test]
 fn a_score_without_its_weight_passes_no_threshold() {
     let (mut db, _dir) = open_db();
-    for weight in ["", ", weight: 'heavy'"] {
-        db.execute_cypher(&format!(
-            "CREATE (:From)-[:TO {{name: 'e', emb: [1.0, 0.0]{weight}}}]->\
-             (:Spot {{name: 'n', emb: [1.0, 0.0]{weight}}})"
-        ))
-        .expect("create");
-    }
+    write_in_view(
+        &mut db,
+        ["", ", weight: 'heavy'"].map(|weight| {
+            format!(
+                "CREATE (:From)-[:TO {{name: 'e', emb: [1.0, 0.0]{weight}}}]->\
+                 (:Spot {{name: 'n', emb: [1.0, 0.0]{weight}}})"
+            )
+        }),
+    );
     let query = ("q", floats(&[1.0, 0.0]));
     for pattern in ["(x:Spot)", "(:From)-[x:TO]->(:Spot)"] {
         for comparison in ["> 0.5", "< 2.0", "> $low"] {
@@ -197,8 +202,7 @@ fn a_score_without_its_weight_passes_no_threshold() {
 #[test]
 fn a_threshold_on_the_left_or_below_zero_leaves_its_score_to_the_blend() {
     let (mut db, _dir) = open_db();
-    db.execute_cypher("CREATE (:Spot {name: 'n', emb: [1.0, 0.0]})")
-        .expect("create");
+    write_in_view(&mut db, ["CREATE (:Spot {name: 'n', emb: [1.0, 0.0]})"]);
     for (condition, passes) in [
         ("0.5 < vector_dot(n.emb, $q)", true),
         ("1.0 <= vector_dot(n.emb, $q)", true),
@@ -235,12 +239,12 @@ fn a_bound_threshold_leaves_its_score_to_the_blend() {
     let (mut db, _dir) = open_db();
     db.execute_cypher("CREATE TEXT INDEX paper_text ON :Paper(title) LANGUAGE \"en\"")
         .expect("create text index");
-    for (key, emb) in [("a", "[1.0, 0.0]"), ("b", "[0.5, 0.0]")] {
-        db.execute_cypher(&format!(
-            "CREATE (:Paper {{key: '{key}', title: 'hybrid search', emb: {emb}}})"
-        ))
-        .expect("create");
-    }
+    write_in_view(
+        &mut db,
+        [("a", "[1.0, 0.0]"), ("b", "[0.5, 0.0]")].map(|(key, emb)| {
+            format!("CREATE (:Paper {{key: '{key}', title: 'hybrid search', emb: {emb}}})")
+        }),
+    );
     let both = "text_match(n.title, 'hybrid')";
     for (and_text, weights) in [
         (format!(" AND {both}"), ", {vector: 1.0, text: 0.0}"),
@@ -293,12 +297,12 @@ fn a_weight_of_any_kind_leaves_the_bare_score_to_the_blend() {
     let (mut db, _dir) = open_db();
     db.execute_cypher("CREATE TEXT INDEX paper_text ON :Paper(title) LANGUAGE \"en\"")
         .expect("create text index");
-    for emb in ["[1.0, 0.0]", "[0.5, 0.0]"] {
-        db.execute_cypher(&format!(
-            "CREATE (:Paper {{title: 'hybrid search', emb: {emb}, weight: 0.5}})"
-        ))
-        .expect("create");
-    }
+    write_in_view(
+        &mut db,
+        ["[1.0, 0.0]", "[0.5, 0.0]"].map(|emb| {
+            format!("CREATE (:Paper {{title: 'hybrid search', emb: {emb}, weight: 0.5}})")
+        }),
+    );
     for (scored, weight, min, expected) in [
         ("vector_dot(n.emb, $q) * n.weight", 0.5, 0.0, vec![1.0, 0.5]),
         ("vector_dot(n.emb, $q) * 0.5", 0.5, 0.0, vec![1.0, 0.5]),
@@ -336,12 +340,13 @@ fn a_weight_of_any_kind_leaves_the_bare_score_to_the_blend() {
 #[test]
 fn whole_weights_count_in_the_blend() {
     let (mut db, _dir) = open_db();
-    for statement in [
-        "CREATE TEXT INDEX paper_text ON :Paper(title) LANGUAGE \"en\"",
-        "CREATE (:Paper {title: 'hybrid search', emb: [1.0, 0.0]})",
-    ] {
-        db.execute_cypher(statement).expect(statement);
-    }
+    write_in_view(
+        &mut db,
+        [
+            "CREATE TEXT INDEX paper_text ON :Paper(title) LANGUAGE \"en\"",
+            "CREATE (:Paper {title: 'hybrid search', emb: [1.0, 0.0]})",
+        ],
+    );
     let query = ("q", floats(&[1.0, 0.0]));
     let score = |db: &mut Database, weights: &str, params: &[(&str, Value)]| {
         asked(
