@@ -507,10 +507,17 @@ async fn a_full_group_refuses_writes_and_keeps_serving_reads() {
                 .set_hard_limit("default", 2 * LIMIT, None)
                 .expect("raise the limit");
         }
-        members[0]
+        if let Err(refused) = members[0]
             .execute(Statement::new("CREATE (:Full {key: 2000000})"))
             .await
-            .expect("a raised limit admits writes");
+        {
+            let mut found = String::new();
+            for (member, dir) in members.iter().zip(&dirs) {
+                let standing = standing(member, dir.path()).await;
+                found += &format!("\nknows leader {:?}, {standing}", member.leader());
+            }
+            panic!("a raised limit admits writes: {refused:?}{found}");
+        }
         let after = members[0]
             .execute(Statement::new(count_query))
             .await
