@@ -2,6 +2,20 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.22.0 - 2027-01-02
+
+### Documentation
+
+- replace wallet links with foundation funding ([#160](https://github.com/structured-world/coordinode/pull/160))
+
+### Fixed
+
+- *(storage)* check a repaired tree before serving it
+
+### Refactored
+
+- resolve the open Sonar findings and steady CI ([#133](https://github.com/structured-world/coordinode/pull/133))
+
 ## v0.21.0 - 2026-12-29
 
 ### Fixed

@@ -2,6 +2,60 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.22.0 - 2027-01-02
+
+### Added
+
+- *(query)* return the committed version of a node
+
+### Documentation
+
+- replace wallet links with foundation funding ([#160](https://github.com/structured-world/coordinode/pull/160))
+
+### Fixed
+
+- *(storage)* recover a lost manifest and keep a full member running ([#152](https://github.com/structured-world/coordinode/pull/152))
+- *(schema)* keep overlapping implication changes apart ([#113](https://github.com/structured-world/coordinode/pull/113))
+- *(embed)* retry a refused write once a snapshot can show what refused it ([#111](https://github.com/structured-world/coordinode/pull/111))
+- *(storage)* keep a table's files in the store whatever its name
+- *(schema)* refuse a name that leaves no room in a key
+- *(storage)* read a partition's capture as one tree
+- *(storage)* serve no tree still owed a repair
+- *(raft)* refuse 0.21 and older members in a group
+- *(storage)* make no new store beside an existing one
+- *(storage)* keep the catalog on a durable endpoint
+- *(raft)* keep a snapshot's membership with its position
+- *(storage)* keep promised room through repairs
+- *(storage)* open beside a damaged table owed a rebuild
+- *(storage)* commit columnar rows with their transaction
+- *(storage)* restore only the records an open found lost
+- *(storage)* keep commits beside a records rebuild
+- *(storage)* check a repaired tree before serving it
+- *(storage)* prove closed namespaces across a journal purge
+- *(storage)* open a member whose own records are lost
+- *(raft)* resume past a purge over a closed namespace
+- *(storage)* read a received store without a local journal
+- *(storage)* refuse a store whose journal lost its end
+- *(storage)* prove a member's journal before opening
+- *(storage)* copy a rewritten record as last written
+- *(storage)* refuse a transfer lacking a declared table
+- *(storage)* copy namespaces closed for being idle
+
+### Performance
+
+- *(storage)* check a transaction's size without walking it ([#110](https://github.com/structured-world/coordinode/pull/110))
+
+### Refactored
+
+- resolve the open Sonar findings and steady CI ([#133](https://github.com/structured-world/coordinode/pull/133))
+
+### Testing
+
+- tell a slow disk from a wait nothing ends
+- *(storage)* settle the memtables before promising room
+- *(storage)* cover a transfer that lacks a declared table
+- *(storage)* cover copies of a store with a closed namespace
+
 ## v0.21.0 - 2026-12-29
 
 ### Fixed

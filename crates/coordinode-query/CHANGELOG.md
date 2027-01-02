@@ -2,6 +2,61 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.22.0 - 2027-01-02
+
+### Added
+
+- share the Cypher frontend with editors ([#109](https://github.com/structured-world/coordinode/pull/109))
+- *(query)* return the committed version of a node
+
+### Documentation
+
+- replace wallet links with foundation funding ([#160](https://github.com/structured-world/coordinode/pull/160))
+
+### Fixed
+
+- *(query)* answer text_match wherever an expression may stand ([#157](https://github.com/structured-world/coordinode/pull/157))
+- *(query)* apply vector conditions and rankings as written ([#137](https://github.com/structured-world/coordinode/pull/137))
+- *(schema)* keep overlapping implication changes apart ([#113](https://github.com/structured-world/coordinode/pull/113))
+- *(schema)* refuse a name that leaves no room in a key
+- *(query)* keep the latest catalog when index loads overlap
+- *(query)* give every index check its own outcome
+- *(storage)* keep promised room through repairs
+- *(storage)* commit columnar rows with their transaction
+- *(storage)* restore only the records an open found lost
+- *(storage)* keep commits beside a records rebuild
+- *(storage)* check a repaired tree before serving it
+- *(storage)* open a member whose own records are lost
+- *(query)* read a value through nested maps
+- *(query)* keep a sort alias out of list variables
+- *(query)* refuse an aggregate's wrong arguments
+- *(query)* ask a hidden node for no revision
+- *(query)* end a limited scan by the filter's own names
+- *(query)* refuse a percentile that is no number
+- *(query)* tie a computed group key to its column
+
+### Performance
+
+- *(storage)* check a transaction's size without walking it ([#110](https://github.com/structured-world/coordinode/pull/110))
+- *(query)* keep a resume key only for paged label reads
+- *(query)* follow a property path without copying it
+- *(query)* settle where a projected value comes from once
+- *(query)* name a projected property's column once
+- *(query)* let each scanned record go with its row
+
+### Refactored
+
+- resolve the open Sonar findings and steady CI ([#133](https://github.com/structured-world/coordinode/pull/133))
+
+### Testing
+
+- *(query)* expect no demand on a node read again
+- *(query)* order by an alias among list variables
+- *(query)* give aggregates other arguments
+- *(query)* limit a filter over projected names
+- *(query)* give a percentile that is no number
+- *(query)* group by two calls of one function
+
 ## v0.21.0 - 2026-12-29
 
 ### Documentation

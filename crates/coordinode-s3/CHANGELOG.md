@@ -2,6 +2,12 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.22.0 - 2027-01-02
+
+### Fixed
+
+- *(storage)* check a repaired tree before serving it
+
 ## v0.10.1 - 2026-11-20
 
 ### Added
