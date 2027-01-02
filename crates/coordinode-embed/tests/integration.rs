@@ -19,6 +19,7 @@ mod integration {
     mod computed;
     mod concurrent;
     mod constraints;
+    mod contextual_names;
     mod crash;
     mod create_table;
     mod cross_match;

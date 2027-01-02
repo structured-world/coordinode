@@ -44,6 +44,7 @@ cipher = { version = "0.5", default-features = false, features = ["stream-wrappe
 cmov = { version = "0.5", default-features = false }
 colorchoice = { version = "1", default-features = false }
 const-oid = { version = "0.10", default-features = false }
+coordinode-cypher = { version = "0.1" }
 core_detect = { version = "1" }
 cpubits = { version = "0.1", default-features = false }
 crc32c = { version = "0.6", default-features = false }
@@ -238,6 +239,7 @@ cipher = { version = "0.5", default-features = false, features = ["stream-wrappe
 cmov = { version = "0.5", default-features = false }
 colorchoice = { version = "1", default-features = false }
 const-oid = { version = "0.10", default-features = false }
+coordinode-cypher = { version = "0.1" }
 core_detect = { version = "1" }
 cpubits = { version = "0.1", default-features = false }
 crc32c = { version = "0.6", default-features = false }

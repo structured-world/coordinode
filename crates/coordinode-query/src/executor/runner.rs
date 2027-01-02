@@ -7141,11 +7141,20 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             label,
             property,
             binding,
-            query_string,
+            query,
             language,
+            score_column,
         } => {
-            let query = (query_string.as_str(), language.as_deref());
-            let rows = scan_text_index((label, property), binding, query, ctx)?;
+            let Some(query) = resolve_text_search(query, language.as_ref())? else {
+                return Ok(Vec::new());
+            };
+            let rows = scan_text_index(
+                (label, property),
+                binding,
+                query,
+                score_column.as_deref(),
+                ctx,
+            )?;
             charge_returned(ctx, 0, rows)
         }
 
@@ -7234,7 +7243,9 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             let rows = execute_op(input, ctx)?;
 
             require_scores(items.iter().map(|item| &item.expr), &rows)?;
-            sort_rows(rows, items, ctx)
+            let mut sorted = sort_rows(rows, items, ctx)?;
+            drop_sort_scores(input, &mut sorted);
+            Ok(sorted)
         }
 
         LogicalOp::Limit { input, count } => execute_limit(input, count, ctx),
@@ -7336,16 +7347,27 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             input,
             text_expr,
             label,
-            query_string,
+            query,
             language,
+            score_column,
         } => {
+            // Refused before the input runs, whether or not a row comes.
+            let search = resolve_text_search(query, language.as_ref())?;
             let rows = execute_op(input, ctx)?;
+            let Some(query) = search else {
+                return Ok(Vec::new());
+            };
             materialize_own_node_writes(ctx)?;
             // Every row is looked up in the matches; the ones kept are
             // charged as they are returned.
             ctx.budget.work(rows.len() as u64)?;
-            let query = (query_string.as_str(), language.as_deref());
-            let kept = execute_text_filter(&rows, (text_expr, label.as_deref()), query, ctx)?;
+            let kept = execute_text_filter(
+                &rows,
+                (text_expr, label.as_deref()),
+                query,
+                score_column.as_deref(),
+                ctx,
+            )?;
             charge_returned(ctx, 0, kept)
         }
 
@@ -8795,6 +8817,7 @@ fn scan_text_index(
     (label, property): (&str, &str),
     binding: &str,
     (query, language): (&str, Option<&str>),
+    score_column: Option<&str>,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
     let scan = if ctx.asks_revision(binding) {
@@ -8802,7 +8825,7 @@ fn scan_text_index(
     } else {
         execute_text_index_scan::<()>
     };
-    scan(label, property, binding, query, language, ctx)
+    scan(label, property, binding, query, language, score_column, ctx)
 }
 
 /// Project the rows `input` gave to `items`, once each when `distinct`.
@@ -9160,7 +9183,13 @@ fn project_each(
             if item.expr == crate::plan::expr::Expr::Star {
                 // Star: copy all columns but the ones only a projection of
                 // the grouping reads.
-                out.extend(row.clone());
+                out.extend(
+                    row.iter()
+                        .filter(|(key, _)| {
+                            !key.starts_with(crate::planner::text_searches::SCORE_PREFIX)
+                        })
+                        .map(|(key, value)| (key.clone(), value.clone())),
+                );
                 for computed in names.iter().filter_map(ProjectedName::computed) {
                     out.remove(computed);
                 }
@@ -9253,6 +9282,28 @@ fn drop_repeated(rows: &mut Vec<Row>, ctx: &ExecutionContext<'_>) -> Result<(), 
     }
     rows.truncate(kept);
     Ok(())
+}
+
+/// The trailing private columns may also carry scores past WITH *.
+/// Remove only the aliases that belong to this sort.
+fn drop_sort_scores(input: &LogicalOp, rows: &mut [Row]) {
+    let LogicalOp::Project { items, .. } = input else {
+        return;
+    };
+    for column in items.iter().rev() {
+        let Some(name) = column
+            .alias
+            .as_ref()
+            .filter(|name| name.starts_with(crate::planner::text_searches::SCORE_PREFIX))
+        else {
+            break;
+        };
+        if name.starts_with(crate::planner::text_searches::SORT_SCORE_PREFIX) {
+            for row in rows.iter_mut() {
+                row.remove(name);
+            }
+        }
+    }
 }
 
 /// The rows ordered by `items`, rows with equal keys in input order.
@@ -12437,6 +12488,7 @@ fn execute_text_index_scan<R: RowRevision>(
     binding: &str,
     query: &str,
     language: Option<&str>,
+    score_column: Option<&str>,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
     let Some(registry) = ctx.text_index_registry else {
@@ -12508,7 +12560,7 @@ fn execute_text_index_scan<R: RowRevision>(
         let primary_label = insert_label_columns(&mut row, binding, &record, ctx)?;
         inject_computed_properties(&mut row, binding, &primary_label, ctx)?;
         let score = matches.get(&id.as_raw()).copied().unwrap_or_default();
-        row.insert("__text_score__".to_string(), Value::Float(f64::from(score)));
+        store_text_score(&mut row, score_column, score);
         rows.push(row);
     }
     Ok(rows)
@@ -16929,6 +16981,44 @@ fn direct_text_search_error(
     }
 }
 
+/// Read the bound search terms once per execution. NULL matches no rows.
+/// Missing parameters and non-string values are errors.
+fn resolve_text_search<'p>(
+    query: &'p crate::plan::expr::Expr,
+    language: Option<&'p crate::plan::expr::Expr>,
+) -> Result<Option<(&'p str, Option<&'p str>)>, ExecutionError> {
+    use crate::plan::expr::Expr;
+    let string_argument = |what: &str, arg: &'p Expr| match arg {
+        Expr::Literal(Value::String(text)) => Ok(Some(text.as_str())),
+        Expr::Literal(Value::Null) => Ok(None),
+        Expr::Parameter(name) => Err(ExecutionError::Unsupported(format!(
+            "text_match(): the parameter ${name} given as its {what} is not bound"
+        ))),
+        _ => Err(ExecutionError::Unsupported(format!(
+            "text_match(): its {what} must be a string"
+        ))),
+    };
+    let query = string_argument("query", query)?;
+    let language = match language {
+        Some(language) => match string_argument("language", language)? {
+            Some(language) => Some(language),
+            None => return Ok(None),
+        },
+        None => None,
+    };
+    Ok(query.map(|query| (query, language)))
+}
+
+/// Qualified calls read their own score. The unqualified score and
+/// hybrid_score use the most recent text search.
+fn store_text_score(row: &mut Row, column: Option<&str>, score: f32) {
+    let score = f64::from(score);
+    if let Some(column) = column {
+        row.insert(column.to_owned(), Value::Float(score));
+    }
+    row.insert("__text_score__".to_owned(), Value::Float(score));
+}
+
 /// TextFilter: search the text index of each row's node for matching
 /// documents, filter rows.
 ///
@@ -16939,6 +17029,7 @@ fn execute_text_filter(
     rows: &[Row],
     (text_expr, proven): (&crate::plan::expr::Expr, Option<&str>),
     (query_string, language): (&str, Option<&str>),
+    score_column: Option<&str>,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
     // Empty input — nothing to filter; skip the index lookup entirely so an
@@ -16995,8 +17086,7 @@ fn execute_text_filter(
     for row in rows {
         if let Some((_, score)) = variable.and_then(|var| matches.score(row, var)) {
             let mut out_row = row.clone();
-            // Store BM25 score for text_score() access in RETURN clause
-            out_row.insert("__text_score__".to_string(), Value::Float(score as f64));
+            store_text_score(&mut out_row, score_column, score);
             results.push(out_row);
         }
     }
@@ -19229,8 +19319,24 @@ fn exists_subplan_matches(
     ctx.budget.work(rows.len() as u64)?;
     let any = rows
         .iter()
-        .any(|rr| rr.iter().all(|(k, v)| row.get(k).is_none_or(|ov| ov == v)));
+        .any(|inner| bindings_agree(row, inner, |_| true));
     Ok(Value::Bool(any))
+}
+
+/// Posting scores belong to each MATCH. Only shared bindings constrain
+/// correlation, even when both searches happen to use the same score slot.
+fn bindings_agree(outer: &Row, inner: &Row, compared: impl Fn(&str) -> bool) -> bool {
+    for (name, value) in inner {
+        if let Some(bound) = outer.get(name)
+            && bound != value
+            && !(name == "__text_score__" && matches!(value, Value::Float(_)))
+            && !name.starts_with(crate::planner::text_searches::SCORE_PREFIX)
+            && compared(name)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// The rows of `subplan` run for the outer `row`, with the revisions they are
@@ -19285,10 +19391,7 @@ fn join_agreeing(
 ) -> Result<Vec<Row>, ExecutionError> {
     let mut merged_rows = Vec::new();
     for rr in rows {
-        let agrees = rr
-            .iter()
-            .all(|(k, v)| row.get(k).is_none_or(|ov| ov == v || !compared(k)));
-        if agrees {
+        if bindings_agree(row, &rr, &compared) {
             let mut merged = row.clone();
             merged.extend(rr);
             keep_joined(ctx, merged, &mut merged_rows)?;
@@ -25512,6 +25615,9 @@ fn decode_node_id_from_key(key: &[u8]) -> u64 {
 fn expr_display_name_neutral(expr: &crate::plan::expr::Expr) -> String {
     use crate::plan::expr::Expr as PExpr;
     match expr {
+        PExpr::Variable(name) if name.starts_with(crate::planner::text_searches::SCORE_PREFIX) => {
+            "text_score".to_owned()
+        }
         PExpr::Variable(name) => name.clone(),
         PExpr::Property { base, key } => {
             let parent = expr_display_name_neutral(base);

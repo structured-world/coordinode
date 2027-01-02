@@ -25,7 +25,7 @@ coordinode-modality = { workspace = true }
 coordinode-vector = { workspace = true }
 coordinode-cluster = { workspace = true }
 coordinode-search = { workspace = true }
-pest = { workspace = true }
+coordinode-cypher = { workspace = true }
 sqlparser = { workspace = true }
 sha2 = { workspace = true }
 rmp-serde = { workspace = true }

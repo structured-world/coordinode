@@ -49,13 +49,11 @@ jobs:
         run: cargo fmt -- --check
 
   parser:
-    name: Generated parser
+    name: Cypher parser dependencies
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: The committed parser matches the grammar
-        run: cargo run --locked --manifest-path tools/pest-codegen/Cargo.toml -- --check
       - name: No parser generator in the product's build
         # The parser is generated ahead of time so a build needs pest's
         # runtime only; pest's generator brings a native stack guard

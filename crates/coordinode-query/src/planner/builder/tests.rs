@@ -1,6 +1,7 @@
 use super::*;
 use crate::cypher::parser::parse;
 use crate::planner::logical::TemporalFilter;
+use coordinode_cypher::syntax::Value as Literal;
 
 /// Lower a cypher test expression into the neutral IR carried by operator fields.
 fn nx(e: crate::cypher::ast::Expr) -> crate::plan::expr::Expr {
@@ -1892,7 +1893,7 @@ fn push_down_invariant_teeth_catches_unannotated_violation() {
             expr: Box::new(Expr::Variable("b".to_string())),
             property: "embedding".to_string(),
         }),
-        query_vector: nx(Expr::Literal(Value::Array(vec![]))),
+        query_vector: crate::plan::Expr::Literal(Value::Array(vec![])),
         function: "vector_distance".to_string(),
         condition: below_half(),
         push_down: None, // ← deliberate violation
@@ -1946,7 +1947,7 @@ fn push_down_invariant_passes_when_decision_attached() {
             expr: Box::new(Expr::Variable("b".to_string())),
             property: "embedding".to_string(),
         }),
-        query_vector: nx(Expr::Literal(Value::Array(vec![]))),
+        query_vector: crate::plan::Expr::Literal(Value::Array(vec![])),
         function: "vector_distance".to_string(),
         condition: below_half(),
         push_down: Some(decision),
@@ -2117,7 +2118,7 @@ fn nested_vector_filters_both_get_push_down_decisions() {
                 expr: Box::new(Expr::Variable(format!("{var}_tgt"))),
                 property: "embedding".to_string(),
             }),
-            query_vector: nx(Expr::Literal(Value::Array(vec![]))),
+            query_vector: crate::plan::Expr::Literal(Value::Array(vec![])),
             function: "vector_distance".to_string(),
             condition: below_half(),
             push_down: None,
@@ -2245,7 +2246,7 @@ fn collect_simple_predicates_extracts_property_eq() {
             property: "category".into(),
         }),
         op: BinaryOperator::Eq,
-        right: Box::new(Expr::Literal(Value::String("X".into()))),
+        right: Box::new(Expr::Literal(Literal::String("X".into()))),
     };
     let filter = LogicalOp::Filter {
         input: Box::new(scan),
@@ -2276,7 +2277,7 @@ fn collect_simple_predicates_handles_reversed_eq() {
         property_filters: vec![],
     };
     let pred = Expr::BinaryOp {
-        left: Box::new(Expr::Literal(Value::String("X".into()))),
+        left: Box::new(Expr::Literal(Literal::String("X".into()))),
         op: BinaryOperator::Eq,
         right: Box::new(Expr::PropertyAccess {
             expr: Box::new(Expr::Variable("n".into())),
@@ -2306,7 +2307,7 @@ fn collect_simple_predicates_unwraps_conjunctions() {
             property: "category".into(),
         }),
         op: BinaryOperator::Eq,
-        right: Box::new(Expr::Literal(Value::String("X".into()))),
+        right: Box::new(Expr::Literal(Literal::String("X".into()))),
     };
     let right = Expr::BinaryOp {
         left: Box::new(Expr::PropertyAccess {
@@ -2314,7 +2315,7 @@ fn collect_simple_predicates_unwraps_conjunctions() {
             property: "active".into(),
         }),
         op: BinaryOperator::Eq,
-        right: Box::new(Expr::Literal(Value::Bool(true))),
+        right: Box::new(Expr::Literal(Literal::Bool(true))),
     };
     let pred = Expr::BinaryOp {
         left: Box::new(left),
@@ -2352,7 +2353,7 @@ fn collect_simple_predicates_ignores_other_variable() {
             property: "category".into(),
         }),
         op: BinaryOperator::Eq,
-        right: Box::new(Expr::Literal(Value::String("X".into()))),
+        right: Box::new(Expr::Literal(Literal::String("X".into()))),
     };
     let scan = LogicalOp::NodeScan {
         variable: "n".into(),

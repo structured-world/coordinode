@@ -239,7 +239,7 @@ pub struct TransferEdgesEndpoints {
 
 /// Name a `TRANSFER EDGES ... WHERE` predicate uses for the candidate edge,
 /// as in `type(r) IN ['SHIPS_TO']`. Bound for the predicate only.
-pub const TRANSFER_EDGE_VARIABLE: &str = "r";
+pub use coordinode_cypher::cypher::semantic::TRANSFER_EDGE_VARIABLE;
 
 /// `TRANSFER EDGES ON <node> TO <target> WHERE <predicate>` clause, in the
 /// neutral IR.

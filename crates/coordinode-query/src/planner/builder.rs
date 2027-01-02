@@ -4,6 +4,7 @@
 //! Each clause modifies the "current working set" by wrapping the previous
 //! operator in a new one.
 
+use super::cypher_types;
 use super::logical::{
     AggregateItem, LogicalOp, LogicalPlan, ProjectItem, ScoreCondition, YieldColumn,
     is_computed_key,
@@ -16,6 +17,7 @@ use crate::cypher::ast::{
 };
 use crate::function::AggregateFn;
 use coordinode_core::graph::types::{Value, VectorConsistencyMode};
+use coordinode_cypher::syntax::Consistency;
 
 /// Error during logical plan construction.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -40,6 +42,9 @@ pub enum PlanError {
 
     #[error("recordVersion() is no aggregate and takes no DISTINCT")]
     RecordVersionDistinct,
+
+    #[error("text_score() requires a paired text_match() with the same field and query")]
+    UnpairedTextScore,
 
     #[error("wrong number of arguments: {function}() takes {takes}, got {got}")]
     AggregateArity {
@@ -188,7 +193,8 @@ fn build_branch_root(clauses: &[Clause]) -> Result<(LogicalOp, Option<Expr>), Pl
     // Planner pass: lift `temporal_active_at(r, $T)` predicates from Filter into
     // the parent Traverse's `temporal_filter`. Bounds the per-version edgeprop
     // scan in the executor instead of materializing every stored version.
-    let root = lift_temporal_filter(root);
+    let mut root = lift_temporal_filter(root);
+    super::text_searches::bind_scores(&mut root)?;
 
     Ok((root, snapshot_ts))
 }
@@ -230,10 +236,19 @@ pub fn build_logical_plan(query: &Query) -> Result<LogicalPlan, PlanError> {
     for hint in &query.hints {
         match hint {
             crate::cypher::ast::QueryHint::VectorConsistency(mode) => {
-                vector_consistency_hint = Some(*mode);
+                vector_consistency_hint = Some(match mode {
+                    Consistency::Current => VectorConsistencyMode::Current,
+                    Consistency::Snapshot => VectorConsistencyMode::Snapshot,
+                    Consistency::Exact => VectorConsistencyMode::Exact,
+                });
             }
             crate::cypher::ast::QueryHint::ReadConsistency(mode) => {
-                read_consistency_hint = Some(*mode);
+                use coordinode_core::txn::read_consistency::ReadConsistencyMode;
+                read_consistency_hint = Some(match mode {
+                    Consistency::Current => ReadConsistencyMode::Current,
+                    Consistency::Snapshot => ReadConsistencyMode::Snapshot,
+                    Consistency::Exact => ReadConsistencyMode::Exact,
+                });
             }
             // An execution setting, not part of the plan: the frontend
             // carries it beside the plan.
@@ -814,7 +829,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
         }),
         Clause::AlterLabelHistory(c) => Ok(LogicalOp::AlterLabelHistory {
             label: c.label.clone(),
-            layout: c.layout,
+            layout: cypher_types::history(c.layout),
         }),
         Clause::AlterNodeTypeImplies(c) => Ok(LogicalOp::AlterNodeTypeImplies {
             label: c.label.clone(),
@@ -867,7 +882,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
             if_not_exists: c.if_not_exists,
             label: c.label.clone(),
             properties: c.properties.clone(),
-            kind: c.kind.clone(),
+            kind: cypher_types::constraint(c.kind),
             wait: None,
             on_duplicate_rename: c.on_duplicate_rename.clone(),
             scope: None,
@@ -893,18 +908,18 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
         Clause::CreateNamespace(c) => Ok(LogicalOp::CreateNamespace {
             name: c.name.clone(),
             if_not_exists: c.if_state_holds,
-            storage: c.storage,
+            storage: cypher_types::storage(c.storage),
         }),
         Clause::SetNamespaceStorage(c) => Ok(LogicalOp::SetNamespaceStorage {
             name: c.name.clone(),
-            change: c.change,
+            change: cypher_types::storage(c.change),
         }),
         Clause::DropNamespace(c) => Ok(LogicalOp::DropNamespace {
             name: c.name.clone(),
             if_exists: c.if_state_holds,
         }),
         Clause::ShowNamespaces => Ok(LogicalOp::ShowNamespaces),
-        Clause::Access(change) => Ok(LogicalOp::Access(change.clone())),
+        Clause::Access(change) => Ok(LogicalOp::Access(cypher_types::access(change))),
         Clause::CreateVectorIndex(c) => create_vector_index_op(c),
         Clause::DropVectorIndex(c) => Ok(LogicalOp::DropVectorIndex {
             name: c.name.clone(),
@@ -1170,7 +1185,7 @@ fn index_profile(choice: crate::cypher::ast::ProfileChoice) -> crate::index::Ind
 
 fn expr_to_partial_filter(expr: &Expr) -> Option<crate::index::definition::PartialFilter> {
     use crate::index::definition::PartialFilter;
-    use coordinode_core::graph::types::Value;
+    use coordinode_cypher::syntax::Value;
 
     match expr {
         // n.prop = <literal>
@@ -1980,8 +1995,9 @@ pub fn apply_text_index_scan_access_path(
         input,
         text_expr,
         label,
-        query_string,
+        query,
         language,
+        score_column,
     } = op
     else {
         return op;
@@ -2005,8 +2021,9 @@ pub fn apply_text_index_scan_access_path(
                 label: label.clone(),
                 property: key.clone(),
                 binding: variable.clone(),
-                query_string,
+                query,
                 language,
+                score_column,
             };
         }
     }
@@ -2014,8 +2031,9 @@ pub fn apply_text_index_scan_access_path(
         input,
         text_expr,
         label,
-        query_string,
+        query,
         language,
+        score_column,
     }
 }
 
@@ -2935,14 +2953,16 @@ fn optimize_edge_vector_search(op: LogicalOp) -> LogicalOp {
             input,
             text_expr,
             label,
-            query_string,
+            query,
             language,
+            score_column,
         } => LogicalOp::TextFilter {
             input: Box::new(optimize_edge_vector_search(*input)),
             text_expr,
             label,
-            query_string,
+            query,
             language,
+            score_column,
         },
         LogicalOp::EncryptedFilter {
             input,
@@ -3870,9 +3890,16 @@ fn build_order_by(
         });
     };
     let outputs = ProjectionOutputs::of(&columns);
-    let dropped = items
-        .iter()
-        .find_map(|item| outputs.first_unresolved(&item.expr, &mut Vec::new()));
+    let dropped = items.iter().find_map(|item| {
+        // Only a row-preserving projection can add a private sort column.
+        if !outputs.star
+            && (distinct || matches!(below.as_ref(), LogicalOp::Aggregate { .. }))
+            && neutral_expr_contains_call(&item.expr, &|name| name == "text_score")
+        {
+            return Some("text_score".to_owned());
+        }
+        outputs.first_unresolved(&item.expr, &mut Vec::new())
+    });
     let Some(variable) = dropped else {
         return Ok(LogicalOp::Sort {
             input: Box::new(LogicalOp::Project {
@@ -4028,8 +4055,7 @@ impl<'a> ProjectionOutputs<'a> {
             | PExpr::CountSubplan(_)
             | PExpr::CollectSubplan { .. }
             | PExpr::PatternComprehension { .. } => None,
-            // A score function reads the score column its own operator
-            // computes, which the planner carries through the projection.
+            // Other score operators carry their columns through the projection.
             call @ PExpr::Call { .. }
                 if crate::executor::eval::expr_score_requirements_neutral(call).any() =>
             {
@@ -4740,10 +4766,8 @@ fn split_weight(scored: &Expr) -> Option<(&Expr, Option<&Expr>)> {
 }
 
 /// Find the last variable name from a logical operator (for traversal chaining).
-/// Try to extract a TextFilter from a WHERE predicate.
-///
-/// Detects: `text_match(field_expr, "query string")`
 /// Split a compound WHERE predicate into a pipeline of specialized operators.
+/// A text search can bind the query and language at execution time.
 ///
 /// Decomposes AND-connected predicates into:
 ///   VectorFilter(s) → TextFilter(s) → generic Filter (remaining property predicates)
@@ -5226,33 +5250,37 @@ fn conjoin_predicates(mut predicates: Vec<Expr>) -> Expr {
 }
 
 fn try_extract_text_filter(expr: &Expr, input: LogicalOp) -> Option<LogicalOp> {
-    if let Expr::FunctionCall { name, args, .. } = expr
-        && name == "text_match"
-        && (args.len() == 2 || args.len() == 3)
-        // Second arg must be a string literal (query string)
-        && let Expr::Literal(Value::String(query_str)) = &args[1]
-    {
-        // Optional third arg: language string literal
-        let language = if args.len() == 3 {
-            if let Expr::Literal(Value::String(lang)) = &args[2] {
-                Some(lang.clone())
-            } else {
-                return None; // 3rd arg must be string literal
-            }
-        } else {
-            None
-        };
-        let text_expr = super::lower_expr(&args[0]).ok()?;
-        let label = super::text_searches::proven_label(&input, &text_expr).map(str::to_owned);
-        return Some(LogicalOp::TextFilter {
-            input: Box::new(input),
-            text_expr,
-            label,
-            query_string: query_str.clone(),
-            language,
-        });
+    let Expr::FunctionCall { name, args, .. } = expr else {
+        return None;
+    };
+    if name != "text_match" {
+        return None;
     }
-    None
+    let (text, query, language) = match args.as_slice() {
+        [text, query] => (text, query, None),
+        [text, query, language] => (text, query, Some(language)),
+        _ => return None,
+    };
+    // Index searches need terms that are constant across rows in one call.
+    let term = |arg: &Expr| match arg {
+        Expr::Literal(_) | Expr::Parameter(_) => super::lower_expr(arg).ok(),
+        _ => None,
+    };
+    let query = term(query)?;
+    let language = match language {
+        Some(language) => Some(term(language)?),
+        None => None,
+    };
+    let text_expr = super::lower_expr(text).ok()?;
+    let label = super::text_searches::proven_label(&input, &text_expr).map(str::to_owned);
+    Some(LogicalOp::TextFilter {
+        input: Box::new(input),
+        text_expr,
+        label,
+        query,
+        language,
+        score_column: None,
+    })
 }
 
 fn try_extract_encrypted_filter(expr: &Expr, input: LogicalOp) -> Option<LogicalOp> {
@@ -5318,7 +5346,10 @@ impl FusionScalar {
 /// doc-score scoring functions) on neutral operator fields such as LIMIT/SKIP
 /// counts. A scoring call inside a correlated subplan is scoped to that
 /// subquery, not the enclosing expression, so subplan forms do not count.
-fn neutral_expr_contains_call(expr: &crate::plan::expr::Expr, pred: &dyn Fn(&str) -> bool) -> bool {
+pub(super) fn neutral_expr_contains_call(
+    expr: &crate::plan::expr::Expr,
+    pred: &dyn Fn(&str) -> bool,
+) -> bool {
     use crate::plan::expr::{Expr as PExpr, MapProjItem};
     match expr {
         PExpr::Call { name, args, .. } => {

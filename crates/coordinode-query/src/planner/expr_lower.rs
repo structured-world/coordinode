@@ -24,7 +24,7 @@ use crate::planner::logical::LogicalPlan;
 /// Lower a Cypher expression into the neutral plan IR.
 pub fn lower_expr(e: &CExpr) -> Result<PExpr, PlanError> {
     Ok(match e {
-        CExpr::Literal(v) => PExpr::Literal(v.clone()),
+        CExpr::Literal(v) => PExpr::Literal(super::cypher_types::literal(v)),
         CExpr::Parameter(name) => PExpr::Parameter(name.clone()),
         CExpr::Variable(name) => PExpr::Variable(name.clone()),
         CExpr::PropertyAccess { expr, property } => PExpr::Property {
@@ -148,23 +148,31 @@ pub fn lower_expr(e: &CExpr) -> Result<PExpr, PlanError> {
         CExpr::CountSubquery(mc) => {
             PExpr::CountSubplan(Box::new(plan_match_clause((**mc).clone())?))
         }
-        CExpr::CollectSubquery { match_clause, expr } => PExpr::CollectSubplan {
-            subplan: Box::new(plan_match_clause((**match_clause).clone())?),
-            projection: lower_boxed(expr)?,
-            asked_revisions: None,
-        },
+        CExpr::CollectSubquery { match_clause, expr } => {
+            let plan = plan_match_clause((**match_clause).clone())?;
+            let mut projection = lower_boxed(expr)?;
+            PExpr::CollectSubplan {
+                subplan: Box::new(super::text_searches::bind_collection(
+                    plan,
+                    &mut projection,
+                )?),
+                projection,
+                asked_revisions: None,
+            }
+        }
         CExpr::PatternComprehension {
             pattern,
             where_clause,
             map,
-        } => PExpr::PatternComprehension {
-            subplan: Box::new(plan_pattern(
-                (**pattern).clone(),
-                where_clause.as_deref().cloned(),
-            )?),
-            map: lower_boxed(map)?,
-            asked_revisions: None,
-        },
+        } => {
+            let plan = plan_pattern((**pattern).clone(), where_clause.as_deref().cloned())?;
+            let mut map = lower_boxed(map)?;
+            PExpr::PatternComprehension {
+                subplan: Box::new(super::text_searches::bind_collection(plan, &mut map)?),
+                map,
+                asked_revisions: None,
+            }
+        }
     })
 }
 

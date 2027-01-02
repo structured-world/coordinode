@@ -2,6 +2,7 @@ use super::*;
 use crate::cypher::ast::{
     BinaryOperator, Expr, ListPredicateKind, MapProjectionItem, StringOp, UnaryOperator,
 };
+use coordinode_cypher::syntax::Value as Literal;
 
 /// Evaluate a cypher test expression through the production path: lower it to
 /// the neutral IR, then run the neutral evaluator. The direct cypher evaluator
@@ -37,7 +38,7 @@ fn sample_row() -> Row {
 
 #[test]
 fn eval_literal() {
-    let v = eval_expr(&Expr::Literal(Value::Int(42)), &empty_row());
+    let v = eval_expr(&Expr::Literal(Literal::Int(42)), &empty_row());
     assert_eq!(v, Value::Int(42));
 }
 
@@ -164,7 +165,7 @@ fn eval_arithmetic_add() {
             property: "age".into(),
         }),
         op: BinaryOperator::Add,
-        right: Box::new(Expr::Literal(Value::Int(5))),
+        right: Box::new(Expr::Literal(Literal::Int(5))),
     };
     let v = eval_expr(&expr, &row);
     assert_eq!(v, Value::Int(35));
@@ -179,7 +180,7 @@ fn eval_comparison_gt() {
             property: "age".into(),
         }),
         op: BinaryOperator::Gt,
-        right: Box::new(Expr::Literal(Value::Int(25))),
+        right: Box::new(Expr::Literal(Literal::Int(25))),
     };
     let v = eval_expr(&expr, &row);
     assert_eq!(v, Value::Bool(true));
@@ -188,9 +189,9 @@ fn eval_comparison_gt() {
 #[test]
 fn eval_logical_and() {
     let expr = Expr::BinaryOp {
-        left: Box::new(Expr::Literal(Value::Bool(true))),
+        left: Box::new(Expr::Literal(Literal::Bool(true))),
         op: BinaryOperator::And,
-        right: Box::new(Expr::Literal(Value::Bool(false))),
+        right: Box::new(Expr::Literal(Literal::Bool(false))),
     };
     let v = eval_expr(&expr, &empty_row());
     assert_eq!(v, Value::Bool(false));
@@ -200,7 +201,7 @@ fn eval_logical_and() {
 fn eval_not() {
     let expr = Expr::UnaryOp {
         op: UnaryOperator::Not,
-        expr: Box::new(Expr::Literal(Value::Bool(true))),
+        expr: Box::new(Expr::Literal(Literal::Bool(true))),
     };
     let v = eval_expr(&expr, &empty_row());
     assert_eq!(v, Value::Bool(false));
@@ -210,7 +211,7 @@ fn eval_not() {
 fn eval_neg() {
     let expr = Expr::UnaryOp {
         op: UnaryOperator::Neg,
-        expr: Box::new(Expr::Literal(Value::Int(42))),
+        expr: Box::new(Expr::Literal(Literal::Int(42))),
     };
     let v = eval_expr(&expr, &empty_row());
     assert_eq!(v, Value::Int(-42));
@@ -225,7 +226,7 @@ fn eval_string_starts_with() {
             property: "name".into(),
         }),
         op: StringOp::StartsWith,
-        pattern: Box::new(Expr::Literal(Value::String("Ali".into()))),
+        pattern: Box::new(Expr::Literal(Literal::String("Ali".into()))),
     };
     let v = eval_expr(&expr, &row);
     assert_eq!(v, Value::Bool(true));
@@ -234,9 +235,9 @@ fn eval_string_starts_with() {
 #[test]
 fn eval_string_regex_match() {
     let mk = |s: &str, pat: &str| Expr::StringMatch {
-        expr: Box::new(Expr::Literal(Value::String(s.into()))),
+        expr: Box::new(Expr::Literal(Literal::String(s.into()))),
         op: StringOp::Regex,
-        pattern: Box::new(Expr::Literal(Value::String(pat.into()))),
+        pattern: Box::new(Expr::Literal(Literal::String(pat.into()))),
     };
     // `=~` is a whole-string match (anchored).
     assert_eq!(
@@ -264,10 +265,12 @@ fn eval_string_regex_match() {
 fn eval_list_slice() {
     let arr = || {
         Box::new(Expr::List(
-            (1..=5).map(|i| Expr::Literal(Value::Int(i * 10))).collect(),
+            (1..=5)
+                .map(|i| Expr::Literal(Literal::Int(i * 10)))
+                .collect(),
         ))
     };
-    let lit = |i: i64| Some(Box::new(Expr::Literal(Value::Int(i))));
+    let lit = |i: i64| Some(Box::new(Expr::Literal(Literal::Int(i))));
     let int_arr = |xs: &[i64]| Value::Array(xs.iter().map(|i| Value::Int(*i)).collect());
     let mk = |start, end| Expr::Slice {
         expr: arr(),
@@ -305,7 +308,7 @@ fn eval_list_slice() {
 fn eval_list_concat() {
     let l = |xs: &[i64]| {
         Box::new(Expr::List(
-            xs.iter().map(|i| Expr::Literal(Value::Int(*i))).collect(),
+            xs.iter().map(|i| Expr::Literal(Literal::Int(*i))).collect(),
         ))
     };
     let add = |a, b| Expr::BinaryOp {
@@ -322,7 +325,7 @@ fn eval_list_concat() {
     // list + element (append)
     assert_eq!(
         eval_expr(
-            &add(l(&[1, 2]), Box::new(Expr::Literal(Value::Int(3)))),
+            &add(l(&[1, 2]), Box::new(Expr::Literal(Literal::Int(3)))),
             &empty_row()
         ),
         int_arr(&[1, 2, 3])
@@ -330,7 +333,7 @@ fn eval_list_concat() {
     // element + list (prepend)
     assert_eq!(
         eval_expr(
-            &add(Box::new(Expr::Literal(Value::Int(0))), l(&[1, 2])),
+            &add(Box::new(Expr::Literal(Literal::Int(0))), l(&[1, 2])),
             &empty_row()
         ),
         int_arr(&[0, 1, 2])
@@ -340,7 +343,7 @@ fn eval_list_concat() {
 #[test]
 fn eval_is_null() {
     let expr = Expr::IsNull {
-        expr: Box::new(Expr::Literal(Value::Null)),
+        expr: Box::new(Expr::Literal(Literal::Null)),
         negated: false,
     };
     let v = eval_expr(&expr, &empty_row());
@@ -349,69 +352,72 @@ fn eval_is_null() {
 
 #[test]
 fn eval_xor() {
-    let mk = |a: Value, b: Value| Expr::BinaryOp {
+    let mk = |a: Literal, b: Literal| Expr::BinaryOp {
         op: BinaryOperator::Xor,
         left: Box::new(Expr::Literal(a)),
         right: Box::new(Expr::Literal(b)),
     };
     // Truth table.
     assert_eq!(
-        eval_expr(&mk(Value::Bool(true), Value::Bool(false)), &empty_row()),
+        eval_expr(&mk(Literal::Bool(true), Literal::Bool(false)), &empty_row()),
         Value::Bool(true)
     );
     assert_eq!(
-        eval_expr(&mk(Value::Bool(true), Value::Bool(true)), &empty_row()),
+        eval_expr(&mk(Literal::Bool(true), Literal::Bool(true)), &empty_row()),
         Value::Bool(false)
     );
     assert_eq!(
-        eval_expr(&mk(Value::Bool(false), Value::Bool(false)), &empty_row()),
+        eval_expr(
+            &mk(Literal::Bool(false), Literal::Bool(false)),
+            &empty_row()
+        ),
         Value::Bool(false)
     );
     // null propagates (Cypher three-valued logic).
     assert_eq!(
-        eval_expr(&mk(Value::Bool(true), Value::Null), &empty_row()),
+        eval_expr(&mk(Literal::Bool(true), Literal::Null), &empty_row()),
         Value::Null
     );
 }
 
 #[test]
 fn eval_is_typed() {
-    let mk = |v: Value, t: &str, neg: bool| Expr::IsTyped {
+    let mk = |v: Literal, t: &str, neg: bool| Expr::IsTyped {
         expr: Box::new(Expr::Literal(v)),
         type_name: t.into(),
         negated: neg,
     };
     assert_eq!(
-        eval_expr(&mk(Value::Int(5), "INTEGER", false), &empty_row()),
+        eval_expr(&mk(Literal::Int(5), "INTEGER", false), &empty_row()),
         Value::Bool(true)
     );
     assert_eq!(
-        eval_expr(&mk(Value::Int(5), "STRING", false), &empty_row()),
+        eval_expr(&mk(Literal::Int(5), "STRING", false), &empty_row()),
         Value::Bool(false)
     );
     assert_eq!(
         eval_expr(
-            &mk(Value::String("x".into()), "STRING", false),
+            &mk(Literal::String("x".into()), "STRING", false),
             &empty_row()
         ),
         Value::Bool(true)
     );
     // IS NOT :: negates.
     assert_eq!(
-        eval_expr(&mk(Value::Int(5), "STRING", true), &empty_row()),
+        eval_expr(&mk(Literal::Int(5), "STRING", true), &empty_row()),
         Value::Bool(true)
     );
     assert_eq!(
-        eval_expr(&mk(Value::Null, "NULL", false), &empty_row()),
+        eval_expr(&mk(Literal::Null, "NULL", false), &empty_row()),
         Value::Bool(true)
     );
     assert_eq!(
-        eval_expr(&mk(Value::Float(1.0), "FLOAT", false), &empty_row()),
+        eval_expr(&mk(Literal::Float(1.0), "FLOAT", false), &empty_row()),
         Value::Bool(true)
     );
     // case-insensitive type name
     assert_eq!(
-        eval_expr(&mk(Value::Bool(true), "boolean", false), &empty_row()),
+        eval_expr(&mk(Literal::Bool(true), "boolean", false), &empty_row()),
         Value::Bool(true)
     );
 }
@@ -419,7 +425,7 @@ fn eval_is_typed() {
 #[test]
 fn eval_is_not_null() {
     let expr = Expr::IsNull {
-        expr: Box::new(Expr::Literal(Value::Int(1))),
+        expr: Box::new(Expr::Literal(Literal::Int(1))),
         negated: true,
     };
     let v = eval_expr(&expr, &empty_row());
@@ -429,11 +435,11 @@ fn eval_is_not_null() {
 #[test]
 fn eval_in_list() {
     let expr = Expr::In {
-        expr: Box::new(Expr::Literal(Value::Int(2))),
+        expr: Box::new(Expr::Literal(Literal::Int(2))),
         list: Box::new(Expr::List(vec![
-            Expr::Literal(Value::Int(1)),
-            Expr::Literal(Value::Int(2)),
-            Expr::Literal(Value::Int(3)),
+            Expr::Literal(Literal::Int(1)),
+            Expr::Literal(Literal::Int(2)),
+            Expr::Literal(Literal::Int(3)),
         ])),
     };
     let v = eval_expr(&expr, &empty_row());
@@ -453,13 +459,13 @@ fn eval_case_generic() {
                         property: "age".into(),
                     }),
                     op: BinaryOperator::Lt,
-                    right: Box::new(Expr::Literal(Value::Int(18))),
+                    right: Box::new(Expr::Literal(Literal::Int(18))),
                 },
-                Expr::Literal(Value::String("minor".into())),
+                Expr::Literal(Literal::String("minor".into())),
             ),
             (
-                Expr::Literal(Value::Bool(true)),
-                Expr::Literal(Value::String("adult".into())),
+                Expr::Literal(Literal::Bool(true)),
+                Expr::Literal(Literal::String("adult".into())),
             ),
         ],
         else_clause: None,
@@ -480,15 +486,15 @@ fn eval_case_simple_with_operand() {
         operand: Some(Box::new(age())),
         when_clauses: vec![
             (
-                Expr::Literal(Value::Int(30)),
-                Expr::Literal(Value::String("thirty".into())),
+                Expr::Literal(Literal::Int(30)),
+                Expr::Literal(Literal::String("thirty".into())),
             ),
             (
-                Expr::Literal(Value::Int(40)),
-                Expr::Literal(Value::String("forty".into())),
+                Expr::Literal(Literal::Int(40)),
+                Expr::Literal(Literal::String("forty".into())),
             ),
         ],
-        else_clause: Some(Box::new(Expr::Literal(Value::String("other".into())))),
+        else_clause: Some(Box::new(Expr::Literal(Literal::String("other".into())))),
     };
     assert_eq!(eval_expr(&expr, &row), Value::String("thirty".into()));
 }
@@ -504,16 +510,16 @@ fn eval_case_else_and_nested() {
     let inner = Expr::Case {
         operand: Some(Box::new(age())),
         when_clauses: vec![(
-            Expr::Literal(Value::Int(30)),
-            Expr::Literal(Value::String("nested-thirty".into())),
+            Expr::Literal(Literal::Int(30)),
+            Expr::Literal(Literal::String("nested-thirty".into())),
         )],
         else_clause: None,
     };
     let outer = Expr::Case {
         operand: Some(Box::new(age())),
         when_clauses: vec![(
-            Expr::Literal(Value::Int(99)),
-            Expr::Literal(Value::String("never".into())),
+            Expr::Literal(Literal::Int(99)),
+            Expr::Literal(Literal::String("never".into())),
         )],
         else_clause: Some(Box::new(inner)),
     };
@@ -526,8 +532,8 @@ fn eval_case_else_and_nested() {
 #[test]
 fn eval_list_literal() {
     let expr = Expr::List(vec![
-        Expr::Literal(Value::Int(1)),
-        Expr::Literal(Value::Int(2)),
+        Expr::Literal(Literal::Int(1)),
+        Expr::Literal(Literal::Int(2)),
     ]);
     let v = eval_expr(&expr, &empty_row());
     assert_eq!(v, Value::Array(vec![Value::Int(1), Value::Int(2)]));
@@ -538,8 +544,8 @@ fn eval_coalesce() {
     let expr = Expr::FunctionCall {
         name: "coalesce".into(),
         args: vec![
-            Expr::Literal(Value::Null),
-            Expr::Literal(Value::String("fallback".into())),
+            Expr::Literal(Literal::Null),
+            Expr::Literal(Literal::String("fallback".into())),
         ],
         distinct: false,
     };
@@ -551,7 +557,7 @@ fn eval_coalesce() {
 fn eval_size_string() {
     let expr = Expr::FunctionCall {
         name: "size".into(),
-        args: vec![Expr::Literal(Value::String("hello".into()))],
+        args: vec![Expr::Literal(Literal::String("hello".into()))],
         distinct: false,
     };
     let v = eval_expr(&expr, &empty_row());
@@ -579,16 +585,7 @@ fn eval_path_functions() {
             },
         ],
     });
-    let call = |name: &str| {
-        eval_expr(
-            &Expr::FunctionCall {
-                name: name.into(),
-                args: vec![Expr::Literal(path.clone())],
-                distinct: false,
-            },
-            &empty_row(),
-        )
-    };
+    let call = |name: &str| call_fn(name, vec![path.clone()]);
 
     assert_eq!(call("length"), Value::Int(2), "length = relationship count");
     assert_eq!(
@@ -615,9 +612,9 @@ fn eval_path_functions() {
 #[test]
 fn eval_string_concat() {
     let expr = Expr::BinaryOp {
-        left: Box::new(Expr::Literal(Value::String("hello ".into()))),
+        left: Box::new(Expr::Literal(Literal::String("hello ".into()))),
         op: BinaryOperator::Add,
-        right: Box::new(Expr::Literal(Value::String("world".into()))),
+        right: Box::new(Expr::Literal(Literal::String("world".into()))),
     };
     let v = eval_expr(&expr, &empty_row());
     assert_eq!(v, Value::String("hello world".into()));
@@ -630,9 +627,9 @@ fn eval_div_by_zero() {
     // here made a query with no answer indistinguishable from one whose answer
     // is genuinely absent.
     let expr = Expr::BinaryOp {
-        left: Box::new(Expr::Literal(Value::Int(10))),
+        left: Box::new(Expr::Literal(Literal::Int(10))),
         op: BinaryOperator::Div,
-        right: Box::new(Expr::Literal(Value::Int(0))),
+        right: Box::new(Expr::Literal(Literal::Int(0))),
     };
     assert_eq!(
         try_eval_expr(&expr, &empty_row()),
@@ -643,9 +640,9 @@ fn eval_div_by_zero() {
 #[test]
 fn eval_mixed_int_float() {
     let expr = Expr::BinaryOp {
-        left: Box::new(Expr::Literal(Value::Int(10))),
+        left: Box::new(Expr::Literal(Literal::Int(10))),
         op: BinaryOperator::Mul,
-        right: Box::new(Expr::Literal(Value::Float(1.5))),
+        right: Box::new(Expr::Literal(Literal::Float(1.5))),
     };
     let v = eval_expr(&expr, &empty_row());
     assert_eq!(v, Value::Float(15.0));
@@ -668,12 +665,7 @@ fn eval_maxsim_score_matches_kernel() {
     // Per-q max similarities: 1.0 + 1.0 = 2.0
     let q = Value::MultiVector(vec![vec![1.0, 0.0], vec![0.0, 1.0]]);
     let d = Value::MultiVector(vec![vec![1.0, 0.0], vec![0.0, 1.0], vec![0.5, 0.5]]);
-    let expr = Expr::FunctionCall {
-        name: "maxsim_score".into(),
-        args: vec![Expr::Literal(d), Expr::Literal(q)],
-        distinct: false,
-    };
-    let v = eval_expr(&expr, &empty_row());
+    let v = call_fn("maxsim_score", vec![d, q]);
     if let Value::Float(s) = v {
         assert!((s - 2.0).abs() < 1e-5, "got {s}");
     } else {
@@ -694,12 +686,7 @@ fn eval_maxsim_score_accepts_array_of_arrays() {
         Value::Array(vec![Value::Float(1.0), Value::Float(0.0)]),
         Value::Array(vec![Value::Float(0.0), Value::Float(1.0)]),
     ]);
-    let expr = Expr::FunctionCall {
-        name: "maxsim_score".into(),
-        args: vec![Expr::Literal(d), Expr::Literal(q)],
-        distinct: false,
-    };
-    let v = eval_expr(&expr, &empty_row());
+    let v = call_fn("maxsim_score", vec![d, q]);
     assert!(matches!(v, Value::Float(_)));
 }
 
@@ -711,15 +698,10 @@ fn eval_maxsim_score_rejects_mismatched_dim() {
         Value::Float(0.0),
         Value::Float(0.0),
     ])]);
-    let expr = Expr::FunctionCall {
-        name: "maxsim_score".into(),
-        args: vec![Expr::Literal(d), Expr::Literal(q)],
-        distinct: false,
-    };
     // Both sides coerce, but rows of different widths have no MaxSim: a
     // domain error, never a score of 0 that would rank as an answer.
     assert_eq!(
-        try_eval_expr(&expr, &empty_row()),
+        try_call_fn("maxsim_score", vec![d, q]),
         Err(EvalError::VectorDomain(
             VectorDomainError::DimensionMismatch { left: 3, right: 2 }
         ))
@@ -730,7 +712,7 @@ fn eval_maxsim_score_rejects_mismatched_dim() {
 fn eval_maxsim_score_null_on_missing_arg() {
     let expr = Expr::FunctionCall {
         name: "maxsim_score".into(),
-        args: vec![Expr::Literal(Value::Int(42))],
+        args: vec![Expr::Literal(Literal::Int(42))],
         distinct: false,
     };
     let v = eval_expr(&expr, &empty_row());
@@ -742,8 +724,8 @@ fn eval_vector_distance() {
     let expr = Expr::FunctionCall {
         name: "vector_distance".into(),
         args: vec![
-            Expr::Literal(Value::Vector(vec![1.0, 0.0, 0.0])),
-            Expr::Literal(Value::Vector(vec![0.0, 1.0, 0.0])),
+            Expr::Literal(Literal::Vector(vec![1.0, 0.0, 0.0])),
+            Expr::Literal(Literal::Vector(vec![0.0, 1.0, 0.0])),
         ],
         distinct: false,
     };
@@ -761,8 +743,8 @@ fn eval_vector_similarity() {
     let expr = Expr::FunctionCall {
         name: "vector_similarity".into(),
         args: vec![
-            Expr::Literal(Value::Vector(vec![1.0, 0.0])),
-            Expr::Literal(Value::Vector(vec![1.0, 0.0])),
+            Expr::Literal(Literal::Vector(vec![1.0, 0.0])),
+            Expr::Literal(Literal::Vector(vec![1.0, 0.0])),
         ],
         distinct: false,
     };
@@ -779,8 +761,8 @@ fn eval_vector_similarity_orthogonal() {
     let expr = Expr::FunctionCall {
         name: "vector_similarity".into(),
         args: vec![
-            Expr::Literal(Value::Vector(vec![1.0, 0.0])),
-            Expr::Literal(Value::Vector(vec![0.0, 1.0])),
+            Expr::Literal(Literal::Vector(vec![1.0, 0.0])),
+            Expr::Literal(Literal::Vector(vec![0.0, 1.0])),
         ],
         distinct: false,
     };
@@ -797,8 +779,8 @@ fn eval_vector_dot() {
     let expr = Expr::FunctionCall {
         name: "vector_dot".into(),
         args: vec![
-            Expr::Literal(Value::Vector(vec![1.0, 2.0, 3.0])),
-            Expr::Literal(Value::Vector(vec![4.0, 5.0, 6.0])),
+            Expr::Literal(Literal::Vector(vec![1.0, 2.0, 3.0])),
+            Expr::Literal(Literal::Vector(vec![4.0, 5.0, 6.0])),
         ],
         distinct: false,
     };
@@ -815,8 +797,8 @@ fn eval_vector_manhattan() {
     let expr = Expr::FunctionCall {
         name: "vector_manhattan".into(),
         args: vec![
-            Expr::Literal(Value::Vector(vec![1.0, 2.0, 3.0])),
-            Expr::Literal(Value::Vector(vec![4.0, 6.0, 8.0])),
+            Expr::Literal(Literal::Vector(vec![1.0, 2.0, 3.0])),
+            Expr::Literal(Literal::Vector(vec![4.0, 6.0, 8.0])),
         ],
         distinct: false,
     };
@@ -833,8 +815,8 @@ fn eval_vector_distance_dim_mismatch() {
     let expr = Expr::FunctionCall {
         name: "vector_distance".into(),
         args: vec![
-            Expr::Literal(Value::Vector(vec![1.0, 0.0])),
-            Expr::Literal(Value::Vector(vec![1.0, 0.0, 0.0])),
+            Expr::Literal(Literal::Vector(vec![1.0, 0.0])),
+            Expr::Literal(Literal::Vector(vec![1.0, 0.0, 0.0])),
         ],
         distinct: false,
     };
@@ -855,16 +837,7 @@ fn eval_vector_distance_dim_mismatch() {
 #[test]
 fn eval_vector_functions_are_exact_and_refuse_their_domain_errors() {
     use coordinode_vector::metrics::exact;
-    let call = |name: &str, a: Value, b: Value| {
-        try_eval_expr(
-            &Expr::FunctionCall {
-                name: name.into(),
-                args: vec![Expr::Literal(a), Expr::Literal(b)],
-                distinct: false,
-            },
-            &empty_row(),
-        )
-    };
+    let call = |name: &str, a: Value, b: Value| try_call_fn(name, vec![a, b]);
     let (a, b) = (vec![1e20f32, 1e20], vec![1e20f32, 1e20]);
     let v = |x: &[f32]| Value::Vector(x.to_vec());
     assert_eq!(
@@ -915,8 +888,8 @@ fn eval_vector_distance_non_vector() {
     let expr = Expr::FunctionCall {
         name: "vector_distance".into(),
         args: vec![
-            Expr::Literal(Value::String("not a vector".into())),
-            Expr::Literal(Value::Vector(vec![1.0])),
+            Expr::Literal(Literal::String("not a vector".into())),
+            Expr::Literal(Literal::Vector(vec![1.0])),
         ],
         distinct: false,
     };
@@ -938,12 +911,12 @@ fn vector_in_where_clause() {
                     expr: Box::new(Expr::Variable("n".into())),
                     property: "embedding".into(),
                 },
-                Expr::Literal(Value::Vector(vec![1.0, 0.0, 0.0])),
+                Expr::Literal(Literal::Vector(vec![1.0, 0.0, 0.0])),
             ],
             distinct: false,
         }),
         op: BinaryOperator::Lt,
-        right: Box::new(Expr::Literal(Value::Float(0.5))),
+        right: Box::new(Expr::Literal(Literal::Float(0.5))),
     };
 
     let v = eval_expr(&expr, &row);
@@ -959,10 +932,13 @@ fn point_constructor() {
     let expr = Expr::FunctionCall {
         name: "point".to_string(),
         args: vec![Expr::MapLiteral(vec![
-            ("latitude".to_string(), Expr::Literal(Value::Float(40.7128))),
+            (
+                "latitude".to_string(),
+                Expr::Literal(Literal::Float(40.7128)),
+            ),
             (
                 "longitude".to_string(),
-                Expr::Literal(Value::Float(-74.006)),
+                Expr::Literal(Literal::Float(-74.006)),
             ),
         ])],
         distinct: false,
@@ -989,10 +965,13 @@ fn point_distance_haversine() {
             Expr::FunctionCall {
                 name: "point".to_string(),
                 args: vec![Expr::MapLiteral(vec![
-                    ("latitude".to_string(), Expr::Literal(Value::Float(40.7128))),
+                    (
+                        "latitude".to_string(),
+                        Expr::Literal(Literal::Float(40.7128)),
+                    ),
                     (
                         "longitude".to_string(),
-                        Expr::Literal(Value::Float(-74.006)),
+                        Expr::Literal(Literal::Float(-74.006)),
                     ),
                 ])],
                 distinct: false,
@@ -1000,10 +979,13 @@ fn point_distance_haversine() {
             Expr::FunctionCall {
                 name: "point".to_string(),
                 args: vec![Expr::MapLiteral(vec![
-                    ("latitude".to_string(), Expr::Literal(Value::Float(51.5074))),
+                    (
+                        "latitude".to_string(),
+                        Expr::Literal(Literal::Float(51.5074)),
+                    ),
                     (
                         "longitude".to_string(),
-                        Expr::Literal(Value::Float(-0.1278)),
+                        Expr::Literal(Literal::Float(-0.1278)),
                     ),
                 ])],
                 distinct: false,
@@ -1032,8 +1014,8 @@ fn point_distance_same_point() {
     let point_expr = Expr::FunctionCall {
         name: "point".to_string(),
         args: vec![Expr::MapLiteral(vec![
-            ("latitude".to_string(), Expr::Literal(Value::Float(0.0))),
-            ("longitude".to_string(), Expr::Literal(Value::Float(0.0))),
+            ("latitude".to_string(), Expr::Literal(Literal::Float(0.0))),
+            ("longitude".to_string(), Expr::Literal(Literal::Float(0.0))),
         ])],
         distinct: false,
     };
@@ -1125,14 +1107,26 @@ fn eval_map_projection_missing_prop_is_null() {
 
 // ---- string functions ----
 
-/// Invoke a scalar function by name with literal arguments against an empty row.
+/// Bind engine values after lowering, including paths and multivectors.
 fn call_fn(name: &str, args: Vec<Value>) -> Value {
+    try_call_fn(name, args).expect("function must evaluate")
+}
+fn try_call_fn(name: &str, args: Vec<Value>) -> Result<Value, super::EvalError> {
     let expr = Expr::FunctionCall {
         name: name.into(),
-        args: args.into_iter().map(Expr::Literal).collect(),
+        args: (0..args.len())
+            .map(|i| Expr::Parameter(format!("p{i}")))
+            .collect(),
         distinct: false,
     };
-    eval_expr(&expr, &empty_row())
+    let mut lowered = crate::planner::lower_expr(&expr).expect("lower function");
+    let params = args
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (format!("p{i}"), v))
+        .collect();
+    lowered.substitute_params(&params);
+    crate::executor::eval_neutral::eval_neutral(&lowered, &empty_row())
 }
 
 fn s(v: &str) -> Value {
@@ -1299,7 +1293,7 @@ fn unknown_function_is_reported_by_name() {
     // produced an empty column rather than telling anyone it was misspelled.
     let expr = Expr::FunctionCall {
         name: "no_such_fn".into(),
-        args: vec![Expr::Literal(s("x"))],
+        args: vec![Expr::Literal(Literal::String("x".into()))],
         distinct: false,
     };
     assert_eq!(
@@ -1321,15 +1315,7 @@ fn every_implemented_function_is_still_reachable() {
         ("head", vec![Value::Array(vec![Value::Int(1)])]),
         ("coalesce", vec![Value::Null, Value::Int(1)]),
     ] {
-        let expr = Expr::FunctionCall {
-            name: name.into(),
-            args: args.into_iter().map(Expr::Literal).collect(),
-            distinct: false,
-        };
-        assert!(
-            try_eval_expr(&expr, &empty_row()).is_ok(),
-            "{name} must still resolve"
-        );
+        assert!(try_call_fn(name, args).is_ok(), "{name} must still resolve");
     }
 }
 
@@ -1692,13 +1678,13 @@ fn reduce_folds_list() {
     // reduce(acc = 0, x IN [1,2,3,4] | acc + x) == 10
     let expr = Expr::Reduce {
         acc: "acc".into(),
-        init: Box::new(Expr::Literal(Value::Int(0))),
+        init: Box::new(Expr::Literal(Literal::Int(0))),
         var: "x".into(),
         list: Box::new(Expr::List(vec![
-            Expr::Literal(Value::Int(1)),
-            Expr::Literal(Value::Int(2)),
-            Expr::Literal(Value::Int(3)),
-            Expr::Literal(Value::Int(4)),
+            Expr::Literal(Literal::Int(1)),
+            Expr::Literal(Literal::Int(2)),
+            Expr::Literal(Literal::Int(3)),
+            Expr::Literal(Literal::Int(4)),
         ])),
         expr: Box::new(Expr::BinaryOp {
             left: Box::new(Expr::Variable("acc".into())),
@@ -1714,7 +1700,7 @@ fn reduce_empty_list_returns_init() {
     // Empty list → accumulator stays at its initial value.
     let expr = Expr::Reduce {
         acc: "acc".into(),
-        init: Box::new(Expr::Literal(Value::Int(42))),
+        init: Box::new(Expr::Literal(Literal::Int(42))),
         var: "x".into(),
         list: Box::new(Expr::List(vec![])),
         expr: Box::new(Expr::Variable("x".into())),
@@ -1726,9 +1712,9 @@ fn reduce_empty_list_returns_init() {
 fn reduce_null_list_is_null() {
     let expr = Expr::Reduce {
         acc: "acc".into(),
-        init: Box::new(Expr::Literal(Value::Int(0))),
+        init: Box::new(Expr::Literal(Literal::Int(0))),
         var: "x".into(),
-        list: Box::new(Expr::Literal(Value::Null)),
+        list: Box::new(Expr::Literal(Literal::Null)),
         expr: Box::new(Expr::Variable("acc".into())),
     };
     assert_eq!(eval_expr(&expr, &empty_row()), Value::Null);
@@ -1738,17 +1724,17 @@ fn reduce_null_list_is_null() {
 fn list_comprehension_forms() {
     let src = || {
         Box::new(Expr::List(vec![
-            Expr::Literal(Value::Int(1)),
-            Expr::Literal(Value::Int(2)),
-            Expr::Literal(Value::Int(3)),
-            Expr::Literal(Value::Int(4)),
+            Expr::Literal(Literal::Int(1)),
+            Expr::Literal(Literal::Int(2)),
+            Expr::Literal(Literal::Int(3)),
+            Expr::Literal(Literal::Int(4)),
         ]))
     };
     let gt2 = || {
         Box::new(Expr::BinaryOp {
             left: Box::new(Expr::Variable("x".into())),
             op: BinaryOperator::Gt,
-            right: Box::new(Expr::Literal(Value::Int(2))),
+            right: Box::new(Expr::Literal(Literal::Int(2))),
         })
     };
     let square = || {
@@ -1833,14 +1819,14 @@ fn list_predicate_quantifiers() {
         kind,
         var: "x".into(),
         list: Box::new(Expr::List(vec![
-            Expr::Literal(Value::Int(2)),
-            Expr::Literal(Value::Int(4)),
-            Expr::Literal(Value::Int(6)),
+            Expr::Literal(Literal::Int(2)),
+            Expr::Literal(Literal::Int(4)),
+            Expr::Literal(Literal::Int(6)),
         ])),
         pred: Box::new(Expr::BinaryOp {
             left: Box::new(Expr::Variable("x".into())),
             op: BinaryOperator::Gt,
-            right: Box::new(Expr::Literal(Value::Int(3))),
+            right: Box::new(Expr::Literal(Literal::Int(3))),
         }),
     };
     assert_eq!(
@@ -1869,13 +1855,13 @@ fn list_predicate_single_and_empty_list() {
         kind: ListPredicateKind::Single,
         var: "x".into(),
         list: Box::new(Expr::List(vec![
-            Expr::Literal(Value::Int(1)),
-            Expr::Literal(Value::Int(5)),
+            Expr::Literal(Literal::Int(1)),
+            Expr::Literal(Literal::Int(5)),
         ])),
         pred: Box::new(Expr::BinaryOp {
             left: Box::new(Expr::Variable("x".into())),
             op: BinaryOperator::Gt,
-            right: Box::new(Expr::Literal(Value::Int(3))),
+            right: Box::new(Expr::Literal(Literal::Int(3))),
         }),
     };
     assert_eq!(eval_expr(&single, &empty_row()), Value::Bool(true));
@@ -1885,7 +1871,7 @@ fn list_predicate_single_and_empty_list() {
         kind,
         var: "x".into(),
         list: Box::new(Expr::List(vec![])),
-        pred: Box::new(Expr::Literal(Value::Bool(true))),
+        pred: Box::new(Expr::Literal(Literal::Bool(true))),
     };
     assert_eq!(
         eval_expr(&mk(ListPredicateKind::All), &empty_row()),
@@ -2002,9 +1988,9 @@ fn arithmetic_failure_reaches_a_whole_query_expression() {
     // evaluator rather than being absorbed into a NULL somewhere on the way.
     let row = Row::new();
     let divide_by_zero = Expr::BinaryOp {
-        left: Box::new(Expr::Literal(Value::Int(1))),
+        left: Box::new(Expr::Literal(Literal::Int(1))),
         op: crate::cypher::ast::BinaryOperator::Div,
-        right: Box::new(Expr::Literal(Value::Int(0))),
+        right: Box::new(Expr::Literal(Literal::Int(0))),
     };
     assert_eq!(
         try_eval_expr(&divide_by_zero, &row),

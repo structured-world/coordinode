@@ -5,6 +5,7 @@
 //! EXPLAIN output is also generated from the logical plan.
 
 pub mod builder;
+pub(crate) mod cypher_types;
 pub mod expr_lower;
 pub mod logical;
 pub mod push_down;

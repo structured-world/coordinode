@@ -1441,6 +1441,45 @@ Case-sensitive. For case-insensitive search, use `text_match` with a text index.
 
 ---
 
+## Names and Keywords
+
+No word is reserved. Where the grammar expects a name, any word is one: a label,
+a relationship type, a property after a dot, a map key, a parameter after `$`, a
+column after `YIELD`, an alias after `AS`, the name of an index, a constraint, a
+table or a trigger. A keyword is recognised as a whole word in any letter case;
+a name keeps the case it is written in, so `n.end` and `n.End` are two
+properties.
+
+```cypher
+CREATE NODE TYPE Return WITH (order: INT)
+CREATE INDEX match ON :Return(order)
+MATCH (n:Return) WHERE n.order = $where RETURN n.order AS label
+CALL db.indexBuilds() YIELD label RETURN label
+```
+
+A name with any other character goes in backticks: `` `Unit Price` ``,
+``n.`in-stock` ``. The backticks are not part of the name: `order` and
+`` `order` `` are one property, and a definition written one way is used either
+way. A dot inside them belongs to the name: ``n.`a.b` `` is one property, `n.a.b`
+is the key `b` of the map `a`. A name cannot contain a backtick.
+
+Where a word could be either, it is the keyword; write the name in backticks:
+
+| Written | Read as | The name |
+|---------|---------|----------|
+| `true`, `false`, `null` as a value | the literal | `` `true` `` |
+| `CASE WHEN n.when THEN n.end END` | the branches of CASE | ``CASE `when` WHEN 1 THEN 2 END`` |
+| `NOT x`, `NOT (x)` | the negation of `x` | `` `not` `` |
+| `RETURN DISTINCT x`, `count(DISTINCT x)` | the distinct values of `x` | `` `distinct` `` |
+| `RETURN distinct AS x` | DISTINCT, then a syntax error | ``RETURN `distinct` AS x`` |
+| `RETURN n AS OF TIMESTAMP t` | the time-travel clause | ``RETURN n AS `of` `` |
+
+```cypher
+WITH 7 AS `true` RETURN `true`, true   -- 7, true
+```
+
+---
+
 ## Graph Patterns
 
 ### Node Pattern
@@ -1519,7 +1558,8 @@ RETURN n
 
 A hint key the server does not know is ignored, so a query stays portable; a
 known key with a value it cannot take is refused with a parse error rather than
-silently dropped.
+silently dropped. The same characters inside a string, a name in backticks or
+another comment are not a hint.
 
 `vector_build_wait` bounds how long the query waits for a vector index still
 being built, or following a change of what a type implies, under the `block`

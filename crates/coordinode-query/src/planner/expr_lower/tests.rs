@@ -3,9 +3,10 @@ use crate::cypher::ast::Expr as CExpr;
 use crate::cypher::parse;
 use crate::plan::expr::{BinOp, Expr as PExpr, MapProjItem, Quantifier, StrOp, UnOp};
 use coordinode_core::graph::types::Value;
+use coordinode_cypher::syntax::Value as Literal;
 
 fn lit(i: i64) -> CExpr {
-    CExpr::Literal(Value::Int(i))
+    CExpr::Literal(Literal::Int(i))
 }
 
 fn lower(e: &CExpr) -> PExpr {
@@ -86,7 +87,7 @@ fn lowers_unary_and_string_and_quantifier_operators() {
     match lower(&CExpr::StringMatch {
         expr: Box::new(CExpr::Variable("s".into())),
         op: StringOp::Contains,
-        pattern: Box::new(CExpr::Literal(Value::String("x".into()))),
+        pattern: Box::new(CExpr::Literal(Literal::String("x".into()))),
     }) {
         PExpr::StringMatch {
             op: StrOp::Contains,
@@ -145,7 +146,7 @@ fn lowers_collections_and_map_projection() {
 fn lowers_case_and_comprehension_and_reduce() {
     let case = CExpr::Case {
         operand: None,
-        when_clauses: vec![(CExpr::Literal(Value::Bool(true)), lit(1))],
+        when_clauses: vec![(CExpr::Literal(Literal::Bool(true)), lit(1))],
         else_clause: Some(Box::new(lit(0))),
     };
     match lower(&case) {
@@ -258,7 +259,7 @@ fn lowers_remaining_scalar_variants() {
         match lower(&CExpr::StringMatch {
             expr: Box::new(CExpr::Variable("s".into())),
             op: cop,
-            pattern: Box::new(CExpr::Literal(Value::String("x".into()))),
+            pattern: Box::new(CExpr::Literal(Literal::String("x".into()))),
         }) {
             PExpr::StringMatch { op, .. } => assert_eq!(op, pop),
             other => panic!("expected StringMatch, got {other:?}"),
@@ -364,6 +365,10 @@ fn substitute_params_commutes_with_lowering() {
     let mut params = HashMap::new();
     params.insert("p".to_string(), Value::Int(99));
     params.insert("q".to_string(), Value::String("x".into()));
+    let literals = HashMap::from([
+        ("p".to_string(), Literal::Int(99)),
+        ("q".to_string(), Literal::String("x".into())),
+    ]);
 
     let cases = vec![
         CExpr::Parameter("p".into()),
@@ -395,7 +400,7 @@ fn substitute_params_commutes_with_lowering() {
     for c in cases {
         // Bind first, then lower.
         let mut bound = c.clone();
-        bound.substitute_params(&params);
+        bound.substitute_params(&literals);
         let lower_after_bind = lower(&bound);
 
         // Lower first, then bind.

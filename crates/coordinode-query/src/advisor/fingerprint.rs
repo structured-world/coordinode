@@ -304,7 +304,7 @@ fn write_clause(buf: &mut String, clause: &Clause) {
             buf.push_str("ALTER LABEL ");
             buf.push_str(&c.label);
             buf.push_str(" SET history.layout = '");
-            buf.push_str(c.layout.name());
+            buf.push_str(crate::planner::cypher_types::history(c.layout).name());
             buf.push('\'');
         }
         Clause::AlterNodeTypeImplies(c) => {
@@ -343,7 +343,7 @@ fn write_clause(buf: &mut String, clause: &Clause) {
             buf.push('(');
             buf.push_str(&c.properties.join(","));
             buf.push_str(") ");
-            buf.push_str(&c.kind.to_string());
+            buf.push_str(&crate::planner::cypher_types::constraint(c.kind).to_string());
         }
         Clause::DropConstraint(c) => write_named(buf, "DROP CONSTRAINT ", &c.name),
         Clause::AlterIndex(c) => {
@@ -422,8 +422,8 @@ fn write_clause(buf: &mut String, clause: &Clause) {
 }
 
 /// The statement an ACL change is written as, without its operands.
-fn access_kind(change: &coordinode_core::txn::proposal::AccessChange) -> &'static str {
-    use coordinode_core::txn::proposal::AccessChange as C;
+fn access_kind(change: &coordinode_cypher::syntax::AccessChange) -> &'static str {
+    use coordinode_cypher::syntax::AccessChange as C;
     match change {
         C::Grant { .. } | C::DeploymentRights { .. } | C::GrantRole { .. } => "GRANT",
         C::Revoke { .. } | C::RevokeGrant { .. } | C::RevokeRole { .. } => "REVOKE",
