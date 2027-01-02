@@ -141,7 +141,7 @@ fn over_writes(db: &Database) -> ReadConcern {
 /// Run `query` over every write acknowledged before it. A statement without a
 /// bound may stand on a view below a commit still in flight, an index build's
 /// among them, and leave out writes acknowledged after that one began.
-fn after_writes(
+pub(super) fn after_writes(
     db: &Database,
     query: &str,
 ) -> Result<Vec<std::collections::BTreeMap<String, Value>>, DatabaseError> {

@@ -8,6 +8,8 @@
 use coordinode_core::graph::types::Value;
 use coordinode_embed::Database;
 
+use super::vector_index_ddl::{after_writes, await_folded};
+
 /// Logic-test fixture — uses in-memory MemFs backing. The 9 CRUD
 /// tests that DON'T verify persistence semantics use this helper.
 /// Tests that exercise open + close + reopen (persistence
@@ -1478,11 +1480,17 @@ fn merge_nodes_releases_unique_index_entry_of_dropped_source() {
     db.execute_cypher("CREATE (b:User {email: 'b@x.com'})")
         .unwrap();
 
-    db.execute_cypher(
+    let merged = after_writes(
+        &db,
         "MATCH (a:User {email: 'a@x.com'}), (b:User {email: 'b@x.com'}) \
-         MERGE NODES (a, b) INTO a",
+         MERGE NODES (a, b) INTO a RETURN a.email AS email",
     )
     .unwrap();
+    assert_eq!(merged.len(), 1, "the pair is merged: {merged:?}");
+    assert_eq!(
+        merged[0].get("email"),
+        Some(&Value::String("a@x.com".into()))
+    );
 
     // After merge, no node holds email='b@x.com'. The unique index must allow
     // a brand-new node to claim that email; if the index leaked, this CREATE
@@ -1506,11 +1514,17 @@ fn merge_nodes_keep_last_updates_btree_index() {
     db.execute_cypher("CREATE (b:User {handle: 'b_handle'})")
         .unwrap();
 
-    db.execute_cypher(
+    let merged = after_writes(
+        &db,
         "MATCH (a:User {handle: 'a_handle'}), (b:User {handle: 'b_handle'}) \
-         MERGE NODES (a, b) INTO a ON CONFLICT KEEP LAST",
+         MERGE NODES (a, b) INTO a ON CONFLICT KEEP LAST RETURN a.handle AS handle",
     )
     .unwrap();
+    assert_eq!(merged.len(), 1, "the pair is merged: {merged:?}");
+    assert_eq!(
+        merged[0].get("handle"),
+        Some(&Value::String("b_handle".into()))
+    );
 
     // After merge, a now has handle='b_handle'. The OLD value 'a_handle' must
     // be freed in the index so a new node can claim it.
@@ -2023,8 +2037,11 @@ fn merge_nodes_target_binding_survives_with_clause() {
     );
 }
 
-/// Vector property changed by merge must propagate to the HNSW vector
-/// index — otherwise nearest-neighbour searches return stale results.
+/// A vector changed by a merge reaches the vector index: the stored node, a
+/// condition over the scanned nodes, the graph itself and a search through it
+/// all have the survivor at the vector it took over. Every statement reads
+/// past the writes before it, for a background build may have a commit in
+/// flight that an ordinary read stands below.
 #[test]
 fn merge_nodes_updates_vector_index_on_target() {
     let mut db = open_db();
@@ -2035,7 +2052,6 @@ fn merge_nodes_updates_vector_index_on_target() {
     )
     .expect("create vector index");
 
-    // Two items with embeddings; merge with KEEP_LAST so b's vector becomes a's.
     db.execute_cypher("CREATE (a:Item {id: 1, embedding: [1.0, 0.0, 0.0]})")
         .unwrap();
     db.execute_cypher("CREATE (b:Item {id: 2, embedding: [0.0, 1.0, 0.0]})")
@@ -2043,27 +2059,56 @@ fn merge_nodes_updates_vector_index_on_target() {
 
     // Use ON CONFLICT SET on `embedding` only — KEEP LAST would overwrite a.id
     // too, defeating the "merged vector lands on the same id" assertion below.
-    db.execute_cypher(
+    let merged = after_writes(
+        &db,
         "MATCH (a:Item {id: 1}), (b:Item {id: 2}) \
-         MERGE NODES (a, b) INTO a ON CONFLICT SET a.embedding = b.embedding",
+         MERGE NODES (a, b) INTO a ON CONFLICT SET a.embedding = b.embedding \
+         RETURN a.id AS id, a.embedding AS e",
     )
     .unwrap();
+    let taken_over = Value::Array([0.0, 1.0, 0.0].map(Value::Float).to_vec());
+    assert_eq!(merged.len(), 1, "the pair is merged: {merged:?}");
+    assert_eq!(merged[0].get("id"), Some(&Value::Int(1)));
+    assert_eq!(merged[0].get("e"), Some(&taken_over));
 
-    // After merge, a's embedding should be [0, 1, 0]. A nearest-neighbour
-    // query against [0, 1, 0] must return `a` first. If the vector index
-    // weren't updated, it'd still match a with the stale [1, 0, 0] vector
-    // and the nearest result might be no row (a's old vector got dropped
-    // on source delete) or wrong-ordered.
-    use coordinode_core::graph::types::Value;
-    let rows = db
-        .execute_cypher(
-            "MATCH (n:Item) \
-             WHERE vector_distance(n.embedding, [0.0, 1.0, 0.0]) < 0.1 \
-             RETURN n.id AS id",
-        )
-        .unwrap();
-    assert_eq!(rows.len(), 1, "vector index must locate the merged target");
-    assert_eq!(rows[0].get("id"), Some(&Value::Int(1)));
+    let stored = after_writes(
+        &db,
+        "MATCH (n:Item) RETURN id(n) AS node, n.id AS id, n.embedding AS e",
+    )
+    .unwrap();
+    assert_eq!(stored.len(), 1, "the source is gone: {stored:?}");
+    assert_eq!(stored[0].get("id"), Some(&Value::Int(1)));
+    assert_eq!(stored[0].get("e"), Some(&taken_over));
+
+    // A condition on the distance is evaluated over the scanned nodes.
+    let near = after_writes(
+        &db,
+        "MATCH (n:Item) \
+         WHERE vector_distance(n.embedding, [0.0, 1.0, 0.0]) < 0.1 \
+         RETURN n.id AS id",
+    )
+    .unwrap();
+    assert_eq!(near.len(), 1, "{near:?}");
+    assert_eq!(near[0].get("id"), Some(&Value::Int(1)));
+
+    // The graph is asked itself: a search ranks its hits by the stored
+    // vectors, so one over a graph left behind looks the same here.
+    await_folded(&db);
+    let node = stored[0].get("node").and_then(Value::as_int).unwrap() as u64;
+    let graph = db.vector_index_registry().get("Item", "embedding").unwrap();
+    let hits = graph.read().unwrap().search(&[0.0, 1.0, 0.0], 2).unwrap();
+    assert_eq!(hits.len(), 1, "the source left the graph: {hits:?}");
+    assert_eq!(hits[0].id, node);
+    assert!(hits[0].score.abs() < 1e-5, "at its new vector: {hits:?}");
+
+    let nearest = "MATCH (n:Item) \
+         WITH n, vector_similarity(n.embedding, [0.0, 1.0, 0.0]) AS s \
+         ORDER BY s DESC LIMIT 2 RETURN n.id AS id";
+    let plan = db.explain_cypher(nearest).unwrap();
+    assert!(plan.contains("HnswScan("), "not the index path:\n{plan}");
+    let found = after_writes(&db, nearest).unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].get("id"), Some(&Value::Int(1)));
 }
 
 /// Two MERGE NODES clauses in the same query: target binding from the first
@@ -2357,16 +2402,26 @@ fn merge_nodes_updates_text_index_on_target() {
         .unwrap();
 
     // Replace a.body with b.body via SET strategy (so a.id stays 1).
-    db.execute_cypher(
+    let merged = after_writes(
+        &db,
         "MATCH (a:Article {id: 1}), (b:Article {id: 2}) \
-         MERGE NODES (a, b) INTO a ON CONFLICT SET a.body = b.body",
+         MERGE NODES (a, b) INTO a ON CONFLICT SET a.body = b.body \
+         RETURN a.id AS id, a.body AS body",
     )
     .unwrap();
+    assert_eq!(merged.len(), 1, "the pair is merged: {merged:?}");
+    assert_eq!(merged[0].get("id"), Some(&Value::Int(1)));
+    assert_eq!(
+        merged[0].get("body"),
+        Some(&Value::String("Final published text".into()))
+    );
 
     // text_match on a word from the NEW body must hit the merged target.
-    let rows = db
-        .execute_cypher("MATCH (a:Article) WHERE text_match(a.body, 'published') RETURN a.id AS id")
-        .unwrap();
+    let rows = after_writes(
+        &db,
+        "MATCH (a:Article) WHERE text_match(a.body, 'published') RETURN a.id AS id",
+    )
+    .unwrap();
     assert_eq!(
         rows.len(),
         1,
@@ -2376,9 +2431,11 @@ fn merge_nodes_updates_text_index_on_target() {
 
     // The OLD body's terms must NOT match anymore — confirms the prior
     // text-index entry was released.
-    let stale = db
-        .execute_cypher("MATCH (a:Article) WHERE text_match(a.body, 'draft') RETURN a.id AS id")
-        .unwrap();
+    let stale = after_writes(
+        &db,
+        "MATCH (a:Article) WHERE text_match(a.body, 'draft') RETURN a.id AS id",
+    )
+    .unwrap();
     assert!(
         stale.is_empty(),
         "old body's terms must be gone from the text index, got {stale:?}"
