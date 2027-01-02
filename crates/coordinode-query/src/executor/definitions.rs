@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use coordinode_core::budget::{MemoryCharge, QueryBudget, QueryCharge, table_bytes, table_growth};
 use coordinode_core::schema::definition::LabelSchema;
+use coordinode_modality::EncryptedIndexDefinition;
 
 use super::runner::{DeclaredShape, ExecutionError};
 
@@ -127,6 +128,8 @@ pub struct StatementDefinitions {
     read: ReadDefinitions,
     /// How the edges of a pair are told apart, by the name of their type.
     edge_shapes: HashMap<String, DeclaredShape>,
+    /// The encrypted indexes there are; `None` before the first is asked for.
+    encrypted_indexes: Option<Vec<EncryptedIndexDefinition>>,
     /// `None` before the first of them.
     paid: Option<QueryCharge>,
 }
@@ -198,6 +201,32 @@ impl StatementDefinitions {
         let shapes = &mut self.edge_shapes;
         paying(&mut self.paid, budget)?
             .with_charge(|paid| read_into(shapes, edge_type, paid, load).cloned())
+    }
+
+    /// Whether an encrypted index is over `property` of `label`, among those
+    /// `load` reads the first time, paid for by the query `budget` is of.
+    ///
+    /// # Errors
+    ///
+    /// What `load` returns, or the budget's refusal. Nothing is kept then.
+    pub(super) fn has_encrypted_index(
+        &mut self,
+        (label, property): (&str, &str),
+        budget: &Arc<QueryBudget>,
+        load: impl FnOnce(
+            &mut MemoryCharge<'_>,
+        ) -> Result<Vec<EncryptedIndexDefinition>, ExecutionError>,
+    ) -> Result<bool, ExecutionError> {
+        let known = match &self.encrypted_indexes {
+            Some(known) => known,
+            None => {
+                let read = paying(&mut self.paid, budget)?.with_charge(load)?;
+                &*self.encrypted_indexes.insert(read)
+            }
+        };
+        Ok(known
+            .iter()
+            .any(|index| index.label == label && index.property == property))
     }
 
     /// Have the query `budget` is of pay for what `learn` keeps of the labels

@@ -29,20 +29,18 @@ use super::token::{SEARCH_TOKEN_LEN, SearchToken};
 /// the commit drives). Reads ([`Self::search`] / [`Self::count`]) take
 /// `&Transaction` and walk the committed MVCC snapshot via
 /// [`Transaction::base_prefix_scan`].
-pub struct EncryptedIndex {
+#[derive(Clone, Copy)]
+pub struct EncryptedIndex<'n> {
     /// Label name (e.g., "User") for key prefix scoping.
-    label: String,
+    label: &'n str,
     /// Field name (e.g., "email") for key prefix scoping.
-    field: String,
+    field: &'n str,
 }
 
-impl EncryptedIndex {
+impl<'n> EncryptedIndex<'n> {
     /// Create a persistent SSE index handle for a specific label + field.
-    pub fn new(label: &str, field: &str) -> Self {
-        Self {
-            label: label.to_string(),
-            field: field.to_string(),
-        }
+    pub fn new(label: &'n str, field: &'n str) -> Self {
+        Self { label, field }
     }
 
     /// Insert a token → node_id mapping. Buffered on `txn`.
@@ -145,6 +143,23 @@ impl EncryptedIndex {
         Ok(node_ids)
     }
 
+    /// Whether the index holds `token` for the node `node_id`: one point read,
+    /// the transaction's own writes included.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure.
+    pub fn contains(
+        &self,
+        txn: &Transaction,
+        token: &SearchToken,
+        node_id: u64,
+    ) -> Result<bool, SseError> {
+        let key = self.entry_key(token, node_id);
+        txn.read_with(Partition::Idx, &key, |entry| entry.is_some())
+            .map_err(|e| SseError::Storage(e.to_string()))
+    }
+
     /// Count of entries for a specific token.
     pub fn count(&self, txn: &Transaction, token: &SearchToken) -> Result<usize, SseError> {
         Ok(self.search(txn, token)?.len())
@@ -182,7 +197,13 @@ impl EncryptedIndex {
 
 /// Hex-encode bytes to a lowercase hex string.
 fn hex_encode(bytes: &[u8; SEARCH_TOKEN_LEN]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = String::with_capacity(2 * SEARCH_TOKEN_LEN);
+    for byte in bytes {
+        hex.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        hex.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    hex
 }
 
 #[cfg(test)]

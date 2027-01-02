@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use coordinode_core::budget::{BatchedWork, BudgetStop, QueryBudget};
 use coordinode_core::graph::types::Value;
+use coordinode_search::encrypted::{SEARCH_TOKEN_LEN, SearchToken};
 
 use super::eval::{
     Arguments, EvalError, ReadInPlace, dispatch_scalar_function, eval_binary_op, eval_unary_op,
@@ -73,6 +74,16 @@ pub(crate) trait Environment<'b> {
         variable: &str,
         scope: Scope<'_>,
     ) -> Result<Option<i64>, Self::Refusal>;
+
+    /// Whether the encrypted index on `property` of the label of the node
+    /// `variable` binds in `scope`, which has the property, holds `token` for
+    /// that node.
+    fn encrypted_match(
+        &mut self,
+        named: (&str, &str),
+        token: &SearchToken,
+        scope: Scope<'_>,
+    ) -> Result<bool, Self::Refusal>;
 }
 
 /// Without storage a subquery matches nothing and an element is its value.
@@ -109,6 +120,15 @@ impl<'b> Environment<'b> for Declared<'_, 'b> {
 
     fn version_bound(&mut self, _: &str, _: Scope<'_>) -> Result<Option<i64>, EvalError> {
         Ok(None)
+    }
+
+    fn encrypted_match(
+        &mut self,
+        _: (&str, &str),
+        _: &SearchToken,
+        _: Scope<'_>,
+    ) -> Result<bool, EvalError> {
+        Err(EvalError::EncryptedMatchUnanswered)
     }
 }
 
@@ -483,6 +503,9 @@ pub(crate) fn called<'v, 'b, E: Environment<'b>>(
         let delimiters = place_of(delimiters, scope, env)?;
         return Ok(text_functions::split(original, &delimiters, budget)?);
     }
+    if function == Some(ScalarFn::EncryptedMatch) {
+        return encrypted_match(args, scope, env, given);
+    }
     let mut evaluated = Arguments::new();
     // Held until the call is over; more arguments than fit on the stack are
     // as many as the statement writes out.
@@ -513,6 +536,70 @@ pub(crate) fn called<'v, 'b, E: Environment<'b>>(
         scope,
         budget,
     )?)
+}
+
+/// `encrypted_match(variable.property, token)`: whether the index holds the
+/// token for the node; NULL for a node without the value or a NULL token.
+fn encrypted_match<'v, 'b, E: Environment<'b>>(
+    args: &'v [Expr],
+    scope: Scope<'v>,
+    env: &mut E,
+    mut given: impl FnMut(&'v Expr, &mut E) -> Result<Evaluated<'v, 'b>, E::Refusal>,
+) -> Result<Evaluated<'v, 'b>, E::Refusal> {
+    let [field, token] = args else {
+        return Err(EvalError::EncryptedMatchShape.into());
+    };
+    let named = variable_property(field).ok_or(EvalError::EncryptedMatchShape)?;
+    let value = given(field, env)?;
+    let Some(token) = search_token(given(token, env)?.as_value())? else {
+        return Ok(Evaluated::NULL);
+    };
+    if value.as_value().is_null() {
+        return Ok(Evaluated::NULL);
+    }
+    let matches = env.encrypted_match(named, &token, scope)?;
+    Ok(Evaluated::inline(Value::Bool(matches), env.budget()))
+}
+
+/// The variable and the property of `variable.property`.
+pub(crate) fn variable_property(expr: &Expr) -> Option<(&str, &str)> {
+    let Expr::Property { base, key } = expr else {
+        return None;
+    };
+    match base.as_ref() {
+        Expr::Variable(variable) => Some((variable, key)),
+        _ => None,
+    }
+}
+
+/// The search token `value` is: its 32 bytes, as they are or in hexadecimal.
+/// `None` for NULL.
+pub(crate) fn search_token(value: &Value) -> Result<Option<SearchToken>, EvalError> {
+    let token = match value {
+        Value::Null => return Ok(None),
+        Value::Binary(bytes) => SearchToken::from_bytes(bytes),
+        // Digits alone are a token in hexadecimal, whatever their number: one
+        // cut in half is not 32 bytes of text.
+        Value::String(text) if text.bytes().all(|digit| digit.is_ascii_hexdigit()) => {
+            token_of_digits(text.as_bytes())
+        }
+        Value::String(text) => SearchToken::from_bytes(text.as_bytes()),
+        _ => None,
+    };
+    token.map(Some).ok_or(EvalError::EncryptedMatchToken)
+}
+
+fn token_of_digits(digits: &[u8]) -> Option<SearchToken> {
+    let (pairs, []) = digits.as_chunks::<2>() else {
+        return None;
+    };
+    let pairs: &[[u8; 2]; SEARCH_TOKEN_LEN] = pairs.try_into().ok()?;
+    let mut bytes = [0; SEARCH_TOKEN_LEN];
+    for (byte, [high, low]) in bytes.iter_mut().zip(pairs) {
+        let digit = |digit: u8| char::from(digit).to_digit(16);
+        *byte = u8::try_from((digit(*high)? << 4) | digit(*low)?).ok()?;
+    }
+    SearchToken::from_bytes(&bytes)
 }
 
 /// `CASE [operand] WHEN .. THEN .. [ELSE otherwise] END`: the first branch

@@ -46,7 +46,9 @@ use coordinode_storage::engine::transaction::Transaction;
 use coordinode_storage::engine::{KeepRevision, Revision, StorageSnapshot};
 
 use super::eval::{EvalError, as_multi_vector, as_vector, eval_binary_op, is_truthy};
-use super::eval_neutral::{Environment, evaluate, place_of, read_element, value_of};
+use super::eval_neutral::{
+    Environment, evaluate, place_of, read_element, value_of, variable_property,
+};
 use super::evaluated::{
     BoundColumns, Evaluated, ListBuilder, Placed, SLOT, Scope, allocated, list_len,
 };
@@ -8094,7 +8096,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             token_expr,
         } => {
             let rows = execute_op(input, ctx)?;
-            execute_encrypted_filter(rows, field_expr, token_expr, ctx)
+            encrypted::execute_encrypted_filter(rows, field_expr, token_expr, ctx)
         }
 
         LogicalOp::Unwind {
@@ -18239,18 +18241,6 @@ fn unbound_value<'e, 'b>(
     RowExpr::of(expr, &mut names)?.value(&NO_BINDINGS, budget, ctx)
 }
 
-/// The variable and the property `expr` reads, when it is `variable.property`.
-fn variable_property(expr: &crate::plan::expr::Expr) -> Option<(&str, &str)> {
-    use crate::plan::expr::Expr;
-    let Expr::Property { base, key } = expr else {
-        return None;
-    };
-    match base.as_ref() {
-        Expr::Variable(variable) => Some((variable, key)),
-        _ => None,
-    }
-}
-
 impl VectorRanking<'_> {
     /// Put in `ranked` the first `k` of `rows`, those with a vector through
     /// the vector index; `false` when the rows have to be ranked one by one:
@@ -20040,124 +20030,6 @@ fn answer_text_predicate(
         }
     }
     Ok(())
-}
-
-/// Decode a hex string to bytes. Returns `None` if the string is not valid hex.
-fn decode_hex_string(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(s.len() / 2);
-    for chunk in s.as_bytes().chunks(2) {
-        let hi = hex_nibble(chunk[0])?;
-        let lo = hex_nibble(chunk[1])?;
-        bytes.push((hi << 4) | lo);
-    }
-    Some(bytes)
-}
-
-/// Convert an ASCII hex character to its nibble value (0-15).
-fn hex_nibble(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// EncryptedFilter: SSE equality search via storage-backed token index.
-///
-/// For each row, extracts the variable's label and the property name from `field_expr`,
-/// creates an `EncryptedIndex` on the fly from `ctx.engine`, evaluates `token_expr`
-/// to get the search token bytes, and filters rows by matching node IDs.
-fn execute_encrypted_filter(
-    rows: Vec<Row>,
-    field_expr: &crate::plan::expr::Expr,
-    token_expr: &crate::plan::expr::Expr,
-    ctx: &mut ExecutionContext<'_>,
-) -> Result<Vec<Row>, ExecutionError> {
-    use coordinode_search::encrypted::{EncryptedIndex, SearchToken};
-
-    if rows.is_empty() {
-        return Ok(rows);
-    }
-    let budget = Arc::clone(&ctx.budget);
-    let mut held = budget.empty_charge();
-
-    // Evaluate token from expression (parameter or literal).
-    // Use the first row for context (token expression is typically a parameter,
-    // independent of row data).
-    let token_val = RowExpr::of(token_expr, &mut held)?.value(&rows[0], &budget, ctx)?;
-    let token_bytes = match token_val.as_value() {
-        Value::Binary(b) => std::borrow::Cow::Borrowed(b.as_slice()),
-        Value::String(s) => {
-            // Accept hex-encoded token strings: decode hex → raw bytes.
-            // If not valid hex (odd length or invalid chars), fall back to raw UTF-8 bytes.
-            held.grow((s.len() / 2) as u64)?;
-            decode_hex_string(s).map_or_else(|| s.as_bytes().into(), Into::into)
-        }
-        _ => {
-            ctx.warnings.push(
-                "encrypted_match() token expression did not evaluate to Binary or String."
-                    .to_string(),
-            );
-            return Ok(Vec::new());
-        }
-    };
-
-    let search_token = match SearchToken::from_bytes(&token_bytes) {
-        Some(t) => t,
-        None => {
-            ctx.warnings.push(format!(
-                "encrypted_match() token is {} bytes, expected 32.",
-                token_bytes.len()
-            ));
-            return Ok(Vec::new());
-        }
-    };
-
-    // Extract variable name and property from field_expr (e.g., "u" and "email" from u.email).
-    let Some((variable, property)) = variable_property(field_expr) else {
-        return Ok(rows); // can't determine variable
-    };
-
-    // Extract label from the first row's __label__ field.
-    let label = rows[0]
-        .get(&format!("{variable}.__label__"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-
-    if label.is_empty() {
-        ctx.warnings.push(format!(
-            "encrypted_match() could not determine label for variable '{}'.",
-            as_written(variable)
-        ));
-        return Ok(rows);
-    }
-
-    // Create storage-backed SSE index handle on the fly (cheap: it just
-    // holds the (label, field) scoping strings). The search reads
-    // through the active transaction's committed snapshot.
-    let index = EncryptedIndex::new(label, property);
-    let matching_ids = index
-        .search_within(&ctx.txn, &search_token, &ctx.budget)
-        .map_err(|e| match e {
-            coordinode_search::encrypted::SseError::Budget(stop) => ExecutionError::Budget(stop),
-            other => ExecutionError::Unsupported(format!("encrypted search error: {other}")),
-        })?;
-
-    // Build a set for O(1) lookup, held while the rows are filtered.
-    held.grow(crate::executor::row::table_bytes::<u64>(matching_ids.len()))?;
-    let matching_set: rustc_hash::FxHashSet<u64> = matching_ids.into_iter().collect();
-    // The token may be lent by the first row.
-    drop(token_bytes);
-    drop(token_val);
-
-    // Filter rows: keep those whose node ID is in the match set.
-    retain_rows(rows, &budget, |row| {
-        Ok(row_node_id(row, variable).is_some_and(|id| matching_set.contains(&id)))
-    })
 }
 
 /// Add to `out`, a row about to bind `variable` to `element`, what goes with
@@ -22458,11 +22330,12 @@ fn edge_holds(
 // `eval_predicate_with_storage` and is the path the planner converges on.
 // ----------------------------------------------------------------------------
 
-/// Whether evaluating `expr` reads storage: it holds a subquery, or something
-/// in it [`reads_elements`].
+/// Whether evaluating `expr` reads storage: it holds a subquery or an
+/// `encrypted_match`, or something in it [`reads_elements`].
 fn expr_reads_storage(expr: &crate::plan::expr::Expr) -> bool {
-    use crate::plan::expr::ExprChildRef;
-    reads_elements(expr)
+    use crate::plan::expr::{Expr as PExpr, ExprChildRef};
+    matches!(expr, PExpr::Call { name, .. } if name.eq_ignore_ascii_case("encrypted_match"))
+        || reads_elements(expr)
         || expr
             .try_for_each_child(&mut |child| match child {
                 ExprChildRef::Expr(child) if !expr_reads_storage(child) => Ok(()),
@@ -22751,6 +22624,15 @@ impl<'b> Environment<'b> for Stored<'_, '_, 'b> {
             return Ok(None);
         };
         Ok(is_temporal_type(label, self.ctx)?.then_some(*from))
+    }
+
+    fn encrypted_match(
+        &mut self,
+        named: (&str, &str),
+        token: &coordinode_search::encrypted::SearchToken,
+        scope: Scope<'_>,
+    ) -> Result<bool, ExecutionError> {
+        encrypted::holds_token(named, token, scope, self.ctx)
     }
 }
 
@@ -23558,6 +23440,15 @@ impl<'b> Environment<'b> for AsFound<'_, '_, 'b, '_> {
         scope: Scope<'_>,
     ) -> Result<Option<i64>, ExecutionError> {
         self.stored.version_bound(variable, scope)
+    }
+
+    fn encrypted_match(
+        &mut self,
+        named: (&str, &str),
+        token: &coordinode_search::encrypted::SearchToken,
+        scope: Scope<'_>,
+    ) -> Result<bool, ExecutionError> {
+        self.stored.encrypted_match(named, token, scope)
     }
 }
 
@@ -34991,6 +34882,7 @@ pub fn commit_err_to_execution(
     }
 }
 
+mod encrypted;
 mod paid_list;
 mod repeats;
 mod sought;

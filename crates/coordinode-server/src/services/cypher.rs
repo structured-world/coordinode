@@ -398,12 +398,13 @@ pub(crate) fn db_error_to_status(err: DatabaseError) -> Status {
                 }
                 // An expression the engine cannot run, as any other it does
                 // not support.
-                EvalError::PatternNotBuilt(_) => {
+                EvalError::PatternNotBuilt(_) | EvalError::EncryptedMatchUnanswered => {
                     return db_error_to_status(DatabaseError::Unsupported(eval.to_string()));
                 }
-                EvalError::NotANode(_) | EvalError::PercentileNotNumeric(_) => {
-                    (Reason::QuerySemantics, Vec::new())
-                }
+                EvalError::NotANode(_)
+                | EvalError::PercentileNotNumeric(_)
+                | EvalError::EncryptedMatchShape
+                | EvalError::EncryptedMatchToken => (Reason::QuerySemantics, Vec::new()),
                 EvalError::RevisionUnavailable => {
                     return db_error_to_status(DatabaseError::RevisionUnavailable {
                         partition: "node",

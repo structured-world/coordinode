@@ -64,6 +64,63 @@ fn binary_arithmetic_and_comparison() {
     assert_eq!(eval_neutral(&gt, &r).unwrap(), Value::Bool(true));
 }
 
+/// A search token is its 32 bytes, as binary, as text or in hexadecimal of
+/// either case. Digits that make another number of bytes are a token cut
+/// short or run together, never the bytes of their text.
+#[test]
+fn a_search_token_is_32_bytes() {
+    let bytes: Vec<u8> = (0xe0..=0xff).collect();
+    let digits: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    for given in [
+        Value::Binary(bytes.clone()),
+        Value::String(digits.clone()),
+        Value::String(digits.to_uppercase()),
+    ] {
+        let token = search_token(&given).unwrap().unwrap();
+        assert_eq!(token.as_bytes().as_slice(), bytes, "{given:?}");
+    }
+    let text = "a text that is of thirty-2 bytes";
+    let token = search_token(&Value::String(text.into())).unwrap().unwrap();
+    assert_eq!(token.as_bytes().as_slice(), text.as_bytes());
+
+    assert!(search_token(&Value::Null).unwrap().is_none());
+    for refused in [
+        Value::Binary(bytes[..31].to_vec()),
+        Value::Binary(Vec::new()),
+        Value::String(String::new()),
+        Value::String(digits[..32].into()),
+        Value::String(digits[..63].into()),
+        Value::String(format!("{digits}00")),
+        Value::String("no token".into()),
+        Value::Int(7),
+    ] {
+        let answer = search_token(&refused);
+        assert!(
+            matches!(answer, Err(EvalError::EncryptedMatchToken)),
+            "{refused:?}"
+        );
+    }
+}
+
+/// Without an index to ask, `encrypted_match` is refused: no row passes
+/// unchecked.
+#[test]
+fn encrypted_match_without_storage_is_refused() {
+    let call = Expr::Call {
+        name: "encrypted_match".into(),
+        args: vec![
+            Expr::Property {
+                base: Box::new(Expr::Variable("n".into())),
+                key: "name".into(),
+            },
+            Expr::Literal(Value::Binary(vec![0; 32])),
+        ],
+        distinct: false,
+    };
+    let refused = eval_neutral(&call, &row());
+    assert!(matches!(refused, Err(EvalError::EncryptedMatchUnanswered)));
+}
+
 #[test]
 fn list_and_in() {
     let r = row();

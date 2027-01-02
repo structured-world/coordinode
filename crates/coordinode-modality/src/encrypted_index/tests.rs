@@ -45,12 +45,20 @@ fn definition_txn_round_trip() {
         .expect("present after commit");
     assert_eq!(loaded, def);
 
-    // DROP: delete through a statement transaction.
+    // DROP: delete through a statement transaction, which sees its own
+    // changes of the catalog in the list.
+    let budget = QueryBudget::new(u64::MAX);
+    let mut paid = budget.empty_charge();
     let read_ts = oracle.next();
     let mut t = Transaction::begin(engine, Some(&oracle), read_ts);
+    let listed = store.list_definitions_txn(&t, &budget, &mut paid);
+    assert_eq!(listed.expect("list"), [def]);
+    assert!(paid.bytes() > 0, "the list is paid for");
     store
         .delete_definition_txn(&mut t, "idx_email")
         .expect("delete txn");
+    let listed = store.list_definitions_txn(&t, &budget, &mut paid);
+    assert!(listed.expect("list after the drop").is_empty());
     commit(&mut t);
     assert!(store.load_definition("idx_email").expect("load").is_none());
 }
