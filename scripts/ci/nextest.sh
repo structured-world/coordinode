@@ -9,11 +9,11 @@ set -euo pipefail
 
 in_image="$(dirname "$0")/in-image.sh"
 build=()
-while [ "$#" -gt 0 ] && [ "$1" != -- ]; do
+while [[ "$#" -gt 0 && "$1" != -- ]]; do
   build+=("$1")
   shift
 done
-if [ "$#" -eq 0 ] || [ "${#build[@]}" -eq 0 ]; then
+if [[ "$#" -eq 0 || "${#build[@]}" -eq 0 ]]; then
   echo "usage: $0 <what to build> -- <what to run>" >&2
   exit 2
 fi
