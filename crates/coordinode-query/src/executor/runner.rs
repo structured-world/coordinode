@@ -17150,9 +17150,10 @@ fn text_predicate_answers(
     // answer for all of its own rows.
     let outer = ctx
         .correlated_row
-        .clone()
+        .as_ref()
         .filter(|outer| outer.contains_key(variable))
-        .filter(|_| !rows.iter().any(|row| row.contains_key(variable)));
+        .filter(|_| !rows.iter().any(|row| row.contains_key(variable)))
+        .cloned();
     let asked = outer.as_ref().map_or(rows, core::slice::from_ref);
 
     materialize_own_node_writes(ctx)?;
