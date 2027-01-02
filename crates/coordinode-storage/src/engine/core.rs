@@ -4475,8 +4475,8 @@ impl StorageEngine {
         //    `clear_partition` deletes the table files without reading their
         //    blocks; a range tombstone here would leave them to a compaction
         //    that re-reads the corrupt block we are repairing and aborts with a
-        //    ChecksumMismatch. The clear is on disk at once while the rebuilt
-        //    data is not, so the intent goes first, with the records kept.
+        //    ChecksumMismatch. The clear can reach the disk before the rebuilt
+        //    data does, so the intent goes first, with the records kept.
         let repair = self.begin_rebuild_keeping(self.tree_id(partition), &local, alone)?;
         self.clear_partition_tree(partition, self.tree(partition)?)?;
         let mut versions = 0;

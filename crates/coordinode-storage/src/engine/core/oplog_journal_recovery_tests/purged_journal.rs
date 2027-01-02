@@ -105,6 +105,20 @@ impl Store {
         }
     }
 
+    /// Purge what is covered, keeping every entry from `keep` on.
+    fn try_purge_below(&self, purge: Purge, keep: u64) -> StorageResult<()> {
+        match purge {
+            Purge::Expired => self
+                .deployment
+                .oplog_purge_expired(4_000_000_000, keep)
+                .map(drop),
+            Purge::Reclaimed => {
+                self.deployment.set_journal_keep_from(keep);
+                self.deployment.reclaim_journal()
+            }
+        }
+    }
+
     /// Write rows of `busy` past every entry so far and purge those entries.
     fn purge_all_so_far(&self, purge: Purge, busy: NamespaceId, round: &str) {
         let (_, reached) = self.journal();
@@ -1198,17 +1212,27 @@ fn an_older_table_repaired_without_a_loss_is_refused() {
 /// The deployment's records are damaged behind a purge that a closed
 /// namespace slept through. What the damaged tree still says of that
 /// namespace is not taken: with a checkpoint that holds the record and
-/// reaches back far enough, the store is rebuilt and has every row, and
-/// without one it is refused with nothing changed.
+/// reaches the entries purged, the store is rebuilt and has every row. With
+/// one the purge went past, or none, it is refused at every open with nothing
+/// changed.
 #[test]
 fn damaged_records_are_proved_by_a_checkpoint_or_refused() {
     use crate::engine::core::deployment_bootstrap_tests::{
         coverage_record_table, damage_records_tables,
     };
 
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Base {
+        /// The journal kept every entry the checkpoint lacks.
+        Reached,
+        /// The purge took entries the checkpoint lacks too.
+        PurgedPast,
+        Missing,
+    }
+
     for purge in PURGES {
-        for checkpointed in [true, false] {
-            let case = format!("{purge:?}, checkpointed {checkpointed}");
+        for base in [Base::Reached, Base::PurgedPast, Base::Missing] {
+            let case = format!("{purge:?}, {base:?}");
             let rig = PowerRig::new();
             let mut config = config_of(&rig);
             config.compaction_workers = 0;
@@ -1218,15 +1242,25 @@ fn damaged_records_are_proved_by_a_checkpoint_or_refused() {
             store.close(idle);
             store.write(busy, &["k0", "k1", "k2"]);
             let root = config.endpoints[0].path.clone();
-            if checkpointed {
-                store.deployment.create_rebuild_base(1).expect("checkpoint");
+            let floor = (base != Base::Missing).then(|| {
+                let made = store.deployment.create_rebuild_base(1).expect("checkpoint");
                 // The checkpoint opened it.
                 store.close(idle);
-            }
-            store.write(busy, &["k3", "k4"]);
-            store.try_purge(purge).expect("purge");
+                store
+                    .deployment
+                    .checkpoint_replay_floor(&made)
+                    .expect("floor")
+            });
+            // Enough to fill the segment the floor lies in and begin another.
+            store.write(busy, &["k3", "k4", "k5"]);
+            let keep = floor.filter(|_| base == Base::Reached).unwrap_or(u64::MAX);
+            store.try_purge_below(purge, keep).expect("purge");
             let (first, _) = store.journal();
             assert!(first > 0, "{case}: nothing purged");
+            if let Some(floor) = floor {
+                let past = first > floor;
+                assert_eq!(past, base == Base::PurgedPast, "{case}: {first}, {floor}");
+            }
             assert!(!store.deployment.namespace_is_open(idle), "{case}");
             let victims = {
                 let engine = store.deployment.engine(busy).expect("bind");
@@ -1235,31 +1269,36 @@ fn damaged_records_are_proved_by_a_checkpoint_or_refused() {
             rig.cut(store.deployment);
             assert_eq!(damage_records_tables(&root, &victims), 1, "{case}");
 
-            if checkpointed {
+            if base == Base::Reached {
                 for open in 0..2 {
                     let case = format!("{case}, open {open}");
                     let store = Store::open(&config, &case);
                     store.assert_holds(idle, &["a"], &case);
-                    store.assert_holds(busy, &["k0", "k1", "k2", "k3", "k4"], &case);
+                    store.assert_holds(busy, &["k0", "k1", "k2", "k3", "k4", "k5"], &case);
                     rig.cut(store.deployment);
                 }
                 continue;
             }
-            let before = recovery_files(&config);
-            let refused = Store::try_open(&config).err();
             let of_idle = |named: &str| {
                 Partition::all()
                     .iter()
                     .any(|&part| TreeId::namespace(idle, part).to_string() == named)
             };
-            assert!(
-                matches!(
-                    &refused,
-                    Some(StorageError::CoverageUnprovable { tree, .. }) if of_idle(tree)
-                ),
-                "{case}: {refused:?}"
-            );
-            assert!(recovery_files(&config) == before, "{case}: changed");
+            let before = recovery_files(&config);
+            for open in 0..2 {
+                let refused = Store::try_open(&config).err();
+                assert!(
+                    matches!(
+                        &refused,
+                        Some(StorageError::CoverageUnprovable { tree, .. }) if of_idle(tree)
+                    ),
+                    "{case}, open {open}: {refused:?}"
+                );
+                assert!(
+                    recovery_files(&config) == before,
+                    "{case}, open {open}: changed"
+                );
+            }
         }
     }
 }
