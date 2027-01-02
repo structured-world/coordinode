@@ -23,7 +23,7 @@
 //! with its journal kept and runs again once room comes back.
 //!
 //! An endpoint that keeps a member's consensus records keeps them room too
-//! ([`Footprint::keep_consensus_room`]): a consensus cannot be refused a
+//! ([`Footprint::consensus_room`]): a consensus cannot be refused a
 //! record, it stops for good. Whatever else grows there leaves that room, and
 //! the room promised to the entries coming to the log, flushes included.
 //!
