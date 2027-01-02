@@ -46,6 +46,18 @@ pub enum PlanError {
     #[error("text_score() requires a paired text_match() with the same field and query")]
     UnpairedTextScore,
 
+    #[error(
+        "text_match() takes a property of a node, the text searched for and optionally its \
+         language, the last two a string literal or a parameter each"
+    )]
+    TextMatchShape,
+
+    #[error(
+        "text_match() cannot be evaluated {location}; bind the node with MATCH and use it in \
+         WHERE, WITH, RETURN or ORDER BY"
+    )]
+    TextMatchPosition { location: &'static str },
+
     #[error("wrong number of arguments: {function}() takes {takes}, got {got}")]
     AggregateArity {
         function: String,
@@ -194,6 +206,7 @@ fn build_branch_root(clauses: &[Clause]) -> Result<(LogicalOp, Option<Expr>), Pl
     // the parent Traverse's `temporal_filter`. Bounds the per-version edgeprop
     // scan in the executor instead of materializing every stored version.
     let mut root = lift_temporal_filter(root);
+    super::text_searches::bind_predicates(&mut root)?;
     super::text_searches::bind_scores(&mut root)?;
 
     Ok((root, snapshot_ts))
@@ -346,7 +359,9 @@ fn modality_count(root: &LogicalOp) -> usize {
             | LogicalOp::EdgeVectorSearch { .. } => {
                 m.vector = true;
             }
-            LogicalOp::TextFilter { .. } | LogicalOp::EncryptedFilter { .. } => {
+            LogicalOp::TextFilter { .. }
+            | LogicalOp::TextPredicate { .. }
+            | LogicalOp::EncryptedFilter { .. } => {
                 m.text = true;
             }
             LogicalOp::RankFuse {
@@ -421,6 +436,7 @@ pub(crate) fn op_children(op: &LogicalOp) -> Vec<&LogicalOp> {
         | LogicalOp::VectorTopK { input, .. }
         | LogicalOp::EdgeVectorSearch { input, .. }
         | LogicalOp::TextFilter { input, .. }
+        | LogicalOp::TextPredicate { input, .. }
         | LogicalOp::EncryptedFilter { input, .. }
         | LogicalOp::ShortestPath { input, .. }
         | LogicalOp::RankFuse { input, .. }
@@ -4974,6 +4990,7 @@ fn collect_op_variables(op: &LogicalOp) -> Vec<String> {
         LogicalOp::Filter { input, .. }
         | LogicalOp::VectorFilter { input, .. }
         | LogicalOp::TextFilter { input, .. }
+        | LogicalOp::TextPredicate { input, .. }
         | LogicalOp::EncryptedFilter { input, .. }
         | LogicalOp::Aggregate { input, .. }
         | LogicalOp::Sort { input, .. }
@@ -5063,6 +5080,7 @@ pub(crate) fn bound_starts<'p>(
             LogicalOp::Filter { input, .. }
             | LogicalOp::VectorFilter { input, .. }
             | LogicalOp::TextFilter { input, .. }
+            | LogicalOp::TextPredicate { input, .. }
             | LogicalOp::EncryptedFilter { input, .. }
             | LogicalOp::ShortestPath { input, .. } => visit(input, shared, reached, out),
             LogicalOp::CartesianProduct { left, right } => {
@@ -5253,7 +5271,7 @@ fn try_extract_text_filter(expr: &Expr, input: LogicalOp) -> Option<LogicalOp> {
     let Expr::FunctionCall { name, args, .. } = expr else {
         return None;
     };
-    if name != "text_match" {
+    if !super::text_searches::is_text_match(name) {
         return None;
     }
     let (text, query, language) = match args.as_slice() {

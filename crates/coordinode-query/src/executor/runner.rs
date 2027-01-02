@@ -6890,6 +6890,9 @@ fn first_unaccounted_operator(op: &LogicalOp) -> Option<&'static str> {
             .or_else(|| first_unaccounted_operator(input)),
         LogicalOp::TextFilter {
             input, text_expr, ..
+        }
+        | LogicalOp::TextPredicate {
+            input, text_expr, ..
         } => expr_unaccounted(text_expr).or_else(|| first_unaccounted_operator(input)),
         LogicalOp::VectorTopK {
             input,
@@ -7369,6 +7372,29 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
                 ctx,
             )?;
             charge_returned(ctx, 0, kept)
+        }
+
+        LogicalOp::TextPredicate {
+            input,
+            text_expr,
+            label,
+            query,
+            language,
+            column,
+        } => {
+            // Refused before the input runs, whether or not a row comes.
+            let search = resolve_text_search(query, language.as_ref())?;
+            let mut rows = execute_op(input, ctx)?;
+            ctx.budget.work(rows.len() as u64)?;
+            let answers =
+                text_predicate_answers(&rows, (text_expr, label.as_deref()), search, ctx)?;
+            // Each row keeps the answer until the operators above have read it.
+            let entry = coordinode_core::graph::types::map_entry_bytes(column);
+            ctx.hold(entry * rows.len() as u64)?;
+            for (row, answer) in rows.iter_mut().zip(answers) {
+                row.insert(column.clone(), answer);
+            }
+            Ok(rows)
         }
 
         LogicalOp::EncryptedFilter {
@@ -17094,6 +17120,68 @@ fn execute_text_filter(
     Ok(results)
 }
 
+/// Whether the text of each of `rows` matches `search`, in their order: NULL
+/// where the row has no text, and everywhere for a NULL search.
+fn text_predicate_answers(
+    rows: &[Row],
+    (text_expr, proven): (&crate::plan::expr::Expr, Option<&str>),
+    search: Option<(&str, Option<&str>)>,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Value>, ExecutionError> {
+    use crate::plan::expr::Expr;
+
+    let Some(query) = search else {
+        return Ok(vec![Value::Null; rows.len()]);
+    };
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (variable, property) = match text_expr {
+        Expr::Property { base, key } => match base.as_ref() {
+            Expr::Variable(variable) => (variable.as_str(), key.as_str()),
+            _ => return Err(text_match_missing_index_error(proven, Some(key))),
+        },
+        _ => return Err(text_match_missing_index_error(proven, None)),
+    };
+    let registry = ctx
+        .text_index_registry
+        .ok_or_else(|| text_match_missing_index_error(proven, Some(property)))?;
+    // A subquery may ask about a node only the row it runs for binds: one
+    // answer for all of its own rows.
+    let outer = ctx
+        .correlated_row
+        .clone()
+        .filter(|outer| outer.contains_key(variable))
+        .filter(|_| !rows.iter().any(|row| row.contains_key(variable)));
+    let asked = outer.as_ref().map_or(rows, core::slice::from_ref);
+
+    materialize_own_node_writes(ctx)?;
+    let missing = |label: &str, _| {
+        let label = (!label.is_empty()).then_some(label);
+        Some(text_match_missing_index_error(label, Some(property)))
+    };
+    let matches = text_matches_of_rows(
+        registry,
+        (text_expr, variable, proven, property),
+        asked,
+        query,
+        ("text search error", &missing),
+        ctx,
+    )?;
+    let answer = |row: &Row| match eval_neutral(text_expr, row)? {
+        Value::Null => Ok(Value::Null),
+        // Only nodes are in a text index.
+        _ if row_node_id(row, variable).is_none() => {
+            Err(text_match_missing_index_error(None, Some(property)))
+        }
+        _ => Ok(Value::Bool(matches.score(row, variable).is_some())),
+    };
+    match &outer {
+        Some(outer) => Ok(vec![answer(outer)?; rows.len()]),
+        None => rows.iter().map(answer).collect(),
+    }
+}
+
 /// EncryptedFilter: SSE equality search via storage-backed token index.
 ///
 /// For each row, extracts the variable's label and the property name from `field_expr`,
@@ -17665,6 +17753,7 @@ fn collect_filter_variables(op: &LogicalOp, vars: &mut Vec<String>) {
             collect_filter_variables(input, vars);
         }
         LogicalOp::TextFilter { input, .. }
+        | LogicalOp::TextPredicate { input, .. }
         | LogicalOp::EncryptedFilter { input, .. }
         | LogicalOp::ShortestPath { input, .. } => collect_filter_variables(input, vars),
         _ => {}
@@ -17859,6 +17948,7 @@ fn read_node_variables<'p>(op: &'p LogicalOp, out: &mut Vec<&'p str>) {
         LogicalOp::Filter { input, .. }
         | LogicalOp::VectorFilter { input, .. }
         | LogicalOp::TextFilter { input, .. }
+        | LogicalOp::TextPredicate { input, .. }
         | LogicalOp::EncryptedFilter { input, .. }
         | LogicalOp::VectorTopK { input, .. }
         | LogicalOp::MaxSimTopK { input, .. }
@@ -17911,6 +18001,7 @@ fn pattern_variables<'p>(op: &'p LogicalOp, out: &mut Vec<&'p str>) {
         | LogicalOp::VectorFilter { input, .. }
         | LogicalOp::EdgeVectorSearch { input, .. }
         | LogicalOp::TextFilter { input, .. }
+        | LogicalOp::TextPredicate { input, .. }
         | LogicalOp::EncryptedFilter { input, .. } => (Some(input), [None; 3]),
         LogicalOp::CartesianProduct { left, right } | LogicalOp::LeftOuterJoin { left, right } => {
             pattern_variables(left, out);
@@ -18816,6 +18907,7 @@ pub(crate) fn collect_bound_vars(op: &LogicalOp, out: &mut std::collections::Has
         LogicalOp::Filter { input, .. }
         | LogicalOp::VectorFilter { input, .. }
         | LogicalOp::TextFilter { input, .. }
+        | LogicalOp::TextPredicate { input, .. }
         | LogicalOp::Aggregate { input, .. }
         | LogicalOp::Project { input, .. }
         | LogicalOp::Sort { input, .. }
@@ -18855,6 +18947,7 @@ fn scan_filter_references_outside(
         LogicalOp::Filter { input, .. }
         | LogicalOp::VectorFilter { input, .. }
         | LogicalOp::TextFilter { input, .. }
+        | LogicalOp::TextPredicate { input, .. }
         | LogicalOp::Aggregate { input, .. }
         | LogicalOp::Project { input, .. }
         | LogicalOp::Sort { input, .. }
