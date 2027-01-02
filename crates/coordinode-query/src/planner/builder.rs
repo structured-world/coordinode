@@ -4645,6 +4645,11 @@ fn is_aggregate_expr(expr: &Expr) -> bool {
 ///   `vector_similarity(n.embedding, $query) >= $min`
 ///   `0.8 < vector_dot(n.embedding, $query)`
 ///
+/// The vector and the weight may belong to a row outside the pattern (a
+/// condition of an OPTIONAL MATCH or of a subquery): the filter reads that row
+/// too, as a generic one does, so such a condition keeps its score for the
+/// blend.
+///
 /// Returns Some(VectorFilter) if the predicate matches, None otherwise.
 fn try_extract_vector_filter(expr: &Expr, input: LogicalOp) -> Option<LogicalOp> {
     let Expr::BinaryOp { left, op, right } = expr else {
