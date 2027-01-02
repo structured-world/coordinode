@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::record_revisions::AskedRevisions;
+use crate::plan::expr::BinOp;
 use crate::plan::{Direction, LengthBound};
 use coordinode_core::graph::stats::StorageStats;
 use coordinode_core::graph::types::{Value, VectorConsistencyMode};
@@ -754,16 +755,8 @@ pub enum LogicalOp {
         query_vector: crate::plan::expr::Expr,
         /// Distance function name: "vector_distance", "vector_similarity", etc.
         function: String,
-        /// Comparison operator and threshold (e.g., < 0.5).
-        /// `true` = keep rows where function(vector, query) < threshold (distance).
-        /// `false` = keep rows where function(vector, query) > threshold (similarity).
-        less_than: bool,
-        /// Threshold value.
-        threshold: f64,
-        /// Optional decay field expression for COMPUTED VECTOR_DECAY.
-        /// When present, the effective score is `vector_score * decay_value`.
-        /// Detected from `vector_similarity(...) * decay_field > threshold` pattern.
-        decay_field: Option<crate::plan::expr::Expr>,
+        /// What the score has to satisfy for its row to pass.
+        condition: ScoreCondition,
         /// Graph predicate push-down decision. Populated by the
         /// `optimize_push_down` planner pass when the upstream input contains
         /// a `Traverse`. `None` means either the input does not contain a
@@ -800,10 +793,8 @@ pub enum LogicalOp {
         query_vector: crate::plan::expr::Expr,
         /// Distance function name.
         function: String,
-        /// Comparison: true = keep where distance < threshold.
-        less_than: bool,
-        /// Threshold value.
-        threshold: f64,
+        /// What the score has to satisfy for its row to pass.
+        condition: ScoreCondition,
         /// Source node variable (bound from input, used for result verification).
         source_variable: String,
         /// Target node variable (produced by this operator).
@@ -1493,15 +1484,25 @@ impl LogicalOp {
                 input,
                 vector_expr,
                 query_vector,
-                ..
-            }
-            | LogicalOp::VectorTopK {
-                input,
-                vector_expr,
-                query_vector,
+                condition,
                 ..
             }
             | LogicalOp::EdgeVectorSearch {
+                input,
+                vector_expr,
+                query_vector,
+                condition,
+                ..
+            } => {
+                f(OpChild::Op(input));
+                f(OpChild::Expr(vector_expr));
+                f(OpChild::Expr(query_vector));
+                f(OpChild::Expr(&mut condition.threshold));
+                if let Some(weight) = &mut condition.weight {
+                    f(OpChild::Expr(weight));
+                }
+            }
+            LogicalOp::VectorTopK {
                 input,
                 vector_expr,
                 query_vector,
@@ -1663,6 +1664,78 @@ fn for_each_set_expr(items: &mut [crate::plan::SetItem], f: &mut impl FnMut(OpCh
             SetItem::DocFunction { value_expr, .. } => f(OpChild::Expr(value_expr)),
             SetItem::AddLabel { .. } => {}
         }
+    }
+}
+
+/// What the score of a vector predicate has to satisfy for its row to pass:
+/// `score [* weight] <comparison> threshold`, each part meaning what it means
+/// in any other expression.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScoreCondition {
+    /// One of `<`, `<=`, `>` and `>=`.
+    pub comparison: BinOp,
+    /// The same for every row: a literal or a parameter.
+    pub threshold: crate::plan::expr::Expr,
+    /// What the score is multiplied by before it is compared: a value of the
+    /// row, such as a `COMPUTED VECTOR_DECAY` property, or a fixed one.
+    pub weight: Option<crate::plan::expr::Expr>,
+}
+
+impl ScoreCondition {
+    /// The threshold as far as it is known before the parameters are: what
+    /// estimates of selectivity go by, and never what a row is held to.
+    pub(crate) fn estimated_threshold(&self) -> f64 {
+        use crate::plan::expr::Expr;
+        match &self.threshold {
+            Expr::Literal(Value::Float(threshold)) => *threshold,
+            Expr::Literal(Value::Int(threshold)) => *threshold as f64,
+            _ => 0.5,
+        }
+    }
+
+    /// Whether it keeps the scores on the low side of its threshold.
+    pub(crate) fn keeps_below(&self) -> bool {
+        matches!(self.comparison, BinOp::Lt | BinOp::Lte)
+    }
+}
+
+/// As it follows the function in EXPLAIN: ` * decay >= 0.5`, ` * $w < -1`.
+impl std::fmt::Display for ScoreCondition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(weight) = &self.weight {
+            f.write_str(" * ")?;
+            explain_operand(weight, f)?;
+        }
+        f.write_str(match self.comparison {
+            BinOp::Lt => " < ",
+            BinOp::Lte => " <= ",
+            BinOp::Gt => " > ",
+            _ => " >= ",
+        })?;
+        explain_operand(&self.threshold, f)
+    }
+}
+
+/// A fixed operand of a [`ScoreCondition`] as it was written; a value of the
+/// row is a `decay`.
+fn explain_operand(
+    operand: &crate::plan::expr::Expr,
+    f: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+    use crate::plan::expr::{Expr, UnOp};
+    match operand {
+        Expr::Literal(Value::Float(number)) => write!(f, "{number}"),
+        Expr::Literal(Value::Int(number)) => write!(f, "{number}"),
+        Expr::Literal(other) => write!(f, "{other:?}"),
+        Expr::Parameter(name) => write!(f, "${name}"),
+        Expr::Unary { op, operand } => {
+            f.write_str(match op {
+                UnOp::Neg => "-",
+                UnOp::Not => "NOT ",
+            })?;
+            explain_operand(operand, f)
+        }
+        _ => f.write_str("decay"),
     }
 }
 
@@ -2146,10 +2219,10 @@ fn estimate_op_cost(
         }
 
         LogicalOp::VectorFilter {
-            input, threshold, ..
+            input, condition, ..
         } => {
             let (input_cost, input_rows) = estimate_op_cost(input, defaults, stats, hints);
-            let selectivity = (*threshold).clamp(0.01, 1.0);
+            let selectivity = condition.estimated_threshold().clamp(0.01, 1.0);
             let rows = input_rows * selectivity;
             (input_cost + input_rows * 1.0, rows)
         }
@@ -2261,11 +2334,11 @@ fn estimate_op_cost(
         LogicalOp::EdgeVectorSearch {
             input,
             strategy,
-            threshold,
+            condition,
             ..
         } => {
             let (input_cost, input_rows) = estimate_op_cost(input, defaults, stats, hints);
-            let selectivity = (*threshold).clamp(0.01, 1.0);
+            let selectivity = condition.estimated_threshold().clamp(0.01, 1.0);
             let cost_multiplier = match strategy {
                 EdgeVectorStrategy::GraphFirst => 1.0,
                 EdgeVectorStrategy::VectorFirst => 0.3, // HNSW is sub-linear
@@ -2504,11 +2577,6 @@ fn joined_on(left: &LogicalOp, right: &LogicalOp) -> Option<String> {
         on.push_str(start.variable);
     }
     Some(on)
-}
-
-/// The side of its threshold a vector predicate keeps.
-fn threshold_side(less_than: bool) -> &'static str {
-    if less_than { "<" } else { ">" }
 }
 
 /// The arrow a pattern writes a direction with.
@@ -2873,14 +2941,10 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
         LogicalOp::VectorFilter {
             input,
             function,
-            threshold,
-            less_than,
-            decay_field,
+            condition,
             push_down,
             ..
         } => {
-            let op = threshold_side(*less_than);
-            let decay_info = tag(decay_field.is_some(), " * decay");
             // Surface the push-down strategy on the operator line when the
             // planner attached a decision (graph→vector push-down).
             let strategy_info = push_down
@@ -2888,7 +2952,7 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
                 .map(|d| format!(", strategy={}", d.strategy.as_wire_str()))
                 .unwrap_or_default();
             output.push_str(&format!(
-                "{prefix}VectorFilter({function}{decay_info} {op} {threshold}{strategy_info})\n"
+                "{prefix}VectorFilter({function}{condition}{strategy_info})\n"
             ));
             explain_op(input, indent + 1, output);
         }
@@ -2896,14 +2960,12 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             input,
             edge_type,
             function,
-            threshold,
-            less_than,
+            condition,
             strategy,
             ..
         } => {
-            let op = threshold_side(*less_than);
             output.push_str(&format!(
-                "{prefix}EdgeVectorSearch(:{edge_type}, {function} {op} {threshold}, strategy: {strategy})\n"
+                "{prefix}EdgeVectorSearch(:{edge_type}, {function}{condition}, strategy: {strategy})\n"
             ));
             explain_op(input, indent + 1, output);
         }

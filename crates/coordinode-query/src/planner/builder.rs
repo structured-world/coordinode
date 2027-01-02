@@ -5,7 +5,8 @@
 //! operator in a new one.
 
 use super::logical::{
-    AggregateItem, LogicalOp, LogicalPlan, ProjectItem, YieldColumn, is_computed_key,
+    AggregateItem, LogicalOp, LogicalPlan, ProjectItem, ScoreCondition, YieldColumn,
+    is_computed_key,
 };
 use super::repeats::{RepeatGuard, repeat_guards};
 use crate::cypher::ast::{
@@ -2556,8 +2557,7 @@ fn extract_vector_label_prop<'a>(
 fn compute_push_down_decision(
     vector_expr: &crate::plan::expr::Expr,
     input: &LogicalOp,
-    threshold: f64,
-    less_than: bool,
+    condition: &ScoreCondition,
     enclosing_limit: Option<usize>,
     stats: Option<&dyn coordinode_core::graph::stats::StorageStats>,
 ) -> crate::planner::push_down::PushDownDecision {
@@ -2617,7 +2617,8 @@ fn compute_push_down_decision(
     // matches; for `vector_distance(...) < 0.1`, similarly selective. The
     // current heuristic is intentionally simple — neutral 0.5 unless the
     // threshold is extreme; it does not read the index's distribution.
-    let vector_selectivity = if less_than {
+    let threshold = condition.estimated_threshold();
+    let vector_selectivity = if condition.keeps_below() {
         // distance < threshold: lower threshold = fewer matches = lower selectivity
         (threshold * 0.5).clamp(0.001, 1.0)
     } else {
@@ -2713,9 +2714,7 @@ fn optimize_push_down_with_limit<'s>(
             vector_expr,
             query_vector,
             function,
-            less_than,
-            threshold,
-            decay_field,
+            condition,
             push_down,
         } => {
             // Recurse into input first so nested filters get a chance.
@@ -2732,8 +2731,7 @@ fn optimize_push_down_with_limit<'s>(
                 Some(compute_push_down_decision(
                     &vector_expr,
                     &new_input,
-                    threshold,
-                    less_than,
+                    &condition,
                     enclosing_limit,
                     stats(),
                 ))
@@ -2746,9 +2744,7 @@ fn optimize_push_down_with_limit<'s>(
                 vector_expr,
                 query_vector,
                 function,
-                less_than,
-                threshold,
-                decay_field,
+                condition,
                 push_down: decision,
             }
         }
@@ -2792,9 +2788,7 @@ fn optimize_edge_vector_search(op: LogicalOp) -> LogicalOp {
             vector_expr,
             query_vector,
             function,
-            less_than,
-            threshold,
-            decay_field,
+            condition,
             push_down: _,
         } => {
             // First, recursively optimize children
@@ -2835,7 +2829,8 @@ fn optimize_edge_vector_search(op: LogicalOp) -> LogicalOp {
                 // Vector selectivity approximation from threshold:
                 // For distance < T: selectivity ≈ T (most distance thresholds are 0.0-1.0)
                 // For similarity > T: selectivity ≈ 1.0 - T
-                let selectivity = if less_than {
+                let threshold = condition.estimated_threshold();
+                let selectivity = if condition.keeps_below() {
                     threshold.clamp(0.01, 1.0)
                 } else {
                     (1.0 - threshold).clamp(0.01, 1.0)
@@ -2851,8 +2846,7 @@ fn optimize_edge_vector_search(op: LogicalOp) -> LogicalOp {
                     vector_expr,
                     query_vector,
                     function,
-                    less_than,
-                    threshold,
+                    condition,
                     source_variable: source_var,
                     target_variable: target_var,
                     edge_variable: Some(edge_var),
@@ -2866,9 +2860,7 @@ fn optimize_edge_vector_search(op: LogicalOp) -> LogicalOp {
                 vector_expr,
                 query_vector,
                 function,
-                less_than,
-                threshold,
-                decay_field,
+                condition,
                 push_down: None,
             }
         }
@@ -3242,8 +3234,9 @@ fn rewrite_top_k_at_root(op: LogicalOp) -> LogicalOp {
 }
 
 /// The first `k` rows of `input` by the vector distance it projects as
-/// `alias`, or `input` back when it projects no such distance or the order is
-/// not the one its metric ranks by.
+/// `alias`, or `input` back when it projects no such distance, the order is
+/// not the one its metric ranks by, or only distinct rows are kept: the first
+/// `k` of those may come from more than `k` rows.
 fn top_k_by_alias(
     input: LogicalOp,
     alias: &str,
@@ -3253,7 +3246,7 @@ fn top_k_by_alias(
     let LogicalOp::Project {
         input: proj_input,
         mut items,
-        distinct,
+        distinct: false,
         asked_revisions,
     } = input
     else {
@@ -3270,7 +3263,7 @@ fn top_k_by_alias(
         return Err(Box::new(LogicalOp::Project {
             input: proj_input,
             items,
-            distinct,
+            distinct: false,
             asked_revisions,
         }));
     };
@@ -3297,7 +3290,7 @@ fn top_k_by_alias(
             predicate: None,
         }),
         items,
-        distinct,
+        distinct: false,
         asked_revisions,
     })
 }
@@ -3356,7 +3349,8 @@ fn project_preserves_vector_expr(
     false
 }
 
-/// Match `vector_distance(<vector_expr>, <query_vector>)` function call.
+/// Match `vector_distance(<vector_expr>, <query_vector>)` function call whose
+/// query is the same for every row: a top k evaluates it once.
 /// Returns `(vector_expr, query_vector, function_name)` if matched.
 fn match_vector_distance_call(
     expr: &crate::plan::expr::Expr,
@@ -3366,26 +3360,48 @@ fn match_vector_distance_call(
             name.as_str(),
             "vector_distance" | "vector_similarity" | "vector_dot" | "vector_manhattan"
         )
-        && args.len() == 2
+        && let [vector, query] = args.as_slice()
+        && is_same_for_every_row(query)
     {
-        return Some((args[0].clone(), args[1].clone(), name.clone()));
+        return Some((vector.clone(), query.clone(), name.clone()));
     }
     None
 }
 
 /// Match a `maxsim_score(doc_expr, query_expr)` call shape used by the
-/// MaxSimTopK rewrite. Returns `(doc_expr, query_expr)` when the call
-/// matches; otherwise `None`.
+/// MaxSimTopK rewrite, its query the same for every row. Returns
+/// `(doc_expr, query_expr)` when the call matches; otherwise `None`.
 fn match_maxsim_score_call(
     expr: &crate::plan::expr::Expr,
 ) -> Option<(crate::plan::expr::Expr, crate::plan::expr::Expr)> {
     if let crate::plan::expr::Expr::Call { name, args, .. } = expr
         && name == "maxsim_score"
-        && args.len() == 2
+        && let [doc, query] = args.as_slice()
+        && is_same_for_every_row(query)
     {
-        return Some((args[0].clone(), args[1].clone()));
+        return Some((doc.clone(), query.clone()));
     }
     None
+}
+
+/// Whether `expr` is made of literals and parameters alone. A call may answer
+/// each row anew (`rand()`), so none is taken for the same.
+fn is_same_for_every_row(expr: &crate::plan::expr::Expr) -> bool {
+    use crate::plan::expr::Expr as PExpr;
+    match expr {
+        PExpr::Literal(_) | PExpr::Parameter(_) => true,
+        PExpr::List(items) => items.iter().all(is_same_for_every_row),
+        PExpr::Map(fields) => fields.iter().all(|(_, v)| is_same_for_every_row(v)),
+        PExpr::Property { base, .. } => is_same_for_every_row(base),
+        PExpr::Unary { operand, .. } => is_same_for_every_row(operand),
+        PExpr::Binary {
+            left: a, right: b, ..
+        }
+        | PExpr::Subscript { base: a, index: b } => {
+            is_same_for_every_row(a) && is_same_for_every_row(b)
+        }
+        _ => false,
+    }
 }
 
 /// Validate that the ORDER BY direction matches the metric semantics.
@@ -4626,20 +4642,30 @@ fn is_aggregate_expr(expr: &Expr) -> bool {
 ///
 /// Detects patterns like:
 ///   `vector_distance(n.embedding, [1.0, 0.0]) < 0.5`
-///   `vector_similarity(n.embedding, $query) > 0.8`
+///   `vector_similarity(n.embedding, $query) >= $min`
+///   `0.8 < vector_dot(n.embedding, $query)`
 ///
 /// Returns Some(VectorFilter) if the predicate matches, None otherwise.
 fn try_extract_vector_filter(expr: &Expr, input: LogicalOp) -> Option<LogicalOp> {
-    // vector_fn(a, b) < threshold  or  vector_fn(a, b) > threshold
     let Expr::BinaryOp { left, op, right } = expr else {
         return None;
     };
-    let less_than = match op {
-        BinaryOperator::Lt | BinaryOperator::Lte => true,
-        BinaryOperator::Gt | BinaryOperator::Gte => false,
+    let mirrored = match op {
+        BinaryOperator::Lt => BinaryOperator::Gt,
+        BinaryOperator::Lte => BinaryOperator::Gte,
+        BinaryOperator::Gt => BinaryOperator::Lt,
+        BinaryOperator::Gte => BinaryOperator::Lte,
         _ => return None,
     };
-    let (call, decay_expr) = split_decay(left)?;
+    let (scored, comparison, threshold) = if is_fixed_operand(right) {
+        (left, *op, right)
+    } else if is_fixed_operand(left) {
+        (right, mirrored, left)
+    } else {
+        // The threshold is the row's own: keep as Filter.
+        return None;
+    };
+    let (call, weight) = split_weight(scored)?;
     let Expr::FunctionCall { name, args, .. } = call else {
         return None;
     };
@@ -4660,30 +4686,37 @@ fn try_extract_vector_filter(expr: &Expr, input: LogicalOp) -> Option<LogicalOp>
     if !is_vector_fn || !query_is_constant {
         return None;
     }
-    let threshold = match right.as_ref() {
-        Expr::Literal(Value::Float(f)) => *f,
-        Expr::Literal(Value::Int(i)) => *i as f64,
-        _ => return None, // non-literal threshold: keep as Filter
-    };
 
     Some(LogicalOp::VectorFilter {
         input: Box::new(input),
         vector_expr: super::lower_expr(vector_expr).ok()?,
         query_vector: super::lower_expr(query_vector).ok()?,
         function: name.clone(),
-        less_than,
-        threshold,
-        decay_field: decay_expr.map(super::lower_expr).transpose().ok()?,
+        condition: ScoreCondition {
+            comparison: super::expr_lower::lower_binop(comparison),
+            threshold: super::lower_expr(threshold).ok()?,
+            weight: weight.map(super::lower_expr).transpose().ok()?,
+        },
         push_down: None,
     })
 }
 
-/// The function call in `scored` and the decay it is multiplied by, if any:
-/// `vector_fn(a, b)`, `vector_fn(a, b) * decay` or `decay * vector_fn(a, b)`.
+/// Whether `expr` has one value for every row: a literal, a parameter, or
+/// either with a sign.
+fn is_fixed_operand(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) | Expr::Parameter(_) => true,
+        Expr::UnaryOp { expr, .. } => is_fixed_operand(expr),
+        _ => false,
+    }
+}
+
+/// The function call in `scored` and the weight it is multiplied by, if any:
+/// `vector_fn(a, b)`, `vector_fn(a, b) * weight` or `weight * vector_fn(a, b)`.
 ///
-/// The decay must be a property reference (e.g., `n._recency`), not a literal:
-/// `vector_similarity(...) * 0.5` stays in a generic Filter.
-fn split_decay(scored: &Expr) -> Option<(&Expr, Option<&Expr>)> {
+/// The weight is a value of the row (e.g., `n._recency`), a number or a
+/// parameter; a computed one stays in a generic Filter.
+fn split_weight(scored: &Expr) -> Option<(&Expr, Option<&Expr>)> {
     let Expr::BinaryOp {
         left,
         op: BinaryOperator::Mul,
@@ -4692,12 +4725,13 @@ fn split_decay(scored: &Expr) -> Option<(&Expr, Option<&Expr>)> {
     else {
         return Some((scored, None));
     };
-    let (call, decay) = match (left.as_ref(), right.as_ref()) {
-        (call @ Expr::FunctionCall { .. }, decay) => (call, decay),
-        (decay, call @ Expr::FunctionCall { .. }) => (call, decay),
+    let (call, weight) = match (left.as_ref(), right.as_ref()) {
+        (call @ Expr::FunctionCall { .. }, weight) => (call, weight),
+        (weight, call @ Expr::FunctionCall { .. }) => (call, weight),
         _ => return None,
     };
-    matches!(decay, Expr::PropertyAccess { .. } | Expr::Variable(_)).then_some((call, Some(decay)))
+    (matches!(weight, Expr::PropertyAccess { .. } | Expr::Variable(_)) || is_fixed_operand(weight))
+        .then_some((call, Some(weight)))
 }
 
 /// Find the last variable name from a logical operator (for traversal chaining).
@@ -5510,7 +5544,16 @@ fn parse_fusion_signature_neutral(
             }
             (qv, qt)
         }
-        PExpr::Parameter(_) | PExpr::Variable(_) => (Some(args[1].clone()), Some(args[1].clone())),
+        // The map itself is known at execution: each method reads its part.
+        query @ (PExpr::Parameter(_) | PExpr::Variable(_)) => {
+            let part = |key: &str| {
+                Some(PExpr::Property {
+                    base: Box::new(query.clone()),
+                    key: key.to_string(),
+                })
+            };
+            (part("vector"), part("text"))
+        }
         other => {
             return Err(PlanError::RrfScoreQueryShape {
                 got: format!("{other:?}"),

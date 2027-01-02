@@ -915,7 +915,11 @@ fn exact_float(v: Option<&Value>) -> Option<f64> {
 /// before evaluation.
 fn hybrid_score(weights: Option<&Value>, row: &Row) -> Value {
     let weight = |name: &str, default: f64| match weights {
-        Some(Value::Map(weights)) => exact_float(weights.get(name)).unwrap_or(default),
+        Some(Value::Map(weights)) => match weights.get(name) {
+            Some(Value::Float(weight)) => *weight,
+            Some(Value::Int(weight)) => *weight as f64,
+            _ => default,
+        },
         _ => default,
     };
     let text = exact_float(row.get("__text_score__"));
