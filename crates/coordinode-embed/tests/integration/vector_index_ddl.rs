@@ -130,7 +130,7 @@ impl HeldCoverage {
 }
 
 /// The bound of a statement over every write acknowledged by now.
-fn over_writes(db: &Database) -> ReadConcern {
+pub(super) fn over_writes(db: &Database) -> ReadConcern {
     ReadConcern {
         level: ReadConcernLevel::Majority,
         after_ts: Some(db.causal_receipt()),

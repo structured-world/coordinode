@@ -1706,7 +1706,10 @@ fn for_each_property_expr<'a>(
 }
 
 /// Call `f` on the expressions of SET `items`.
-fn for_each_set_expr<'a>(items: &'a mut [crate::plan::SetItem], f: &mut impl FnMut(OpChild<'a>)) {
+pub(super) fn for_each_set_expr<'a>(
+    items: &'a mut [crate::plan::SetItem],
+    f: &mut impl FnMut(OpChild<'a>),
+) {
     use crate::plan::SetItem;
     for item in items {
         match item {

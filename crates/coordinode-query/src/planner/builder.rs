@@ -58,6 +58,12 @@ pub enum PlanError {
     )]
     TextMatchPosition { location: &'static str },
 
+    #[error(
+        "text_match() cannot be evaluated on a text or a node the same clause may have changed \
+         by then; use it in a SET clause after this one"
+    )]
+    TextMatchChanged,
+
     #[error("wrong number of arguments: {function}() takes {takes}, got {got}")]
     AggregateArity {
         function: String,
@@ -4805,7 +4811,10 @@ fn apply_compound_where(predicate: &Expr, input: LogicalOp) -> Result<LogicalOp,
     for conj in &conjuncts {
         if try_extract_vector_filter(conj, LogicalOp::Empty).is_some() {
             vector_conjuncts.push(conj.clone());
-        } else if try_extract_text_filter(conj, LogicalOp::Empty).is_some() {
+        } else if let Some(LogicalOp::TextFilter { text_expr, .. }) =
+            try_extract_text_filter(conj, LogicalOp::Empty)
+            && !super::text_searches::is_of_outside(&input, &text_expr)
+        {
             text_conjuncts.push(conj.clone());
         } else if try_extract_encrypted_filter(conj, LogicalOp::Empty).is_some() {
             encrypted_conjuncts.push(conj.clone());
@@ -4816,17 +4825,6 @@ fn apply_compound_where(predicate: &Expr, input: LogicalOp) -> Result<LogicalOp,
 
     // If nothing was split (single predicate or no specialized), fast path
     if vector_conjuncts.is_empty() && text_conjuncts.is_empty() && encrypted_conjuncts.is_empty() {
-        // No specialized predicates found — try the original extraction on full predicate
-        // (handles cases where the top-level expression IS a vector/text/encrypted call, not AND)
-        if let Some(vf) = try_extract_vector_filter(predicate, input.clone()) {
-            return Ok(vf);
-        }
-        if let Some(tf) = try_extract_text_filter(predicate, input.clone()) {
-            return Ok(tf);
-        }
-        if let Some(ef) = try_extract_encrypted_filter(predicate, input.clone()) {
-            return Ok(ef);
-        }
         return Ok(LogicalOp::Filter {
             input: Box::new(input),
             predicate: super::lower_expr(predicate)?,

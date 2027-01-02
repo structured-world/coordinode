@@ -15,7 +15,7 @@ use coordinode_query::executor::{AdaptiveConfig, ExecutionContext, WriteStats, e
 use coordinode_query::index::{
     GenerationId, IndexDescriptor, IndexId, TextIndexConfig, TextIndexRegistry, VectorIndexRegistry,
 };
-use coordinode_query::planner::{build_logical_plan, estimate_cost};
+use coordinode_query::planner::{LogicalOp, build_logical_plan, estimate_cost};
 use coordinode_search::tantivy::TextIndex;
 use coordinode_search::tantivy::multi_lang::{MultiLangConfig, MultiLanguageTextIndex};
 use coordinode_storage::engine::core::StorageEngine;
@@ -4544,6 +4544,69 @@ fn text_match_filters_by_fulltext() {
     );
 
     assert_eq!(results.len(), 1, "only 1 article matches 'graph'");
+
+    // The index wired in directly answers the call wherever it stands.
+    let column = run_cypher_with_text_index(
+        "MATCH (a:Article) WHERE text_match(a.title, \"rust\") \
+         RETURN a.title, text_match(a.title, \"graph\") AS hit ORDER BY a.title",
+        engine,
+        &mut interner,
+        &multi_idx,
+    );
+    let hits: Vec<_> = column.iter().map(|row| row["hit"].clone()).collect();
+    assert_eq!(hits, [Value::Bool(true), Value::Bool(false)]);
+}
+
+/// The answers of a `text_match` in an expression stay on the rows until the
+/// operators above have read them, so the statement is charged for each whole:
+/// the entry and the value in it.
+#[test]
+fn text_match_answers_are_charged_with_their_values() {
+    let fx = test_engine();
+    let mut interner = FieldInterner::new();
+    const ROWS: u64 = 50;
+    for id in 1..=ROWS {
+        let title = [("title", Value::String("rust".into()))];
+        insert_node(&fx.engine, 1, id, "Article", &title, &mut interner);
+    }
+    let ast = parse("MATCH (a:Article) RETURN text_match(a.title, null)").unwrap();
+    let mut plan = build_logical_plan(&ast).unwrap();
+    let LogicalOp::Project { input, .. } = plan.root.clone() else {
+        panic!("a projection: {:?}", plan.root);
+    };
+    let LogicalOp::TextPredicate {
+        input: scan,
+        column,
+        ..
+    } = input.as_ref()
+    else {
+        panic!("the answers below it: {input:?}");
+    };
+    // Nothing passes the filter above, so only what its input held counts.
+    // It reads the title, so the scan brings it with and without the answers.
+    use coordinode_query::plan::expr::Expr;
+    let untitled = Expr::IsNull {
+        operand: Box::new(Expr::Property {
+            base: Box::new(Expr::Variable("a".into())),
+            key: "title".into(),
+        }),
+        negated: false,
+    };
+    let mut peak = |rows: &LogicalOp| {
+        plan.root = LogicalOp::Filter {
+            input: Box::new(rows.clone()),
+            predicate: untitled.clone(),
+        };
+        let allocator = NodeIdAllocator::resume_from(NodeId::from_raw(1000));
+        let mut ctx = make_test_ctx(&fx.engine, &mut interner, &allocator);
+        assert!(execute(&plan, &mut ctx).unwrap().is_empty());
+        ctx.budget.memory_peak()
+    };
+    let without = peak(scan);
+    let with = peak(&input);
+    let entry = coordinode_core::graph::types::map_entry_bytes(column);
+    let held = ROWS * (entry + core::mem::size_of::<Value>() as u64);
+    assert_eq!(with, without + held, "{without} bytes without the answers");
 }
 
 /// `text_match` over a directly wired index is membership: every matching

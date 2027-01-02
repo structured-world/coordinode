@@ -185,6 +185,10 @@ fn text_match_is_true_or_false_wherever_it_stands() {
             "EXISTS { MATCH (f:Paper) WHERE f.flag = true AND NOT text_match(n.title, $text) }",
             vec!["flagged", "go"],
         ),
+        (
+            "EXISTS { MATCH (f:Paper) WHERE f.flag = true AND text_match(n.title, $text) }",
+            vec!["rust"],
+        ),
     ]
     .into_iter()
     .filter_map(|(condition, expected)| {
@@ -261,6 +265,96 @@ fn text_match_answers_in_columns_sort_keys_and_later_clauses() {
     rows("MATCH (n:Paper) SET n.hit = text_match(n.title, 'rust')");
     let stored = rows("MATCH (n:Paper {name: 'go'}) RETURN n.hit AS hit");
     assert_eq!(stored[0]["hit"], Value::Bool(false));
+
+    // What a list is made of, and what a fold starts from, is read outside:
+    // a name either binds for its elements hides no node there.
+    for (shadowed, expected) in [
+        (
+            "[n IN [text_match(n.title, 'rust')] | n]",
+            Value::Array(vec![Value::Bool(true)]),
+        ),
+        (
+            "any(n IN [text_match(n.title, 'rust')] WHERE n)",
+            Value::Bool(true),
+        ),
+        (
+            "reduce(n = text_match(n.title, 'rust'), x IN [1] | n)",
+            Value::Bool(true),
+        ),
+        (
+            "reduce(hit = false, n IN [text_match(n.title, 'rust')] | n)",
+            Value::Bool(true),
+        ),
+    ] {
+        let found = rows(&format!(
+            "MATCH (n:Paper {{name: 'rust'}}) RETURN {shadowed} AS hits"
+        ));
+        assert_eq!(found[0]["hits"], expected, "{shadowed}");
+    }
+
+    // A condition of an OPTIONAL MATCH on the node outside it.
+    let optional = rows(
+        "MATCH (n:Paper) OPTIONAL MATCH (o:Paper) \
+         WHERE o.name = 'go' AND text_match(n.title, 'rust') \
+         RETURN n.name AS name, o.name AS other ORDER BY name",
+    );
+    assert_eq!(optional.len(), 2, "{optional:?}");
+    assert_eq!(optional[0]["other"], Value::Null);
+    assert_eq!(optional[1]["other"], text("go"));
+}
+
+/// The items of one SET apply in turn, and the text is searched before any
+/// of them: an answer about a text an earlier item may have changed would be
+/// stored wrong, so the statement is refused. In a SET of its own the call
+/// reads what the one before left.
+#[test]
+fn text_match_of_a_text_the_same_clause_changes_is_refused() {
+    let (mut db, _dir) = open_db();
+    db.execute_cypher("CREATE TEXT INDEX paper_title ON :Paper(title)")
+        .expect("create text index");
+    write_in_view(&mut db, ["CREATE (:Paper {title: 'golang'})"]);
+    for clause in [
+        "SET n.title = 'rust', n.hit = text_match(n.title, 'rust')",
+        "SET n = {title: 'rust'}, n.hit = text_match(n.title, 'rust')",
+        "SET n += {title: 'rust'}, n.hit = text_match(n.title, 'rust')",
+        "SET n += $changes, n.hit = text_match(n.title, 'rust')",
+        "CLONE NODE n AS c SET c.hit = text_match(c.title, 'rust')",
+        "RETYPE NODE n TO Article SET n.hit = text_match(n.title, 'rust')",
+    ] {
+        let refused = db
+            .execute_cypher(&format!("MATCH (n:Paper) {clause}"))
+            .expect_err(clause);
+        assert!(
+            refused.to_string().contains("the same clause"),
+            "{clause}: {refused}"
+        );
+    }
+    for (clause, hit) in [
+        (
+            "SET n.title = 'rust' SET n.hit = text_match(n.title, 'rust')",
+            true,
+        ),
+        (
+            "SET n.hit = text_match(n.title, 'rust'), n.title = 'golang'",
+            false,
+        ),
+        (
+            "SET n.other = 1, n += {more: 2}, n.hit = text_match(n.title, 'rust')",
+            false,
+        ),
+    ] {
+        write_in_view(
+            &mut db,
+            [
+                "MATCH (n:Paper) SET n.title = 'golang'".to_owned(),
+                format!("MATCH (n:Paper) {clause}"),
+            ],
+        );
+        let stored = db
+            .execute_cypher("MATCH (n:Paper) RETURN n.hit AS hit")
+            .expect("read");
+        assert_eq!(stored[0]["hit"], Value::Bool(hit), "{clause}");
+    }
 }
 
 /// The conditions beside a negated `text_match` still choose the access path:

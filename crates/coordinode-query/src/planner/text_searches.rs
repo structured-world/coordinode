@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use super::builder::{PlanError, op_children};
-use super::logical::{LogicalOp, LogicalPlan, OpChild, ProjectItem};
+use super::logical::{LogicalOp, LogicalPlan, OpChild, ProjectItem, for_each_set_expr};
+use crate::plan::SetItem;
 use crate::plan::expr::{BinOp, Expr, ExprChild};
 
 // Like computed grouping keys, this prefix cannot be a quoted Cypher name.
@@ -70,7 +71,7 @@ fn bind_operator(op: &mut LogicalOp, next: &mut usize) -> Result<(), PlanError> 
         LogicalOp::AttachDocument { .. } | LogicalOp::DetachDocument { .. } => {
             nowhere = Some("in a transfer condition");
         }
-        _ => {}
+        _ => refuse_changed_texts(op)?,
     }
     let mut source: Option<&mut LogicalOp> = None;
     let mut result = Ok(());
@@ -96,6 +97,75 @@ fn bind_operator(op: &mut LogicalOp, next: &mut usize) -> Result<(), PlanError> 
         }
     });
     result
+}
+
+/// Refuse a clause asking in one of its SET items about a text it changes
+/// before: the items apply in turn, while the search below the clause reads
+/// the texts as they were. Any variable may name the node asked about, so a
+/// change of the property through another one counts.
+fn refuse_changed_texts(op: &mut LogicalOp) -> Result<(), PlanError> {
+    let (items, made) = match op {
+        LogicalOp::Update { items, .. } => (items, None),
+        LogicalOp::CloneNode {
+            set_items, target, ..
+        } => (set_items, Some(&*target)),
+        // Its texts are in the indexes of the type it had.
+        LogicalOp::RetypeNode {
+            set_items,
+            variable,
+            ..
+        } => (set_items, Some(&*variable)),
+        // ON CONFLICT SET of MERGE NODES reads the nodes as they were.
+        _ => return Ok(()),
+    };
+    let mut changed = false;
+    for at in 0..items.len() {
+        let (before, rest) = items.split_at_mut(at);
+        for_each_set_expr(&mut rest[..1], &mut |child| {
+            if let OpChild::Expr(expr) = child {
+                for_each_searched_text(expr, &mut |owner, key| {
+                    changed |= made.is_some_and(|made| made == owner)
+                        || before.iter().any(|item| may_change(item, key));
+                });
+            }
+        });
+    }
+    if changed {
+        return Err(PlanError::TextMatchChanged);
+    }
+    Ok(())
+}
+
+/// Call `f` with the variable and the property of each `text_match` in
+/// `expr`. A subquery searches when it runs, past what was changed by then.
+fn for_each_searched_text(expr: &mut Expr, f: &mut dyn FnMut(&str, &str)) {
+    if let Expr::Call { name, args, .. } = expr
+        && is_text_match(name)
+        && let Some(Expr::Property { base, key }) = args.first()
+        && let Expr::Variable(owner) = base.as_ref()
+    {
+        f(owner, key);
+    }
+    expr.for_each_child_mut(&mut |child| {
+        if let ExprChild::Expr(child) = child {
+            for_each_searched_text(child, f);
+        }
+    });
+}
+
+/// Whether `item` may change the property `key` of the node it names.
+fn may_change(item: &SetItem, key: &str) -> bool {
+    match item {
+        SetItem::Property { property, .. } => property == key,
+        SetItem::PropertyPath { path, .. } => path.first().is_some_and(|root| root == key),
+        SetItem::DocFunction { variable, path, .. } => path.first().unwrap_or(variable) == key,
+        SetItem::MergeProperties {
+            expr: Expr::Map(entries),
+            ..
+        } => entries.iter().any(|(name, _)| name == key),
+        SetItem::ReplaceProperties { .. } | SetItem::MergeProperties { .. } => true,
+        SetItem::AddLabel { .. } => false,
+    }
 }
 
 /// Move the conjuncts of `predicate` that hold no `text_match` to a filter of
@@ -167,7 +237,6 @@ impl<'p> Place<'p> {
     }
 
     fn bind(&mut self, expr: &mut Expr) -> Result<(), PlanError> {
-        let outside = self.locals.len();
         match expr {
             // Bound against their own MATCH at lowering.
             Expr::CollectSubplan { .. }
@@ -183,10 +252,38 @@ impl<'p> Place<'p> {
                 }
                 return Ok(());
             }
-            Expr::ListComprehension { var, .. } | Expr::ListQuantifier { var, .. } => {
-                self.locals.push(var.clone());
+            // The list, and what a fold starts from, are read outside the
+            // names bound for its elements.
+            Expr::ListComprehension {
+                var,
+                list,
+                filter,
+                map,
+            } => {
+                self.bind(list)?;
+                let inside = [filter, map].into_iter().flatten().map(|expr| &mut **expr);
+                return self.bind_inside(&[var], inside);
             }
-            Expr::Reduce { acc, var, .. } => self.locals.extend([acc.clone(), var.clone()]),
+            Expr::ListQuantifier {
+                var,
+                list,
+                predicate,
+                ..
+            } => {
+                self.bind(list)?;
+                return self.bind_inside(&[var], [&mut **predicate]);
+            }
+            Expr::Reduce {
+                acc,
+                init,
+                var,
+                list,
+                step,
+            } => {
+                self.bind(init)?;
+                self.bind(list)?;
+                return self.bind_inside(&[acc, var], [&mut **step]);
+            }
             _ => {}
         }
         let mut result = Ok(());
@@ -197,8 +294,21 @@ impl<'p> Place<'p> {
                 result = self.bind(child);
             }
         });
-        self.locals.truncate(outside);
         result
+    }
+
+    /// [`Self::bind`] of `exprs`, evaluated with `names` bound around them.
+    fn bind_inside<'e>(
+        &mut self,
+        names: &[&mut String],
+        exprs: impl IntoIterator<Item = &'e mut Expr>,
+    ) -> Result<(), PlanError> {
+        let outside = self.locals.len();
+        self.locals
+            .extend(names.iter().map(|name| (**name).clone()));
+        let bound = exprs.into_iter().try_for_each(|expr| self.bind(expr));
+        self.locals.truncate(outside);
+        bound
     }
 
     /// The column with the answer of `text_match(args)`, asked for below.
@@ -608,6 +718,15 @@ pub(crate) fn proven_label<'p>(input: &'p LogicalOp, text: &Expr) -> Option<&'p 
         Binding::Carries(label) => Some(label),
         Binding::None | Binding::Unknown => None,
     }
+}
+
+/// Whether the node whose property `text` is comes from outside the rows of
+/// `input`, as the outer node of a subquery does: a filter of these rows has
+/// nothing to look up.
+pub(super) fn is_of_outside(input: &LogicalOp, text: &Expr) -> bool {
+    matches!(text, Expr::Property { base, .. }
+        if matches!(base.as_ref(), Expr::Variable(variable)
+            if matches!(binding(input, variable), Binding::None)))
 }
 
 /// How the rows of an operator bind a variable.

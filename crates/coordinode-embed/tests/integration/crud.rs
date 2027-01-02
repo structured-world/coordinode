@@ -8,7 +8,7 @@
 use coordinode_core::graph::types::Value;
 use coordinode_embed::Database;
 
-use super::vector_index_ddl::{after_writes, await_folded};
+use super::vector_index_ddl::{after_writes, await_folded, over_writes};
 
 /// Logic-test fixture — uses in-memory MemFs backing. The 9 CRUD
 /// tests that DON'T verify persistence semantics use this helper.
@@ -2109,6 +2109,69 @@ fn merge_nodes_updates_vector_index_on_target() {
     let found = after_writes(&db, nearest).unwrap();
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].get("id"), Some(&Value::Int(1)));
+}
+
+/// A merge reads the nodes it merges as any statement does: without a bound
+/// it leaves out nodes created while an earlier commit is in flight, and
+/// bounded by those writes it is not ready before that commit is complete.
+#[test]
+fn merge_nodes_bounded_by_its_nodes_finds_them_past_an_earlier_commit_in_flight() {
+    use coordinode_core::txn::read_concern::{ReadConcern, Readiness};
+    let mut db = open_db();
+    db.execute_cypher(
+        "CREATE VECTOR INDEX item_emb ON :Item(embedding) \
+         OPTIONS { metric: 'cosine', dimensions: 3 }",
+    )
+    .expect("create vector index");
+    await_folded(&db);
+
+    let pending = std::sync::Arc::clone(db.engine().pending_commits());
+    let oracle = db.engine().oracle().expect("the store's clock");
+    let (_, earlier) = pending
+        .admit_allocated(|| oracle.next().as_raw(), Vec::new(), Vec::new(), None)
+        .expect("an earlier commit in flight");
+    for (id, embedding) in [(1, "[1.0, 0.0, 0.0]"), (2, "[0.0, 1.0, 0.0]")] {
+        db.execute_cypher(&format!(
+            "CREATE (:Item {{id: {id}, embedding: {embedding}}})"
+        ))
+        .expect("create");
+    }
+
+    let merge = "MATCH (a:Item {id: 1}), (b:Item {id: 2}) \
+                 MERGE NODES (a, b) INTO a ON CONFLICT SET a.embedding = b.embedding \
+                 RETURN a.id AS id, a.embedding AS e";
+    let unbounded = db.execute_cypher(merge).expect("an ordinary merge");
+    assert!(unbounded.is_empty(), "its view stands below both nodes");
+
+    // Refused rather than waited for, so no timing decides what this shows.
+    let immediate = ReadConcern {
+        readiness: Readiness::Immediate,
+        ..over_writes(&db)
+    };
+    let refused = db.execute_cypher_shared(merge, None, None, Some(&immediate), None);
+    assert!(
+        matches!(
+            refused,
+            Err(coordinode_embed::DatabaseError::ReadNotReady { .. })
+        ),
+        "the bound needs the earlier commit: {refused:?}"
+    );
+
+    drop(earlier);
+    let taken_over = Value::Array([0.0, 1.0, 0.0].map(Value::Float).to_vec());
+    let merged = after_writes(&db, merge).expect("bounded by the nodes");
+    assert_eq!(merged.len(), 1, "the pair is merged: {merged:?}");
+    assert_eq!(merged[0].get("e"), Some(&taken_over));
+
+    let nearest = "MATCH (n:Item) \
+         WITH n, vector_similarity(n.embedding, [0.0, 1.0, 0.0]) AS s \
+         ORDER BY s DESC LIMIT 2 RETURN n.id AS id, n.embedding AS e";
+    let plan = db.explain_cypher(nearest).expect("explain");
+    assert!(plan.contains("HnswScan("), "not the index path:\n{plan}");
+    let found = after_writes(&db, nearest).expect("search");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].get("id"), Some(&Value::Int(1)));
+    assert_eq!(found[0].get("e"), Some(&taken_over));
 }
 
 /// Two MERGE NODES clauses in the same query: target binding from the first

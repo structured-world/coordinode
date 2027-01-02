@@ -7386,14 +7386,18 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             let search = resolve_text_search(query, language.as_ref())?;
             let mut rows = execute_op(input, ctx)?;
             ctx.budget.work(rows.len() as u64)?;
-            let answers =
-                text_predicate_answers(&rows, (text_expr, label.as_deref()), search, ctx)?;
-            // Each row keeps the answer until the operators above have read it.
-            let entry = coordinode_core::graph::types::map_entry_bytes(column);
-            ctx.hold(entry * rows.len() as u64)?;
-            for (row, answer) in rows.iter_mut().zip(answers) {
-                row.insert(column.clone(), answer);
-            }
+            // Each row keeps its answer until the operators above have read
+            // it, a value that allocates nothing: one charge for them all.
+            let answer = coordinode_core::graph::types::map_entry_bytes(column)
+                + core::mem::size_of::<Value>() as u64;
+            ctx.hold(answer * rows.len() as u64)?;
+            answer_text_predicate(
+                &mut rows,
+                column,
+                (text_expr, label.as_deref()),
+                search,
+                ctx,
+            )?;
             Ok(rows)
         }
 
@@ -16890,14 +16894,15 @@ fn labels_bound<'r>(
 
 /// What a text search matched for the nodes of some rows, each node by the
 /// index of its own label.
-struct TextMatches<'r> {
+struct TextMatches {
     /// The key a row has the label under; `None` when one index answers for
     /// every row.
     label_key: Option<String>,
-    by_label: Vec<(&'r str, HashMap<u64, f32>)>,
+    /// Owns the labels, so the rows they came from can take the answers.
+    by_label: Vec<(String, HashMap<u64, f32>)>,
 }
 
-impl TextMatches<'_> {
+impl TextMatches {
     /// The node `variable` is bound to in `row` with its score, if it
     /// matched.
     fn score(&self, row: &Row, variable: &str) -> Option<(u64, f32)> {
@@ -16922,14 +16927,14 @@ type MissingTextIndex<'m> = dyn Fn(&str, bool) -> Option<ExecutionError> + 'm;
 /// all of them, when there is one, else on that of each label the rows bring.
 /// `missing` answers for a label without an index. A failed search is
 /// described after `context`.
-fn text_matches_of_rows<'r>(
+fn text_matches_of_rows(
     registry: &crate::index::TextIndexRegistry,
-    (text, variable, proven, property): (&crate::plan::expr::Expr, &str, Option<&'r str>, &str),
-    rows: &'r [Row],
+    (text, variable, proven, property): (&crate::plan::expr::Expr, &str, Option<&str>, &str),
+    rows: &[Row],
     query: (&str, Option<&str>),
     (context, missing): (&str, &MissingTextIndex<'_>),
     ctx: &mut ExecutionContext<'_>,
-) -> Result<TextMatches<'r>, ExecutionError> {
+) -> Result<TextMatches, ExecutionError> {
     let proven = proven.filter(|label| registry.has_index(label, property));
     let bound = match proven {
         Some(label) => vec![(label, true)],
@@ -16950,7 +16955,7 @@ fn text_matches_of_rows<'r>(
         let found = text_index_matches(registry, target, query, context, ctx)?;
         for (label, scores) in labels.into_iter().zip(found) {
             match scores {
-                Some(scores) => by_label.push((label, scores)),
+                Some(scores) => by_label.push((label.to_owned(), scores)),
                 // Dropped since it was asked for.
                 None => {
                     if let Some(e) = missing(label, true) {
@@ -17064,16 +17069,45 @@ fn execute_text_filter(
     if rows.is_empty() {
         return Ok(Vec::new());
     }
-    // Every match is asked for: the predicate is membership, which a top-K
-    // cutoff would truncate.
-    let (variable, property) = match text_expr {
-        crate::plan::expr::Expr::Property { base, key } => match base.as_ref() {
-            crate::plan::expr::Expr::Variable(var) => (Some(var.as_str()), Some(key.as_str())),
-            _ => (None, Some(key.as_str())),
+    let (variable, _) = searched_text(text_expr);
+    let matches = text_predicate_matches(rows, (text_expr, proven), (query_string, language), ctx)?;
+
+    // Keep the rows whose variable is a matching node.
+    let mut results = Vec::new();
+    for row in rows {
+        if let Some((_, score)) = variable.and_then(|var| matches.score(row, var)) {
+            let mut out_row = row.clone();
+            store_text_score(&mut out_row, score_column, score);
+            results.push(out_row);
+        }
+    }
+
+    Ok(results)
+}
+
+/// The variable and the property `text` names, as far as it names them.
+fn searched_text(text: &crate::plan::expr::Expr) -> (Option<&str>, Option<&str>) {
+    use crate::plan::expr::Expr;
+    match text {
+        Expr::Property { base, key } => match base.as_ref() {
+            Expr::Variable(variable) => (Some(variable), Some(key)),
+            _ => (None, Some(key)),
         },
         _ => (None, None),
-    };
-    let matches = match (ctx.text_index_registry, variable, property) {
+    }
+}
+
+/// What a `text_match` of `text_expr` matches among the nodes `rows` bind.
+fn text_predicate_matches(
+    rows: &[Row],
+    (text_expr, proven): (&crate::plan::expr::Expr, Option<&str>),
+    (query_string, language): (&str, Option<&str>),
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<TextMatches, ExecutionError> {
+    let (variable, property) = searched_text(text_expr);
+    // Every match is asked for: the predicate is membership, which a top-K
+    // cutoff would truncate.
+    Ok(match (ctx.text_index_registry, variable, property) {
         // A label of the rows without an index is an error: its rows are not
         // silently left out.
         (Some(registry), Some(variable), Some(property)) => {
@@ -17095,7 +17129,7 @@ fn execute_text_filter(
         _ => TextMatches {
             label_key: None,
             by_label: vec![(
-                proven.unwrap_or_default(),
+                proven.unwrap_or_default().to_owned(),
                 ctx.text_index
                     .ok_or_else(|| text_match_missing_index_error(proven, property))?
                     .search_all(query_string, language)
@@ -17105,47 +17139,37 @@ fn execute_text_filter(
                     .collect(),
             )],
         },
-    };
-
-    // Keep the rows whose variable is a matching node.
-    let mut results = Vec::new();
-    for row in rows {
-        if let Some((_, score)) = variable.and_then(|var| matches.score(row, var)) {
-            let mut out_row = row.clone();
-            store_text_score(&mut out_row, score_column, score);
-            results.push(out_row);
-        }
-    }
-
-    Ok(results)
+    })
 }
 
-/// Whether the text of each of `rows` matches `search`, in their order: NULL
-/// where the row has no text, and everywhere for a NULL search.
-fn text_predicate_answers(
-    rows: &[Row],
+/// Put into `column` of each of `rows` whether its text matches `search`: NULL
+/// where the row has no text, and everywhere for a NULL search. The caller has
+/// paid for the answers.
+fn answer_text_predicate(
+    rows: &mut [Row],
+    column: &str,
     (text_expr, proven): (&crate::plan::expr::Expr, Option<&str>),
     search: Option<(&str, Option<&str>)>,
     ctx: &mut ExecutionContext<'_>,
-) -> Result<Vec<Value>, ExecutionError> {
-    use crate::plan::expr::Expr;
-
+) -> Result<(), ExecutionError> {
+    let answer_all = |rows: &mut [Row], answer: &Value| {
+        for row in rows {
+            row.insert(column.to_owned(), answer.clone());
+        }
+    };
     let Some(query) = search else {
-        return Ok(vec![Value::Null; rows.len()]);
+        answer_all(rows, &Value::Null);
+        return Ok(());
     };
     if rows.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    let (variable, property) = match text_expr {
-        Expr::Property { base, key } => match base.as_ref() {
-            Expr::Variable(variable) => (variable.as_str(), key.as_str()),
-            _ => return Err(text_match_missing_index_error(proven, Some(key))),
-        },
-        _ => return Err(text_match_missing_index_error(proven, None)),
+    let (Some(variable), property) = searched_text(text_expr) else {
+        return Err(text_match_missing_index_error(
+            proven,
+            searched_text(text_expr).1,
+        ));
     };
-    let registry = ctx
-        .text_index_registry
-        .ok_or_else(|| text_match_missing_index_error(proven, Some(property)))?;
     // A subquery may ask about a node only the row it runs for binds: one
     // answer for all of its own rows.
     let outer = ctx
@@ -17154,33 +17178,28 @@ fn text_predicate_answers(
         .filter(|outer| outer.contains_key(variable))
         .filter(|_| !rows.iter().any(|row| row.contains_key(variable)))
         .cloned();
-    let asked = outer.as_ref().map_or(rows, core::slice::from_ref);
+    let asked = outer.as_ref().map_or(&*rows, core::slice::from_ref);
 
     materialize_own_node_writes(ctx)?;
-    let missing = |label: &str, _| {
-        let label = (!label.is_empty()).then_some(label);
-        Some(text_match_missing_index_error(label, Some(property)))
-    };
-    let matches = text_matches_of_rows(
-        registry,
-        (text_expr, variable, proven, property),
-        asked,
-        query,
-        ("text search error", &missing),
-        ctx,
-    )?;
+    let matches = text_predicate_matches(asked, (text_expr, proven), query, ctx)?;
     let answer = |row: &Row| match eval_neutral(text_expr, row)? {
         Value::Null => Ok(Value::Null),
         // Only nodes are in a text index.
         _ if row_node_id(row, variable).is_none() => {
-            Err(text_match_missing_index_error(None, Some(property)))
+            Err(text_match_missing_index_error(None, property))
         }
         _ => Ok(Value::Bool(matches.score(row, variable).is_some())),
     };
     match &outer {
-        Some(outer) => Ok(vec![answer(outer)?; rows.len()]),
-        None => rows.iter().map(answer).collect(),
+        Some(outer) => answer_all(rows, &answer(outer)?),
+        None => {
+            for row in rows {
+                let answer = answer(row)?;
+                row.insert(column.to_owned(), answer);
+            }
+        }
     }
+    Ok(())
 }
 
 /// EncryptedFilter: SSE equality search via storage-backed token index.
@@ -17753,8 +17772,19 @@ fn collect_filter_variables(op: &LogicalOp, vars: &mut Vec<String>) {
             }
             collect_filter_variables(input, vars);
         }
+        // The column of its answers, which the operators above read, is made
+        // here; what it depends on is the node asked about.
+        LogicalOp::TextPredicate {
+            input,
+            text_expr,
+            column,
+            ..
+        } => {
+            vars.retain(|read| read != column);
+            collect_expr_vars(text_expr, vars);
+            collect_filter_variables(input, vars);
+        }
         LogicalOp::TextFilter { input, .. }
-        | LogicalOp::TextPredicate { input, .. }
         | LogicalOp::EncryptedFilter { input, .. }
         | LogicalOp::ShortestPath { input, .. } => collect_filter_variables(input, vars),
         _ => {}
