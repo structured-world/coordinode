@@ -230,18 +230,9 @@ What your program links to talk to the server is **Apache-2.0**: the wire defini
 
 The same code base is also available under a commercial licence as the Enterprise Edition (horizontal sharding, multi-tenancy, CRUSH placement, geo-distribution), for deployments that cannot meet the AGPL terms. Contact: enterprise@coordinode.com. The commercial licence never narrows the Community Edition: everything published here stays under AGPL-3.0-only, in full.
 
-## Support the project
+## Funding
 
-CoordiNode is developed by [Dmitry Prudnikov](https://github.com/polaz) and contributors. Donations go directly to the maintainer and fund development time.
+CoordiNode is developed by [Dmitry Prudnikov](https://github.com/polaz) and contributors.
 
-If you believe graph + vector + text should live in one engine under a genuine open-source license, you can support the work:
-
-<div align="center">
-
-![USDT TRC-20 Donation QR Code](assets/usdt-qr.svg)
-
-USDT (TRC-20), maintainer's personal wallet: `TFDsezHa1cBkoeZT5q2T49Wp66K8t2DmdA`
-
-</div>
-
-Sponsorship accelerates: the Bolt protocol so existing Neo4j drivers connect unchanged, SQL over the same engine, and hardening the cluster path that shipped in this release.
+[Donate to Structured World](https://sw.foundation/donate?repo=structured-world%2Fcoordinode)
+to support open source development.
