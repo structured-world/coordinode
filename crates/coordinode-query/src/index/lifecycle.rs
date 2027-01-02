@@ -483,7 +483,8 @@ pub struct IndexBuildConfig {
     /// places in the indexes, while the change is proved.
     pub reconcile_page: usize,
     /// Index entries one commit moves back into an index's own entries
-    /// once such a change concluded.
+    /// once such a change concluded, each part of the change it drops from
+    /// the index counted as one more.
     pub fold_page: usize,
     /// Bytes one commit of placement or folding may hold: the writes it
     /// stages and the rows it reads. A page that does not fit is halved and
@@ -499,7 +500,7 @@ pub const DEFAULT_MAINTENANCE_PAGE_BYTES: u64 = 64 * 1024 * 1024;
 /// by default.
 pub const DEFAULT_RECONCILE_PAGE: usize = 512;
 
-/// Index entries one fold commit moves by default.
+/// Index entries one fold commit moves, and parts it drops, by default.
 pub const DEFAULT_FOLD_PAGE: usize = 512;
 
 /// The most stored node rows a write reads by default to prove a value

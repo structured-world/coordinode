@@ -120,3 +120,146 @@ fn a_conclusion_never_brings_back_parts_a_fold_dropped() {
         "exactly the concluded parts, in force"
     );
 }
+
+/// Counts the attempts of a conclusion, letting the fold take one more step
+/// inside each of them when it would.
+struct Race {
+    attempts: std::sync::atomic::AtomicUsize,
+    /// One message lets the fold go on after the step it stands at.
+    go: std::sync::mpsc::Sender<()>,
+    /// One message for each step the fold committed.
+    stepped: parking_lot::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Race {
+    /// Run in the window of every attempt from the next one on.
+    fn enter_each_attempt(self: std::sync::Arc<Self>) {
+        *AFTER_LISTING.lock() = Some(Box::new(move || {
+            self.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.go.send(()).expect("the fold stands or waits its turn");
+            // A fold that gives way takes no step however long it is waited
+            // for: the time only bounds a run that is right.
+            let _stepped = self
+                .stepped
+                .lock()
+                .recv_timeout(std::time::Duration::from_millis(300));
+            self.enter_each_attempt();
+        }));
+    }
+}
+
+/// A change is concluded while the fold of an earlier one still has many
+/// parts to drop from the same label lookup, each in a commit of its own that
+/// lands within an attempt at the conclusion whenever the fold is free to
+/// take it. The conclusion lands at its first attempt, and the fold then goes
+/// on to its end.
+/// Bug prevented: every step of the fold refused one more attempt, and over
+/// enough parts the change ended as failed for a catalog that kept moving.
+#[test]
+fn a_conclusion_does_not_lose_to_every_step_of_a_fold() {
+    use super::super::test_env::TestEnv;
+    use std::time::{Duration, Instant};
+
+    const FOLDED: u64 = 4;
+
+    let env = TestEnv::open();
+    let indexes = LocalIndexStore::new(&env.engine);
+    let mut txn = env.begin();
+    let mut lookup = indexes
+        .publish_label_lookup_txn(&mut txn, IndexDescriptor::label_lookup())
+        .expect("publish the lookup")
+        .expect("a lookup");
+    commit(&mut txn).expect("commit the lookup");
+    drop(txn);
+    let (earlier, concluded) = (GenerationId::from_raw(1_000), GenerationId::from_raw(2_000));
+    for at in 0..FOLDED {
+        lookup.propose_parts(
+            env.label_id(&format!("Folded{at}")),
+            earlier,
+            GenerationId::from_raw(1_001 + 2 * at),
+            GenerationId::from_raw(1_002 + 2 * at),
+        );
+    }
+    lookup.conclude_parts(earlier, PartState::InForce);
+    lookup.propose_parts(
+        env.label_id("Probe"),
+        concluded,
+        GenerationId::from_raw(2_001),
+        GenerationId::from_raw(2_002),
+    );
+    let mut txn = env.begin();
+    indexes
+        .put_definition_txn(&mut txn, &lookup)
+        .expect("record the parts");
+    indexes
+        .put_certification_txn(
+            &mut txn,
+            &coordinode_modality::LabelCertificationRecord::accepted(
+                concluded,
+                vec!["Probe".to_string()],
+            ),
+            None,
+        )
+        .expect("accept the certification");
+    commit(&mut txn).expect("commit the change");
+    drop(txn);
+
+    // The fold of the earlier change stands after its first step.
+    let (go, goes) = std::sync::mpsc::channel::<()>();
+    let (step, stepped) = std::sync::mpsc::channel::<()>();
+    *super::super::AFTER_FOLD_STEP.lock() = Some(Box::new(move |_| {
+        step.send(()).unwrap_or_default();
+        goes.recv().unwrap_or_default();
+        false
+    }));
+    // A part a commit: as over parts of a page of entries each.
+    let builds = env.service_with(super::super::IndexBuildConfig {
+        fold_page: 1,
+        ..Default::default()
+    });
+    builds.shared.request_fold().expect("start the fold");
+    stepped
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the fold takes its first step");
+    let race = std::sync::Arc::new(Race {
+        attempts: std::sync::atomic::AtomicUsize::new(0),
+        go,
+        stepped: parking_lot::Mutex::new(stepped),
+    });
+    std::sync::Arc::clone(&race).enter_each_attempt();
+
+    builds.submit_certification(concluded).expect("submit");
+    let outcome = builds
+        .wait(concluded, Some(Duration::from_secs(20)))
+        .expect("wait");
+    // No candidate is published for it, so it withdraws the parts.
+    assert!(
+        matches!(&outcome, Some(IndexBuildOutcome::Failed(BuildError::Other(why)))
+            if why.contains("no longer published")),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        race.attempts.load(std::sync::atomic::Ordering::Acquire),
+        1,
+        "attempts at the conclusion"
+    );
+
+    // With nobody to stand for, the fold drops every part left.
+    *AFTER_LISTING.lock() = None;
+    drop(race);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let left = indexes
+            .load_definition(lookup.id)
+            .expect("load")
+            .expect("the lookup")
+            .selection;
+        if left.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "left unfolded: {left:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    builds.shutdown();
+}

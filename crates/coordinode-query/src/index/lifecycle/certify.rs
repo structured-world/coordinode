@@ -102,6 +102,7 @@ impl IndexBuildService {
         let env = self.shared.env.as_ref();
         let store = LocalIndexStore::new(env.engine());
         let page_bytes = self.shared.config.read().maintenance_page_bytes;
+        let held = self.shared.hold_folds();
         'moves: for () in move_attempts() {
             let Some((mut record, version)) = store.load_certification(generation).map_err(text)?
             else {
@@ -150,6 +151,8 @@ impl IndexBuildService {
             match committed {
                 Ok(()) => {
                     refresh_lookup(env, generation, page_bytes).map_err(text)?;
+                    // The fold is what is waited for now.
+                    drop(held);
                     let wait = self.shared.config.read().older_transactions_wait;
                     let until = std::time::Instant::now() + wait;
                     let left = self
@@ -564,6 +567,9 @@ impl Shared {
         let env = self.env.as_ref();
         let store = LocalIndexStore::new(env.engine());
         let page_bytes = self.config.read().maintenance_page_bytes;
+        // Kept through every attempt: a fold let in between two of them would
+        // refuse the next.
+        let _held = self.hold_folds();
         for () in move_attempts() {
             let Some((mut record, version)) = store.load_certification(generation).map_err(text)?
             else {

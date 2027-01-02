@@ -241,6 +241,7 @@ impl Unfolded {
             stop: None,
             registry: None,
             dropped: None,
+            turns: None,
             page: 16,
             page_bytes: 1 << 20,
         }
@@ -753,7 +754,8 @@ fn a_write_begun_after_a_folds_commit_is_not_refused_for_it() {
     })
     .expect("folded");
 
-    assert_eq!((folded, written), (4, 4));
+    // A step for each of the two indexes, dropping both its parts.
+    assert_eq!((folded, written), (4, 2));
     let (lookup, version) = registry.label_lookup_published().expect("the lookup");
     assert_eq!(
         (lookup.selection, version),
@@ -790,7 +792,76 @@ fn a_write_bound_before_a_folds_commit_is_refused() {
     })
     .expect("folded");
 
-    assert_eq!(refused, 4);
+    // At the one rewrite of each of the two indexes.
+    assert_eq!(refused, 2);
+}
+
+/// One commit of a fold drops as many parts as its page has places for, an
+/// entry it moves taking one place as well, and nothing is lost between the
+/// pages: every entry ends in the index's own scope.
+/// Bug prevented: each part took a commit of its own however little it held,
+/// and every one of hundreds refused the writes it overlapped.
+// Which scope an entry stands in is what a store hides from its readers.
+#[allow(clippy::disallowed_types)]
+#[test]
+fn a_fold_drops_the_parts_a_page_has_room_for_together() {
+    use coordinode_core::index::encoding::generation_ranges;
+    use coordinode_storage::engine::partition::Partition;
+
+    const LABELS: u64 = 5;
+    // Entries in the gained part of the first label: shape tag, generation,
+    // then the rest of a key, which a fold does not look into.
+    const ENTRIES: u8 = 3;
+
+    // (places in a page, commits the fold takes): a part whose last entry took
+    // the last place goes with it.
+    for (page, commits) in [(13, 1), (12, 2), (3, 4), (1, 12)] {
+        let (unfolded, holder) = Unfolded::above(unknown);
+        holder.end();
+        // The lookup has a part of each kind already.
+        let mut lookup = unfolded.stored(unfolded.lookup.id).expect("the lookup");
+        let change = GenerationId::from_raw(1_000);
+        for at in 1..LABELS {
+            lookup.propose_parts(
+                unfolded.label(&format!("Thing{at}")),
+                change,
+                GenerationId::from_raw(1_001 + 2 * at),
+                GenerationId::from_raw(1_002 + 2 * at),
+            );
+        }
+        lookup.conclude_parts(change, PartState::InForce);
+        unfolded.put(&lookup);
+        let (gained, _) = generation_ranges(GenerationId::from_raw(1_001))[0].clone();
+        let (own, own_end) = generation_ranges(lookup.generation)[0].clone();
+        let mut txn = unfolded.begin();
+        for at in 0..ENTRIES {
+            let key = [gained.as_slice(), &[at]].concat();
+            txn.put(Partition::Idx, &key, &[at]).expect("an entry");
+        }
+        commit(&mut txn).expect("commit the entries");
+        drop(txn);
+
+        let mut steps = 0;
+        let folded = Fold {
+            page,
+            ..unfolded.whole_fold()
+        }
+        .run(&mut |step| {
+            steps += 1;
+            commit(step)
+        })
+        .expect("folded");
+
+        assert_eq!((folded, steps), (2 * LABELS, commits), "pages of {page}");
+        assert_eq!(unfolded.parts(), [], "pages of {page}");
+        let moved: Vec<u8> = unfolded
+            .engine
+            .range_scan(Partition::Idx, &own, &own_end)
+            .expect("scan")
+            .map(|entry| entry.into_inner().expect("read").1[0])
+            .collect();
+        assert_eq!(moved, [0, 1, 2], "pages of {page}");
+    }
 }
 
 /// A change is published over indexes whose earlier parts a fold took back

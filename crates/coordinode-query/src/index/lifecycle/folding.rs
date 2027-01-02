@@ -13,7 +13,7 @@ use coordinode_modality::{LocalIndexStore, PartState, SelectionPart, StoreError}
 
 use super::{Shared, panic_message};
 use crate::index::build::BackfillError;
-use crate::index::reconcile::Fold;
+use crate::index::reconcile::{Fold, FoldTurns, FoldsHeld};
 
 /// Whether a fold is asked for and how far the folding is.
 #[derive(Default)]
@@ -22,6 +22,9 @@ pub(super) struct FoldRequests {
     /// Signalled, under `state`, when a part is dropped, when a pass ends
     /// and when the executor does.
     moved: parking_lot::Condvar,
+    /// Where the fold stands aside for a change of the definitions it
+    /// rewrites.
+    turns: FoldTurns,
 }
 
 #[derive(Default)]
@@ -42,8 +45,11 @@ impl FoldRequests {
     /// Wake everyone waiting for a fold once the service is stopping. No
     /// executor starts after this returns.
     pub(super) fn stop(&self) {
-        let _state = self.state.lock();
-        self.moved.notify_all();
+        {
+            let _state = self.state.lock();
+            self.moved.notify_all();
+        }
+        self.turns.wake();
     }
 
     /// [`Self::signal`] for a caller that does not hold the state.
@@ -85,7 +91,27 @@ fn wake_on_cancel(shared: &Arc<Shared>, cancelled: &mut Thrown<'_>) {
 
 const STOPPING: &str = "the index build service is shutting down";
 
+impl super::IndexBuildService {
+    /// Have the fold of concluded parts stand aside for one change of what a
+    /// type implies, for as long as the answer is kept: it rewrites the same
+    /// definitions, once for every part it drops. Taken before the change
+    /// reads the catalog and dropped before anything waits for a fold.
+    /// Returns once the step asked for before it has ended, within the time a
+    /// catalog change waits for the commits it overlaps: the fold goes on by a
+    /// step between changes that leave no gap.
+    pub fn hold_folds(&self) -> FoldsHeld<'_> {
+        self.shared.hold_folds()
+    }
+}
+
 impl Shared {
+    /// [`IndexBuildService::hold_folds`](super::IndexBuildService::hold_folds).
+    pub(super) fn hold_folds(&self) -> FoldsHeld<'_> {
+        self.folding
+            .turns
+            .hold(crate::executor::runner::CATALOG_ADMISSION_WAIT)
+    }
+
     /// Ask for every part a concluded change left to be folded, starting the
     /// executor when none runs. Waits for nothing.
     ///
@@ -221,6 +247,7 @@ impl Shared {
             stop: Some(&self.stopping),
             registry: Some(env.registry()),
             dropped: Some(&|| self.folding.moved_on()),
+            turns: Some(&self.folding.turns),
             page: config.fold_page,
             page_bytes: config.maintenance_page_bytes,
         }

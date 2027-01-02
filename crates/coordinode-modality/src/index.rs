@@ -404,8 +404,9 @@ pub trait IndexStore {
 
     /// Stage the move of up to `limit` entries of the key scope `part`, of
     /// both shapes, into the scope `base`, each keyed the same past its
-    /// generation, as `txn` sees them. Returns whether `part` held no more:
-    /// then it is empty once `txn` commits.
+    /// generation, as `txn` sees them. Returns how many were moved when
+    /// `part` held no more, and is then empty once `txn` commits; `None` when
+    /// it holds entries past the `limit`.
     ///
     /// # Errors
     ///
@@ -416,7 +417,7 @@ pub trait IndexStore {
         part: GenerationId,
         base: GenerationId,
         limit: usize,
-    ) -> StoreResult<bool>;
+    ) -> StoreResult<Option<usize>>;
 
     /// Apply one unit of mutations straight to the engine as one batch, for a
     /// context that has no log to replicate them through.
@@ -2464,7 +2465,7 @@ impl IndexStore for LocalIndexStore<'_> {
         part: GenerationId,
         base: GenerationId,
         limit: usize,
-    ) -> StoreResult<bool> {
+    ) -> StoreResult<Option<usize>> {
         use coordinode_core::index::encoding::GENERATION_PREFIX_LEN;
         // Streamed from the step's view straight into its writes: the step
         // keeps no page of its own, only the one key it rewrites. The view
@@ -2486,7 +2487,7 @@ impl IndexStore for LocalIndexStore<'_> {
             {
                 // One entry past the limit tells the scope holds more.
                 if moved == limit {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let (key, value) = guard.into_inner()?;
                 txn.delete(Partition::Idx, &key)?;
@@ -2501,7 +2502,7 @@ impl IndexStore for LocalIndexStore<'_> {
                 moved += 1;
             }
         }
-        Ok(true)
+        Ok(Some(moved))
     }
 
     fn apply_unreplicated(&self, mutations: &[Mutation]) -> StoreResult<()> {

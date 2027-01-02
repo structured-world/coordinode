@@ -2499,7 +2499,10 @@ fn a_cancellation_does_not_claim_a_fold_it_outwaited() {
 fn a_cancellation_answers_for_its_own_parts_only() {
     let env = env();
     let change = Concluding::over(&env);
-    let builds = env.service_with(IndexBuildConfig::default());
+    let builds = env.service_with(IndexBuildConfig {
+        fold_page: 1,
+        ..IndexBuildConfig::default()
+    });
     let mut own = 2;
     *AFTER_FOLD_STEP.lock() = Some(Box::new(move |emptied| {
         own -= u32::from(emptied);
@@ -2524,6 +2527,7 @@ fn a_cancellation_does_not_wait_for_the_rest_of_the_pass() {
     let change = Concluding::over(&env);
     let builds = env.service_with(IndexBuildConfig {
         older_transactions_wait: Duration::from_secs(2),
+        fold_page: 1,
         ..IndexBuildConfig::default()
     });
     let (end, ended) = std::sync::mpsc::channel::<()>();

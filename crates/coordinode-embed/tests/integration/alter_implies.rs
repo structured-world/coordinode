@@ -12,6 +12,16 @@ fn things() -> Database {
     with_things(Database::open_in_memory().expect("open"))
 }
 
+/// Have each step of the fold of `db` drop one part, for a test that stops it
+/// between two of them: `entries` is how many the part to drop first holds.
+fn fold_a_part_at_a_time(db: &Database, entries: usize) {
+    db.set_index_build_config(coordinode_query::index::IndexBuildConfig {
+        // The entries and the part itself leave no place for the next one.
+        fold_page: entries + 1,
+        ..db.index_build_config()
+    });
+}
+
 /// [`things`] in `db`.
 fn with_things(mut db: Database) -> Database {
     for ddl in [
@@ -385,6 +395,8 @@ fn while_the_fold_lands_then<T>(
     db.execute_cypher("CREATE (:Task {title: 'x'}), (:Task {title: 'y'}), (:Thing {title: 'z'})")
         .expect("nodes");
     let db = &db;
+    // The two tasks are what the change brings to `:Thing`.
+    fold_a_part_at_a_time(db, 2);
     let held = Held::under(db, "ALTER NODE TYPE Task SET IMPLIES (Thing)");
     let engine = db.engine_shared();
     // The fold stops for the journal to be taken once `steps` have committed.
@@ -714,6 +726,7 @@ fn a_change_overlapping_one_being_proved_is_refused_at_once() {
 #[test]
 fn a_change_resumes_the_fold_it_overlaps() {
     let mut db = things();
+    fold_a_part_at_a_time(&db, 0);
     db.execute_cypher("CREATE NODE TYPE Chore WITH (title: STRING)")
         .expect("type");
     let (stopped, at_stop) = std::sync::mpsc::channel();
@@ -774,6 +787,7 @@ fn counts_agree_with_scans_across_every_transition() {
 
     // The fold stops after its first step: the change is in force with its
     // parts still kept apart.
+    fold_a_part_at_a_time(&db, 3);
     *coordinode_query::index::lifecycle::AFTER_FOLD_STEP.lock() = Some(Box::new(|_| true));
     db.execute_cypher("ALTER NODE TYPE Task SET IMPLIES (Thing)")
         .expect("gain");

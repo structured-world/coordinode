@@ -31706,6 +31706,9 @@ fn execute_alter_node_type_implies(
         paid.shrink(paid.bytes() - asked);
         let mut unchanged = false;
         let mut staged = None;
+        // The fold of an earlier change rewrites the definitions this one
+        // adds its parts to.
+        let folds = builds.hold_folds();
         let committed = ctx.commit_catalog_change_at(CatalogSync::AtAnswer, |txn| {
             let store = LocalSchemaStore::new(engine);
             let budget = coordinode_modality::index::WriteBudget::of(txn);
@@ -31792,6 +31795,8 @@ fn execute_alter_node_type_implies(
             staged = Some((before, !affected.is_empty(), op));
             Ok(())
         });
+        // A refusal may be waited out below, for that very fold.
+        drop(folds);
         ctx.forget_label_schema(label);
         if unchanged {
             ctx.report_label_in_force(label)?;

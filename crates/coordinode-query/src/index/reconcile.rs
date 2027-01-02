@@ -36,6 +36,10 @@ use super::build::{BackfillError, Landing, PagePace, check_stop, landed, landing
 use super::membership::CatalogMembership;
 use super::registry::{Carried, place_entry, record_lookup};
 
+mod turns;
+pub(crate) use turns::FoldTurns;
+pub use turns::FoldsHeld;
+
 /// A page's budget of `bytes`, holding first the `held` bytes the pass
 /// carries into it from the pages before. Nothing of the page exists before
 /// this returns, so a page that cannot hold what the pass carries is refused
@@ -586,7 +590,11 @@ pub(crate) struct Fold<'a> {
     /// Told of each part dropped, once the writers know the definition
     /// without it: those waiting for that part need not wait for the rest.
     pub dropped: Option<&'a dyn Fn()>,
-    /// Entries one fold transaction moves (at least one).
+    /// Where the fold stands aside for the changes rewriting the same
+    /// definitions: between two of its steps, never within one.
+    pub turns: Option<&'a FoldTurns>,
+    /// Entries one fold transaction moves and parts it drops, together (at
+    /// least one).
     pub page: usize,
     /// Bytes one fold transaction may stage, scratch included.
     pub page_bytes: u64,
@@ -622,14 +630,15 @@ impl Fold<'_> {
             prefix: None,
         };
         let mut dropped = 0u64;
-        // A step's page is the entries it moves.
+        // A step's page is the entries it moves and the parts it drops.
         let mut pace = PagePace::new(self.page);
         loop {
             check_stop(self.stop)?;
+            let step = self.turns.map(|turns| turns.step(self.stop)).transpose()?;
             // One budget per step, before anything is read: the definitions
             // it reads, then what it stages and the scratch it grows.
             let step_budget = std::sync::Arc::new(QueryBudget::new(self.page_bytes));
-            let Some((def, part)) = concluded_part(&store, &step_budget)? else {
+            let Some(def) = concluded_definition(&store, &step_budget)? else {
                 return Ok(dropped);
             };
             let Some(version) = store.definition_version_as(&def)? else {
@@ -641,28 +650,13 @@ impl Fold<'_> {
             // What the step stages is charged to the same bytes, each write
             // before it is buffered.
             txn.charge_writes_to(Some(step_budget));
-            let empty = if holds_members(part) {
-                match store.move_scope_page_txn(&mut txn, part.part, def.generation, pace.size) {
-                    Ok(empty) => empty,
-                    Err(error) => {
-                        retry_smaller(&mut pace, error.into())?;
-                        continue;
-                    }
+            let (emptied, next_def) = match self.stage_step(&store, &mut txn, &def, pace.size) {
+                Ok(staged) => staged,
+                Err(error) => {
+                    retry_smaller(&mut pace, error.into())?;
+                    continue;
                 }
-            } else {
-                store.clear_txn(&mut txn, part.part)?;
-                true
             };
-            let mut next_def = None;
-            if empty {
-                let mut folded = def.clone();
-                folded.drop_part(part.part);
-                if def.index_type == IndexType::Labels && !folded.has_parts_for(part.label) {
-                    settle_count(self.engine, &mut txn, part)?;
-                }
-                store.put_definition_txn(&mut txn, &folded)?;
-                next_def = Some(folded);
-            }
             // Until the registry holds the definition this commit writes,
             // whoever writes the index reads the stored one: a transaction
             // begun once the commit shows would otherwise be refused for a
@@ -675,9 +669,11 @@ impl Fold<'_> {
             let committed = commit(&mut txn);
             let refused_for_a_write = matches!(committed, Err(CommitError::Conflict(_)));
             if !landed(committed)? {
-                // The step's view is not held through the wait.
+                // Neither the step's view nor its turn is held through the
+                // wait.
                 drop(txn);
                 drop(committing);
+                drop(step);
                 // The definition's write may be above several commits in
                 // flight, any other only shows that the view is held.
                 let below = view.filter(|_| refused_for_a_write);
@@ -685,21 +681,68 @@ impl Fold<'_> {
                 continue;
             }
             pace.committed();
-            dropped += u64::from(empty);
+            dropped += emptied;
             if let (Some(registry), Some(folded)) = (self.registry, next_def) {
                 registry
                     .register_published(self.engine, folded.id)
                     .map_err(StoreError::from)?;
             }
             drop(committing);
-            if empty && let Some(dropped) = self.dropped {
+            drop(step);
+            if emptied != 0
+                && let Some(dropped) = self.dropped
+            {
                 dropped();
             }
             #[cfg(any(test, feature = "test-hooks"))]
-            if super::lifecycle::fold_stops_after(empty) {
+            if super::lifecycle::fold_stops_after(emptied != 0) {
                 return Err(BackfillError::Stopped);
             }
         }
+    }
+
+    /// Stage in `txn` one step over the concluded parts of `def`: as many of
+    /// them as a page of `page` holds, one after another, an entry moved and a
+    /// part dropped taking one place each, a part emptied by the last place
+    /// going with it. The definition is rewritten once
+    /// for all the parts dropped, every rewrite refusing the writers still
+    /// bound to the one before. Returns how many were, with the definition
+    /// without them; none when the page ended within the first.
+    fn stage_step(
+        &self,
+        store: &LocalIndexStore<'_>,
+        txn: &mut Transaction<'_>,
+        def: &IndexDefinition,
+        page: usize,
+    ) -> Result<(u64, Option<IndexDefinition>), StoreError> {
+        let mut left = page;
+        let mut emptied = 0u64;
+        let mut folded = None;
+        for part in def.selection.iter().filter(|p| is_concluded(p)) {
+            if holds_members(*part) {
+                match store.move_scope_page_txn(txn, part.part, def.generation, left)? {
+                    Some(moved) => left -= moved,
+                    None => break,
+                }
+            } else {
+                store.clear_txn(txn, part.part)?;
+            }
+            let folded = folded.get_or_insert_with(|| def.clone());
+            folded.drop_part(part.part);
+            if def.index_type == IndexType::Labels && !folded.has_parts_for(part.label) {
+                settle_count(self.engine, txn, *part)?;
+            }
+            emptied += 1;
+            // The place of the part itself, and one for the next to begin in.
+            if left <= 1 {
+                break;
+            }
+            left -= 1;
+        }
+        if let Some(folded) = &folded {
+            store.put_definition_txn(txn, folded)?;
+        }
+        Ok((emptied, folded))
     }
 
     /// Wait for the commits in flight below `below` that refused a step
@@ -727,23 +770,25 @@ impl Fold<'_> {
     }
 }
 
-/// An index with a part of a change to its label that is concluded, and that
-/// part; `None` when there is no such part. The definition comes without its
-/// vector and text configurations and is written back by the step: only a
-/// label lookup or a B-tree index, which have none, keeps parts.
-fn concluded_part(
+/// Whether the change `part` belongs to is concluded, so that the part is the
+/// fold's to drop.
+fn is_concluded(part: &SelectionPart) -> bool {
+    part.state != PartState::Proposed
+}
+
+/// An index with a part of a concluded change to its label; `None` when there
+/// is none. The definition comes without its vector and text configurations
+/// and is written back by the step: only a label lookup or a B-tree index,
+/// which have none, keeps parts.
+fn concluded_definition(
     store: &LocalIndexStore<'_>,
     budget: &QueryBudget,
-) -> Result<Option<(IndexDefinition, SelectionPart)>, BackfillError> {
-    let concluded = |p: &SelectionPart| p.state != PartState::Proposed;
+) -> Result<Option<IndexDefinition>, BackfillError> {
     let next = store
-        .definitions_with_part(concluded, budget)?
+        .definitions_with_part(is_concluded, budget)?
         .into_iter()
-        .find_map(|def| {
-            let part = *def.selection.iter().find(|p| concluded(p))?;
-            Some((def, part))
-        });
-    if let Some((def, _)) = &next
+        .next();
+    if let Some(def) = &next
         && !matches!(def.index_type, IndexType::Labels | IndexType::BTree)
     {
         return Err(StoreError::Invariant(format!(

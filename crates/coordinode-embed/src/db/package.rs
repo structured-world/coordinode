@@ -689,6 +689,9 @@ impl Database {
             declared.constraints.iter().map(|c| c.label.as_str()),
         )?;
         drop(names);
+        // The fold of an earlier change rewrites the definitions this one may
+        // add its parts to; an overlap with it is waited out by the caller.
+        let _folds = self.index_builds.hold_folds();
         let mut txn = self.begin_catalog_txn();
         txn.charge_writes_to(Some(budget));
         // The commit acts for the principal, checked where the log applies
