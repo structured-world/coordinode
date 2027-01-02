@@ -2082,13 +2082,130 @@ fn a_loss_of_vectors_is_judged_by_whole_records_and_keeps_the_survivors() {
 /// the latest, and the store did not open.
 #[test]
 fn nodes_come_back_past_a_checkpoint_only_claimed() {
-    nodes_come_back_past(Cut::Claimed);
+    nodes_come_back_past(Cut::Claimed, NodeLoss::Recorded);
 }
 
 /// As the above, the later one cut short at its last step.
 #[test]
 fn nodes_come_back_past_a_checkpoint_without_its_marker() {
-    nodes_come_back_past(Cut::Unmarked);
+    nodes_come_back_past(Cut::Unmarked, NodeLoss::Recorded);
+}
+
+/// The tree of the nodes lost its manifest, and with it the word of what it
+/// holds of the journal; nothing recorded a rebuild before the open. The
+/// checkpoint and the journal since hold every row, and the open brings them
+/// back. Bug prevented: the open refused the store for the journal's purged
+/// beginning, which the checkpoint holds.
+#[test]
+fn nodes_come_back_when_their_manifest_is_lost() {
+    for cut in [Cut::Claimed, Cut::Unmarked] {
+        nodes_come_back_past(cut, NodeLoss::Manifest);
+    }
+}
+
+/// As above, where nothing proves the nodes: the checkpoint is another
+/// store's or holds no nodes, or the journal since lacks an entry. Every open
+/// refuses, and leaves the whole tables and the journal as they are.
+#[test]
+fn lost_nodes_nothing_proves_are_refused_at_every_open() {
+    use coordinode_storage::error::StorageError;
+
+    /// What keeps the checkpoint and the journal from proving the nodes.
+    #[derive(Debug, Clone, Copy)]
+    enum Unproved {
+        Foreign,
+        WithoutNodes,
+        Gap,
+    }
+    for unproved in [Unproved::Foreign, Unproved::WithoutNodes, Unproved::Gap] {
+        let dir = TempDir::new().expect("tempdir");
+        let base = store_past_a_checkpoint(&dir, |_| ());
+        let nodes = tree_dir(dir.path(), Partition::Node);
+        let root = checkpoint_root(dir.path());
+        assert!(corrupt_post_checkpoint_tables(&nodes.join("tables"), &root) > 0);
+        let held = checkpoint_table_names(&nodes.join("tables"), &root);
+        let mut intact = files_under(&nodes.join("tables"));
+        intact.retain(|(path, bytes)| !bytes.is_empty() && in_checkpoint(path, &held));
+        assert!(!intact.is_empty(), "no table of the tree is whole");
+        lose_manifest(&nodes);
+        let journal = dir.path().join("oplog").join("0");
+        match unproved {
+            Unproved::Foreign => {
+                let other = TempDir::new().expect("tempdir");
+                let theirs = store_past_a_checkpoint(&other, |_| ());
+                std::fs::remove_dir_all(&base).expect("remove ours");
+                std::fs::rename(theirs, &base).expect("put theirs in its place");
+            }
+            Unproved::WithoutNodes => {
+                std::fs::remove_dir_all(tree_dir(&base, Partition::Node)).expect("remove");
+            }
+            Unproved::Gap => {
+                let mut segments = files_under(&journal);
+                // Neither the first one left nor the one written last.
+                let at = segments.len() / 2;
+                let (lost, _) = segments.swap_remove(at);
+                std::fs::remove_file(lost).expect("lose a segment");
+            }
+        }
+        let entries = files_under(&journal);
+        let mut left = None;
+        for nth in 0..2 {
+            let refused = crate::Database::open(dir.path())
+                .err()
+                .unwrap_or_else(|| unreachable!("{unproved:?}, open {nth}: served"));
+            assert!(
+                matches!(
+                    &refused,
+                    crate::DatabaseError::Storage(failure)
+                        if matches!(failure.cause(), Some(StorageError::CoverageUnprovable { .. }))
+                ),
+                "{unproved:?}, open {nth}: {refused:?}"
+            );
+            assert!(
+                files_under(&journal) == entries,
+                "{unproved:?}, open {nth}: the journal changed"
+            );
+            let tables = files_under(&nodes.join("tables"));
+            for (path, bytes) in &intact {
+                assert!(
+                    tables.iter().any(|(_, left)| left == bytes),
+                    "{unproved:?}, open {nth}: the whole table {path:?} is gone"
+                );
+            }
+            // The first open repairs the tree's structure; a refusal after
+            // it finds nothing more to change.
+            let first = left.get_or_insert_with(|| tables.clone());
+            assert!(*first == tables, "{unproved:?}, open {nth}: tables changed");
+        }
+    }
+}
+
+/// Every file under `dir` with its bytes, in name order.
+fn files_under(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let bytes = std::fs::read(&path).expect("read");
+                files.push((path, bytes));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// How the nodes written past a checkpoint are lost.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum NodeLoss {
+    /// A check found the damage and recorded the rebuild.
+    Recorded,
+    /// The tree's manifest is gone too, and nothing recorded a rebuild.
+    Manifest,
 }
 
 /// How far a later checkpoint got.
@@ -2113,11 +2230,16 @@ fn node_row(i: u32) -> (Vec<u8>, Vec<u8>) {
     )
 }
 
-fn nodes_come_back_past(cut: Cut) {
+/// Eight nodes in `dir`, a checkpoint after the fourth and the journal purged
+/// up to what that one needs: it alone holds the first rows. `then` runs on
+/// the open store last. Returns the checkpoint.
+fn store_past_a_checkpoint(dir: &TempDir, then: impl FnOnce(&StorageEngine)) -> PathBuf {
     use coordinode_storage::engine::oplog_journal::OplogJournalConfig;
 
-    let dir = TempDir::new().expect("tempdir");
-    let aside = TempDir::new().expect("tempdir");
+    // The store takes the identity its checkpoints are sealed with.
+    let named = crate::Database::open(dir.path()).expect("a new store");
+    named.found_deployment().expect("name the store");
+    drop(named);
     let root = checkpoint_root(dir.path());
     // An entry a segment, so the purge ends where the checkpoint's need does.
     let journal = OplogJournalConfig {
@@ -2125,33 +2247,42 @@ fn nodes_come_back_past(cut: Cut) {
         max_segment_entries: 1,
         ..OplogJournalConfig::default()
     };
-    let put_node = |engine: &StorageEngine, i: u32| {
-        let (key, record) = node_row(i);
-        put(engine, u64::from(i), PartitionId::Node, &key, &record);
-    };
-    let later = aside.path().join("later");
-    {
-        let oracle = Arc::new(TimestampOracle::new());
-        let config = durable_cfg(&dir);
-        let engine = StorageEngine::open_embedded_with_journal(&config, oracle, journal)
+    let oracle = Arc::new(TimestampOracle::new());
+    let engine =
+        StorageEngine::open_embedded_with_journal(&durable_cfg(dir), Arc::clone(&oracle), journal)
             .expect("open_embedded_with_journal");
-        for i in 1..=4 {
-            put_node(&engine, i);
-        }
-        engine.persist().expect("persist");
-        let base = create_checkpoint(&engine, &root).expect("checkpoint");
-        for i in 5..=8 {
-            put_node(&engine, i);
-        }
-        engine.persist().expect("persist");
-        // Only the checkpoint holds the first rows from here on.
-        let floor = engine.checkpoint_replay_floor(&base).expect("floor");
-        engine
-            .oplog_purge_expired(4_000_000_000, floor)
-            .expect("purge");
-        let held = engine.oplog_read_since(0).expect("read").expect("journal");
-        let rows = held.iter().filter(|entry| entry.ts <= 4).count();
-        assert_eq!(rows, 0, "the journal still has the first rows");
+    let put_node = |i: u32| {
+        let (key, record) = node_row(i);
+        let ts = oracle.next().as_raw();
+        put(&engine, ts, PartitionId::Node, &key, &record);
+        ts
+    };
+    let first: Vec<u64> = (1..=4).map(put_node).collect();
+    engine.persist().expect("persist");
+    let base = create_checkpoint(&engine, &root).expect("checkpoint");
+    for i in 5..=8 {
+        put_node(i);
+    }
+    engine.persist().expect("persist");
+    let floor = engine.checkpoint_replay_floor(&base).expect("floor");
+    engine
+        .oplog_purge_expired(4_000_000_000, floor)
+        .expect("purge");
+    let held = engine.oplog_read_since(0).expect("read").expect("journal");
+    assert!(
+        held.iter().all(|entry| !first.contains(&entry.ts)),
+        "the journal still has the first rows"
+    );
+    then(&engine);
+    base
+}
+
+fn nodes_come_back_past(cut: Cut, loss: NodeLoss) {
+    let dir = TempDir::new().expect("tempdir");
+    let aside = TempDir::new().expect("tempdir");
+    let root = checkpoint_root(dir.path());
+    let later = aside.path().join("later");
+    store_past_a_checkpoint(&dir, |engine| {
         match cut {
             Cut::Claimed => std::fs::create_dir(&later).expect("mkdir"),
             Cut::Unmarked => {
@@ -2160,12 +2291,17 @@ fn nodes_come_back_past(cut: Cut) {
                     .expect("unmark");
             }
         }
-        // As a check that found the damage below leaves it.
-        let nodes = engine.tree_id(Partition::Node);
-        engine.owe_rebuild(nodes).expect("owe the rebuild");
-    }
+        if loss == NodeLoss::Recorded {
+            // As a check that found the damage below leaves it.
+            let nodes = engine.tree_id(Partition::Node);
+            engine.owe_rebuild(nodes).expect("owe the rebuild");
+        }
+    });
     let nodes = tree_dir(dir.path(), Partition::Node);
     assert!(corrupt_post_checkpoint_tables(&nodes.join("tables"), &root) > 0);
+    if loss == NodeLoss::Manifest {
+        lose_manifest(&nodes);
+    }
     let named = format!(
         "{}{:020}",
         coordinode_storage::engine::rebuild::CHECKPOINT_PREFIX,
