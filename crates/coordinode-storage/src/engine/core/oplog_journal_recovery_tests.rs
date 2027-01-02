@@ -1200,6 +1200,8 @@ fn a_routine_fold_writes_only_the_trees_its_entries_reached() {
     let mut config = rig.config();
     config.oplog_segment_max_entries = 512;
     config.oplog_retention_secs = 1;
+    // A background merge would take a table back out of the count.
+    config.compaction_workers = 0;
     let (engine, oracle) = rig.open_with(&config);
     let tables = |engine: &StorageEngine| -> Vec<usize> {
         Partition::all()
