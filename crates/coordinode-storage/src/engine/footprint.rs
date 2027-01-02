@@ -29,7 +29,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Weak};
 
 use crate::engine::config::EndpointConfig;
@@ -447,7 +447,9 @@ impl Footprint {
             on_counting: parking_lot::Mutex::new(None),
         });
         footprint.charge_existing()?;
-        footprint.pend_if_over();
+        if let Some((committed, ceiling)) = footprint.pend_if_over(limit) {
+            footprint.note_pending(committed, ceiling);
+        }
         Ok(footprint)
     }
 
@@ -478,27 +480,32 @@ impl Footprint {
     }
 
     /// Hold the store's own growth to what the endpoint holds and was
-    /// promised now and [`Self::over_limit_room`], when that is more than the
-    /// limit: the limit is then pending. Nothing is removed to meet it;
+    /// promised now and [`Self::over_limit_room`], when that is more than
+    /// `limit`: the limit is then pending. Nothing is removed to meet it;
     /// client writes are refused until the footprint fits, and the ceiling
-    /// follows the space freed down to it.
-    fn pend_if_over(&self) {
-        let limit = self.limit();
+    /// follows the space freed down to it. Returns what is committed and the
+    /// ceiling, when it is pending.
+    fn pend_if_over(&self, limit: u64) -> Option<(u64, u64)> {
         // What admitted writes hold is promised already: the ceiling leaves
         // it room to land.
         let committed = self.committed();
         if limit == 0 || committed <= limit {
             self.pending.store(0, Ordering::Release);
-            return;
+            return None;
         }
         // Bounded by what the endpoint can hold.
         let ceiling = committed + self.over_limit_room();
         self.pending.store(ceiling, Ordering::Release);
+        Some((committed, ceiling))
+    }
+
+    /// Say that the limit is pending.
+    fn note_pending(&self, committed: u64, ceiling: u64) {
         tracing::warn!(
             endpoint = %self.id,
             charged_bytes = self.charged(),
             committed_bytes = committed,
-            hard_limit_bytes = limit,
+            hard_limit_bytes = self.limit(),
             pending_ceiling_bytes = ceiling,
             "the endpoint holds more than its hard limit: client writes are refused \
              until reclamation brings it under the limit; nothing is deleted to meet it"
@@ -508,25 +515,27 @@ impl Footprint {
     /// Lower the pending ceiling to what the endpoint holds now and
     /// [`Self::over_limit_room`], ending it once the endpoint fits its limit.
     fn follow_pending(&self) {
+        if self.pending.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        // No write is let in under the ceiling between the count and the new
+        // one: it would land past it.
+        let promising = self.promising();
         let pending = self.pending.load(Ordering::Acquire);
         if pending == 0 {
             return;
         }
         let limit = self.limit();
         let committed = self.committed();
-        if committed <= limit {
-            if self
-                .pending
-                .compare_exchange(pending, 0, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                tracing::info!(endpoint = %self.id, hard_limit_bytes = limit, "the endpoint fits its hard limit again");
-            }
+        if committed > limit {
+            // Bounded by what the endpoint can hold.
+            let ceiling = pending.min(committed + self.over_limit_room());
+            self.pending.store(ceiling, Ordering::Release);
             return;
         }
-        // Bounded by what the endpoint can hold.
-        self.pending
-            .fetch_min(committed + self.over_limit_room(), Ordering::AcqRel);
+        self.pending.store(0, Ordering::Release);
+        drop(promising);
+        tracing::info!(endpoint = %self.id, hard_limit_bytes = limit, "the endpoint fits its hard limit again");
     }
 
     /// The endpoint's id.
@@ -584,11 +593,27 @@ impl Footprint {
 
     /// Change the limit and the reserve without a restart. A limit below what
     /// the endpoint already holds deletes nothing: growth is refused until
-    /// reclamation brings the footprint under it.
+    /// reclamation brings the footprint under it. Writes let in before the
+    /// change land all through it.
     pub fn set_limit(&self, limit: u64, reserve: u64) {
-        self.limit.store(limit, Ordering::Release);
+        // No write is let in under the limit from before, past the new one.
+        let promising = self.promising();
         self.reserve.store(reserve.min(limit), Ordering::Release);
-        self.pend_if_over();
+        let before = self.limit();
+        if before == 0 || limit < before {
+            // The ceiling stands before the limit falls: a write let in that
+            // landed between the two would be refused.
+            self.pend_if_over(limit);
+        }
+        self.limit.store(limit, Ordering::Release);
+        // Growth is either in the count below or sees the new limit once it
+        // is charged: pairs with the fence in `take`.
+        fence(Ordering::SeqCst);
+        let pending = self.pend_if_over(limit);
+        drop(promising);
+        if let Some((committed, ceiling)) = pending {
+            self.note_pending(committed, ceiling);
+        }
         self.room_changed();
         // A changed limit may let the journal reclaimer remove what it held
         // back, with no flush running or failed to say so; it decides
@@ -702,8 +727,9 @@ impl Footprint {
         if limit == 0 {
             return Ok(self.admission(0));
         }
-        let ceiling = self.ceiling(class);
         let promising = self.promising();
+        // Changed only under what is held here.
+        let ceiling = self.ceiling(class);
         // Read before the charged bytes: a write landing between the two
         // counts twice, never not at all.
         let admitted = self.admitted();
@@ -793,7 +819,7 @@ impl Footprint {
             // bytes back.
             self.follow_pending();
         }
-        let limit = self.enforced_limit();
+        let mut limit = self.enforced_limit();
         if limit == 0 {
             self.charged.fetch_add(bytes, Ordering::AcqRel);
             return Ok(());
@@ -848,7 +874,21 @@ impl Footprint {
                     self.give(bytes);
                     charged = self.charged.load(Ordering::Acquire);
                 }
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    // The limit may have fallen since it was read: judged
+                    // again by the new one, past which this would take the
+                    // room of writes let in. Pairs with the fence in
+                    // `set_limit`.
+                    fence(Ordering::SeqCst);
+                    let now = self.enforced_limit();
+                    if next <= now {
+                        return Ok(());
+                    }
+                    drop(promising);
+                    self.give(bytes);
+                    limit = now;
+                    charged = self.charged.load(Ordering::Acquire);
+                }
                 Err(now) => charged = now,
             }
         }

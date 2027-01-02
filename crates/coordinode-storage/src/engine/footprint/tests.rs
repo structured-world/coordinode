@@ -882,6 +882,81 @@ fn the_pending_ceiling_only_comes_down() {
     assert_eq!(footprint.enforced_limit(), 8 * UNIT);
 }
 
+/// A write let in before the limit falls below what the endpoint holds lands
+/// at any moment of the change. Refused there, a consensus log stops for good.
+#[test]
+fn a_write_let_in_lands_while_the_limit_is_lowered() {
+    let dir = tempfile::tempdir().unwrap();
+    let footprint = opened(dir.path(), 64 * UNIT);
+    let log = footprint.file(&dir.path().join("log"));
+    log.grow_to(20 * UNIT).unwrap();
+    let let_in = footprint.admit(UNIT, Admit::Recovery).unwrap();
+    let landed = Arc::new(parking_lot::Mutex::new(None));
+    footprint.on_next_counting({
+        let (log, landed) = (Arc::clone(&log), Arc::clone(&landed));
+        move || *landed.lock() = Some(log.grow_to(21 * UNIT).map_err(|e| e.to_string()))
+    });
+    footprint.set_limit(8 * UNIT, UNIT);
+    assert_eq!(landed.lock().take(), Some(Ok(())));
+    drop(let_in);
+    assert_eq!(log.bytes(), 21 * UNIT);
+}
+
+/// A write let in under the pending ceiling as the endpoint comes to fit its
+/// limit lands: the ceiling does not end on a count that missed it.
+#[test]
+fn a_write_let_in_as_the_pending_ceiling_ends_lands() {
+    let dir = tempfile::tempdir().unwrap();
+    let footprint = opened(dir.path(), 64 * UNIT);
+    let old = footprint.file(&dir.path().join("old"));
+    let log = footprint.file(&dir.path().join("log"));
+    old.grow_to(20 * UNIT).unwrap();
+    footprint.set_limit(8 * UNIT, 0);
+
+    let admitting = Arc::new(parking_lot::Mutex::new(None));
+    footprint.on_next_counting({
+        let (footprint, admitting) = (Arc::clone(&footprint), Arc::clone(&admitting));
+        move || {
+            let (judged, seen) = std::sync::mpsc::channel();
+            let waiting = judged.clone();
+            footprint.on_next_waiting(move || waiting.send(()).unwrap());
+            *admitting.lock() = Some(std::thread::spawn(move || {
+                let admitted = footprint.admit(10 * UNIT, Admit::Recovery);
+                // Nobody listens when it waited.
+                judged.send(()).ok();
+                admitted
+            }));
+            seen.recv().unwrap();
+        }
+    });
+    old.truncate_to(5 * UNIT);
+    let admitted = admitting.lock().take().unwrap().join().unwrap();
+    match admitted {
+        Ok(_held) => log.grow_to(10 * UNIT).expect("a write let in lands"),
+        Err(refused) => assert!(matches!(refused, StorageError::CapacityExhausted { .. })),
+    }
+}
+
+/// Growth judged under a limit lowered before it is charged is judged again:
+/// it takes no room of a write let in under the new limit.
+#[test]
+fn growth_under_way_meets_the_lowered_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let footprint = opened(dir.path(), 64 * UNIT);
+    let log = footprint.file(&dir.path().join("log"));
+    log.grow_to(4 * UNIT).unwrap();
+    let let_in = footprint.admit(UNIT, Admit::Recovery).unwrap();
+    footprint.on_next_taking({
+        let footprint = Arc::clone(&footprint);
+        move || footprint.set_limit(8 * UNIT, 0)
+    });
+    let table = footprint.file(&dir.path().join("table"));
+    assert!(table.grow_to(10 * UNIT).is_err(), "past the lowered limit");
+    log.grow_to(5 * UNIT).expect("a write let in lands");
+    drop(let_in);
+    assert_eq!(footprint.pending_limit(), None);
+}
+
 /// A path finds the footprint of the deepest endpoint root holding it, and
 /// an endpoint without a hard limit has none.
 #[test]
