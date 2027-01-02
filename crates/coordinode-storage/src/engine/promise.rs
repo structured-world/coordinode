@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 
 use lsm_tree::fs::{Fs, FsFile, FsOpenOptions};
 
-use crate::engine::footprint::{Admit, Footprints};
+use crate::engine::footprint::{Admit, Footprints, TakingConsensusRoom};
 use crate::error::{StorageError, StorageResult};
 
 /// The name the second copy's slots share, in the root of the endpoint that
@@ -304,8 +304,10 @@ pub fn write_copy(
     let sum = crc32c::crc32c(&bytes);
     bytes.extend_from_slice(&sum.to_le_bytes());
 
+    // Held for the write as well, which charges the file ahead of itself.
+    let _room = TakingConsensusRoom::enter();
     let path = &slot_path(dir, target);
-    charge_record(footprints, path, bytes.len() as u64)?;
+    charge_promise(footprints, path, bytes.len() as u64)?;
     writer.failed = Some(target);
     let mut file = create_charged(fs, path, footprints)?;
     file.write_all(&bytes)
@@ -330,7 +332,7 @@ pub fn write_copy(
 /// of the store's own is admitted as recovery work against the whole limit
 /// beside what is already promised, so it takes the reserve client writes
 /// leave and never the room of an admitted write or a flush. Only the growth
-/// of the file is new.
+/// of the file is new. The room kept for the consensus is not the record's.
 pub(crate) fn charge_record(footprints: &Footprints, path: &Path, len: u64) -> StorageResult<()> {
     let (Some(footprint), Some(charge)) = (footprints.for_path(path), footprints.file(path)) else {
         return Ok(());
@@ -342,6 +344,19 @@ pub(crate) fn charge_record(footprints: &Footprints, path: &Path, len: u64) -> S
         None
     };
     charge.charge_to(len)
+}
+
+/// [`charge_record`] for the copy of a consensus promise: where room is kept
+/// for the consensus the copy, written by a thread [`TakingConsensusRoom`],
+/// takes that, whatever else is promised, with all the write charges ahead of
+/// it.
+fn charge_promise(footprints: &Footprints, path: &Path, len: u64) -> StorageResult<()> {
+    match (footprints.for_path(path), footprints.file(path)) {
+        (Some(footprint), Some(charge)) if footprint.consensus_room() > 0 => {
+            charge.charge_appending(len)
+        }
+        _ => charge_record(footprints, path, len),
+    }
 }
 
 /// Open the file at `path`, charged by [`charge_record`], empty and for

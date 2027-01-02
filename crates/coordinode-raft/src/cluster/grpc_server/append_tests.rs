@@ -135,7 +135,17 @@ impl Member {
             }
         })
         .await
-        .expect("the room of a request answered never came back");
+        .unwrap_or_else(|_| {
+            // A member whose log met the limit keeps its room for good.
+            panic!(
+                "the room of a request answered never came back: {} admitted, {} charged, \
+                 limit {}, {:?}",
+                self.footprint.admitted(),
+                self.footprint.charged(),
+                self.footprint.enforced_limit(),
+                self.node.raft().metrics().borrow_watched().clone(),
+            )
+        });
     }
 
     /// The end of the log once the entry of [`Self::request`] following

@@ -13,8 +13,8 @@ trap 'rm -r "$COORDINODE_COLUMNAR_HANDOFF_DIR"' EXIT
 step() {
   local name="$1"
   shift
-  cargo nextest run --locked -p coordinode-storage --lib "$@" \
-    --ignore-default-filter --run-ignored only --no-tests fail \
+  scripts/ci/nextest.sh --locked -p coordinode-storage --lib "$@" \
+    -- --ignore-default-filter --run-ignored only --no-tests fail \
     -E "test(/::columnar_handoff::${name}/)"
 }
 

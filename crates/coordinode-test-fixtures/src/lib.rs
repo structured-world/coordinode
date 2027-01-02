@@ -260,6 +260,13 @@ pub fn member_engine_at(dir: &std::path::Path) -> Arc<StorageEngine> {
     )]))
 }
 
+/// What the path of every file under `dir` holds.
+fn files_of(dir: &std::path::Path) -> String {
+    let mut under = dir.display().to_string();
+    under.push(std::path::MAIN_SEPARATOR);
+    under
+}
+
 /// A durable store whose power can be cut, for crash tests.
 ///
 /// Writes go through a fault injector over a crash simulator. Dropping an
@@ -319,16 +326,36 @@ impl PowerRig {
     }
 
     /// [`Self::fail_from`] for the files of `dir`, a directory of the store
-    /// named from its root, alone.
+    /// named from its root, alone. [`Self::take_syncs_in`] counts from here.
     pub fn fail_from_in(&self, dir: &std::path::Path, op: lsm_tree::fs::FaultOp, skip: u64) {
         use lsm_tree::fs::{Fault, FaultRule};
-        let mut under = dir.display().to_string();
-        under.push(std::path::MAIN_SEPARATOR);
         self.faults.arm(
             FaultRule::new(op, Fault::Error(lsm_tree::io::ErrorKind::Other))
-                .on_path(under)
+                .on_path(files_of(dir))
                 .skip(skip),
         );
+        // After the rule, so a count is never more than the rule has seen.
+        drop(self.faults.take_syncs());
+    }
+
+    /// How many syncs of the kind `op` stands for the files of `dir` were
+    /// asked since the last count or [`Self::fail_from_in`], whoever asked
+    /// them: more than a rule skips means the disk refused one. None for an
+    /// `op` that is no sync. Forgets every sync recorded so far.
+    pub fn take_syncs_in(&self, dir: &std::path::Path, op: lsm_tree::fs::FaultOp) -> u64 {
+        use lsm_tree::fs::{FaultOp, SyncKind};
+        let kind = match op {
+            FaultOp::SyncAll => SyncKind::File,
+            FaultOp::SyncData => SyncKind::FileData,
+            _ => return 0,
+        };
+        let under = files_of(dir);
+        let syncs = self.faults.take_syncs();
+        syncs
+            .iter()
+            .filter(|(path, of)| *of == kind && path.display().to_string().contains(&under))
+            .map(|_| 1)
+            .sum()
     }
 
     /// Make the next `times` operations of `op` fail, then let them through

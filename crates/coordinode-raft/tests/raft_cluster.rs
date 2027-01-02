@@ -656,8 +656,10 @@ async fn a_follower_left(room: u64) -> Offered {
     }
 
     let footprint = n2.engine.footprints().get("default").expect("a limit");
-    let limit = footprint.committed() + room;
-    footprint.set_limit(limit, room);
+    // An entry never takes what is kept for the consensus's own records.
+    let reserve = footprint.consensus_room() + room;
+    let limit = footprint.committed() + reserve;
+    footprint.set_limit(limit, reserve);
     let through = n2.node.raft().metrics().borrow_watched().last_log_index;
     pipeline
         .propose_and_wait(&proposal(b"node:1:large", ENTRY))

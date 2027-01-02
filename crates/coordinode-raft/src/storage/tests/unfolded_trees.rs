@@ -181,21 +181,37 @@ fn idle_history(ts: u64) -> Vec<Entry> {
         .collect()
 }
 
+/// What a tree answers a persist with once a sync of one of its flushed files
+/// was refused to another caller.
+const REFUSED_BEFORE: &str = "a file a deferred install wrote failed to sync";
+
+/// What a power cut during an install found.
+struct InstallCut {
+    /// The disk stopped the install.
+    stopped: bool,
+    /// The install was told by the tree of a sync refused to another caller.
+    told_later: bool,
+    /// A tree of the namespace was left owed.
+    owed: bool,
+}
+
 /// Install the snapshot `bytes`, taken at entry 8, on a member at entry 5
 /// whose namespace "idle" closed at entry 2 and whose log is purged past it.
 /// The disk stops accepting `op`s on that namespace's tree of `part`, `skip`
 /// after the install came to the namespace, and the power is cut. The member
 /// starts: its applies resume at or past the purge, which the consensus engine
-/// requires, and the snapshot installs again. Whether the disk stopped the
-/// install, and whether a tree of the namespace was left owed.
+/// requires, and the snapshot installs again. With `told_first`, another
+/// caller's persist of a row of that tree is the one the disk refuses, before
+/// the install comes to it.
 async fn idle_install_cut_at(
     part: Partition,
     op: lsm_tree::fs::FaultOp,
     skip: u64,
+    told_first: bool,
     entries: &[Entry],
     meta: &SnapshotMeta,
     bytes: &[u8],
-) -> (bool, bool) {
+) -> InstallCut {
     let purged = log_id(1, 4);
     let rig = Arc::new(PowerRig::new());
     let (engine, oracle) = open_rig_engine(&rig);
@@ -220,22 +236,38 @@ async fn idle_install_cut_at(
 
     let at = format!("{part:?}, {op:?} {skip}");
     let snapshot = received(&engine, bytes);
+    let injected = format!("injected fault on {op:?}");
+    let dir = TreeId::namespace(idle, part).dir();
     *crate::snapshot::BEFORE_NAMESPACE.lock() = Some({
-        let rig = Arc::clone(&rig);
-        let dir = TreeId::namespace(idle, part).dir();
+        let (rig, dir) = (Arc::clone(&rig), dir.clone());
+        let (deployment, injected) = (Arc::clone(&deployment), injected.clone());
         Box::new(move |namespace| {
-            if namespace == idle {
-                rig.fail_from_in(&dir, op, skip);
+            if namespace != idle {
+                return Ok(());
+            }
+            let bound = deployment.engine(idle).expect("bind");
+            if told_first {
+                bound.put(part, b"another", b"row").expect("write");
+            }
+            rig.fail_from_in(&dir, op, skip);
+            // A persist that asks for no such sync is refused nothing.
+            if told_first && let Err(e) = bound.persist_partition(part) {
+                assert!(e.to_string().contains(&injected), "{e}");
             }
             Ok(())
         })
     });
     let refused = sm.install_snapshot(meta, snapshot).await.err();
     *crate::snapshot::BEFORE_NAMESPACE.lock() = None;
+    // A flush or compaction worker may be the one the disk refused. The tree
+    // then tells every later persist, and not in the disk's words.
+    let told_later = refused
+        .as_ref()
+        .is_some_and(|e| e.to_string().contains(REFUSED_BEFORE))
+        && rig.take_syncs_in(&dir, op) > skip;
     // Any other error would end no search for the last cut.
     if let Some(e) = &refused {
-        let injected = format!("injected fault on {op:?}");
-        assert!(e.to_string().contains(&injected), "{at}: {e}");
+        assert!(told_later || e.to_string().contains(&injected), "{at}: {e}");
     }
     let stopped = refused.is_some();
     drop((sm, log, deployment));
@@ -266,7 +298,43 @@ async fn idle_install_cut_at(
     let counted = coordinode_storage::engine::merge::decode_counter(&counted).expect("decode");
     assert_eq!(counted, 5, "{at}: the neighbour's additions");
     assert!(engine.pending_rebuilds().expect("intents").is_empty());
-    (stopped, owed)
+    InstallCut {
+        stopped,
+        told_later,
+        owed,
+    }
+}
+
+/// The snapshot of [`idle_history`] taken at its last entry, and the history.
+async fn idle_snapshot() -> (Vec<Entry>, SnapshotMeta, Vec<u8>) {
+    // An hour past the clock: later than what each member's store writes of
+    // its own when it is made.
+    let ts = TimestampOracle::new().next().as_raw() + 3_600_000_000;
+    let entries = idle_history(ts);
+    let (_dir, engine) = test_engine();
+    let mut sm = CoordinodeStateMachine::new(Arc::clone(&engine)).expect("open");
+    apply_entries(&mut sm, entries.clone()).await;
+    let (meta, bytes) = sent(pinned(&mut sm).await);
+    (entries, meta, bytes)
+}
+
+/// The disk refuses a sync of the idle namespace's tree to another caller
+/// first, as to a flush or compaction worker: the install is then told by the
+/// tree, not by the disk. What the cut leaves recovers as after any other
+/// refused sync.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_power_cut_after_another_caller_was_refused_the_sync_leaves_a_member_that_starts() {
+    use lsm_tree::fs::FaultOp;
+
+    let (entries, meta, bytes) = idle_snapshot().await;
+    let mut told_later = 0;
+    // Which of the two a table's data goes through differs between platforms.
+    for op in [FaultOp::SyncAll, FaultOp::SyncData] {
+        let part = Partition::Node;
+        let cut = idle_install_cut_at(part, op, 0, true, &entries, &meta, &bytes).await;
+        told_later += usize::from(cut.told_later);
+    }
+    assert!(told_later > 0, "no install was told by the tree");
 }
 
 /// A namespace closed for being idle keeps the bound it closed with, below a
@@ -334,25 +402,15 @@ cut_in_the_tree! {
 /// the install takes no more of them. A write, where asked for, and a sync are
 /// each refused at least once, and some refusal leaves a tree owed.
 async fn cut_at_every(part: Partition, ops: &[lsm_tree::fs::FaultOp]) {
-    // An hour past the clock: later than what each member's store writes of
-    // its own when it is made.
-    let ts = TimestampOracle::new().next().as_raw() + 3_600_000_000;
-    let entries = idle_history(ts);
-    let (meta, bytes) = {
-        let (_dir, engine) = test_engine();
-        let mut sm = CoordinodeStateMachine::new(Arc::clone(&engine)).expect("open");
-        apply_entries(&mut sm, entries.clone()).await;
-        sent(pinned(&mut sm).await)
-    };
+    let (entries, meta, bytes) = idle_snapshot().await;
     let (mut left_owed, mut writes, mut syncs) = (false, 0, 0);
     for &op in ops {
         for skip in 0.. {
-            let (stopped, owed) =
-                idle_install_cut_at(part, op, skip, &entries, &meta, &bytes).await;
-            if !stopped {
+            let cut = idle_install_cut_at(part, op, skip, false, &entries, &meta, &bytes).await;
+            if !cut.stopped {
                 break;
             }
-            left_owed |= owed;
+            left_owed |= cut.owed;
             match op {
                 lsm_tree::fs::FaultOp::Write => writes += 1,
                 _ => syncs += 1,

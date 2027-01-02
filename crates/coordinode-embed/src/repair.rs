@@ -277,6 +277,9 @@ struct Sources {
     /// With the journal from its replay floor on, for every tree rebuilt from
     /// it: each rebuild skips what its checkpoint tree already holds.
     checkpoint: Option<(PathBuf, Vec<OplogEntry>)>,
+    /// Why the latest checkpoint is not one of them, where there is one: it is
+    /// not shown to be this store's.
+    not_ours: Option<RebuildRefusal>,
     /// Read when the first tree needs it: `None` before, `Some(None)` for a
     /// store without a journal.
     journal: Option<Option<RetainedJournal>>,
@@ -284,18 +287,24 @@ struct Sources {
 
 impl Sources {
     fn find(engine: &StorageEngine, checkpoint_root: &Path) -> StorageResult<Self> {
-        let checkpoint = match latest_checkpoint(checkpoint_root)? {
-            Some(dir) => {
-                let from = engine.checkpoint_replay_floor(&dir)?;
-                let since = engine.oplog_read_since(from)?.unwrap_or_default();
-                Some((dir, since))
-            }
-            None => None,
-        };
-        Ok(Self {
-            checkpoint,
+        let mut sources = Self {
+            checkpoint: None,
+            not_ours: None,
             journal: None,
-        })
+        };
+        if let Some(dir) = latest_checkpoint(checkpoint_root)? {
+            match engine.replay_floor_of_own(&dir)? {
+                Ok(from) => {
+                    let since = engine.oplog_read_since(from)?.unwrap_or_default();
+                    sources.checkpoint = Some((dir, since));
+                }
+                Err(reason) => {
+                    tracing::warn!(checkpoint = %dir.display(), %reason, "nothing is rebuilt from this checkpoint");
+                    sources.not_ours = Some(reason);
+                }
+            }
+        }
+        Ok(sources)
     }
 
     /// All the journal holds, read once for the pass.
@@ -337,7 +346,7 @@ impl Sources {
                 Rebuild::Refused(reason) => Source::Neither(reason),
             });
         }
-        let mut refused = None;
+        let mut refused = self.not_ours;
         if let Some((dir, since)) = &self.checkpoint {
             let rebuilt = match ranges {
                 Some(ranges) => {
@@ -367,7 +376,7 @@ impl Sources {
 
     /// Rebuild columnar table `table` of the namespace `own` is bound to.
     fn rebuild_table(&mut self, own: &StorageEngine, table: &str) -> StorageResult<Source> {
-        let mut refused = None;
+        let mut refused = self.not_ours;
         if let Some((dir, since)) = &self.checkpoint {
             // A columnar table's name is its label's, and its catalog entry
             // is the label's current-revision pointer: CREATE, ALTER and DROP

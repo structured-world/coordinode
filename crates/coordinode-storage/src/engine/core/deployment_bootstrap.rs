@@ -405,10 +405,9 @@ impl DeploymentRebuild {
                 (Source::Copy(copy), held)
             }
         };
-        let ours = deployment_in(&self.kept);
         // The live tree's record: one that does not decode is not the
         // checkpoint's damage.
-        ours.map(crate::engine::revision::payload_of).transpose()?;
+        let ours = deployment_in(&self.kept)?;
         if let Some(refusal) = of_checkpoint(other_deployment(ours, source.records()))? {
             return Err(StorageError::DeploymentRecoveryRefused(refusal));
         }
@@ -455,17 +454,14 @@ impl DeploymentRebuild {
     }
 }
 
-/// The floor `checkpoint` was sealed with by the store whose records `stored`
-/// reads by key, as stored; `None`, which proves nothing, where it cannot be
-/// read or names another binding than those records do.
+/// The deployment the records `stored` reads by key, as stored, are bound to.
 ///
 /// # Errors
 ///
-/// A record cannot be read, or does not decode.
-pub(super) fn floor_of_own<V: AsRef<[u8]>>(
-    checkpoint: &Path,
+/// A record cannot be read, or does not decode; the two that name it differ.
+pub(super) fn binding_in<V: AsRef<[u8]>>(
     stored: impl Fn(&[u8]) -> StorageResult<Option<V>>,
-) -> StorageResult<Option<u64>> {
+) -> StorageResult<Option<DeploymentId>> {
     use crate::engine::revision::payload_of;
     use coordinode_core::group::{DEPLOYMENT_KEY, ENROLLED_DEPLOYMENT_KEY};
 
@@ -482,18 +478,31 @@ pub(super) fn floor_of_own<V: AsRef<[u8]>>(
         .as_ref()
         .map(|id| payload_of(id.as_ref()))
         .transpose()?;
-    let bound = crate::engine::metadata::binding_of(recorded, enrolled)?;
-    match sealed_replay_floor(checkpoint, bound) {
-        Ok(floor) => Ok(Some(floor)),
-        Err(e) => {
-            tracing::warn!(
-                checkpoint = %checkpoint.display(),
-                error = %e,
-                "the checkpoint's replay floor proves nothing of the purged journal"
-            );
-            Ok(None)
-        }
-    }
+    crate::engine::metadata::binding_of(recorded, enrolled)
+}
+
+/// The floor `checkpoint` was sealed with by the store whose records `stored`
+/// reads by key, as stored; `None`, which proves nothing, where it cannot be
+/// read, or names none or another binding than those records do.
+///
+/// # Errors
+///
+/// As [`binding_in`].
+pub(super) fn floor_of_own<V: AsRef<[u8]>>(
+    checkpoint: &Path,
+    stored: impl Fn(&[u8]) -> StorageResult<Option<V>>,
+) -> StorageResult<Option<u64>> {
+    let why = match sealed_replay_floor(checkpoint, binding_in(stored)?) {
+        Ok(Ok(floor)) => return Ok(Some(floor)),
+        Ok(Err(refusal)) => refusal.to_string(),
+        Err(e) => e.to_string(),
+    };
+    tracing::warn!(
+        checkpoint = %checkpoint.display(),
+        %why,
+        "the checkpoint's replay floor proves nothing of the purged journal"
+    );
+    Ok(None)
 }
 
 /// A rebuild of the deployment tree with its source at hand and not proved
@@ -893,33 +902,32 @@ fn reinstall_history(
     Ok(versions)
 }
 
-/// The record of the store's deployment among its own records `kept`, as
-/// stored.
-pub(super) fn deployment_in(kept: &Rows) -> Option<&[u8]> {
-    use coordinode_core::group::DEPLOYMENT_KEY;
-    kept.iter()
-        .find(|(key, _)| key.as_slice() == DEPLOYMENT_KEY)
-        .map(|(_, stored)| stored.as_slice())
+/// The deployment the store's own records `kept` are bound to.
+///
+/// # Errors
+///
+/// As [`binding_in`].
+pub(super) fn deployment_in(kept: &Rows) -> StorageResult<Option<DeploymentId>> {
+    binding_in(|name| {
+        let kept = kept.iter().find(|(key, _)| key.as_slice() == name);
+        Ok(kept.map(|(_, stored)| stored.as_slice()))
+    })
 }
 
-/// Refused when `source`, a checkpoint's copy of the tree, names a deployment
-/// other than `ours`, the store's own record of it as stored: the store's
-/// binding lands before any history it binds, so a checkpoint of this store
-/// holding one was taken by a store whose records name it too. A checkpoint
-/// taken before the binding names none.
+/// Refused unless `source`, a checkpoint's copy of the tree, is bound to
+/// `ours`, the deployment the store's own records name. A store is bound
+/// before a base for its rebuild is taken, so its own names it too; one that
+/// names none is as likely another store's.
 pub(super) fn other_deployment(
-    ours: Option<&[u8]>,
+    ours: Option<DeploymentId>,
     source: &AnyTree,
 ) -> StorageResult<Option<RebuildRefusal>> {
-    use coordinode_core::group::DEPLOYMENT_KEY;
-    let Some(theirs) = source.get(DEPLOYMENT_KEY, lsm_tree::SeqNo::MAX)? else {
-        return Ok(None);
-    };
-    // Both rows are as stored; the deployment they name is the payload.
-    let payload = crate::engine::revision::payload_of;
-    let theirs = payload(&theirs)?;
-    let ours = ours.map(payload).transpose()?;
-    Ok((ours != Some(theirs)).then_some(RebuildRefusal::OtherDeployment))
+    let theirs = binding_in(|key| Ok(source.get(key, lsm_tree::SeqNo::MAX)?))?;
+    Ok(match theirs {
+        None => Some(RebuildRefusal::UnnamedCheckpoint),
+        theirs if theirs != ours => Some(RebuildRefusal::OtherDeployment),
+        _ => None,
+    })
 }
 
 /// The checkpoint's deployment tree, from a copy staged at `staged`. The

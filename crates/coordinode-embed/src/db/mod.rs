@@ -1763,6 +1763,14 @@ impl Database {
     /// rebuilds a corrupt partition from. Take them periodically (see
     /// [`crate::repair::CheckpointScheduler`]) or before risky operations; the
     /// retained oplog journal rolls the base forward to the moment of repair.
+    ///
+    /// A database without a deployment identity takes one first: a repair
+    /// tells this database's checkpoints from another's by it.
+    ///
+    /// # Errors
+    ///
+    /// The database holds history but has lost its identity; the checkpoint
+    /// cannot be written, or an older one cannot be removed.
     pub fn checkpoint(&self, keep: usize) -> Result<std::path::PathBuf, DatabaseError> {
         Ok(self.engine.create_rebuild_base(keep)?)
     }

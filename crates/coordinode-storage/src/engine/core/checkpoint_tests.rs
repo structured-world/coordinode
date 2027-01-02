@@ -1,4 +1,3 @@
-#[cfg(feature = "columnar")]
 use std::sync::Arc;
 
 use super::{
@@ -6,6 +5,7 @@ use super::{
 };
 use crate::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
 use crate::engine::partition::Partition;
+use crate::engine::rebuild::RebuildRefusal;
 use crate::error::{StorageError, StorageResult};
 use tempfile::TempDir;
 
@@ -18,6 +18,140 @@ fn disk_engine(dir: &std::path::Path) -> StorageEngine {
         Tier::Warm,
     )]);
     StorageEngine::open(&config).expect("open engine")
+}
+
+/// A store of its own, with its journal, in `dir`.
+fn journaled_engine(dir: &std::path::Path) -> Arc<StorageEngine> {
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir,
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let oracle = Arc::new(coordinode_core::txn::timestamp::TimestampOracle::new());
+    Arc::new(StorageEngine::open_embedded(&config, oracle).expect("open engine"))
+}
+
+/// The deployment the trees of the checkpoint in `dir` record.
+fn recorded_in(dir: &std::path::Path) -> Option<coordinode_core::group::DeploymentId> {
+    let copy = StorageEngine::open_checkpoint(dir).expect("open the checkpoint");
+    crate::engine::metadata::bound_deployment(&copy).expect("its binding")
+}
+
+/// A base a rebuild starts from names its store from the first one on, in its
+/// seal and in its trees alike. A copy taken before the store had a name is
+/// no such base: two stores that have none look the same.
+#[test]
+fn a_rebuild_base_names_its_store_and_an_unnamed_copy_proves_nothing() {
+    let dir = TempDir::new().expect("tempdir");
+    let engine = journaled_engine(dir.path());
+    engine.put(Partition::Node, b"k", b"v").expect("put");
+    let copies = TempDir::new().expect("tempdir");
+    let unnamed = copies.path().join("unnamed");
+    engine.create_checkpoint(&unnamed).expect("a copy");
+    assert_eq!(
+        engine.replay_floor_of_own(&unnamed).expect("read"),
+        Err(RebuildRefusal::UnnamedCheckpoint),
+        "while the store has no name either"
+    );
+
+    let base = engine.create_rebuild_base(2).expect("the base");
+    let bound = crate::engine::metadata::bound_deployment(&engine).expect("read");
+    assert!(
+        bound.is_some(),
+        "the base was taken of a store with no name"
+    );
+    engine
+        .replay_floor_of_own(&base)
+        .expect("read")
+        .expect("the store's own base");
+    assert_eq!(recorded_in(&base), bound);
+    assert_eq!(
+        engine.replay_floor_of_own(&unnamed).expect("read"),
+        Err(RebuildRefusal::UnnamedCheckpoint)
+    );
+
+    let second = engine.create_rebuild_base(2).expect("the next base");
+    assert_eq!(recorded_in(&second), bound, "the name stands");
+}
+
+/// A store named while a checkpoint of it is copied: the copy is sealed with
+/// what its trees record, which is no name. Sealed with the one the store has
+/// by then, it would vouch for records it does not hold.
+#[test]
+fn a_store_named_behind_the_pins_leaves_the_copy_unnamed() {
+    let dir = TempDir::new().expect("tempdir");
+    let engine = journaled_engine(dir.path());
+    engine.put(Partition::Node, b"k", b"v").expect("put");
+    let named = Arc::clone(&engine);
+    engine.set_trees_pinned_hook(Some(Box::new(move || {
+        named.found_deployment().expect("name the store");
+    })));
+    let copies = TempDir::new().expect("tempdir");
+    let copy = copies.path().join("copy");
+    let taken = engine.create_checkpoint(&copy);
+    engine.set_trees_pinned_hook(None);
+    taken.expect("a copy");
+
+    let bound = crate::engine::metadata::bound_deployment(&engine).expect("read");
+    assert!(bound.is_some(), "named meanwhile");
+    assert_eq!(
+        engine.replay_floor_of_own(&copy).expect("read"),
+        Err(RebuildRefusal::UnnamedCheckpoint)
+    );
+    assert_eq!(recorded_in(&copy), None);
+}
+
+/// A base taken while others found the store's name: one name is recorded, and
+/// the base carries that one, never a candidate that lost.
+#[test]
+fn a_base_taken_while_the_store_is_named_carries_the_recorded_name() {
+    for _ in 0..5 {
+        let dir = TempDir::new().expect("tempdir");
+        let engine = journaled_engine(dir.path());
+        let barrier = std::sync::Barrier::new(3);
+        let base = std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    barrier.wait();
+                    engine.found_deployment().expect("name the store");
+                });
+            }
+            barrier.wait();
+            engine.create_rebuild_base(1).expect("the base")
+        });
+        let bound = crate::engine::metadata::bound_deployment(&engine).expect("read");
+        assert!(bound.is_some());
+        assert_eq!(recorded_in(&base), bound);
+        engine
+            .replay_floor_of_own(&base)
+            .expect("read")
+            .expect("the store's own base");
+    }
+}
+
+/// A store that holds history and has lost its name gets no new one for a
+/// base: the history would pass for another store's. No base is left behind.
+#[test]
+fn a_store_that_lost_its_name_gets_no_base() {
+    let dir = TempDir::new().expect("tempdir");
+    let engine = journaled_engine(dir.path());
+    engine
+        .put(Partition::NodeHistory, b"version", b"v")
+        .expect("history");
+    for _ in 0..2 {
+        assert!(matches!(
+            engine.create_rebuild_base(1),
+            Err(StorageError::HistoryDomainMissing)
+        ));
+    }
+    assert_eq!(
+        crate::engine::metadata::bound_deployment(&engine).expect("read"),
+        None
+    );
+    let bases = crate::engine::rebuild::checkpoint_dirs(&engine.checkpoint_root()).expect("list");
+    assert!(bases.is_empty(), "{bases:?}");
 }
 
 /// A `page_ecc = ForceOn` endpoint makes

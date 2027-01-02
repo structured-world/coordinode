@@ -205,6 +205,9 @@ struct PinnedStore {
     /// pinned of it ([`copied_bound`]); `None` for a transfer, and on a store
     /// whose member-local journal took nothing or that keeps none.
     local: Option<CopiedBound>,
+    /// The deployment a checkpoint's trees record; `None` for a transfer,
+    /// which names its own.
+    deployment: Option<coordinode_core::group::DeploymentId>,
     /// The sets the trees belong to, held as long as the pins: a pin keeps
     /// its tree's directory taken, so a namespace closed for being idle
     /// meanwhile could not open again before the copy is done.
@@ -322,8 +325,10 @@ impl StoreTransfer {
         let PinnedStore {
             trees,
             inventory,
-            // A transfer has none: the receiver keeps its own journal.
+            // A transfer has neither: the receiver keeps its own journal, and
+            // its records name the deployment.
             local: _,
+            deployment: _,
             sets,
         } = pinned;
         let mut parts = Vec::new();
@@ -609,7 +614,7 @@ impl Deployment {
             if scope == PinScope::Replicated {
                 self.refuse_while_repairing()?;
             }
-            match self.local_journal() {
+            let mut pinned = match self.local_journal() {
                 Some(local) if scope == PinScope::Whole => {
                     local.at_cut(CHECKPOINT_CUT_WAIT, |next| {
                         let mut pinned = self.pin_trees(applies, scope, sets)?;
@@ -618,8 +623,12 @@ impl Deployment {
                     })?
                 }
                 _ => self.pin_trees(applies, scope, sets),
+            }?;
+            if scope == PinScope::Whole {
+                // The log's applies alone bind a store in a group.
+                pinned.deployment = crate::engine::metadata::bound_deployment(self)?;
             }
-            .map(Some)
+            Ok(Some(pinned))
         };
         match self.raft_fence() {
             Some(fence) => {
@@ -696,6 +705,8 @@ impl Deployment {
         };
         let mut pinned = self.pin_trees(None, PinScope::Whole, sets)?;
         pinned.local = local;
+        // At the cut, as the copy holds it: one founded since is left out.
+        pinned.deployment = crate::engine::metadata::bound_deployment_at(self, bound)?;
         Ok(Some((pinned, bound)))
     }
 
@@ -766,6 +777,7 @@ impl Deployment {
             trees,
             inventory: None,
             local: None,
+            deployment: None,
             sets,
         };
         if scope == PinScope::Whole {
@@ -807,7 +819,8 @@ impl Deployment {
     /// the journal under `journal` ends and returns it: the copy of the
     /// journal stops there, so no operation that starts after the pins
     /// reaches the copy through the journal, while every commit the pins hold
-    /// or cover was journalled before it.
+    /// or cover was journalled before it. With it comes the deployment the
+    /// pins record.
     ///
     /// # Errors
     ///
@@ -819,7 +832,7 @@ impl Deployment {
         target: &Path,
         journal: Option<&Path>,
         summary: &mut crate::engine::core::CheckpointSummary,
-    ) -> StorageResult<Option<crate::engine::core::JournalEnd>> {
+    ) -> StorageResult<crate::engine::core::CapturedState> {
         // Held alone until every tree is pinned: no table's rows, creation or
         // drop and no repair is half done in what the pins hold. The copy is
         // built from the pins after it is released.
@@ -875,7 +888,10 @@ impl Deployment {
                 summary.partitions += 1;
             }
         }
-        Ok(end)
+        Ok(crate::engine::core::CapturedState {
+            journal_end: end,
+            deployment: pinned.deployment,
+        })
     }
 
     /// Refuse a capture while a repair has not installed its result: its

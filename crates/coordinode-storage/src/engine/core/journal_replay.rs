@@ -16,18 +16,15 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-#[cfg(feature = "columnar")]
-use lsm_tree::AbstractTree as _;
-use lsm_tree::AnyTree;
+use lsm_tree::{AbstractTree as _, AnyTree};
 
 use coordinode_core::namespace::NamespaceState;
 #[cfg(feature = "columnar")]
 use coordinode_core::schema::label_id::LabelId;
 
-use super::deployment_bootstrap::{ProvedRebuild, RebuildInputs, Settled, StagedRebuild};
-#[cfg(feature = "columnar")]
-use super::deployment_bootstrap::{floor_of_own, tree_reads_whole};
-#[cfg(feature = "columnar")]
+use super::deployment_bootstrap::{
+    ProvedRebuild, RebuildInputs, Settled, StagedRebuild, floor_of_own, tree_reads_whole,
+};
 use super::lost_records::open_copy_in_place;
 use super::namespace_open::{self, TreeOpener};
 use super::{
@@ -48,6 +45,9 @@ use crate::engine::oplog_journal::{
 };
 use crate::engine::partition::Partition;
 use crate::engine::pending::PendingCommits;
+use crate::engine::rebuild::{
+    checkpoint_root, journalled_whole, latest_checkpoint, uncovered_entry,
+};
 use crate::engine::scope::{NamespaceId, Scope, TreeId};
 use crate::error::{StorageError, StorageResult};
 use crate::oplog::entry::{OplogEntry, OplogOp};
@@ -245,6 +245,9 @@ pub(super) struct JournalReplay<'a> {
     owed: Vec<TreeId>,
     /// Trees left to the rebuild that follows the open.
     rebuilding: Vec<TreeId>,
+    /// Those of `rebuilding` whose intent is not on disk yet: written once
+    /// the store is not refused.
+    damaged: Vec<TreeId>,
     #[cfg(feature = "columnar")]
     columnar: ColumnarReplay,
     /// [`Replayed::unapplied_from`].
@@ -272,6 +275,7 @@ impl<'a> JournalReplay<'a> {
             covered: HashMap::new(),
             owed: Vec::new(),
             rebuilding: Vec::new(),
+            damaged: Vec::new(),
             #[cfg(feature = "columnar")]
             columnar: ColumnarReplay::default(),
             #[cfg(not(feature = "columnar"))]
@@ -319,7 +323,7 @@ impl<'a> JournalReplay<'a> {
         // Read and judged before anything of the store changes: a refused
         // one keeps its files as they are.
         let found = FoundLog::read(&dir, 0)?;
-        let damaged = self.read_coverage(settled.owed.is_some())?;
+        self.read_coverage(settled.owed.is_some())?;
         let rebuild = settled
             .rebuild
             .map(|rebuild| {
@@ -362,7 +366,7 @@ impl<'a> JournalReplay<'a> {
         {
             owed.write(self.config.data_dir(), self.footprints)?;
         }
-        for id in damaged {
+        for id in self.damaged.drain(..) {
             write_rebuild_intent(self.config.data_dir(), RebuildTarget::Tree(id))?;
         }
         #[cfg(feature = "columnar")]
@@ -414,7 +418,8 @@ impl<'a> JournalReplay<'a> {
     /// closed, as the deployment's records say (`trusted`), or, where those
     /// are to be rebuilt, as the checkpoint of `rebuild` does. A namespace
     /// the journal itself shows created after the purged entries, or dropped,
-    /// has nothing of them to account for.
+    /// has nothing of them to account for. One the open repaired with loss is
+    /// left to its rebuild where that is proved ([`Self::leave_to_rebuild`]).
     ///
     /// # Errors
     ///
@@ -457,13 +462,140 @@ impl<'a> JournalReplay<'a> {
             // Only now are the entries read for it: most opens need none.
             Err(StorageError::CoverageUnprovable { .. }) => {
                 lifetimes.note(found.entries())?;
-                self.judge(found, proof, &lifetimes)?
+                match self.judge(found, proof, &lifetimes) {
+                    Err(refusal @ StorageError::CoverageUnprovable { .. }) => self
+                        .leave_to_rebuild(found, proof, &lifetimes)?
+                        .ok_or(refusal)?,
+                    judged => judged?,
+                }
             }
             judged => judged?,
         };
         #[cfg(feature = "columnar")]
         self.columnar.note_gone(&proof.sets, self.namespace_sets);
         Ok(next)
+    }
+
+    /// Leave the trees this open repaired with loss, and which no longer say
+    /// they hold what the journal purged, to the rebuild that follows it, and
+    /// return what [`Self::judge`] then does. `None`, changing nothing, unless
+    /// the latest checkpoint is this store's own, its copies of them read
+    /// whole and with `found` hold every entry of each, and no other tree
+    /// lacks one.
+    ///
+    /// # Errors
+    ///
+    /// The checkpoint or a record cannot be read.
+    fn leave_to_rebuild(
+        &mut self,
+        found: &FoundLog,
+        proof: &PurgeProof,
+        lifetimes: &Lifetimes,
+    ) -> StorageResult<Option<u64>> {
+        // A tree written past the journal has rows no entry tells of, and the
+        // deployment's records are settled before this.
+        let mut lossy: Vec<TreeId> = self
+            .open_repairs
+            .iter()
+            .filter(|repair| repair.is_lossy())
+            .map(|repair| repair.tree)
+            .filter(|id| matches!(id.scope, Scope::Namespace(_)) && journalled_whole(id.part))
+            .filter(|id| !self.rebuilding.contains(id))
+            .collect();
+        if lossy.is_empty() {
+            return Ok(None);
+        }
+        let Some(checkpoint) = latest_checkpoint(&checkpoint_root(self.config.data_dir()))? else {
+            return Ok(None);
+        };
+        let own = floor_of_own(&checkpoint, |key| {
+            Ok(self.records.get(key, lsm_tree::SeqNo::MAX)?)
+        })?;
+        if own.is_none() {
+            return Ok(None);
+        }
+        let known = self.rebuilding.len();
+        // One that still accounts for every entry keeps its own, scoped repair.
+        let mut lacking = Vec::new();
+        for &id in &lossy {
+            let others = lossy.iter().copied().filter(|&other| other != id);
+            self.rebuilding.extend(others);
+            match self.judge(found, proof, lifetimes) {
+                Ok(_) => {}
+                Err(StorageError::CoverageUnprovable { .. }) => lacking.push(id),
+                Err(e) => return Err(e),
+            }
+            self.rebuilding.truncate(known);
+        }
+        lossy = lacking;
+        self.rebuilding.extend(&lossy);
+        let next = match self.judge(found, proof, lifetimes) {
+            Ok(next) => Some(next),
+            Err(StorageError::CoverageUnprovable { .. }) => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(next) = next {
+            let mut proved = true;
+            for &id in &lossy {
+                proved = proved && self.copy_proves(&checkpoint, id, found.entries(), next)?;
+            }
+            if proved {
+                self.damaged.extend(lossy);
+                return Ok(Some(next));
+            }
+        }
+        self.rebuilding.truncate(known);
+        Ok(None)
+    }
+
+    /// Whether `checkpoint`'s copy of tree `id` reads whole and with
+    /// `entries`, all the journal holds, has every entry below `next`. Every
+    /// block of the copy is read: the open changes the journal on this word,
+    /// and a rebuild that then found the copy damaged would refuse a store
+    /// already changed.
+    ///
+    /// # Errors
+    ///
+    /// The copy cannot be read for another reason than damage.
+    fn copy_proves(
+        &self,
+        checkpoint: &std::path::Path,
+        id: TreeId,
+        entries: &[OplogEntry],
+        next: u64,
+    ) -> StorageResult<bool> {
+        let Some(copy) = self.copy_of(checkpoint, id)? else {
+            return Ok(false);
+        };
+        match TreeCoverage::read(&copy, Domain::Journal) {
+            Ok(held) if uncovered_entry(&held, entries, (next, &[])).is_some() => Ok(false),
+            Ok(_) => tree_reads_whole(
+                &copy,
+                &format!("the checkpoint's copy of {id}"),
+                &self.opener.maintenance,
+            ),
+            Err(e) if e.is_data_damage() => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `checkpoint`'s copy of tree `id`, read where it lies; `None` when it
+    /// holds none or a damaged one.
+    ///
+    /// # Errors
+    ///
+    /// A file of the copy could not be read.
+    fn copy_of(&self, checkpoint: &std::path::Path, id: TreeId) -> StorageResult<Option<AnyTree>> {
+        if !checkpoint.join(id.dir()).is_dir() {
+            return Ok(None);
+        }
+        match open_copy_in_place(self.config, self.opener.repair_policy, checkpoint, id) {
+            Err(e) if e.is_data_damage() => {
+                tracing::error!(tree = %id, error = %e, "the checkpoint's copy of a tree is damaged");
+                Ok(None)
+            }
+            opened => opened,
+        }
     }
 
     /// [`Self::prove_whole`] by `proof` and `lifetimes`.
@@ -777,18 +909,10 @@ impl<'a> JournalReplay<'a> {
             Ok(self.records.get(key, lsm_tree::SeqNo::MAX)?)
         })?;
         let id = TreeId::namespace(namespace, Partition::Schema);
-        if own.is_none() || !checkpoint.join(id.dir()).is_dir() {
+        if own.is_none() {
             return Ok(None);
         }
-        let policy = self.opener.repair_policy;
-        let copy = match open_copy_in_place(self.config, policy, checkpoint, id) {
-            Err(e) if e.is_data_damage() => {
-                tracing::error!(error = %e, "the checkpoint's catalog of {namespace} is damaged");
-                None
-            }
-            opened => opened?,
-        };
-        let Some(copy) = copy else {
+        let Some(copy) = self.copy_of(checkpoint, id)? else {
             return Ok(None);
         };
         let what = format!("the checkpoint's catalog of {namespace}");
@@ -845,11 +969,10 @@ impl<'a> JournalReplay<'a> {
     ///
     /// A tree whose rebuild was cut short is left alone: its record no longer
     /// says what it holds, and the repair that follows rebuilds it from the
-    /// checkpoint and this journal. So is one whose record is damaged: those
-    /// are returned, for the caller to owe them their rebuild once the store
-    /// is not refused. `records_owed` says the deployment's records are owed
-    /// one whose intent is not on disk yet.
-    fn read_coverage(&mut self, records_owed: bool) -> StorageResult<Vec<TreeId>> {
+    /// checkpoint and this journal. So is one whose record is damaged, which
+    /// is noted in `damaged`. `records_owed` says the deployment's records are
+    /// owed one whose intent is not on disk yet.
+    fn read_coverage(&mut self, records_owed: bool) -> StorageResult<()> {
         let data_dir = self.config.data_dir();
         // A rebuild owed already keeps its intent as it is: the Schema
         // tree's holds the records the rebuild puts back.
@@ -865,19 +988,18 @@ impl<'a> JournalReplay<'a> {
             .iter()
             .map(|(&part, tree)| (TreeId::system(part), tree));
         let namespaces = self.namespace_sets.values().flat_map(SetTrees::iter);
-        let mut damaged = Vec::new();
         for (id, tree) in system.chain(namespaces) {
             let readable = note_coverage(id, tree, &mut self.covered)?;
             if !readable && !self.owed.contains(&id) {
-                damaged.push(id);
+                self.damaged.push(id);
             }
         }
-        self.rebuilding = self.owed.iter().chain(&damaged).copied().collect();
+        self.rebuilding = self.owed.iter().chain(&self.damaged).copied().collect();
         #[cfg(feature = "columnar")]
         for set in self.namespace_sets.values() {
             self.columnar.read_tables(set)?;
         }
-        Ok(damaged)
+        Ok(())
     }
 
     /// Apply each of `entries` to the trees that lack it, in journal order.

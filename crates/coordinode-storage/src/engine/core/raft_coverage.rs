@@ -2471,11 +2471,16 @@ impl Deployment {
     /// taken for any other purpose is [`Self::create_checkpoint`]'s, which
     /// leaves the log alone.
     ///
+    /// A store of its own that has no deployment identity yet gets one first,
+    /// durable before the checkpoint is taken: by it a rebuild tells this
+    /// store's checkpoints from another's.
+    ///
     /// # Errors
     ///
-    /// As [`Self::create_checkpoint`]; no rebuild could start from the
-    /// checkpoint written, which is removed again; an older one cannot be
-    /// removed, with the new one in place.
+    /// As [`Self::create_checkpoint`]; [`StorageError::HistoryDomainMissing`]
+    /// when the store holds history but has lost its identity; no rebuild
+    /// could start from the checkpoint written, which is removed again; an
+    /// older one cannot be removed, with the new one in place.
     pub fn create_rebuild_base(&self, keep: usize) -> StorageResult<PathBuf> {
         let _turn = self.making_base.lock();
         let root = self.checkpoint_root();
@@ -2521,8 +2526,14 @@ impl Deployment {
         use std::sync::atomic::Ordering;
 
         if self.raft_fence().is_none() {
+            // Before the capture, which then holds the binding it is sealed
+            // with: an unnamed base is not told from another store's.
+            self.found_deployment()?;
             return self.write_checkpoint(target, CheckpointUse::RebuildBase);
         }
+        // A member takes its name from its group's log, never here. One that
+        // holds history and lost it is refused before the store is copied.
+        crate::engine::metadata::founding_candidate(self)?;
         // The first one has none before it to hold the log meanwhile: what is
         // held now is at or below what its trees will lack.
         let provisional = self.lowest_raft_base()?;

@@ -122,11 +122,15 @@ fn a_store_outlives_the_loss_of_a_volatile_first_endpoint() {
 /// before anything restores the rows, and the checkpoint it is made from is
 /// there: it gives back every row, and nothing is owed any more. Bug
 /// prevented: the record of the unfinished rebuild lay on the volatile
-/// endpoint, and the cleared tree would be taken for whole.
+/// endpoint, and the cleared tree would be taken for whole. The clear itself
+/// is ordered before what follows it, and only a sync of the device makes it
+/// outlive the power: without one the tree may come back as it was, no less
+/// owed.
 #[test]
 fn an_interrupted_rebuild_stays_owed_when_a_volatile_first_endpoint_is_lost() {
-    for purge in PURGES {
-        let case = format!("{purge:?}");
+    let cases = PURGES.map(|purge| [(purge, true), (purge, false)]);
+    for (purge, synced) in cases.into_iter().flatten() {
+        let case = format!("{purge:?}, the clear synced {synced}");
         let rig = PowerRig::new();
         let config = cache_first(&rig);
         let store = Store::open(&config, &case);
@@ -153,11 +157,18 @@ fn an_interrupted_rebuild_stays_owed_when_a_volatile_first_endpoint_is_lost() {
             );
         }
         let failed = engine.repair_partition_from_checkpoint(&base, &since, Partition::Node);
-        rig.faults.clear();
         assert!(failed.is_err(), "{case}: {failed:?}");
         let owed = store.deployment.pending_rebuilds().expect("intents");
         assert_eq!(owed, [nodes], "{case}: owed after the failure");
+        let tables_of = |tree: &lsm_tree::AnyTree| tree.current_version().iter_tables().count();
+        let tree = engine.tree(Partition::Node).expect("the nodes");
+        assert_eq!(tables_of(tree), 0, "{case}: failed before the clear");
+        if synced {
+            tree.sync_devices().expect("sync the clear");
+        }
         drop(engine);
+        // The faults stand until the power is gone: a background flush would
+        // write the rows left in memory to a table.
         rig.cut(store.deployment);
         lose_the_cache(&config);
 
@@ -170,13 +181,10 @@ fn an_interrupted_rebuild_stays_owed_when_a_volatile_first_endpoint_is_lost() {
             "{case}: {refused:?}"
         );
         let engine = store.deployment.engine(kept).expect("bind");
-        let left = engine
-            .tree(Partition::Node)
-            .expect("the nodes")
-            .current_version()
-            .iter_tables()
-            .count();
-        assert_eq!(left, 0, "{case}: the rebuild had not cleared the tree");
+        if synced {
+            let left = tables_of(engine.tree(Partition::Node).expect("the nodes"));
+            assert_eq!(left, 0, "{case}: the clear was lost");
+        }
 
         let since = engine
             .oplog_read_since(floor)

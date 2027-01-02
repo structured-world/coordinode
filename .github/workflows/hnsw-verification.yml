@@ -55,21 +55,20 @@ jobs:
     needs: changes
     if: needs.changes.outputs.vector == 'true'
     runs-on: ubuntu-latest
+    # Nightly Rust with Miri, and the standard library built for it.
+    container: ghcr.io/structured-world/rust-ci:miri
+    defaults: &bash
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: Install nightly toolchain with miri
-        uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: miri
-
-      - name: Install protobuf compiler and mold
-        # mold: the project's cargo config links with it on Linux.
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
-
       - uses: Swatinem/rust-cache@v2
+        with:
+          # The image's own tools stay out of the cache.
+          cache-bin: "false"
 
       - name: Run miri on the publication and level-0 storage tests
         # These modules hold every atomic primitive of the lock-free HNSW
@@ -98,24 +97,12 @@ jobs:
     needs: changes
     if: needs.changes.outputs.vector == 'true'
     runs-on: ubuntu-latest
+    container: ghcr.io/structured-world/rust-ci:stable
+    defaults: *bash
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-
-      - name: Install stable toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install protobuf compiler
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
-
-      - name: Install cargo-hakari
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-hakari
 
       - name: Disable the workspace-hack
         # The workspace-hack unifies the whole workspace's dependency features
@@ -129,6 +116,7 @@ jobs:
           # Loom uses a different build cfg, so cache separately from the
           # regular build to avoid recompile churn on the main test job.
           key: loom
+          cache-bin: "false"
 
       - name: Run loom interleaving suite
         # Loom permutes every observable order of atomic operations on the

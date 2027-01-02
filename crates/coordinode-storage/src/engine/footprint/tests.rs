@@ -86,6 +86,104 @@ fn growth_past_the_limit_is_refused_and_charges_nothing() {
     assert_eq!(file.bytes(), 3 * UNIT);
 }
 
+/// On an endpoint with consensus records every other growth and admission
+/// stops short of the room kept for them and of what the log was promised,
+/// which those records and the log's entries then have; over a lowered limit
+/// as well.
+/// Bug prevented: a flush took the last of the room, a refused log write
+/// stopped the consensus for good.
+#[test]
+fn other_growth_leaves_the_consensus_its_room_and_the_log_its_promises() {
+    for lowered in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let footprint = opened(dir.path(), client_limit(100));
+        footprint.keep_consensus_room();
+        let kept = footprint.consensus_room();
+        let held = footprint.file(&dir.path().join("held"));
+        held.grow_to(50 * UNIT).unwrap();
+        let promised = footprint.admit_to_log(10 * UNIT, Admit::Client).unwrap();
+        if lowered {
+            footprint.set_limit(40 * UNIT, 0);
+        }
+        let limit = footprint.enforced_limit();
+
+        let room = footprint.growth_room();
+        assert_eq!(room, limit - 60 * UNIT - kept);
+        let table = footprint.file(&dir.path().join("table"));
+        assert!(table.grow_to(room + UNIT).is_err());
+        table.grow_to(room).unwrap();
+        assert!(footprint.admit(UNIT, Admit::Recovery).is_err());
+
+        let _taking = TakingConsensusRoom::enter();
+        let log = footprint.file(&dir.path().join("log"));
+        log.grow_to(10 * UNIT + kept).unwrap();
+        assert_eq!(footprint.charged(), limit, "never past the limit");
+        drop(promised);
+    }
+}
+
+/// A limit lowered to what the endpoint holds, though not below it, leaves
+/// the consensus its room too, and the log what it was promised, until the
+/// endpoint fits the limit with both.
+/// Bug prevented: only a limit below what is held got a ceiling; at one just
+/// above it the next vote took the room of an entry let in, or had none.
+#[test]
+fn a_limit_lowered_to_what_is_held_leaves_the_consensus_its_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let footprint = opened(dir.path(), client_limit(200));
+    footprint.keep_consensus_room();
+    let kept = footprint.consensus_room();
+    let held = footprint.file(&dir.path().join("held"));
+    held.grow_to(150 * UNIT).unwrap();
+    let promised = footprint.admit_to_log(10 * UNIT, Admit::Client).unwrap();
+    let limit = 160 * UNIT;
+    footprint.set_limit(limit, 0);
+
+    let table = footprint.file(&dir.path().join("table"));
+    assert!(
+        table.grow_to(UNIT).is_err(),
+        "the store's own work has none"
+    );
+    {
+        let _taking = TakingConsensusRoom::enter();
+        let vote = footprint.file(&dir.path().join("vote"));
+        vote.grow_to(kept).unwrap();
+        let log = footprint.file(&dir.path().join("log"));
+        log.grow_to(10 * UNIT).unwrap();
+        assert!(vote.grow_to(kept + UNIT).is_err(), "no more than is kept");
+    }
+    drop(promised);
+    // Less than the room kept is free under the limit, then that much is.
+    let fits = limit - 10 * UNIT - 2 * kept;
+    held.truncate_to(fits + UNIT);
+    assert!(footprint.pending_limit().is_some());
+    held.truncate_to(fits);
+    assert_eq!(footprint.enforced_limit(), limit);
+}
+
+/// A flush refused room a log was promised runs again once the log gives
+/// that promise back. Bug prevented: no file gives anything then, and the
+/// flush would sleep with room free.
+#[test]
+fn a_promise_the_log_gives_back_wakes_a_stalled_flush() {
+    let dir = tempfile::tempdir().unwrap();
+    let footprints = Footprints::open(&[endpoint(dir.path(), client_limit(100))]).unwrap();
+    let footprint = footprints.get("ep").unwrap();
+    footprint.keep_consensus_room();
+    let promised = footprint.admit_to_log(10 * UNIT, Admit::Client).unwrap();
+
+    let attempt = footprints.flush_attempt();
+    let table = footprints.file(&dir.path().join("table")).unwrap();
+    assert!(table.grow_to(footprint.growth_room() + UNIT).is_err());
+    attempt.failed();
+    assert!(footprints.flush_stalled());
+    drop(promised);
+    assert!(
+        !footprints.flush_stalled(),
+        "the promise given back woke it"
+    );
+}
+
 /// Growth is charged in whole allocation units: one byte takes a unit.
 #[test]
 fn growth_is_charged_in_whole_allocation_units() {
@@ -769,6 +867,52 @@ fn a_write_admitted_as_a_compaction_grows_does_not_share_its_room() {
     assert_one_holds(&footprint, dir.path(), grown, admission);
 }
 
+/// The limit falls while a growth waits for an admission to the log to be
+/// judged: the growth is held to the new limit, with what it leaves the log
+/// and the consensus.
+/// Bug prevented: the growth was judged by the limit from before the wait and
+/// took the room the log was promised.
+#[test]
+fn a_growth_that_waited_out_a_lowered_limit_leaves_the_log_its_promises() {
+    let dir = tempfile::tempdir().unwrap();
+    let footprint = opened(dir.path(), client_limit(200));
+    footprint.keep_consensus_room();
+    let kept = footprint.consensus_room();
+    footprint
+        .file(&dir.path().join("held"))
+        .grow_to(20 * UNIT)
+        .unwrap();
+    // Room for what is held and promised, and for half the growth.
+    let lowered = (20 + 10 + 5) * UNIT + kept;
+
+    let (waits, waiting) = std::sync::mpsc::channel();
+    let (admits, admitted) = std::sync::mpsc::channel::<()>();
+    let (tell, told) = std::sync::mpsc::channel();
+    let growing = Arc::clone(&footprint);
+    let table = footprint.file(&dir.path().join("table"));
+    footprint.on_next_admitting(move || {
+        let lowering = Arc::clone(&growing);
+        growing.on_next_waiting(move || {
+            waits.send(()).unwrap();
+            admitted.recv().unwrap();
+            lowering.set_limit(lowered, 0);
+        });
+        let grown = std::thread::spawn(move || table.grow_to(10 * UNIT).is_ok());
+        waiting.recv().unwrap();
+        tell.send(grown).unwrap();
+    });
+    let promised = footprint.admit_to_log(10 * UNIT, Admit::Client).unwrap();
+    admits.send(()).unwrap();
+
+    assert!(
+        !told.recv().unwrap().join().unwrap(),
+        "the growth is let in"
+    );
+    assert_eq!(footprint.charged(), 20 * UNIT);
+    assert_eq!(footprint.enforced_limit(), lowered);
+    drop(promised);
+}
+
 /// A write is admitted between the check of a compaction's growth and its
 /// charge: one of the two is let in.
 /// Bug prevented: the growth was judged by what was admitted before the
@@ -880,6 +1024,81 @@ fn the_pending_ceiling_only_comes_down() {
     file.truncate_to(5 * UNIT);
     assert_eq!(footprint.pending_limit(), None, "the footprint fits again");
     assert_eq!(footprint.enforced_limit(), 8 * UNIT);
+}
+
+/// A write let in before the limit falls below what the endpoint holds lands
+/// at any moment of the change. Refused there, a consensus log stops for good.
+#[test]
+fn a_write_let_in_lands_while_the_limit_is_lowered() {
+    let dir = tempfile::tempdir().unwrap();
+    let footprint = opened(dir.path(), 64 * UNIT);
+    let log = footprint.file(&dir.path().join("log"));
+    log.grow_to(20 * UNIT).unwrap();
+    let let_in = footprint.admit(UNIT, Admit::Recovery).unwrap();
+    let landed = Arc::new(parking_lot::Mutex::new(None));
+    footprint.on_next_counting({
+        let (log, landed) = (Arc::clone(&log), Arc::clone(&landed));
+        move || *landed.lock() = Some(log.grow_to(21 * UNIT).map_err(|e| e.to_string()))
+    });
+    footprint.set_limit(8 * UNIT, UNIT);
+    assert_eq!(landed.lock().take(), Some(Ok(())));
+    drop(let_in);
+    assert_eq!(log.bytes(), 21 * UNIT);
+}
+
+/// A write let in under the pending ceiling as the endpoint comes to fit its
+/// limit lands: the ceiling does not end on a count that missed it.
+#[test]
+fn a_write_let_in_as_the_pending_ceiling_ends_lands() {
+    let dir = tempfile::tempdir().unwrap();
+    let footprint = opened(dir.path(), 64 * UNIT);
+    let old = footprint.file(&dir.path().join("old"));
+    let log = footprint.file(&dir.path().join("log"));
+    old.grow_to(20 * UNIT).unwrap();
+    footprint.set_limit(8 * UNIT, 0);
+
+    let admitting = Arc::new(parking_lot::Mutex::new(None));
+    footprint.on_next_counting({
+        let (footprint, admitting) = (Arc::clone(&footprint), Arc::clone(&admitting));
+        move || {
+            let (judged, seen) = std::sync::mpsc::channel();
+            let waiting = judged.clone();
+            footprint.on_next_waiting(move || waiting.send(()).unwrap());
+            *admitting.lock() = Some(std::thread::spawn(move || {
+                let admitted = footprint.admit(10 * UNIT, Admit::Recovery);
+                // Nobody listens when it waited.
+                judged.send(()).ok();
+                admitted
+            }));
+            seen.recv().unwrap();
+        }
+    });
+    old.truncate_to(5 * UNIT);
+    let admitted = admitting.lock().take().unwrap().join().unwrap();
+    match admitted {
+        Ok(_held) => log.grow_to(10 * UNIT).expect("a write let in lands"),
+        Err(refused) => assert!(matches!(refused, StorageError::CapacityExhausted { .. })),
+    }
+}
+
+/// Growth judged under a limit lowered before it is charged is judged again:
+/// it takes no room of a write let in under the new limit.
+#[test]
+fn growth_under_way_meets_the_lowered_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let footprint = opened(dir.path(), 64 * UNIT);
+    let log = footprint.file(&dir.path().join("log"));
+    log.grow_to(4 * UNIT).unwrap();
+    let let_in = footprint.admit(UNIT, Admit::Recovery).unwrap();
+    footprint.on_next_taking({
+        let footprint = Arc::clone(&footprint);
+        move || footprint.set_limit(8 * UNIT, 0)
+    });
+    let table = footprint.file(&dir.path().join("table"));
+    assert!(table.grow_to(10 * UNIT).is_err(), "past the lowered limit");
+    log.grow_to(5 * UNIT).expect("a write let in lands");
+    drop(let_in);
+    assert_eq!(footprint.pending_limit(), None);
 }
 
 /// A path finds the footprint of the deepest endpoint root holding it, and

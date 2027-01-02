@@ -34,7 +34,7 @@ const WIDE: usize = 512;
 
 /// How the damage is found, which decides the rebuild it gets.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Found {
+pub(super) enum Found {
     /// A file of values does not open: the open salvages the tree under its
     /// manifest, names the key range of the table that refers to the file,
     /// and the repair is of that range.
@@ -90,7 +90,7 @@ fn files(dir: &Path, part: Partition, found: Found) -> BTreeSet<PathBuf> {
 /// Flip a byte in the last data block of the file at `path`, and for damage
 /// an open finds, one in its metadata too. The file is written anew: a
 /// checkpoint may share it, and its copy stays whole.
-fn damage(path: &Path, found: Found) {
+pub(super) fn damage(path: &Path, found: Found) {
     let mut bytes = std::fs::read(path).expect("read the file");
     let archive =
         lsm_tree::sfa::Reader::from_reader(&mut std::io::Cursor::new(&bytes)).expect("layout");

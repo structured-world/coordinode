@@ -22,6 +22,11 @@
 //! margin rather than a promise: a flush that still meets the limit fails
 //! with its journal kept and runs again once room comes back.
 //!
+//! An endpoint that keeps a member's consensus records keeps them room too
+//! ([`Footprint::consensus_room`]): a consensus cannot be refused a
+//! record, it stops for good. Whatever else grows there leaves that room, and
+//! the room promised to the entries coming to the log, flushes included.
+//!
 //! Bytes other processes write to the same file system are outside this
 //! account; the free-space reserve ([`crate::engine::space`]) guards the
 //! volume as a whole.
@@ -29,7 +34,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Weak};
 
 use crate::engine::config::EndpointConfig;
@@ -95,6 +100,9 @@ std::thread_local! {
     /// Whether this thread leaves the next open its room
     /// ([`LeavingRoomToOpen`]).
     static LEAVING_ROOM_TO_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether this thread writes what the consensus room is kept for
+    /// ([`TakingConsensusRoom`]).
+    static TAKING_CONSENSUS_ROOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether this thread runs work that gives room back ([`ReclaimScope`]):
@@ -160,8 +168,8 @@ impl Drop for MaintenanceScope {
 /// files it grows leave the room the store's next open needs
 /// ([`Footprint::publish_room_to_open`]). Such a write can wait, its journal
 /// stands in for it, while a store without room to open serves nothing. What
-/// the thread is refused this way depends on the bytes charged alone, never
-/// on what is admitted, so a change of the charged bytes or of the limit is
+/// the thread is refused this way depends on the bytes charged, and on what a
+/// consensus log was promised here, so a change of either or of the limit is
 /// what lets it go on ([`FlushAttempt::failed`]). The scope is the thread's
 /// own: work handed to other threads enters it on each of them.
 #[must_use = "the scope lasts until it drops"]
@@ -183,6 +191,34 @@ impl Drop for LeavingRoomToOpen {
         LEAVING_ROOM_TO_OPEN.set(self.was);
     }
 }
+
+/// Held while the thread appends to a log or writes a record of the consensus:
+/// the files it grows are held to the limit alone, and may take the room every
+/// other growth leaves them ([`Footprint::keep_consensus_room`]).
+#[must_use = "the scope lasts until it drops"]
+pub(crate) struct TakingConsensusRoom {
+    was: bool,
+}
+
+impl TakingConsensusRoom {
+    /// Take the consensus room on this thread until the scope drops.
+    pub(crate) fn enter() -> Self {
+        Self {
+            was: TAKING_CONSENSUS_ROOM.replace(true),
+        }
+    }
+}
+
+impl Drop for TakingConsensusRoom {
+    fn drop(&mut self) {
+        TAKING_CONSENSUS_ROOM.set(self.was);
+    }
+}
+
+/// The files a consensus may have to begin at once when its endpoint is full:
+/// a segment of its log, one of the member-local journal, and the second copy
+/// of its promise.
+const CONSENSUS_FILES: u64 = 3;
 
 /// A file of a tree's manifest: the snapshot `v{N}` of generation `N`, or its
 /// edit log `edits-{N}`.
@@ -363,11 +399,18 @@ pub struct Footprint {
     /// What admitted client writes hold until they land. Raised only under
     /// [`Self::promising`].
     admitted: AtomicU64,
-    /// Held while an admission, or growth inside a [`MaintenanceScope`], is
-    /// judged and taken under a limit. Each is judged by the bytes the other
-    /// raises, so neither may be let in between the other's check and its
-    /// hold. Growth outside maintenance and an endpoint without a limit never
-    /// take it; nothing under it does I/O or takes another lock.
+    /// The part of [`Self::admitted`] held for the entries coming to a log.
+    /// Raised only under [`Self::promising`].
+    log_promised: AtomicU64,
+    /// The room kept for the consensus records of a member, `0` on an
+    /// endpoint that has none: see [`Self::keep_consensus_room`].
+    consensus_room: AtomicU64,
+    /// Held while an admission, or growth judged by what is admitted (inside
+    /// a [`MaintenanceScope`], and any but the consensus's own on an endpoint
+    /// with a consensus room), is judged and taken under a limit. Each is
+    /// judged by the bytes the other raises, so neither may be let in between
+    /// the other's check and its hold. Other growth and an endpoint without a
+    /// limit never take it; nothing under it does I/O or takes another lock.
     // no-std: spin::Mutex
     promising: parking_lot::Mutex<()>,
     /// The room an open needs, kept to the manifests as they change
@@ -430,6 +473,8 @@ impl Footprint {
             unit,
             charged: AtomicU64::new(0),
             admitted: AtomicU64::new(0),
+            log_promised: AtomicU64::new(0),
+            consensus_room: AtomicU64::new(0),
             promising: parking_lot::Mutex::new(()),
             room_to_open: AtomicU64::new(0),
             files: parking_lot::Mutex::new(Files::default()),
@@ -447,7 +492,9 @@ impl Footprint {
             on_counting: parking_lot::Mutex::new(None),
         });
         footprint.charge_existing()?;
-        footprint.pend_if_over();
+        if let Some((committed, ceiling)) = footprint.pend_if_over(limit) {
+            footprint.note_pending(committed, ceiling);
+        }
         Ok(footprint)
     }
 
@@ -478,55 +525,110 @@ impl Footprint {
     }
 
     /// Hold the store's own growth to what the endpoint holds and was
-    /// promised now and [`Self::over_limit_room`], when that is more than the
-    /// limit: the limit is then pending. Nothing is removed to meet it;
-    /// client writes are refused until the footprint fits, and the ceiling
-    /// follows the space freed down to it.
-    fn pend_if_over(&self) {
-        let limit = self.limit();
+    /// promised now and the room it needs beside ([`Self::ceiling_over`]),
+    /// when that is more than `limit`: the limit is then pending. Nothing is
+    /// removed to meet it; client writes are refused until the footprint
+    /// fits, and the ceiling follows the space freed down to it. Returns what
+    /// is committed and the ceiling, when it is pending.
+    fn pend_if_over(&self, limit: u64) -> Option<(u64, u64)> {
         // What admitted writes hold is promised already: the ceiling leaves
         // it room to land.
         let committed = self.committed();
-        if limit == 0 || committed <= limit {
-            self.pending.store(0, Ordering::Release);
-            return;
-        }
+        let ceiling = match limit {
+            0 => None,
+            limit => self.ceiling_over(limit, committed),
+        };
+        self.pending.store(ceiling.unwrap_or(0), Ordering::Release);
+        ceiling.map(|ceiling| (committed, ceiling))
+    }
+
+    /// The pending ceiling `committed` bytes need over `limit`. Past the
+    /// limit the store's own work has [`Self::over_limit_room`], beside the
+    /// room kept for the consensus. At a limit that leaves less than the
+    /// latter the consensus alone has its room; `None` when the limit leaves
+    /// it.
+    fn ceiling_over(&self, limit: u64, committed: u64) -> Option<u64> {
         // Bounded by what the endpoint can hold.
-        let ceiling = committed + self.over_limit_room();
-        self.pending.store(ceiling, Ordering::Release);
+        let kept = committed + self.consensus_room();
+        if committed > limit {
+            Some(kept + self.over_limit_room())
+        } else {
+            (kept > limit).then_some(kept)
+        }
+    }
+
+    /// Keep room here from now on for the consensus records of a member: its
+    /// own log entries, its votes and its commit and purge points. A
+    /// consensus cannot be refused one, it stops for good, and none of them
+    /// is admitted beforehand. Each such file is small or begun anew when the
+    /// endpoint is full, so the room is the same whatever the log holds. All
+    /// other growth leaves it, with what the log was promised.
+    pub(crate) fn keep_consensus_room(&self) {
+        // A file begun anew: its header and a record, in two units at most.
+        let room = CONSENSUS_FILES * (2 * self.unit + MIN_AHEAD);
+        let _promising = self.promising();
+        if self.consensus_room.swap(room, Ordering::AcqRel) != room
+            && self.pending_limit().is_some()
+        {
+            // The ceiling gets the room on top. None is raised for a store
+            // within its limit: what of the room its consensus has taken is
+            // not given again at every open.
+            self.pend_if_over(self.limit());
+        }
+    }
+
+    /// The room kept here for the consensus records of a member, which
+    /// nothing else takes; `0` where there are none.
+    pub fn consensus_room(&self) -> u64 {
+        self.consensus_room.load(Ordering::Acquire)
+    }
+
+    /// What growth and admissions on this thread leave to the consensus
+    /// whatever the log was promised.
+    fn left_to_consensus(&self) -> u64 {
+        if TAKING_CONSENSUS_ROOM.get() {
+            0
+        } else {
+            self.consensus_room()
+        }
+    }
+
+    /// Say that the limit is pending.
+    fn note_pending(&self, committed: u64, ceiling: u64) {
         tracing::warn!(
             endpoint = %self.id,
             charged_bytes = self.charged(),
             committed_bytes = committed,
-            hard_limit_bytes = limit,
+            hard_limit_bytes = self.limit(),
             pending_ceiling_bytes = ceiling,
-            "the endpoint holds more than its hard limit: client writes are refused \
-             until reclamation brings it under the limit; nothing is deleted to meet it"
+            "the endpoint holds more than its hard limit leaves room for: client writes \
+             are refused until reclamation brings it under the limit; nothing is \
+             deleted to meet it"
         );
     }
 
-    /// Lower the pending ceiling to what the endpoint holds now and
-    /// [`Self::over_limit_room`], ending it once the endpoint fits its limit.
+    /// Lower the pending ceiling to what the endpoint needs now
+    /// ([`Self::ceiling_over`]), ending it once the endpoint fits its limit.
     fn follow_pending(&self) {
+        if self.pending.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        // No write is let in under the ceiling between the count and the new
+        // one: it would land past it.
+        let promising = self.promising();
         let pending = self.pending.load(Ordering::Acquire);
         if pending == 0 {
             return;
         }
         let limit = self.limit();
         let committed = self.committed();
-        if committed <= limit {
-            if self
-                .pending
-                .compare_exchange(pending, 0, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                tracing::info!(endpoint = %self.id, hard_limit_bytes = limit, "the endpoint fits its hard limit again");
-            }
+        if let Some(ceiling) = self.ceiling_over(limit, committed) {
+            self.pending.store(pending.min(ceiling), Ordering::Release);
             return;
         }
-        // Bounded by what the endpoint can hold.
-        self.pending
-            .fetch_min(committed + self.over_limit_room(), Ordering::AcqRel);
+        self.pending.store(0, Ordering::Release);
+        drop(promising);
+        tracing::info!(endpoint = %self.id, hard_limit_bytes = limit, "the endpoint fits its hard limit again");
     }
 
     /// The endpoint's id.
@@ -584,11 +686,27 @@ impl Footprint {
 
     /// Change the limit and the reserve without a restart. A limit below what
     /// the endpoint already holds deletes nothing: growth is refused until
-    /// reclamation brings the footprint under it.
+    /// reclamation brings the footprint under it. Writes let in before the
+    /// change land all through it.
     pub fn set_limit(&self, limit: u64, reserve: u64) {
-        self.limit.store(limit, Ordering::Release);
+        // No write is let in under the limit from before, past the new one.
+        let promising = self.promising();
         self.reserve.store(reserve.min(limit), Ordering::Release);
-        self.pend_if_over();
+        let before = self.limit();
+        if before == 0 || limit < before {
+            // The ceiling stands before the limit falls: a write let in that
+            // landed between the two would be refused.
+            self.pend_if_over(limit);
+        }
+        self.limit.store(limit, Ordering::Release);
+        // Growth is either in the count below or sees the new limit once it
+        // is charged: pairs with the fence in `take`.
+        fence(Ordering::SeqCst);
+        let pending = self.pend_if_over(limit);
+        drop(promising);
+        if let Some((committed, ceiling)) = pending {
+            self.note_pending(committed, ceiling);
+        }
         self.room_changed();
         // A changed limit may let the journal reclaimer remove what it held
         // back, with no flush running or failed to say so; it decides
@@ -614,20 +732,27 @@ impl Footprint {
         match self.enforced_limit() {
             0 => u64::MAX,
             // A footprint past its limit has no room: none, not an error.
-            limit => limit.saturating_sub(self.committed() + self.left_to_open()),
+            limit => limit
+                .saturating_sub(self.committed() + self.left_to_open() + self.left_to_consensus()),
         }
     }
 
     /// The bytes files may still grow by before the limit refuses them, what
-    /// admitted writes hold not counted: the room of growth outside a
-    /// [`MaintenanceScope`]. `u64::MAX` without a limit.
+    /// admitted writes hold not counted but for the promises of a consensus
+    /// log: the room of growth outside a [`MaintenanceScope`]. `u64::MAX`
+    /// without a limit.
     pub fn growth_room(&self) -> u64 {
-        // Read before the limit, as in `admission_room`.
+        // Read before the charged bytes, as in `committed`, and those before
+        // the limit, as in `admission_room`.
+        let left = match self.left_to_consensus() {
+            0 => 0,
+            kept => kept + self.log_promised.load(Ordering::Acquire),
+        };
         let charged = self.charged();
         match self.enforced_limit() {
             0 => u64::MAX,
             // A footprint past its limit has no room: none, not an error.
-            limit => limit.saturating_sub(charged),
+            limit => limit.saturating_sub(charged + left),
         }
     }
 
@@ -652,7 +777,10 @@ impl Footprint {
     fn ceiling(&self, class: Admit) -> u64 {
         match class {
             Admit::Client => self.client_ceiling(),
-            Admit::Recovery => self.enforced_limit(),
+            // Floored at zero on purpose: no room is the answer.
+            Admit::Recovery => self
+                .enforced_limit()
+                .saturating_sub(self.left_to_consensus()),
         }
     }
 
@@ -698,12 +826,27 @@ impl Footprint {
     ///
     /// [`StorageError::CapacityExhausted`] when the write does not fit.
     pub fn admit(&self, bytes: u64, class: Admit) -> Result<Admission, StorageError> {
+        self.admit_for(bytes, class, false)
+    }
+
+    /// [`Self::admit`] for entries coming to a log: on an endpoint with a
+    /// consensus room every other growth leaves them what is admitted.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::admit`].
+    pub(crate) fn admit_to_log(&self, bytes: u64, class: Admit) -> Result<Admission, StorageError> {
+        self.admit_for(bytes, class, true)
+    }
+
+    fn admit_for(&self, bytes: u64, class: Admit, to_log: bool) -> Result<Admission, StorageError> {
         let limit = self.limit();
         if limit == 0 {
-            return Ok(self.admission(0));
+            return Ok(self.admission(0, to_log));
         }
-        let ceiling = self.ceiling(class);
         let promising = self.promising();
+        // Changed only under what is held here.
+        let ceiling = self.ceiling(class);
         // Read before the charged bytes: a write landing between the two
         // counts twice, never not at all.
         let admitted = self.admitted();
@@ -735,9 +878,12 @@ impl Footprint {
         #[cfg(test)]
         Self::run_hook(&self.on_admitting);
         self.admitted.fetch_add(bytes, Ordering::AcqRel);
+        if to_log {
+            self.log_promised.fetch_add(bytes, Ordering::AcqRel);
+        }
         // Bounded by the bytes the endpoint can hold.
         self.note_since_refused(|refusal| refusal.admitted_since += bytes);
-        Ok(self.admission(bytes))
+        Ok(self.admission(bytes, to_log))
     }
 
     /// See the field: what is held while a promise is judged against growth
@@ -768,16 +914,18 @@ impl Footprint {
         }
     }
 
-    /// An admission holding nothing yet, for a caller that holds more or
-    /// less as it goes ([`Admission::join`], [`Admission::give_back`]).
-    pub(crate) fn nothing_admitted(&self) -> Admission {
-        self.admission(0)
+    /// An admission to a log holding nothing yet, for a caller that holds
+    /// more or less as it goes ([`Admission::join`],
+    /// [`Admission::give_back`]).
+    pub(crate) fn nothing_admitted_to_log(&self) -> Admission {
+        self.admission(0, true)
     }
 
-    fn admission(&self, bytes: u64) -> Admission {
+    fn admission(&self, bytes: u64, to_log: bool) -> Admission {
         Admission {
             footprint: self.this.clone(),
             bytes,
+            to_log,
         }
     }
 
@@ -786,14 +934,15 @@ impl Footprint {
     /// cannot pass the limit together. Growth inside a [`MaintenanceScope`]
     /// is held to [`Self::room`] instead: what admitted writes were let in
     /// for stays theirs. Growth on a thread [`LeavingRoomToOpen`] stops that
-    /// much short of the limit.
+    /// much short of the limit, and all but the consensus's own short of what
+    /// is kept for it and promised to its log.
     fn take(&self, bytes: u64) -> io::Result<()> {
         if self.pending.load(Ordering::Acquire) != 0 {
             // Admissions landing lower what is promised without giving
             // bytes back.
             self.follow_pending();
         }
-        let limit = self.enforced_limit();
+        let mut limit = self.enforced_limit();
         if limit == 0 {
             self.charged.fetch_add(bytes, Ordering::AcqRel);
             return Ok(());
@@ -803,15 +952,26 @@ impl Footprint {
         loop {
             // Held from here to the charge: a write admitted in between would
             // be let into the room this growth takes.
-            let promising = maintenance.then(|| self.promising());
-            let promised = promising.as_ref().map_or(0, |_| self.admitted());
+            let to_consensus = self.left_to_consensus();
+            let promising = (maintenance || to_consensus > 0).then(|| self.promising());
+            let promised = match &promising {
+                None => 0,
+                Some(_) if maintenance => self.admitted(),
+                Some(_) => self.log_promised.load(Ordering::Acquire),
+            };
+            if promising.is_some() {
+                // It may have fallen while this waited, and does not change
+                // while this is held: the promises are judged by it.
+                limit = self.enforced_limit();
+            }
             // Read after the charged bytes: a manifest that grew publishes
             // the larger room before it gives back what it was charged ahead,
             // so bytes seen given back come with the room they leave.
             let left_to_open = self.left_to_open();
             // Bounded by the bytes the endpoint can hold.
             let next = charged + bytes;
-            if next + promised + left_to_open > limit {
+            // No limit, once it is lifted meanwhile, refuses nothing.
+            if limit != 0 && next + promised + left_to_open + to_consensus > limit {
                 let now = self.charged.load(Ordering::Acquire);
                 if now != charged {
                     // Bytes read before the room are not refused against it.
@@ -827,7 +987,8 @@ impl Footprint {
                     format!(
                         "endpoint {:?} footprint limit reached: {charged} charged, \
                          {promised} promised, {left_to_open} left for the next open, \
-                         {bytes} more asked, limit {limit}",
+                         {to_consensus} left to the consensus, {bytes} more asked, \
+                         limit {limit}",
                         self.id
                     ),
                 ));
@@ -848,7 +1009,21 @@ impl Footprint {
                     self.give(bytes);
                     charged = self.charged.load(Ordering::Acquire);
                 }
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    // The limit may have fallen since it was read: judged
+                    // again by the new one, past which this would take the
+                    // room of writes let in. Pairs with the fence in
+                    // `set_limit`.
+                    fence(Ordering::SeqCst);
+                    let now = self.enforced_limit();
+                    if now == 0 || next <= now {
+                        return Ok(());
+                    }
+                    drop(promising);
+                    self.give(bytes);
+                    limit = now;
+                    charged = self.charged.load(Ordering::Acquire);
+                }
                 Err(now) => charged = now,
             }
         }
@@ -948,10 +1123,17 @@ impl Footprint {
 
     /// Give back `bytes` an admitted write held. No file gave anything: only
     /// work held to what admitted writes leave has more room, and only it is
-    /// told.
-    fn end_admission(&self, bytes: u64) {
+    /// told. Where a consensus room is kept every growth leaves a log its
+    /// promises, so those given back are room for a flush as well.
+    fn end_admission(&self, bytes: u64, to_log: bool) {
         // Ordered before the look at who waits, as in `give`.
         self.admitted.fetch_sub(bytes, Ordering::SeqCst);
+        if to_log {
+            self.log_promised.fetch_sub(bytes, Ordering::SeqCst);
+            if self.consensus_room() > 0 {
+                self.room_changed();
+            }
+        }
         self.note_since_refused(|refusal| {
             let since = refusal.admitted_since.min(bytes);
             refusal.admitted_since -= since;
@@ -1227,7 +1409,7 @@ fn allocation_unit(path: &Path) -> u64 {
 }
 
 /// The least a file being appended to is charged past its length.
-const MIN_AHEAD: u64 = 64 * 1024;
+pub(crate) const MIN_AHEAD: u64 = 64 * 1024;
 
 /// The most a file being appended to is charged past its length.
 const MAX_AHEAD: u64 = 4 * 1024 * 1024;
@@ -1425,6 +1607,8 @@ impl Drop for FileCharge {
 pub struct Admission {
     footprint: Weak<Footprint>,
     bytes: u64,
+    /// Held for entries coming to a log.
+    to_log: bool,
 }
 
 impl Admission {
@@ -1435,7 +1619,7 @@ impl Admission {
 
     /// Hold what `other`, an admission of the same endpoint, held too.
     pub(crate) fn join(&mut self, mut other: Admission) {
-        debug_assert!(self.footprint.ptr_eq(&other.footprint));
+        debug_assert!(self.footprint.ptr_eq(&other.footprint) && self.to_log == other.to_log);
         self.bytes += std::mem::take(&mut other.bytes);
     }
 
@@ -1446,6 +1630,7 @@ impl Admission {
         drop(Admission {
             footprint: self.footprint.clone(),
             bytes,
+            to_log: self.to_log,
         });
     }
 }
@@ -1464,7 +1649,7 @@ impl Drop for Admission {
             return;
         }
         if let Some(footprint) = self.footprint.upgrade() {
-            footprint.end_admission(self.bytes);
+            footprint.end_admission(self.bytes, self.to_log);
         }
     }
 }
@@ -1711,7 +1896,8 @@ impl Squeeze {
     /// Room came back or a limit changed: wake the monitor for a flush that
     /// failed, once. Nothing to do, two loads, while no flush runs or waits.
     /// An admission given back is not room for a flush, which is held to
-    /// what is charged only ([`Footprint::take`]), and wakes nothing.
+    /// what is charged only ([`Footprint::take`]), and wakes nothing, but for
+    /// a promise to a consensus log ([`Footprint::end_admission`]).
     fn room_changed(&self) {
         if ATTEMPTING.get()
             || (self.attempts.load(Ordering::SeqCst) == 0 && !self.stalled.load(Ordering::SeqCst))
