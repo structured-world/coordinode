@@ -99,6 +99,18 @@ fn engine() -> (
     (engine, oracle, dir)
 }
 
+/// Compact the records of `db`'s nodes and their histories, and start no
+/// compaction after it. One running in the background decompresses whole
+/// blocks, each as large as the version in it, which the process's count
+/// cannot tell from a version decoded by the query measured beside it.
+fn compact_for_good(db: &coordinode_embed::Database) {
+    db.engine().stop_starting_compactions();
+    for part in [Partition::Node, Partition::NodeHistory] {
+        // Waits for the one a worker already took, and leaves it nothing.
+        db.engine().force_compaction(part).unwrap();
+    }
+}
+
 /// Allocation besides the rows a page keeps: the iterator over the
 /// memtable, the bounds of the range, and what the engine's own threads
 /// allocate meanwhile. Far below the rows these reads are sized at.
@@ -261,6 +273,7 @@ fn a_temporal_index_read_refuses_a_version_before_decoding_it() {
     let query = "MATCH (n:Emp {tag: 'find'}) RETURN n.tag AS tag";
     assert!(db.explain_cypher(query).unwrap().contains("IndexScan"));
     db.set_query_memory_limit(6 << 20).unwrap();
+    compact_for_good(&db);
 
     // What the tree's own read of the node rows allocates, decoding nothing:
     // the lower read, which hands each value over as it holds it.
@@ -1560,6 +1573,7 @@ fn a_version_past_the_end_of_a_page_is_refused_before_decoding_it() {
     let last = format!("3{}", "b".repeat(BODY));
     db.execute_cypher(&format!("MATCH (e:Emp) SET e.name = '{last}'"))
         .unwrap();
+    compact_for_good(&db);
 
     let (pages, _) = names_by_page(&db, 1 << 30).expect("ample room");
     let expected = [vec!["before".to_string(), last], vec!["after".to_string()]];
