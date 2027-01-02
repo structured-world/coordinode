@@ -115,6 +115,319 @@ fn planted(texts: &[(u64, Option<&str>)]) -> Vec<coordinode_query::index::text_r
         .collect()
 }
 
+// ── A predicate wherever it stands ──────────────────────────────────
+
+/// `text_match` is a predicate of its node wherever a condition or a column
+/// has it, not only as a conjunct of `WHERE`: each call answers for its own
+/// field and text. A node without a text is neither matched nor unmatched,
+/// as for every predicate of an absent value.
+#[test]
+fn text_match_is_true_or_false_wherever_it_stands() {
+    let (mut db, _dir) = open_db();
+    db.execute_cypher("CREATE TEXT INDEX paper_title ON :Paper(title)")
+        .expect("create text index");
+    write_in_view(
+        &mut db,
+        [
+            "CREATE (:Paper {name: 'rust', title: 'rust graph engine', flag: false})",
+            "CREATE (:Paper {name: 'go', title: 'golang services', flag: false})",
+            "CREATE (:Paper {name: 'flagged', title: 'golang storage', flag: true})",
+            "CREATE (:Paper {name: 'untitled', flag: false})",
+        ],
+    );
+    let names = |condition: &str| -> Vec<String> {
+        let text = [("text".to_owned(), Value::String("rust".into()))];
+        let query =
+            format!("MATCH (n:Paper) WHERE {condition} RETURN n.name AS name ORDER BY name");
+        db.execute_cypher_shared(&query, Some(text.into_iter().collect()), None, None, None)
+            .unwrap_or_else(|e| panic!("{condition}: {e}"))
+            .rows
+            .iter()
+            .map(|row| row["name"].as_str().expect("a name").to_owned())
+            .collect()
+    };
+    let wrong: Vec<String> = [
+        ("text_match(n.title, $text)", vec!["rust"]),
+        (
+            "text_match(n.title, $text) OR n.flag = true",
+            vec!["flagged", "rust"],
+        ),
+        (
+            "n.flag = true OR text_match(n.title, $text)",
+            vec!["flagged", "rust"],
+        ),
+        ("NOT text_match(n.title, $text)", vec!["flagged", "go"]),
+        (
+            "text_match(n.title, 'golang') AND NOT text_match(n.title, 'storage')",
+            vec!["go"],
+        ),
+        (
+            "text_match(n.title, 'golang') AND (text_match(n.title, $text) OR n.flag = true)",
+            vec!["flagged"],
+        ),
+        (
+            "text_match(n.title, $text) OR text_match(n.title, 'services')",
+            vec!["go", "rust"],
+        ),
+        (
+            "CASE WHEN text_match(n.title, $text) THEN true ELSE n.flag END",
+            vec!["flagged", "rust"],
+        ),
+        ("text_match(n.title, $text) IS NULL", vec!["untitled"]),
+        ("NOT text_match(n.title, null)", vec![]),
+        (
+            "TEXT_MATCH(n.title, $text) AND n.flag = false",
+            vec!["rust"],
+        ),
+        // The node is the outer row's, and the subquery's own rows do not
+        // bind it.
+        (
+            "EXISTS { MATCH (f:Paper) WHERE f.flag = true AND NOT text_match(n.title, $text) }",
+            vec!["flagged", "go"],
+        ),
+        (
+            "EXISTS { MATCH (f:Paper) WHERE f.flag = true AND text_match(n.title, $text) }",
+            vec!["rust"],
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(condition, expected)| {
+        let found = names(condition);
+        (found != expected).then(|| format!("{condition}: {found:?}, not {expected:?}"))
+    })
+    .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Columns, sort keys, aggregates and later clauses read `text_match` as the
+/// condition does, and the answer's own column never shows.
+#[test]
+fn text_match_answers_in_columns_sort_keys_and_later_clauses() {
+    let (mut db, _dir) = open_db();
+    db.execute_cypher("CREATE TEXT INDEX paper_title ON :Paper(title)")
+        .expect("create text index");
+    write_in_view(
+        &mut db,
+        [
+            "CREATE (:Paper {name: 'rust', title: 'rust graph engine'})",
+            "CREATE (:Paper {name: 'go', title: 'golang services'})",
+        ],
+    );
+    let mut rows = |query: &str| {
+        db.execute_cypher(query)
+            .unwrap_or_else(|e| panic!("{query}: {e}"))
+    };
+    let text = |s: &str| Value::String(s.into());
+
+    let column = rows(
+        "MATCH (n:Paper) RETURN n.name AS name, text_match(n.title, 'rust') AS hit ORDER BY name",
+    );
+    assert_eq!(column.len(), 2);
+    assert_eq!(column[0]["hit"], Value::Bool(false));
+    assert_eq!(column[1]["hit"], Value::Bool(true));
+
+    for sorted in [
+        "MATCH (n:Paper) RETURN n.name AS name ORDER BY text_match(n.title, 'rust') DESC",
+        "MATCH (n:Paper) WITH n ORDER BY text_match(n.title, 'rust') DESC RETURN n.name AS name",
+    ] {
+        let found = rows(sorted);
+        assert_eq!(found[0]["name"], text("rust"), "{sorted}");
+        assert_eq!(found[0].len(), 1, "only the column asked for: {found:?}");
+    }
+
+    let whole = rows("MATCH (n:Paper) RETURN n ORDER BY text_match(n.title, 'rust') DESC");
+    assert!(
+        whole[0].keys().all(|column| !column.starts_with('`')),
+        "{whole:?}"
+    );
+
+    let grouped = rows(
+        "MATCH (n:Paper) RETURN text_match(n.title, 'rust') AS hit, \
+         count(CASE WHEN text_match(n.title, 'golang') THEN 1 END) AS other ORDER BY hit",
+    );
+    assert_eq!(grouped.len(), 2, "{grouped:?}");
+    assert_eq!(grouped[0]["hit"], Value::Bool(false));
+    assert_eq!(grouped[0]["other"], Value::Int(1));
+    assert_eq!(grouped[1]["hit"], Value::Bool(true));
+    assert_eq!(grouped[1]["other"], Value::Int(0));
+
+    let later =
+        rows("MATCH (n:Paper) WITH n WHERE text_match(n.title, 'rust') RETURN n.name AS name");
+    assert_eq!(later.len(), 1, "{later:?}");
+    assert_eq!(later[0]["name"], text("rust"));
+
+    let collected = rows(
+        "RETURN COLLECT { MATCH (n:Paper) WHERE n.name = 'go' RETURN text_match(n.title, 'rust') } \
+         AS hits",
+    );
+    assert_eq!(collected[0]["hits"], Value::Array(vec![Value::Bool(false)]));
+
+    rows("MATCH (n:Paper) SET n.hit = text_match(n.title, 'rust')");
+    let stored = rows("MATCH (n:Paper {name: 'go'}) RETURN n.hit AS hit");
+    assert_eq!(stored[0]["hit"], Value::Bool(false));
+
+    // What a list is made of, and what a fold starts from, is read outside:
+    // a name either binds for its elements hides no node there.
+    for (shadowed, expected) in [
+        (
+            "[n IN [text_match(n.title, 'rust')] | n]",
+            Value::Array(vec![Value::Bool(true)]),
+        ),
+        (
+            "any(n IN [text_match(n.title, 'rust')] WHERE n)",
+            Value::Bool(true),
+        ),
+        (
+            "reduce(n = text_match(n.title, 'rust'), x IN [1] | n)",
+            Value::Bool(true),
+        ),
+        (
+            "reduce(hit = false, n IN [text_match(n.title, 'rust')] | n)",
+            Value::Bool(true),
+        ),
+    ] {
+        let found = rows(&format!(
+            "MATCH (n:Paper {{name: 'rust'}}) RETURN {shadowed} AS hits"
+        ));
+        assert_eq!(found[0]["hits"], expected, "{shadowed}");
+    }
+
+    // A condition of an OPTIONAL MATCH on the node outside it.
+    let optional = rows(
+        "MATCH (n:Paper) OPTIONAL MATCH (o:Paper) \
+         WHERE o.name = 'go' AND text_match(n.title, 'rust') \
+         RETURN n.name AS name, o.name AS other ORDER BY name",
+    );
+    assert_eq!(optional.len(), 2, "{optional:?}");
+    assert_eq!(optional[0]["other"], Value::Null);
+    assert_eq!(optional[1]["other"], text("go"));
+}
+
+/// The items of one SET apply in turn, and the text is searched before any
+/// of them: an answer about a text an earlier item may have changed would be
+/// stored wrong, so the statement is refused. In a SET of its own the call
+/// reads what the one before left.
+#[test]
+fn text_match_of_a_text_the_same_clause_changes_is_refused() {
+    let (mut db, _dir) = open_db();
+    db.execute_cypher("CREATE TEXT INDEX paper_title ON :Paper(title)")
+        .expect("create text index");
+    write_in_view(&mut db, ["CREATE (:Paper {title: 'golang'})"]);
+    for clause in [
+        "SET n.title = 'rust', n.hit = text_match(n.title, 'rust')",
+        "SET n = {title: 'rust'}, n.hit = text_match(n.title, 'rust')",
+        "SET n += {title: 'rust'}, n.hit = text_match(n.title, 'rust')",
+        "SET n += $changes, n.hit = text_match(n.title, 'rust')",
+        "CLONE NODE n AS c SET c.hit = text_match(c.title, 'rust')",
+        "RETYPE NODE n TO Article SET n.hit = text_match(n.title, 'rust')",
+    ] {
+        let refused = db
+            .execute_cypher(&format!("MATCH (n:Paper) {clause}"))
+            .expect_err(clause);
+        assert!(
+            refused.to_string().contains("the same clause"),
+            "{clause}: {refused}"
+        );
+    }
+    for (clause, hit) in [
+        (
+            "SET n.title = 'rust' SET n.hit = text_match(n.title, 'rust')",
+            true,
+        ),
+        (
+            "SET n.hit = text_match(n.title, 'rust'), n.title = 'golang'",
+            false,
+        ),
+        (
+            "SET n.other = 1, n += {more: 2}, n.hit = text_match(n.title, 'rust')",
+            false,
+        ),
+    ] {
+        write_in_view(
+            &mut db,
+            [
+                "MATCH (n:Paper) SET n.title = 'golang'".to_owned(),
+                format!("MATCH (n:Paper) {clause}"),
+            ],
+        );
+        let stored = db
+            .execute_cypher("MATCH (n:Paper) RETURN n.hit AS hit")
+            .expect("read");
+        assert_eq!(stored[0]["hit"], Value::Bool(hit), "{clause}");
+    }
+}
+
+/// The conditions beside a negated `text_match` still choose the access path:
+/// the node is found by its key, not by a scan of the label.
+#[test]
+fn conditions_beside_text_match_keep_their_index() {
+    let (mut db, _dir) = open_db();
+    for ddl in [
+        "CREATE TEXT INDEX paper_title ON :Paper(title)",
+        "CREATE INDEX paper_name ON :Paper(name)",
+    ] {
+        db.execute_cypher(ddl).expect(ddl);
+    }
+    write_in_view(
+        &mut db,
+        [
+            "CREATE (:Paper {name: 'rust', title: 'rust graph engine'})",
+            "CREATE (:Paper {name: 'go', title: 'golang services'})",
+        ],
+    );
+    let query = "MATCH (n:Paper) WHERE NOT text_match(n.title, 'rust') AND n.name = 'go' \
+                 RETURN n.name AS name";
+    let plan = db.explain_cypher(query).expect("explain");
+    assert!(
+        plan.contains("TextPredicate(text_match \"rust\")") && plan.contains("IndexScan"),
+        "{plan}"
+    );
+    let found = db.execute_cypher(query).expect("search");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["name"], Value::String("go".into()));
+}
+
+/// A call no index can answer is refused: read as "no match", it would pass
+/// for an answer, and under NOT it would keep every row.
+#[test]
+fn text_match_that_no_index_answers_is_refused() {
+    let (mut db, _dir) = open_db();
+    db.execute_cypher("CREATE TEXT INDEX paper_title ON :Paper(title)")
+        .expect("create text index");
+    write_in_view(
+        &mut db,
+        ["CREATE (:Paper {title: 'rust', abstract: 'rust', topic: 'rust'})"],
+    );
+    for (condition, why) in [
+        (
+            "text_match(n.title, toLower('RUST'))",
+            "a string literal or a parameter",
+        ),
+        (
+            "NOT text_match(n.title, n.topic)",
+            "a string literal or a parameter",
+        ),
+        (
+            "NOT text_match(toLower(n.title), 'rust')",
+            "a property of a node",
+        ),
+        (
+            "any(m IN [n] WHERE text_match(m.title, 'rust'))",
+            "bound inside the expression",
+        ),
+        (
+            "NOT text_match(n.abstract, 'rust')",
+            "requires a full-text index",
+        ),
+        ("NOT text_match(n.title, 7)", "must be a string"),
+    ] {
+        let refused = db
+            .execute_cypher(&format!("MATCH (n:Paper) WHERE {condition} RETURN n.title"))
+            .expect_err(condition);
+        assert!(refused.to_string().contains(why), "{condition}: {refused}");
+    }
+}
+
 // ── Access path ─────────────────────────────────────────────────────
 
 /// `text_match` over one label reads its matches from the index instead of

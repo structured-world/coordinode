@@ -118,12 +118,30 @@ LIMIT 10
 
 | Function | Signature | Returns | Notes |
 |----------|-----------|---------|-------|
-| `text_match` | `text_match(field, query)` | Boolean | True if node passed text filter in WHERE |
+| `text_match` | `text_match(field, query)` | Boolean | Whether the node's text matches; NULL without a text or for a NULL query |
 | `text_score` | `text_score(field, query)` | Float | BM25 score from the WHERE filter pass |
 
-Both functions work by reading metadata set during WHERE evaluation. They are only meaningful after a `WHERE text_match(...)` clause in the same query; using `text_score` on a field without a full-text index (or without a paired `text_match`) is a query-time error, not a silent zero.
+`text_match` is a predicate wherever an expression may stand: a condition of its own in `WHERE`, a part of one under `OR`, `NOT` or `CASE`, a returned column, a sort key. Each call is answered for its own field and query. As a condition of its own (joined to others by `AND`) it can also select the access path: the rows then come from the text index, which `EXPLAIN` shows as `TextIndexScan`. Where another condition, such as an inline property filter, chooses the access path, the search filters the rows it brings (`TextFilter`). Elsewhere every row is kept and told the answer (`TextPredicate`).
 
-`text_match(field, query)` itself also hard-fails when the `(Label, property)` has no full-text index — it does **not** silently pass every row through. Earlier versions returned all rows with a warning, which turned `WHERE text_match(...)` into an unintentional no-op filter; the current behaviour is `ExecutionError: text_match() requires a full-text index on (:Label, property); create one with CREATE TEXT INDEX idx_name ON :Label(property)`. Create the index before invoking the filter.
+```cypher
+MATCH (p:Paper)
+WHERE text_match(p.title, $text) OR p.pinned = true
+RETURN p.title, text_match(p.title, $text) AS matched
+```
+
+The field is a property of a node bound by the query, and the query a literal or a parameter. Anything else, such as a computed query or a variable of a list comprehension, is refused when the statement is planned. The value of the query is a string or NULL, which gives NULL; a value of another type fails when the statement runs.
+
+The items of one `SET` apply in turn, while the search answers about the texts as they were before the clause. So `SET n.title = $title, n.hit = text_match(n.title, $text)` is refused, and so is `text_match` on the node a `CLONE NODE` or `RETYPE NODE` makes or changes, in the `SET` of that clause. Ask in a `SET` clause after it:
+
+```cypher
+MATCH (n:Paper {id: $id})
+SET n.title = $title
+SET n.hit = text_match(n.title, $text)
+```
+
+`text_score` reads the score of a `text_match` that is a condition of its own in `WHERE`. Without a paired one it is an error, not a silent zero.
+
+`text_match(field, query)` fails when the `(Label, property)` has no full-text index: `text_match() requires a full-text index on (:Label, property); create one with CREATE TEXT INDEX idx_name ON :Label(property)`. Create the index before invoking the predicate.
 
 BM25 uses tantivy's default parameters (`k1 = 1.2`, `b = 0.75`) and is not runtime-configurable — the tantivy defaults are the accepted baseline for BM25 and avoid per-query tuning traps.
 

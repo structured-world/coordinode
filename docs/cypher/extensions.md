@@ -375,7 +375,7 @@ WHERE text_match(doc.body, "name^3 OR description^1")
 
 Words side by side are alternatives (`raft paxos` is `raft OR paxos`); `AND` binds tighter than `OR`, `NOT` excludes the word or group after it, and the operators are upper case (`and` is searched as a word). Words and phrases go through the index's language pipeline, so `systems` finds documents stored with `system`. A fuzzy or prefix word is lower-cased but not stemmed, as in Lucene: the distance counts edits between the typed word and the stored one. An edit is an insertion, a deletion, a substitution or a swap of neighbouring letters. A malformed query (an unclosed parenthesis or quote, an operator with nothing after it, a distance above 2) is refused with an error rather than searched as plain words.
 
-The query is a string literal or a parameter, `text_match(doc.body, $text)`, and each call searches for the text it binds. `NULL` matches nothing. Missing parameters and other non-string values raise an error.
+The query is a string literal or a parameter, `text_match(doc.body, $text)`, and each call searches for the text it binds. A `NULL` query, like a node without the text, makes the predicate `NULL`: neither `text_match(...)` nor `NOT text_match(...)` holds. Missing parameters and other non-string values raise an error.
 
 Use the same field and search argument in `text_score` as in the matching predicate. Each score comes from its own search, even if both searches use the same field. For example, the following query returns both scores and ranks the documents by the first one.
 

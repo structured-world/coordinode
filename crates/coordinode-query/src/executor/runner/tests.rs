@@ -4655,6 +4655,34 @@ fn needs_correlated_yes_cross_scope() {
     );
 }
 
+/// A branch is run again for each outer row when a `text_match` of it reads a
+/// node bound outside, and not for the private column its answers are in.
+#[test]
+fn a_text_match_correlates_by_the_node_it_reads() {
+    for (condition, correlated) in [
+        ("NOT text_match(n.title, 'rust')", false),
+        ("text_match(n.title, 'rust') OR n.pinned = true", false),
+        ("text_match(n.title, 'rust')", false),
+        ("NOT text_match(a.title, 'rust')", true),
+        ("text_match(a.title, 'rust')", true),
+    ] {
+        let query = format!("MATCH (a:Paper) OPTIONAL MATCH (n:Paper) WHERE {condition} RETURN n");
+        let ast = crate::cypher::parse(&query).unwrap();
+        let plan = crate::planner::build_logical_plan(&ast).unwrap();
+        let LogicalOp::Project { input, .. } = &plan.root else {
+            panic!("a projection: {:?}", plan.root);
+        };
+        let LogicalOp::LeftOuterJoin { right, .. } = input.as_ref() else {
+            panic!("an optional branch: {input:?}");
+        };
+        assert_eq!(
+            super::needs_correlated_execution(right),
+            correlated,
+            "{condition}"
+        );
+    }
+}
+
 #[test]
 fn needs_correlated_no_filter() {
     // OPTIONAL MATCH (a)-[:KNOWS]->(b) — no filter at all.

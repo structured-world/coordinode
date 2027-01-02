@@ -19,6 +19,7 @@ while IFS= read -r name; do
   case "$name" in
     CARGO_HOME | RUSTUP_*) ;;
     CARGO* | __CARGO* | RUST* | LLVM* | COORDINODE_*) passed+=(--env "$name") ;;
+    *) ;; # The runner's own.
   esac
 done < <(compgen -e)
 

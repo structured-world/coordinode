@@ -68,6 +68,7 @@ impl LogicalPlan {
                 | LogicalOp::Filter { input, .. }
                 | LogicalOp::VectorFilter { input, .. }
                 | LogicalOp::TextFilter { input, .. }
+                | LogicalOp::TextPredicate { input, .. }
                 | LogicalOp::Aggregate { input, .. }
                 | LogicalOp::Project { input, .. }
                 | LogicalOp::Sort { input, .. }
@@ -862,6 +863,24 @@ pub enum LogicalOp {
         score_column: Option<String>,
     },
 
+    /// Tell each row whether its node occurs in the matching postings for a
+    /// `text_match` that is not a conjunct of its own (under `OR` or `NOT`, in
+    /// a column or a sort key), and keep every row: the expression above reads
+    /// the answer. NULL for a row without the text, or a NULL search.
+    TextPredicate {
+        input: Box<LogicalOp>,
+        /// The property matched: `variable.property`.
+        text_expr: crate::plan::expr::Expr,
+        /// As [`LogicalOp::TextFilter`] has it.
+        label: Option<String>,
+        /// The text searched for: a literal, or the parameter each call binds.
+        query: crate::plan::expr::Expr,
+        /// Optional language for query tokenization, given as `query` is.
+        language: Option<crate::plan::expr::Expr>,
+        /// The private column of the answer.
+        column: String,
+    },
+
     /// Encrypted search filter: evaluates encrypted_match() per row.
     /// Extracted from WHERE clause when planner detects encrypted_match() predicate.
     /// Uses SSE (Searchable Symmetric Encryption) token lookup via storage-backed index.
@@ -1197,6 +1216,7 @@ impl LogicalOp {
             Self::EdgeVectorSearch { .. } => "EdgeVectorSearch",
             Self::VectorTopK { .. } => "VectorTopK",
             Self::TextFilter { .. } => "TextFilter",
+            Self::TextPredicate { .. } => "TextPredicate",
             Self::EncryptedFilter { .. } => "EncryptedFilter",
             Self::LeftOuterJoin { .. } => "LeftOuterJoin",
             Self::ShortestPath { .. } => "ShortestPath",
@@ -1247,6 +1267,7 @@ impl LogicalOp {
             | LogicalOp::EdgeVectorSearch { input, .. }
             | LogicalOp::VectorTopK { input, .. }
             | LogicalOp::TextFilter { input, .. }
+            | LogicalOp::TextPredicate { input, .. }
             | LogicalOp::EncryptedFilter { input, .. }
             | LogicalOp::ShortestPath { input, .. }
             | LogicalOp::ProcedureCall { input, .. }
@@ -1448,6 +1469,13 @@ impl LogicalOp {
             | LogicalOp::ShortestPath { input, .. }
             | LogicalOp::RedirectEdges { input, .. } => f(OpChild::Op(input)),
             LogicalOp::TextFilter {
+                input,
+                text_expr,
+                query,
+                language,
+                ..
+            }
+            | LogicalOp::TextPredicate {
                 input,
                 text_expr,
                 query,
@@ -1678,7 +1706,10 @@ fn for_each_property_expr<'a>(
 }
 
 /// Call `f` on the expressions of SET `items`.
-fn for_each_set_expr<'a>(items: &'a mut [crate::plan::SetItem], f: &mut impl FnMut(OpChild<'a>)) {
+pub(super) fn for_each_set_expr<'a>(
+    items: &'a mut [crate::plan::SetItem],
+    f: &mut impl FnMut(OpChild<'a>),
+) {
     use crate::plan::SetItem;
     for item in items {
         match item {
@@ -2288,6 +2319,12 @@ fn estimate_op_cost(
             (input_cost + input_rows * 0.5, rows) // cheaper than vector, more than scalar
         }
 
+        // The same search; every row passes.
+        LogicalOp::TextPredicate { input, .. } => {
+            let (input_cost, input_rows) = estimate_op_cost(input, defaults, stats, hints);
+            (input_cost + input_rows * 0.5, input_rows)
+        }
+
         LogicalOp::EncryptedFilter { input, .. } => {
             let (input_cost, input_rows) = estimate_op_cost(input, defaults, stats, hints);
             // SSE encrypted search: hash lookup is very cheap (single key prefix scan).
@@ -2564,6 +2601,7 @@ fn op_contains_vector_filter(op: &LogicalOp) -> bool {
         | LogicalOp::Traverse { input, .. }
         | LogicalOp::Unwind { input, .. }
         | LogicalOp::TextFilter { input, .. }
+        | LogicalOp::TextPredicate { input, .. }
         | LogicalOp::EncryptedFilter { input, .. }
         | LogicalOp::ShortestPath { input, .. }
         | LogicalOp::RankFuse { input, .. }
@@ -3059,6 +3097,16 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
         } => {
             let searched = explain_text_search(query, language.as_ref());
             output.push_str(&format!("{prefix}TextFilter({searched})\n"));
+            explain_op(input, indent + 1, output);
+        }
+        LogicalOp::TextPredicate {
+            input,
+            query,
+            language,
+            ..
+        } => {
+            let searched = explain_text_search(query, language.as_ref());
+            output.push_str(&format!("{prefix}TextPredicate({searched})\n"));
             explain_op(input, indent + 1, output);
         }
         LogicalOp::EncryptedFilter { input, .. } => {

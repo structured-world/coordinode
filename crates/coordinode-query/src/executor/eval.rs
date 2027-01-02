@@ -592,9 +592,13 @@ fn eval_scalar_function(
         // on the row by `DocScore`. Defensive lookup — well-formed plans get
         // the call rewritten to `Variable("__doc_score__")` before eval.
         ScalarFn::DocScore => row.get("__doc_score__").cloned().unwrap_or(Value::Null),
-        // text_match(field, query) → boolean. Used in WHERE clause.
-        // When used in RETURN, checks if __text_score__ was set by TextFilter.
-        ScalarFn::TextMatch => Value::Bool(row.contains_key("__text_score__")),
+        // text_match(field, query) is answered by an index search below; the
+        // plan leaves the call the column its answer is in. Nothing answers
+        // it where there is no plan.
+        ScalarFn::TextMatch => match args {
+            [answer] => answer.clone(),
+            _ => return Err(EvalError::UnknownFunction("text_match".to_owned())),
+        },
         // encrypted_match(field, token) → boolean. Used in WHERE clause.
         // When used in RETURN, the row has already been filtered by EncryptedFilter,
         // so if the row is present, it matched. Always returns true for surviving rows.
