@@ -192,6 +192,20 @@ pub enum EvalError {
     /// value the caller never saw.
     #[error("the node's value has no committed revision that is known")]
     RevisionUnavailable,
+
+    /// `encrypted_match` given something an encrypted index is not of.
+    #[error("encrypted_match() takes a property of a node and a token")]
+    EncryptedMatchShape,
+
+    /// A search token that is none. What was given is not repeated: it may be
+    /// a token cut short.
+    #[error("encrypted_match() takes a token of 32 bytes, binary or as 64 hexadecimal digits")]
+    EncryptedMatchToken,
+
+    /// `encrypted_match` evaluated without storage, so without an index to
+    /// ask: no answer would be checked.
+    #[error("encrypted_match() cannot be answered here")]
+    EncryptedMatchUnanswered,
 }
 
 /// `None` from a `checked_*` integer operation means the exact result does not
@@ -762,10 +776,9 @@ fn eval_scalar_function<'v, 'b>(
                 _ => Err(EvalError::UnknownFunction("text_match".to_owned())),
             };
         }
-        // encrypted_match(field, token) → boolean. Used in WHERE clause.
-        // When used in RETURN, the row has already been filtered by EncryptedFilter,
-        // so if the row is present, it matched. Always returns true for surviving rows.
-        ScalarFn::EncryptedMatch => Value::Bool(true),
+        // encrypted_match(field, token) asks an index about the node, not its
+        // values alone: answered before its arguments come here.
+        ScalarFn::EncryptedMatch => return Err(EvalError::EncryptedMatchUnanswered),
         // Spatial functions
         ScalarFn::Point => point(args.first()),
         ScalarFn::PointDistance => point_distance(args),

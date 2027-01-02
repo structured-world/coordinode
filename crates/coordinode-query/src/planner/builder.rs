@@ -5170,7 +5170,10 @@ fn apply_compound_where(predicate: &Expr, input: LogicalOp) -> Result<LogicalOp,
             && !super::text_searches::is_of_outside(&input, &text_expr)
         {
             text_conjuncts.push(conj.clone());
-        } else if try_extract_encrypted_filter(conj, LogicalOp::Empty).is_some() {
+        } else if let Some(LogicalOp::EncryptedFilter { field_expr, .. }) =
+            try_extract_encrypted_filter(conj, LogicalOp::Empty)
+            && !super::text_searches::is_of_outside(&input, &field_expr)
+        {
             encrypted_conjuncts.push(conj.clone());
         } else {
             remaining_conjuncts.push(conj.clone());
@@ -5702,18 +5705,26 @@ fn try_extract_text_filter(expr: &Expr, input: LogicalOp) -> Option<LogicalOp> {
     })
 }
 
+/// An `encrypted_match` of a variable's property and a token that is the same
+/// for every row, whose entries one read finds for all of them. Any other
+/// shape is evaluated per row.
 fn try_extract_encrypted_filter(expr: &Expr, input: LogicalOp) -> Option<LogicalOp> {
-    if let Expr::FunctionCall { name, args, .. } = expr
-        && name == "encrypted_match"
-        && args.len() == 2
-    {
-        return Some(LogicalOp::EncryptedFilter {
-            input: Box::new(input),
-            field_expr: super::lower_expr(&args[0]).ok()?,
-            token_expr: super::lower_expr(&args[1]).ok()?,
-        });
+    let Expr::FunctionCall { name, args, .. } = expr else {
+        return None;
+    };
+    let [field, token @ (Expr::Literal(_) | Expr::Parameter(_))] = args.as_slice() else {
+        return None;
+    };
+    if !name.eq_ignore_ascii_case("encrypted_match") {
+        return None;
     }
-    None
+    let field_expr = super::lower_expr(field).ok()?;
+    crate::executor::eval_neutral::variable_property(&field_expr)?;
+    Some(LogicalOp::EncryptedFilter {
+        input: Box::new(input),
+        field_expr,
+        token_expr: super::lower_expr(token).ok()?,
+    })
 }
 
 // =============================================================================

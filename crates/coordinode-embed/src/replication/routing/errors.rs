@@ -461,12 +461,15 @@ fn to_wire(err: DatabaseError) -> wire::RoutedError {
                 }
                 // An expression the engine cannot run, as any other it does
                 // not support.
-                refused @ EvalError::PatternNotBuilt(_) => {
+                refused @ (EvalError::PatternNotBuilt(_) | EvalError::EncryptedMatchUnanswered) => {
                     return to_wire(E::Unsupported(refused.to_string()));
                 }
                 // None of these is arithmetic: each travels as the error it is
                 // answered as.
-                e @ (EvalError::NotANode(_) | EvalError::PercentileNotNumeric(_)) => {
+                e @ (EvalError::NotANode(_)
+                | EvalError::PercentileNotNumeric(_)
+                | EvalError::EncryptedMatchShape
+                | EvalError::EncryptedMatchToken) => {
                     return to_wire(E::Semantic(e.to_string()));
                 }
                 EvalError::RevisionUnavailable => {

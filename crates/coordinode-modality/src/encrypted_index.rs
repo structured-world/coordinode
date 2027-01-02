@@ -8,11 +8,10 @@
 //! names neither.
 //!
 //! This is intentionally minimal: the record carries the index identity
-//! (`name`, `label`, `property`). The token scheme, key material, and a
-//! listing/registry are part of the encrypted-search feature build-out and
-//! are added when that lands; the catalog typing here exists so the DDL path
-//! conforms to the storage layering today.
+//! (`name`, `label`, `property`). Keys stay with the client, and the tokens
+//! are entries of the index, not of its definition.
 
+use coordinode_core::budget::{MemoryCharge, QueryBudget, push_charged};
 use coordinode_core::graph::intern::validate_name_len;
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::partition::Partition;
@@ -54,10 +53,11 @@ impl EncryptedIndexDefinition {
     }
 }
 
+const KEY_PREFIX: &[u8] = b"encrypted_index:";
+
 fn encrypted_index_key(name: &str) -> Vec<u8> {
-    const PREFIX: &[u8] = b"encrypted_index:";
-    let mut key = Vec::with_capacity(PREFIX.len() + name.len());
-    key.extend_from_slice(PREFIX);
+    let mut key = Vec::with_capacity(KEY_PREFIX.len() + name.len());
+    key.extend_from_slice(KEY_PREFIX);
     key.extend_from_slice(name.as_bytes());
     key
 }
@@ -82,6 +82,16 @@ pub trait EncryptedIndexStore {
     /// Load a persisted definition by name (latest committed state).
     /// `Ok(None)` when no definition is stored under that name.
     fn load_definition(&self, name: &str) -> StoreResult<Option<EncryptedIndexDefinition>>;
+
+    /// Every definition as `txn` sees the catalog, its own changes included,
+    /// in the order of their names. `paid` is charged for the list as it
+    /// grows; the scan spends from `budget`.
+    fn list_definitions_txn(
+        &self,
+        txn: &Transaction,
+        budget: &QueryBudget,
+        paid: &mut MemoryCharge<'_>,
+    ) -> StoreResult<Vec<EncryptedIndexDefinition>>;
 }
 
 /// CE single-shard implementation of [`EncryptedIndexStore`].
@@ -120,16 +130,33 @@ impl EncryptedIndexStore for LocalEncryptedIndexStore<'_> {
             .engine
             .get(Partition::Schema, &encrypted_index_key(name))?
         {
-            Some(bytes) => {
-                let def = rmp_serde::from_slice(&bytes).map_err(|e| StoreError::Decode {
-                    kind: "encrypted index definition",
-                    message: e.to_string(),
-                })?;
-                Ok(Some(def))
-            }
+            Some(bytes) => Ok(Some(decode(&bytes)?)),
             None => Ok(None),
         }
     }
+
+    fn list_definitions_txn(
+        &self,
+        txn: &Transaction,
+        budget: &QueryBudget,
+        paid: &mut MemoryCharge<'_>,
+    ) -> StoreResult<Vec<EncryptedIndexDefinition>> {
+        let mut found = Vec::new();
+        txn.prefix_for_each(Partition::Schema, KEY_PREFIX, budget, |_, value| {
+            // The names in a definition are no longer than its record.
+            paid.grow(value.len() as u64)?;
+            push_charged(&mut found, decode(value)?, paid)?;
+            Ok::<(), StoreError>(())
+        })?;
+        Ok(found)
+    }
+}
+
+fn decode(record: &[u8]) -> StoreResult<EncryptedIndexDefinition> {
+    rmp_serde::from_slice(record).map_err(|e| StoreError::Decode {
+        kind: "encrypted index definition",
+        message: e.to_string(),
+    })
 }
 
 #[cfg(test)]

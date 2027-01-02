@@ -317,13 +317,24 @@ ORDER BY score DESC LIMIT 10
 
 | Function | Signature | Returns | Notes |
 |----------|-----------|---------|-------|
-| `encrypted_match` | `encrypted_match(field, token)` | Boolean | True if node passed SSE filter |
+| `encrypted_match` | `encrypted_match(node.property, token)` | Boolean | Whether the encrypted index holds the token for the node; `NULL` when the node does not have the property or the token is `NULL` |
 
 ```cypher
 MATCH (p:Patient)
 WHERE encrypted_match(p.ssn, $encrypted_token)
 RETURN p.id, p.name
 ```
+
+**Where it stands.** In any expression: under `OR`, `NOT` and `CASE`, in `WITH ... WHERE`, in a returned column, in `ORDER BY`, in a subquery. As a condition of its own in the `WHERE` of a `MATCH`, with the token a literal or a parameter, one read of the index answers for all rows; anywhere else each row costs one point read.
+
+**Labels.** Each node is looked up in the index of its own label, so one call over several labels needs an index on the property of each.
+
+**Token.** 32 bytes, given as binary or as 64 hexadecimal digits.
+
+**Error conditions:**
+- No encrypted index on the property of the node's label: rejected at execute time with the `CREATE ENCRYPTED INDEX` statement to run.
+- A first argument that is not a property of a node variable: rejected.
+- A token of another length or type: rejected. The message does not repeat the token.
 
 ### Temporal Edge Functions ✅ 🔷
 

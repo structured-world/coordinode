@@ -535,6 +535,8 @@ WHERE encrypted_match(p.ssn, $encrypted_token)
 RETURN p.id, p.name
 ```
 
+The function may stand in any expression. What it answers and what it refuses is in the [function reference](/cypher/functions).
+
 The server stores and compares HMAC tokens — it never sees the plaintext values. The client library (`coordinode-client`) provides `encrypt_field(key, plaintext)` to generate tokens.
 
 ---

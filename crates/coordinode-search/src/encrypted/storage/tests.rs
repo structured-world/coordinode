@@ -92,6 +92,30 @@ fn a_search_within_a_budget_stops_with_it() {
     assert_eq!(found.len() as u64, 2 * CHECK_EVERY);
 }
 
+/// A point read tells a node holding the value from one that does not, with
+/// the transaction's own writes over what is stored, and keeps labels apart.
+#[test]
+fn contains_tells_the_nodes_of_a_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = test_engine(dir.path());
+    let idx = EncryptedIndex::new("User", "email");
+    let token = make_token(b"alice@example.com");
+    commit_txn(&engine, |txn| idx.insert(txn, &token, 1).unwrap());
+
+    commit_txn(&engine, |txn| {
+        assert!(idx.contains(txn, &token, 1).unwrap());
+        assert!(!idx.contains(txn, &token, 2).unwrap());
+        assert!(!idx.contains(txn, &make_token(b"bob"), 1).unwrap());
+        let other = EncryptedIndex::new("Admin", "email");
+        assert!(!other.contains(txn, &token, 1).unwrap());
+
+        idx.insert(txn, &token, 2).unwrap();
+        idx.remove(txn, &token, 1).unwrap();
+        assert!(idx.contains(txn, &token, 2).unwrap());
+        assert!(!idx.contains(txn, &token, 1).unwrap());
+    });
+}
+
 #[test]
 fn search_not_found() {
     let dir = tempfile::tempdir().unwrap();
