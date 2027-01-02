@@ -10,7 +10,6 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use coordinode_core::group::DEPLOYMENT_KEY;
 use lsm_tree::{AbstractTree as _, SeqNo};
 
 use super::deployment_bootstrap::{
@@ -86,7 +85,7 @@ impl StorageEngine {
         let Some(kept) = self.kept_of_damaged(coverage, RECORDS)? else {
             return Ok(Rebuild::Refused(RebuildRefusal::LocalStateLost));
         };
-        if let Some(refusal) = other_deployment(deployment_in(&kept), copy.records())? {
+        if let Some(refusal) = other_deployment(deployment_in(&kept)?, copy.records())? {
             return Ok(Rebuild::Refused(refusal));
         }
         // Read once: the coverage written in step 4 is exactly what is proved.
@@ -205,11 +204,11 @@ impl StorageEngine {
         {
             return refused(RebuildRefusal::CheckpointDamaged);
         }
-        let ours = self.tree(RECORDS)?.get(DEPLOYMENT_KEY, SeqNo::MAX)?;
+        let ours = crate::engine::metadata::bound_deployment(self)?;
         let base = (|| {
             let source = checkpoint.tree(RECORDS)?;
             // Positions of another store's journal can be the same.
-            if let Some(refusal) = other_deployment(ours.as_deref(), source)? {
+            if let Some(refusal) = other_deployment(ours, source)? {
                 return Ok(Err(refusal));
             }
             let held = TreeCoverage::read(source, Domain::Journal)?;

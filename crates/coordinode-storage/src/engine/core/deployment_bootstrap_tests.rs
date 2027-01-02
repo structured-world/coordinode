@@ -391,7 +391,12 @@ impl Checkpointed {
                 b"catalog:x",
                 b"before",
             );
-            engine.create_checkpoint(&checkpoint).expect("checkpoint");
+            // The store's own records are in tables the checkpoint shares, so
+            // what is damaged after it takes none of them.
+            engine.found_deployment().expect("name the store");
+            engine.persist().expect("persist");
+            let taken = engine.create_rebuild_base(1).expect("checkpoint");
+            assert_eq!(taken, checkpoint);
             commit_to(&engine, PartitionId::Deployment, 30, b"catalog:x", b"after");
             commit_to(&engine, PartitionId::Deployment, 40, b"catalog:y", b"tail");
             commit(&engine, 50, b"node:0:00000002", b"second");
@@ -1136,40 +1141,17 @@ fn a_damaged_replay_floor_is_refused() {
 /// checkpoint's rebuild needs.
 #[test]
 fn a_replay_floor_of_another_store_is_refused() {
-    use coordinode_core::group::{DEPLOYMENT_KEY, DeploymentId};
-    let bound = |store: &Checkpointed, id: u8| {
-        let engine = open_journaled(&store.config).expect("open");
-        engine
-            .put(
-                Partition::Deployment,
-                DEPLOYMENT_KEY,
-                &DeploymentId([id; 16]).0,
-            )
-            .expect("bind the deployment");
-        let checkpoint = store.checkpoint.with_file_name(format!(
-            "{}{:020}",
-            crate::engine::rebuild::CHECKPOINT_PREFIX,
-            1
-        ));
-        engine.create_checkpoint(&checkpoint).expect("checkpoint");
-        (engine, checkpoint)
-    };
     let ours = Checkpointed::new(false);
     let theirs = Checkpointed::new(false);
-    let (engine, checkpoint) = bound(&ours, 1);
-    let (_, foreign) = bound(&theirs, 2);
-    engine
-        .checkpoint_replay_floor(&checkpoint)
-        .expect("our own floor");
+    let engine = open_journaled(&ours.config).expect("open");
+    let floor = || engine.replay_floor_of_own(&ours.checkpoint).expect("read");
+    floor().expect("our own floor");
     std::fs::copy(
-        foreign.join("replay-floor"),
-        checkpoint.join("replay-floor"),
+        theirs.checkpoint.join("replay-floor"),
+        ours.checkpoint.join("replay-floor"),
     )
     .expect("bring their floor");
-    assert!(
-        engine.checkpoint_replay_floor(&checkpoint).is_err(),
-        "another store's floor was taken"
-    );
+    assert_eq!(floor(), Err(RebuildRefusal::OtherDeployment));
 }
 
 /// A rebuild of the deployment's records owed with records naming this
@@ -1177,52 +1159,41 @@ fn a_replay_floor_of_another_store_is_refused() {
 /// store placed as the latest, rather than rebuilt from its rows.
 #[test]
 fn a_rebuild_from_another_stores_checkpoint_is_refused() {
-    use coordinode_core::group::{DEPLOYMENT_KEY, DeploymentId};
     let ours = Checkpointed::new(true);
-    {
-        let engine = open_journaled(&ours.config).expect("open");
-        engine
-            .put(
-                Partition::Deployment,
-                DEPLOYMENT_KEY,
-                &DeploymentId([1; 16]).0,
-            )
-            .expect("bind the deployment");
-    }
     ours.cut_a_records_rebuild_short();
     let theirs = Checkpointed::new(false);
-    let foreign = {
-        let engine = open_journaled(&theirs.config).expect("open");
-        engine
-            .put(
-                Partition::Deployment,
-                DEPLOYMENT_KEY,
-                &DeploymentId([2; 16]).0,
-            )
-            .expect("bind the deployment");
-        let at = theirs.checkpoint.with_file_name(format!(
-            "{}{:020}",
-            crate::engine::rebuild::CHECKPOINT_PREFIX,
-            1
-        ));
+    // Of a store that has no name, as ours had none once.
+    let unnamed = {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let config = config_of(vec![endpoint("a", dir.path(), Tier::Warm)]);
+        let engine = open_journaled(&config).expect("create");
+        commit_record(&engine, b"catalog:x", b"before");
+        let at = theirs.root.path().join("unnamed");
         engine.create_checkpoint(&at).expect("checkpoint");
         at
     };
-    let placed = ours.checkpoint.with_file_name(format!(
-        "{}{:020}",
-        crate::engine::rebuild::CHECKPOINT_PREFIX,
-        9
-    ));
-    for (path, bytes) in tree_files(&foreign) {
-        let to = placed.join(path.strip_prefix(&foreign).expect("under the checkpoint"));
-        std::fs::create_dir_all(to.parent().expect("a parent")).expect("dir");
-        std::fs::write(&to, bytes).expect("copy");
-    }
-
-    match open_journaled(&ours.config) {
-        Err(StorageError::DeploymentRecoveryRefused(RebuildRefusal::OtherDeployment)) => {}
-        Err(e) => panic!("refused for another reason: {e}"),
-        Ok(_) => panic!("rebuilt from another store's checkpoint"),
+    for (number, foreign, reason) in [
+        (8, &theirs.checkpoint, RebuildRefusal::OtherDeployment),
+        (9, &unnamed, RebuildRefusal::UnnamedCheckpoint),
+    ] {
+        let placed = ours.checkpoint.with_file_name(format!(
+            "{}{number:020}",
+            crate::engine::rebuild::CHECKPOINT_PREFIX,
+        ));
+        for (path, bytes) in tree_files(foreign) {
+            let to = placed.join(path.strip_prefix(foreign).expect("under the checkpoint"));
+            std::fs::create_dir_all(to.parent().expect("a parent")).expect("dir");
+            std::fs::write(&to, bytes).expect("copy");
+        }
+        for open in 0..2 {
+            match open_journaled(&ours.config) {
+                Err(StorageError::DeploymentRecoveryRefused(refusal)) => {
+                    assert_eq!(refusal, reason, "open {open}");
+                }
+                Err(e) => panic!("open {open}: refused for another reason: {e}"),
+                Ok(_) => panic!("open {open}: rebuilt from another store's checkpoint"),
+            }
+        }
     }
 }
 

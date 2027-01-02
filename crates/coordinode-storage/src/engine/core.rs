@@ -4148,7 +4148,7 @@ impl Deployment {
             summary.oplog_bytes = capture_journal(src, &target.join("oplog"), &self.footprints)?;
         }
 
-        let end = self.checkpoint_trees(target, src_oplog.as_deref(), &mut summary)?;
+        let captured = self.checkpoint_trees(target, src_oplog.as_deref(), &mut summary)?;
         // And once more after the trees, up to where the journal ended when
         // they were pinned: entries written before reached the trees of the
         // partitions they touch, but not the first copy of the journal.
@@ -4156,11 +4156,11 @@ impl Deployment {
         // trees do not cover, and the copy would not open again. Entries
         // written after are past the trees and stay out: replayed, they
         // would bring part of an operation that started after the pins.
-        if let (Some(src), Some(end)) = (&src_oplog, &end) {
+        if let (Some(src), Some(end)) = (&src_oplog, &captured.journal_end) {
             summary.oplog_bytes +=
                 capture_journal_tail(src, &target.join("oplog"), end, &self.footprints)?;
         }
-        self.seal_checkpoint(target, replay_floor.unwrap_or(0))?;
+        self.seal_checkpoint(target, replay_floor.unwrap_or(0), captured.deployment)?;
         // The newest base is the one a rebuild starts from: its trees hold
         // every entry below the folded base, and the journal keeps the rest
         // for it. A copy kept elsewhere is none: the base before it still
@@ -4202,7 +4202,7 @@ impl Deployment {
         target: &Path,
         journal: Option<&Path>,
         summary: &mut CheckpointSummary,
-    ) -> StorageResult<Option<JournalEnd>> {
+    ) -> StorageResult<CapturedState> {
         self.checkpoint_pinned(target, journal, summary)
             .map_err(|e| match e {
                 // Refusals the caller acts on keep their kind.
@@ -4282,8 +4282,14 @@ impl Deployment {
     }
 
     /// Make the checkpoint in `target` durable, with the journal index a
-    /// rebuild from it replays from, and name it a store.
-    fn seal_checkpoint(&self, target: &Path, replay_floor: u64) -> StorageResult<()> {
+    /// rebuild from it replays from and the `deployment` its trees belong to,
+    /// and name it a store.
+    fn seal_checkpoint(
+        &self,
+        target: &Path,
+        replay_floor: u64,
+        deployment: Option<coordinode_core::group::DeploymentId>,
+    ) -> StorageResult<()> {
         use std::io::Write as _;
         // Read back without opening the checkpoint, which would change it.
         let path = target.join(REPLAY_FLOOR_FILE);
@@ -4292,9 +4298,7 @@ impl Deployment {
         // The floor counts this store's journal: it names the deployment the
         // store's history belongs to, so another store's is not taken for it.
         let mut payload = replay_floor.to_be_bytes().to_vec();
-        payload.extend_from_slice(&deployment_tag(crate::engine::metadata::bound_deployment(
-            self,
-        )?));
+        payload.extend_from_slice(&deployment_tag(deployment));
         let record = seal_record(REPLAY_FLOOR_MAGIC, &payload)?;
         crate::engine::promise::charge_record(&self.footprints, &path, record.len() as u64)?;
         let mut file = std::fs::File::create(&path).map_err(io)?;
@@ -6078,10 +6082,28 @@ impl Deployment {
     ///
     /// # Errors
     ///
-    /// The checkpoint holds no such record, or it cannot be read.
+    /// The checkpoint holds no such record, or it cannot be read; the
+    /// checkpoint is not shown to be this store's
+    /// ([`Self::replay_floor_of_own`]).
     ///
     /// [`oplog_read_since`]: Self::oplog_read_since
     pub fn checkpoint_replay_floor(&self, checkpoint_dir: &Path) -> StorageResult<u64> {
+        self.replay_floor_of_own(checkpoint_dir)?.map_err(|why| {
+            StorageError::Io(format!("no rebuild starts from {checkpoint_dir:?}: {why}"))
+        })
+    }
+
+    /// [`Self::checkpoint_replay_floor`], refused where the checkpoint is not
+    /// shown to be this store's: it was sealed by a store of another
+    /// deployment, or by one that had none yet.
+    ///
+    /// # Errors
+    ///
+    /// The checkpoint holds no such record, or it cannot be read.
+    pub fn replay_floor_of_own(
+        &self,
+        checkpoint_dir: &Path,
+    ) -> StorageResult<Result<u64, crate::engine::rebuild::RebuildRefusal>> {
         sealed_replay_floor(
             checkpoint_dir,
             crate::engine::metadata::bound_deployment(self)?,
@@ -9059,6 +9081,30 @@ impl Deployment {
             ));
         }
         Ok(())
+    }
+
+    /// Give this store, which no group's log orders, its deployment identity
+    /// unless it is bound to one: what is taken of it from here on names the
+    /// history it belongs to. The first identity recorded stands, whoever
+    /// else founds one meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::HistoryDomainMissing`] when the store holds history but
+    /// has lost its binding: none is minted over it. The records cannot be
+    /// read or written.
+    fn found_deployment(&self) -> StorageResult<()> {
+        use crate::engine::metadata;
+
+        if metadata::bound_deployment(self)?.is_some() {
+            return Ok(());
+        }
+        self.refuse_local_catalog_change()?;
+        self.commit_command(
+            coordinode_core::txn::proposal::MetadataCommand::RecordDeployment {
+                id: metadata::founding_candidate(self)?,
+            },
+        )
     }
 
     /// Decide and apply `command` in this store's own order, logged in its
@@ -15651,6 +15697,15 @@ fn release_cache_layers(
     }
 }
 
+/// What a checkpoint's trees say of the store, read where they were pinned.
+pub(crate) struct CapturedState {
+    /// Where the journal ended; `None` without one.
+    pub(crate) journal_end: Option<JournalEnd>,
+    /// The deployment the store was bound to. Read later, it could be one
+    /// founded since, which the trees do not record.
+    pub(crate) deployment: Option<coordinode_core::group::DeploymentId>,
+}
+
 /// The file of a checkpoint holding the journal index a rebuild from it
 /// replays from, as a sealed record ([`seal_record`]).
 const REPLAY_FLOOR_FILE: &str = "replay-floor";
@@ -15659,7 +15714,9 @@ const REPLAY_FLOOR_FILE: &str = "replay-floor";
 const REPLAY_FLOOR_MAGIC: &[u8; 8] = b"CNFLOOR1";
 
 /// The replay floor the checkpoint in `checkpoint_dir` was sealed with, by a
-/// store bound to `deployment`.
+/// store bound to `deployment`. Refused where the seal names another
+/// deployment or none: positions in two stores' journals can be the same, and
+/// two stores without a name do not differ in it.
 ///
 /// # Errors
 ///
@@ -15667,15 +15724,20 @@ const REPLAY_FLOOR_MAGIC: &[u8; 8] = b"CNFLOOR1";
 fn sealed_replay_floor(
     checkpoint_dir: &Path,
     deployment: Option<coordinode_core::group::DeploymentId>,
-) -> StorageResult<u64> {
-    let path = checkpoint_dir.join(REPLAY_FLOOR_FILE);
-    match read_seal(checkpoint_dir)? {
-        None => Err(StorageError::Io(format!("{path:?} was never written"))),
-        Some(seal) if seal.sealed_by != deployment_tag(deployment) => Err(StorageError::Io(
-            format!("{path:?} is not a replay floor: sealed by a store of another deployment"),
-        )),
-        Some(seal) => Ok(seal.floor),
-    }
+) -> StorageResult<Result<u64, crate::engine::rebuild::RebuildRefusal>> {
+    use crate::engine::rebuild::RebuildRefusal;
+
+    let Some(seal) = read_seal(checkpoint_dir)? else {
+        let path = checkpoint_dir.join(REPLAY_FLOOR_FILE);
+        return Err(StorageError::Io(format!("{path:?} was never written")));
+    };
+    Ok(if seal.sealed_by == deployment_tag(None) {
+        Err(RebuildRefusal::UnnamedCheckpoint)
+    } else if seal.sealed_by != deployment_tag(deployment) {
+        Err(RebuildRefusal::OtherDeployment)
+    } else {
+        Ok(seal.floor)
+    })
 }
 
 /// What a finished checkpoint was sealed with.

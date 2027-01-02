@@ -2001,7 +2001,6 @@ fn a_checkpoint_holds_a_namespace_closed_when_it_was_taken() {
 #[test]
 fn a_table_rebuild_takes_only_its_own_namespaces_rows() {
     let dir = TempDir::new().expect("tmp");
-    let backups = TempDir::new().expect("tmp");
     let (deployment, oracle) = open_deployment(&durable_cfg(&dir));
     let a = deployment
         .engine(deployment.create_namespace("a").expect("a"))
@@ -2016,10 +2015,7 @@ fn a_table_rebuild_takes_only_its_own_namespaces_rows() {
     };
     row(&a, b"k", b"of-a");
     row(&b, b"k", b"of-b");
-    let checkpoint = backups.path().join("checkpoint");
-    deployment
-        .create_checkpoint(&checkpoint)
-        .expect("checkpoint");
+    let checkpoint = deployment.create_rebuild_base(1).expect("checkpoint");
     row(&a, b"later-a", b"1");
     row(&b, b"later-b", b"1");
     let from = deployment
@@ -2058,7 +2054,6 @@ fn a_table_rebuild_takes_only_its_own_namespaces_rows() {
 #[test]
 fn a_partition_rebuild_takes_only_its_own_namespaces_rows() {
     let dir = TempDir::new().expect("tmp");
-    let backups = TempDir::new().expect("tmp");
     let (deployment, oracle) = open_deployment(&durable_cfg(&dir));
     let a = deployment
         .engine(deployment.create_namespace("a").expect("a"))
@@ -2068,10 +2063,7 @@ fn a_partition_rebuild_takes_only_its_own_namespaces_rows() {
         .expect("bind b");
     commit(&a, &oracle, vec![put(b"k", b"of-a")]);
     commit(&b, &oracle, vec![put(b"k", b"of-b")]);
-    let checkpoint = backups.path().join("checkpoint");
-    deployment
-        .create_checkpoint(&checkpoint)
-        .expect("checkpoint");
+    let checkpoint = deployment.create_rebuild_base(1).expect("checkpoint");
     commit(&a, &oracle, vec![put(b"later", b"a")]);
     commit(&b, &oracle, vec![put(b"later", b"b")]);
     let from = deployment
@@ -2098,7 +2090,6 @@ fn a_partition_rebuild_takes_only_its_own_namespaces_rows() {
 #[test]
 fn a_range_rebuild_takes_only_its_own_namespaces_rows() {
     let dir = TempDir::new().expect("tmp");
-    let backups = TempDir::new().expect("tmp");
     let (deployment, oracle) = open_deployment(&durable_cfg(&dir));
     let a = deployment
         .engine(deployment.create_namespace("a").expect("a"))
@@ -2108,10 +2099,7 @@ fn a_range_rebuild_takes_only_its_own_namespaces_rows() {
         .expect("bind b");
     commit(&a, &oracle, vec![put(b"k", b"of-a")]);
     commit(&b, &oracle, vec![put(b"k", b"of-b")]);
-    let checkpoint = backups.path().join("checkpoint");
-    deployment
-        .create_checkpoint(&checkpoint)
-        .expect("checkpoint");
+    let checkpoint = deployment.create_rebuild_base(1).expect("checkpoint");
     commit(&a, &oracle, vec![put(b"later", b"a")]);
     commit(&b, &oracle, vec![put(b"later", b"b")]);
     let from = deployment

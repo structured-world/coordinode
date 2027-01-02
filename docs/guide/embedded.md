@@ -1002,6 +1002,15 @@ table, or the table was dropped, re-created or altered after the checkpoint.
 The report is then not clean, and the data is restored from an off-device
 backup.
 
+A checkpoint names the deployment it was taken of, and a database without a
+deployment identity takes one with its first checkpoint. Nothing is rebuilt
+from a checkpoint that names another deployment or none: its journal positions
+can be the same as this database's while its rows are not. The journal alone
+still rebuilds what it holds whole; otherwise the refusal stands at every open,
+and no row of the other checkpoint is served. `Database::checkpoint` refuses
+with `HistoryDomainMissing` when the database holds history but has lost its
+identity.
+
 A declared `STORAGE COLUMNAR` table whose files are gone is noticed by the
 open itself, also when the files of an earlier table of that name are still
 there. The open rebuilds the table from the journal alone when it still holds
@@ -1021,7 +1030,8 @@ are replayed. The checkpoint is copied for this, never changed. The open
 fails with `DeploymentRecoveryRefused` instead, leaving the directory, its
 checkpoints and its journal as they are, when the database's own records in
 the partition cannot be shown intact (a repair dropped data whose range
-could hold them), when the journal after the checkpoint is incomplete, or
+could hold them), when the journal after the checkpoint is incomplete, when
+the checkpoint names another deployment or none, or
 when the checkpoint's copy is itself damaged. Without a checkpoint, a
 database whose own records are intact opens and reports the partition for
 repair as above.

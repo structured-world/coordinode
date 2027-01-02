@@ -171,6 +171,9 @@ pub enum RebuildRefusal {
     /// The checkpoint belongs to a store of another deployment than the
     /// records this member keeps name.
     OtherDeployment,
+    /// The checkpoint names no deployment: it was taken of a store that had
+    /// none yet, and any such store's looks the same.
+    UnnamedCheckpoint,
     /// The journal does not hold the entry the tree's history begins at (the
     /// creation of its namespace), so what it holds may be a part of it.
     BeginningLost,
@@ -205,6 +208,9 @@ impl core::fmt::Display for RebuildRefusal {
             Self::OtherDeployment => {
                 f.write_str("the checkpoint belongs to a store of another deployment")
             }
+            Self::UnnamedCheckpoint => f.write_str(
+                "the checkpoint names no deployment, so nothing shows that it is this store's",
+            ),
             Self::LocalStateLost => f.write_str(
                 "the member's own records in the tree cannot be shown intact and nothing else \
                  holds them",
