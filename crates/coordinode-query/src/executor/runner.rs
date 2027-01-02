@@ -7411,8 +7411,15 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             let rows = execute_op(input, ctx)?;
             // One distance per row, and the rows it keeps.
             ctx.budget.work(rows.len() as u64)?;
-            let kept =
-                execute_vector_filter(&rows, vector_expr, query_vector, function, condition)?;
+            let outer = ctx.correlated_row.as_ref();
+            let kept = execute_vector_filter(
+                &rows,
+                vector_expr,
+                query_vector,
+                function,
+                condition,
+                outer,
+            )?;
             charge_returned(ctx, 0, kept)
         }
 
@@ -8831,7 +8838,8 @@ fn keep_scoring(
 ) -> Result<Vec<Row>, ExecutionError> {
     // One distance per row, and the rows it keeps.
     ctx.budget.work(rows.len() as u64)?;
-    let kept = execute_vector_filter(rows, vector_expr, query_vector, function, condition)?;
+    let outer = ctx.correlated_row.as_ref();
+    let kept = execute_vector_filter(rows, vector_expr, query_vector, function, condition, outer)?;
     let kept = charge_returned(ctx, 0, kept)?;
     // In snapshot/exact mode, apply MVCC visibility post-filter.
     // For brute-force path, rows are already MVCC-consistent from
@@ -15504,6 +15512,7 @@ fn execute_vector_filter(
     query_vector: &crate::plan::expr::Expr,
     function: &str,
     condition: &crate::planner::logical::ScoreCondition,
+    outer: Option<&Row>,
 ) -> Result<Vec<Row>, ExecutionError> {
     use crate::plan::expr::BinOp;
 
@@ -15512,8 +15521,10 @@ fn execute_vector_filter(
     let threshold = eval_neutral(&condition.threshold, &Row::new())?;
 
     for row in rows {
-        let vec_val = eval_neutral(vector_expr, row)?;
-        let query_val = eval_neutral(query_vector, row)?;
+        let merged = outer.map(|outer| correlation_scope(outer, row));
+        let scope = merged.as_ref().unwrap_or(row);
+        let vec_val = eval_neutral(vector_expr, scope)?;
+        let query_val = eval_neutral(query_vector, scope)?;
 
         // Coerce values to f32 vectors
         let vec_a = coerce_value_to_vec(&vec_val);
@@ -15529,7 +15540,7 @@ fn execute_vector_filter(
 
         let mut score = Value::Float(raw_score);
         if let Some(weight) = &condition.weight {
-            score = eval_binary_op(&score, BinOp::Mul, &eval_neutral(weight, row)?)?;
+            score = eval_binary_op(&score, BinOp::Mul, &eval_neutral(weight, scope)?)?;
         }
 
         if is_truthy(&eval_binary_op(&score, condition.comparison, &threshold)?) {
@@ -17542,9 +17553,28 @@ fn collect_filter_variables(op: &LogicalOp, vars: &mut Vec<String>) {
             collect_filter_variables(left, vars);
             collect_filter_variables(right, vars);
         }
-        LogicalOp::VectorFilter { input, .. }
-        | LogicalOp::EdgeVectorSearch { input, .. }
-        | LogicalOp::TextFilter { input, .. }
+        LogicalOp::VectorFilter {
+            input,
+            vector_expr,
+            query_vector,
+            condition,
+            ..
+        }
+        | LogicalOp::EdgeVectorSearch {
+            input,
+            vector_expr,
+            query_vector,
+            condition,
+            ..
+        } => {
+            // The threshold reads no row.
+            let read = [vector_expr, query_vector];
+            for expr in read.into_iter().chain(&condition.weight) {
+                collect_expr_vars(expr, vars);
+            }
+            collect_filter_variables(input, vars);
+        }
+        LogicalOp::TextFilter { input, .. }
         | LogicalOp::EncryptedFilter { input, .. }
         | LogicalOp::ShortestPath { input, .. } => collect_filter_variables(input, vars),
         _ => {}

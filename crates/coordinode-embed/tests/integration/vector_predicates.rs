@@ -196,6 +196,46 @@ fn a_score_without_its_weight_passes_no_threshold() {
     }
 }
 
+/// What a condition inside OPTIONAL MATCH or EXISTS reads of the row outside,
+/// the weight, the vector or a part of the query vector, is that row's own,
+/// the threshold written or bound. Bug prevented: the outer value read as
+/// NULL, and every outer row was given back as having no match.
+#[test]
+fn a_condition_reads_the_row_outside_its_pattern() {
+    let (mut db, _dir) = open_db();
+    write_in_view(
+        &mut db,
+        [
+            "CREATE (:Owner {name: 'heavy', weight: 1.0, emb: [1.0, 0.0]})",
+            "CREATE (:Owner {name: 'light', weight: 0.25, emb: [0.25, 0.0]})",
+            "CREATE (:From)-[:TO {emb: [1.0, 0.0]}]->(:Spot {emb: [1.0, 0.0]})",
+        ],
+    );
+    let query = ("q", floats(&[1.0, 0.0]));
+    for pattern in ["(x:Spot)", "(:From)-[x:TO]->(:Spot)"] {
+        for score in [
+            "vector_dot(x.emb, $q) * a.weight",
+            "a.weight * vector_dot(x.emb, $q)",
+            "vector_dot(a.emb, $q)",
+            "vector_dot(x.emb, [a.weight, 0.0])",
+        ] {
+            for threshold in ["0.5", "$t"] {
+                let condition = format!("{pattern} WHERE {score} > {threshold}");
+                let params = [query.clone(), ("t", Value::Float(0.5))];
+                let optional = format!(
+                    "MATCH (a:Owner) OPTIONAL MATCH {condition} \
+                     WITH a, count(x) AS found WHERE found = 1 RETURN a.name AS name"
+                );
+                assert_eq!(names(&mut db, &optional, &params), ["heavy"], "{optional}");
+                let exists = format!(
+                    "MATCH (a:Owner) WHERE EXISTS {{ MATCH {condition} }} RETURN a.name AS name"
+                );
+                assert_eq!(names(&mut db, &exists, &params), ["heavy"], "{exists}");
+            }
+        }
+    }
+}
+
 /// A threshold on the left and one below zero are thresholds like any other:
 /// they keep the rows they should and leave the score to the blend. Before,
 /// the blend of such a statement was refused.
