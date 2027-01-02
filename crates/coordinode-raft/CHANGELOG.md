@@ -2,6 +2,45 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.22.0 - 2027-01-02
+
+### Documentation
+
+- replace wallet links with foundation funding ([#160](https://github.com/structured-world/coordinode/pull/160))
+
+### Fixed
+
+- *(storage)* recover a lost manifest and keep a full member running ([#152](https://github.com/structured-world/coordinode/pull/152))
+- *(storage)* serve no tree still owed a repair
+- *(raft)* refuse 0.21 and older members in a group
+- *(storage)* make no new store beside an existing one
+- *(raft)* tell applied voters in the reset report
+- *(raft)* keep a snapshot's membership with its position
+- *(storage)* keep promised room through repairs
+- *(storage)* commit columnar rows with their transaction
+- *(storage)* restore only the records an open found lost
+- *(storage)* check a repaired tree before serving it
+- *(storage)* prove closed namespaces across a journal purge
+- *(storage)* open a member whose own records are lost
+- *(raft)* resume past a purge over a closed namespace
+- *(storage)* read a received store without a local journal
+- *(storage)* copy a rewritten record as last written
+
+### Refactored
+
+- resolve the open Sonar findings and steady CI ([#133](https://github.com/structured-world/coordinode/pull/133))
+
+### Testing
+
+- remove two races between tests and their host ([#112](https://github.com/structured-world/coordinode/pull/112))
+- *(raft)* keep compactions out of the damaged repair
+- *(storage)* damage the tables a rebuilt tree consists of
+- *(raft)* bound whole operations by a hang
+- tell a slow disk from a wait nothing ends
+- heal a refused tree from what was whole
+- match fixtures to the declared tables and the kept lease
+- *(storage)* cover copies of a store with a closed namespace
+
 ## v0.21.0 - 2026-12-29
 
 ### Documentation

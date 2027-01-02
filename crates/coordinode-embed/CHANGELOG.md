@@ -2,6 +2,66 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.22.0 - 2027-01-02
+
+### Added
+
+- share the Cypher frontend with editors ([#109](https://github.com/structured-world/coordinode/pull/109))
+- *(query)* return the committed version of a node
+
+### Documentation
+
+- replace wallet links with foundation funding ([#160](https://github.com/structured-world/coordinode/pull/160))
+
+### Fixed
+
+- *(query)* answer text_match wherever an expression may stand ([#157](https://github.com/structured-world/coordinode/pull/157))
+- *(storage)* recover a lost manifest and keep a full member running ([#152](https://github.com/structured-world/coordinode/pull/152))
+- *(query)* apply vector conditions and rankings as written ([#137](https://github.com/structured-world/coordinode/pull/137))
+- *(server)* let a PostgreSQL connection read its own writes ([#129](https://github.com/structured-world/coordinode/pull/129))
+- *(schema)* keep overlapping implication changes apart ([#113](https://github.com/structured-world/coordinode/pull/113))
+- *(embed)* retry a refused write once a snapshot can show what refused it ([#111](https://github.com/structured-world/coordinode/pull/111))
+- *(storage)* keep a table's files in the store whatever its name
+- *(schema)* refuse a name that leaves no room in a key
+- *(embed)* refuse a store whose lost field names are still in use
+- *(query)* give every index check its own outcome
+- *(storage)* serve no tree still owed a repair
+- *(storage)* keep the catalog on a durable endpoint
+- *(storage)* open beside a damaged table owed a rebuild
+- *(storage)* commit columnar rows with their transaction
+- *(storage)* restore only the records an open found lost
+- *(storage)* keep commits beside a records rebuild
+- *(storage)* check a repaired tree before serving it
+- *(storage)* open a member whose own records are lost
+- *(query)* ask a hidden node for no revision
+- *(query)* refuse a percentile that is no number
+- *(server)* answer a refused plan as a query fault
+- *(query)* tie a computed group key to its column
+
+### Performance
+
+- *(core)* move what a commit writes into its sealed form ([#116](https://github.com/structured-world/coordinode/pull/116))
+- *(storage)* check a transaction's size without walking it ([#110](https://github.com/structured-world/coordinode/pull/110))
+
+### Refactored
+
+- resolve the open Sonar findings and steady CI ([#133](https://github.com/structured-world/coordinode/pull/133))
+
+### Testing
+
+- *(embed)* start the updates from a view holding the node ([#135](https://github.com/structured-world/coordinode/pull/135))
+- *(repair)* fail a listing without a bare panic
+- *(repair)* list a tree's files while it is open
+- *(embed)* let the spare id range land before the checkpoint
+- *(embed)* name the write a unique index refused
+- *(storage)* damage the tables a rebuilt tree consists of
+- *(embed)* fill the source of a backup to its limit
+- *(embed)* give an open the node records it reads
+- heal a refused tree from what was whole
+- match fixtures to the declared tables and the kept lease
+- *(query)* expect no demand on a node read again
+- *(query)* limit a filter over projected names
+
 ## v0.21.0 - 2026-12-29
 
 ### Fixed

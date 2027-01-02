@@ -2,6 +2,12 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.22.0 - 2027-01-02
+
+### Documentation
+
+- replace wallet links with foundation funding ([#160](https://github.com/structured-world/coordinode/pull/160))
+
 ## v0.20.0 - 2026-12-26
 
 ### Fixed

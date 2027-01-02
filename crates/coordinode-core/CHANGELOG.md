@@ -2,6 +2,23 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.22.0 - 2027-01-02
+
+### Documentation
+
+- replace wallet links with foundation funding ([#160](https://github.com/structured-world/coordinode/pull/160))
+
+### Fixed
+
+- *(schema)* refuse a name that leaves no room in a key
+- *(storage)* serve no tree still owed a repair
+- *(raft)* keep a snapshot's membership with its position
+- *(storage)* commit columnar rows with their transaction
+
+### Performance
+
+- *(core)* move what a commit writes into its sealed form ([#116](https://github.com/structured-world/coordinode/pull/116))
+
 ## v0.21.0 - 2026-12-29
 
 ### Fixed

@@ -2,6 +2,14 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.22.0 - 2027-01-02
+
+### Fixed
+
+- *(storage)* recover a lost manifest and keep a full member running ([#152](https://github.com/structured-world/coordinode/pull/152))
+- *(storage)* commit columnar rows with their transaction
+- *(storage)* prove closed namespaces across a journal purge
+
 ## v0.21.0 - 2026-12-29
 
 ### Testing

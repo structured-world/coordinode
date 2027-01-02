@@ -2,6 +2,29 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.22.0 - 2027-01-02
+
+### Added
+
+- *(query)* return the committed version of a node
+
+### Fixed
+
+- *(schema)* keep overlapping implication changes apart ([#113](https://github.com/structured-world/coordinode/pull/113))
+- *(schema)* refuse a name that leaves no room in a key
+- *(query)* give every index check its own outcome
+- *(storage)* keep promised room through repairs
+- *(storage)* restore only the records an open found lost
+- *(storage)* check a repaired tree before serving it
+
+### Performance
+
+- *(storage)* check a transaction's size without walking it ([#110](https://github.com/structured-world/coordinode/pull/110))
+
+### Testing
+
+- *(schema)* read a definition before counting any check
+
 ## v0.21.0 - 2026-12-29
 
 ### Fixed

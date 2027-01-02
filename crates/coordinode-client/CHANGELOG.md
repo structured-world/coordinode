@@ -2,6 +2,16 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.22.0 - 2027-01-02
+
+### Added
+
+- *(query)* return the committed version of a node
+
+### Fixed
+
+- *(storage)* commit columnar rows with their transaction
+
 ## v0.21.1 - 2026-12-29
 
 ### Fixed

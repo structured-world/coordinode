@@ -2,6 +2,12 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.22.0 - 2027-01-02
+
+### Testing
+
+- *(timeseries)* time late writes from each bucket's close
+
 ## v0.7.3 - 2026-10-18
 
 ### Performance
